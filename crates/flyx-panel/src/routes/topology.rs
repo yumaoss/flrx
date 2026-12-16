@@ -4,7 +4,9 @@
 //! these endpoints serve the current state plus bucketed history.
 
 use crate::middleware::AuthUser;
-use crate::routes::helpers::{err_code, err_msg, i64_field, ok, str_field, ApiResult};
+use crate::routes::helpers::{
+    billing_cycle_start_sec, err_code, err_msg, i64_field, ok, str_field, ApiResult,
+};
 use crate::state::AppState;
 use axum::{extract::State, Extension, Json};
 use chrono::Utc;
@@ -61,6 +63,42 @@ pub struct TopoNode {
     pub host_cpu_name: String,
     pub interface_name: String,
     pub version: String,
+    // Traffic quota from the node settings (traffic_quota_gb etc.),
+    // resolved in derive_topology with the same口径 as status.rs /
+    // node_traffic_month. None = quota not configured.
+    pub quota_gib: Option<f64>,
+    pub used_gib: Option<f64>,
+    /// linkscope direction: "up" | "down" | "both" | "max".
+    pub direction: &'static str,
+    pub reset_day: Option<i64>,
+}
+
+/// Map node.traffic_calc to the linkscope direction and compute the
+/// current-period used bytes, mirroring status.rs: "up" counts
+/// month_up, "down" month_down, "max" the larger, anything else
+/// (incl. "" / "sum") both directions added.
+pub fn ls_quota_usage(
+    quota_gb: i64,
+    traffic_calc: &str,
+    month_up: i64,
+    month_down: i64,
+) -> (Option<f64>, Option<f64>, &'static str) {
+    let (used, direction) = match traffic_calc.trim().to_ascii_lowercase().as_str() {
+        "up" => (month_up, "up"),
+        "down" => (month_down, "down"),
+        "max" => (month_up.max(month_down), "max"),
+        _ => (month_up.saturating_add(month_down), "both"),
+    };
+    if quota_gb > 0 {
+        // status.rs treats traffic_quota_gb as GiB (x 1024^3 bytes).
+        (
+            Some(quota_gb as f64),
+            Some(used.max(0) as f64 / (1024.0 * 1024.0 * 1024.0)),
+            direction,
+        )
+    } else {
+        (None, None, direction)
+    }
 }
 
 /// Normalize a region value to an uppercase alpha-2 country code;
@@ -83,7 +121,8 @@ pub struct TopoLink {
     pub to_label: String,
     /// Forward rule name for final segments ("" for hops); when set
     /// and different from the remote address it becomes the external
-    /// pseudo node's display name, with the address as subtitle.
+    /// pseudo node's display name. The address itself is never shown
+    /// on the topology page.
     pub forward_name: String,
     /// Probe target for TcpPing from `from_node_id`.
     pub target_host: String,
@@ -134,10 +173,14 @@ pub fn parse_host_port(addr: &str) -> (String, u16) {
 /// Derive nodes/links/routes from the existing model. `online_ids` is
 /// the ws hub's live set; node.status is the fallback when empty.
 pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
-    let nodes: Vec<TopoNode> = conn
+    // (node, quota_gb, traffic_calc, reset_day, adjust_up, adjust_down)
+    let node_rows: Vec<(TopoNode, i64, String, i64, i64, i64)> = conn
         .prepare(
             "SELECT id, name, region, region_detected, status, host_os, host_kernel, host_arch,
-                        host_cpu_name, COALESCE(interface_name, ''), COALESCE(version, '')
+                        host_cpu_name, COALESCE(interface_name, ''), COALESCE(version, ''),
+                        COALESCE(traffic_quota_gb, 0), COALESCE(traffic_calc, ''),
+                        COALESCE(traffic_reset_day, 0), COALESCE(traffic_adjust_up, 0),
+                        COALESCE(traffic_adjust_down, 0)
                  FROM node ORDER BY inx ASC, id ASC",
         )
         .ok()
@@ -154,7 +197,7 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                 if country_code.is_empty() {
                     country_code = country_code_of(&detected);
                 }
-                Ok(TopoNode {
+                Ok((TopoNode {
                     id,
                     name: r.get(1)?,
                     region: if region.is_empty() { detected } else { region },
@@ -170,12 +213,47 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                     host_cpu_name: r.get(8)?,
                     interface_name: r.get(9)?,
                     version: r.get(10)?,
-                })
+                    quota_gib: None,
+                    used_gib: None,
+                    direction: "both",
+                    reset_day: None,
+                }, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?))
             })
             .ok()
             .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
+    // Current-period traffic per node, same口径 as status.rs and
+    // node_traffic_month: node_traffic_sample sums since the node's
+    // billing-cycle start (traffic_reset_day), in_bytes + adjust_down
+    // = month_down, out_bytes + adjust_up = month_up, clamped >= 0.
+    let nodes: Vec<TopoNode> = node_rows
+        .into_iter()
+        .map(|(mut n, quota_gb, calc, reset_day, adj_up, adj_down)| {
+            if quota_gb > 0 {
+                let since = billing_cycle_start_sec(reset_day);
+                let (inf, outf): (i64, i64) = conn
+                    .query_row(
+                        "SELECT COALESCE(SUM(in_bytes), 0), COALESCE(SUM(out_bytes), 0)
+                         FROM node_traffic_sample WHERE node_id = ?1 AND bucket >= ?2",
+                        params![n.id, since],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or((0, 0));
+                let month_down = inf.saturating_add(adj_down).max(0);
+                let month_up = outf.saturating_add(adj_up).max(0);
+                let (quota, used, direction) =
+                    ls_quota_usage(quota_gb, &calc, month_up, month_down);
+                n.quota_gib = quota;
+                n.used_gib = used;
+                n.direction = direction;
+            } else {
+                n.direction = ls_quota_usage(0, &calc, 0, 0).2;
+            }
+            n.reset_day = (reset_day > 0).then_some(reset_day.min(31));
+            n
+        })
+        .collect();
 
     let tunnels: Vec<(i64, String)> = conn
         .prepare("SELECT id, name FROM tunnel WHERE status = 1 ORDER BY inx ASC, id ASC")
@@ -294,13 +372,17 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
 }
 
 
-/// Display name for a final segment's external target: the forward
+/// Display name for a link's target. Final segments show the forward
 /// rule name when the admin set one (and it is not just the address
-/// repeated), else the remote address itself.
+/// repeated), else a generic "落地" — the remote IP:port is never
+/// shown on the topology page (native state keeps it in remoteAddr).
+/// Hop links keep the target node's name (to_label).
 pub fn external_display_name(link: &TopoLink) -> &str {
     let name = link.forward_name.trim();
     if !name.is_empty() && name != link.to_label.trim() {
         name
+    } else if link.to_node_id.is_none() {
+        "落地"
     } else {
         &link.to_label
     }
@@ -1189,13 +1271,16 @@ pub fn build_ls_state(
                 "icon": "server",
                 "role": "",
                 "source": "system",
-                "direction": "both",
-                "resetDay": null,
+                "direction": n.direction,
+                "resetDay": n.reset_day,
                 "address": null,
                 "port": null,
-                "quotaGiB": null,
-                "usedGiB": null,
-                "remaining": null,
+                "quotaGiB": n.quota_gib,
+                "usedGiB": n.used_gib,
+                "remaining": match (n.quota_gib, n.used_gib) {
+                    (Some(q), Some(u)) => json!((q - u).max(0.0)),
+                    _ => Value::Null,
+                },
                 "routed": routed.contains(&n.id) || !node_refs.is_empty(),
                 "last": last_by_node.get(&n.id),
                 "state": if n.online { "online" } else { "offline" },
@@ -1219,9 +1304,8 @@ pub fn build_ls_state(
             nodes_json.push(json!({
                 "id": id,
                 "name": display,
-                // Named landing: address becomes the subtitle;
-                // unnamed: keep the generic 外部目标 caption.
-                "place": if display != l.to_label { l.to_label.as_str() } else { "外部目标" },
+                // Never expose the landing IP:port on the page.
+                "place": "外部目标",
                 "provider": "",
                 "kind": "peer",
                 "countryCode": "",
@@ -2232,15 +2316,47 @@ mod tests {
     }
 
     #[test]
+    fn external_display_name_never_shows_address() {
+        let mk = |name: &str, to_node: Option<i64>| TopoLink {
+            key: "t1:f1".into(), tunnel_id: 1, from_node_id: 1, to_node_id: to_node,
+            to_label: "5.6.7.8:52021".into(), forward_name: name.into(),
+            target_host: "5.6.7.8".into(), target_port: 52021,
+        };
+        assert_eq!(external_display_name(&mk("香港落地", None)), "香港落地");
+        assert_eq!(external_display_name(&mk("", None)), "落地");
+        // Rule named after its own address still hides the address.
+        assert_eq!(external_display_name(&mk("5.6.7.8:52021", None)), "落地");
+        // Hop links keep the target node name.
+        let mut hop = mk("", Some(2));
+        hop.to_label = "relay".into();
+        assert_eq!(external_display_name(&hop), "relay");
+    }
+
+    #[test]
+    fn ls_quota_usage_matches_status_calc() {
+        let gib = 1024 * 1024 * 1024;
+        // up=2GiB, down=3GiB.
+        assert_eq!(ls_quota_usage(100, "up", 2 * gib, 3 * gib), (Some(100.0), Some(2.0), "up"));
+        assert_eq!(ls_quota_usage(100, "down", 2 * gib, 3 * gib), (Some(100.0), Some(3.0), "down"));
+        assert_eq!(ls_quota_usage(100, "max", 2 * gib, 3 * gib), (Some(100.0), Some(3.0), "max"));
+        assert_eq!(ls_quota_usage(100, "", 2 * gib, 3 * gib), (Some(100.0), Some(5.0), "both"));
+        assert_eq!(ls_quota_usage(100, "sum", 2 * gib, 3 * gib), (Some(100.0), Some(5.0), "both"));
+        // Unset quota: nulls, direction still mapped.
+        assert_eq!(ls_quota_usage(0, "max", 2 * gib, 3 * gib), (None, None, "max"));
+    }
+
+    #[test]
     fn ls_state_shape() {
         let topo = Topology {
             nodes: vec![
                 TopoNode { id: 1, name: "entry".into(), region: "广州".into(), country_code: String::new(), online: true,
                     host_os: "Debian 13".into(), host_kernel: "6.12.0".into(), host_arch: "x86_64".into(),
-                    host_cpu_name: "AMD EPYC".into(), interface_name: "eth0".into(), version: "4.0.1".into() },
+                    host_cpu_name: "AMD EPYC".into(), interface_name: "eth0".into(), version: "4.0.1".into(),
+                    quota_gib: Some(1000.0), used_gib: Some(250.5), direction: "max", reset_day: Some(15) },
                 TopoNode { id: 2, name: "relay".into(), region: "香港".into(), country_code: "HK".into(), online: false,
                     host_os: String::new(), host_kernel: String::new(), host_arch: String::new(),
-                    host_cpu_name: String::new(), interface_name: String::new(), version: String::new() },
+                    host_cpu_name: String::new(), interface_name: String::new(), version: String::new(),
+                    quota_gib: None, used_gib: None, direction: "both", reset_day: None },
             ],
             links: vec![
                 TopoLink { key: "t1:0".into(), tunnel_id: 1, from_node_id: 1, to_node_id: Some(2), to_label: "relay".into(), forward_name: String::new(), target_host: "1.2.3.4".into(), target_port: 443 },
@@ -2312,9 +2428,20 @@ mod tests {
         assert_eq!(state["links"][1]["reading"]["latency"], 20.0);
         assert_eq!(state["links"][1]["state"], "normal");
         assert_eq!(state["links"][2]["to"], "ext-t1:f9");
-        // Named landing: forward name is the title, address subtitle.
+        // Named landing: forward name is the title; the IP:port is
+        // never exposed, place stays the generic caption.
         assert_eq!(state["nodes"][2]["name"], "香港落地");
-        assert_eq!(state["nodes"][2]["place"], "5.6.7.8:52021");
+        assert_eq!(state["nodes"][2]["place"], "外部目标");
+        assert!(!state.to_string().contains("5.6.7.8"));
+        // Quota from node settings; unset quota stays null.
+        assert_eq!(state["nodes"][0]["quotaGiB"], 1000.0);
+        assert_eq!(state["nodes"][0]["usedGiB"], 250.5);
+        assert_eq!(state["nodes"][0]["remaining"], 749.5);
+        assert_eq!(state["nodes"][0]["direction"], "max");
+        assert_eq!(state["nodes"][0]["resetDay"], 15);
+        assert!(state["nodes"][1]["quotaGiB"].is_null());
+        assert!(state["nodes"][1]["usedGiB"].is_null());
+        assert!(state["nodes"][1]["remaining"].is_null());
         // Reference pseudo node + entry references[] + estimates.
         assert_eq!(state["nodes"][3]["kind"], "reference");
         assert_eq!(state["nodes"][3]["col"], 0);
