@@ -6,8 +6,8 @@ use crate::nft_sync::{
     capped_counter_delta, ingest_nft_counters, sat_add_sql, sync_node_nft_forwards,
     MAX_TELEMETRY_SAMPLES,
 };
-use crate::routes::monitor::run_service_check;
-use crate::routes::topology::{derive_topology, record_link_sample_round};
+use crate::routes::monitor::{configured_latency_targets, probe_single_node_latency, run_service_check};
+use crate::routes::topology::{derive_topology, entry_node_ids, record_link_sample_round};
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
 use chrono::{Datelike, NaiveDate, Utc};
@@ -766,13 +766,22 @@ async fn sample_tunnel_quality_and_metrics(state: &AppState) {
 /// from-node agent and record latency/loss for state + history.
 /// Runs every 10s; on completion it stamps the round time that the
 /// ls state reports as `lastReport`.
+/// Link sampling round counter; fixed-ingress (latency test point)
+/// probing rides every 6th round (~60s) instead of every 10s.
+static LINK_SAMPLE_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Detached reference-probe guard so a slow probe round never delays
+/// the 10s link rounds (and their lastReport stamp).
+static REFERENCE_PROBE_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 async fn sample_link_measurements(state: &AppState) {
-    let links = {
+    let topo = {
         let Ok(conn) = state.db.get() else {
             return;
         };
-        derive_topology(&conn, &[]).links
+        derive_topology(&conn, &[])
     };
+    let links = topo.links.clone();
     let mut seen: HashSet<String> = HashSet::new();
     let mut sampled = 0usize;
     for link in links {
@@ -826,6 +835,47 @@ async fn sample_link_measurements(state: &AppState) {
         }
     }
     record_link_sample_round(Utc::now().timestamp_millis());
+
+    // Fixed ingress: probe each entry node's configured latency test
+    // points (TcpPing count 3 / timeout 3000 inside
+    // probe_single_node_latency, written to node_latency_history).
+    // Only when the admin configured test points — the default
+    // Cloudflare/Google pool is never probed for topology. Runs
+    // detached under its own guard; entry set mirrors ls state.
+    let round = LINK_SAMPLE_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if round % 6 == 0
+        && REFERENCE_PROBE_RUNNING
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+    {
+        let st = state.clone();
+        let entries = entry_node_ids(&topo);
+        tokio::spawn(async move {
+            let mut probed_points = 0usize;
+            for node_id in entries {
+                if probed_points >= 200 {
+                    break;
+                }
+                if !st.ws.is_node_online(node_id).await {
+                    continue;
+                }
+                let Some(targets) = configured_latency_targets(&st, node_id) else {
+                    continue;
+                };
+                if targets.is_empty() {
+                    continue;
+                }
+                probed_points += targets.len();
+                probe_single_node_latency(&st, node_id).await;
+            }
+            REFERENCE_PROBE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------

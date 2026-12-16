@@ -426,7 +426,7 @@
       }
       const tone = edgeTone(l);
       const direction = reference
-        ? `${D.nodeById[l.to].name} → ${D.nodeById[l.from].name} · ICMP 反测`
+        ? `${D.nodeById[l.to].name} → ${D.nodeById[l.from].name} · TCP 反测`
         : l.flipped
           ? endpoints(l)
           : '';

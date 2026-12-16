@@ -53,6 +53,14 @@ pub struct TopoNode {
     /// ("香港") must not hide the auto-detected code ("HK").
     pub country_code: String,
     pub online: bool,
+    // Host facts reported by the agent ("" when unknown); surfaced in
+    // the ls node `host` object so 主机配置 is not all "—".
+    pub host_os: String,
+    pub host_kernel: String,
+    pub host_arch: String,
+    pub host_cpu_name: String,
+    pub interface_name: String,
+    pub version: String,
 }
 
 /// Normalize a region value to an uppercase alpha-2 country code;
@@ -73,6 +81,10 @@ pub struct TopoLink {
     pub from_node_id: i64,
     pub to_node_id: Option<i64>,
     pub to_label: String,
+    /// Forward rule name for final segments ("" for hops); when set
+    /// and different from the remote address it becomes the external
+    /// pseudo node's display name, with the address as subtitle.
+    pub forward_name: String,
     /// Probe target for TcpPing from `from_node_id`.
     pub target_host: String,
     pub target_port: u16,
@@ -124,7 +136,9 @@ pub fn parse_host_port(addr: &str) -> (String, u16) {
 pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
     let nodes: Vec<TopoNode> = conn
         .prepare(
-            "SELECT id, name, region, region_detected, status FROM node ORDER BY inx ASC, id ASC",
+            "SELECT id, name, region, region_detected, status, host_os, host_kernel, host_arch,
+                        host_cpu_name, COALESCE(interface_name, ''), COALESCE(version, '')
+                 FROM node ORDER BY inx ASC, id ASC",
         )
         .ok()
         .and_then(|mut s| {
@@ -150,6 +164,12 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                     } else {
                         online_ids.contains(&id)
                     },
+                    host_os: r.get(5)?,
+                    host_kernel: r.get(6)?,
+                    host_arch: r.get(7)?,
+                    host_cpu_name: r.get(8)?,
+                    interface_name: r.get(9)?,
+                    version: r.get(10)?,
                 })
             })
             .ok()
@@ -211,6 +231,7 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                 from_node_id: *from_id,
                 to_node_id: Some(*to_id),
                 to_label: to_name.clone(),
+                forward_name: String::new(),
                 target_host: to_host.clone(),
                 target_port: if *to_port > 0 && *to_port <= 65535 {
                     *to_port as u16
@@ -251,6 +272,7 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                     from_node_id: *last_id,
                     to_node_id: None,
                     to_label: remote.clone(),
+                    forward_name: fname.clone(),
                     target_host: host,
                     target_port: port,
                 });
@@ -268,6 +290,98 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
         nodes,
         links,
         routes,
+    }
+}
+
+
+/// Display name for a final segment's external target: the forward
+/// rule name when the admin set one (and it is not just the address
+/// repeated), else the remote address itself.
+pub fn external_display_name(link: &TopoLink) -> &str {
+    let name = link.forward_name.trim();
+    if !name.is_empty() && name != link.to_label.trim() {
+        name
+    } else {
+        &link.to_label
+    }
+}
+
+/// Entry nodes for fixed-ingress (reference) measurement: the first
+/// hop of each route; with no routes, every online node.
+pub fn entry_node_ids(topo: &Topology) -> Vec<i64> {
+    let mut ids: Vec<i64> = Vec::new();
+    for r in &topo.routes {
+        if let Some(first) = r.link_keys.first() {
+            if let Some(l) = topo.links.iter().find(|l| &l.key == first) {
+                if !ids.contains(&l.from_node_id) {
+                    ids.push(l.from_node_id);
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        ids = topo.nodes.iter().filter(|n| n.online).map(|n| n.id).collect();
+    }
+    ids
+}
+
+/// One configured latency test point as seen from one entry node
+/// (linkscope "reference" / 固定入口). `latest` mirrors link samples:
+/// (latency_ms, loss_pct, ok, ts_ms).
+#[derive(Debug, Clone)]
+pub struct LsReference {
+    pub name: String,
+    pub node_id: i64,
+    pub latest: Option<(f64, f64, bool, i64)>,
+    pub baseline: Option<f64>,
+}
+
+/// Series id for a reference measurement; doubles as the ls link id
+/// and `referenceId`, and as the history kind=reference id.
+pub fn reference_series_id(name: &str, node_id: i64) -> String {
+    format!("ref-{name}-n{node_id}")
+}
+
+/// Inverse of `reference_series_id`: (point_name, node_id). The node
+/// suffix is parsed from the right so names may contain "-n".
+pub fn parse_reference_series_id(id: &str) -> Option<(String, i64)> {
+    let rest = id.strip_prefix("ref-")?;
+    let (name, node) = rest.rsplit_once("-n")?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), node.parse().ok()?))
+}
+
+/// Split a test-point name into (region, provider) the way linkscope
+/// models fixed ingresses: a trailing carrier name is the provider,
+/// the rest is the region ("广东电信" -> ("广东", "电信")). Names
+/// without a carrier keep the whole name as region, provider "".
+pub fn split_reference_name(name: &str) -> (String, String) {
+    for carrier in ["电信", "联通", "移动", "广电"] {
+        if let Some(region) = name.strip_suffix(carrier) {
+            if !region.is_empty() {
+                return (region.to_string(), carrier.to_string());
+            }
+        }
+    }
+    (name.to_string(), String::new())
+}
+
+/// Flag code for a fixed-ingress pseudo node: CN when the point name
+/// mentions a domestic region/carrier, else "" (unknown).
+pub fn reference_country_code(name: &str) -> &'static str {
+    const CN_KEYWORDS: &[&str] = &[
+        "广东", "上海", "北京", "浙江", "江苏", "四川", "湖北", "湖南", "河南",
+        "河北", "山东", "山西", "陕西", "安徽", "福建", "江西", "辽宁", "吉林",
+        "黑龙江", "云南", "贵州", "广西", "海南", "内蒙古", "新疆", "西藏",
+        "宁夏", "青海", "甘肃", "重庆", "天津", "广州", "深圳", "杭州", "南京",
+        "成都", "武汉", "西安", "电信", "联通", "移动", "广电", "中国", "国内",
+    ];
+    if CN_KEYWORDS.iter().any(|k| name.contains(k)) {
+        "CN"
+    } else {
+        ""
     }
 }
 
@@ -482,7 +596,9 @@ pub async fn topology_state(
                 "tunnelId": l.tunnel_id,
                 "fromNodeId": l.from_node_id,
                 "toNodeId": l.to_node_id,
-                "toLabel": l.to_label,
+                "toLabel": external_display_name(l),
+                "forwardName": l.forward_name,
+                "remoteAddr": if l.to_node_id.is_none() { json!(l.to_label) } else { Value::Null },
                 "latest": lat.map(|(latency, loss, success, ts)| json!({
                     "latencyMs": latency, "lossPct": loss, "success": success, "ts": ts,
                 })),
@@ -687,7 +803,7 @@ fn load_node_readings(conn: &Connection) -> (HashMap<i64, Value>, HashMap<i64, i
     let mut out = HashMap::new();
     let mut last = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT node_id, cpu_usage, memory_usage, disk_usage, net_in_speed, net_out_speed, timestamp
+        "SELECT node_id, cpu_usage, memory_usage, disk_usage, net_in_speed, net_out_speed, timestamp, uptime
          FROM node_metric WHERE id IN (SELECT MAX(id) FROM node_metric GROUP BY node_id)",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
@@ -699,10 +815,11 @@ fn load_node_readings(conn: &Connection) -> (HashMap<i64, Value>, HashMap<i64, i
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         }) {
             for row in rows.flatten() {
-                let (id, cpu, mem, disk, in_bps, out_bps, ts) = row;
+                let (id, cpu, mem, disk, in_bps, out_bps, ts, uptime) = row;
                 last.insert(id, ts);
                 // net_*_speed are bytes/s; linkscope up/down are Mbps.
                 out.insert(
@@ -711,6 +828,7 @@ fn load_node_readings(conn: &Connection) -> (HashMap<i64, Value>, HashMap<i64, i
                         "cpu": cpu, "ram": mem, "disk": disk,
                         "up": out_bps as f64 * 8.0 / 1_000_000.0,
                         "down": in_bps as f64 * 8.0 / 1_000_000.0,
+                        "uptime": uptime,
                     }),
                 );
             }
@@ -824,7 +942,13 @@ fn ls_segment_sum(
 
 /// 22-point trend over the last hour (linkscope history count=22).
 /// Route: v={segmentSum,upload,estimates}; all: v={upload,download}.
-fn ls_trend(samples: &[Sample], route: Option<&TopoRoute>, now: i64) -> Vec<Value> {
+fn ls_trend(
+    samples: &[Sample],
+    ref_samples: &[Sample],
+    route: Option<&TopoRoute>,
+    entry_node_id: Option<i64>,
+    now: i64,
+) -> Vec<Value> {
     let start = now - 3_600_000;
     let step = 3_600_000.0 / 21.0;
     (0..22)
@@ -867,7 +991,26 @@ fn ls_trend(samples: &[Sample], route: Option<&TopoRoute>, now: i64) -> Vec<Valu
                         }
                     }
                     if complete {
-                        json!({ "segmentSum": sum, "upload": null, "estimates": {} })
+                        // estimates[series] = reference latency in the
+                        // same window + segment sum (frontend keys
+                        // estimates by reference id, not point name).
+                        let mut estimates = serde_json::Map::new();
+                        if let Some(entry) = entry_node_id {
+                            let suffix = format!("-n{entry}");
+                            let mut per_ref: HashMap<&str, f64> = HashMap::new();
+                            for s in ref_samples
+                                .iter()
+                                .filter(|s| s.ts > lo && s.ts <= t + 90_000)
+                            {
+                                if s.success && s.link_key.ends_with(&suffix) {
+                                    per_ref.insert(&s.link_key, s.latency_ms);
+                                }
+                            }
+                            for (series, lat) in per_ref {
+                                estimates.insert(series.to_string(), json!(lat + sum));
+                            }
+                        }
+                        json!({ "segmentSum": sum, "upload": null, "estimates": estimates })
                     } else {
                         Value::Null
                     }
@@ -897,7 +1040,12 @@ pub fn build_ls_state(
     baselines: &HashMap<String, Option<f64>>,
     readings: &HashMap<i64, Value>,
     metric_last: &HashMap<i64, i64>,
+    // Live host extras per node id (cores/memoryGiB/diskGiB/boot/
+    // ramUsed/diskUsed/agentVersion) from the agent SystemInfo.
+    hosts: &HashMap<i64, Value>,
+    references: &[LsReference],
     samples_1h: &[Sample],
+    ref_samples_1h: &[Sample],
     now: i64,
     trend_scope: Option<&str>,
     last_sample_round_ms: Option<i64>,
@@ -923,6 +1071,18 @@ pub fn build_ls_state(
         })
         .collect();
     let layout = ls_layout(&ids, &edges);
+    // Fixed-ingress pseudo nodes occupy col 0; real/external columns
+    // shift right by one when any reference is configured.
+    let col_shift: i64 = if references.is_empty() { 0 } else { 1 };
+    let ref_names: Vec<String> = {
+        let mut names: Vec<String> = Vec::new();
+        for r in references {
+            if !names.contains(&r.name) {
+                names.push(r.name.clone());
+            }
+        }
+        names
+    };
     let routed: std::collections::HashSet<i64> = topo
         .links
         .iter()
@@ -950,8 +1110,76 @@ pub fn build_ls_state(
         .map(|n| {
             let id = node_ls_id(n.id);
             let (col, row) = layout.get(&id).copied().unwrap_or((0, 0.5));
-            let reading = readings.get(&n.id).cloned().unwrap_or_else(|| json!({}));
-            json!({
+            let mut reading = readings.get(&n.id).cloned().unwrap_or_else(|| json!({}));
+            let extra = hosts.get(&n.id);
+            if let Some(extra) = extra {
+                for key in ["ramUsed", "diskUsed"] {
+                    if let Some(v) = extra.get(key) {
+                        reading[key] = v.clone();
+                    }
+                }
+            }
+            // host: linkscope reads os/processor/cores/arch/nic/
+            // version/memoryGiB/diskGiB/boot; null renders as "—".
+            let os = {
+                let (os, kernel) = (n.host_os.trim(), n.host_kernel.trim());
+                if os.is_empty() {
+                    kernel.to_string()
+                } else if kernel.is_empty() || os.contains(kernel) {
+                    os.to_string()
+                } else {
+                    format!("{os} {kernel}")
+                }
+            };
+            let null_if_empty = |v: &str| {
+                if v.trim().is_empty() { Value::Null } else { json!(v.trim()) }
+            };
+            let boot = extra
+                .and_then(|e| e.get("boot").cloned())
+                .filter(|v| !v.is_null())
+                .or_else(|| {
+                    // Fall back to the persisted metric uptime.
+                    let uptime = reading.get("uptime").and_then(|v| v.as_i64())?;
+                    let ts = metric_last.get(&n.id).copied()?;
+                    (uptime > 0).then(|| json!(ts - uptime * 1000))
+                })
+                .unwrap_or(Value::Null);
+            let host = json!({
+                "os": null_if_empty(&os),
+                "processor": null_if_empty(&n.host_cpu_name),
+                "cores": extra.and_then(|e| e.get("cores").cloned()).unwrap_or(Value::Null),
+                "arch": null_if_empty(&n.host_arch),
+                "nic": null_if_empty(&n.interface_name),
+                "version": if n.version.trim().is_empty() {
+                    extra.and_then(|e| e.get("agentVersion").cloned()).unwrap_or(Value::Null)
+                } else {
+                    json!(n.version.trim())
+                },
+                "memoryGiB": extra.and_then(|e| e.get("memoryGiB").cloned()).unwrap_or(Value::Null),
+                "diskGiB": extra.and_then(|e| e.get("diskGiB").cloned()).unwrap_or(Value::Null),
+                "boot": boot,
+            });
+            // references[] drives the carrier picker + estimates.
+            let node_refs: Vec<Value> = references
+                .iter()
+                .filter(|r| r.node_id == n.id)
+                .map(|r| {
+                    let (region, provider) = split_reference_name(&r.name);
+                    json!({
+                        "id": reference_series_id(&r.name, r.node_id),
+                        "region": region,
+                        "provider": provider,
+                        "mode": "TCP",
+                        "at": r.latest.map(|x| x.3),
+                        "latency": r.latest.and_then(|(lat, _, ok, _)| ok.then_some(lat)),
+                        "packetLoss": r.latest.map(|x| x.1),
+                        "failureRate": r.latest.map(|x| x.1),
+                        "loss": r.latest.map(|x| x.1),
+                        "lossAlert": null,
+                    })
+                })
+                .collect();
+            let mut node = json!({
                 "id": id,
                 "name": n.name,
                 "place": n.region,
@@ -968,25 +1196,32 @@ pub fn build_ls_state(
                 "quotaGiB": null,
                 "usedGiB": null,
                 "remaining": null,
-                "routed": routed.contains(&n.id),
+                "routed": routed.contains(&n.id) || !node_refs.is_empty(),
                 "last": last_by_node.get(&n.id),
                 "state": if n.online { "online" } else { "offline" },
                 "tone": "mint",
-                "host": reading.clone(),
+                "host": host,
                 "reading": reading,
-                "col": col,
+                "col": col + col_shift,
                 "row": row,
-            })
+            });
+            if !node_refs.is_empty() {
+                node["references"] = json!(node_refs);
+            }
+            node
         })
         .collect();
     for l in &topo.links {
         if l.to_node_id.is_none() {
             let id = ext_id(l);
             let (col, row) = layout.get(&id).copied().unwrap_or((1, 0.5));
+            let display = external_display_name(l);
             nodes_json.push(json!({
                 "id": id,
-                "name": l.to_label,
-                "place": "外部目标",
+                "name": display,
+                // Named landing: address becomes the subtitle;
+                // unnamed: keep the generic 外部目标 caption.
+                "place": if display != l.to_label { l.to_label.as_str() } else { "外部目标" },
                 "provider": "",
                 "kind": "peer",
                 "countryCode": "",
@@ -1004,17 +1239,54 @@ pub fn build_ls_state(
                 "last": latest.get(&l.key).map(|x| x.3),
                 "state": "connected",
                 "tone": "mint",
-                "col": col,
+                "col": col + col_shift,
                 "row": row,
             }));
         }
     }
+    // Fixed-ingress pseudo nodes at col 0 (linkscope kind=reference).
+    for (i, name) in ref_names.iter().enumerate() {
+        let (region, provider) = split_reference_name(name);
+        nodes_json.push(json!({
+            "id": format!("ref-{name}"),
+            "name": name,
+            "place": region,
+            "provider": provider,
+            "kind": "reference",
+            "countryCode": reference_country_code(name),
+            "icon": "globe",
+            "role": "固定入口",
+            "source": "system",
+            "direction": "both",
+            "resetDay": null,
+            "address": null,
+            "port": null,
+            "quotaGiB": null,
+            "usedGiB": null,
+            "remaining": null,
+            "routed": true,
+            "last": references.iter().filter(|r| &r.name == name)
+                .filter_map(|r| r.latest.map(|x| x.3)).max(),
+            "state": "reference",
+            "tone": "rose",
+            "col": 0,
+            "row": (i as f64 + 0.5) / ref_names.len() as f64,
+        }));
+    }
 
+    // Reference edges first (original access_links order), then the
+    // segment edges; ports/bundle span the combined list.
+    let ref_edges: Vec<(String, String)> = references
+        .iter()
+        .map(|r| (format!("ref-{}", r.name), node_ls_id(r.node_id)))
+        .collect();
+    let all_edges: Vec<(String, String)> =
+        ref_edges.iter().cloned().chain(edges.iter().cloned()).collect();
     // ports/bundle like dashboard.ports(): spread shared ends by 10px.
     let mut out_groups: HashMap<String, Vec<usize>> = HashMap::new();
     let mut in_groups: HashMap<String, Vec<usize>> = HashMap::new();
     let mut pair_groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    for (i, (from, to)) in edges.iter().enumerate() {
+    for (i, (from, to)) in all_edges.iter().enumerate() {
         out_groups.entry(from.clone()).or_default().push(i);
         in_groups.entry(to.clone()).or_default().push(i);
         pair_groups.entry((from.clone(), to.clone())).or_default().push(i);
@@ -1030,25 +1302,101 @@ pub fn build_ls_state(
     };
 
     let mut status_by_key: HashMap<String, &'static str> = HashMap::new();
-    let links_json: Vec<Value> = topo
+    let bundle_of = |from: &str, to: &str, idx: usize| -> f64 {
+        pair_groups
+            .get(&(from.to_string(), to.to_string()))
+            .map(|g| {
+                let pos = g.iter().position(|x| *x == idx).unwrap_or(0) as f64;
+                pos - (g.len() as f64 - 1.0) / 2.0
+            })
+            .unwrap_or(0.0)
+    };
+    // Fixed-ingress links: entry agent probes the test point, so the
+    // observer is the entry node (original "反测" direction).
+    let mut links_json: Vec<Value> = references
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let (from, to) = &all_edges[i];
+            let status = link_status(r.latest.map(|(a, b, c, _)| (a, b, c)), r.baseline);
+            let elevated = matches!(r.latest, Some((latency, _, true, _))
+                if r.baseline.is_some_and(|b| latency >= b * 1.5 && latency - b > 5.0));
+            let entry_name = topo
+                .nodes
+                .iter()
+                .find(|n| n.id == r.node_id)
+                .map(|n| n.name.clone())
+                .unwrap_or_default();
+            json!({
+                "id": reference_series_id(&r.name, r.node_id),
+                "from": from,
+                "to": to,
+                "observer": to,
+                "referenceId": reference_series_id(&r.name, r.node_id),
+                "source": "system",
+                "mode": "TCP",
+                "direct": false,
+                "traffic": {},
+                "tone": "rose",
+                "last": r.latest.map(|x| x.3),
+                "reading": match r.latest {
+                    Some((latency, loss, ok, ts)) => json!({
+                        "id": reference_series_id(&r.name, r.node_id),
+                        "region": split_reference_name(&r.name).0,
+                        "provider": split_reference_name(&r.name).1,
+                        "mode": "TCP",
+                        "at": ts,
+                        "latency": if ok { json!(latency) } else { Value::Null },
+                        "packetLoss": loss,
+                        "failureRate": loss,
+                        "loss": loss,
+                        "lossAlert": null,
+                        "tcpTimeout": null,
+                        "tcpLoss": loss,
+                        "forward": null,
+                        "reverse": null,
+                    }),
+                    None => json!({}),
+                },
+                "service": "固定入口反测",
+                "name": format!("{entry_name} → {}", r.name),
+                "via": [],
+                "ports": [port_of(&out_groups, from, i), port_of(&in_groups, to, i)],
+                "bundle": bundle_of(from, to, i),
+                "rates": false,
+                "baseline": r.baseline,
+                "elevated": elevated,
+                "measured": r.latest.is_some(),
+                "state": ls_link_state(status, r.latest.is_some()),
+                "version": 1,
+                "standalone": true,
+                "pending": r.latest.is_none(),
+                "needsAddress": false,
+                "allowLocalChecks": true,
+                "flipped": false,
+                "candidates": topo.routes.iter()
+                    .filter(|route| route.link_keys.first()
+                        .and_then(|k| topo.links.iter().find(|l| &l.key == k))
+                        .is_some_and(|l| l.from_node_id == r.node_id))
+                    .map(|route| format!("t{}", route.tunnel_id))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    links_json.extend(topo
         .links
         .iter()
         .enumerate()
-        .map(|(i, l)| {
+        .map(|(j, l)| {
+            let i = references.len() + j;
             let lat = latest.get(&l.key).copied();
             let baseline = baselines.get(&l.key).copied().flatten();
             let status = link_status(lat.map(|(a, b, c, _)| (a, b, c)), baseline);
             status_by_key.insert(l.key.clone(), status);
             let elevated = matches!(lat, Some((latency, _, true, _))
                 if baseline.is_some_and(|b| latency >= b * 1.5 && latency - b > 5.0));
-            let (from, to) = &edges[i];
-            let bundle = pair_groups
-                .get(&(from.clone(), to.clone()))
-                .map(|g| {
-                    let pos = g.iter().position(|x| *x == i).unwrap_or(0) as f64;
-                    pos - (g.len() as f64 - 1.0) / 2.0
-                })
-                .unwrap_or(0.0);
+            let (from, to) = &all_edges[i];
+            let bundle = bundle_of(from, to, i);
             json!({
                 "id": l.key,
                 "from": from,
@@ -1089,19 +1437,39 @@ pub fn build_ls_state(
                 "allowLocalChecks": true,
                 "flipped": false,
             })
-        })
-        .collect();
+        }));
 
     let routes_json: Vec<Value> = topo
         .routes
         .iter()
         .map(|r| {
-            let entry = r
+            let entry_id = r
                 .link_keys
                 .first()
                 .and_then(|k| topo.links.iter().find(|l| &l.key == k))
-                .map(|l| node_ls_id(l.from_node_id))
-                .unwrap_or_default();
+                .map(|l| l.from_node_id);
+            let entry = entry_id.map(node_ls_id).unwrap_or_default();
+            // One path per fixed ingress of the entry node:
+            // [reference link, ...tail]; no references -> [tail].
+            let ref_links: Vec<String> = references
+                .iter()
+                .filter(|x| Some(x.node_id) == entry_id)
+                .map(|x| reference_series_id(&x.name, x.node_id))
+                .collect();
+            let paths: Vec<Vec<String>> = if ref_links.is_empty() {
+                vec![r.link_keys.clone()]
+            } else {
+                ref_links
+                    .iter()
+                    .map(|head| {
+                        std::iter::once(head.clone())
+                            .chain(r.link_keys.iter().cloned())
+                            .collect()
+                    })
+                    .collect()
+            };
+            let links: Vec<String> =
+                ref_links.into_iter().chain(r.link_keys.iter().cloned()).collect();
             json!({
                 "id": format!("t{}", r.tunnel_id),
                 "name": r.name,
@@ -1115,8 +1483,8 @@ pub fn build_ls_state(
                 "testUrl": null,
                 "version": 1,
                 "allowLocalChecks": true,
-                "paths": [r.link_keys],
-                "links": r.link_keys,
+                "paths": paths,
+                "links": links,
                 "testReady": false,
             })
         })
@@ -1137,6 +1505,21 @@ pub fn build_ls_state(
             .count() as i64;
         total_faults += faults;
         let measured = r.link_keys.iter().filter(|k| latest.contains_key(*k)).count();
+        // estimates[referenceId] = reference latency + segment sum;
+        // segments/measured/faults exclude references (original).
+        let entry_id = r
+            .link_keys
+            .first()
+            .and_then(|k| topo.links.iter().find(|l| &l.key == k))
+            .map(|l| l.from_node_id);
+        let mut estimates = serde_json::Map::new();
+        if let Some(sum) = segment_sum {
+            for x in references.iter().filter(|x| Some(x.node_id) == entry_id) {
+                if let Some((lat, _, true, _)) = x.latest {
+                    estimates.insert(reference_series_id(&x.name, x.node_id), json!(lat + sum));
+                }
+            }
+        }
         summaries.insert(
             format!("t{}", r.tunnel_id),
             json!({
@@ -1146,7 +1529,7 @@ pub fn build_ls_state(
                 "source": null,
                 "success": null,
                 "segmentSum": segment_sum,
-                "estimates": {},
+                "estimates": estimates,
                 "upload": null,
                 "faults": faults,
                 "measured": measured,
@@ -1195,7 +1578,16 @@ pub fn build_ls_state(
             .routes
             .iter()
             .find(|r| format!("t{}", r.tunnel_id) == scope);
-        trends.insert(scope, json!(ls_trend(samples_1h, route, now)));
+        let entry_id = route.and_then(|r| {
+            r.link_keys
+                .first()
+                .and_then(|k| topo.links.iter().find(|l| &l.key == k))
+                .map(|l| l.from_node_id)
+        });
+        trends.insert(
+            scope,
+            json!(ls_trend(samples_1h, ref_samples_1h, route, entry_id, now)),
+        );
     }
 
     json!({
@@ -1211,6 +1603,113 @@ pub fn build_ls_state(
         "signedIn": true,
         "trends": trends,
     })
+}
+
+/// Reference samples from node_latency_history since `start_ms`,
+/// keyed by series id; only (node, point) pairs in `wanted` (empty
+/// wanted = all pairs, used by history lookups).
+fn load_reference_samples(
+    conn: &Connection,
+    start_ms: i64,
+    wanted: &std::collections::HashSet<(i64, String)>,
+) -> Vec<Sample> {
+    conn.prepare(
+        "SELECT node_id, point_name, latency_ms, loss_pct, ok, checked_at
+         FROM node_latency_history WHERE checked_at >= ?1 ORDER BY checked_at ASC",
+    )
+    .ok()
+    .and_then(|mut stmt| {
+        stmt.query_map(params![start_ms], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i64>(4)? != 0,
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .ok()
+        .map(|it| {
+            it.flatten()
+                .filter(|(node_id, name, ..)| {
+                    wanted.is_empty() || wanted.contains(&(*node_id, name.clone()))
+                })
+                .map(|(node_id, name, lat, loss, ok, ts)| Sample {
+                    link_key: reference_series_id(&name, node_id),
+                    latency_ms: lat,
+                    loss_pct: loss,
+                    success: ok,
+                    ts,
+                })
+                .collect()
+        })
+    })
+    .unwrap_or_default()
+}
+
+/// Configured fixed-ingress references for the entry nodes, with
+/// latest reading + 24h baseline from node_latency_history. Empty
+/// when the admin configured no latency test points (the default
+/// Cloudflare/Google pool is not shown as a 固定入口).
+fn load_references(
+    state: &AppState,
+    conn: &Connection,
+    topo: &Topology,
+    now: i64,
+) -> (Vec<LsReference>, Vec<Sample>) {
+    let mut wanted: Vec<(i64, String)> = Vec::new();
+    for node_id in entry_node_ids(topo) {
+        if let Some(targets) = crate::routes::monitor::configured_latency_targets(state, node_id)
+        {
+            for t in targets {
+                let name = t
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !name.is_empty() && !wanted.contains(&(node_id, name.clone())) {
+                    wanted.push((node_id, name));
+                }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let wanted_set: std::collections::HashSet<(i64, String)> = wanted.iter().cloned().collect();
+    let samples_24h = load_reference_samples(conn, now - 86_400_000, &wanted_set);
+    let mut latest: HashMap<String, (f64, f64, bool, i64)> = HashMap::new();
+    let mut baseline_samples: HashMap<String, Vec<f64>> = HashMap::new();
+    for s in &samples_24h {
+        if s.success {
+            baseline_samples
+                .entry(s.link_key.clone())
+                .or_default()
+                .push(s.latency_ms);
+        }
+        latest.insert(s.link_key.clone(), (s.latency_ms, s.loss_pct, s.success, s.ts));
+    }
+    let references = wanted
+        .into_iter()
+        .map(|(node_id, name)| {
+            let series = reference_series_id(&name, node_id);
+            LsReference {
+                baseline: baseline_samples
+                    .get(&series)
+                    .and_then(|v| baseline_median(v.clone())),
+                latest: latest.get(&series).copied(),
+                name,
+                node_id,
+            }
+        })
+        .collect();
+    let samples_1h = samples_24h
+        .into_iter()
+        .filter(|s| s.ts >= now - 3_600_000 - 90_000)
+        .collect();
+    (references, samples_1h)
 }
 
 pub async fn ls_state(
@@ -1245,6 +1744,28 @@ pub async fn ls_state(
         .into_iter()
         .filter(|s| s.ts >= now - 3_600_000 - 90_000)
         .collect();
+    let (references, ref_samples_1h) = load_references(&state, &conn, &topo, now);
+    // Live host extras (cores/totals/boot) from agent SystemInfo;
+    // absent for offline nodes, whose host config still shows the
+    // persisted os/arch/cpu/nic/version.
+    let gib = |bytes: u64| (bytes as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
+    let mut hosts: HashMap<i64, Value> = HashMap::new();
+    for n in &topo.nodes {
+        if let Some(info) = state.live_store.get(n.id).await {
+            hosts.insert(
+                n.id,
+                json!({
+                    "cores": if info.cpu_cores > 0 { json!(info.cpu_cores) } else { Value::Null },
+                    "memoryGiB": if info.mem_total > 0 { json!(gib(info.mem_total)) } else { Value::Null },
+                    "diskGiB": if info.disk_total > 0 { json!(gib(info.disk_total)) } else { Value::Null },
+                    "ramUsed": if info.mem_total > 0 { json!(gib(info.mem_used)) } else { Value::Null },
+                    "diskUsed": if info.disk_total > 0 { json!(gib(info.disk_used)) } else { Value::Null },
+                    "boot": if info.uptime > 0 { json!(now - info.uptime as i64 * 1000) } else { Value::Null },
+                    "agentVersion": info.agent_version,
+                }),
+            );
+        }
+    }
     (
         StatusCode::OK,
         Json(build_ls_state(
@@ -1253,7 +1774,10 @@ pub async fn ls_state(
             &baselines,
             &readings,
             &metric_last,
+            &hosts,
+            &references,
             &samples_1h,
+            &ref_samples_1h,
             now,
             q.trend.as_deref(),
             last_link_sample_round(),
@@ -1262,7 +1786,8 @@ pub async fn ls_state(
 }
 
 /// Samples for an ls history kind/id. Route/summary aggregate the
-/// tunnel's link keys; host/peer/reference have no link samples.
+/// tunnel's link keys; reference reads node_latency_history;
+/// host/peer have no link samples.
 fn ls_history_samples(
     conn: &Connection,
     topo: &Topology,
@@ -1271,6 +1796,19 @@ fn ls_history_samples(
     start: i64,
     end: i64,
 ) -> Vec<Sample> {
+    // Reference history lives in node_latency_history; id is the
+    // series id (== referenceId == ls link id).
+    if kind == "reference" {
+        let Some((name, node_id)) = parse_reference_series_id(id) else {
+            return Vec::new();
+        };
+        let wanted: std::collections::HashSet<(i64, String)> =
+            [(node_id, name)].into_iter().collect();
+        return load_reference_samples(conn, start, &wanted)
+            .into_iter()
+            .filter(|s| s.ts <= end)
+            .collect();
+    }
     let keys: Vec<String> = match kind {
         "link" => vec![id.to_string()],
         "route" | "summary" => {
@@ -1387,7 +1925,11 @@ pub async fn ls_history(
         };
         let _ = count;
         let baseline = {
-            let day = load_samples_since(&conn, end - 86_400_000);
+            let day = if kind == "reference" {
+                ls_history_samples(&conn, &topo, kind, id, end - 86_400_000, end)
+            } else {
+                load_samples_since(&conn, end - 86_400_000)
+            };
             let keys: std::collections::HashSet<&str> =
                 samples.iter().map(|s| s.link_key.as_str()).collect();
             let lats: Vec<f64> = day
@@ -1492,7 +2034,20 @@ pub async fn ls_history(
     // samples / trend / default: bare points list [{t, v, at?}].
     if resolution == "trend" && kind == "summary" {
         let route = topo.routes.iter().find(|r| format!("t{}", r.tunnel_id) == id);
-        return (StatusCode::OK, Json(json!(ls_trend(&samples, route, end))));
+        let entry_id = route.and_then(|r| {
+            r.link_keys
+                .first()
+                .and_then(|k| topo.links.iter().find(|l| &l.key == k))
+                .map(|l| l.from_node_id)
+        });
+        // Only currently-configured test points, like ls state.
+        let (_, ref_samples) = load_references(&state, &conn, &topo, end);
+        let ref_samples: Vec<Sample> =
+            ref_samples.into_iter().filter(|s| s.ts <= end).collect();
+        return (
+            StatusCode::OK,
+            Json(json!(ls_trend(&samples, &ref_samples, route, entry_id, end))),
+        );
     }
     if resolution == "samples" {
         let mut points = vec![json!({ "t": start, "v": null })];
@@ -1579,7 +2134,7 @@ pub async fn ls_versions(
                         if names.last() != Some(&from) {
                             names.push(from);
                         }
-                        names.push(l.to_label.clone());
+                        names.push(external_display_name(l).to_string());
                     }
                 }
                 let entry = r
@@ -1608,7 +2163,7 @@ pub async fn ls_versions(
                     "entry": null,
                     "mode": "TCP",
                     "testMode": null,
-                    "label": format!("{} → {}", node_name(l.from_node_id), l.to_label),
+                    "label": format!("{} → {}", node_name(l.from_node_id), external_display_name(l)),
                 })]
             })
             .unwrap_or_default(),
@@ -1680,12 +2235,16 @@ mod tests {
     fn ls_state_shape() {
         let topo = Topology {
             nodes: vec![
-                TopoNode { id: 1, name: "entry".into(), region: "广州".into(), country_code: String::new(), online: true },
-                TopoNode { id: 2, name: "relay".into(), region: "香港".into(), country_code: "HK".into(), online: false },
+                TopoNode { id: 1, name: "entry".into(), region: "广州".into(), country_code: String::new(), online: true,
+                    host_os: "Debian 13".into(), host_kernel: "6.12.0".into(), host_arch: "x86_64".into(),
+                    host_cpu_name: "AMD EPYC".into(), interface_name: "eth0".into(), version: "4.0.1".into() },
+                TopoNode { id: 2, name: "relay".into(), region: "香港".into(), country_code: "HK".into(), online: false,
+                    host_os: String::new(), host_kernel: String::new(), host_arch: String::new(),
+                    host_cpu_name: String::new(), interface_name: String::new(), version: String::new() },
             ],
             links: vec![
-                TopoLink { key: "t1:0".into(), tunnel_id: 1, from_node_id: 1, to_node_id: Some(2), to_label: "relay".into(), target_host: "1.2.3.4".into(), target_port: 443 },
-                TopoLink { key: "t1:f9".into(), tunnel_id: 1, from_node_id: 2, to_node_id: None, to_label: "5.6.7.8:52021".into(), target_host: "5.6.7.8".into(), target_port: 52021 },
+                TopoLink { key: "t1:0".into(), tunnel_id: 1, from_node_id: 1, to_node_id: Some(2), to_label: "relay".into(), forward_name: String::new(), target_host: "1.2.3.4".into(), target_port: 443 },
+                TopoLink { key: "t1:f9".into(), tunnel_id: 1, from_node_id: 2, to_node_id: None, to_label: "5.6.7.8:52021".into(), forward_name: "香港落地".into(), target_host: "5.6.7.8".into(), target_port: 52021 },
             ],
             routes: vec![TopoRoute {
                 tunnel_id: 1,
@@ -1700,12 +2259,28 @@ mod tests {
         let baselines = HashMap::new();
         let readings = HashMap::new();
         let metric_last: HashMap<i64, i64> = [(1, 1500)].into_iter().collect();
+        let hosts: HashMap<i64, Value> = [(
+            1,
+            json!({ "cores": 2, "memoryGiB": 7.8, "diskGiB": 79.0,
+                    "ramUsed": 1.5, "diskUsed": 9.0, "boot": 100, "agentVersion": "4.0.1" }),
+        )]
+        .into_iter()
+        .collect();
+        let references = vec![LsReference {
+            name: "广东电信".into(),
+            node_id: 1,
+            latest: Some((12.0, 0.0, true, 1900)),
+            baseline: None,
+        }];
         let state = build_ls_state(
             &topo,
             &latest,
             &baselines,
             &readings,
             &metric_last,
+            &hosts,
+            &references,
+            &[],
             &[],
             2000,
             Some("all"),
@@ -1714,9 +2289,9 @@ mod tests {
         assert_eq!(state["accessRole"], "admin");
         assert_eq!(state["signedIn"], true);
         assert_eq!(state["revision"], 1);
-        assert_eq!(state["nodes"].as_array().unwrap().len(), 3); // + ext pseudo node
+        assert_eq!(state["nodes"].as_array().unwrap().len(), 4); // + ext + reference pseudo nodes
         assert_eq!(state["nodes"][0]["id"], "n1");
-        assert_eq!(state["nodes"][0]["col"], 0);
+        assert_eq!(state["nodes"][0]["col"], 1); // shifted by reference col
         assert_eq!(state["nodes"][1]["state"], "offline");
         // Place-name region keeps its text but still carries the flag code.
         assert_eq!(state["nodes"][0]["countryCode"], "");
@@ -1724,12 +2299,44 @@ mod tests {
         assert_eq!(state["nodes"][1]["countryCode"], "HK");
         assert_eq!(state["nodes"][2]["countryCode"], "");
         assert_eq!(state["nodes"][2]["kind"], "peer");
-        assert_eq!(state["nodes"][2]["col"], 2);
-        assert_eq!(state["links"][0]["from"], "n1");
-        assert_eq!(state["links"][0]["to"], "n2");
-        assert_eq!(state["links"][0]["reading"]["latency"], 20.0);
-        assert_eq!(state["links"][0]["state"], "normal");
-        assert_eq!(state["links"][1]["to"], "ext-t1:f9");
+        assert_eq!(state["nodes"][2]["col"], 3);
+        // Reference link first, then segments.
+        assert_eq!(state["links"][0]["id"], "ref-广东电信-n1");
+        assert_eq!(state["links"][0]["referenceId"], "ref-广东电信-n1");
+        assert_eq!(state["links"][0]["from"], "ref-广东电信");
+        assert_eq!(state["links"][0]["to"], "n1");
+        assert_eq!(state["links"][0]["observer"], "n1");
+        assert_eq!(state["links"][0]["reading"]["latency"], 12.0);
+        assert_eq!(state["links"][1]["from"], "n1");
+        assert_eq!(state["links"][1]["to"], "n2");
+        assert_eq!(state["links"][1]["reading"]["latency"], 20.0);
+        assert_eq!(state["links"][1]["state"], "normal");
+        assert_eq!(state["links"][2]["to"], "ext-t1:f9");
+        // Named landing: forward name is the title, address subtitle.
+        assert_eq!(state["nodes"][2]["name"], "香港落地");
+        assert_eq!(state["nodes"][2]["place"], "5.6.7.8:52021");
+        // Reference pseudo node + entry references[] + estimates.
+        assert_eq!(state["nodes"][3]["kind"], "reference");
+        assert_eq!(state["nodes"][3]["col"], 0);
+        assert_eq!(state["nodes"][3]["countryCode"], "CN");
+        assert_eq!(state["nodes"][3]["provider"], "电信");
+        assert_eq!(state["nodes"][0]["references"][0]["region"], "广东");
+        assert_eq!(state["nodes"][0]["references"][0]["provider"], "电信");
+        assert_eq!(state["routes"][0]["paths"][0][0], "ref-广东电信-n1");
+        assert_eq!(state["routes"][0]["links"][0], "ref-广东电信-n1");
+        assert_eq!(state["summaries"]["t1"]["estimates"]["ref-广东电信-n1"], 62.0);
+        assert_eq!(state["summaries"]["t1"]["segments"], 2);
+        // Host config filled from node fields + live extras.
+        assert_eq!(state["nodes"][0]["host"]["os"], "Debian 13 6.12.0");
+        assert_eq!(state["nodes"][0]["host"]["processor"], "AMD EPYC");
+        assert_eq!(state["nodes"][0]["host"]["cores"], 2);
+        assert_eq!(state["nodes"][0]["host"]["arch"], "x86_64");
+        assert_eq!(state["nodes"][0]["host"]["nic"], "eth0");
+        assert_eq!(state["nodes"][0]["host"]["version"], "4.0.1");
+        assert_eq!(state["nodes"][0]["host"]["memoryGiB"], 7.8);
+        assert_eq!(state["nodes"][0]["host"]["boot"], 100);
+        assert_eq!(state["nodes"][0]["reading"]["ramUsed"], 1.5);
+        assert!(state["nodes"][1]["host"]["os"].is_null());
         assert_eq!(state["routes"][0]["id"], "t1");
         assert_eq!(state["routes"][0]["entry"], "n1");
         assert_eq!(state["summaries"]["t1"]["segmentSum"], 50.0);
@@ -1765,6 +2372,25 @@ mod tests {
         // Round recording is monotonic and starts unset-or-set.
         record_link_sample_round(123_456);
         assert!(last_link_sample_round().is_some_and(|ts| ts >= 123_456));
+    }
+
+    #[test]
+    fn reference_name_helpers() {
+        assert_eq!(split_reference_name("广东电信"), ("广东".into(), "电信".into()));
+        assert_eq!(split_reference_name("上海联通"), ("上海".into(), "联通".into()));
+        assert_eq!(split_reference_name("Cloudflare"), ("Cloudflare".into(), String::new()));
+        assert_eq!(reference_country_code("广东电信"), "CN");
+        assert_eq!(reference_country_code("北京移动"), "CN");
+        assert_eq!(reference_country_code("Cloudflare"), "");
+        assert_eq!(
+            parse_reference_series_id("ref-广东电信-n12"),
+            Some(("广东电信".into(), 12))
+        );
+        assert_eq!(
+            parse_reference_series_id(&reference_series_id("a-nb", 3)),
+            Some(("a-nb".into(), 3))
+        );
+        assert_eq!(parse_reference_series_id("t1:0"), None);
     }
 
     #[test]

@@ -622,7 +622,7 @@ pub async fn node_latency_probe(State(state): State<AppState>, Json(req): Json<V
     ok(snapshot)
 }
 
-async fn probe_single_node_latency(state: &AppState, node_id: i64) -> Value {
+pub(crate) async fn probe_single_node_latency(state: &AppState, node_id: i64) -> Value {
     let targets = load_latency_targets(state, node_id);
     let mut points = Vec::new();
     let now = Utc::now().timestamp_millis();
@@ -679,18 +679,30 @@ async fn probe_single_node_latency(state: &AppState, node_id: i64) -> Value {
     snapshot
 }
 
-fn load_latency_targets(state: &AppState, node_id: i64) -> Vec<Value> {
-    let default_pool = vec![
+fn default_latency_pool() -> Vec<Value> {
+    vec![
         json!({"name": "Cloudflare", "host": "1.1.1.1", "port": 443, "pinned": true}),
         json!({"name": "Google DNS", "host": "8.8.8.8", "port": 53, "pinned": true}),
-    ];
+    ]
+}
+
+fn load_latency_targets(state: &AppState, node_id: i64) -> Vec<Value> {
+    configured_latency_targets(state, node_id).unwrap_or_else(default_latency_pool)
+}
+
+/// Latency test points the admin actually configured (global pool
+/// and/or per-node selection); `None` when nothing is configured, so
+/// callers (topology fixed ingress) don't surface the default
+/// Cloudflare/Google pool as if it were a chosen 固定入口.
+pub(crate) fn configured_latency_targets(state: &AppState, node_id: i64) -> Option<Vec<Value>> {
+    let default_pool = default_latency_pool();
     let Ok(conn) = state.db.get() else {
-        return default_pool;
+        return None;
     };
-    let global_pool: Vec<Value> = get_config_value(&conn, "latency_targets")
+    let global_configured: Option<Vec<Value>> = get_config_value(&conn, "latency_targets")
         .and_then(|g| serde_json::from_str::<Vec<Value>>(&g).ok())
-        .filter(|arr| !arr.is_empty())
-        .unwrap_or(default_pool);
+        .filter(|arr| !arr.is_empty());
+    let global_pool: Vec<Value> = global_configured.clone().unwrap_or(default_pool);
 
     let node_targets: String = conn
         .query_row("SELECT latency_targets FROM node WHERE id = ?1", params![node_id], |r| r.get(0))
@@ -711,14 +723,15 @@ fn load_latency_targets(state: &AppState, node_id: i64) -> Vec<Value> {
                         }
                     }
                 }
-                return resolved;
+                return Some(resolved);
             }
         }
     }
-    global_pool
-        .into_iter()
-        .filter(|g| g.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
-        .collect()
+    global_configured.map(|pool| {
+        pool.into_iter()
+            .filter(|g| g.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+            .collect()
+    })
 }
 
 pub async fn node_latency_targets(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
