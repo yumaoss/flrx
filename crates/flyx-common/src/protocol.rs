@@ -454,6 +454,9 @@ pub struct ServiceCheckRequest {
 pub struct AgentUpgradeRequest {
     #[serde(default)]
     pub version: String,
+    /// Explicit admin confirmation for installing an older release.
+    #[serde(default, rename = "allowDowngrade")]
+    pub allow_downgrade: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

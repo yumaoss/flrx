@@ -6,6 +6,7 @@ pub mod failover;
 pub mod gist_backup;
 pub mod jobs;
 pub mod kernel;
+pub mod master_key;
 pub mod middleware;
 pub mod nft_sync;
 pub mod notify;
@@ -30,6 +31,9 @@ pub fn build_app_with_pool(
     if let Ok(conn) = state.db.get() {
         let _ = conn.execute("UPDATE node SET status = 0 WHERE status != 0", []);
     }
+    // Re-encrypt legacy JWT-derived credential ciphertexts under the
+    // master key (no-op once everything is enc2:).
+    master_key::migrate_stored_secrets(&state);
     jobs::register_ws_hooks(state.clone());
     jobs::spawn_background_jobs(state.clone(), shutdown_rx);
     let router = routes::build_router(state.clone());

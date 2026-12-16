@@ -486,6 +486,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         let monitor_sem = Arc::new(Semaphore::new(1));
         let remote_sem = Arc::new(Semaphore::new(1));
         let region_sem = Arc::new(Semaphore::new(1));
+        let failover_sem = Arc::new(Semaphore::new(1));
         let region_state: Arc<Mutex<RegionDetectState>> =
             Arc::new(Mutex::new(RegionDetectState::default()));
         let monitor_last_checked: Arc<Mutex<HashMap<i64, i64>>> =
@@ -585,10 +586,13 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                 }
                 _ = tick_30s.tick() => {
                     // Entry DNS failover checks (per-tunnel interval
-                    // respected inside); spawned, self-contained.
-                    {
+                    // respected inside). Single-flight: a slow round
+                    // (serial probes + CF calls) skips later ticks
+                    // instead of overlapping them.
+                    if let Ok(permit) = failover_sem.clone().try_acquire_owned() {
                         let st = state.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             crate::failover::evaluate_failovers(&st).await;
                         });
                     }

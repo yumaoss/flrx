@@ -1428,6 +1428,35 @@ fn normalize_release_version(raw: &str) -> Option<String> {
     }
 }
 
+/// True when `target` is older than `current` (semver-ish;
+/// prerelease < release of the same core). Unparseable current
+/// version returns false (unknown, cannot prove downgrade).
+fn is_version_downgrade(target: &str, current: &str) -> bool {
+    fn key(v: &str) -> Option<((u64, u64, u64), Option<String>)> {
+        let v = normalize_release_version(v)?;
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c.to_string(), Some(p.to_string())),
+            None => (v, None),
+        };
+        let mut nums = [0u64; 3];
+        for (i, part) in core.split('.').enumerate() {
+            nums[i] = part.parse().ok()?;
+        }
+        Some(((nums[0], nums[1], nums[2]), pre))
+    }
+    let (Some((t_core, t_pre)), Some((c_core, c_pre))) = (key(target), key(current)) else {
+        return false;
+    };
+    if t_core != c_core {
+        return t_core < c_core;
+    }
+    match (t_pre, c_pre) {
+        (Some(_), None) => true,
+        (Some(t), Some(c)) => t < c,
+        _ => false,
+    }
+}
+
 fn parse_github_releases(body: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     let Some(items) = body.as_array() else {
@@ -1575,21 +1604,29 @@ async fn upgrade_one_node(
     auth: &AuthUser,
     id: i64,
     version: &str,
+    allow_downgrade: bool,
 ) -> Value {
-    let exists = state
-        .db
-        .get()
-        .ok()
-        .and_then(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM node WHERE id = ?1", params![id], |r| {
-                r.get::<_, i64>(0)
-            })
-            .ok()
+    let current_version: Option<Option<String>> = state.db.get().ok().and_then(|conn| {
+        conn.query_row("SELECT version FROM node WHERE id = ?1", params![id], |r| {
+            r.get::<_, Option<String>>(0)
         })
-        .unwrap_or(0)
-        > 0;
-    if !exists {
+        .ok()
+    });
+    let Some(current_version) = current_version else {
         return json!({ "id": id, "success": false, "message": "服务器不存在" });
+    };
+    // Downgrade needs explicit confirmation; old releases may
+    // reintroduce fixed vulnerabilities.
+    if let Some(current) = current_version.as_deref().filter(|v| !v.trim().is_empty()) {
+        if is_version_downgrade(version, current) && !allow_downgrade {
+            return json!({
+                "id": id, "success": false, "version": version,
+                "downgrade": true, "currentVersion": current,
+                "message": format!(
+                    "目标版本 v{version} 低于节点当前版本 v{current}，降级需显式确认（allowDowngrade=true）"
+                ),
+            });
+        }
     }
     if !state.ws.is_node_online(id).await {
         return json!({ "id": id, "success": false, "message": "服务器离线，无法升级" });
@@ -1598,7 +1635,7 @@ async fn upgrade_one_node(
         state,
         auth,
         "node.upgrade_requested",
-        format!("node_id={id} version={version}"),
+        format!("node_id={id} version={version} allow_downgrade={allow_downgrade}"),
     );
     broadcast_upgrade_progress(state, id, "downloading", 10, "正在下载并校验新版 agent").await;
     let res = state
@@ -1606,7 +1643,7 @@ async fn upgrade_one_node(
         .send_command(
             id,
             "AgentUpgrade",
-            json!({ "version": version }),
+            json!({ "version": version, "allowDowngrade": allow_downgrade }),
             Duration::from_secs(300),
         )
         .await;
@@ -1662,9 +1699,23 @@ pub async fn node_upgrade(
         Ok(v) => v,
         Err(e) => return err_msg(e),
     };
-    let result = upgrade_one_node(&state, &auth, id, &version).await;
+    let allow_downgrade = bool_field(&req, &["allowDowngrade", "confirmDowngrade"], false);
+    let result = upgrade_one_node(&state, &auth, id, &version, allow_downgrade).await;
     if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
         ok(result)
+    } else if result.get("downgrade").and_then(|v| v.as_bool()).unwrap_or(false) {
+        // Keep the structured payload so the UI can ask for explicit
+        // downgrade confirmation and resend with allowDowngrade=true.
+        Json(flyx_common::api::ApiResponse {
+            code: -1,
+            msg: result
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("降级需显式确认")
+                .to_string(),
+            ts: Utc::now().timestamp_millis(),
+            data: Some(result),
+        })
     } else {
         err_msg(
             result
@@ -1701,9 +1752,10 @@ pub async fn node_batch_upgrade(
     };
     // Sequential dispatch: each node downloads/restarts independently
     // and reports its own result.
+    let allow_downgrade = bool_field(&req, &["allowDowngrade", "confirmDowngrade"], false);
     let mut results = Vec::new();
     for id in &ids {
-        results.push(upgrade_one_node(&state, &auth, *id, &version).await);
+        results.push(upgrade_one_node(&state, &auth, *id, &version, allow_downgrade).await);
     }
     let success_count = results
         .iter()
@@ -1775,5 +1827,14 @@ mod upgrade_tests {
         assert_eq!(items[0]["channel"], "stable");
         assert_eq!(items[1]["channel"], "dev");
         assert_eq!(items[1]["name"], "v4.2.0-beta.1");
+    }
+    #[test]
+    fn downgrade_detection() {
+        assert!(is_version_downgrade("4.0.0", "4.1.0"));
+        assert!(is_version_downgrade("4.1.0-rc.1", "4.1.0"));
+        assert!(!is_version_downgrade("4.1.0", "4.1.0"));
+        assert!(!is_version_downgrade("4.2.0", "v4.1.0"));
+        assert!(!is_version_downgrade("4.0.0", ""));
+        assert!(!is_version_downgrade("4.0.0", "unknown"));
     }
 }

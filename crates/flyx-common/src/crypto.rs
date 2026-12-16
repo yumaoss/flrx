@@ -120,6 +120,13 @@ impl AesCrypto {
         Ok(Self { key })
     }
 
+    /// Direct key constructor for callers that already derived a
+    /// 32-byte key with a proper KDF (e.g. HKDF domain separation in
+    /// the panel master-key module).
+    pub fn from_key(key: [u8; 32]) -> Self {
+        Self { key }
+    }
+
     pub fn new_ws_v2(secret: &str) -> Result<Self> {
         if secret.is_empty() {
             bail!("secret is empty");

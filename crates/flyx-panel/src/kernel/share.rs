@@ -31,6 +31,28 @@ pub fn derive_ss2022_user_psk(inbound_id: i64, client_password: &str, key_len: u
     general_purpose::STANDARD.encode(&digest[..key_len.min(digest.len())])
 }
 
+/// True for nodes imported from a remote subscription source
+/// (`_sourceId > 0`, set by collect). Per-subscription credential
+/// overrides must never be applied to them: the client would present
+/// this subscription's uuid/password/username to the upstream
+/// operator (leaking a credential that is valid on our own nodes)
+/// and authentication there would fail anyway. Nodes without the
+/// metadata (admin preview, tests) are own nodes.
+pub(crate) fn node_is_remote(node: &ShareNode) -> bool {
+    node.extra.get("_sourceId").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+}
+
+/// UUID a client should present: per-subscription override for own
+/// nodes only, otherwise the node's own stored uuid.
+pub(crate) fn effective_uuid<'a>(node: &'a ShareNode, uuid_override: Option<&'a str>) -> &'a str {
+    if !node_is_remote(node) {
+        if let Some(u) = uuid_override.filter(|s| !s.is_empty()) {
+            return u;
+        }
+    }
+    node.settings.get("uuid").and_then(|v| v.as_str()).unwrap_or("")
+}
+
 /// Password a client should present for this node.
 ///
 /// Multi-user protocols use the per-subscription password. Single-credential
@@ -45,7 +67,11 @@ pub fn effective_client_password(node: &ShareNode, pwd_override: Option<&str>) -
         .get("password")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let client_pwd = pwd_override.filter(|s| !s.is_empty());
+    let client_pwd = if node_is_remote(node) {
+        None
+    } else {
+        pwd_override.filter(|s| !s.is_empty())
+    };
     match node.protocol.as_str() {
         "snell" | "wireguard" => inbound_pwd.to_string(),
         "shadowsocks" => {
@@ -217,8 +243,10 @@ pub(crate) fn node_alter_id(node: &ShareNode) -> i64 {
 /// wins (native inbounds authenticate the client label), then the
 /// username an imported node carried, then the native admin label.
 pub(crate) fn node_username(node: &ShareNode, username_override: Option<&str>) -> String {
-    if let Some(u) = username_override.filter(|u| !u.is_empty()) {
-        return u.to_string();
+    if !node_is_remote(node) {
+        if let Some(u) = username_override.filter(|u| !u.is_empty()) {
+            return u.to_string();
+        }
     }
     value_str(&node.settings, &["username", "user"])
         .unwrap_or("admin")
@@ -341,10 +369,7 @@ pub fn build_share_uri(
     username_override: Option<&str>,
 ) -> String {
     let name_enc = urlencoding::encode(&node.name);
-    let uuid = uuid_override
-        .filter(|s| !s.is_empty())
-        .or_else(|| node.settings.get("uuid").and_then(|v| v.as_str()))
-        .unwrap_or("");
+    let uuid = effective_uuid(node, uuid_override);
     let password_owned = effective_client_password(node, pwd_override);
     let password = password_owned.as_str();
     let host = format_host(&node.server);

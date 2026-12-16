@@ -7,7 +7,8 @@ use crate::kernel::subscription::{
     collect_subscription_nodes_ex, detect_client_format, node_meta_i64, node_meta_str,
     node_order_key, parse_id_list, qure_icon, region_display, render_subscription_body,
     render_subscription_body_pipeline, summarize_template, template_catalog_json,
-    template_service_groups, SubInfo, TEMPLATE_CATEGORIES,
+    template_service_groups, validate_subscription_options, SubInfo, MAX_ID_LIST,
+    TEMPLATE_CATEGORIES,
 };
 
 fn preview_items(nodes: &[crate::kernel::share::ShareNode]) -> Vec<Value> {
@@ -213,6 +214,14 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
         .get("options")
         .map(|v| v.to_string())
         .unwrap_or_else(|| "{}".into());
+    if let Err(e) = validate_subscription_options(&options) {
+        return err_msg(e.as_str());
+    }
+    for key in ["groupIds", "inboundIds", "sourceIds"] {
+        if req.get(key).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0) > MAX_ID_LIST {
+            return err_msg("节点选择数量过多");
+        }
+    }
 
     let saved_id = if id > 0 {
         let _ = conn.execute(
@@ -851,6 +860,14 @@ pub async fn node_group_save(State(state): State<AppState>, Json(req): Json<Valu
     let ibs = join_id_vec(req.get("inboundIds"));
     let srcs = join_id_vec(req.get("sourceIds"));
     let opts = req.get("options").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+    if let Err(e) = validate_subscription_options(&opts) {
+        return err_msg(e.as_str());
+    }
+    for key in ["inboundIds", "sourceIds"] {
+        if req.get(key).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0) > MAX_ID_LIST {
+            return err_msg("节点选择数量过多");
+        }
+    }
 
     let saved_id = if id > 0 {
         let _ = conn.execute(
@@ -1665,15 +1682,17 @@ pub async fn icon_library_delete(State(state): State<AppState>, Json(req): Json<
 }
 
 fn join_id_vec(val: Option<&Value>) -> String {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_i64())
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default()
+    let mut seen = HashSet::new();
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(arr) = val.and_then(|v| v.as_array()) {
+        for id in arr.iter().filter_map(|x| x.as_i64()).filter(|id| *id > 0) {
+            if seen.insert(id) {
+                ids.push(id.to_string());
+                if ids.len() >= MAX_ID_LIST { break; }
+            }
+        }
+    }
+    ids.join(",")
 }
 
 fn load_subscription_item(conn: &rusqlite::Connection, sub_id: i64) -> Option<Value> {

@@ -1185,6 +1185,7 @@ pub async fn tunnel_entry_failover_get(
 
 pub async fn tunnel_entry_failover_save(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
     Json(req): Json<Value>,
 ) -> ApiResult {
     let tunnel_id = i64_field(&req, &["tunnelId"], 0);
@@ -1196,6 +1197,14 @@ pub async fn tunnel_entry_failover_save(
         let _ = conn.execute(
             "DELETE FROM tunnel_entry_failover WHERE tunnel_id = ?1",
             params![tunnel_id],
+        );
+        crate::db::record_audit(
+            &conn,
+            auth.user_id,
+            &auth.username,
+            "tunnel.failover_delete",
+            "",
+            &format!("tunnel_id={tunnel_id}"),
         );
         return ok_empty();
     }
@@ -1217,6 +1226,22 @@ pub async fn tunnel_entry_failover_save(
     }
     if !(1..=65535).contains(&port) {
         return err_msg("TCP 探测端口无效");
+    }
+    // One domain, one owner: two tunnels fighting over the same DNS
+    // record would flip it back and forth and delete each other's
+    // records.
+    let domain_owner: Option<i64> = conn
+        .query_row(
+            "SELECT tunnel_id FROM tunnel_entry_failover
+             WHERE domain = ?1 AND tunnel_id <> ?2",
+            params![domain, tunnel_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(owner) = domain_owner {
+        return err_msg(format!(
+            "域名 {domain} 已被隧道 #{owner} 的入口故障转移占用，不能重复使用"
+        ));
     }
     let existing = crate::failover::load_config(&conn, tunnel_id);
     // Empty token keeps the saved one (never overwritten with blank).
@@ -1253,8 +1278,14 @@ pub async fn tunnel_entry_failover_save(
         ),
         _ => (String::new(), 0, String::new(), 0),
     };
+    // Keep a previously resolved zone only for the same domain; a
+    // domain change with no explicit zone must re-resolve, never
+    // write into the old domain's zone.
     let zone_id = if zone_id.is_empty() {
-        existing.map(|c| c.zone_id).unwrap_or_default()
+        match &existing {
+            Some(cfg) if cfg.domain == domain => cfg.zone_id.clone(),
+            _ => String::new(),
+        }
     } else {
         zone_id
     };
@@ -1272,6 +1303,14 @@ pub async fn tunnel_entry_failover_save(
     ) {
         return err_code(-2, e.to_string());
     }
+    crate::db::record_audit(
+        &conn,
+        auth.user_id,
+        &auth.username,
+        "tunnel.failover_save",
+        "",
+        &format!("tunnel_id={tunnel_id} domain={domain}"),
+    );
     ok_empty()
 }
 

@@ -223,10 +223,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/monitor/services/run", post(monitor::monitor_service_run))
         .route("/api/v1/monitor/services/{*tail}", get(monitor::monitor_service_results))
         // Public Status Page & Themes
-        .route("/api/v1/public/status", get(status::public_status))
-        .route("/api/v1/public/status/history", get(status::public_status_history))
-        .route("/api/v1/public/status/ping-history", get(status::public_status_ping_history))
-        .route("/api/v1/public/status/theme-config", get(status::public_status_theme_config))
+        .route("/api/v1/public/status", get(status::public_status).options(status::public_status_options))
+        .route("/api/v1/public/status/history", get(status::public_status_history).options(status::public_status_options))
+        .route("/api/v1/public/status/ping-history", get(status::public_status_ping_history).options(status::public_status_options))
+        .route("/api/v1/public/status/theme-config", get(status::public_status_theme_config).options(status::public_status_options))
         .route("/api/v1/status-theme/list", post(status::status_theme_list))
         .route("/api/v1/status-theme/select", post(status::status_theme_select))
         .route("/api/v1/status-theme/delete", post(status::status_theme_delete))
@@ -284,9 +284,16 @@ async fn security_headers_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let is_api = req.uri().path().starts_with("/api/");
+    let path = req.uri().path().to_string();
+    let is_api = path.starts_with("/api/");
     // The embedded linkscope topology page is framed by the panel itself.
-    let is_linkscope = req.uri().path().starts_with("/linkscope/");
+    let is_linkscope = path.starts_with("/linkscope/");
+    // Status themes (builtin included) run in a sandboxed opaque
+    // origin so theme scripts can never act with the admin's session;
+    // see STATUS_THEME_CSP. The public status data APIs they read get
+    // credential-free CORS, since an opaque origin is cross-origin.
+    let is_status_theme = status::is_status_theme_path(&path);
+    let is_public_status_api = status::is_public_status_api_path(&path);
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -301,7 +308,9 @@ async fn security_headers_middleware(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    let csp = if is_linkscope {
+    let csp = if is_status_theme {
+        status::STATUS_THEME_CSP.to_string()
+    } else if is_linkscope {
         state.csp.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
     } else {
         state.csp.clone()
@@ -312,6 +321,33 @@ async fn security_headers_middleware(
             HeaderValue::from_static("frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
         }),
     );
+    if is_status_theme || is_public_status_api {
+        // Readable from the sandboxed theme's opaque origin: its
+        // module scripts/styles/fonts are CORS-mode loads, and the
+        // public data APIs are cross-origin fetches from there.
+        // Deliberately no Access-Control-Allow-Credentials and no
+        // Authorization in the allowed headers: nothing here may ever
+        // carry the panel session. (Preview assets stay admin-gated;
+        // ACAO:* does not help a credentialed cross-origin read.)
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
+    if is_public_status_api {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Accept, Content-Type"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("86400"),
+        );
+    }
     if is_api && !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(
             header::CACHE_CONTROL,

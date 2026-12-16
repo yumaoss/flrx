@@ -1,4 +1,5 @@
 use crate::config::PanelConfig;
+use crate::master_key::MasterKey;
 use crate::db::DbPool;
 use crate::ws_hub::WsHub;
 use base64::{engine::general_purpose, Engine as _};
@@ -52,6 +53,9 @@ pub struct AppState {
     pub cfg: PanelConfig,
     pub db: DbPool,
     pub jwt_secret: String,
+    /// Master key for at-rest credential encryption; independent of
+    /// the JWT secret so rotating either does not orphan the other.
+    pub master_key: Arc<MasterKey>,
     pub ws: Arc<WsHub>,
     pub http: reqwest::Client,
     pub live_store: Arc<StatusLiveStore>,
@@ -148,6 +152,12 @@ impl AppState {
             .user_agent("flyx-panel/4.0")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        // Hard-fail on master-key problems: silently downgrading to a
+        // JWT-derived or ephemeral key would orphan stored credentials.
+        let master_key = Arc::new(
+            MasterKey::load(&cfg.db_path)
+                .unwrap_or_else(|e| panic!("主密钥初始化失败: {e}")),
+        );
         let live_store = Arc::new(StatusLiveStore::default());
         let ws = Arc::new(WsHub::new(db.clone(), jwt_secret.clone(), live_store.clone()));
 
@@ -155,6 +165,7 @@ impl AppState {
             cfg,
             db,
             jwt_secret,
+            master_key,
             ws,
             http,
             live_store,

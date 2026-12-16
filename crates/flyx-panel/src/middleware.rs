@@ -24,7 +24,7 @@ pub struct SessionToken(pub String);
 
 pub(crate) const SESSION_COOKIE_NAME: &str = "flyx_session";
 
-pub(crate) fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
     for value in headers.get_all("cookie") {
         let Ok(raw) = value.to_str() else {
             continue;
@@ -33,12 +33,16 @@ pub(crate) fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
             let mut kv = part.trim().splitn(2, '=');
             let name = kv.next().unwrap_or("");
             let value = kv.next().unwrap_or("");
-            if name == SESSION_COOKIE_NAME && !value.is_empty() {
+            if name == cookie_name && !value.is_empty() {
                 return Some(value.to_string());
             }
         }
     }
     None
+}
+
+pub(crate) fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
+    extract_cookie(headers, SESSION_COOKIE_NAME)
 }
 
 /// Rejects cross-site browser mutations that authenticate with the session

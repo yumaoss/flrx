@@ -995,11 +995,25 @@ export default function NodePage({
         ),
       );
       try {
-        const res = await upgradeNode(
+        let res = await upgradeNode(
           upgradeTargetNodeId,
           version,
           releaseChannel,
         );
+
+        if (res.code !== 0 && res.data?.downgrade) {
+          const okDowngrade = window.confirm(
+            `${res.msg || "目标版本低于当前版本"}。\n\n降级可能重新引入已修复的漏洞，确定要降级吗？`,
+          );
+
+          if (!okDowngrade) return;
+          res = await upgradeNode(
+            upgradeTargetNodeId,
+            version,
+            releaseChannel,
+            true,
+          );
+        }
 
         if (res.code === 0) {
           toast.success(`服务器升级命令已发送，服务器将自动重启`);
@@ -1032,16 +1046,52 @@ export default function NodePage({
       setBatchUpgradeLoading(true);
       setUpgradeModalOpen(false);
       try {
-        const res = await batchUpgradeNodes(
+        let res = await batchUpgradeNodes(
           selectedLocalIds,
           version,
           releaseChannel,
         );
+        const downgradeIds =
+          res.data?.results
+            ?.filter((r) => r.downgrade)
+            .map((r) => r.id) ?? [];
+
+        if (res.code === 0 && downgradeIds.length > 0) {
+          const okDowngrade = window.confirm(
+            `有 ${downgradeIds.length} 台服务器的目标版本低于当前版本，降级可能重新引入已修复的漏洞。\n\n确定对这 ${downgradeIds.length} 台执行降级吗？`,
+          );
+
+          if (okDowngrade) {
+            res = await batchUpgradeNodes(
+              downgradeIds,
+              version,
+              releaseChannel,
+              true,
+            );
+          } else {
+            toast(
+              `已跳过 ${downgradeIds.length} 台需要降级的服务器，其余已发送升级命令`,
+            );
+            setBatchUpgradeLoading(false);
+
+            return;
+          }
+        }
 
         if (res.code === 0) {
-          toast.success(
-            `批量升级命令已发送到 ${selectedLocalIds.length} 个服务器`,
-          );
+          const failed =
+            res.data?.results?.filter((r) => !r.success && !r.downgrade) ??
+            [];
+
+          if (failed.length > 0) {
+            toast.error(
+              `${failed.length} 台升级失败：${failed[0].message || "未知错误"}`,
+            );
+          } else {
+            toast.success(
+              `批量升级命令已发送到 ${selectedLocalIds.length} 个服务器`,
+            );
+          }
         } else {
           toast.error(res.msg || "批量升级失败");
         }

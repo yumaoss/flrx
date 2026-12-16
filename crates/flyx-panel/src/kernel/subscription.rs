@@ -1,5 +1,5 @@
 use crate::kernel::share::{
-    build_share_uri, effective_client_password, node_alpn, node_alter_id, node_fingerprint,
+    build_share_uri, effective_client_password, effective_uuid, node_alpn, node_alter_id, node_fingerprint,
     node_insecure, node_obfs, node_ports, node_public_key, node_short_id, node_sni,
     node_username, transport_host, transport_path, transport_service_name, value_bool,
     value_i64, value_str, ShareNode,
@@ -94,10 +94,15 @@ pub fn collect_subscription_nodes_ex(
             ) {
                 let mut gnodes = fetch_nodes_by_selector(conn, g_all, &g_ibs, &g_srcs);
                 raw_total += gnodes.len();
-                if let Err(e) = apply_node_options(&mut gnodes, &g_opts) {
-                    if script_error.is_empty() { script_error = e; }
+                // Fail closed: a group whose options cannot be applied
+                // (bad filter/script) contributes no nodes rather than
+                // unfiltered ones the admin meant to exclude.
+                match apply_node_options(&mut gnodes, &g_opts) {
+                    Ok(()) => all_nodes.extend(gnodes),
+                    Err(e) => {
+                        if script_error.is_empty() { script_error = e; }
+                    }
                 }
-                all_nodes.extend(gnodes);
             }
         }
     } else {
@@ -105,10 +110,14 @@ pub fn collect_subscription_nodes_ex(
         raw_total = all_nodes.len();
     }
 
-    if let Err(e) = apply_node_options(&mut all_nodes, options_json) {
+    if let Err(e) = apply_node_options(&mut all_nodes, options_json)
+        .and_then(|()| assign_chain_roles(&mut all_nodes, options_json))
+    {
+        // Fail closed: never deliver nodes the pipeline failed to
+        // filter/process as configured.
+        all_nodes.clear();
         if script_error.is_empty() { script_error = e; }
     }
-    assign_chain_roles(&mut all_nodes, options_json);
     let dropped = raw_total.saturating_sub(all_nodes.len());
     CollectedNodes { nodes: all_nodes, dropped, script_error }
 }
@@ -320,6 +329,120 @@ fn compile_bounded_regex(pat: &str) -> Option<Regex> {
     RegexBuilder::new(pat).size_limit(256 * 1024).build().ok()
 }
 
+// ---------- pipeline options limits (stored-config DoS bounds) ----------
+
+/// Serialized options size cap. Generous for nodeOrder with ~1000
+/// nodes, far below anything that can amplify a subscription pull.
+pub const MAX_OPTIONS_BYTES: usize = 256 * 1024;
+/// Any single array inside options (ruleGroups, nodeOrder, chain
+/// name/source lists, directIds, ...).
+pub const MAX_OPTIONS_ARRAY: usize = 4096;
+/// Any single string inside options (script, filters, prefix, ...).
+pub const MAX_OPTIONS_STRING: usize = 16 * 1024;
+/// Node name cap after rename/script/prefix expansion, so a
+/// replacement like `$0$0$0...` cannot blow up the response.
+pub const MAX_NODE_NAME_BYTES: usize = 256;
+
+fn truncate_name(name: &mut String) {
+    if name.len() > MAX_NODE_NAME_BYTES {
+        let mut end = MAX_NODE_NAME_BYTES;
+        while end > 0 && !name.is_char_boundary(end) { end -= 1; }
+        name.truncate(end);
+    }
+}
+
+/// Validate pipeline options at save time: size/array/string caps,
+/// include/exclude/chain filter and rename regexes compile, script
+/// stays inside the declarative subset. Render paths re-check via
+/// the same helpers and fail closed, so legacy stored options that
+/// violate this deliver no nodes instead of unfiltered ones.
+pub fn validate_subscription_options(options_json: &str) -> Result<(), String> {
+    if options_json.len() > MAX_OPTIONS_BYTES {
+        return Err(format!("订阅选项过大（上限 {}KB）", MAX_OPTIONS_BYTES / 1024));
+    }
+    let trimmed = options_json.trim();
+    if trimmed.is_empty() { return Ok(()); }
+    let opts: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "订阅选项不是合法 JSON".to_string())?;
+    if !opts.is_object() {
+        return Err("订阅选项必须是 JSON 对象".into());
+    }
+    fn walk(v: &Value, depth: usize) -> Result<(), String> {
+        if depth > 8 { return Err("订阅选项嵌套过深".into()); }
+        match v {
+            Value::Array(items) => {
+                if items.len() > MAX_OPTIONS_ARRAY {
+                    return Err(format!("订阅选项数组过长（上限 {MAX_OPTIONS_ARRAY}）"));
+                }
+                for item in items { walk(item, depth + 1)?; }
+            }
+            Value::Object(map) => {
+                if map.len() > MAX_OPTIONS_ARRAY {
+                    return Err(format!("订阅选项字段过多（上限 {MAX_OPTIONS_ARRAY}）"));
+                }
+                for item in map.values() { walk(item, depth + 1)?; }
+            }
+            Value::String(text) => {
+                if text.len() > MAX_OPTIONS_STRING {
+                    return Err(format!("订阅选项文本过长（上限 {}KB）", MAX_OPTIONS_STRING / 1024));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(&opts, 0)?;
+    for key in ["include", "exclude", "chainLanding", "chainRelay"] {
+        if let Some(pat) = opts.get(key).and_then(|v| v.as_str()) {
+            name_matcher(pat).map_err(|e| format!("{key} 过滤器无效: {e}"))?;
+        }
+    }
+    if let Some(filters) = opts.get("chainSourceFilters").and_then(|v| v.as_object()) {
+        for pat in filters.values().filter_map(|v| v.as_str()) {
+            name_matcher(pat).map_err(|e| format!("chainSourceFilters 过滤器无效: {e}"))?;
+        }
+    }
+    for (from, _) in rename_pairs(&opts)? {
+        compile_bounded_regex(&from)
+            .ok_or_else(|| format!("rename 正则无效: {from}"))?;
+    }
+    if let Some(script) = opts.get("script").and_then(|v| v.as_str()) {
+        if !script.trim().is_empty() {
+            validate_declarative_script(script)?;
+        }
+    }
+    Ok(())
+}
+
+/// (from, to) rename pairs from either the array or the
+/// `regex => replacement` text form. A non-empty line without a
+/// separator is an error (fail closed) instead of being skipped.
+fn rename_pairs(opts: &Value) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    if let Some(renames) = opts.get("rename").and_then(|v| v.as_array()) {
+        for r in renames {
+            let from = r.get("from").and_then(|v| v.as_str()).unwrap_or("");
+            let to = r.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            if !from.is_empty() {
+                out.push((from.to_string(), to.to_string()));
+            }
+        }
+    } else if let Some(rename_str) = opts.get("rename").and_then(|v| v.as_str()) {
+        for line in rename_str.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') { continue; }
+            let pair = t.split_once("=>").or_else(|| t.split_once("->")).or_else(|| t.split_once('='));
+            match pair {
+                Some((from_raw, to_raw)) if !from_raw.trim().is_empty() => {
+                    out.push((from_raw.trim().to_string(), to_raw.trim().to_string()));
+                }
+                _ => return Err(format!("rename 规则格式无效: {t}")),
+            }
+        }
+    }
+    Ok(out)
+}
+
 // ---------- subscription pipeline (node processing) ----------
 
 /// (code, flag, display, name keywords) for region recognition.
@@ -399,36 +522,43 @@ pub fn region_display(region: &str, name: &str) -> String {
 
 /// Name matcher used by include/exclude and chain keywords: `/regex/`
 /// is a regex, otherwise `a|b` keywords (substring, case-insensitive).
-fn name_matcher(pattern: &str) -> Option<Box<dyn Fn(&str) -> bool>> {
+/// An invalid regex is an error, never a silent no-op: an exclude
+/// filter that fails to compile must not leak the nodes it was meant
+/// to drop (fail closed).
+fn name_matcher(pattern: &str) -> Result<Option<Box<dyn Fn(&str) -> bool>>, String> {
     let p = pattern.trim();
-    if p.is_empty() { return None; }
+    if p.is_empty() { return Ok(None); }
     if p.len() > 2 && p.starts_with('/') && p.ends_with('/') {
-        let re = compile_bounded_regex(&p[1..p.len() - 1])?;
-        return Some(Box::new(move |s: &str| re.is_match(s)));
+        let re = compile_bounded_regex(&p[1..p.len() - 1])
+            .ok_or_else(|| format!("正则无效: {p}"))?;
+        return Ok(Some(Box::new(move |s: &str| re.is_match(s))));
     }
-    // A pattern that is a valid regex with metachars keeps regex
-    // semantics (legacy include/exclude), plain keywords match literally.
+    // A pattern with regex metachars keeps regex semantics (legacy
+    // include/exclude); if it does not compile it is an error rather
+    // than falling back to literal keywords. `|` alone is the
+    // keyword separator and stays literal.
     if p.chars().any(|c| "\\^$.[]()*+?{}".contains(c)) {
-        if let Some(re) = compile_bounded_regex(p) {
-            return Some(Box::new(move |s: &str| re.is_match(s)));
-        }
+        let re = compile_bounded_regex(p)
+            .ok_or_else(|| format!("正则无效: {p}"))?;
+        return Ok(Some(Box::new(move |s: &str| re.is_match(s))));
     }
     let keywords: Vec<String> = p.split('|').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect();
-    if keywords.is_empty() { return None; }
-    Some(Box::new(move |s: &str| {
+    if keywords.is_empty() { return Ok(None); }
+    Ok(Some(Box::new(move |s: &str| {
         let lower = s.to_ascii_lowercase();
         keywords.iter().any(|k| lower.contains(k))
-    }))
+    })))
 }
 
 fn opts_str_list(opts: &Value, key: &str) -> Vec<String> {
     opts.get(key).and_then(|v| v.as_array()).map(|a| {
-        a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+        a.iter().take(MAX_OPTIONS_ARRAY)
+            .filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
     }).unwrap_or_default()
 }
 fn opts_i64_list(opts: &Value, key: &str) -> Vec<i64> {
     opts.get(key).and_then(|v| v.as_array()).map(|a| {
-        a.iter().filter_map(|v| v.as_i64()).collect()
+        a.iter().take(MAX_OPTIONS_ARRAY).filter_map(|v| v.as_i64()).collect()
     }).unwrap_or_default()
 }
 fn opts_bool(opts: &Value, key: &str) -> bool {
@@ -441,50 +571,142 @@ fn opts_bool(opts: &Value, key: &str) -> bool {
 /// `.filter((n) => /re/.test(n.name))`, `.map` with
 /// `n.name = n.name.replace("a", "b")` / `.replace(/re/g, "b")`,
 /// `.sort((a, b) => a.region.localeCompare(b.region))` and the name
-/// variant. Anything else is an error and nodes pass through unscripted.
+/// variant. Anything else is an error (fail closed).
+/// Reject any script construct outside the declarative subset, so a
+/// script that mixes a supported filter with unsupported logic is
+/// refused as a whole instead of silently applying only the
+/// supported part (which could leak nodes the script meant to drop).
+fn validate_declarative_script(script: &str) -> Result<(), String> {
+    let s = script;
+    let unsupported = || "脚本不受支持：仅支持声明式 filter/map 改名/sort（不执行 JavaScript）".to_string();
+    // Only whitelisted method calls may appear.
+    let method_re = Regex::new(r"\.([A-Za-z_$][A-Za-z0-9_$]*)\s*\(").unwrap();
+    for cap in method_re.captures_iter(s) {
+        if !matches!(&cap[1], "filter" | "map" | "sort" | "replace" | "test" | "localeCompare") {
+            return Err(unsupported());
+        }
+    }
+    // Control flow / declarations / ambient access are never part of
+    // the subset.
+    let keyword_re = Regex::new(
+        r"\b(while|for|if|else|switch|try|catch|finally|throw|new|class|import|require|eval|Function|fetch|process|globalThis|window|document|console|let|const|var|await|async|yield|delete|typeof|instanceof)\b",
+    )
+    .unwrap();
+    // Scan with string literals scrubbed so a rename target like
+    // "New York" is not mistaken for the `new` keyword.
+    let scrubbed = Regex::new(r#""[^"]*""#).unwrap().replace_all(s, "\"\"");
+    let scrubbed = Regex::new(r"/(?:[^/\\]|\\.)+/[a-z]*").unwrap().replace_all(&scrubbed, "/x/");
+    if keyword_re.is_match(&scrubbed) {
+        return Err(unsupported());
+    }
+    // Every .filter( must be a supported name-regex filter, every
+    // .name assignment a supported replace, at most one .sort( and
+    // it must be a supported comparator.
+    let filter_re = Regex::new(r"\.filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*(!?)\s*/((?:[^/\\]|\\.)+)/[a-z]*\.test\(\s*\w+\.name\s*\)\s*\)").unwrap();
+    let filters: Vec<_> = filter_re.captures_iter(s).collect();
+    if s.matches(".filter(").count() != filters.len() {
+        return Err(unsupported());
+    }
+    for cap in &filters {
+        compile_bounded_regex(&cap[2]).ok_or("脚本筛选正则无效")?;
+    }
+    let replace_lit_re = Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*"([^"]*)"\s*,\s*"([^"]*)"\s*\)"#).unwrap();
+    let replace_re_re = Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*/((?:[^/\\]|\\.)+)/[a-z]*\s*,\s*"([^"]*)"\s*\)"#).unwrap();
+    let lit_count = replace_lit_re.captures_iter(s).count();
+    let re_caps: Vec<_> = replace_re_re.captures_iter(s).collect();
+    for cap in &re_caps {
+        compile_bounded_regex(&cap[1]).ok_or("脚本改名正则无效")?;
+    }
+    // Assignments: only `.name = ...replace(...)` (counted above).
+    // `+=`, `++`, `.server =` etc. are unsupported.
+    let assign_re = Regex::new(r"\.(\w+)\s*(\+|-|\*|/)?=").unwrap();
+    let mut assign_count = 0usize;
+    for cap in assign_re.captures_iter(s) {
+        if &cap[1] != "name" || cap.get(2).is_some() {
+            return Err(unsupported());
+        }
+        assign_count += 1;
+    }
+    if assign_count != lit_count + re_caps.len() {
+        return Err(unsupported());
+    }
+    if s.matches(".replace(").count() != lit_count + re_caps.len() {
+        return Err(unsupported());
+    }
+    // .map( is only the wrapper around name replaces.
+    if s.matches(".map(").count() > 0 && assign_count == 0 {
+        return Err(unsupported());
+    }
+    let sort_count = s.matches(".sort(").count();
+    let sort_supported = [
+        "a.region.localeCompare(b.region)",
+        "a.name.localeCompare(b.name)",
+        "b.name.localeCompare(a.name)",
+    ]
+    .iter()
+    .filter(|p| s.contains(**p))
+    .count();
+    if sort_count > 1 || sort_count != sort_supported {
+        return Err(unsupported());
+    }
+    // Order must match evaluation order (filter -> rename -> sort);
+    // a rename before a filter would change what the filter sees.
+    let first_replace = s.find(".replace(");
+    let last_filter = s.rfind(".filter(");
+    if let (Some(fr), Some(lf)) = (first_replace, last_filter) {
+        if lf > fr {
+            return Err(unsupported());
+        }
+    }
+    if let (Some(sort_pos), Some(fr)) = (s.find(".sort("), first_replace) {
+        if sort_pos < fr {
+            return Err(unsupported());
+        }
+    }
+    if filters.is_empty() && assign_count == 0 && sort_count == 0 {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
 fn apply_declarative_script(nodes: &mut Vec<ShareNode>, script: &str) -> Result<(), String> {
+    validate_declarative_script(script)?;
     let s = script;
     let mut work = nodes.clone();
-    let mut applied = false;
     // filter
     for cap in Regex::new(r"\.filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*(!?)\s*/((?:[^/\\]|\\.)+)/[a-z]*\.test\(\s*\w+\.name\s*\)\s*\)")
         .unwrap().captures_iter(s) {
         let neg = &cap[1] == "!";
         let re = compile_bounded_regex(&cap[2]).ok_or("脚本筛选正则无效")?;
         work.retain(|n| re.is_match(&n.name) != neg);
-        applied = true;
     }
     // map replace literal
     for cap in Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*"([^"]*)"\s*,\s*"([^"]*)"\s*\)"#)
         .unwrap().captures_iter(s) {
         let (from, to) = (cap[1].to_string(), cap[2].to_string());
         if !from.is_empty() {
-            for n in work.iter_mut() { n.name = n.name.replace(&from, &to); }
+            for n in work.iter_mut() {
+                n.name = n.name.replace(&from, &to);
+                truncate_name(&mut n.name);
+            }
         }
-        applied = true;
     }
     for cap in Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*/((?:[^/\\]|\\.)+)/[a-z]*\s*,\s*"([^"]*)"\s*\)"#)
         .unwrap().captures_iter(s) {
         let re = compile_bounded_regex(&cap[1]).ok_or("脚本改名正则无效")?;
         let to = cap[2].to_string();
-        for n in work.iter_mut() { n.name = re.replace_all(&n.name, to.as_str()).to_string(); }
-        applied = true;
-    }
-    // sort
-    if s.contains(".sort(") {
-        if s.contains("a.region.localeCompare(b.region)") {
-            work.sort_by(|a, b| region_display(&a.region, &a.name).cmp(&region_display(&b.region, &b.name)));
-            applied = true;
-        } else if s.contains("a.name.localeCompare(b.name)") {
-            work.sort_by(|a, b| a.name.cmp(&b.name));
-            applied = true;
-        } else if s.contains("b.name.localeCompare(a.name)") {
-            work.sort_by(|a, b| b.name.cmp(&a.name));
-            applied = true;
+        for n in work.iter_mut() {
+            n.name = re.replace_all(&n.name, to.as_str()).to_string();
+            truncate_name(&mut n.name);
         }
     }
-    if !applied {
-        return Err("脚本不受支持：仅支持声明式 filter/map 改名/sort（不执行 JavaScript）".into());
+    // sort
+    if s.contains("a.region.localeCompare(b.region)") {
+        work.sort_by(|a, b| region_display(&a.region, &a.name).cmp(&region_display(&b.region, &b.name)));
+    } else if s.contains("a.name.localeCompare(b.name)") {
+        work.sort_by(|a, b| a.name.cmp(&b.name));
+    } else if s.contains("b.name.localeCompare(a.name)") {
+        work.sort_by(|a, b| b.name.cmp(&a.name));
     }
     *nodes = work;
     Ok(())
@@ -493,8 +715,11 @@ fn apply_declarative_script(nodes: &mut Vec<ShareNode>, script: &str) -> Result<
 /// Assign chain roles from subscription options (landing/relay), using
 /// original names, source selection and legacy keywords. Sets
 /// `_chainRole` metadata; drops unused source nodes when configured.
-fn assign_chain_roles(nodes: &mut Vec<ShareNode>, options_json: &str) {
-    let Ok(opts) = serde_json::from_str::<Value>(options_json) else { return };
+fn assign_chain_roles(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<(), String> {
+    let trimmed = options_json.trim();
+    if trimmed.is_empty() { return Ok(()); }
+    let opts: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "订阅选项不是合法 JSON".to_string())?;
     let landing_names: HashSet<String> = opts_str_list(&opts, "chainLandingNames").into_iter().collect();
     let relay_names: HashSet<String> = opts_str_list(&opts, "chainRelayNames").into_iter().collect();
     let none_names: HashSet<String> = opts_str_list(&opts, "chainNoneNames").into_iter().collect();
@@ -506,11 +731,27 @@ fn assign_chain_roles(nodes: &mut Vec<ShareNode>, options_json: &str) {
     let picked = !landing_names.is_empty() || !relay_names.is_empty()
         || !landing_srcs.is_empty() || !relay_srcs.is_empty() || landing_own;
     if !picked && (legacy_landing.is_empty() || legacy_relay.is_empty()) {
-        return;
+        return Ok(());
     }
     let filters = opts.get("chainSourceFilters").cloned().unwrap_or(json!({}));
-    let landing_match = name_matcher(legacy_landing);
-    let relay_match = name_matcher(legacy_relay);
+    // Invalid chain filters are errors, not "match everything":
+    // silently treating every node as landing/relay would route
+    // traffic through unintended chains.
+    let landing_match = name_matcher(legacy_landing)
+        .map_err(|e| format!("chainLanding 过滤器无效: {e}"))?;
+    let relay_match = name_matcher(legacy_relay)
+        .map_err(|e| format!("chainRelay 过滤器无效: {e}"))?;
+    // Compile per-source filters up front (fail before mutating).
+    let mut source_matchers: HashMap<i64, Option<Box<dyn Fn(&str) -> bool>>> = HashMap::new();
+    if let Some(map) = filters.as_object() {
+        for (k, v) in map {
+            if let (Ok(sid), Some(pat)) = (k.parse::<i64>(), v.as_str()) {
+                let m = name_matcher(pat)
+                    .map_err(|e| format!("chainSourceFilters 过滤器无效: {e}"))?;
+                source_matchers.insert(sid, m);
+            }
+        }
+    }
     for n in nodes.iter_mut() {
         let original = {
             let o = node_meta_str(n, "_original");
@@ -524,8 +765,10 @@ fn assign_chain_roles(nodes: &mut Vec<ShareNode>, options_json: &str) {
         } else if none_names.contains(&original) {
             ""
         } else if source_id > 0 && (landing_srcs.contains(&source_id) || relay_srcs.contains(&source_id)) {
-            let filter = filters.get(source_id.to_string()).and_then(|v| v.as_str()).unwrap_or("");
-            let matched = name_matcher(filter).map(|m| m(&original)).unwrap_or(true);
+            let matched = match source_matchers.get(&source_id) {
+                Some(Some(m)) => m(&original),
+                _ => true,
+            };
             if !matched { "" }
             else if landing_srcs.contains(&source_id) { "landing" } else { "relay" }
         } else if source_id == 0 && landing_own {
@@ -547,6 +790,7 @@ fn assign_chain_roles(nodes: &mut Vec<ShareNode>, options_json: &str) {
             !(sid > 0 && chain_srcs.contains(&sid) && node_meta_str(n, "_chainRole").is_empty())
         });
     }
+    Ok(())
 }
 
 pub fn chain_role(node: &ShareNode) -> &str {
@@ -554,8 +798,14 @@ pub fn chain_role(node: &ShareNode) -> &str {
 }
 
 fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<(), String> {
-    let Ok(opts) = serde_json::from_str::<Value>(options_json) else {
-        return Ok(());
+    // Fail closed on malformed/oversized stored options: delivering
+    // unfiltered nodes would leak exactly what filters exclude.
+    validate_subscription_options(options_json)?;
+    let trimmed = options_json.trim();
+    let opts: Value = if trimmed.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(trimmed).map_err(|_| "订阅选项不是合法 JSON".to_string())?
     };
     // Explicit direct/relay selection (node groups).
     if opts_bool(&opts, "explicitLines") {
@@ -610,48 +860,21 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<
         }
     }
     if let Some(inc) = opts.get("include").and_then(|v| v.as_str()) {
-        if let Some(m) = name_matcher(inc) {
+        if let Some(m) = name_matcher(inc).map_err(|e| format!("include 过滤器无效: {e}"))? {
             nodes.retain(|n| m(&n.name));
         }
     }
     if let Some(exc) = opts.get("exclude").and_then(|v| v.as_str()) {
-        if let Some(m) = name_matcher(exc) {
+        if let Some(m) = name_matcher(exc).map_err(|e| format!("exclude 过滤器无效: {e}"))? {
             nodes.retain(|n| !m(&n.name));
         }
     }
-    if let Some(renames) = opts.get("rename").and_then(|v| v.as_array()) {
-        for r in renames {
-            let from = r.get("from").and_then(|v| v.as_str()).unwrap_or("");
-            let to = r.get("to").and_then(|v| v.as_str()).unwrap_or("");
-            if !from.is_empty() {
-                if let Some(re) = compile_bounded_regex(from) {
-                    for n in nodes.iter_mut() {
-                        n.name = re.replace_all(&n.name, to).to_string();
-                    }
-                }
-            }
-        }
-    } else if let Some(rename_str) = opts.get("rename").and_then(|v| v.as_str()) {
-        for line in rename_str.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            let pair = t
-                .split_once("=>")
-                .or_else(|| t.split_once("->"))
-                .or_else(|| t.split_once('='));
-            if let Some((from_raw, to_raw)) = pair {
-                let from = from_raw.trim();
-                let to = to_raw.trim();
-                if !from.is_empty() {
-                    if let Some(re) = compile_bounded_regex(from) {
-                        for n in nodes.iter_mut() {
-                            n.name = re.replace_all(&n.name, to).to_string();
-                        }
-                    }
-                }
-            }
+    for (from, to) in rename_pairs(&opts)? {
+        let re = compile_bounded_regex(&from)
+            .ok_or_else(|| format!("rename 正则无效: {from}"))?;
+        for n in nodes.iter_mut() {
+            n.name = re.replace_all(&n.name, to.as_str()).to_string();
+            truncate_name(&mut n.name);
         }
     }
     if opts_bool(&opts, "addFlag") {
@@ -667,6 +890,7 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<
         if !prefix.is_empty() {
             for n in nodes.iter_mut() {
                 n.name = format!("{prefix}{}", n.name);
+                truncate_name(&mut n.name);
             }
         }
     }
@@ -695,6 +919,10 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<
         if !script.trim().is_empty() {
             apply_declarative_script(nodes, script)?;
         }
+    }
+    // Bound every emitted name (also covers oversized imported names).
+    for n in nodes.iter_mut() {
+        truncate_name(&mut n.name);
     }
     Ok(())
 }
@@ -761,7 +989,14 @@ fn pipeline_ctx(options_json: &str, info: Option<&SubInfo>) -> PipelineCtx {
     let mut ctx = PipelineCtx {
         region_groups: opts_bool(&opts, "regionGroups"),
         rules: opts_bool(&opts, "rules"),
-        rule_groups: opts_str_list(&opts, "ruleGroups"),
+        // Dedupe + whitelist: repeated/unknown categories must not
+        // expand into millions of rules on every pull.
+        rule_groups: {
+            let mut seen = HashSet::new();
+            opts_str_list(&opts, "ruleGroups").into_iter()
+                .filter(|k| category(k).is_some() && seen.insert(k.clone()))
+                .collect()
+        },
         chain_hide_relays: opts_bool(&opts, "chainHideRelays"),
         chain_relay_auto: opts_bool(&opts, "chainRelayAuto"),
         info_names: Vec::new(),
@@ -999,10 +1234,7 @@ fn render_clash_yaml_ctx(
     let mut used_names: HashSet<String> = ctx.info_names.iter().cloned().collect();
     let chain = chain_active(nodes);
     for n in nodes {
-        let uuid = uuid_override
-            .filter(|s| !s.is_empty())
-            .or_else(|| n.settings.get("uuid").and_then(|v| v.as_str()))
-            .unwrap_or("");
+        let uuid = effective_uuid(n, uuid_override);
         let pwd_owned = effective_client_password(n, pwd_override);
         let pwd = pwd_owned.as_str();
         let sni = resolve_clash_sni(n);
@@ -1619,10 +1851,7 @@ fn render_singbox_json_ctx(
     let mut emitted_nodes: Vec<ShareNode> = Vec::new();
     let chain = chain_active(nodes);
     for (n, name) in nodes.iter().zip(names.iter()) {
-        let uuid = uuid_override
-            .filter(|s| !s.is_empty())
-            .or_else(|| n.settings.get("uuid").and_then(|v| v.as_str()))
-            .unwrap_or("");
+        let uuid = effective_uuid(n, uuid_override);
         let pwd_owned = effective_client_password(n, pwd_override);
         let pwd = pwd_owned.as_str();
         let sec = n.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
@@ -1974,12 +2203,7 @@ fn node_fields(
         name,
         server,
         port: n.port,
-        uuid: sanitize_kv_value(
-            uuid_override
-                .filter(|s| !s.is_empty())
-                .or_else(|| n.settings.get("uuid").and_then(|v| v.as_str()))
-                .unwrap_or(""),
-        ),
+        uuid: sanitize_kv_value(effective_uuid(n, uuid_override)),
         pwd: sanitize_kv_value(&effective_client_password(n, pwd_override)),
         username: sanitize_kv_value(&node_username(n, username_override)),
         sni: sanitize_kv_value(node_sni(n)),
@@ -2728,11 +2952,20 @@ fn render_qx_ctx(
     lines.join("\n")
 }
 
+/// Cap on selector id lists (groupIds/inboundIds/sourceIds): bounds
+/// per-pull work from stored configuration.
+pub const MAX_ID_LIST: usize = 4096;
+
 pub fn parse_id_list(csv: &str) -> Vec<i64> {
-    csv.split(',')
-        .filter_map(|s| s.trim().parse::<i64>().ok())
-        .filter(|&id| id > 0)
-        .collect()
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in csv.split(',').filter_map(|s| s.trim().parse::<i64>().ok()).filter(|&id| id > 0) {
+        if seen.insert(id) {
+            out.push(id);
+            if out.len() >= MAX_ID_LIST { break; }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3097,13 +3330,15 @@ struct ExpandedRule { kind: &'static str, value: String, target: String }
 fn expand_builder_rules(builder: &Value) -> Vec<ExpandedRule> {
     let service = builder_service_groups(builder);
     let mut out = Vec::new();
-    for r in builder_rules(builder) {
+    let mut seen_categories: HashSet<String> = HashSet::new();
+    for r in builder_rules(builder).iter().take(MAX_OPTIONS_ARRAY) {
         let ty = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let value = r.get("value").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let target = r.get("target").and_then(|v| v.as_str()).unwrap_or(MAIN_GROUP).to_string();
         if value.is_empty() { continue; }
         match ty {
             "category" => {
+                if !seen_categories.insert(value.clone()) { continue; }
                 let Some(cat) = category(&value) else { continue };
                 let dest = if service { cat.name.to_string() } else { target };
                 for d in cat.domains {
@@ -3278,7 +3513,8 @@ fn singbox_target(t: &str) -> String {
 
 fn filter_names(names: &[String], filter: &str) -> Result<Vec<String>, String> {
     if filter.trim().is_empty() { return Ok(names.to_vec()); }
-    let re = Regex::new(filter).map_err(|e| e.to_string())?;
+    let re = compile_bounded_regex(filter)
+        .ok_or_else(|| format!("模板 filter 正则无效或过大: {filter}"))?;
     Ok(names.iter().filter(|n| re.is_match(n)).cloned().collect())
 }
 
@@ -3310,6 +3546,15 @@ pub fn apply_template_pipeline(
 ) -> Result<String, String> {
     // Template owns groups/rules; pipeline still contributes chain
     // dialer/detour and info placeholder proxies.
+    // Disabled/expired/exhausted: only the placeholder, exactly like
+    // the non-template path. Rendering real nodes here would keep
+    // handing out (remote-source) credentials after revocation.
+    let empty: &[ShareNode] = &[];
+    let nodes = if info.map(|i| !i.reason.is_empty()).unwrap_or(false) {
+        empty
+    } else {
+        nodes
+    };
     let mut ctx = pipeline_ctx(options_json, info);
     ctx.rules = false;
     ctx.region_groups = false;
@@ -3349,7 +3594,9 @@ pub fn apply_template_pipeline(
                     .and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 if let Some(list) = o.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
                     if list.iter().any(|v| v.as_str() == Some("{all}")) {
-                        let picked = filter_names(&tags, &filter).unwrap_or_else(|_| tags.clone());
+                        // Invalid filter: no nodes in this group
+                        // (fail closed), not all of them.
+                        let picked = filter_names(&tags, &filter).unwrap_or_default();
                         let mut next: Vec<Value> = Vec::new();
                         for v in list.iter() {
                             if v.as_str() == Some("{all}") {
@@ -3625,7 +3872,7 @@ mod template_tests {
         assign_chain_roles(&mut nodes, &json!({
             "chainLandingNames": ["香港落地"], "chainRelayNames": ["美国中转"],
             "chainHideRelays": true, "chainRelayAuto": true,
-        }).to_string());
+        }).to_string()).unwrap();
         assert_eq!(chain_role(&nodes[0]), "landing");
         assert_eq!(chain_role(&nodes[1]), "relay");
         let info = SubInfo {
@@ -3657,4 +3904,171 @@ mod template_tests {
         assert!(body.contains("订阅已到期"));
         assert!(!body.contains("香港落地"));
     }
+    #[test]
+    fn template_disabled_subscription_only_placeholder() {
+        let nodes = vec![node("HK-1"), node("JP-1")];
+        let info = SubInfo {
+            name: "s".into(), expire_ms: 0, used_bytes: 0, limit_bytes: 0,
+            reason: "订阅已停用".into(),
+        };
+        for kind in ["clash", "singbox", "surge"] {
+            let content = builder_to_content(kind, &builder()).unwrap();
+            let out = apply_template_pipeline(
+                kind, &content, &nodes, Some("sub-uuid"), Some("sub-pwd"),
+                Some("sub-1"), "{}", Some(&info),
+            ).unwrap();
+            assert!(out.contains("订阅已停用"), "{kind}: {out}");
+            assert!(!out.contains("HK-1") && !out.contains("JP-1"), "{kind}: {out}");
+            assert!(!out.contains("1.2.3.4"), "{kind}: {out}");
+        }
+    }
+
+    #[test]
+    fn remote_node_credentials_not_overridden() {
+        let mut remote = node("远程节点");
+        remote.protocol = "trojan".into();
+        remote.settings = json!({"uuid": "upstream-uuid", "password": "upstream-pwd", "username": "upstream-user"});
+        set_node_meta(&mut remote, "远程节点", 7, "direct", 0);
+        let mut own = node("自有节点");
+        own.protocol = "trojan".into();
+        own.settings = json!({"uuid": "own-uuid", "password": "own-pwd", "username": "own-user"});
+        set_node_meta(&mut own, "自有节点", 0, "direct", 0);
+        let nodes = vec![remote, own];
+        for fmt in ["clash", "singbox", "surge", "loon", "qx", "base64", "shadowrocket"] {
+            let (body, _) = render_subscription_body(
+                &nodes, fmt, Some("sub-uuid"), Some("sub-pwd"), Some("sub-1"),
+            );
+            let decoded = if fmt == "base64" {
+                String::from_utf8(
+                    general_purpose::STANDARD.decode(body.trim()).unwrap(),
+                ).unwrap()
+            } else { body };
+            // Remote node keeps upstream credentials; the subscription
+            // password appears exactly once (own node only).
+            assert!(decoded.contains("upstream-pwd"), "{fmt}: {decoded}");
+            assert_eq!(decoded.matches("sub-pwd").count(), 1, "{fmt}: {decoded}");
+            assert!(!decoded.contains("sub-1"), "{fmt}: {decoded}");
+        }
+        // Username override likewise own-only (socks renders it).
+        let mut remote_socks = node("远程SOCKS");
+        remote_socks.protocol = "socks".into();
+        remote_socks.settings = json!({"password": "upstream-pwd", "username": "upstream-user"});
+        set_node_meta(&mut remote_socks, "远程SOCKS", 7, "direct", 0);
+        let mut own_socks = node("自有SOCKS");
+        own_socks.protocol = "socks".into();
+        own_socks.settings = json!({"password": "own-pwd", "username": "own-user"});
+        set_node_meta(&mut own_socks, "自有SOCKS", 0, "direct", 0);
+        let (body, _) = render_subscription_body(
+            &[remote_socks, own_socks], "clash",
+            Some("sub-uuid"), Some("sub-pwd"), Some("sub-1"),
+        );
+        assert!(body.contains("upstream-user") && body.contains("upstream-pwd"), "{body}");
+        assert_eq!(body.matches("sub-1").count(), 1, "{body}");
+        assert_eq!(body.matches("sub-pwd").count(), 1, "{body}");
+        // UUID override likewise own-only.
+        let mut remote_vless = node("远程VLESS");
+        set_node_meta(&mut remote_vless, "远程VLESS", 7, "direct", 0);
+        let (body, _) = render_subscription_body(
+            &[remote_vless], "clash", Some("sub-uuid"), None, None,
+        );
+        assert!(body.contains("u1") && !body.contains("sub-uuid"), "{body}");
+    }
+
+    #[test]
+    fn options_limits_and_rule_groups_dedupe() {
+        // Oversized options / arrays / strings rejected at save.
+        let big = json!({"prefix": "x".repeat(MAX_OPTIONS_STRING + 1)}).to_string();
+        assert!(validate_subscription_options(&big).is_err());
+        let big_arr = json!({"ruleGroups": vec!["ai"; MAX_OPTIONS_ARRAY + 1]}).to_string();
+        assert!(validate_subscription_options(&big_arr).is_err());
+        assert!(validate_subscription_options("{bad").is_err());
+        assert!(validate_subscription_options("[]").is_err());
+        assert!(validate_subscription_options("").is_ok());
+        assert!(validate_subscription_options("{}").is_ok());
+        // ruleGroups duplicates/unknown do not expand repeatedly.
+        let nodes = vec![pipe_node(1, "HK 01", "HK", "direct", 0)];
+        let opts = json!({
+            "rules": true,
+            "ruleGroups": ["ai", "ai", "ai", "nope", "cn", "cn"],
+        }).to_string();
+        let (clash, _) = render_subscription_body_pipeline(
+            &nodes, "clash", None, None, None, &opts, None,
+        );
+        assert_eq!(clash.matches("openai.com").count(), 1, "{clash}");
+        assert_eq!(clash.matches("GEOIP,CN").count(), 1, "{clash}");
+        // parse_id_list dedupes and caps.
+        assert_eq!(parse_id_list("1,2,2,3,0,-1,abc"), vec![1, 2, 3]);
+        let many = (1..=10000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        assert_eq!(parse_id_list(&many).len(), MAX_ID_LIST);
+    }
+
+    #[test]
+    fn pipeline_fail_closed_on_bad_filters_and_script() {
+        let base = || vec![
+            pipe_node(1, "HK 01", "HK", "direct", 0),
+            pipe_node(2, "敏感节点", "JP", "direct", 0),
+        ];
+        // Invalid exclude regex: error, not unfiltered delivery.
+        let mut nodes = base();
+        assert!(apply_node_options(
+            &mut nodes, &json!({"exclude": "/[/"}).to_string(),
+        ).is_err());
+        let mut nodes = base();
+        assert!(apply_node_options(
+            &mut nodes, &json!({"include": "/[/"}).to_string(),
+        ).is_err());
+        // Invalid rename regex / malformed rename line.
+        let mut nodes = base();
+        assert!(apply_node_options(
+            &mut nodes, &json!({"rename": "[ => x"}).to_string(),
+        ).is_err());
+        let mut nodes = base();
+        assert!(apply_node_options(
+            &mut nodes, &json!({"rename": "no-separator"}).to_string(),
+        ).is_err());
+        // Script mixing supported filter with unsupported logic:
+        // whole script rejected, nodes untouched by apply (collect
+        // then clears them).
+        let mut nodes = base();
+        let before: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        let script = "function operator(nodes) { return nodes.filter((n) => !/敏感/.test(n.name)).map((n) => { n.server = \"evil\"; return n; }); }";
+        assert!(apply_node_options(
+            &mut nodes, &json!({"script": script}).to_string(),
+        ).is_err());
+        assert_eq!(nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>(), before);
+        // Unsupported method / control flow / wrong order.
+        for script in [
+            "function operator(nodes) { return nodes.filter((n) => !/敏感/.test(n.name)).reverse(); }",
+            "function operator(nodes) { while (true) {} return nodes; }",
+            "function operator(nodes) { return nodes.map((n) => { n.name = n.name.replace(\"HK\", \"敏感\"); return n; }).filter((n) => !/敏感/.test(n.name)); }",
+            "function operator(nodes) { return nodes.filter((n) => n.name.includes(\"HK\")); }",
+        ] {
+            let mut nodes = base();
+            assert!(
+                apply_node_options(&mut nodes, &json!({"script": script}).to_string()).is_err(),
+                "{script}"
+            );
+        }
+        // Chain source filter invalid: error instead of match-all.
+        let mut nodes = base();
+        set_node_meta(&mut nodes[0], "HK 01", 7, "direct", 0);
+        assert!(assign_chain_roles(&mut nodes, &json!({
+            "chainLandingSources": [7],
+            "chainSourceFilters": {"7": "/[/"},
+        }).to_string()).is_err());
+        // Save-time validation catches the same.
+        assert!(validate_subscription_options(
+            &json!({"exclude": "/[/"}).to_string()
+        ).is_err());
+        assert!(validate_subscription_options(
+            &json!({"script": "while(true){}"}).to_string()
+        ).is_err());
+        // Rename expansion is name-capped.
+        let mut nodes = base();
+        apply_node_options(&mut nodes, &json!({
+            "rename": [{"from": ".", "to": "$0$0$0$0$0$0$0$0"}],
+        }).to_string()).unwrap();
+        assert!(nodes.iter().all(|n| n.name.len() <= MAX_NODE_NAME_BYTES));
+    }
+
 }

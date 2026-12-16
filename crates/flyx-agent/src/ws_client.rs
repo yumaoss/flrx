@@ -871,7 +871,7 @@ async fn dispatch_command(
         },
         "TuneCancel" => ok_resp("TuneCancelResponse", "ok", None, cmd.request_id),
         "AgentUpgrade" => match serde_json::from_value::<AgentUpgradeRequest>(cmd.data) {
-            Ok(req) => match upgrade::upgrade_agent(&req.version).await {
+            Ok(req) => match upgrade::upgrade_agent_with_options(&req.version, req.allow_downgrade).await {
                 Ok(out) => ok_resp(
                     "AgentUpgradeResponse",
                     out.message,

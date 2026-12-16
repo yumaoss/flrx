@@ -1469,6 +1469,19 @@ function Editor({
                       拖动节点左侧的手柄，保存后只调整这条订阅里的节点顺序。
                     </p>
                   )}
+                  {preview.scriptError && (
+                    <p className="rounded-lg bg-danger-50 px-3 py-2 text-xs text-danger dark:bg-danger-500/10">
+                      {preview.scriptError}；订阅会先不经过脚本输出
+                    </p>
+                  )}
+                  {preview.warnings?.map((w) => (
+                    <p
+                      key={w}
+                      className="rounded-lg bg-warning-50 px-3 py-2 text-xs text-warning-700 dark:bg-warning-500/10 dark:text-warning"
+                    >
+                      {w}
+                    </p>
+                  ))}
                   {preview.inactiveRelays &&
                     preview.inactiveRelays.length > 0 && (
                       <p className="text-xs text-warning">

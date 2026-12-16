@@ -221,24 +221,41 @@ export const checkNodeStatus = (nodeId?: number) => {
   return Network.post("/node/check-status", params);
 };
 
+export interface NodeUpgradeResult {
+  id: number;
+  success: boolean;
+  version?: string;
+  message?: string;
+  staged?: boolean;
+  /** True when refused as a downgrade; resend with allowDowngrade. */
+  downgrade?: boolean;
+  currentVersion?: string;
+}
 export const upgradeNode = (
   id: number,
   version?: string,
   channel: ReleaseChannel = "stable",
+  allowDowngrade = false,
 ) =>
-  Network.post(
+  Network.post<NodeUpgradeResult>(
     "/node/upgrade",
-    { id, version: version || "", channel },
+    { id, version: version || "", channel, allowDowngrade },
     { timeout: 5 * 60 * 1000 },
   );
 export const batchUpgradeNodes = (
   ids: number[],
   version?: string,
   channel: ReleaseChannel = "stable",
+  allowDowngrade = false,
 ) =>
-  Network.post(
+  Network.post<{
+    version: string;
+    total: number;
+    successCount: number;
+    results: NodeUpgradeResult[];
+  }>(
     "/node/batch-upgrade",
-    { ids, version: version || "", channel },
+    { ids, version: version || "", channel, allowDowngrade },
     { timeout: 15 * 60 * 1000 },
   );
 export const getNodeReleases = (channel: ReleaseChannel = "stable") =>
@@ -597,6 +614,10 @@ export const restoreBackupData = (data: BackupImportPayload) =>
 /** Backups uploaded to a private GitHub Gist (see gist_backup.go). */
 export interface GistBackupStatus {
   configured: boolean;
+  /** Automatic upload actually armed (interval + token + password). */
+  autoBackupEnabled: boolean;
+  /** Non-empty when an interval is set but auto upload is blocked. */
+  autoBackupWarning: string;
   /** The saved token's start and end, e.g. "ghp_••••••••a1b2". */
   tokenHint: string;
   encrypted: boolean;
@@ -629,10 +650,27 @@ export const uploadGistBackup = () =>
   }>("/backup/gist/upload", {}, { timeout: 120000 });
 export const getGistBackupVersions = () =>
   Network.post<GistBackupVersion[]>("/backup/gist/versions");
+export interface GistRestorePreview {
+  preview: boolean;
+  encrypted: boolean;
+  private: boolean;
+  version: string;
+  exportedAt: number;
+  containsSecrets: boolean;
+  sensitiveCategories: string[];
+  requiresPlaintextConfirm: boolean;
+  downgradeBlocked: boolean;
+}
 export const restoreGistBackup = (data: {
   version: string;
   password: string;
-}) => Network.post("/backup/gist/restore", data, { timeout: 120000 });
+  /** Explicit confirmation for restoring an unencrypted backup. */
+  confirmPlaintext?: boolean;
+  previewOnly?: boolean;
+}) =>
+  Network.post<GistRestorePreview>("/backup/gist/restore", data, {
+    timeout: 120000,
+  });
 
 // 验证码相关接口
 export const checkCaptcha = () => Network.post("/captcha/check");
@@ -1363,6 +1401,10 @@ export interface SubPreview {
   items: SubPreviewItem[];
   total: number;
   dropped: number;
+  /** Non-empty when the declarative script could not be applied. */
+  scriptError?: string;
+  /** Pipeline warnings, e.g. chain unsupported in some formats. */
+  warnings?: string[];
   /** Relays of the picked inbounds left out because their forward is paused or deleted. */
   inactiveRelays?: { name: string; reason: string }[];
   /** The picked templates' groups with these nodes. */

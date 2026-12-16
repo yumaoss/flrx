@@ -171,10 +171,40 @@ fn prepare_config_value(
     if trimmed.is_empty() || trimmed == SECRET_MASK {
         return Ok(get_config_value(conn, key).unwrap_or_default());
     }
-    if trimmed.starts_with("enc:") {
-        return Ok(trimmed.to_string());
+    if crate::master_key::MasterKey::is_encrypted(trimmed) {
+        // A pasted ciphertext is only kept when this panel's master
+        // key can decrypt it; foreign-master-key ciphertext (e.g.
+        // from a backup restored without master.key) must be
+        // re-entered as plaintext instead of silently stored dead.
+        if crate::routes::alt_auth::github_secret_decryptable(
+            &state.master_key,
+            &state.jwt_secret,
+            trimmed,
+        ) {
+            // Re-encrypt legacy ciphertext under the master key.
+            if let Some(plain) = state.master_key.decrypt(
+                &state.jwt_secret,
+                "github-oauth",
+                b"github_oauth_secret",
+                trimmed,
+            )
+            .ok()
+            .flatten()
+            {
+                if let Some(enc) =
+                    crate::routes::alt_auth::encrypt_github_secret(&state.master_key, &plain)
+                {
+                    return Ok(enc);
+                }
+            }
+            return Ok(trimmed.to_string());
+        }
+        return Err(
+            "该 GitHub Client Secret 密文无法用当前主密钥解密（恢复备份时未迁移 master.key/FLYX_MASTER_KEY？）；请填写明文 Secret 重新保存"
+                .to_string(),
+        );
     }
-    crate::routes::alt_auth::encrypt_github_secret(&state.jwt_secret, trimmed)
+    crate::routes::alt_auth::encrypt_github_secret(&state.master_key, trimmed)
         .ok_or_else(|| "GitHub Client Secret 加密失败".to_string())
 }
 
@@ -270,6 +300,74 @@ fn password_login_disable_rejected(
 const PASSWORD_LOGIN_DISABLE_ERR: &str =
     "尚未绑定 GitHub 账号或注册通行证密钥，禁止密码登录会锁死管理员账号，已拒绝保存";
 
+/// Keys whose change can strand the admin when password login is
+/// disabled: the disable switch itself and the GitHub credentials
+/// that form the alternative.
+fn lockout_relevant_key(key: &str) -> bool {
+    matches!(
+        key,
+        "admin_password_login_disabled"
+            | "github_login_enabled"
+            | "github_oauth_client_id"
+            | "github_oauth_secret"
+    )
+}
+
+/// Apply one config change inside `tx`, refusing any change that
+/// would leave password login disabled with no working alternative
+/// (GitHub secret is trial-decrypted by the availability check).
+/// Shared by the batch and single update endpoints. A panel that is
+/// already locked (disabled + no alternative) may still edit these
+/// keys — that is how it gets fixed — as long as the edit does not
+/// newly enable the disable switch.
+fn apply_guarded_config(
+    state: &AppState,
+    tx: &rusqlite::Transaction,
+    key: &str,
+    val_str: &str,
+) -> Result<(), String> {
+    let relevant = lockout_relevant_key(key);
+    let (pwd_disabled_before, alternative_before) = if relevant {
+        (
+            config_truthy(
+                get_config_value(tx, "admin_password_login_disabled")
+                    .as_deref()
+                    .unwrap_or(""),
+            ),
+            crate::routes::alt_auth::alternative_login_available(&state.master_key, &state.jwt_secret, tx),
+        )
+    } else {
+        (false, false)
+    };
+    if password_login_disable_rejected(
+        key,
+        val_str,
+        get_config_value(tx, key).as_deref(),
+        alternative_before,
+    ) {
+        return Err(PASSWORD_LOGIN_DISABLE_ERR.to_string());
+    }
+    let stored_val = prepare_config_value(state, tx, key, val_str)?;
+    set_config_value(tx, key, &stored_val).map_err(|e| e.to_string())?;
+    if relevant {
+        let pwd_disabled_after = config_truthy(
+            get_config_value(tx, "admin_password_login_disabled")
+                .as_deref()
+                .unwrap_or(""),
+        );
+        if pwd_disabled_after
+            && !crate::routes::alt_auth::alternative_login_available(&state.master_key, &state.jwt_secret, tx)
+            && (alternative_before || !pwd_disabled_before)
+        {
+            return Err(
+                "密码登录已禁用，该修改会使最后一个可用的替代登录方式失效，已拒绝保存"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let Some(obj) = req.as_object() else {
         return err_msg("请求参数错误");
@@ -292,36 +390,8 @@ pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>
             } else {
                 v.to_string()
             };
-            if password_login_disable_rejected(
-                key,
-                &val_str,
-                get_config_value(&tx, key).as_deref(),
-                crate::routes::alt_auth::alternative_login_available(&tx),
-            ) {
-                return err_msg(PASSWORD_LOGIN_DISABLE_ERR);
-            }
-            // Disabling GitHub login while password login is disabled
-            // and no passkey exists would lock the admin out.
-            if key == "github_login_enabled"
-                && !config_truthy(&val_str)
-                && config_truthy(
-                    get_config_value(&tx, "admin_password_login_disabled")
-                        .as_deref()
-                        .unwrap_or(""),
-                )
-                && tx
-                    .query_row("SELECT COUNT(*) FROM user_passkey", [], |r| r.get::<_, i64>(0))
-                    .unwrap_or(0)
-                    == 0
-            {
-                return err_msg("密码登录已禁用且未注册通行证密钥，不能关闭 GitHub 登录");
-            }
-            let stored_val = match prepare_config_value(&state, &tx, key, &val_str) {
-                Ok(v) => v,
-                Err(e) => return err_msg(e),
-            };
-            if let Err(e) = set_config_value(&tx, key, &stored_val) {
-                return err_code(-2, e.to_string());
+            if let Err(e) = apply_guarded_config(&state, &tx, key, &val_str) {
+                return err_msg(e);
             }
         }
         if let Err(e) = tx.commit() {
@@ -350,22 +420,17 @@ pub async fn config_update_single(
         .unwrap_or_default();
 
     {
-        let Ok(conn) = state.db.get() else {
+        let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        if password_login_disable_rejected(
-            &name,
-            &val,
-            get_config_value(&conn, &name).as_deref(),
-            crate::routes::alt_auth::alternative_login_available(&conn),
-        ) {
-            return err_msg(PASSWORD_LOGIN_DISABLE_ERR);
-        }
-        let stored_val = match prepare_config_value(&state, &conn, &name, &val) {
-            Ok(v) => v,
-            Err(e) => return err_msg(e),
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        if let Err(e) = set_config_value(&conn, &name, &stored_val) {
+        if let Err(e) = apply_guarded_config(&state, &tx, &name, &val) {
+            return err_msg(e);
+        }
+        if let Err(e) = tx.commit() {
             return err_code(-2, e.to_string());
         }
     }
@@ -2355,7 +2420,7 @@ pub async fn backup_import(
         // Imported rules only go live after a manual re-sync (H6);
         // needsSync lets the UI say so instead of implying success.
         "needsSync": true,
-        "notice": "导入完成，未自动同步 nft/内核；请检查 skippedSensitive 后手动重新下发/同步节点配置。管理员账号不从备份恢复。",
+        "notice": "导入完成，未自动同步 nft/内核；请检查 skippedSensitive 后手动重新下发/同步节点配置。管理员账号不从备份恢复。备份不含主密钥（数据目录 master.key / FLYX_MASTER_KEY）：若本机主密钥与备份来源不同，Gist、Cloudflare、GitHub 等加密凭据将无法解密，需在对应设置中重新填写。",
         "configsImported": configs_imported,
         "usersImported": users_imported,
         "nodesImported": nodes_imported,

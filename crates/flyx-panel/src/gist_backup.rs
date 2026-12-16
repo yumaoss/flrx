@@ -5,15 +5,21 @@
 //! never leak the GitHub token or backup password (even encrypted),
 //! and restoring a backup cannot overwrite the Gist settings that
 //! were used to fetch it. Both secrets are AES-256-GCM encrypted at
-//! rest with a key derived from the panel JWT secret and distinct
-//! AADs; neither is returned by any endpoint or written to logs.
+//! rest under the panel master key (see master_key.rs; legacy
+//! JWT-derived ciphertexts still decrypt and are migrated at
+//! startup) with distinct AADs; neither is returned by any endpoint
+//! or written to logs.
 //!
 //! Upload reuses the local backup export (full scope, optional
 //! password envelope) and restore reuses the local backup import,
-//! including its sensitive-field handling. Restoring is an explicit
-//! admin action against the admin's own Gist, so it confirms
-//! sensitive fields; the import still never restores `jwt_secret`
-//! or admin accounts.
+//! including its sensitive-field handling. Automatic upload
+//! requires a backup password (never plaintext); the Gist must be
+//! private and owned by the token's account for every operation.
+//! Restore confirms sensitive fields only past the integrity gate:
+//! a verified encrypted envelope, or explicit plaintext
+//! confirmation when no password is configured (plaintext is
+//! refused outright otherwise, as a downgrade). The import still
+//! never restores `jwt_secret` or admin accounts.
 
 use crate::db::record_audit;
 use crate::middleware::AuthUser;
@@ -22,7 +28,9 @@ use crate::routes::helpers::{bool_field, err_code, err_msg, i64_field, ok, str_f
 use crate::state::AppState;
 use axum::{extract::State, response::IntoResponse, Extension, Json};
 use chrono::Utc;
-use flyx_common::crypto::{encrypt_backup, AesCrypto};
+use flyx_common::crypto::{
+    decrypt_backup, encrypt_backup, BackupEnvelope, BACKUP_ENVELOPE_FORMAT,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -32,7 +40,6 @@ use tracing::warn;
 
 const GIST_FILENAME: &str = "flyx-backup.json";
 const GIST_DESCRIPTION: &str = "FLYX panel backup (private)";
-const SECRET_PREFIX: &str = "enc:v1:";
 const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
 const MAX_API_BYTES: u64 = 16 * 1024 * 1024;
 const API_TIMEOUT: Duration = Duration::from_secs(30);
@@ -136,16 +143,10 @@ fn save_config(conn: &Connection, cfg: &StoredConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn secret_crypto(state: &AppState) -> Result<AesCrypto, String> {
-    AesCrypto::new(&format!("{}|gist-backup", state.jwt_secret))
-        .map_err(|_| "Gist 备份密钥初始化失败".to_string())
-}
-
 fn encrypt_secret(state: &AppState, kind: &str, plain: &str) -> Result<String, String> {
-    let crypto = secret_crypto(state)?;
-    crypto
-        .encrypt_with_aad(plain.as_bytes(), format!("gist-backup:{kind}").as_bytes())
-        .map(|cipher| format!("{SECRET_PREFIX}{cipher}"))
+    state
+        .master_key
+        .encrypt("gist-backup", format!("gist-backup:{kind}").as_bytes(), plain)
         .map_err(|_| "加密保存 Gist 备份凭据失败".to_string())
 }
 
@@ -153,18 +154,18 @@ fn decrypt_secret(state: &AppState, kind: &str, stored: &str) -> Result<Option<S
     if stored.is_empty() {
         return Ok(None);
     }
-    let Some(cipher) = stored.strip_prefix(SECRET_PREFIX) else {
+    match state.master_key.decrypt(
+        &state.jwt_secret,
+        "gist-backup",
+        format!("gist-backup:{kind}").as_bytes(),
+        stored,
+    ) {
+        Ok(Some(plain)) => Ok(Some(plain)),
         // Never accept a plaintext row: this table only ever writes
         // encrypted values, so anything else is corruption/tampering.
-        return Err("已保存的 Gist 备份凭据格式无效，请重新保存".into());
-    };
-    let crypto = secret_crypto(state)?;
-    let (plain, _) = crypto
-        .decrypt_with_aad(cipher, format!("gist-backup:{kind}").as_bytes())
-        .map_err(|_| "已保存的 Gist 备份凭据无法解密，请重新保存".to_string())?;
-    String::from_utf8(plain)
-        .map(Some)
-        .map_err(|_| "已保存的 Gist 备份凭据无法解密，请重新保存".into())
+        Ok(None) => Err("已保存的 Gist 备份凭据格式无效，请重新保存".into()),
+        Err(e) => Err(e),
+    }
 }
 
 fn token_hint(token: &str) -> String {
@@ -190,8 +191,17 @@ fn status_value(state: &AppState, cfg: &StoredConfig) -> Value {
     } else {
         String::new()
     };
+    let auto_blocked = cfg.interval_hours > 0 && cfg.password_enc.is_empty();
     json!({
         "configured": !cfg.token_enc.is_empty(),
+        "autoBackupEnabled": cfg.interval_hours > 0
+            && !cfg.token_enc.is_empty()
+            && !cfg.password_enc.is_empty(),
+        "autoBackupWarning": if auto_blocked {
+            "未设置备份加密密码，自动备份已禁用（明文备份不会自动上传）；请设置至少 12 位备份密码或关闭自动上传"
+        } else {
+            ""
+        },
         "tokenHint": hint,
         "encrypted": !cfg.password_enc.is_empty(),
         "intervalHours": cfg.interval_hours,
@@ -241,10 +251,69 @@ fn valid_version(version: &str) -> bool {
         && version.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn auto_due(interval_hours: i64, configured: bool, last_at: i64, now_ms: i64) -> bool {
+fn auto_due(
+    interval_hours: i64,
+    configured: bool,
+    encrypted: bool,
+    last_at: i64,
+    now_ms: i64,
+) -> bool {
+    // Automatic uploads carry the full secret-bearing export; never
+    // send it unencrypted. Manual upload stays an explicit choice.
     configured
+        && encrypted
         && interval_hours > 0
         && (last_at <= 0 || now_ms.saturating_sub(last_at) >= interval_hours * 3_600_000)
+}
+
+fn valid_backup_password(password: &str) -> bool {
+    // New passwords only; a shorter stored password keeps working
+    // until the admin changes it.
+    password.chars().count() >= 12
+}
+
+fn is_backup_envelope(payload: &Value) -> bool {
+    payload.get("format").and_then(|v| v.as_str()) == Some(BACKUP_ENVELOPE_FORMAT)
+        && payload.get("ciphertext").and_then(|v| v.as_str()).is_some()
+        && payload.get("salt").and_then(|v| v.as_str()).is_some()
+        && payload.get("nonce").and_then(|v| v.as_str()).is_some()
+}
+
+/// Whether a restore may proceed, and whether sensitive fields may
+/// be confirmed. An encrypted envelope proves integrity via AEAD;
+/// plaintext needs an explicit confirmation, and is refused outright
+/// when a backup password is configured (downgrade protection).
+fn restore_gate(
+    has_stored_password: bool,
+    envelope: bool,
+    confirm_plaintext: bool,
+) -> Result<(), String> {
+    if envelope {
+        return Ok(());
+    }
+    if has_stored_password {
+        return Err(
+            "已设置备份加密密码，但 Gist 中是明文备份，拒绝恢复（疑似被降级替换）".into(),
+        );
+    }
+    if !confirm_plaintext {
+        return Err(
+            "Gist 中是未加密的明文备份，恢复需显式确认（confirmPlaintext=true）".into(),
+        );
+    }
+    Ok(())
+}
+
+fn gist_is_private(gist: &Value) -> bool {
+    gist.get("public").and_then(|v| v.as_bool()) == Some(false)
+}
+
+fn gist_owner_id(gist: &Value) -> Option<i64> {
+    gist.get("owner")?.get("id")?.as_i64()
+}
+
+fn encode_segment(segment: &str) -> String {
+    urlencoding::encode(segment).into_owned()
 }
 
 fn sanitize_error(message: &str, secret: &str) -> String {
@@ -282,6 +351,26 @@ fn github_error(status: reqwest::StatusCode, body: &[u8], secret: &str) -> Strin
     }
 }
 
+/// Stream the body with a hard cap so a huge (or gzip-inflated)
+/// response is aborted while reading, not after full download.
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err("response too large".into());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "read failed".to_string())?
+    {
+        if out.len().saturating_add(chunk.len()) > cap {
+            return Err("response too large".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 async fn github_call(
     state: &AppState,
     token: &str,
@@ -306,16 +395,9 @@ async fn github_call(
         .await
         .map_err(|_| "无法连接 GitHub API（网络错误）".to_string())?;
     let status = resp.status();
-    if resp.content_length().is_some_and(|n| n > MAX_API_BYTES) {
-        return Err("GitHub API 响应过大".into());
-    }
-    let bytes = resp
-        .bytes()
+    let bytes = read_body_capped(resp, MAX_API_BYTES as usize)
         .await
-        .map_err(|_| "读取 GitHub API 响应失败".to_string())?;
-    if bytes.len() as u64 > MAX_API_BYTES {
-        return Err("GitHub API 响应过大".into());
-    }
+        .map_err(|_| "GitHub API 响应过大或读取失败".to_string())?;
     if !status.is_success() {
         return Err(github_error(status, &bytes, token));
     }
@@ -353,13 +435,9 @@ fn gist_file(gist: &Value) -> Result<(Option<String>, Option<String>, bool), Str
         .get("files")
         .and_then(|v| v.as_object())
         .ok_or_else(|| "Gist 中没有备份文件".to_string())?;
-    let file = files.get(GIST_FILENAME).or_else(|| {
-        if files.len() == 1 {
-            files.values().next()
-        } else {
-            None
-        }
-    });
+    // Only the agreed filename counts; never fall back to an
+    // arbitrary single file someone placed in the Gist.
+    let file = files.get(GIST_FILENAME);
     let Some(file) = file else {
         return Err(format!("Gist 中没有 {GIST_FILENAME} 文件"));
     };
@@ -383,6 +461,9 @@ fn valid_raw_url(raw: &str) -> bool {
         return false;
     };
     url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
         && matches!(
             url.host_str(),
             Some("gist.githubusercontent.com") | Some("raw.githubusercontent.com")
@@ -403,19 +484,9 @@ async fn fetch_raw(state: &AppState, token: &str, raw_url: &str) -> Result<Strin
         .await
         .map_err(|_| "下载 Gist 备份文件失败（网络错误）".to_string())?;
     let status = resp.status();
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_BACKUP_BYTES as u64)
-    {
-        return Err("Gist 备份文件过大".into());
-    }
-    let bytes = resp
-        .bytes()
+    let bytes = read_body_capped(resp, MAX_BACKUP_BYTES)
         .await
-        .map_err(|_| "下载 Gist 备份文件失败".to_string())?;
-    if bytes.len() > MAX_BACKUP_BYTES {
-        return Err("Gist 备份文件过大".into());
-    }
+        .map_err(|_| "Gist 备份文件过大或下载失败".to_string())?;
     if !status.is_success() {
         return Err(github_error(status, &bytes, token));
     }
@@ -487,6 +558,65 @@ fn record_attempt(state: &AppState, error: Option<&str>) {
     }
 }
 
+/// The Gist must be private and owned by the token's account.
+/// Returns Err with a marker the caller can match for owner drift.
+async fn verify_gist_ownership(
+    state: &AppState,
+    token: &str,
+    gist: &Value,
+) -> Result<(), String> {
+    if !gist_is_private(gist) {
+        return Err("Gist 不是私有状态，拒绝操作以免泄漏备份内容；请删除该 Gist 后重新上传".into());
+    }
+    let owner = gist_owner_id(gist).ok_or_else(|| "无法确认 Gist 所有者，拒绝操作".to_string())?;
+    let me = github_call(state, token, reqwest::Method::GET, "/user", None).await?;
+    let my_id = me
+        .get("id")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| "无法确认 GitHub 令牌所属账号".to_string())?;
+    if owner != my_id {
+        return Err("Gist 所有者与当前 GitHub 令牌账号不一致".into());
+    }
+    Ok(())
+}
+
+/// Full backup file content from a Gist object (inline or raw).
+async fn gist_content(state: &AppState, token: &str, gist: &Value) -> Result<String, String> {
+    let (content, raw_url, truncated) = gist_file(gist)?;
+    if truncated || content.is_none() {
+        let raw_url = raw_url.ok_or_else(|| "Gist 备份文件内容不完整".to_string())?;
+        fetch_raw(state, token, &raw_url).await
+    } else {
+        Ok(content.unwrap_or_default())
+    }
+}
+
+/// Content hash of what is actually in the Gist right now, in the
+/// same terms as the local hash, or None if it cannot be verified
+/// (tampered/unparseable/wrong password) — which forces re-upload.
+async fn remote_content_hash(
+    state: &AppState,
+    token: &str,
+    gist: &Value,
+    password: Option<&str>,
+    secret_version: i64,
+) -> Option<String> {
+    let content = gist_content(state, token, gist).await.ok()?;
+    let payload: Value = serde_json::from_str(&content).ok()?;
+    if is_backup_envelope(&payload) {
+        let pw = password?;
+        let envelope: BackupEnvelope = serde_json::from_value(payload).ok()?;
+        let plain = decrypt_backup(&envelope, pw).ok()?;
+        let inner: Value = serde_json::from_slice(&plain).ok()?;
+        Some(content_hash(&inner, true, secret_version))
+    } else if password.is_some() {
+        // Downgraded to plaintext remotely: never a no-op.
+        None
+    } else {
+        Some(content_hash(&payload, false, secret_version))
+    }
+}
+
 async fn upload_inner(
     state: &AppState,
     auth: &Option<Extension<AuthUser>>,
@@ -524,22 +654,51 @@ async fn upload_inner(
     let encrypted = password.is_some();
     let hash = content_hash(&payload, encrypted, cfg.secret_version);
 
-    if !cfg.gist_id.is_empty() && hash == cfg.last_content_hash {
-        // Verify the Gist still exists before declaring a no-op; a
-        // deleted Gist must be recreated, not silently skipped.
+    if !cfg.gist_id.is_empty() {
+        // Always inspect the existing Gist before writing secrets to
+        // it: it must still be private and ours.
         match github_call(
             state,
             &token,
             reqwest::Method::GET,
-            &format!("/gists/{}", cfg.gist_id),
+            &format!("/gists/{}", encode_segment(&cfg.gist_id)),
             None,
         )
         .await
         {
             Ok(gist) => {
-                if gist_file(&gist).is_ok() {
-                    record_attempt(state, None);
-                    return Ok((false, "备份内容未变化，未重复上传".into()));
+                if !gist_is_private(&gist) {
+                    return Err(
+                        "现有 Gist 不是私有状态，已中止上传以免泄漏；请删除该 Gist 后重新上传"
+                            .into(),
+                    );
+                }
+                match verify_gist_ownership(state, &token, &gist).await {
+                    Ok(()) => {
+                        if hash == cfg.last_content_hash {
+                            // No-op only if the remote content really
+                            // matches; tampering forces a re-upload.
+                            let remote = remote_content_hash(
+                                state,
+                                &token,
+                                &gist,
+                                password.as_deref(),
+                                cfg.secret_version,
+                            )
+                            .await;
+                            if remote.as_deref() == Some(hash.as_str()) {
+                                record_attempt(state, None);
+                                return Ok((false, "备份内容未变化，未重复上传".into()));
+                            }
+                        }
+                    }
+                    Err(e) if e.contains("所有者") => {
+                        // Token now belongs to another account:
+                        // start a fresh private Gist instead.
+                        cfg.gist_id.clear();
+                        cfg.gist_url.clear();
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             Err(e) if e.contains("不存在") => {
@@ -590,7 +749,7 @@ async fn upload_inner(
             state,
             &token,
             reqwest::Method::PATCH,
-            &format!("/gists/{}", cfg.gist_id),
+            &format!("/gists/{}", encode_segment(&cfg.gist_id)),
             Some(body.clone()),
         )
         .await
@@ -603,6 +762,23 @@ async fn upload_inner(
             other => other,
         }
     }?;
+    if !gist_is_private(&result) {
+        // Never leave a secret-bearing backup in a public Gist:
+        // delete what was just created and alert.
+        if let Some(id) = result.get("id").and_then(|v| v.as_str()) {
+            if valid_gist_id(id) {
+                let _ = github_call(
+                    state,
+                    &token,
+                    reqwest::Method::DELETE,
+                    &format!("/gists/{}", encode_segment(id)),
+                    None,
+                )
+                .await;
+            }
+        }
+        return Err("GitHub 返回的 Gist 不是私有状态，已删除并中止；请检查令牌权限后重试".into());
+    }
     let gist_id = result
         .get("id")
         .and_then(|v| v.as_str())
@@ -634,13 +810,18 @@ async fn upload_inner(
     Ok((true, "已上传到 Gist".into()))
 }
 
+enum UploadError {
+    Busy,
+    Failed(String),
+}
+
 async fn run_upload(
     state: &AppState,
     auth: &Option<Extension<AuthUser>>,
     automatic: bool,
-) -> Result<(bool, String), String> {
+) -> Result<(bool, String), UploadError> {
     let Some(_guard) = BusyGuard::acquire() else {
-        return Err("Gist 备份正在进行中，请稍后再试".into());
+        return Err(UploadError::Busy);
     };
     match upload_inner(state, auth).await {
         Ok(result) => Ok(result),
@@ -648,7 +829,7 @@ async fn run_upload(
             let clean = sanitize_error(&e, "");
             record_attempt(state, Some(&clean));
             warn!(automatic, error = %clean, "gist backup upload failed");
-            Err(clean)
+            Err(UploadError::Failed(clean))
         }
     }
 }
@@ -666,6 +847,7 @@ pub async fn evaluate_auto_backup(state: &AppState) {
         auto_due(
             cfg.interval_hours,
             !cfg.token_enc.is_empty(),
+            !cfg.password_enc.is_empty(),
             cfg.last_at,
             Utc::now().timestamp_millis(),
         )
@@ -673,7 +855,9 @@ pub async fn evaluate_auto_backup(state: &AppState) {
     if !due {
         return;
     }
-    if let Err(e) = run_upload(state, &None, true).await {
+    // Busy (manual upload/restore in progress) is not a failure:
+    // no notification, no attempt recorded, retry next tick.
+    if let Err(UploadError::Failed(e)) = run_upload(state, &None, true).await {
         crate::notify::send_notify(
             state,
             "backup_failed",
@@ -713,9 +897,11 @@ pub async fn gist_save(
         return err_msg("自动上传间隔无效（可选：关闭/6/12/24/168 小时）");
     }
     let mut secret_changed = false;
+    let mut token_changed = false;
     if bool_field(&req, &["clearToken"], false) {
         if !cfg.token_enc.is_empty() {
             secret_changed = true;
+            token_changed = true;
         }
         cfg.token_enc.clear();
     } else {
@@ -724,12 +910,27 @@ pub async fn gist_save(
             if !valid_token_shape(&token) {
                 return err_msg("GitHub 令牌格式无效");
             }
+            let old = decrypt_secret(&state, "token", &cfg.token_enc)
+                .ok()
+                .flatten();
+            if old.as_deref() != Some(token.as_str()) {
+                token_changed = true;
+            }
             match encrypt_secret(&state, "token", &token) {
                 Ok(enc) => cfg.token_enc = enc,
                 Err(e) => return err_msg(e),
             }
             secret_changed = true;
         }
+    }
+    if token_changed {
+        // A different token may be a different account: drop the old
+        // Gist association so we never write to / restore from a
+        // Gist this token does not own.
+        cfg.gist_id.clear();
+        cfg.gist_url.clear();
+        cfg.last_content_hash.clear();
+        cfg.last_upload = 0;
     }
     if bool_field(&req, &["clearPassword"], false) {
         if !cfg.password_enc.is_empty() {
@@ -739,8 +940,8 @@ pub async fn gist_save(
     } else {
         let password = str_field(&req, &["password"]);
         if !password.is_empty() {
-            if password.chars().count() < 8 {
-                return err_msg("备份加密密码至少 8 位");
+            if !valid_backup_password(&password) {
+                return err_msg("备份加密密码至少 12 位");
             }
             match encrypt_secret(&state, "password", &password) {
                 Ok(enc) => cfg.password_enc = enc,
@@ -748,6 +949,11 @@ pub async fn gist_save(
             }
             secret_changed = true;
         }
+    }
+    if interval > 0 && cfg.password_enc.is_empty() {
+        return err_msg(
+            "开启自动上传前请先设置至少 12 位备份加密密码（明文备份不会自动上传）",
+        );
     }
     cfg.interval_hours = interval;
     if secret_changed {
@@ -789,7 +995,8 @@ pub async fn gist_upload(
                 "status": status,
             }))
         }
-        Err(e) => err_msg(e),
+        Err(UploadError::Busy) => err_msg("Gist 备份正在进行中，请稍后再试"),
+        Err(UploadError::Failed(e)) => err_msg(e),
     }
 }
 
@@ -815,18 +1022,22 @@ pub async fn gist_versions(
         Ok(v) => v,
         Err(e) => return err_msg(e),
     };
-    match github_call(
+    let gist = match github_call(
         &state,
         &token,
         reqwest::Method::GET,
-        &format!("/gists/{}", cfg.gist_id),
+        &format!("/gists/{}", encode_segment(&cfg.gist_id)),
         None,
     )
     .await
     {
-        Ok(gist) => ok(json!(parse_versions(&gist))),
-        Err(e) => err_msg(sanitize_error(&e, &token)),
+        Ok(gist) => gist,
+        Err(e) => return err_msg(sanitize_error(&e, &token)),
+    };
+    if let Err(e) = verify_gist_ownership(&state, &token, &gist).await {
+        return err_msg(sanitize_error(&e, &token));
     }
+    ok(json!(parse_versions(&gist)))
 }
 
 pub async fn gist_restore(
@@ -850,28 +1061,24 @@ pub async fn gist_restore(
         Err(e) => return err_msg(e),
     };
     let path = if version.is_empty() {
-        format!("/gists/{}", cfg.gist_id)
+        format!("/gists/{}", encode_segment(&cfg.gist_id))
     } else {
-        format!("/gists/{}/{}", cfg.gist_id, version)
+        format!(
+            "/gists/{}/{}",
+            encode_segment(&cfg.gist_id),
+            encode_segment(&version)
+        )
     };
     let gist = match github_call(&state, &token, reqwest::Method::GET, &path, None).await {
         Ok(v) => v,
         Err(e) => return err_msg(sanitize_error(&e, &token)),
     };
-    let (content, raw_url, truncated) = match gist_file(&gist) {
-        Ok(v) => v,
-        Err(e) => return err_msg(e),
-    };
-    let content = if truncated || content.is_none() {
-        let Some(raw_url) = raw_url else {
-            return err_msg("Gist 备份文件内容不完整");
-        };
-        match fetch_raw(&state, &token, &raw_url).await {
-            Ok(c) => c,
-            Err(e) => return err_msg(sanitize_error(&e, &token)),
-        }
-    } else {
-        content.unwrap_or_default()
+    if let Err(e) = verify_gist_ownership(&state, &token, &gist).await {
+        return err_msg(sanitize_error(&e, &token));
+    }
+    let content = match gist_content(&state, &token, &gist).await {
+        Ok(c) => c,
+        Err(e) => return err_msg(sanitize_error(&e, &token)),
     };
     if content.len() > MAX_BACKUP_BYTES {
         return err_msg("Gist 备份文件过大");
@@ -883,16 +1090,50 @@ pub async fn gist_restore(
     if !payload.is_object() {
         return err_msg("Gist 备份文件格式无效");
     }
+    let envelope = is_backup_envelope(&payload);
+    let stored_password = match decrypt_secret(&state, "password", &cfg.password_enc) {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    // Optional preview stage: report what would be restored without
+    // importing anything.
+    if bool_field(&req, &["previewOnly", "preview"], false) {
+        return ok(json!({
+            "preview": true,
+            "encrypted": envelope,
+            "private": true,
+            "version": if version.is_empty() { "latest" } else { version.as_str() },
+            "exportedAt": payload.get("exportedAt").cloned().unwrap_or(json!(0)),
+            "containsSecrets": payload.get("containsSecrets").cloned().unwrap_or(json!(false)),
+            "sensitiveCategories": payload.get("sensitiveCategories").cloned().unwrap_or(json!([])),
+            "requiresPlaintextConfirm": !envelope,
+            "downgradeBlocked": !envelope && stored_password.is_some(),
+        }));
+    }
+    let confirm_plaintext = bool_field(&req, &["confirmPlaintext", "confirm_plaintext"], false);
+    if let Err(e) = restore_gate(stored_password.is_some(), envelope, confirm_plaintext) {
+        return err_msg(e);
+    }
     // Gist settings live outside the backup; never let a restored
     // config blob resurrect stale Gist keys.
     strip_gist_config_keys(&mut payload);
     if let Value::Object(ref mut obj) = payload {
-        if !password.is_empty() {
-            obj.insert("password".into(), json!(password));
+        // Envelope: explicit password wins, else the stored one
+        // (AEAD decryption then proves the backup is untampered).
+        let effective_password = if !password.is_empty() {
+            password.clone()
+        } else {
+            stored_password.clone().unwrap_or_default()
+        };
+        if envelope && effective_password.is_empty() {
+            return err_msg("这是加密备份，恢复时必须提供备份密码");
         }
-        // Explicit admin restore of their own Gist: confirm sensitive
-        // fields so credentials actually come back. The import still
-        // refuses jwt_secret and admin accounts.
+        if !effective_password.is_empty() {
+            obj.insert("password".into(), json!(effective_password));
+        }
+        // Sensitive fields are confirmed only past the gate above:
+        // verified envelope, or explicit plaintext confirmation.
+        // The import still refuses jwt_secret and admin accounts.
         obj.insert("confirmSensitive".into(), json!(true));
     }
     let Json(resp) = backup_import(State(state.clone()), auth.clone(), Json(payload)).await;
@@ -941,12 +1182,14 @@ mod tests {
     #[test]
     fn auto_due_rules() {
         let hour = 3_600_000;
-        assert!(!auto_due(0, true, 0, 100 * hour));
-        assert!(!auto_due(24, false, 0, 100 * hour));
-        assert!(auto_due(24, true, 0, 100 * hour));
-        assert!(!auto_due(24, true, 90 * hour, 100 * hour));
-        assert!(auto_due(24, true, 76 * hour, 100 * hour));
-        assert!(auto_due(6, true, 94 * hour, 100 * hour));
+        assert!(!auto_due(0, true, true, 0, 100 * hour));
+        assert!(!auto_due(24, false, true, 0, 100 * hour));
+        // No backup password: automatic plaintext upload never due.
+        assert!(!auto_due(24, true, false, 0, 100 * hour));
+        assert!(auto_due(24, true, true, 0, 100 * hour));
+        assert!(!auto_due(24, true, true, 90 * hour, 100 * hour));
+        assert!(auto_due(24, true, true, 76 * hour, 100 * hour));
+        assert!(auto_due(6, true, true, 94 * hour, 100 * hour));
     }
 
     #[test]
@@ -982,6 +1225,8 @@ mod tests {
         assert!(raw.is_some());
         assert!(!truncated);
         assert!(gist_file(&json!({"files": {}})).is_err());
+        // No single-file fallback to an arbitrary planted file.
+        assert!(gist_file(&json!({"files": {"evil.json": {"content": "{}"}}})).is_err());
     }
 
     #[test]
@@ -999,6 +1244,45 @@ mod tests {
         );
         assert!(!err.contains("ghp_secret"));
         assert!(err.contains("[redacted]"));
+    }
+
+    #[test]
+    fn restore_gate_and_envelope_detection() {
+        let envelope = json!({
+            "format": "flyx-backup-encrypted", "version": 1,
+            "ciphertext": "x", "salt": "y", "nonce": "z"
+        });
+        assert!(is_backup_envelope(&envelope));
+        assert!(!is_backup_envelope(&json!({"format": "flyx-backup-encrypted"})));
+        assert!(!is_backup_envelope(&json!({"configs": {}})));
+        // Envelope always passes the gate (AEAD verifies integrity).
+        assert!(restore_gate(true, true, false).is_ok());
+        assert!(restore_gate(false, true, false).is_ok());
+        // Plaintext with a configured password = downgrade, refused
+        // even with confirmation.
+        assert!(restore_gate(true, false, true).is_err());
+        // Plaintext without password needs explicit confirmation.
+        assert!(restore_gate(false, false, false).is_err());
+        assert!(restore_gate(false, false, true).is_ok());
+    }
+
+    #[test]
+    fn password_strength_and_gist_privacy() {
+        assert!(!valid_backup_password("short"));
+        assert!(!valid_backup_password("12345678"));
+        assert!(valid_backup_password("123456789012"));
+        assert!(gist_is_private(&json!({"public": false})));
+        assert!(!gist_is_private(&json!({"public": true})));
+        assert!(!gist_is_private(&json!({})));
+        assert_eq!(gist_owner_id(&json!({"owner": {"id": 42}})), Some(42));
+        assert_eq!(gist_owner_id(&json!({})), None);
+        assert_eq!(encode_segment("a/b c"), "a%2Fb%20c");
+        assert!(!valid_raw_url(
+            "https://user@gist.githubusercontent.com/x"
+        ));
+        assert!(!valid_raw_url(
+            "https://gist.githubusercontent.com:8443/x"
+        ));
     }
 
     #[test]

@@ -998,6 +998,59 @@ const THEME_FILE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const THEME_MAX_ENTRIES: usize = 2000;
 const THEME_API_VERSION: i64 = 1;
 
+/// CSP for status-theme documents (/status*, /status-preview*), builtin
+/// included. `sandbox allow-scripts` without `allow-same-origin` puts the
+/// theme in an opaque origin: its scripts run, but they cannot read panel
+/// storage/cookies or make credentialed same-origin calls, so a hostile
+/// theme previewed by an admin cannot drive admin APIs. Because the
+/// origin is opaque, `'self'` would match nothing, so subresources and
+/// fetches are allowed by scheme instead; the public status data APIs
+/// answer with `Access-Control-Allow-Origin: *` (no credentials) so the
+/// sandboxed page can still load its data. Inline theme scripts are
+/// allowed for the same reason: inside the sandbox they hold no panel
+/// privileges. No allow-top-navigation/popups/forms: theme links can
+/// navigate the status tab itself but cannot hijack the panel tab.
+pub const STATUS_THEME_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src http: https: 'unsafe-inline' 'wasm-unsafe-eval'; style-src http: https: 'unsafe-inline'; img-src http: https: data: blob:; font-src http: https: data:; connect-src http: https: ws: wss:; media-src http: https: data: blob:; worker-src blob:; manifest-src http: https:; frame-src http: https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Paths that serve theme documents/assets and must get the sandbox CSP
+/// instead of the panel CSP. Exact `/status` plus the two prefixes;
+/// lookalikes such as `/statuspage` are panel routes, not themes.
+pub fn is_status_theme_path(path: &str) -> bool {
+    path == "/status" || path.starts_with("/status/") || path.starts_with("/status-preview/")
+}
+
+/// Public status data APIs the sandboxed theme page reads cross-origin
+/// (opaque origin). These get credential-free CORS in the security
+/// headers middleware; admin APIs never do.
+pub fn is_public_status_api_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/public/status"
+            | "/api/v1/public/status/history"
+            | "/api/v1/public/status/ping-history"
+            | "/api/v1/public/status/theme-config"
+    )
+}
+
+/// Preflight for the public status APIs (a theme fetch with custom
+/// headers from its opaque origin). The CORS headers themselves are
+/// added by the security headers middleware; no credentials are allowed.
+pub async fn public_status_options() -> impl IntoResponse {
+    StatusCode::NO_CONTENT
+}
+
+/// Whether the public status page is switched on. Theme documents are
+/// not served at all while it is off (admin preview excepted).
+fn status_page_enabled(state: &AppState) -> bool {
+    state
+        .db
+        .get()
+        .ok()
+        .and_then(|c| get_config_value(&c, "status_page_enabled"))
+        .map(|v| v == "true")
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 struct ThemeManifest {
     name: String,
@@ -1005,6 +1058,9 @@ struct ThemeManifest {
     description: String,
     version: String,
     author: String,
+    /// Self-declared homepage from theme.json. Parsed for completeness
+    /// but never used as an update source (see `theme_source_url`).
+    #[allow(dead_code)]
     url: String,
     flyx_api: i64,
     config: Value,
@@ -1310,14 +1366,18 @@ fn scan_installed_themes(state: &AppState) -> Vec<(ThemeManifest, PathBuf)> {
     out
 }
 
-fn theme_source_url(state: &AppState, short: &str, manifest: &ThemeManifest) -> String {
+/// The update source recorded when an admin installed the theme from
+/// GitHub. The manifest's self-declared `url` is deliberately NOT a
+/// source: a theme package must not be able to point its own update
+/// button at a repository the admin never chose.
+fn theme_source_url(state: &AppState, short: &str) -> Option<String> {
     state
         .db
         .get()
         .ok()
         .and_then(|c| get_config_value(&c, &format!("status_theme_src_{short}")))
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| manifest.url.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn theme_list_entry(
@@ -1332,7 +1392,7 @@ fn theme_list_entry(
         "description": manifest.description,
         "version": manifest.version,
         "author": manifest.author,
-        "url": theme_source_url(state, &manifest.short, manifest),
+        "url": theme_source_url(state, &manifest.short).unwrap_or_default(),
         "flyxApi": manifest.flyx_api,
         "config": manifest.config,
         "selected": selected == manifest.short,
@@ -1389,13 +1449,24 @@ fn install_theme_package(
         return Err(format!("主题安装失败: {e}"));
     }
     cleanup(&old);
-    if let Some(src) = source_url.filter(|s| !s.trim().is_empty()) {
-        if let Ok(conn) = state.db.get() {
-            let _ = set_config_value(
-                &conn,
-                &format!("status_theme_src_{}", manifest.short),
-                src.trim(),
-            );
+    if let Ok(conn) = state.db.get() {
+        match source_url.filter(|s| !s.trim().is_empty()) {
+            Some(src) => {
+                let _ = set_config_value(
+                    &conn,
+                    &format!("status_theme_src_{}", manifest.short),
+                    src.trim(),
+                );
+            }
+            // A package the admin uploaded by hand replaces whatever was
+            // there; the old GitHub source must not silently become the
+            // update source for code that did not come from it.
+            None => {
+                let _ = conn.execute(
+                    "DELETE FROM vite_config WHERE name = ?1",
+                    params![format!("status_theme_src_{}", manifest.short)],
+                );
+            }
         }
     }
     let selected = selected_theme_short(state);
@@ -1445,16 +1516,194 @@ fn parse_github_repo(raw: &str) -> Option<(String, String)> {
     }
 }
 
+/// Parse a theme version for monotonic comparison: optional `v` prefix,
+/// 1-3 numeric core components (`1`, `1.2`, `1.2.3`), optional
+/// `-prerelease` and `+build` (build ignored, per semver). Anything
+/// else is unparseable and callers must refuse to update on it rather
+/// than guess an ordering.
+fn parse_theme_version(raw: &str) -> Option<([u64; 3], Vec<String>)> {
+    let t = raw.trim();
+    let t = match t.strip_prefix(['v', 'V']) {
+        Some(rest) if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) => rest,
+        _ => t,
+    };
+    let (t, build) = match t.split_once('+') {
+        Some((a, b)) => (a, Some(b)),
+        None => (t, None),
+    };
+    if build.is_some_and(|b| b.is_empty()) {
+        return None;
+    }
+    let (core, pre) = match t.split_once('-') {
+        Some((a, b)) => (a, Some(b)),
+        None => (t, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut nums = [0u64; 3];
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        nums[i] = part.parse().ok()?;
+    }
+    let mut pre_ids: Vec<String> = Vec::new();
+    if let Some(pre) = pre {
+        for id in pre.split('.') {
+            if id.is_empty()
+                || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return None;
+            }
+            pre_ids.push(id.to_string());
+        }
+    }
+    Some((nums, pre_ids))
+}
+
+/// Semver ordering of two theme versions; `None` when either side is
+/// unparseable (no safe ordering exists).
+fn compare_theme_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (core_a, pre_a) = parse_theme_version(a)?;
+    let (core_b, pre_b) = parse_theme_version(b)?;
+    match core_a.cmp(&core_b) {
+        Ordering::Equal => {}
+        ord => return Some(ord),
+    }
+    // A release outranks any of its prereleases.
+    match (pre_a.is_empty(), pre_b.is_empty()) {
+        (true, true) => return Some(Ordering::Equal),
+        (true, false) => return Some(Ordering::Greater),
+        (false, true) => return Some(Ordering::Less),
+        (false, false) => {}
+    }
+    for (x, y) in pre_a.iter().zip(pre_b.iter()) {
+        let x_num = x.chars().all(|c| c.is_ascii_digit());
+        let y_num = y.chars().all(|c| c.is_ascii_digit());
+        let ord = match (x_num, y_num) {
+            // Numeric identifiers compare numerically (by trimmed
+            // length, then lexically, so huge ids cannot overflow)
+            // and rank below alphanumeric ones.
+            (true, true) => {
+                let (xt, yt) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                xt.len().cmp(&yt.len()).then_with(|| xt.cmp(yt))
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    Some(pre_a.len().cmp(&pre_b.len()))
+}
+
+/// A release asset URL is only trusted when it is bound to the exact
+/// repository the admin chose: https://github.com/<owner>/<repo>/
+/// releases/download/<tag>/<asset>. A bare `github.com/` prefix would
+/// let a compromised or renamed repo redirect updates to any other
+/// repository's package.
+fn github_asset_url_bound(url: &str, owner: &str, repo: &str, asset_name: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    if rest.contains(['?', '#', '@', '\\']) {
+        return false;
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    parts.len() >= 6
+        && parts[0].eq_ignore_ascii_case(owner)
+        && parts[1].eq_ignore_ascii_case(repo)
+        && parts[2] == "releases"
+        && parts[3] == "download"
+        && parts[4..parts.len() - 1].iter().all(|p| !p.is_empty())
+        && parts[parts.len() - 1] == asset_name
+}
+
+/// Fetch bytes over https only, following redirects manually so a hop
+/// can never downgrade to http. Each hop still goes through the shared
+/// public-target validation (DNS answers checked, connection pinned to
+/// the validated address), so this keeps the SSRF/rebinding posture of
+/// `fetch_public_http_bytes` while refusing plaintext.
+async fn fetch_https_bytes(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut current = raw_url.trim().to_string();
+    for _hop in 0..=5 {
+        if !current.starts_with("https://") {
+            return Err("主题下载拒绝非 https 地址（防降级）".into());
+        }
+        let (url, host, addr) =
+            crate::routes::helpers::validate_public_http_target(&current).await?;
+        if url.scheme() != "https" {
+            return Err("主题下载拒绝非 https 地址（防降级）".into());
+        }
+        let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(60))
+            .user_agent("flyx-panel");
+        if bare_host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve(bare_host, addr);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("构造 HTTP 客户端失败: {e}"))?;
+        let mut resp = client
+            .get(url.clone())
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| format!("拉取请求失败: {e}"))?;
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "重定向缺少 Location 头".to_string())?;
+            let next = url
+                .join(loc.trim())
+                .map_err(|e| format!("重定向 URL 无效: {e}"))?;
+            if next.scheme() != "https" {
+                return Err("主题下载重定向降级到 http，已拒绝".into());
+            }
+            current = next.to_string();
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("上游返回 HTTP {}", resp.status()));
+        }
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err(format!("内容超过 {max_bytes} 字节限制"));
+            }
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("读取响应失败: {e}"))?
+        {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!("内容超过 {max_bytes} 字节限制"));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        return Ok(buf);
+    }
+    Err("重定向次数过多".into())
+}
+
 /// Latest GitHub release's theme package asset: (tag, download_url).
+/// The asset URL must be bound to this exact owner/repo (see
+/// `github_asset_url_bound`), not merely live somewhere on github.com.
 async fn github_theme_asset(owner: &str, repo: &str) -> Result<(String, String), String> {
     let api = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
-    let (body, _) = crate::routes::helpers::fetch_public_http_bytes(
-        &api,
-        Some("flyx-panel"),
-        2 * 1024 * 1024,
-    )
-    .await
-    .map_err(|e| format!("查询 GitHub release 失败: {e}"))?;
+    let body = fetch_https_bytes(&api, 2 * 1024 * 1024)
+        .await
+        .map_err(|e| format!("查询 GitHub release 失败: {e}"))?;
     let v: Value =
         serde_json::from_slice(&body).map_err(|_| "GitHub release 响应解析失败".to_string())?;
     let tag = v
@@ -1467,7 +1716,7 @@ async fn github_theme_asset(owner: &str, repo: &str) -> Result<(String, String),
         for asset in &assets {
             if asset.get("name").and_then(|x| x.as_str()) == Some(want) {
                 if let Some(url) = asset.get("browser_download_url").and_then(|x| x.as_str()) {
-                    if url.starts_with("https://github.com/") {
+                    if github_asset_url_bound(url, owner, repo, want) {
                         return Ok((tag, url.to_string()));
                     }
                 }
@@ -1481,25 +1730,176 @@ async fn install_theme_from_github(state: &AppState, repo_url: &str) -> Result<V
     let (owner, repo) =
         parse_github_repo(repo_url).ok_or("请填写 https://github.com/作者/仓库 形式的地址")?;
     let (_tag, asset_url) = github_theme_asset(&owner, &repo).await?;
-    let (bytes, _) = crate::routes::helpers::fetch_public_http_bytes(
-        &asset_url,
-        Some("flyx-panel"),
-        THEME_PACKAGE_MAX_BYTES,
-    )
-    .await
-    .map_err(|e| format!("下载主题包失败: {e}"))?;
+    let bytes = fetch_https_bytes(&asset_url, THEME_PACKAGE_MAX_BYTES)
+        .await
+        .map_err(|e| format!("下载主题包失败: {e}"))?;
+    // Overwriting an installed theme from GitHub must not silently roll
+    // it back: a strictly older package is refused (delete the theme
+    // first for an intentional rollback, or upload a package by hand).
+    let new_manifest = read_theme_package(&bytes).and_then(|f| validate_theme_files(&f))?;
+    let existing_dir = state.cfg.status_themes_dir.join(&new_manifest.short);
+    if let Some(existing) = read_installed_manifest(&existing_dir) {
+        match compare_theme_versions(&new_manifest.version, &existing.version) {
+            Some(std::cmp::Ordering::Less) => {
+                return Err(format!(
+                    "仓库里的主题版本 {} 低于已安装的 {}，拒绝降级（如需回滚请先删除主题）",
+                    new_manifest.version, existing.version
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "无法确认版本顺序（已安装 {}，仓库 {}），拒绝覆盖",
+                    existing.version, new_manifest.version
+                ));
+            }
+            _ => {}
+        }
+    }
     let canonical = format!("https://github.com/{owner}/{repo}");
     install_theme_package(state, &bytes, Some(&canonical))
+}
+
+/// Whether `value` is one the declared field can hold (mirrors the
+/// admin form's rules in status-theme-config.ts).
+fn theme_config_field_fits(field: &Value, value: &Value) -> bool {
+    match field.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "boolean" => value.is_boolean(),
+        "number" => {
+            let Some(n) = value.as_f64() else { return false };
+            n.is_finite()
+                && field
+                    .get("min")
+                    .and_then(|v| v.as_f64())
+                    .map_or(true, |min| n >= min)
+                && field
+                    .get("max")
+                    .and_then(|v| v.as_f64())
+                    .map_or(true, |max| n <= max)
+        }
+        "select" => {
+            let Some(v) = value.as_str() else { return false };
+            field
+                .get("options")
+                .and_then(|o| o.as_array())
+                .map_or(false, |opts| {
+                    opts.iter()
+                        .any(|o| o.get("value").and_then(|x| x.as_str()) == Some(v))
+                })
+        }
+        "string" | "text" => value.as_str().map_or(false, |v| v.len() <= 16 * 1024),
+        _ => false,
+    }
+}
+
+/// The drawable fields of a manifest `config` declaration: known type,
+/// unique non-empty key, sane select options / numeric bounds, and a
+/// default the field itself could hold. Malformed entries are dropped
+/// (the admin form does the same), so they declare nothing.
+fn valid_theme_config_fields(config: &Value) -> Vec<(String, Value)> {
+    let Some(entries) = config.as_array() else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for entry in entries {
+        let Some(key) = entry
+            .get("key")
+            .and_then(|v| v.as_str())
+            .filter(|k| !k.is_empty() && k.len() <= 128)
+        else {
+            continue;
+        };
+        let ty = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(ty, "string" | "text" | "number" | "boolean" | "select")
+            || seen.contains(key)
+        {
+            continue;
+        }
+        if entry.get("label").map_or(false, |v| !v.is_string())
+            || entry.get("help").map_or(false, |v| !v.is_string())
+        {
+            continue;
+        }
+        if ty == "select" {
+            let options_ok = entry
+                .get("options")
+                .and_then(|o| o.as_array())
+                .map_or(false, |opts| {
+                    !opts.is_empty()
+                        && opts.iter().all(|o| {
+                            o.get("value")
+                                .and_then(|v| v.as_str())
+                                .map_or(false, |v| !v.is_empty())
+                                && o.get("label").map_or(true, |v| v.is_string())
+                        })
+                });
+            if !options_ok {
+                continue;
+            }
+        }
+        if ["min", "max"].iter().any(|k| {
+            entry
+                .get(*k)
+                .map_or(false, |v| v.as_f64().map_or(true, |n| !n.is_finite()))
+        }) {
+            continue;
+        }
+        let Some(default) = entry.get("default") else {
+            continue;
+        };
+        if !theme_config_field_fits(entry, default) {
+            continue;
+        }
+        seen.insert(key.to_string());
+        out.push((key.to_string(), entry.clone()));
+    }
+    out
+}
+
+/// Validate settings being saved against the manifest declaration:
+/// only declared keys, each holding a value its field allows. Theme
+/// settings are served publicly, so undeclared keys must never be
+/// stored (they would be published verbatim).
+fn validate_theme_config_values(config: &Value, values: &Value) -> Result<Value, String> {
+    let Some(obj) = values.as_object() else {
+        return Err("主题设置必须是 JSON 对象".into());
+    };
+    let fields = valid_theme_config_fields(config);
+    let mut out = serde_json::Map::new();
+    for (key, value) in obj {
+        let Some((_, field)) = fields.iter().find(|(k, _)| k == key) else {
+            return Err(format!("主题设置包含未声明的字段: {key}"));
+        };
+        if !theme_config_field_fits(field, value) {
+            return Err(format!("主题设置字段 {key} 的值不符合声明的类型/范围"));
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    Ok(Value::Object(out))
+}
+
+/// Drop anything the declaration does not allow. Applied when values
+/// are served publicly, so rows stored before validation existed (or
+/// written by another path) cannot leak undeclared keys.
+fn filter_theme_config_values(config: &Value, values: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = values.as_object() {
+        for (key, field) in valid_theme_config_fields(config) {
+            if let Some(value) = obj.get(&key) {
+                if theme_config_field_fits(&field, value) {
+                    out.insert(key, value.clone());
+                }
+            }
+        }
+    }
+    Value::Object(out)
 }
 
 pub async fn public_status_theme_config(State(state): State<AppState>) -> ApiResult {
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let enabled = get_config_value(&conn, "status_page_enabled")
-        .map(|v| v == "true")
-        .unwrap_or(false);
-    if !enabled {
+    if !status_page_enabled(&state) {
         return err_code(404, "状态页未启用");
     }
     let selected = selected_theme_short(&state);
@@ -1514,10 +1914,11 @@ pub async fn public_status_theme_config(State(state): State<AppState>) -> ApiRes
         Some(m) => (selected.clone(), m.config.clone()),
         None => ("default".to_string(), json!([])),
     };
-    let values: Value = get_config_value(&conn, &format!("status_theme_cfg_{theme}"))
+    let stored: Value = get_config_value(&conn, &format!("status_theme_cfg_{theme}"))
         .and_then(|s| serde_json::from_str(&s).ok())
         .filter(|v: &Value| v.is_object())
         .unwrap_or_else(|| json!({}));
+    let values = filter_theme_config_values(&config, &stored);
     ok(json!({ "theme": theme, "values": values, "config": config }))
 }
 
@@ -1584,9 +1985,14 @@ pub async fn status_theme_delete(State(state): State<AppState>, Json(req): Json<
         if selected_theme_short(&state) == short {
             let _ = set_config_value(&conn, "status_theme_selected", "default");
         }
+        // Source record and saved settings both go: a later theme
+        // installed under the same short must not inherit either.
         let _ = conn.execute(
-            "DELETE FROM vite_config WHERE name = ?1",
-            params![format!("status_theme_src_{short}")],
+            "DELETE FROM vite_config WHERE name IN (?1, ?2)",
+            params![
+                format!("status_theme_src_{short}"),
+                format!("status_theme_cfg_{short}")
+            ],
         );
     }
     ok_empty()
@@ -1637,7 +2043,11 @@ pub async fn status_theme_update(State(state): State<AppState>, Json(req): Json<
     let Some(manifest) = read_installed_manifest(&dir) else {
         return err_msg("主题未安装");
     };
-    let source = theme_source_url(&state, &short, &manifest);
+    // Only the source recorded at install time counts; a manifest that
+    // declares its own repository URL does not get an update channel.
+    let Some(source) = theme_source_url(&state, &short) else {
+        return err_msg("该主题不是从 GitHub 安装的，请重新上传新版主题包覆盖");
+    };
     let Some((owner, repo)) = parse_github_repo(&source) else {
         return err_msg("该主题不是从 GitHub 安装的，请重新上传新版主题包覆盖");
     };
@@ -1645,34 +2055,55 @@ pub async fn status_theme_update(State(state): State<AppState>, Json(req): Json<
         Ok(v) => v,
         Err(e) => return err_msg(e),
     };
-    let latest = tag.trim().trim_start_matches('v').to_string();
-    if !latest.is_empty() && latest == manifest.version.trim().trim_start_matches('v') {
-        let selected = selected_theme_short(&state);
-        return ok(json!({
-            "updated": false,
-            "version": manifest.version,
-            "theme": theme_list_entry(&state, &manifest, &dir, &selected),
-        }));
+    // Versions only move forward. Equal means up to date; older (or a
+    // version we cannot order) is refused, never installed.
+    match compare_theme_versions(&tag, &manifest.version) {
+        Some(std::cmp::Ordering::Equal) => {
+            let selected = selected_theme_short(&state);
+            return ok(json!({
+                "updated": false,
+                "version": manifest.version,
+                "theme": theme_list_entry(&state, &manifest, &dir, &selected),
+            }));
+        }
+        Some(std::cmp::Ordering::Less) => {
+            return err_msg(format!(
+                "仓库最新版本 {tag} 低于已安装的 {}，拒绝降级",
+                manifest.version
+            ));
+        }
+        None => {
+            return err_msg(format!(
+                "无法确认版本顺序（已安装 {}，仓库 {tag}），拒绝更新",
+                manifest.version
+            ));
+        }
+        Some(std::cmp::Ordering::Greater) => {}
     }
-    let (bytes, _) = match crate::routes::helpers::fetch_public_http_bytes(
-        &asset_url,
-        Some("flyx-panel"),
-        THEME_PACKAGE_MAX_BYTES,
-    )
-    .await
-    {
+    let bytes = match fetch_https_bytes(&asset_url, THEME_PACKAGE_MAX_BYTES).await {
         Ok(v) => v,
         Err(e) => return err_msg(format!("下载主题包失败: {e}")),
     };
-    // An update must be the same theme; refuse a package that would
-    // silently install a different short under the update button.
+    // An update must be the same theme, and the package itself (not
+    // just its release tag) must be strictly newer than what is
+    // installed; refuse anything else under the update button.
     match read_theme_package(&bytes).and_then(|f| validate_theme_files(&f)) {
-        Ok(new_manifest) if new_manifest.short == short => {}
-        Ok(new_manifest) => {
+        Ok(new_manifest) if new_manifest.short != short => {
             return err_msg(format!(
                 "更新包是另一个主题（{}），已拒绝",
                 new_manifest.short
             ));
+        }
+        Ok(new_manifest) => {
+            match compare_theme_versions(&new_manifest.version, &manifest.version) {
+                Some(std::cmp::Ordering::Greater) => {}
+                _ => {
+                    return err_msg(format!(
+                        "更新包版本 {} 不高于已安装的 {}，拒绝降级/重装",
+                        new_manifest.version, manifest.version
+                    ));
+                }
+            }
         }
         Err(e) => return err_msg(e),
     }
@@ -1682,7 +2113,7 @@ pub async fn status_theme_update(State(state): State<AppState>, Json(req): Json<
             let version = theme
                 .get("version")
                 .and_then(|v| v.as_str())
-                .unwrap_or(&latest)
+                .unwrap_or(&tag)
                 .to_string();
             ok(json!({ "updated": true, "version": version, "theme": theme }))
         }
@@ -1767,15 +2198,21 @@ pub async fn status_theme_config_save(State(state): State<AppState>, Json(req): 
     if !is_valid_theme_short(&short) {
         return err_msg("主题标识格式无效");
     }
-    if short != "default"
-        && read_installed_manifest(&state.cfg.status_themes_dir.join(&short)).is_none()
-    {
-        return err_msg("主题未安装");
-    }
-    let Some(values) = req.get("values").filter(|v| v.is_object()) else {
+    let config = if short == "default" {
+        json!([])
+    } else {
+        match read_installed_manifest(&state.cfg.status_themes_dir.join(&short)) {
+            Some(manifest) => manifest.config,
+            None => return err_msg("主题未安装"),
+        }
+    };
+    let Some(values) = req.get("values") else {
         return err_msg("主题设置必须是 JSON 对象");
     };
-    let values = values.to_string();
+    let values = match validate_theme_config_values(&config, values) {
+        Ok(v) => v.to_string(),
+        Err(e) => return err_msg(e),
+    };
     if values.len() > 64 * 1024 {
         return err_msg("主题设置过大");
     }
@@ -1798,22 +2235,32 @@ pub async fn serve_status_root(
         // /status/?preview=<short> is the shareable spelling; the actual
         // preview lives under a path prefix so relative assets resolve
         // inside the previewed theme, and it requires an admin session.
-        return axum::response::Redirect::temporary(&format!(
-            "/status-preview/{}/",
-            short.trim()
-        ))
-        .into_response();
+        // Validate before interpolating into the redirect target: an
+        // unchecked value (spaces, control chars) makes Redirect panic
+        // on the invalid Location header.
+        let short = short.trim();
+        if !is_valid_theme_short(short) {
+            return (StatusCode::BAD_REQUEST, "主题标识格式无效").into_response();
+        }
+        return axum::response::Redirect::temporary(&format!("/status-preview/{short}/"))
+            .into_response();
     }
-    serve_status_asset(&state, &active_theme_dir(&state), "index.html").await
+    if !status_page_enabled(&state) {
+        return (StatusCode::NOT_FOUND, "状态页未启用").into_response();
+    }
+    serve_status_asset(&state, &active_theme_dir(&state), "index.html", false).await
 }
 
 pub async fn serve_status_path(
     State(state): State<AppState>,
     Path(path): Path<String>,
 ) -> impl IntoResponse {
+    if !status_page_enabled(&state) {
+        return (StatusCode::NOT_FOUND, "状态页未启用").into_response();
+    }
     let clean = path.trim_start_matches('/');
     let rel = if clean.is_empty() { "index.html" } else { clean };
-    serve_status_asset(&state, &active_theme_dir(&state), rel).await
+    serve_status_asset(&state, &active_theme_dir(&state), rel, false).await
 }
 
 fn request_is_admin(state: &AppState, headers: &HeaderMap) -> bool {
@@ -1882,17 +2329,45 @@ async fn serve_status_preview(
         }
         dir
     };
-    serve_status_asset(state, &dir, rel).await
+    // Preview is admin-only and works while the public page is off;
+    // its responses are never shared-cacheable.
+    serve_status_asset(state, &dir, rel, true).await
+}
+
+/// Normalize a requested theme path: empty and `.` segments drop out
+/// (so `./theme.json`, `a//b.js` and friends mean what they look
+/// like), `..`/backslash/NUL are refused. Returns `index.html` for
+/// the root. The manifest check below runs on this normalized form,
+/// which is what closes the `./theme.json` spelling bypass.
+fn normalize_status_rel_path(rel_path: &str) -> Option<String> {
+    if rel_path.contains('\\') || rel_path.contains('\0') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rel_path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            p => parts.push(p),
+        }
+    }
+    Some(if parts.is_empty() {
+        "index.html".to_string()
+    } else {
+        parts.join("/")
+    })
 }
 
 async fn serve_status_asset(
     _state: &AppState,
     base_dir: &std::path::Path,
     rel_path: &str,
+    private_cache: bool,
 ) -> axum::response::Response {
-    if rel_path.contains("..") || rel_path.contains('\\') || rel_path.contains('\0') {
+    let Some(rel_path) = normalize_status_rel_path(rel_path) else {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
-    }
+    };
+    let rel_path = rel_path.as_str();
     // theme.json is metadata for the panel; the page gets its config via
     // /api/v1/public/status/theme-config instead.
     if rel_path == "theme.json" {
@@ -1925,7 +2400,12 @@ async fn serve_status_asset(
             let mime = guess_mime(&target);
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
-            if let Some(cc) = asset_cache_control(&canon_base, &target) {
+            if private_cache {
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("private, no-cache"),
+                );
+            } else if let Some(cc) = asset_cache_control(&canon_base, &target) {
                 headers.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static(cc));
             }
             (StatusCode::OK, headers, bytes).into_response()
@@ -2250,6 +2730,124 @@ mod tests {
         }
         assert!(read_theme_package(&evil).is_err());
         assert!(read_theme_package(b"plain text").is_err());
+    }
+
+    #[test]
+    fn status_theme_csp_sandboxes_without_same_origin() {
+        assert!(STATUS_THEME_CSP.contains("sandbox allow-scripts"));
+        // The whole point: theme scripts must not regain the panel
+        // origin, navigate the panel tab, or be framed by it.
+        assert!(!STATUS_THEME_CSP.contains("allow-same-origin"));
+        assert!(!STATUS_THEME_CSP.contains("allow-top-navigation"));
+        assert!(STATUS_THEME_CSP.contains("frame-ancestors 'none'"));
+        assert!(STATUS_THEME_CSP.contains("object-src 'none'"));
+        // Opaque origin: 'self' matches nothing, schemes carry assets
+        // and the public data fetch.
+        assert!(!STATUS_THEME_CSP.contains("'self'"));
+        assert!(STATUS_THEME_CSP.contains("connect-src http: https:"));
+        assert!(is_status_theme_path("/status"));
+        assert!(is_status_theme_path("/status/"));
+        assert!(is_status_theme_path("/status/assets/app.js"));
+        assert!(is_status_theme_path("/status-preview/demo/"));
+        assert!(!is_status_theme_path("/statuspage"));
+        assert!(!is_status_theme_path("/linkscope/index.html"));
+        assert!(!is_status_theme_path("/api/v1/public/status"));
+        assert!(is_public_status_api_path("/api/v1/public/status"));
+        assert!(is_public_status_api_path("/api/v1/public/status/theme-config"));
+        assert!(!is_public_status_api_path("/api/v1/status-theme/list"));
+        assert!(!is_public_status_api_path("/api/v1/public/status/evil"));
+    }
+
+    #[test]
+    fn theme_version_ordering_is_semver_monotonic() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_theme_versions("v1.2.3", "1.2.3"), Some(Equal));
+        assert_eq!(compare_theme_versions("1.2", "1.2.0"), Some(Equal));
+        assert_eq!(compare_theme_versions("1.10.0", "1.9.9"), Some(Greater));
+        assert_eq!(compare_theme_versions("2.0.0", "10.0.0"), Some(Less));
+        assert_eq!(compare_theme_versions("1.0.0", "1.0.0-beta"), Some(Greater));
+        assert_eq!(compare_theme_versions("1.0.0-beta.2", "1.0.0-beta.10"), Some(Less));
+        assert_eq!(compare_theme_versions("1.0.0-alpha", "1.0.0-alpha.1"), Some(Less));
+        assert_eq!(compare_theme_versions("1.0.0+build5", "1.0.0"), Some(Equal));
+        // Unorderable versions refuse rather than guess.
+        assert_eq!(compare_theme_versions("latest", "1.0.0"), None);
+        assert_eq!(compare_theme_versions("1.0.0", ""), None);
+        assert_eq!(compare_theme_versions("1.0.x", "1.0.0"), None);
+        assert_eq!(compare_theme_versions("1.0.0.1", "1.0.0"), None);
+    }
+
+    #[test]
+    fn github_asset_url_must_bind_owner_repo() {
+        let ok = "https://github.com/Alice/my-theme/releases/download/v1.2.3/theme.tar.gz";
+        assert!(github_asset_url_bound(ok, "alice", "my-theme", "theme.tar.gz"));
+        // Another repository on github.com is not this theme's source.
+        assert!(!github_asset_url_bound(ok, "bob", "my-theme", "theme.tar.gz"));
+        assert!(!github_asset_url_bound(ok, "alice", "other", "theme.tar.gz"));
+        assert!(!github_asset_url_bound(
+            "https://github.com/alice/my-theme/releases/download/v1/other.tar.gz",
+            "alice", "my-theme", "theme.tar.gz"
+        ));
+        assert!(!github_asset_url_bound(
+            "http://github.com/alice/my-theme/releases/download/v1/theme.tar.gz",
+            "alice", "my-theme", "theme.tar.gz"
+        ));
+        assert!(!github_asset_url_bound(
+            "https://github.com.evil.com/alice/my-theme/releases/download/v1/theme.tar.gz",
+            "alice", "my-theme", "theme.tar.gz"
+        ));
+        assert!(!github_asset_url_bound(
+            "https://github.com/alice/my-theme/archive/theme.tar.gz",
+            "alice", "my-theme", "theme.tar.gz"
+        ));
+        assert!(!github_asset_url_bound(
+            "https://github.com/alice/my-theme/releases/download/v1/theme.tar.gz?x=1",
+            "alice", "my-theme", "theme.tar.gz"
+        ));
+    }
+
+    #[test]
+    fn status_rel_path_normalization_closes_manifest_spellings() {
+        assert_eq!(normalize_status_rel_path("index.html").as_deref(), Some("index.html"));
+        assert_eq!(normalize_status_rel_path("").as_deref(), Some("index.html"));
+        assert_eq!(normalize_status_rel_path("./theme.json").as_deref(), Some("theme.json"));
+        assert_eq!(normalize_status_rel_path(".//theme.json").as_deref(), Some("theme.json"));
+        assert_eq!(normalize_status_rel_path("assets//./app.js").as_deref(), Some("assets/app.js"));
+        assert_eq!(normalize_status_rel_path("../theme.json"), None);
+        assert_eq!(normalize_status_rel_path("assets/../../etc/passwd"), None);
+        assert_eq!(normalize_status_rel_path("a\\b.js"), None);
+    }
+
+    #[test]
+    fn theme_config_values_follow_declared_schema() {
+        let config = json!([
+            {"key": "title", "type": "string", "default": "hi"},
+            {"key": "cols", "type": "number", "default": 3, "min": 1, "max": 6},
+            {"key": "dark", "type": "boolean", "default": true},
+            {"key": "mode", "type": "select", "default": "a",
+             "options": [{"value": "a"}, {"value": "b", "label": "B"}]},
+            {"type": "title", "label": "分组"},
+            {"key": "broken", "type": "select", "default": "x", "options": []},
+            {"key": "title", "type": "number", "default": 1}
+        ]);
+        let good = json!({"title": "x", "cols": 4, "dark": false, "mode": "b"});
+        assert_eq!(validate_theme_config_values(&config, &good).unwrap(), good);
+        // Undeclared keys (including malformed declarations) refuse.
+        assert!(validate_theme_config_values(&config, &json!({"secret": 1})).is_err());
+        assert!(validate_theme_config_values(&config, &json!({"broken": "x"})).is_err());
+        // Wrong type / out of range / not an option refuse.
+        assert!(validate_theme_config_values(&config, &json!({"cols": "4"})).is_err());
+        assert!(validate_theme_config_values(&config, &json!({"cols": 99})).is_err());
+        assert!(validate_theme_config_values(&config, &json!({"dark": "yes"})).is_err());
+        assert!(validate_theme_config_values(&config, &json!({"mode": "c"})).is_err());
+        assert!(validate_theme_config_values(&config, &json!([1, 2])).is_err());
+        // Public filtering drops the same things instead of publishing.
+        let stored = json!({"title": "ok", "cols": 99, "secret": "leak", "mode": "b"});
+        assert_eq!(
+            filter_theme_config_values(&config, &stored),
+            json!({"title": "ok", "mode": "b"})
+        );
+        // No declaration (builtin) means no publishable values.
+        assert_eq!(filter_theme_config_values(&json!([]), &stored), json!({}));
     }
 
     #[test]
