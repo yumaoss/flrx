@@ -45,6 +45,8 @@ import type {
   InboundRelayApiItem,
   SubInfoApiData,
   RelayLatency,
+  TopologyHistory,
+  TopologyState,
 } from "./types";
 
 import axios from "axios";
@@ -1763,3 +1765,13 @@ export async function fetchStatusThemePreview(
     return null;
   }
 }
+
+// 拓扑监控：分段延迟/丢包与线路汇总
+export const getTopologyState = () =>
+  Network.post<TopologyState>("/topology/state", {});
+
+export const getTopologyHistory = (data: {
+  linkKey?: string;
+  tunnelId?: number;
+  minutes: number;
+}) => Network.post<TopologyHistory>("/topology/history", data);

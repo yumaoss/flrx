@@ -7,6 +7,7 @@ use crate::nft_sync::{
     MAX_TELEMETRY_SAMPLES,
 };
 use crate::routes::monitor::run_service_check;
+use crate::routes::topology::derive_topology;
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
 use chrono::{Datelike, NaiveDate, Utc};
@@ -471,6 +472,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                 }
                 if let Ok(_p) = q_sem.try_acquire_owned() {
                     sample_tunnel_quality_and_metrics(&init_state).await;
+                    sample_link_measurements(&init_state).await;
                 }
                 if let Ok(_p) = m_sem.try_acquire_owned() {
                     run_due_monitor_services(&init_state, &m_last).await;
@@ -501,6 +503,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         tokio::spawn(async move {
                             let _permit = permit;
                             sample_tunnel_quality_and_metrics(&st).await;
+                            sample_link_measurements(&st).await;
                         });
                     }
                 }
@@ -720,6 +723,69 @@ async fn sample_tunnel_quality_and_metrics(state: &AppState) {
     }
 }
 
+/// Topology per-link sampling: TcpPing each derived link from its
+/// from-node agent and record latency/loss for state + history.
+async fn sample_link_measurements(state: &AppState) {
+    let links = {
+        let Ok(conn) = state.db.get() else {
+            return;
+        };
+        derive_topology(&conn, &[]).links
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut sampled = 0usize;
+    for link in links {
+        if sampled >= 200 {
+            break;
+        }
+        if !seen.insert(link.key.clone()) {
+            continue;
+        }
+        if link.target_host.trim().is_empty()
+            || !state.ws.is_node_online(link.from_node_id).await
+        {
+            continue;
+        }
+        sampled += 1;
+        let (success, ms, loss) = match state
+            .ws
+            .send_command(
+                link.from_node_id,
+                "TcpPing",
+                json!({ "ip": link.target_host, "port": link.target_port, "count": 3, "timeout": 3000, "allowPrivate": true }),
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(r) if r.success => {
+                let d = r.data.unwrap_or_else(|| json!({}));
+                (
+                    d.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
+                    d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(100.0),
+                )
+            }
+            _ => (false, 0.0, 100.0),
+        };
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "INSERT INTO link_measurement (link_key, tunnel_id, from_node_id, to_label, latency_ms, loss_pct, success, timestamp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    link.key,
+                    link.tunnel_id,
+                    link.from_node_id,
+                    link.to_label,
+                    ms,
+                    loss,
+                    if success { 1 } else { 0 },
+                    Utc::now().timestamp_millis()
+                ],
+            );
+        }
+    }
+}
+
 async fn refresh_due_remote_sources(state: &AppState) {
     let due: Vec<i64> = state
         .db
@@ -767,6 +833,7 @@ fn prune_old_history(state: &AppState) {
         prune_table_chunked(&conn, "subscription_pull_log", "created_time", now - 30 * 86_400_000);
         prune_table_chunked(&conn, "monitor_result", "checked_at", now - 7 * 86_400_000);
         prune_table_chunked(&conn, "tunnel_quality", "timestamp", now - 7 * 86_400_000);
+        prune_table_chunked(&conn, "link_measurement", "timestamp", now - 7 * 86_400_000);
         prune_table_chunked(&conn, "tunnel_metric", "timestamp", now - 7 * 86_400_000);
         prune_table_chunked(&conn, "node_latency_history", "checked_at", now - 7 * 86_400_000);
         prune_table_chunked(&conn, "node_uptime", "bucket", now_sec - 35 * 86_400);

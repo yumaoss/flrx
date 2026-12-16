@@ -88,6 +88,10 @@ panel.example.com {
 - ACME 自动证书仅 sing-box 内核支持，在 agent 所在机器上由 sing-box 申请（HTTP-01 需域名解析到该机器且 80 端口可达，或使用 Cloudflare/阿里云 DNS-01）。
 - VLESS Encryption 客户端需 Xray 25.9+ / 新版 Mihomo / Surge 6+。
 
+## 致谢
+
+拓扑监控的国旗资产与异常判定思路来自 [Karal23/linkscope](https://github.com/Karal23/linkscope)（MIT）。
+
 ## 许可证
 
 本项目基于 [kure29/flyx](https://github.com/kure29/flyx)（GPL-3.0）重构，以 **GPL-3.0** 协议发布，见 [LICENSE](LICENSE)。

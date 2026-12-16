@@ -924,3 +924,63 @@ export interface SubInfoApiData {
   token: string;
   path: string;
 }
+
+// ---- Topology monitoring (linkscope-inspired) ----
+export type TopologyStatus = "ok" | "warn" | "bad" | "unknown";
+
+export interface TopologyNode {
+  id: number;
+  name: string;
+  region?: string;
+  online: boolean;
+}
+
+export interface TopologyLinkLatest {
+  latencyMs: number | null;
+  lossPct: number | null;
+  success: boolean;
+  ts: number;
+}
+
+export interface TopologyLink {
+  key: string;
+  tunnelId: number;
+  fromNodeId: number;
+  /** 0 / absent when the far end is an external target (see toLabel). */
+  toNodeId?: number | null;
+  toLabel?: string;
+  latest: TopologyLinkLatest | null;
+  baselineMs?: number | null;
+  status: TopologyStatus;
+}
+
+export interface TopologyRoute {
+  tunnelId: number;
+  name: string;
+  linkKeys: string[];
+  summary: {
+    latencyMs: number | null;
+    lossPct: number | null;
+    status: TopologyStatus;
+  };
+}
+
+export interface TopologyState {
+  nodes: TopologyNode[];
+  links: TopologyLink[];
+  routes: TopologyRoute[];
+}
+
+export interface TopologyHistoryBar {
+  t: number;
+  n: number;
+  p50: number | null;
+  max: number | null;
+  loss: number | null;
+  fails: number;
+  status: TopologyStatus;
+}
+
+export interface TopologyHistory {
+  bars: TopologyHistoryBar[];
+}

@@ -7,6 +7,7 @@ pub mod monitor;
 pub mod node;
 pub mod status;
 pub mod subscription;
+pub mod topology;
 pub mod tunnel;
 
 use crate::middleware::jwt_middleware;
@@ -184,6 +185,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/node/route", post(monitor::node_route_get))
         .route("/api/v1/node/route/probe", post(monitor::node_route_probe))
         .route("/api/v1/notify/test", post(monitor::notify_test))
+        .route("/api/v1/topology/state", post(topology::topology_state))
+        .route("/api/v1/topology/history", post(topology::topology_history))
         .route("/api/v1/monitor/nodes", get(monitor::monitor_nodes_list))
         .route("/api/v1/monitor/nodes/{*tail}", get(monitor::monitor_node_metrics))
         .route("/api/v1/monitor/tunnels", get(monitor::monitor_tunnels_list))

@@ -15,6 +15,7 @@ import {
   Sun,
   UserRound,
   Users,
+  Waypoints,
 } from "lucide-react";
 
 import { BrandLogo } from "@/components/brand-logo";
@@ -76,6 +77,11 @@ export default function AdminLayout({
           path: "/relay",
           label: t("中转"),
           icon: <Link2 className="h-4 w-4" strokeWidth={1.75} />,
+        },
+        {
+          path: "/topology",
+          label: t("拓扑"),
+          icon: <Waypoints className="h-4 w-4" strokeWidth={1.75} />,
         },
         {
           path: "/subscription",

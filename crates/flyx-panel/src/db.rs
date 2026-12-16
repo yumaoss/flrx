@@ -645,6 +645,18 @@ CREATE TABLE IF NOT EXISTS tunnel_quality (
     timestamp INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS link_measurement (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    link_key TEXT NOT NULL,
+    tunnel_id INTEGER NOT NULL DEFAULT 0,
+    from_node_id INTEGER NOT NULL DEFAULT 0,
+    to_label TEXT NOT NULL DEFAULT '',
+    latency_ms REAL NOT NULL DEFAULT 0,
+    loss_pct REAL NOT NULL DEFAULT 0,
+    success INTEGER NOT NULL DEFAULT 1,
+    timestamp INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tunnel_metric (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     tunnel_id INTEGER NOT NULL,
@@ -692,6 +704,8 @@ CREATE INDEX IF NOT EXISTS idx_sub_pull_log_sub_ts ON subscription_pull_log(subs
 CREATE INDEX IF NOT EXISTS idx_forward_user ON forward(user_id);
 CREATE INDEX IF NOT EXISTS idx_forward_tunnel ON forward(tunnel_id);
 CREATE INDEX IF NOT EXISTS idx_tunnel_quality_tid_ts ON tunnel_quality(tunnel_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_link_measurement_key_ts ON link_measurement(link_key, timestamp);
+CREATE INDEX IF NOT EXISTS idx_link_measurement_ts ON link_measurement(timestamp);
 CREATE INDEX IF NOT EXISTS idx_tunnel_metric_tid_ts ON tunnel_metric(tunnel_id, timestamp);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_forward_port_node_port ON forward_port(node_id, port);
 CREATE INDEX IF NOT EXISTS idx_node_metric_ts ON node_metric(timestamp);
