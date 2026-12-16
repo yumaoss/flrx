@@ -358,8 +358,13 @@ export interface TunnelEntryFailoverConfig {
   domain?: string;
   zoneId?: string;
   port?: number;
+  backupNodeId?: number;
+  checkIntervalSec?: number;
+  failThreshold?: number;
+  recoverThreshold?: number;
   state?: {
     activeIP?: string;
+    activeNodeId?: number;
     lastCheckAt?: number;
     lastSwitchAt?: number;
     error?: string;
@@ -380,6 +385,10 @@ export const saveTunnelEntryFailover = (data: {
   zoneId?: string;
   apiToken?: string;
   port?: number;
+  backupNodeId?: number;
+  checkIntervalSec?: number;
+  failThreshold?: number;
+  recoverThreshold?: number;
 }) => Network.post("/tunnel/entry-failover/save", data);
 export const updateTunnel = (data: TunnelMutationPayload) =>
   Network.post("/tunnel/update", data, { timeout: 120_000 });

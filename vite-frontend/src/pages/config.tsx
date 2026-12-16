@@ -140,13 +140,6 @@ const CONFIG_ITEMS: ConfigItem[] = [
     type: "input",
   },
   {
-    key: "panel_domain",
-    label: "面板域名",
-    placeholder: "请输入面板域名",
-    description: "与其他面板联邦共享时用来验证身份",
-    type: "input",
-  },
-  {
     key: "app_name",
     label: "应用名称",
     placeholder: "请输入应用名称",
@@ -309,7 +302,6 @@ const getInitialConfigs = (): Record<string, string> => {
     TUNNEL_QUALITY_INTERVAL_CONFIG_KEY,
     "monitor_retention_days",
     "ip",
-    "panel_domain",
     "app_logo",
     "app_favicon",
     "app_bg_image",
@@ -408,7 +400,6 @@ const SECTION_CONFIG_KEYS: Partial<Record<SectionKey, string[]>> = {
   basic: [
     "app_name",
     "ip",
-    "panel_domain",
     "app_logo",
     "app_favicon",
     "hide_footer_brand",
@@ -1790,7 +1781,6 @@ export default function ConfigPage() {
           <ConfigCard title={tr("面板信息")}>
             {renderItem("app_name")}
             {renderItem("ip")}
-            {renderItem("panel_domain")}
           </ConfigCard>
           <ConfigCard title={tr("品牌与图标")}>
             {renderItem("app_logo")}

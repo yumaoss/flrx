@@ -540,6 +540,14 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                     }
                 }
                 _ = tick_30s.tick() => {
+                    // Entry DNS failover checks (per-tunnel interval
+                    // respected inside); spawned, self-contained.
+                    {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            crate::failover::evaluate_failovers(&st).await;
+                        });
+                    }
                     if let Ok(permit) = quality_sem.clone().try_acquire_owned() {
                         let st = state.clone();
                         tokio::spawn(async move {

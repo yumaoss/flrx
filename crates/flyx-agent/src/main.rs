@@ -4,6 +4,7 @@ mod metrics;
 mod nft_forward;
 mod probe;
 mod tune;
+mod upgrade;
 mod ws_client;
 
 use clap::Parser;

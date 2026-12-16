@@ -47,7 +47,6 @@ const InboundPage = lazy(loadInbound);
 const RelayPage = lazy(loadRelay);
 const SubscriptionPage = lazy(loadSubscription);
 const ConfigPage = lazy(loadConfig);
-const PanelSharingPage = lazy(() => import("@/pages/panel-sharing"));
 const GithubCallbackPage = lazy(() => import("@/pages/github-callback"));
 const UserPage = lazy(() => import("@/pages/user"));
 const MySubscriptionPage = lazy(() => import("@/pages/my-subscription"));
@@ -365,14 +364,6 @@ function App() {
           </ProtectedRoute>
         }
         path="/config"
-      />
-      <Route
-        element={
-          <ProtectedRoute adminOnly useSimpleLayout={true}>
-            <PanelSharingPage />
-          </ProtectedRoute>
-        }
-        path="/panel-sharing"
       />
       <Route
         element={

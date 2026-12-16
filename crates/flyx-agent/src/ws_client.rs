@@ -2,14 +2,15 @@ use crate::config::{validate_ws_url, AgentConfig, AGENT_VERSION};
 use crate::kernel::KernelManager;
 use crate::metrics::MetricsCollector;
 use crate::nft_forward::NftForwardManager;
-use crate::{probe, tune};
+use crate::{probe, tune, upgrade};
 use chrono::Utc;
 use flyx_common::crypto::{
     ws_aad, ws_auth_key_id, ws_auth_mac, AesCrypto, ReplayGuard, WS_DIR_AGENT_TO_PANEL,
     WS_DIR_PANEL_TO_AGENT,
 };
 use flyx_common::protocol::{
-    CommandResponse, EncryptedMessage, KernelApplyRequest, KernelControlRequest, MuxConfig,
+    AgentUpgradeRequest, CommandResponse, EncryptedMessage, KernelApplyRequest,
+    KernelControlRequest, MuxConfig,
     NftBlockRequest, NftForwardPlan, PingRequest, ServiceCheckRequest, SystemInfo,
     TracerouteRequest, TuneApplyRequest, WsCommand,
 };
@@ -141,7 +142,8 @@ enum CommandClass {
 
 fn classify_command(cmd_type: &str) -> CommandClass {
     match cmd_type {
-        "NftForwardApply" | "NftForwardSetBlocked" | "NftForwardClear" | "UninstallAgent" => {
+        "NftForwardApply" | "NftForwardSetBlocked" | "NftForwardClear" | "UninstallAgent"
+        | "AgentUpgrade" | "AgentRollback" => {
             CommandClass::ControlNft
         }
         "KernelApply" | "KernelControl" | "KernelMuxApply" => CommandClass::ControlKernel,
@@ -155,7 +157,8 @@ fn classify_command(cmd_type: &str) -> CommandClass {
 fn command_timeout(cmd_type: &str) -> Duration {
     match cmd_type {
         "ping" => Duration::from_secs(5),
-        "KernelApply" => Duration::from_secs(600),
+        "KernelApply" | "AgentUpgrade" => Duration::from_secs(600),
+        "AgentRollback" => Duration::from_secs(120),
         "KernelControl" => Duration::from_secs(120),
         "NftForwardApply" | "KernelMuxApply" => Duration::from_secs(60),
         "Traceroute" => Duration::from_secs(120),
@@ -235,6 +238,7 @@ pub async fn run_agent(
         }
     };
 
+    upgrade::set_data_dir(cfg.data_dir.clone());
     let metrics = Arc::new(std::sync::Mutex::new(MetricsCollector::new()));
 
     // Separate background supervisor and DNS refresh tasks so slow DNS never stalls kernel supervision
@@ -866,6 +870,27 @@ async fn dispatch_command(
             Err(e) => err_resp("TuneRestoreResponse", e, cmd.request_id),
         },
         "TuneCancel" => ok_resp("TuneCancelResponse", "ok", None, cmd.request_id),
+        "AgentUpgrade" => match serde_json::from_value::<AgentUpgradeRequest>(cmd.data) {
+            Ok(req) => match upgrade::upgrade_agent(&req.version).await {
+                Ok(out) => ok_resp(
+                    "AgentUpgradeResponse",
+                    out.message,
+                    Some(json!({ "version": out.version, "staged": out.staged })),
+                    cmd.request_id,
+                ),
+                Err(e) => err_resp("AgentUpgradeResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("AgentUpgradeResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "AgentRollback" => match upgrade::rollback_agent().await {
+            Ok(out) => ok_resp(
+                "AgentRollbackResponse",
+                out.message,
+                Some(json!({ "staged": out.staged })),
+                cmd.request_id,
+            ),
+            Err(e) => err_resp("AgentRollbackResponse", e.to_string(), cmd.request_id),
+        },
         "UninstallAgent" => {
             let _ = nft.clear().await;
             kernel.clear_nft().await;

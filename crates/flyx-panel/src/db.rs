@@ -730,9 +730,40 @@ CREATE INDEX IF NOT EXISTS idx_monitor_result_sid_id ON monitor_result(service_i
         "#,
     )?;
     ensure_forward_port_columns(conn)?;
+    ensure_failover_columns(conn)?;
     ensure_node_columns(conn)?;
     ensure_user_columns(conn)?;
     repair_invalid_ss2022_inbounds(conn)?;
+    Ok(())
+}
+
+fn ensure_failover_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tunnel_entry_failover)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    for (name, ddl) in [
+        ("backup_node_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("check_interval_sec", "INTEGER NOT NULL DEFAULT 30"),
+        ("fail_threshold", "INTEGER NOT NULL DEFAULT 2"),
+        ("recover_threshold", "INTEGER NOT NULL DEFAULT 2"),
+        ("active_node_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("active_ip", "TEXT NOT NULL DEFAULT ''"),
+        ("fail_streak", "INTEGER NOT NULL DEFAULT 0"),
+        ("recover_streak", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_check_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_switch_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_error", "TEXT NOT NULL DEFAULT ''"),
+        ("entries_json", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(
+                &format!("ALTER TABLE tunnel_entry_failover ADD COLUMN {name} {ddl}"),
+                [],
+            )?;
+        }
+    }
     Ok(())
 }
 

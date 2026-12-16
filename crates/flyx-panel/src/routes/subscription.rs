@@ -3,7 +3,9 @@ use crate::kernel::render::{
     global_client_credential, reconcile_subscription_access, sync_all_kernels,
 };
 use crate::kernel::subscription::{
-    collect_subscription_nodes, detect_client_format, parse_id_list, render_subscription_body,
+    apply_template, builder_to_content, collect_subscription_nodes, detect_client_format,
+    parse_id_list, qure_icon, render_subscription_body, summarize_template,
+    template_catalog_json, template_service_groups,
 };
 use crate::routes::helpers::{
     bool_field, encode_tags_field, err_code, err_msg, extract_client_ip, fetch_public_http_bytes,
@@ -495,7 +497,31 @@ pub async fn subscription_preview(State(state): State<AppState>, Json(req): Json
         })
         .collect();
     let total = list.len();
-    ok(json!({ "items": list, "total": total, "dropped": 0, "templates": [] }))
+    let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+    let mut templates = serde_json::Map::new();
+    if let Some(picked) = req.get("options").and_then(|o| o.get("templates")).and_then(|v| v.as_object()) {
+        for (slot, idv) in picked {
+            let Some(id) = idv.as_i64().filter(|i| *i > 0) else { continue };
+            let row = conn.query_row(
+                "SELECT name, kind, content, builder_config FROM subscription_template WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+            ).optional().ok().flatten();
+            let entry = match row {
+                Some((name, kind, content, builder_raw)) => {
+                    let content = effective_template_content(&kind, &content, &builder_raw);
+                    match summarize_template(&kind, &content, &names) {
+                        Ok(summary) => json!({"id": id, "name": name,
+                            "groups": summary["groups"], "warnings": summary["warnings"]}),
+                        Err(e) => json!({"id": id, "name": name, "error": e}),
+                    }
+                }
+                None => json!({"id": id, "name": "", "error": "模板不存在"}),
+            };
+            templates.insert(slot.clone(), entry);
+        }
+    }
+    ok(json!({ "items": list, "total": total, "dropped": 0, "templates": templates }))
 }
 
 #[derive(Deserialize)]
@@ -642,12 +668,10 @@ pub async fn open_subscription(
     let nodes = collect_subscription_nodes(&conn, &grp_ids, src_all != 0, &ib_ids, &src_ids, &opts);
     // Per-subscription credentials: disabling/expiring/resetting this
     // subscription removes exactly these from kernel client lists.
-    let (body, content_type) = render_subscription_body(
-        &nodes,
-        fmt,
-        Some(&sub_uuid),
-        Some(&sub_password),
-        Some(&format!("sub-{sub_id}")),
+    let username = format!("sub-{sub_id}");
+    let (body, content_type) = render_with_template(
+        &conn, &opts, ua, explicit, fmt, &nodes,
+        Some(&sub_uuid), Some(&sub_password), Some(&username),
     );
 
     let mut resp_headers = HeaderMap::new();
@@ -1058,24 +1082,151 @@ pub async fn remote_source_delete(State(state): State<AppState>, Json(req): Json
     ok_empty()
 }
 
-pub async fn template_catalog() -> ApiResult {
-    ok(json!([]))
+fn effective_template_content(kind: &str, content: &str, builder_raw: &str) -> String {
+    if let Ok(builder) = serde_json::from_str::<Value>(builder_raw) {
+        if builder.is_object() {
+            if let Ok(generated) = builder_to_content(kind, &builder) {
+                return generated;
+            }
+        }
+    }
+    content.to_string()
 }
+
+fn template_used_by(conn: &rusqlite::Connection) -> HashMap<i64, i64> {
+    let mut counts: HashMap<i64, i64> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT options FROM subscription") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for opts in rows.flatten() {
+                if let Ok(v) = serde_json::from_str::<Value>(&opts) {
+                    if let Some(picked) = v.get("templates").and_then(|t| t.as_object()) {
+                        let mut seen = HashSet::new();
+                        for id in picked.values().filter_map(|x| x.as_i64()) {
+                            if seen.insert(id) { *counts.entry(id).or_default() += 1; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+fn render_with_template(
+    conn: &rusqlite::Connection,
+    opts: &str,
+    ua: &str,
+    explicit: &str,
+    fmt: &str,
+    nodes: &[crate::kernel::share::ShareNode],
+    uuid: Option<&str>,
+    pwd: Option<&str>,
+    username: Option<&str>,
+) -> (String, &'static str) {
+    let slot = {
+        let e = explicit.trim().to_ascii_lowercase();
+        let u = ua.to_ascii_lowercase();
+        if e == "stash" || u.contains("stash") { "stash" }
+        else if e == "shadowrocket" || e == "sr" || u.contains("shadowrocket") { "shadowrocket" }
+        else { fmt }
+    };
+    let kind = match slot { "stash" | "shadowrocket" => "clash", other => other };
+    if matches!(kind, "clash" | "singbox" | "surge") {
+        let picked = serde_json::from_str::<Value>(opts).ok()
+            .and_then(|v| v.get("templates").and_then(|t| t.get(slot)).and_then(|x| x.as_i64()));
+        if let Some(id) = picked.filter(|i| *i > 0) {
+            let row = conn.query_row(
+                "SELECT kind, content, builder_config FROM subscription_template WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            ).optional().ok().flatten();
+            if let Some((tkind, content, builder_raw)) = row {
+                if tkind == kind {
+                    let content = effective_template_content(&kind, &content, &builder_raw);
+                    if let Ok(body) = apply_template(kind, &content, nodes, uuid, pwd, username) {
+                        let ct = match kind {
+                            "clash" => "text/yaml; charset=utf-8",
+                            "singbox" => "application/json; charset=utf-8",
+                            _ => "text/plain; charset=utf-8",
+                        };
+                        return (body, ct);
+                    }
+                }
+            }
+        }
+    }
+    render_subscription_body(nodes, fmt, uuid, pwd, username)
+}
+
+pub async fn template_catalog() -> ApiResult {
+    ok(template_catalog_json())
+}
+
 
 pub async fn template_list(State(state): State<AppState>) -> ApiResult {
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
+    // Seed built-in starter templates once (empty table only).
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM subscription_template", [], |r| r.get(0)).unwrap_or(0);
+    if count == 0 {
+        let now = Utc::now().timestamp_millis();
+        let builder = json!({
+            "version": 1, "serviceGroups": true, "preset": "balanced",
+            "groups": [
+                {"name": "自动选择", "type": "url-test", "filter": ""},
+                {"name": "🇭🇰 香港", "type": "url-test", "filter": "(?i)港|HK|Hong Kong"},
+                {"name": "🇯🇵 日本", "type": "url-test", "filter": "(?i)日本|JP|Japan|东京|大阪"},
+                {"name": "🇺🇸 美国", "type": "url-test", "filter": "(?i)美国|US|United States|洛杉矶|圣何塞"}
+            ],
+            "rules": [
+                {"type": "category", "value": "private", "target": "DIRECT"},
+                {"type": "category", "value": "ads", "target": "REJECT"},
+                {"type": "category", "value": "ai", "target": "节点选择"},
+                {"type": "category", "value": "github", "target": "节点选择"},
+                {"type": "category", "value": "telegram", "target": "节点选择"},
+                {"type": "category", "value": "google", "target": "节点选择"},
+                {"type": "category", "value": "apple", "target": "DIRECT"},
+                {"type": "category", "value": "cn", "target": "DIRECT"}
+            ],
+            "final": "节点选择"
+        });
+        for (name, kind) in [("内置 · Mihomo 均衡分流", "clash"), ("内置 · sing-box 均衡分流", "singbox"), ("内置 · Surge 均衡分流", "surge")] {
+            if let Ok(content) = builder_to_content(kind, &builder) {
+                let _ = conn.execute(
+                    "INSERT INTO subscription_template (name, kind, content, builder_config, source_url, created_time, updated_time) VALUES (?1, ?2, ?3, ?4, '', ?5, ?5)",
+                    params![name, kind, content, builder.to_string(), now],
+                );
+            }
+        }
+    }
     let Ok(mut stmt) = conn.prepare(
         "SELECT id, name, kind, content, builder_config, source_url, last_fetch, last_error, created_time, updated_time FROM subscription_template ORDER BY id ASC",
     ) else {
         return err_code(-2, "数据库错误");
     };
-    let list: Vec<Value> = stmt
+    let mut list: Vec<Value> = stmt
         .query_map([], template_row_to_json)
         .ok()
         .map(|it| it.flatten().collect())
         .unwrap_or_default();
+    let used = template_used_by(&conn);
+    for item in list.iter_mut() {
+        let id = item["id"].as_i64().unwrap_or(0);
+        item["usedBy"] = json!(used.get(&id).copied().unwrap_or(0));
+        let kind = item["kind"].as_str().unwrap_or("").to_string();
+        let content = effective_template_content(
+            &kind,
+            item["content"].as_str().unwrap_or(""),
+            &item.get("builder").map(|b| b.to_string()).unwrap_or_default(),
+        );
+        if let Ok(summary) = summarize_template(&kind, &content, &[]) {
+            let groups = summary["groups"].as_array().cloned().unwrap_or_default();
+            item["groups"] = json!(groups.len());
+            item["autoGroups"] = json!(groups.iter().filter(|g| g["auto"] == true).count());
+            item["rules"] = summary["rules"].clone();
+        }
+    }
     ok(json!(list))
 }
 
@@ -1104,19 +1255,54 @@ fn template_row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(obj)
 }
 
-pub async fn template_check(Json(req): Json<Value>) -> ApiResult {
-    let content = str_field(&req, &["content"]);
-    ok(json!({
-        "serviceGroups": [],
-        "summary": {
-            "groups": [],
-            "rules": 0,
-            "providers": 0,
-            "warnings": [],
+pub async fn template_check(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let kind = str_field(&req, &["kind"]);
+    if !matches!(kind.as_str(), "clash" | "singbox" | "surge") {
+        return err_msg("模板类型必须是 clash / singbox / surge");
+    }
+    let builder = req.get("builder").filter(|v| v.is_object()).cloned();
+    let content = match &builder {
+        Some(b) => match builder_to_content(&kind, b) {
+            Ok(c) => c,
+            Err(e) => return err_msg(e),
         },
-        "autoGroups": 0,
-        "sample": "",
-        "nodes": 0,
+        None => str_field(&req, &["content"]),
+    };
+    if content.trim().is_empty() {
+        return err_msg("模板内容不能为空");
+    }
+    // Sample nodes from the picked subscription, else all own nodes.
+    let nodes = {
+        let Ok(conn) = state.db.get() else { return err_code(-2, "数据库错误"); };
+        let sub_id = i64_field(&req, &["subscriptionId"], 0);
+        if sub_id > 0 {
+            let row = conn.query_row(
+                "SELECT source_all, inbound_ids, source_ids, group_ids, options FROM subscription WHERE id = ?1",
+                params![sub_id],
+                |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)),
+            ).optional().ok().flatten();
+            match row {
+                Some((src_all, ib, src, grp, opts)) =>
+                    collect_subscription_nodes(&conn, &grp, src_all != 0, &ib, &src, &opts),
+                None => collect_subscription_nodes(&conn, "", true, "", "", ""),
+            }
+        } else {
+            collect_subscription_nodes(&conn, "", true, "", "", "")
+        }
+    };
+    let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+    let summary = match summarize_template(&kind, &content, &names) {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    let sample = apply_template(&kind, &content, &nodes, None, None, None).unwrap_or_default();
+    let auto_groups = summary["groups"].as_array().map(|a| a.iter().filter(|g| g["auto"] == true).count()).unwrap_or(0);
+    ok(json!({
+        "serviceGroups": builder.as_ref().map(|b| template_service_groups(b)).unwrap_or_default(),
+        "summary": summary,
+        "autoGroups": auto_groups,
+        "sample": sample,
+        "nodes": nodes.len(),
         "content": content,
     }))
 }
@@ -1133,6 +1319,32 @@ pub async fn template_save(State(state): State<AppState>, Json(req): Json<Value>
         .map(|v| v.to_string())
         .unwrap_or_default();
     let source_url = str_field(&req, &["sourceUrl"]);
+    if name.trim().is_empty() {
+        return err_msg("模板名称不能为空");
+    }
+    if !matches!(kind.as_str(), "clash" | "singbox" | "surge") {
+        return err_msg("模板类型必须是 clash / singbox / surge");
+    }
+    if !source_url.trim().is_empty() && !source_url.trim().starts_with("https://") {
+        return err_msg("模板远程地址必须是 https");
+    }
+    let content = if builder_cfg.is_empty() {
+        if content.trim().is_empty() && source_url.trim().is_empty() {
+            return err_msg("模板内容不能为空");
+        }
+        content
+    } else {
+        let builder: Value = serde_json::from_str(&builder_cfg).unwrap_or(json!({}));
+        match builder_to_content(&kind, &builder) {
+            Ok(c) => c,
+            Err(e) => return err_msg(e),
+        }
+    };
+    if !content.trim().is_empty() {
+        if let Err(e) = summarize_template(&kind, &content, &[]) {
+            return err_msg(e);
+        }
+    }
     let now = Utc::now().timestamp_millis();
 
     let Ok(conn) = state.db.get() else {
@@ -1231,17 +1443,144 @@ pub async fn template_delete(State(state): State<AppState>, Json(req): Json<Valu
     ok_empty()
 }
 
-pub async fn icon_library_list() -> ApiResult {
-    ok(json!({ "libraries": [], "defaults": {} }))
+const BUILTIN_ICON_LIBRARY_URL: &str =
+    "https://raw.githubusercontent.com/Koolson/Qure/master/Other/QureColor-All.json";
+
+fn builtin_icon_library() -> Value {
+    json!({"name": "Qure 彩色图标", "url": BUILTIN_ICON_LIBRARY_URL, "builtin": true})
 }
-pub async fn icon_library_icons() -> ApiResult {
-    ok(json!({ "name": "", "icons": [] }))
+
+fn custom_icon_libraries(conn: &rusqlite::Connection) -> Vec<Value> {
+    crate::db::get_config_value(conn, "sub_icon_libraries")
+        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| l.get("url").and_then(|v| v.as_str()).is_some_and(|u| u.starts_with("https://")))
+        .collect()
 }
-pub async fn icon_library_save() -> ApiResult {
-    ok(json!([]))
+
+fn all_icon_libraries(conn: &rusqlite::Connection) -> Vec<Value> {
+    let mut libs = vec![builtin_icon_library()];
+    for l in custom_icon_libraries(conn) {
+        if l["url"].as_str() != Some(BUILTIN_ICON_LIBRARY_URL) { libs.push(l); }
+    }
+    libs
 }
-pub async fn icon_library_delete() -> ApiResult {
-    ok(json!([]))
+
+fn validate_icon_library_url(url: &str) -> Result<String, String> {
+    let url = url.trim().to_string();
+    if !url.starts_with("https://") || url.len() > 2048 || url.chars().any(|c| c.is_whitespace()) {
+        return Err("图标库地址必须是 https URL".into());
+    }
+    Ok(url)
+}
+
+/// Parse QX / Loon / BoxJs icon subscription JSON:
+/// {"name":..,"icons":[{"name":..,"url":..}]} or a bare array, or
+/// {"icons": {"Name": "https://..."}} maps.
+fn parse_icon_library(body: &str) -> Result<(String, Vec<Value>), String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("图标库 JSON 解析失败: {e}"))?;
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut icons: Vec<Value> = Vec::new();
+    let mut push = |n: &str, u: &str, icons: &mut Vec<Value>| {
+        if u.starts_with("https://") && icons.len() < 5000 {
+            let label = if n.is_empty() {
+                u.rsplit('/').next().unwrap_or(u).to_string()
+            } else { n.to_string() };
+            icons.push(json!({"name": label, "url": u}));
+        }
+    };
+    match v.get("icons").unwrap_or(&v) {
+        Value::Array(arr) => {
+            for item in arr {
+                match item {
+                    Value::Object(_) => push(
+                        item.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                        item.get("url").and_then(|x| x.as_str()).unwrap_or(""),
+                        &mut icons,
+                    ),
+                    Value::String(u) => push("", u, &mut icons),
+                    _ => {}
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (n, u) in map {
+                if let Some(u) = u.as_str() { push(n, u, &mut icons); }
+            }
+        }
+        _ => {}
+    }
+    if icons.is_empty() {
+        return Err("图标库里没有可用的 https 图标".into());
+    }
+    Ok((name, icons))
+}
+
+pub async fn icon_library_list(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else { return err_code(-2, "数据库错误"); };
+    ok(json!({
+        "libraries": all_icon_libraries(&conn),
+        "defaults": {
+            "__main": qure_icon("Proxy"),
+            "__final": qure_icon("Final"),
+            "__auto": qure_icon("Auto"),
+        },
+    }))
+}
+
+pub async fn icon_library_icons(Json(req): Json<Value>) -> ApiResult {
+    let url = match validate_icon_library_url(&str_field(&req, &["url"])) {
+        Ok(u) => u,
+        Err(e) => return err_msg(e),
+    };
+    match fetch_public_http_bytes(&url, None, 4 * 1024 * 1024).await {
+        Ok((bytes, _)) => {
+            let body = String::from_utf8_lossy(&bytes);
+            match parse_icon_library(&body) {
+                Ok((name, icons)) => ok(json!({"name": name, "icons": icons})),
+                Err(e) => err_msg(e),
+            }
+        }
+        Err(e) => err_msg(format!("图标库下载失败: {e}")),
+    }
+}
+
+pub async fn icon_library_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let url = match validate_icon_library_url(&str_field(&req, &["url"])) {
+        Ok(u) => u,
+        Err(e) => return err_msg(e),
+    };
+    // Verify it really is an icon library before persisting.
+    let name = match fetch_public_http_bytes(&url, None, 4 * 1024 * 1024).await {
+        Ok((bytes, _)) => match parse_icon_library(&String::from_utf8_lossy(&bytes)) {
+            Ok((name, _)) => if name.is_empty() { "自定义图标库".to_string() } else { name },
+            Err(e) => return err_msg(e),
+        },
+        Err(e) => return err_msg(format!("图标库下载失败: {e}")),
+    };
+    let Ok(conn) = state.db.get() else { return err_code(-2, "数据库错误"); };
+    let mut libs = custom_icon_libraries(&conn);
+    libs.retain(|l| l["url"].as_str() != Some(url.as_str()));
+    libs.push(json!({"name": name, "url": url}));
+    if crate::db::set_config_value(&conn, "sub_icon_libraries", &json!(libs).to_string()).is_err() {
+        return err_code(-2, "数据库错误");
+    }
+    ok(json!(all_icon_libraries(&conn)))
+}
+
+pub async fn icon_library_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let url = str_field(&req, &["url"]);
+    if url == BUILTIN_ICON_LIBRARY_URL {
+        return err_msg("内置图标库不能删除");
+    }
+    let Ok(conn) = state.db.get() else { return err_code(-2, "数据库错误"); };
+    let mut libs = custom_icon_libraries(&conn);
+    libs.retain(|l| l["url"].as_str() != Some(url.as_str()));
+    if crate::db::set_config_value(&conn, "sub_icon_libraries", &json!(libs).to_string()).is_err() {
+        return err_code(-2, "数据库错误");
+    }
+    ok(json!(all_icon_libraries(&conn)))
 }
 
 fn join_id_vec(val: Option<&Value>) -> String {

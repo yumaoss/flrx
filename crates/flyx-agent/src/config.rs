@@ -2,7 +2,7 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const AGENT_VERSION: &str = "4.0.0-rust";
+pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/flyx-agent/config.json";
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/flyx-agent";
 

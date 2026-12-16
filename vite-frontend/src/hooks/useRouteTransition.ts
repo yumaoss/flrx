@@ -15,7 +15,6 @@ import { useLocation } from "react-router-dom";
 /** Pages below a tab-bar page; every other page is a top-level one. */
 const DEPTH: Record<string, number> = {
   "/config": 2,
-  "/panel-sharing": 2,
   "/user": 2,
 };
 

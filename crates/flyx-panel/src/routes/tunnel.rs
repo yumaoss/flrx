@@ -1156,23 +1156,29 @@ pub async fn tunnel_entry_failover_get(
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let row: Option<(String, String, i64)> = conn
-        .query_row(
-            "SELECT domain, zone_id, port FROM tunnel_entry_failover WHERE tunnel_id = ?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    match row {
-        Some((domain, zone_id, port)) => ok(json!({
-            "enabled": true,
-            "domain": domain,
-            "zoneId": zone_id,
-            "port": port,
-            "state": null
-        })),
+    match crate::failover::load_config(&conn, id) {
+        Some(cfg) => {
+            let entries: Value =
+                serde_json::from_str(&cfg.entries_json).unwrap_or_else(|_| json!([]));
+            ok(json!({
+                "enabled": true,
+                "domain": cfg.domain,
+                "zoneId": cfg.zone_id,
+                "port": cfg.port,
+                "backupNodeId": cfg.backup_node_id,
+                "checkIntervalSec": cfg.check_interval_sec,
+                "failThreshold": cfg.fail_threshold,
+                "recoverThreshold": cfg.recover_threshold,
+                "state": {
+                    "activeIP": if cfg.active_ip.is_empty() { Value::Null } else { json!(cfg.active_ip) },
+                    "activeNodeId": cfg.state.active_node_id,
+                    "lastCheckAt": if cfg.last_check_at > 0 { json!(cfg.last_check_at) } else { Value::Null },
+                    "lastSwitchAt": if cfg.state.last_switch_at > 0 { json!(cfg.state.last_switch_at) } else { Value::Null },
+                    "error": if cfg.last_error.is_empty() { Value::Null } else { json!(cfg.last_error) },
+                    "entries": entries,
+                }
+            }))
+        }
         None => ok(json!({ "enabled": false })),
     }
 }
@@ -1193,18 +1199,79 @@ pub async fn tunnel_entry_failover_save(
         );
         return ok_empty();
     }
-    let domain = str_field(&req, &["domain"]);
-    let zone_id = str_field(&req, &["zoneId"]);
-    let api_token = str_field(&req, &["apiToken"]);
+    let domain = str_field(&req, &["domain"]).trim().trim_end_matches('.').to_lowercase();
+    let zone_id = str_field(&req, &["zoneId"]).trim().to_lowercase();
+    let api_token = str_field(&req, &["apiToken"]).trim().to_string();
     let port = i64_field(&req, &["port"], 443);
-    if domain.is_empty() || zone_id.is_empty() {
-        return err_msg("域名和 Zone ID 不能为空");
+    let backup_node_id = i64_field(&req, &["backupNodeId"], 0);
+    let check_interval = i64_field(&req, &["checkIntervalSec"], 30).clamp(10, 3600);
+    let fail_threshold = i64_field(&req, &["failThreshold"], 2).clamp(1, 10);
+    let recover_threshold = i64_field(&req, &["recoverThreshold"], 2).clamp(1, 10);
+    if domain.is_empty()
+        || !domain.contains('.')
+        || !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    {
+        return err_msg("入口域名无效");
     }
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO tunnel_entry_failover (tunnel_id, domain, zone_id, record_id, api_token, port)
-         VALUES (?1, ?2, ?3, '', ?4, ?5)",
-        params![tunnel_id, domain, zone_id, api_token, port],
-    );
+    if !(1..=65535).contains(&port) {
+        return err_msg("TCP 探测端口无效");
+    }
+    let existing = crate::failover::load_config(&conn, tunnel_id);
+    // Empty token keeps the saved one (never overwritten with blank).
+    let token_enc = if !api_token.is_empty() {
+        match crate::failover::encrypt_token(&state, tunnel_id, &api_token) {
+            Some(enc) => enc,
+            None => return err_msg("令牌加密失败"),
+        }
+    } else if let Some(cfg) = &existing {
+        cfg.api_token_enc.clone()
+    } else {
+        return err_msg("Cloudflare API Token 不能为空");
+    };
+    if token_enc.is_empty() {
+        return err_msg("Cloudflare API Token 不能为空");
+    }
+    // Need at least two entry candidates: extra entry hops or a
+    // configured backup node distinct from the primary.
+    let online = state.ws.online_node_ids().await;
+    let entries = crate::failover::load_entries(&conn, tunnel_id, backup_node_id, &online);
+    if entries.len() < 2 {
+        return err_msg("需要备用入口：请为隧道添加第二个入口节点，或设置备用入口节点");
+    }
+    if entries.iter().any(|e| e.ip.parse::<std::net::IpAddr>().is_err()) {
+        return err_msg("入口节点 IP 无效，无法用于 DNS 切换");
+    }
+    // Preserve runtime state across config edits.
+    let (record_id, active_node_id, active_ip, last_switch_at) = match &existing {
+        Some(cfg) if cfg.domain == domain => (
+            cfg.record_id.clone(),
+            cfg.state.active_node_id,
+            cfg.active_ip.clone(),
+            cfg.state.last_switch_at,
+        ),
+        _ => (String::new(), 0, String::new(), 0),
+    };
+    let zone_id = if zone_id.is_empty() {
+        existing.map(|c| c.zone_id).unwrap_or_default()
+    } else {
+        zone_id
+    };
+    if let Err(e) = conn.execute(
+        "INSERT OR REPLACE INTO tunnel_entry_failover
+            (tunnel_id, domain, zone_id, record_id, api_token, port,
+             backup_node_id, check_interval_sec, fail_threshold,
+             recover_threshold, active_node_id, active_ip, last_switch_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            tunnel_id, domain, zone_id, record_id, token_enc, port,
+            backup_node_id, check_interval, fail_threshold,
+            recover_threshold, active_node_id, active_ip, last_switch_at
+        ],
+    ) {
+        return err_code(-2, e.to_string());
+    }
     ok_empty()
 }
 

@@ -1089,3 +1089,557 @@ mod tests {
         assert_eq!(nodes[1].region, "JP");
     }
 }
+
+// ---------- subscription templates & icon libraries ----------
+
+pub struct TemplateCategory {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub icon_file: &'static str,
+    pub target: &'static str,
+    pub presets: &'static [&'static str],
+    pub domains: &'static [&'static str],
+    pub geoip: Option<&'static str>,
+}
+
+const MAIN_GROUP: &str = "节点选择";
+const FINAL_GROUP: &str = "漏网之鱼";
+
+pub const TEMPLATE_CATEGORIES: &[TemplateCategory] = &[
+    TemplateCategory { key: "private", name: "局域网", icon_file: "Lan", target: "DIRECT", presets: &["minimal","balanced","full"], domains: &["local","lan","home.arpa"], geoip: Some("LAN") },
+    TemplateCategory { key: "ads", name: "广告拦截", icon_file: "Advertising", target: "REJECT", presets: &["balanced","full"], domains: &["doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google.com","ads.yahoo.com","adnxs.com","criteo.com","taboola.com","outbrain.com","umeng.com","bugly.qq.com"], geoip: None },
+    TemplateCategory { key: "ai", name: "AI 服务", icon_file: "AI", target: MAIN_GROUP, presets: &["balanced","full"], domains: &["openai.com","chatgpt.com","oaistatic.com","oaiusercontent.com","anthropic.com","claude.ai","claude.com","gemini.google.com","generativelanguage.googleapis.com","perplexity.ai","copilot.microsoft.com"], geoip: None },
+    TemplateCategory { key: "github", name: "GitHub", icon_file: "GitHub", target: MAIN_GROUP, presets: &["balanced","full"], domains: &["github.com","githubusercontent.com","githubassets.com","github.io","ghcr.io"], geoip: None },
+    TemplateCategory { key: "youtube", name: "YouTube", icon_file: "YouTube", target: MAIN_GROUP, presets: &["full"], domains: &["youtube.com","youtu.be","ytimg.com","googlevideo.com","youtube-nocookie.com"], geoip: None },
+    TemplateCategory { key: "netflix", name: "Netflix", icon_file: "Netflix", target: MAIN_GROUP, presets: &["full"], domains: &["netflix.com","netflix.net","nflximg.net","nflxvideo.net","nflxso.net"], geoip: None },
+    TemplateCategory { key: "spotify", name: "Spotify", icon_file: "Spotify", target: MAIN_GROUP, presets: &["full"], domains: &["spotify.com","scdn.co","spotifycdn.com"], geoip: None },
+    TemplateCategory { key: "media", name: "国外媒体", icon_file: "ForeignMedia", target: MAIN_GROUP, presets: &["full"], domains: &["twitch.tv","ttvnw.net","disneyplus.com","hulu.com","hbomax.com","max.com","primevideo.com","abema.tv"], geoip: None },
+    TemplateCategory { key: "telegram", name: "Telegram", icon_file: "Telegram", target: MAIN_GROUP, presets: &["balanced","full"], domains: &["telegram.org","t.me","telegram.me","telegra.ph","telesco.pe"], geoip: None },
+    TemplateCategory { key: "google", name: "Google", icon_file: "Google", target: MAIN_GROUP, presets: &["balanced","full"], domains: &["google.com","googleapis.com","gstatic.com","googleusercontent.com","ggpht.com","gmail.com","google.dev"], geoip: None },
+    TemplateCategory { key: "microsoft", name: "Microsoft", icon_file: "Microsoft", target: MAIN_GROUP, presets: &["full"], domains: &["microsoft.com","microsoftonline.com","windows.com","windowsupdate.com","office.com","live.com","outlook.com","bing.com","azure.com"], geoip: None },
+    TemplateCategory { key: "apple", name: "Apple", icon_file: "Apple", target: "DIRECT", presets: &["balanced","full"], domains: &["apple.com","icloud.com","mzstatic.com","apple-cloudkit.com","cdn-apple.com"], geoip: None },
+    TemplateCategory { key: "bilibili", name: "哔哩哔哩", icon_file: "bilibili", target: "DIRECT", presets: &["full"], domains: &["bilibili.com","bilivideo.com","hdslb.com","biliapi.net","biligame.com"], geoip: None },
+    TemplateCategory { key: "games", name: "游戏平台", icon_file: "Game", target: MAIN_GROUP, presets: &["full"], domains: &["steampowered.com","steamcommunity.com","steamstatic.com","epicgames.com","ea.com","ubisoft.com","battle.net","blizzard.com","riotgames.com","nintendo.com","playstation.com","xbox.com"], geoip: None },
+    TemplateCategory { key: "scholar", name: "学术", icon_file: "Scholar", target: MAIN_GROUP, presets: &["full"], domains: &["arxiv.org","sci-hub.se","ieee.org","acm.org","springer.com","nature.com","sciencedirect.com","researchgate.net","orcid.org"], geoip: None },
+    TemplateCategory { key: "cn", name: "国内直连", icon_file: "China", target: "DIRECT", presets: &["minimal","balanced","full"], domains: &["cn","baidu.com","qq.com","taobao.com","tmall.com","jd.com","alipay.com","weixin.qq.com","163.com","126.com","sina.com.cn","weibo.com","zhihu.com","douyin.com","bytedance.com","aliyun.com","tencent.com","bilibili.com","mi.com","huawei.com"], geoip: Some("CN") },
+    TemplateCategory { key: "noncn", name: "国外代理", icon_file: "Global", target: MAIN_GROUP, presets: &["minimal"], domains: &[], geoip: None },
+];
+
+pub fn qure_icon(file: &str) -> String {
+    format!("https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/{file}.png")
+}
+
+pub fn template_catalog_json() -> Value {
+    json!(TEMPLATE_CATEGORIES.iter().map(|c| json!({
+        "key": c.key, "name": c.name, "icon": qure_icon(c.icon_file),
+        "target": c.target, "presets": c.presets,
+    })).collect::<Vec<_>>())
+}
+
+fn category(key: &str) -> Option<&'static TemplateCategory> {
+    TEMPLATE_CATEGORIES.iter().find(|c| c.key == key)
+}
+
+fn builder_groups(builder: &Value) -> Vec<Value> {
+    builder.get("groups").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+}
+fn builder_rules(builder: &Value) -> Vec<Value> {
+    builder.get("rules").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+}
+fn builder_service_groups(builder: &Value) -> bool {
+    builder.get("serviceGroups").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+fn builder_icon(builder: &Value, key: &str) -> String {
+    builder.get("icons").and_then(|v| v.get(key)).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+/// Service groups a builder profile gets: one per selected category plus
+/// the final group. Members are the category default target first.
+pub fn template_service_groups(builder: &Value) -> Vec<Value> {
+    if !builder_service_groups(builder) { return Vec::new(); }
+    let final_target = builder.get("final").and_then(|v| v.as_str()).unwrap_or(MAIN_GROUP);
+    let mut out = Vec::new();
+    for r in builder_rules(builder) {
+        if r.get("type").and_then(|v| v.as_str()) != Some("category") { continue; }
+        let key = r.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(cat) = category(key) else { continue };
+        if out.iter().any(|g: &Value| g["key"] == key) { continue; }
+        let target = r.get("target").and_then(|v| v.as_str()).unwrap_or(cat.target);
+        let mut members = vec![target.to_string()];
+        for m in [MAIN_GROUP, "DIRECT", "REJECT"] {
+            if !members.iter().any(|x| x == m) { members.push(m.into()); }
+        }
+        out.push(json!({"key": key, "name": cat.name, "target": target, "members": members}));
+    }
+    let mut members = vec![final_target.to_string()];
+    for m in [MAIN_GROUP, "DIRECT"] {
+        if !members.iter().any(|x| x == m) { members.push(m.into()); }
+    }
+    out.push(json!({"key": "__final", "name": FINAL_GROUP, "target": final_target, "members": members}));
+    out
+}
+
+struct ExpandedRule { kind: &'static str, value: String, target: String }
+
+fn expand_builder_rules(builder: &Value) -> Vec<ExpandedRule> {
+    let service = builder_service_groups(builder);
+    let mut out = Vec::new();
+    for r in builder_rules(builder) {
+        let ty = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let value = r.get("value").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let target = r.get("target").and_then(|v| v.as_str()).unwrap_or(MAIN_GROUP).to_string();
+        if value.is_empty() { continue; }
+        match ty {
+            "category" => {
+                let Some(cat) = category(&value) else { continue };
+                let dest = if service { cat.name.to_string() } else { target };
+                for d in cat.domains {
+                    out.push(ExpandedRule { kind: "DOMAIN-SUFFIX", value: d.to_string(), target: dest.clone() });
+                }
+                if let Some(g) = cat.geoip {
+                    out.push(ExpandedRule { kind: "GEOIP", value: g.into(), target: dest });
+                }
+            }
+            "domain" => out.push(ExpandedRule { kind: "DOMAIN", value, target }),
+            "domain_suffix" => out.push(ExpandedRule { kind: "DOMAIN-SUFFIX", value, target }),
+            "domain_keyword" => out.push(ExpandedRule { kind: "DOMAIN-KEYWORD", value, target }),
+            "ip_cidr" => out.push(ExpandedRule { kind: if value.contains(':') { "IP-CIDR6" } else { "IP-CIDR" }, value, target }),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Generate a full client profile from a builder config. Node lists are
+/// left as include-all / {all} placeholders for apply_template.
+pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String> {
+    let groups = builder_groups(builder);
+    let service = template_service_groups(builder);
+    let rules = expand_builder_rules(builder);
+    let final_target = builder.get("final").and_then(|v| v.as_str()).unwrap_or(MAIN_GROUP).to_string();
+    let final_dest = if builder_service_groups(builder) { FINAL_GROUP.to_string() } else { final_target.clone() };
+    let group_names: Vec<String> = groups.iter().filter_map(|g| g.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+    match kind {
+        "clash" => {
+            let mut pg: Vec<Value> = Vec::new();
+            let mut main_proxies: Vec<Value> = group_names.iter().map(|n| json!(n)).collect();
+            main_proxies.push(json!("DIRECT"));
+            let mut main = json!({"name": MAIN_GROUP, "type": "select", "proxies": main_proxies, "include-all": true});
+            let icon = builder_icon(builder, "__main");
+            if !icon.is_empty() { main["icon"] = json!(icon); }
+            pg.push(main);
+            for g in &groups {
+                let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if name.is_empty() { continue; }
+                let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test");
+                let mut grp = json!({"name": name, "type": ty, "include-all": true});
+                let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+                if !filter.is_empty() { grp["filter"] = json!(filter); }
+                if ty == "url-test" {
+                    grp["url"] = json!("https://www.gstatic.com/generate_204");
+                    grp["interval"] = json!(300);
+                }
+                if let Some(icon) = g.get("icon").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    grp["icon"] = json!(icon);
+                }
+                pg.push(grp);
+            }
+            for sg in &service {
+                let key = sg["key"].as_str().unwrap_or("");
+                let mut grp = json!({"name": sg["name"], "type": "select", "proxies": sg["members"]});
+                let icon = {
+                    let o = builder_icon(builder, key);
+                    if !o.is_empty() { o } else if key == "__final" { qure_icon("Final") } else { category(key).map(|c| qure_icon(c.icon_file)).unwrap_or_default() }
+                };
+                if !icon.is_empty() { grp["icon"] = json!(icon); }
+                pg.push(grp);
+            }
+            let mut rule_strs: Vec<Value> = rules.iter().map(|r| {
+                if r.kind == "GEOIP" && r.value == "LAN" {
+                    json!(format!("GEOIP,LAN,{},no-resolve", r.target))
+                } else {
+                    json!(format!("{},{},{}", r.kind, r.value, r.target))
+                }
+            }).collect();
+            rule_strs.push(json!(format!("MATCH,{final_dest}")));
+            let doc = json!({
+                "mixed-port": 7890, "allow-lan": false, "mode": "rule", "log-level": "info",
+                "proxies": [], "proxy-groups": pg, "rules": rule_strs,
+            });
+            serde_yaml::to_string(&doc).map_err(|e| e.to_string())
+        }
+        "singbox" => {
+            let mut outbounds: Vec<Value> = Vec::new();
+            let mut main_out: Vec<Value> = group_names.iter().map(|n| json!(n)).collect();
+            main_out.push(json!("{all}"));
+            main_out.push(json!("direct"));
+            outbounds.push(json!({"type": "selector", "tag": MAIN_GROUP, "outbounds": main_out}));
+            for g in &groups {
+                let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if name.is_empty() { continue; }
+                let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test");
+                let mut grp = json!({
+                    "type": if ty == "url-test" { "urltest" } else { "selector" },
+                    "tag": name, "outbounds": ["{all}"],
+                });
+                let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+                if !filter.is_empty() {
+                    grp["filter"] = json!([{"action": "include", "keywords": [filter]}]);
+                }
+                if ty == "url-test" {
+                    grp["url"] = json!("https://www.gstatic.com/generate_204");
+                    grp["interval"] = json!("5m");
+                }
+                outbounds.push(grp);
+            }
+            for sg in &service {
+                let members: Vec<Value> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                    .map(|m| json!(singbox_target(m.as_str().unwrap_or("")))).collect();
+                outbounds.push(json!({"type": "selector", "tag": sg["name"], "outbounds": members}));
+            }
+            outbounds.push(json!({"type": "direct", "tag": "direct"}));
+            outbounds.push(json!({"type": "block", "tag": "block"}));
+            let mut route_rules: Vec<Value> = vec![json!({"action": "sniff"})];
+            for r in &rules {
+                let dest = singbox_target(&r.target);
+                let rule = match r.kind {
+                    "DOMAIN" => json!({"domain": [r.value], "outbound": dest}),
+                    "DOMAIN-SUFFIX" => json!({"domain_suffix": [r.value], "outbound": dest}),
+                    "DOMAIN-KEYWORD" => json!({"domain_keyword": [r.value], "outbound": dest}),
+                    "IP-CIDR" | "IP-CIDR6" => json!({"ip_cidr": [r.value], "outbound": dest}),
+                    "GEOIP" if r.value == "LAN" => json!({"ip_is_private": true, "outbound": dest}),
+                    "GEOIP" => json!({"geoip": [r.value.to_ascii_lowercase()], "outbound": dest}),
+                    _ => continue,
+                };
+                route_rules.push(rule);
+            }
+            let doc = json!({
+                "log": {"level": "info"},
+                "dns": {"servers": [{"tag": "local", "type": "local"}], "final": "local"},
+                "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080}],
+                "outbounds": outbounds,
+                "route": {"rules": route_rules, "final": singbox_target(&final_dest),
+                          "auto_detect_interface": true, "default_domain_resolver": "local"},
+            });
+            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+        }
+        "surge" => {
+            let mut lines = vec!["[General]".into(), "loglevel = notify".into(), String::new(), "[Proxy]".into(), String::new(), "[Proxy Group]".into()];
+            let mut main_members = group_names.clone();
+            main_members.push("DIRECT".into());
+            lines.push(format!("{MAIN_GROUP} = select, {}, include-all-proxies=1", main_members.join(", ")));
+            for g in &groups {
+                let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if name.is_empty() { continue; }
+                let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test");
+                let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+                let mut line = format!("{name} = {ty}, include-all-proxies=1");
+                if !filter.is_empty() { line.push_str(&format!(", policy-regex-filter={filter}")); }
+                if ty == "url-test" { line.push_str(", url=http://www.gstatic.com/generate_204, interval=300"); }
+                if let Some(icon) = g.get("icon").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    line.push_str(&format!(", icon-url={icon}"));
+                }
+                lines.push(line);
+            }
+            for sg in &service {
+                let members: Vec<String> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                    .filter_map(|m| m.as_str().map(|s| s.to_string())).collect();
+                lines.push(format!("{} = select, {}", sg["name"].as_str().unwrap_or(""), members.join(", ")));
+            }
+            lines.push(String::new());
+            lines.push("[Rule]".into());
+            for r in &rules {
+                let kind = match r.kind { "IP-CIDR6" => "IP-CIDR6", k => k };
+                lines.push(format!("{kind},{},{}", r.value, r.target));
+            }
+            lines.push(format!("FINAL,{final_dest}"));
+            Ok(lines.join("\n") + "\n")
+        }
+        _ => Err(format!("不支持的模板类型: {kind}")),
+    }
+}
+
+fn singbox_target(t: &str) -> String {
+    match t { "DIRECT" => "direct".into(), "REJECT" => "block".into(), other => other.to_string() }
+}
+
+fn filter_names(names: &[String], filter: &str) -> Result<Vec<String>, String> {
+    if filter.trim().is_empty() { return Ok(names.to_vec()); }
+    let re = Regex::new(filter).map_err(|e| e.to_string())?;
+    Ok(names.iter().filter(|n| re.is_match(n)).cloned().collect())
+}
+
+/// Render nodes into a template profile. Clash: replace `proxies:` with
+/// rendered proxies (include-all groups stay native). sing-box: expand
+/// "{all}" (honoring filter keywords) and append node outbounds. Surge:
+/// replace the [Proxy] section. Returns Err on unparsable templates so
+/// callers can fall back to the built-in profile.
+pub fn apply_template(
+    kind: &str,
+    content: &str,
+    nodes: &[ShareNode],
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+) -> Result<String, String> {
+    match kind {
+        "clash" => {
+            let mut doc: Value = serde_yaml::from_str(content).map_err(|e| format!("模板 YAML 解析失败: {e}"))?;
+            if !doc.is_object() { return Err("模板 YAML 顶层必须是映射".into()); }
+            let rendered = render_clash_yaml(nodes, uuid_override, pwd_override, username_override);
+            let rendered_doc: Value = serde_yaml::from_str(&rendered).unwrap_or(json!({}));
+            let proxies = rendered_doc.get("proxies").cloned().unwrap_or(json!([]));
+            doc["proxies"] = proxies;
+            if doc.get("proxy-groups").is_none() {
+                let names: Vec<Value> = doc["proxies"].as_array().cloned().unwrap_or_default().iter()
+                    .filter_map(|p| p.get("name").cloned()).collect();
+                doc["proxy-groups"] = json!([{"name": "Proxy", "type": "select",
+                    "proxies": if names.is_empty() { vec![json!("DIRECT")] } else { names }}]);
+            }
+            if doc.get("rules").is_none() {
+                doc["rules"] = json!(["MATCH,Proxy"]);
+            }
+            serde_yaml::to_string(&ordered_yaml(&doc)).map_err(|e| e.to_string())
+        }
+        "singbox" => {
+            let mut doc: Value = serde_json::from_str(content).map_err(|e| format!("模板 JSON 解析失败: {e}"))?;
+            let rendered = render_singbox_json(nodes, uuid_override, pwd_override);
+            let rendered_doc: Value = serde_json::from_str(&rendered).unwrap_or(json!({}));
+            let node_outbounds: Vec<Value> = rendered_doc.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                .into_iter().filter(|o| !matches!(o.get("type").and_then(|v| v.as_str()), Some("selector") | Some("direct")))
+                .collect();
+            let tags: Vec<String> = node_outbounds.iter()
+                .filter_map(|o| o.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+            let mut outbounds = doc.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            for o in outbounds.iter_mut() {
+                let filter = o.get("filter").and_then(|v| v.as_array()).and_then(|a| a.first())
+                    .and_then(|f| f.get("keywords")).and_then(|v| v.as_array())
+                    .and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if let Some(list) = o.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+                    if list.iter().any(|v| v.as_str() == Some("{all}")) {
+                        let picked = filter_names(&tags, &filter).unwrap_or_else(|_| tags.clone());
+                        let mut next: Vec<Value> = Vec::new();
+                        for v in list.iter() {
+                            if v.as_str() == Some("{all}") {
+                                next.extend(picked.iter().map(|t| json!(t)));
+                            } else { next.push(v.clone()); }
+                        }
+                        if next.is_empty() { next.push(json!("direct")); }
+                        *list = next;
+                    }
+                }
+                if let Some(obj) = o.as_object_mut() { obj.remove("filter"); }
+            }
+            outbounds.extend(node_outbounds);
+            if !outbounds.iter().any(|o| o.get("tag").and_then(|v| v.as_str()) == Some("direct")) {
+                outbounds.push(json!({"type": "direct", "tag": "direct"}));
+            }
+            doc["outbounds"] = json!(outbounds);
+            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+        }
+        "surge" => {
+            let rendered = render_surge(nodes, uuid_override, pwd_override);
+            let proxy_lines: Vec<&str> = rendered.lines().skip(1)
+                .take_while(|l| !l.starts_with("[Proxy Group]"))
+                .filter(|l| !l.trim().is_empty()).collect();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_proxy = false;
+            let mut replaced = false;
+            for line in content.lines() {
+                let t = line.trim();
+                if t.eq_ignore_ascii_case("[Proxy]") {
+                    out.push(line.to_string());
+                    out.extend(proxy_lines.iter().map(|s| s.to_string()));
+                    in_proxy = true;
+                    replaced = true;
+                    continue;
+                }
+                if in_proxy && t.starts_with('[') { in_proxy = false; }
+                if in_proxy { continue; }
+                out.push(line.to_string());
+            }
+            if !replaced {
+                let mut head = vec!["[Proxy]".to_string()];
+                head.extend(proxy_lines.iter().map(|s| s.to_string()));
+                head.push(String::new());
+                head.extend(out);
+                out = head;
+            }
+            Ok(out.join("\n") + "\n")
+        }
+        _ => Err(format!("不支持的模板类型: {kind}")),
+    }
+}
+
+/// Validate a template and summarize its groups against node names.
+pub fn summarize_template(kind: &str, content: &str, node_names: &[String]) -> Result<Value, String> {
+    let mut warnings: Vec<String> = Vec::new();
+    let (groups, rules, providers) = match kind {
+        "clash" => {
+            let doc: Value = serde_yaml::from_str(content).map_err(|e| format!("YAML 解析失败: {e}"))?;
+            if !doc.is_object() { return Err("YAML 顶层必须是映射".into()); }
+            let mut groups = Vec::new();
+            for g in doc.get("proxy-groups").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let proxies: Vec<String> = g.get("proxies").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                    .iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+                let auto = g.get("include-all").and_then(|v| v.as_bool()).unwrap_or(false);
+                let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+                let (nodes, filter_error) = if auto {
+                    match filter_names(node_names, filter) {
+                        Ok(n) => (json!(n), Value::Null),
+                        Err(e) => (Value::Null, json!(e)),
+                    }
+                } else { (Value::Null, Value::Null) };
+                let mut grp = json!({"name": name, "type": ty, "proxies": proxies, "auto": auto, "nodes": nodes});
+                if !filter_error.is_null() { grp["filterError"] = filter_error; }
+                groups.push(grp);
+            }
+            if groups.is_empty() { warnings.push("模板没有 proxy-groups，节点将无处可选".into()); }
+            let rules = doc.get("rules").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            if rules == 0 { warnings.push("模板没有 rules".into()); }
+            let providers = doc.get("rule-providers").and_then(|v| v.as_object()).map(|o| o.len()).unwrap_or(0);
+            (groups, rules, providers)
+        }
+        "singbox" => {
+            let doc: Value = serde_json::from_str(content).map_err(|e| format!("JSON 解析失败: {e}"))?;
+            let mut groups = Vec::new();
+            for o in doc.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                let ty = o.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(ty, "selector" | "urltest") { continue; }
+                let name = o.get("tag").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let list: Vec<String> = o.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                    .iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+                let auto = list.iter().any(|v| v == "{all}");
+                let filter = o.get("filter").and_then(|v| v.as_array()).and_then(|a| a.first())
+                    .and_then(|f| f.get("keywords")).and_then(|v| v.as_array())
+                    .and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("");
+                let (nodes, filter_error) = if auto {
+                    match filter_names(node_names, filter) {
+                        Ok(n) => (json!(n), Value::Null),
+                        Err(e) => (Value::Null, json!(e)),
+                    }
+                } else { (Value::Null, Value::Null) };
+                let proxies: Vec<String> = list.into_iter().filter(|v| v != "{all}").collect();
+                let mut grp = json!({"name": name, "type": ty, "proxies": proxies, "auto": auto, "nodes": nodes});
+                if !filter_error.is_null() { grp["filterError"] = filter_error; }
+                groups.push(grp);
+            }
+            if groups.is_empty() { warnings.push("模板没有 selector/urltest 出站组".into()); }
+            let rules = doc.get("route").and_then(|r| r.get("rules")).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            let providers = doc.get("route").and_then(|r| r.get("rule_set")).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            (groups, rules, providers)
+        }
+        "surge" => {
+            let mut groups = Vec::new();
+            let mut rules = 0usize;
+            let mut section = "";
+            for line in content.lines() {
+                let t = line.trim();
+                if t.starts_with('[') { section = t; continue; }
+                if t.is_empty() || t.starts_with('#') { continue; }
+                if section.eq_ignore_ascii_case("[Proxy Group]") {
+                    if let Some((name, rest)) = t.split_once('=') {
+                        let parts: Vec<String> = rest.split(',').map(|s| s.trim().to_string()).collect();
+                        let ty = parts.first().cloned().unwrap_or_default();
+                        let auto = rest.contains("include-all-proxies=1") || rest.contains("include-all-proxies=true");
+                        let filter = parts.iter().find_map(|p| p.strip_prefix("policy-regex-filter=")).unwrap_or("");
+                        let (nodes, filter_error) = if auto {
+                            match filter_names(node_names, filter) {
+                                Ok(n) => (json!(n), Value::Null),
+                                Err(e) => (Value::Null, json!(e)),
+                            }
+                        } else { (Value::Null, Value::Null) };
+                        let proxies: Vec<String> = parts.iter().skip(1)
+                            .filter(|p| !p.contains('=')).cloned().collect();
+                        let mut grp = json!({"name": name.trim(), "type": ty, "proxies": proxies, "auto": auto, "nodes": nodes});
+                        if !filter_error.is_null() { grp["filterError"] = filter_error; }
+                        groups.push(grp);
+                    }
+                } else if section.eq_ignore_ascii_case("[Rule]") {
+                    rules += 1;
+                }
+            }
+            if groups.is_empty() { warnings.push("模板没有 [Proxy Group]".into()); }
+            if rules == 0 { warnings.push("模板没有 [Rule]".into()); }
+            (groups, rules, 0)
+        }
+        _ => return Err(format!("不支持的模板类型: {kind}")),
+    };
+    Ok(json!({"groups": groups, "rules": rules, "providers": providers, "warnings": warnings}))
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    fn node(name: &str) -> ShareNode {
+        ShareNode {
+            id: 1, name: name.into(), protocol: "vless".into(), server: "1.2.3.4".into(), port: 443,
+            settings: json!({"uuid": "u1"}), transport: json!({"type": "tcp"}),
+            security: json!({"type": "tls", "sni": "cdn.example.com"}), extra: json!({}),
+            region: String::new(), tags: String::new(), remark: String::new(),
+        }
+    }
+
+    fn builder() -> Value {
+        json!({
+            "version": 1, "serviceGroups": true, "preset": "balanced",
+            "groups": [{"name": "香港", "type": "url-test", "filter": "(?i)港|HK", "icon": "https://example.com/hk.png"}],
+            "rules": [
+                {"type": "category", "value": "ai", "target": "节点选择"},
+                {"type": "category", "value": "cn", "target": "DIRECT"},
+                {"type": "domain_suffix", "value": "example.org", "target": "香港"}
+            ],
+            "final": "节点选择",
+            "icons": {"__main": "https://example.com/main.png"}
+        })
+    }
+
+    #[test]
+    fn builder_clash_applies_nodes_groups_rules_icons() {
+        let content = builder_to_content("clash", &builder()).unwrap();
+        let nodes = vec![node("HK-1"), node("JP-1")];
+        let out = apply_template("clash", &content, &nodes, None, None, None).unwrap();
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        assert_eq!(doc["proxies"].as_array().unwrap().len(), 2);
+        let groups = doc["proxy-groups"].as_array().unwrap();
+        assert!(groups.iter().any(|g| g["name"] == "AI 服务"));
+        assert!(groups.iter().any(|g| g["name"] == "香港" && g["icon"] == "https://example.com/hk.png"));
+        assert!(groups.iter().any(|g| g["name"] == "节点选择" && g["icon"] == "https://example.com/main.png"));
+        let rules = doc["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r.as_str() == Some("DOMAIN-SUFFIX,openai.com,AI 服务")));
+        assert!(rules.iter().any(|r| r.as_str() == Some("GEOIP,CN,国内直连")));
+        assert_eq!(rules.last().unwrap().as_str(), Some("MATCH,漏网之鱼"));
+        let summary = summarize_template("clash", &content, &["HK-1".into(), "JP-1".into()]).unwrap();
+        let hk = summary["groups"].as_array().unwrap().iter().find(|g| g["name"] == "香港").unwrap();
+        assert_eq!(hk["nodes"], json!(["HK-1"]));
+    }
+
+    #[test]
+    fn builder_singbox_and_surge_apply() {
+        let nodes = vec![node("HK-1"), node("JP-1")];
+        let sb = builder_to_content("singbox", &builder()).unwrap();
+        let out = apply_template("singbox", &sb, &nodes, None, None, None).unwrap();
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        let hk = doc["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "香港").unwrap();
+        assert_eq!(hk["outbounds"], json!(["HK-1"]));
+        assert!(doc["route"]["rules"].as_array().unwrap().iter()
+            .any(|r| r["domain_suffix"] == json!(["openai.com"]) && r["outbound"] == "AI 服务"));
+        assert_eq!(doc["route"]["final"], "漏网之鱼");
+
+        let surge = builder_to_content("surge", &builder()).unwrap();
+        let out = apply_template("surge", &surge, &nodes, None, None, None).unwrap();
+        assert!(out.contains("[Proxy Group]"));
+        assert!(out.contains("DOMAIN-SUFFIX,openai.com,AI 服务"));
+        assert!(out.contains("FINAL,漏网之鱼"));
+    }
+
+    #[test]
+    fn summarize_rejects_bad_template() {
+        assert!(summarize_template("clash", "proxies: [", &[]).is_err());
+        assert!(summarize_template("singbox", "{bad", &[]).is_err());
+        assert!(apply_template("clash", "proxies: [", &[], None, None, None).is_err());
+    }
+}

@@ -9,7 +9,6 @@ import {
   Languages,
   LogOut,
   Settings,
-  Share2,
   Users,
   type LucideIcon,
 } from "lucide-react";
@@ -250,13 +249,6 @@ export default function ProfilePage() {
       description: t("分配中转隧道与订阅"),
       icon: Users,
       onPress: go("/user"),
-    },
-    {
-      key: "/panel-sharing",
-      label: t("面板共享"),
-      description: t("与其他面板联邦共享"),
-      icon: Share2,
-      onPress: go("/panel-sharing"),
     },
     {
       key: "/config",

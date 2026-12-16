@@ -446,6 +446,16 @@ pub struct ServiceCheckRequest {
     pub allow_private: bool,
 }
 
+/// Panel -> agent: upgrade the agent binary to a published release.
+/// Only the version crosses the wire; the agent constructs the
+/// official GitHub release URL itself and verifies checksums.txt,
+/// so a compromised panel cannot point the agent at arbitrary code.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentUpgradeRequest {
+    #[serde(default)]
+    pub version: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TuneApplyRequest {
     #[serde(default)]

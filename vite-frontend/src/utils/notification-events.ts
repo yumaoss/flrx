@@ -20,6 +20,11 @@ export const NODE_NOTIFY_EVENTS = [
     description: "分段探测连续 3 轮异常（约 30 秒）才提醒，恢复时也通知，30 分钟内不重复",
   },
   {
+    key: "tunnel_failover",
+    label: "入口故障切换 / 恢复",
+    description: "入口连续探测失败切到备用入口、恢复切回时提醒，含冷却防抖不重复刷屏",
+  },
+  {
     key: "route_change",
     label: "回程线路变化",
     description: "例如 CN2 GIA 变成 163，每天检测回程时对比",

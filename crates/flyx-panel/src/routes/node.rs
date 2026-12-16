@@ -1325,6 +1325,390 @@ pub async fn node_traffic_history(
     }))
 }
 
-pub async fn node_releases() -> ApiResult {
-    ok(json!([]))
+// ---- Node (agent) upgrade / rollback ----
+//
+// The panel only ever sends a version string to the agent; the agent
+// builds the official GitHub release URL itself and verifies
+// checksums.txt before installing (see flyx-agent upgrade module).
+
+fn normalize_release_version(raw: &str) -> Option<String> {
+    let v = raw.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    match pre {
+        None => Some(core.to_string()),
+        Some(pre)
+            if !pre.is_empty()
+                && pre.len() <= 32
+                && pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                && !pre.starts_with('.')
+                && !pre.ends_with('.')
+                && !pre.contains("..") =>
+        {
+            Some(format!("{core}-{pre}"))
+        }
+        _ => None,
+    }
+}
+
+fn parse_github_releases(body: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(items) = body.as_array() else {
+        return out;
+    };
+    for item in items {
+        if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(version) = normalize_release_version(tag) else {
+            continue;
+        };
+        let prerelease = item
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        out.push(json!({
+            "version": version,
+            "name": item.get("name").and_then(|v| v.as_str()).filter(|n| !n.trim().is_empty()).unwrap_or(tag),
+            "publishedAt": item.get("published_at").and_then(|v| v.as_str()).unwrap_or(""),
+            "prerelease": prerelease,
+            "channel": if prerelease { "dev" } else { "stable" },
+        }));
+    }
+    out
+}
+
+type ReleasesCache = std::sync::Mutex<Option<(i64, Vec<Value>)>>;
+
+fn releases_cache() -> &'static ReleasesCache {
+    static CACHE: std::sync::OnceLock<ReleasesCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+async fn fetch_node_releases(state: &AppState) -> Result<Vec<Value>, String> {
+    const TTL_MS: i64 = 10 * 60 * 1000;
+    let now = Utc::now().timestamp_millis();
+    if let Ok(guard) = releases_cache().lock() {
+        if let Some((ts, items)) = guard.as_ref() {
+            if now - ts < TTL_MS {
+                return Ok(items.clone());
+            }
+        }
+    }
+    let resp = state
+        .http
+        .get("https://api.github.com/repos/yumaoss/flrx/releases?per_page=30")
+        .header(header::USER_AGENT, "flyx-panel")
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("获取版本列表失败：无法连接 GitHub（{e}）"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "获取版本列表失败：GitHub 返回 HTTP {}（可能触发 API 限流，请稍后再试）",
+            resp.status()
+        ));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("获取版本列表失败：解析 GitHub Release 信息失败（{e}）"))?;
+    let items = parse_github_releases(&body);
+    if items.is_empty() {
+        return Err("获取版本列表失败：GitHub 上暂无可用发布版本".into());
+    }
+    if let Ok(mut guard) = releases_cache().lock() {
+        *guard = Some((now, items.clone()));
+    }
+    Ok(items)
+}
+
+pub async fn node_releases(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let channel = str_field(&req, &["channel"]);
+    match fetch_node_releases(&state).await {
+        Ok(items) => {
+            let filtered: Vec<Value> = if channel == "dev" {
+                items
+            } else {
+                items
+                    .into_iter()
+                    .filter(|i| !i.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false))
+                    .collect()
+            };
+            ok(json!(filtered))
+        }
+        Err(e) => err_msg(e),
+    }
+}
+
+async fn broadcast_upgrade_progress(
+    state: &AppState,
+    node_id: i64,
+    stage: &str,
+    percent: i64,
+    message: &str,
+) {
+    state
+        .ws
+        .broadcast_to_admins(&flyx_common::protocol::BroadcastMessage {
+            id: node_id,
+            r#type: "upgrade_progress".to_string(),
+            data: json!({
+                "message": message,
+                "data": { "stage": stage, "percent": percent },
+            }),
+        })
+        .await;
+}
+
+fn audit_node_action(state: &AppState, auth: &AuthUser, action: &str, detail: String) {
+    if let Ok(conn) = state.db.get() {
+        record_audit(&conn, auth.user_id, &auth.username, action, "", &detail);
+    }
+}
+
+/// Resolve the target version: explicit (validated) or the newest
+/// release on the requested channel.
+async fn resolve_upgrade_version(
+    state: &AppState,
+    raw: &str,
+    channel: &str,
+) -> Result<String, String> {
+    if !raw.trim().is_empty() {
+        return normalize_release_version(raw)
+            .ok_or_else(|| format!("版本号格式无效: {raw}"));
+    }
+    let items = fetch_node_releases(state).await?;
+    items
+        .iter()
+        .find(|i| {
+            channel == "dev"
+                || !i.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+        })
+        .and_then(|i| i.get("version").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .ok_or_else(|| "没有可用的发布版本".to_string())
+}
+
+async fn upgrade_one_node(
+    state: &AppState,
+    auth: &AuthUser,
+    id: i64,
+    version: &str,
+) -> Value {
+    let exists = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM node WHERE id = ?1", params![id], |r| {
+                r.get::<_, i64>(0)
+            })
+            .ok()
+        })
+        .unwrap_or(0)
+        > 0;
+    if !exists {
+        return json!({ "id": id, "success": false, "message": "服务器不存在" });
+    }
+    if !state.ws.is_node_online(id).await {
+        return json!({ "id": id, "success": false, "message": "服务器离线，无法升级" });
+    }
+    audit_node_action(
+        state,
+        auth,
+        "node.upgrade_requested",
+        format!("node_id={id} version={version}"),
+    );
+    broadcast_upgrade_progress(state, id, "downloading", 10, "正在下载并校验新版 agent").await;
+    let res = state
+        .ws
+        .send_command(
+            id,
+            "AgentUpgrade",
+            json!({ "version": version }),
+            Duration::from_secs(300),
+        )
+        .await;
+    match res {
+        Ok(resp) if resp.success => {
+            broadcast_upgrade_progress(state, id, "restarting", 90, &resp.message).await;
+            audit_node_action(
+                state,
+                auth,
+                "node.upgrade_dispatched",
+                format!("node_id={id} version={version}"),
+            );
+            json!({
+                "id": id,
+                "success": true,
+                "version": version,
+                "message": resp.message,
+                "staged": resp.data.as_ref().and_then(|d| d.get("staged")).and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+        }
+        Ok(resp) => {
+            broadcast_upgrade_progress(state, id, "failed", 0, &resp.message).await;
+            audit_node_action(
+                state,
+                auth,
+                "node.upgrade_failed",
+                format!("node_id={id} version={version} error={}", resp.message),
+            );
+            json!({ "id": id, "success": false, "version": version, "message": resp.message })
+        }
+        Err(e) => {
+            let message = format!("升级命令发送失败: {e}");
+            broadcast_upgrade_progress(state, id, "failed", 0, &message).await;
+            json!({ "id": id, "success": false, "version": version, "message": message })
+        }
+    }
+}
+
+pub async fn node_upgrade(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可升级节点");
+    }
+    let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("服务器ID不能为空");
+    }
+    let channel = str_field(&req, &["channel"]);
+    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), &channel).await {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    let result = upgrade_one_node(&state, &auth, id, &version).await;
+    if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        ok(result)
+    } else {
+        err_msg(
+            result
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("升级失败")
+                .to_string(),
+        )
+    }
+}
+
+pub async fn node_batch_upgrade(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可升级节点");
+    }
+    let mut ids = i64_vec_field(&req, "ids");
+    ids.retain(|id| *id > 0);
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return err_msg("请选择要升级的服务器");
+    }
+    if ids.len() > 100 {
+        return err_msg("单次批量升级最多 100 台服务器");
+    }
+    let channel = str_field(&req, &["channel"]);
+    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), &channel).await {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    // Sequential dispatch: each node downloads/restarts independently
+    // and reports its own result.
+    let mut results = Vec::new();
+    for id in &ids {
+        results.push(upgrade_one_node(&state, &auth, *id, &version).await);
+    }
+    let success_count = results
+        .iter()
+        .filter(|r| r.get("success").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    ok(json!({
+        "version": version,
+        "total": results.len(),
+        "successCount": success_count,
+        "results": results,
+    }))
+}
+
+pub async fn node_rollback(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可回退节点");
+    }
+    let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("服务器ID不能为空");
+    }
+    if !state.ws.is_node_online(id).await {
+        return err_msg("服务器离线，无法回退");
+    }
+    audit_node_action(&state, &auth, "node.rollback_requested", format!("node_id={id}"));
+    broadcast_upgrade_progress(&state, id, "rollback", 50, "正在回退 agent 版本").await;
+    match state
+        .ws
+        .send_command(id, "AgentRollback", json!({}), Duration::from_secs(120))
+        .await
+    {
+        Ok(resp) if resp.success => {
+            broadcast_upgrade_progress(&state, id, "restarting", 90, &resp.message).await;
+            audit_node_action(&state, &auth, "node.rollback_dispatched", format!("node_id={id}"));
+            ok(json!({ "id": id, "success": true, "message": resp.message }))
+        }
+        Ok(resp) => {
+            broadcast_upgrade_progress(&state, id, "failed", 0, &resp.message).await;
+            err_msg(resp.message)
+        }
+        Err(e) => err_msg(format!("回退命令发送失败: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn version_and_release_parsing() {
+        assert_eq!(normalize_release_version("v4.1.0").as_deref(), Some("4.1.0"));
+        assert_eq!(normalize_release_version("4.1.0-rc.1").as_deref(), Some("4.1.0-rc.1"));
+        for bad in ["", "latest", "4.1", "../etc", "4.1.0;id"] {
+            assert_eq!(normalize_release_version(bad), None, "{bad}");
+        }
+        let body = json!([
+            { "tag_name": "v4.1.0", "name": "FLYX v4.1.0", "published_at": "2026-12-16T00:00:00Z", "prerelease": false, "draft": false },
+            { "tag_name": "v4.2.0-beta.1", "name": "", "published_at": "", "prerelease": true, "draft": false },
+            { "tag_name": "v9.9.9", "prerelease": false, "draft": true },
+            { "tag_name": "not-a-version", "prerelease": false, "draft": false }
+        ]);
+        let items = parse_github_releases(&body);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["version"], "4.1.0");
+        assert_eq!(items[0]["channel"], "stable");
+        assert_eq!(items[1]["channel"], "dev");
+        assert_eq!(items[1]["name"], "v4.2.0-beta.1");
+    }
 }
