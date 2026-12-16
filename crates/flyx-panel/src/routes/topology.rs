@@ -1283,7 +1283,11 @@ pub fn build_ls_state(
                 "processor": null_if_empty(&n.host_cpu_name),
                 "cores": extra.and_then(|e| e.get("cores").cloned()).unwrap_or(Value::Null),
                 "arch": null_if_empty(&n.host_arch),
-                "nic": null_if_empty(&n.interface_name),
+                "nic": if n.interface_name.trim().is_empty() {
+                    extra.and_then(|e| e.get("nic").cloned()).unwrap_or(Value::Null)
+                } else {
+                    null_if_empty(&n.interface_name)
+                },
                 "version": if n.version.trim().is_empty() {
                     extra.and_then(|e| e.get("agentVersion").cloned()).unwrap_or(Value::Null)
                 } else {
@@ -1842,7 +1846,7 @@ fn load_reference_samples(
 /// latest reading + 24h baseline from node_latency_history. Empty
 /// when the admin configured no latency test points (the default
 /// Cloudflare/Google pool is not shown as a 固定入口).
-fn load_references(
+pub(crate) fn load_references(
     state: &AppState,
     conn: &Connection,
     topo: &Topology,
@@ -1953,6 +1957,7 @@ pub async fn ls_state(
                     "diskUsed": if info.disk_total > 0 { json!(gib(info.disk_used)) } else { Value::Null },
                     "boot": if info.uptime > 0 { json!(now - info.uptime as i64 * 1000) } else { Value::Null },
                     "agentVersion": info.agent_version,
+                    "nic": if info.nic.trim().is_empty() { Value::Null } else { json!(info.nic.trim()) },
                 }),
             );
         }

@@ -1,6 +1,6 @@
 use crate::db::{get_config_value, set_config_value};
 use crate::routes::helpers::{
-    bool_field, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty, post_public_json,
+    bool_field, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty,
     resolve_public_host_port, str_field, ApiResult,
 };
 use crate::state::AppState;
@@ -1046,52 +1046,27 @@ pub async fn notify_test(State(state): State<AppState>, Json(req): Json<Value>) 
         if token.is_empty() || chat_id.is_empty() {
             return err_msg("Telegram Bot Token 和 Chat ID 不能为空");
         }
-        let valid_token = token
-            .split_once(':')
-            .map(|(id, secret)| {
-                !id.is_empty()
-                    && id.chars().all(|c| c.is_ascii_digit())
-                    && !secret.is_empty()
-                    && secret
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            })
-            .unwrap_or(false);
-        if !valid_token {
-            return err_msg("Telegram Bot Token 格式无效");
-        }
-        let clean_base = if api_base.trim().is_empty() {
-            "https://api.telegram.org".to_string()
-        } else {
-            api_base.trim().trim_end_matches('/').to_string()
-        };
-        if token_from_db && !clean_base.starts_with("https://") {
-            return err_msg("使用已保存的 Bot Token 时 Telegram API 地址必须为 HTTPS");
-        }
-        let api_url = format!("{clean_base}/bot{token}/sendMessage");
-        match post_public_json(
-            &api_url,
-            &json!({ "chat_id": chat_id, "text": "FLYX 通知测试成功" }),
+        match crate::notify::send_telegram(
+            &token,
+            &chat_id,
+            &api_base,
+            "FLYX 通知测试成功",
+            token_from_db,
         )
         .await
         {
             Ok(status) if status.is_success() => return ok_empty(),
             Ok(status) => return err_msg(format!("Telegram 返回状态 {status}")),
-            Err(e) => return err_msg(format!("Telegram API 请求失败: {e}")),
+            Err(e) => return err_msg(e),
         }
     }
 
     if webhook.is_empty() {
         return err_msg("Webhook URL 不能为空");
     }
-    match post_public_json(
-        &webhook,
-        &json!({ "event": "test", "message": "FLYX 通知测试成功", "ts": Utc::now().timestamp_millis() }),
-    )
-    .await
-    {
+    match crate::notify::send_webhook(&webhook, "test", "FLYX 通知测试成功").await {
         Ok(status) if status.is_success() => ok_empty(),
         Ok(status) => err_msg(format!("Webhook 返回状态 {status}")),
-        Err(e) => err_msg(format!("Webhook URL 被拒绝或发送失败: {e}")),
+        Err(e) => err_msg(e),
     }
 }

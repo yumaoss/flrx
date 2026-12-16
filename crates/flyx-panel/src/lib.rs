@@ -6,6 +6,8 @@ pub mod jobs;
 pub mod kernel;
 pub mod middleware;
 pub mod nft_sync;
+pub mod notify;
+pub mod notify_events;
 pub mod routes;
 pub mod state;
 pub mod ws_hub;

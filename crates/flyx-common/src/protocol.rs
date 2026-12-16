@@ -78,6 +78,9 @@ pub struct SystemInfo {
     pub host: Option<HostFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_version: Option<String>,
+    /// Default-route interface name (e.g. "eth0"); empty when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nic: String,
 }
 
 fn is_zero_i32(v: &i32) -> bool {

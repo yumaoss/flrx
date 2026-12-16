@@ -15,6 +15,11 @@ export const NODE_NOTIFY_EVENTS = [
     description: "某个测试点连续 3 次（约 9 分钟）超过阈值才提醒，恢复时也通知",
   },
   {
+    key: "link_anomaly",
+    label: "拓扑链路异常 / 恢复",
+    description: "分段探测连续 3 轮异常（约 30 秒）才提醒，恢复时也通知，30 分钟内不重复",
+  },
+  {
     key: "route_change",
     label: "回程线路变化",
     description: "例如 CN2 GIA 变成 163，每天检测回程时对比",

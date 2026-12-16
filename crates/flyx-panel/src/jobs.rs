@@ -7,7 +7,10 @@ use crate::nft_sync::{
     MAX_TELEMETRY_SAMPLES,
 };
 use crate::routes::monitor::{configured_latency_targets, probe_single_node_latency, run_service_check};
-use crate::routes::topology::{derive_topology, entry_node_ids, record_link_sample_round};
+use crate::routes::topology::{
+    baseline_median, derive_topology, entry_node_ids, external_display_name, link_status,
+    load_references, record_link_sample_round, reference_series_id, Topology,
+};
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
 use chrono::{Datelike, NaiveDate, Utc};
@@ -497,6 +500,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                 if let Ok(_p) = r_sem.try_acquire_owned() {
                     detect_node_regions(&init_state, &r_state).await;
                 }
+                crate::notify_events::evaluate_notify_events(&init_state).await;
             });
         }
 
@@ -518,6 +522,12 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                             sample_link_measurements(&st).await;
                         });
                     }
+                    // 10s cadence so the 90s node-offline threshold
+                    // is not rounded up to the minute tick.
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        crate::notify_events::evaluate_node_offline(&st).await;
+                    });
                 }
                 _ = tick_15s.tick() => {
                     if let Ok(permit) = monitor_sem.clone().try_acquire_owned() {
@@ -539,6 +549,16 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                     }
                 }
                 _ = tick_60s.tick() => {
+                    // Notification events (offline/inbound/latency/
+                    // kernel/expiry/quota/daily); spawned so serial
+                    // probing never delays the minute tick. The
+                    // evaluator self-guards against overlap.
+                    {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            crate::notify_events::evaluate_notify_events(&st).await;
+                        });
+                    }
                     sample_uptime_and_resets(&state).await;
                     // Expiry/quota/IP-suspension transitions revoke kernel
                     // client credentials within a minute.
@@ -835,6 +855,7 @@ async fn sample_link_measurements(state: &AppState) {
         }
     }
     record_link_sample_round(Utc::now().timestamp_millis());
+    evaluate_link_anomalies(state, &topo).await;
 
     // Fixed ingress: probe each entry node's configured latency test
     // points (TcpPing count 3 / timeout 3000 inside
@@ -874,6 +895,240 @@ async fn sample_link_measurements(state: &AppState) {
                 probe_single_node_latency(&st, node_id).await;
             }
             REFERENCE_PROBE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Topology link anomaly notifications (event key `link_anomaly`).
+//
+// Evaluated after each 10s sampling round over segment links and
+// fixed-ingress references. A link must look bad/warn for
+// LINK_ALERT_BAD_ROUNDS consecutive *new samples* before an anomaly
+// notification fires, and ok for LINK_ALERT_OK_ROUNDS before the
+// recovery one; re-firing an anomaly for the same link is cooled
+// down for LINK_ALERT_COOLDOWN_MS. Stale samples (node offline /
+// probing paused) never advance the state machine, so an offline
+// node does not spam link alerts on top of node_offline.
+// ---------------------------------------------------------------------------
+
+/// Consecutive bad/warn samples before an anomaly notification.
+const LINK_ALERT_BAD_ROUNDS: u32 = 3;
+/// Consecutive ok samples before a recovery notification.
+const LINK_ALERT_OK_ROUNDS: u32 = 2;
+/// Minimum gap between anomaly notifications for the same link.
+const LINK_ALERT_COOLDOWN_MS: i64 = 30 * 60 * 1000;
+/// Segment samples are taken every 10s; older than this is stale.
+const LINK_ALERT_FRESH_MS: i64 = 90_000;
+/// Reference probes run every ~60s; older than this is stale.
+const LINK_ALERT_REF_FRESH_MS: i64 = 180_000;
+
+#[derive(Debug, Default, Clone)]
+struct LinkAlertState {
+    bad_streak: u32,
+    ok_streak: u32,
+    alerting: bool,
+    last_anomaly_ms: i64,
+    /// Timestamp of the last sample fed to the machine; the same
+    /// sample evaluated again (references update every ~60s while
+    /// rounds run every 10s) must not advance the streaks.
+    last_sample_ts: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LinkAlertAction {
+    Anomaly,
+    Recovery,
+}
+
+/// Pure state-machine step. `status` is link_status()'s
+/// "ok" | "warn" | "bad" | "unknown"; unknown never advances.
+fn advance_link_alert(
+    st: &mut LinkAlertState,
+    status: &str,
+    sample_ts: i64,
+    now_ms: i64,
+) -> Option<LinkAlertAction> {
+    if status == "unknown" || sample_ts <= st.last_sample_ts {
+        return None;
+    }
+    st.last_sample_ts = sample_ts;
+    match status {
+        "ok" => {
+            st.ok_streak += 1;
+            st.bad_streak = 0;
+            if st.alerting && st.ok_streak >= LINK_ALERT_OK_ROUNDS {
+                st.alerting = false;
+                st.ok_streak = 0;
+                return Some(LinkAlertAction::Recovery);
+            }
+        }
+        "warn" | "bad" => {
+            st.bad_streak += 1;
+            st.ok_streak = 0;
+            if !st.alerting
+                && st.bad_streak >= LINK_ALERT_BAD_ROUNDS
+                && now_ms - st.last_anomaly_ms >= LINK_ALERT_COOLDOWN_MS
+            {
+                st.alerting = true;
+                st.last_anomaly_ms = now_ms;
+                st.bad_streak = 0;
+                return Some(LinkAlertAction::Anomaly);
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+static LINK_ALERT_STATES: std::sync::Mutex<Option<HashMap<String, LinkAlertState>>> =
+    std::sync::Mutex::new(None);
+
+fn fmt_alert_time(now_ms: i64) -> String {
+    let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    chrono::DateTime::from_timestamp_millis(now_ms)
+        .map(|t| t.with_timezone(&tz).format("%Y-%m-%d %H:%M:%S UTC+8").to_string())
+        .unwrap_or_default()
+}
+
+/// One evaluated link: (state key, human label, latest sample, baseline).
+struct AlertCandidate {
+    key: String,
+    label: String,
+    latest: (f64, f64, bool, i64),
+    baseline: Option<f64>,
+}
+
+async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
+    let now = Utc::now().timestamp_millis();
+    let online: HashSet<i64> = state.ws.online_node_ids().await.into_iter().collect();
+    let node_name = |id: i64| {
+        topo.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| format!("节点{id}"))
+    };
+    let route_name = |link_key: &str| {
+        topo.routes
+            .iter()
+            .find(|r| r.link_keys.iter().any(|k| k == link_key))
+            .map(|r| r.name.clone())
+    };
+
+    let mut candidates: Vec<AlertCandidate> = Vec::new();
+    {
+        let Ok(conn) = state.db.get() else {
+            return;
+        };
+        // Latest + 24h baseline per segment link.
+        let mut latest: HashMap<String, (f64, f64, bool, i64)> = HashMap::new();
+        let mut baseline_samples: HashMap<String, Vec<f64>> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT link_key, latency_ms, loss_pct, success, timestamp
+             FROM link_measurement WHERE timestamp >= ?1 ORDER BY timestamp ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![now - 86_400_000], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, i64>(4)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (key, lat, loss, success, ts) = row;
+                    if success {
+                        baseline_samples.entry(key.clone()).or_default().push(lat);
+                    }
+                    latest.insert(key, (lat, loss, success, ts));
+                }
+            }
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        for link in &topo.links {
+            if !seen.insert(link.key.clone()) || !online.contains(&link.from_node_id) {
+                continue;
+            }
+            let Some(sample) = latest.get(&link.key).copied() else {
+                continue;
+            };
+            if now - sample.3 > LINK_ALERT_FRESH_MS {
+                continue;
+            }
+            let segment = format!(
+                "{} → {}",
+                node_name(link.from_node_id),
+                external_display_name(link)
+            );
+            let label = match route_name(&link.key) {
+                Some(route) => format!("线路 {route} 段 {segment}"),
+                None => format!("链路 {segment}"),
+            };
+            candidates.push(AlertCandidate {
+                baseline: baseline_samples
+                    .get(&link.key)
+                    .and_then(|v| baseline_median(v.clone())),
+                key: link.key.clone(),
+                label,
+                latest: sample,
+            });
+        }
+        // Fixed-ingress references (entry node probes the test point).
+        let (references, _) = load_references(state, &conn, topo, now);
+        for r in references {
+            if !online.contains(&r.node_id) {
+                continue;
+            }
+            let Some(sample) = r.latest else {
+                continue;
+            };
+            if now - sample.3 > LINK_ALERT_REF_FRESH_MS {
+                continue;
+            }
+            candidates.push(AlertCandidate {
+                key: reference_series_id(&r.name, r.node_id),
+                label: format!("固定入口 {} → {}", r.name, node_name(r.node_id)),
+                latest: sample,
+                baseline: r.baseline,
+            });
+        }
+    }
+
+    let mut notices: Vec<String> = Vec::new();
+    {
+        let mut guard = LINK_ALERT_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        let states = guard.get_or_insert_with(HashMap::new);
+        for c in candidates {
+            let (latency, loss, success, ts) = c.latest;
+            let status = link_status(Some((latency, loss, success)), c.baseline);
+            let st = states.entry(c.key).or_default();
+            match advance_link_alert(st, status, ts, now) {
+                Some(LinkAlertAction::Anomaly) => notices.push(format!(
+                    "⚠️ 拓扑链路异常\n{}\n状态: {}\n延迟: {:.1} ms，丢包: {:.0}%\n时间: {}",
+                    c.label,
+                    if status == "bad" { "中断/严重丢包" } else { "延迟/丢包偏高" },
+                    latency,
+                    loss,
+                    fmt_alert_time(now),
+                )),
+                Some(LinkAlertAction::Recovery) => notices.push(format!(
+                    "✅ 拓扑链路恢复\n{}\n延迟: {:.1} ms，丢包: {:.0}%\n时间: {}",
+                    c.label,
+                    latency,
+                    loss,
+                    fmt_alert_time(now),
+                )),
+                None => {}
+            }
+        }
+    }
+    for text in notices {
+        let st = state.clone();
+        tokio::spawn(async move {
+            crate::notify::send_notify(&st, "link_anomaly", &text).await;
         });
     }
 }
@@ -1424,5 +1679,51 @@ mod tests {
         assert_eq!(normalize_reported_ip("not-an-ip"), None);
         assert_eq!(normalize_reported_ip(""), None);
         assert_eq!(normalize_reported_ip("192.0.2.1/32"), None);
+    }
+
+    #[test]
+    fn link_alert_state_machine() {
+        let mut st = LinkAlertState::default();
+        let t0 = 10_000_000i64;
+        // Two bad samples: no alert yet; same sample re-evaluated
+        // (reference cadence) does not advance the streak.
+        assert_eq!(advance_link_alert(&mut st, "bad", t0, t0), None);
+        assert_eq!(advance_link_alert(&mut st, "bad", t0, t0), None);
+        assert_eq!(advance_link_alert(&mut st, "warn", t0 + 10_000, t0 + 10_000), None);
+        // Third consecutive bad/warn fires.
+        assert_eq!(
+            advance_link_alert(&mut st, "bad", t0 + 20_000, t0 + 20_000),
+            Some(LinkAlertAction::Anomaly)
+        );
+        // Still bad while alerting: no repeat.
+        assert_eq!(advance_link_alert(&mut st, "bad", t0 + 30_000, t0 + 30_000), None);
+        // One ok is not recovery; second consecutive ok is.
+        assert_eq!(advance_link_alert(&mut st, "ok", t0 + 40_000, t0 + 40_000), None);
+        assert_eq!(
+            advance_link_alert(&mut st, "ok", t0 + 50_000, t0 + 50_000),
+            Some(LinkAlertAction::Recovery)
+        );
+        // Flap back to bad inside the 30min cooldown: suppressed...
+        for i in 0..3 {
+            let ts = t0 + 60_000 + i * 10_000;
+            assert_eq!(advance_link_alert(&mut st, "bad", ts, ts), None);
+        }
+        // ...but fires once the cooldown has passed and it is still bad.
+        let ts = t0 + 20_000 + LINK_ALERT_COOLDOWN_MS + 10_000;
+        assert_eq!(
+            advance_link_alert(&mut st, "bad", ts, ts),
+            Some(LinkAlertAction::Anomaly)
+        );
+        // Unknown never advances.
+        let mut st2 = LinkAlertState::default();
+        assert_eq!(advance_link_alert(&mut st2, "unknown", t0, t0), None);
+        assert_eq!(st2.bad_streak, 0);
+        // An ok sample resets the bad streak.
+        let mut st3 = LinkAlertState::default();
+        assert_eq!(advance_link_alert(&mut st3, "bad", t0, t0), None);
+        assert_eq!(advance_link_alert(&mut st3, "bad", t0 + 1, t0 + 1), None);
+        assert_eq!(advance_link_alert(&mut st3, "ok", t0 + 2, t0 + 2), None);
+        assert_eq!(advance_link_alert(&mut st3, "bad", t0 + 3, t0 + 3), None);
+        assert_eq!(advance_link_alert(&mut st3, "bad", t0 + 4, t0 + 4), None);
     }
 }
