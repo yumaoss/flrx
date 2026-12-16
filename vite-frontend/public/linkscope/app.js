@@ -149,7 +149,7 @@
   function cardReadings(n, status, route) {
     if (n.kind === 'reference') {
       const links = inputLinks(n);
-      return `<span class="card-reading">可达 <b>${links.filter((l) => l.reading.latency != null).length} / ${links.length}</b></span><span class="card-reading">ICMP</span>`;
+      return `<span class="card-reading">可达 <b>${links.filter((l) => l.reading.latency != null).length} / ${links.length}</b></span><span class="card-reading">TCP</span>`;
     }
     if (n.sourceIp) {
       const { targets, upload } = D.sourceTraffic(n, state.now, route?.id);
@@ -285,7 +285,7 @@
             'blue',
             'ms',
             regional
-              ? '入口到浙江运营商参考点的反测延迟与沿途各段实测耗时相加'
+              ? '入口到固定入口测试点的反测延迟与沿途各段实测耗时相加'
               : '从接入节点到落地节点的各段耗时之和，任一段缺测时显示待测',
             '分段合计',
           ],
@@ -1366,7 +1366,7 @@
         <span class="rail-flag">${tileIcon(end)}</span>
         <span class="rail-copy"><strong>${route.name}</strong><small>${segments ? segments + ' 段' : '直连'} · ${routeMethod(route)}</small></span>
         <span class="rail-reading" data-route-reading="${route.id}"></span></button>
-      ${selected ? `<div class="rail-route-tools">${carriers ? `<div class="segment" role="group" aria-label="浙江入口运营商">${carriers}</div>` : ''}<button type="button" class="detail-link" data-open="route" data-id="${route.id}">线路详情${icon('chevron-right')}</button></div>` : ''}
+      ${selected ? `<div class="rail-route-tools">${carriers ? `<div class="segment" role="group" aria-label="固定入口">${carriers}</div>` : ''}<button type="button" class="detail-link" data-open="route" data-id="${route.id}">线路详情${icon('chevron-right')}</button></div>` : ''}
     </div>`;
   }
   function railNode(n) {
@@ -1579,7 +1579,7 @@
         '固定入口',
         'globe',
         line('测点', n.name) +
-          line('测量方式', '首跳探针反向 ICMP Echo') +
+          line('测量方式', '入口节点 TCP 探测测试点') +
           line('观测首跳', adjacent.map((l) => D.nodeById[l.to].name).join('、') || '暂无'),
       );
     if (n.sourceIp)
@@ -1652,7 +1652,7 @@
   function quotaFacts(n) {
     if (n.sourceIp || (!n.unlimited && n.quotaGiB == null && !n.host)) return '';
     const direction = {
-      up: '上行', down: '下行', both: '双向', max: '上、下行累计取较大值', single: '单向（车主计量）',
+      up: '上行', down: '下行', both: '双向', max: '上、下行累计取较大值', single: '单向',
     }[n.direction];
     const texts = quotaTexts(n);
     return factBlock(
@@ -1667,7 +1667,7 @@
   }
   // Every adjacent link gets a row: its current delay above the last day. The row opens the link.
   function historySeries(l) {
-    if (l.referenceId) return { kind: 'reference', id: l.referenceId, mode: 'ICMP' };
+    if (l.referenceId) return { kind: 'reference', id: l.referenceId, mode: 'TCP' };
     if (!l.mode) return null;
     return l.sourceIp
       ? { kind: 'peer', id: l.id, mode: l.mode }
@@ -1713,7 +1713,7 @@
         `<div class="identity"><h2 id="detail-title">${endpoints(l)}</h2>${pill(l.reading.lossAlert === 'critical' ? 'critical' : l.state)}</div>` +
         history +
         line('测量方向', D.nodeById[l.to].name + ' → ' + D.nodeById[l.from].name) +
-        line('反测方式', 'ICMP Echo · 每 30 秒一轮，每轮 3 次') +
+        line('反测方式', 'TCP 探测 · 每 60 秒一轮，每轮 3 次') +
         line('丢包率（本轮 / 近 1 分钟）', `${lossOrTimeoutValue(l)} / <span data-ref-loss="${l.id}">${percent(l.reading.loss)}</span>`) +
         baselineLine(l) +
         line('最后测量', `<span data-link-last="${l.id}">${D.time(l.last, true)}</span>`)
@@ -1762,7 +1762,7 @@
     if (regional) {
       const referenceLink = linksOfRoute(route).find((l) => l.referenceId);
       segments.push({
-        label: anchor ? D.nodeById[route.entry].name + ' → ' + referenceName(anchor) + '（反测）' : '浙江参考点',
+        label: anchor ? D.nodeById[route.entry].name + ' → ' + referenceName(anchor) + '（反测）' : '固定入口',
         value: anchor ? `<span data-route-anchor="${route.entry}">${referenceDelay(anchor)}</span>` : '待测',
         bar: `data-seg-anchor="${route.entry}"`,
         tone: referenceLink ? edgeTone(referenceLink) : 'neutral',
@@ -1809,7 +1809,7 @@
     }));
     if (ref) rows.unshift({
       label: archived.entryName + ' → ' + referenceName(ref) + '（反测）',
-      series: { kind: 'reference', id: ref.id, mode: 'ICMP' },
+      series: { kind: 'reference', id: ref.id, mode: 'TCP' },
     });
     const breakdown = rows.map(({ label, series }) => {
       const version = series?.version == null ? '' : 'v' + series.version;
