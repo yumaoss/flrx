@@ -298,7 +298,7 @@ pub fn capabilities_json() -> Value {
             "ssMethod": "2022-blake3-aes-128-gcm",
         },
         "kernels": catalog(),
-        "splitCategories": [],
+        "splitCategories": crate::kernel::render::split_categories_json(),
         "ssMethods": [
             "2022-blake3-aes-128-gcm",
             "2022-blake3-aes-256-gcm",
@@ -453,7 +453,12 @@ pub fn kernel_download_spec(
     };
     let clean_mirror = {
         let m = mirror_prefix.trim();
-        if m.starts_with("https://") {
+        // https mirrors always; plain http only for the panel's own
+        // relay endpoint (the 面板中转 preset on an http panel), where
+        // the panel signs the URL and the archive hash is still pinned.
+        if m.starts_with("https://")
+            || (m.starts_with("http://") && m.trim_end_matches('/').ends_with("/api/v1/open_api/gh"))
+        {
             m.trim_end_matches('/').to_string()
         } else {
             if !m.is_empty() {

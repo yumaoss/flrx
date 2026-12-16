@@ -346,6 +346,9 @@ export interface BackupImportResult {
   permissionsImported?: number;
   configsImported?: number;
   inboundsImported?: number;
+  needsSync?: boolean;
+  notice?: string;
+  adminUsersSkipped?: number;
   skippedSensitive?: Array<{
     category?: string;
     identifier?: string;

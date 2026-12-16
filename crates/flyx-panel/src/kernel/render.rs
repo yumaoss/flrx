@@ -1,6 +1,6 @@
 use crate::db::{get_config_value, set_config_value};
 use crate::kernel::share::derive_ss2022_user_psk;
-use crate::kernel::subscription::collect_subscription_nodes;
+use crate::kernel::subscription::{collect_subscription_nodes, TEMPLATE_CATEGORIES};
 use crate::kernel::{
     generate_ss2022_password, geo_data_specs, is_valid_ss2022_password, kernel_download_spec,
     ss2022_key_len, GEODATA_FILES_KEY, KERNEL_SHA256_OVERRIDES_KEY,
@@ -417,6 +417,1151 @@ fn clients_for<'a>(
 }
 
 
+// ---------- chained proxy: 入站分流 outbound ----------
+//
+// An inbound's default `outbound_id` and each split rule with
+// `action = "proxy"` name another inbound as the next hop. The source
+// kernel gets a real client outbound dialing that target inbound
+// (loopback when both live on the same node, the share address
+// otherwise) plus routing rules sending matched traffic into it.
+// Anything that cannot be expressed exactly — missing/disabled/self/
+// cyclic target, unsupported target protocol/transport/security,
+// unknown split category — is a render error, never a silent fallback
+// to direct.
+
+/// A potential chain target: any inbound in the DB (local or imported),
+/// with the addressing fields needed to dial it from another node.
+#[derive(Debug, Clone)]
+pub struct ChainTarget {
+    pub id: i64,
+    pub node_id: i64,
+    pub name: String,
+    pub protocol: String,
+    pub listen: String,
+    pub port: i64,
+    pub mux_port: i64,
+    pub transport: Value,
+    pub security: Value,
+    pub settings: Value,
+    pub extra: Value,
+    pub enabled: bool,
+    pub kernel_enabled: bool,
+    pub source_id: i64,
+    pub share_host: String,
+    pub share_port: i64,
+    pub server_ip: String,
+    pub server_ip_v4: String,
+    pub outbound_id: i64,
+    pub split_rules: Value,
+    pub default_block: bool,
+    pub accept_proxy_protocol: bool,
+}
+
+pub struct ChainCtx {
+    targets: HashMap<i64, ChainTarget>,
+    admin: ClientCred,
+}
+
+impl ChainCtx {
+    pub fn load(conn: &Connection) -> Self {
+        Self {
+            targets: load_chain_targets(conn),
+            admin: admin_client_credential(conn),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_targets(targets: Vec<ChainTarget>, admin: ClientCred) -> Self {
+        Self {
+            targets: targets.into_iter().map(|t| (t.id, t)).collect(),
+            admin,
+        }
+    }
+}
+
+fn load_chain_targets(conn: &Connection) -> HashMap<i64, ChainTarget> {
+    let mut map = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT ib.id, ib.node_id, ib.name, ib.protocol, ib.listen, ib.port, ib.mux_port,
+                ib.transport, ib.security, ib.settings, ib.extra, ib.enabled,
+                COALESCE(k.enabled, 0), ib.source_id, ib.share_host, ib.share_port,
+                COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
+                ib.outbound_id, ib.split_rules, ib.default_block, ib.accept_proxy_protocol
+         FROM node_inbound ib
+         LEFT JOIN node n ON n.id = ib.node_id
+         LEFT JOIN node_kernel k ON k.id = ib.kernel_id",
+    ) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok(ChainTarget {
+            id: r.get(0)?,
+            node_id: r.get(1)?,
+            name: r.get(2)?,
+            protocol: r.get(3)?,
+            listen: r.get(4)?,
+            port: r.get(5)?,
+            mux_port: r.get(6)?,
+            transport: serde_json::from_str(&r.get::<_, String>(7)?)
+                .unwrap_or_else(|_| json!({})),
+            security: serde_json::from_str(&r.get::<_, String>(8)?)
+                .unwrap_or_else(|_| json!({})),
+            settings: serde_json::from_str(&r.get::<_, String>(9)?)
+                .unwrap_or_else(|_| json!({})),
+            extra: serde_json::from_str(&r.get::<_, String>(10)?)
+                .unwrap_or_else(|_| json!({})),
+            enabled: r.get::<_, i32>(11)? != 0,
+            kernel_enabled: r.get::<_, i32>(12)? != 0,
+            source_id: r.get(13)?,
+            share_host: r.get(14)?,
+            share_port: r.get(15)?,
+            server_ip: r.get(16)?,
+            server_ip_v4: r.get(17)?,
+            outbound_id: r.get(18)?,
+            split_rules: serde_json::from_str(&r.get::<_, String>(19)?)
+                .unwrap_or_else(|_| json!([])),
+            default_block: r.get::<_, i32>(20)? != 0,
+            accept_proxy_protocol: r.get::<_, i32>(21)? != 0,
+        })
+    }) else {
+        return map;
+    };
+    for t in rows.flatten() {
+        map.insert(t.id, t);
+    }
+    map
+}
+
+/// One parsed split rule. `action` is direct/block/proxy; proxy rules
+/// always carry a positive `outbound_id`.
+#[derive(Debug, Clone)]
+struct SplitRule {
+    categories: Vec<String>,
+    domains: Vec<String>,
+    ips: Vec<String>,
+    action: String,
+    outbound_id: i64,
+}
+
+fn split_str_list(ib_id: i64, rule: &Value, key: &str) -> Result<Vec<String>> {
+    match rule.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::new();
+            for v in arr {
+                let Some(s) = v.as_str() else {
+                    return Err(anyhow!(
+                        "入站 {ib_id} 分流规则字段 {key} 必须是字符串数组"
+                    ));
+                };
+                let s = s.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(anyhow!("入站 {ib_id} 分流规则字段 {key} 必须是数组")),
+    }
+}
+
+fn parse_split_rules(ib_id: i64, raw: &Value) -> Result<Vec<SplitRule>> {
+    let arr = match raw {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(a) => a,
+        _ => return Err(anyhow!("入站 {ib_id} split_rules 不是数组，无法渲染分流")),
+    };
+    let mut out = Vec::new();
+    for r in arr {
+        if !r.is_object() {
+            return Err(anyhow!("入站 {ib_id} 分流规则不是对象: {r}"));
+        }
+        let outbound_id = match r.get("outboundId") {
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+            Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+            _ => 0,
+        };
+        let action = match r.get("action").and_then(|v| v.as_str()) {
+            Some(a) => a.trim().to_ascii_lowercase(),
+            None if outbound_id > 0 => "proxy".to_string(),
+            None => "direct".to_string(),
+        };
+        if !matches!(action.as_str(), "direct" | "block" | "proxy") {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则 action 不合法: {action}（应为 direct/block/proxy）"
+            ));
+        }
+        if action == "proxy" && outbound_id <= 0 {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则 action=proxy 但未选择目标入站 (outboundId)"
+            ));
+        }
+        let rule = SplitRule {
+            categories: split_str_list(ib_id, r, "categories")?,
+            domains: split_str_list(ib_id, r, "domains")?,
+            ips: split_str_list(ib_id, r, "ips")?,
+            action,
+            outbound_id,
+        };
+        if rule.categories.is_empty() && rule.domains.is_empty() && rule.ips.is_empty() {
+            // An empty direct rule is a no-op the UI can leave behind;
+            // an empty block/proxy rule would silently not do what it
+            // says, so refuse it.
+            if rule.action == "direct" {
+                continue;
+            }
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则 action={} 但没有 categories/domains/ips 匹配条件",
+                rule.action
+            ));
+        }
+        out.push(rule);
+    }
+    Ok(out)
+}
+
+/// Frontend grouping for the split-category picker. Keys mirror
+/// TEMPLATE_CATEGORIES; `noncn` is excluded from the picker because it
+/// has no domain/geoip expansion (it means "everything else", which is
+/// the default outbound's job).
+fn split_category_group(key: &str) -> &'static str {
+    match key {
+        "private" | "ads" | "cn" | "noncn" => "基础",
+        "ai" | "github" | "google" | "microsoft" | "apple" | "telegram" => "服务",
+        "youtube" | "netflix" | "spotify" | "media" | "bilibili" => "媒体",
+        _ => "其他",
+    }
+}
+
+pub fn split_categories_json() -> Value {
+    json!(TEMPLATE_CATEGORIES
+        .iter()
+        .filter(|c| !c.domains.is_empty() || c.geoip.is_some())
+        .map(|c| json!({
+            "key": c.key,
+            "label": c.name,
+            "group": split_category_group(c.key),
+        }))
+        .collect::<Vec<_>>())
+}
+
+const PRIVATE_CIDRS: &[&str] = &[
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// Expanded matchers for one rule. Domains keep xray-style prefixes
+/// (domain:/full:/keyword:/regexp:/geosite:); sing-box rendering
+/// converts the subset it can express. IPs are CIDRs or `geoip:xx`
+/// (xray only; sing-box expansion rejects non-private geoip).
+#[derive(Debug, Default)]
+struct Matchers {
+    domains: Vec<String>,
+    ips: Vec<String>,
+}
+
+fn expand_matchers(kernel_type: &str, ib_id: i64, rule: &SplitRule) -> Result<Matchers> {
+    let mut m = Matchers::default();
+    let push_geoip = |m: &mut Matchers, code: &str| -> Result<()> {
+        let code = code.trim().to_ascii_lowercase();
+        if code.is_empty() {
+            return Err(anyhow!("入站 {ib_id} 分流规则 geoip 代码为空"));
+        }
+        if code == "private" || code == "lan" {
+            for cidr in PRIVATE_CIDRS {
+                m.ips.push(cidr.to_string());
+            }
+            return Ok(());
+        }
+        if kernel_type == "singbox" {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则 geoip:{code} 无法在 sing-box 中展开（无本地 geoip 库，且未启用远程 rule_set）；请改用域名匹配，或将该入站迁到 xray 内核"
+            ));
+        }
+        m.ips.push(format!("geoip:{code}"));
+        Ok(())
+    };
+    for key in &rule.categories {
+        let Some(cat) = TEMPLATE_CATEGORIES.iter().find(|c| c.key == key) else {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则引用了未知分类 categories={key}，请在分流设置中重新选择"
+            ));
+        };
+        if cat.domains.is_empty() && cat.geoip.is_none() {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流分类 {}（{}）没有可展开的域名/geoip（其语义是其余流量），请改用默认出站表达",
+                cat.key, cat.name
+            ));
+        }
+        for d in cat.domains {
+            m.domains.push(format!("domain:{d}"));
+        }
+        if let Some(g) = cat.geoip {
+            push_geoip(&mut m, g)?;
+        }
+    }
+    for raw in &rule.domains {
+        let d = raw.trim();
+        if let Some(code) = d.strip_prefix("geoip:") {
+            push_geoip(&mut m, code)?;
+        } else if d.starts_with("geosite:") || d.starts_with("regexp:") {
+            if kernel_type == "singbox" {
+                return Err(anyhow!(
+                    "入站 {ib_id} 分流规则域名 {d} 无法在 sing-box 中表达（geosite/regexp 需 rule_set）；请改用域名后缀或分类"
+                ));
+            }
+            m.domains.push(d.to_string());
+        } else if d.starts_with("domain:") || d.starts_with("full:") || d.starts_with("keyword:") {
+            m.domains.push(d.to_string());
+        } else if d.contains(':') || d.contains(char::is_whitespace) || d.contains('/') {
+            return Err(anyhow!("入站 {ib_id} 分流规则域名不合法: {d}"));
+        } else {
+            m.domains.push(format!("domain:{}", d.strip_prefix("*.").unwrap_or(d)));
+        }
+    }
+    for raw in &rule.ips {
+        let ip = raw.trim();
+        if let Some(code) = ip.strip_prefix("geoip:") {
+            push_geoip(&mut m, code)?;
+        } else {
+            let cidr = normalize_cidr(ip).ok_or_else(|| {
+                anyhow!("入站 {ib_id} 分流规则 IP/CIDR 不合法: {ip}")
+            })?;
+            m.ips.push(cidr);
+        }
+    }
+    m.domains.sort();
+    m.domains.dedup();
+    m.ips.sort();
+    m.ips.dedup();
+    Ok(m)
+}
+
+/// Outbound references of a (potential intermediate) target, parsed
+/// leniently: malformed rules surface when that inbound's own kernel
+/// renders; here they only matter for cycle detection.
+fn chain_refs_of(t: &ChainTarget) -> Vec<i64> {
+    let mut refs = Vec::new();
+    if !t.default_block && t.outbound_id > 0 {
+        refs.push(t.outbound_id);
+    }
+    if let Some(rules) = t.split_rules.as_array() {
+        for r in rules {
+            if r.get("action").and_then(|v| v.as_str()) == Some("proxy") {
+                if let Some(id) = r.get("outboundId").and_then(|v| v.as_i64()) {
+                    if id > 0 {
+                        refs.push(id);
+                    }
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn check_chain_cycle(ctx: &ChainCtx, src_id: i64, target: &ChainTarget) -> Result<()> {
+    fn dfs(
+        ctx: &ChainCtx,
+        src_id: i64,
+        cur: &ChainTarget,
+        path: &mut Vec<i64>,
+    ) -> Result<()> {
+        if path.len() > 16 {
+            return Err(anyhow!(
+                "入站 {src_id} 链式代理链路过深（>{} 跳，疑似成环）: {}",
+                16,
+                path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" -> ")
+            ));
+        }
+        for next_id in chain_refs_of(cur) {
+            if next_id == src_id || path.contains(&next_id) {
+                let mut chain: Vec<String> =
+                    path.iter().map(|i| i.to_string()).collect();
+                chain.push(next_id.to_string());
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理成环: {}",
+                    chain.join(" -> ")
+                ));
+            }
+            let Some(next) = ctx.targets.get(&next_id) else {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理的中间入站 {} 引用的目标入站 {next_id} 不存在",
+                    cur.id
+                ));
+            };
+            if next.source_id == 0 && (!next.enabled || !next.kernel_enabled) {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理的中间入站 {} 引用的目标入站 {next_id} 已禁用",
+                    cur.id
+                ));
+            }
+            if next.source_id == 0 {
+                path.push(next_id);
+                dfs(ctx, src_id, next, path)?;
+                path.pop();
+            }
+        }
+        Ok(())
+    }
+    dfs(ctx, src_id, target, &mut vec![src_id, target.id])
+}
+
+fn validate_chain_target<'a>(
+    ctx: &'a ChainCtx,
+    src_id: i64,
+    kernel_type: &str,
+    target_id: i64,
+) -> Result<&'a ChainTarget> {
+    if target_id == src_id {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标不能是自身（自引用）"
+        ));
+    }
+    let Some(t) = ctx.targets.get(&target_id) else {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} 不存在（可能已被删除），请重新选择分流出站"
+        ));
+    };
+    if !t.enabled {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id}（{}）已禁用",
+            t.name
+        ));
+    }
+    if t.source_id == 0 && !t.kernel_enabled {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id}（{}）所在内核已禁用",
+            t.name
+        ));
+    }
+    if t.accept_proxy_protocol {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id}（{}）启用了 PROXY protocol 接受，链式直连不会发送 PROXY 头，请改选目标或关闭该选项",
+            t.name
+        ));
+    }
+    let proto = t.protocol.trim().to_ascii_lowercase();
+    let supported: &[&str] = match kernel_type {
+        "xray" => &["vless", "vmess", "trojan", "shadowsocks", "socks", "http"],
+        "singbox" => &[
+            "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria2",
+            "tuic", "anytls", "naive",
+        ],
+        other => {
+            return Err(anyhow!(
+                "入站 {src_id} 内核 {other} 不支持链式代理分流"
+            ))
+        }
+    };
+    if !supported.contains(&proto.as_str()) {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} 协议 {proto} 不支持作为 {kernel_type} 出站（支持: {}）",
+            supported.join("/")
+        ));
+    }
+    let sec = t
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(sec.as_str(), "none" | "tls" | "reality" | "shadowtls" | "") {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} security={sec} 不支持"
+        ));
+    }
+    if sec == "shadowtls" && !(kernel_type == "singbox" && proto == "shadowsocks") {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} 为 ShadowTLS，仅 sing-box 源内核可链式连接"
+        ));
+    }
+    if matches!(proto.as_str(), "trojan" | "anytls" | "naive" | "hysteria2" | "tuic")
+        && !matches!(sec.as_str(), "tls" | "reality")
+    {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} 协议 {proto} 必须启用 TLS/Reality，当前 security={sec}"
+        ));
+    }
+    // Transport only applies to the stream protocols; hysteria2/tuic/
+    // anytls/naive carry their own.
+    if matches!(
+        proto.as_str(),
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http"
+    ) {
+        let net = t
+            .transport
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tcp")
+            .trim()
+            .to_ascii_lowercase();
+        let ok = match net.as_str() {
+            "tcp" | "ws" | "grpc" | "httpupgrade" | "" => true,
+            "xhttp" => kernel_type == "xray",
+            "http" => kernel_type == "singbox",
+            _ => false,
+        };
+        if !ok {
+            return Err(anyhow!(
+                "入站 {src_id} 链式代理目标入站 {target_id} transport={net} 无法由 {kernel_type} 出站表达"
+            ));
+        }
+    }
+    check_chain_cycle(ctx, src_id, t)?;
+    Ok(t)
+}
+
+/// Where to dial the target: same node prefers loopback on the actual
+/// listen port (mux_port when behind the SNI mux, bypassing it);
+/// cross-node uses the share口径 share_host -> server_ip (-> v4) and
+/// share_port -> port. Imported targets use share_host/extra.server.
+fn target_endpoint(src_id: i64, src_node_id: i64, t: &ChainTarget) -> Result<(String, i64)> {
+    if t.source_id == 0 && t.node_id == src_node_id {
+        let port = if t.mux_port > 0 { t.mux_port } else { t.port };
+        let host = if t.mux_port > 0 {
+            "127.0.0.1".to_string()
+        } else {
+            let listen = t.listen.trim();
+            match listen.parse::<std::net::IpAddr>() {
+                Ok(ip) if !ip.is_unspecified() => listen.to_string(),
+                _ if listen.is_empty() || listen == "::" || listen == "0.0.0.0" => {
+                    "127.0.0.1".to_string()
+                }
+                _ => listen.to_string(),
+            }
+        };
+        if !(1..=65535).contains(&port) {
+            return Err(anyhow!(
+                "入站 {src_id} 链式代理目标入站 {} 端口不合法: {port}",
+                t.id
+            ));
+        }
+        return Ok((host, port));
+    }
+    let extra_server = t
+        .extra
+        .get("server")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let host = [
+        t.share_host.trim().to_string(),
+        extra_server,
+        t.server_ip.trim().to_string(),
+        t.server_ip_v4.trim().to_string(),
+    ]
+    .into_iter()
+    .find(|h| !h.is_empty())
+    .ok_or_else(|| {
+        anyhow!(
+            "入站 {src_id} 链式代理目标入站 {}（{}）没有可用地址（share_host/server_ip 均为空）",
+            t.id, t.name
+        )
+    })?;
+    let port = if t.share_port > 0 { t.share_port } else { t.port };
+    if !(1..=65535).contains(&port) {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {} 端口不合法: {port}",
+            t.id
+        ));
+    }
+    Ok((host, port))
+}
+
+struct TargetCred {
+    uuid: String,
+    password: String,
+    username: String,
+}
+
+/// Credential presented to the target. Local multi-user inbounds accept
+/// the panel admin client (rendered into every local inbound); imported
+/// inbounds keep their own single credential from settings.
+fn target_cred(ctx: &ChainCtx, t: &ChainTarget) -> TargetCred {
+    if t.source_id != 0 {
+        let username = ["username", "user"]
+            .iter()
+            .find_map(|k| t.settings.get(*k).and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("admin")
+            .to_string();
+        TargetCred {
+            uuid: t
+                .settings
+                .get("uuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            password: t
+                .settings
+                .get("password")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            username,
+        }
+    } else {
+        TargetCred {
+            uuid: ctx.admin.uuid.clone(),
+            password: ctx.admin.password.clone(),
+            username: ctx.admin.label(),
+        }
+    }
+}
+
+fn require_cred(src_id: i64, t: &ChainTarget, what: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {}（{}）缺少{what}凭据",
+            t.id, t.name
+        ));
+    }
+    Ok(())
+}
+
+/// Shadowsocks password to present: SS2022 multi-user form
+/// `serverPSK:userPSK(admin)` for local targets, the stored password
+/// verbatim for imported/legacy.
+fn target_ss_password(ctx: &ChainCtx, t: &ChainTarget) -> String {
+    let method = t.settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let server_pwd = t
+        .settings
+        .get("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if t.source_id == 0 {
+        if let Some(key_len) = ss2022_key_len(method) {
+            return format!(
+                "{server_pwd}:{}",
+                derive_ss2022_user_psk(t.id, &ctx.admin.password, key_len)
+            );
+        }
+    }
+    server_pwd.to_string()
+}
+
+fn target_sni_or_host(src_id: i64, t: &ChainTarget, host: &str) -> Result<String> {
+    let sni = resolve_sni(&t.security).trim().to_string();
+    if !sni.is_empty() {
+        return Ok(sni);
+    }
+    if host.parse::<std::net::IpAddr>().is_err() {
+        return Ok(host.to_string());
+    }
+    let insecure = t
+        .security
+        .get("insecure")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if insecure {
+        return Ok(host.to_string());
+    }
+    Err(anyhow!(
+        "入站 {src_id} 链式代理目标入站 {}（{}）启用了 TLS/Reality 但未设置 SNI，且拨号地址 {host} 是 IP，无法校验证书；请为目标入站设置 SNI",
+        t.id, t.name
+    ))
+}
+
+fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value> {
+    let net = t
+        .transport
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp")
+        .trim()
+        .to_ascii_lowercase();
+    let net = if net.is_empty() { "tcp".to_string() } else { net };
+    let sec = t
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    let sec = if sec.is_empty() { "none".to_string() } else { sec };
+    let mut stream = json!({ "network": net, "security": sec });
+    let path = t
+        .transport
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    let thost = t.transport.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    match net.as_str() {
+        "ws" => {
+            let mut ws = json!({ "path": path });
+            if !thost.is_empty() {
+                ws["host"] = json!(thost);
+            }
+            stream["wsSettings"] = ws;
+        }
+        "grpc" => {
+            let sn = t
+                .transport
+                .get("serviceName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            stream["grpcSettings"] = json!({ "serviceName": sn });
+        }
+        "xhttp" => {
+            let mode = t
+                .transport
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto");
+            let mut xh = json!({ "path": path, "mode": mode });
+            if !thost.is_empty() {
+                xh["host"] = json!(thost);
+            }
+            stream["xhttpSettings"] = xh;
+        }
+        "httpupgrade" => {
+            let mut hu = json!({ "path": path });
+            if !thost.is_empty() {
+                hu["host"] = json!(thost);
+            }
+            stream["httpupgradeSettings"] = hu;
+        }
+        _ => {}
+    }
+    match sec.as_str() {
+        "tls" => {
+            let mut tls = json!({
+                "serverName": target_sni_or_host(src_id, t, host)?,
+                "fingerprint": "chrome",
+            });
+            if t.security
+                .get("insecure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                tls["allowInsecure"] = json!(true);
+            }
+            if let Some(alpn) = sec_str_array(&t.security, &["alpn"]) {
+                tls["alpn"] = json!(alpn);
+            }
+            stream["tlsSettings"] = tls;
+        }
+        "reality" => {
+            let public_key = sec_str(&t.security, &["realityPublicKey", "publicKey"]);
+            if public_key.is_empty() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）Reality 缺少 publicKey",
+                    t.id, t.name
+                ));
+            }
+            let short_id = sec_str_array(&t.security, &["realityShortIds", "shortIds"])
+                .and_then(|v| v.into_iter().next())
+                .unwrap_or_default();
+            stream["realitySettings"] = json!({
+                "serverName": target_sni_or_host(src_id, t, host)?,
+                "fingerprint": "chrome",
+                "publicKey": public_key,
+                "shortId": short_id,
+                "spiderX": "/",
+            });
+        }
+        _ => {}
+    }
+    Ok(stream)
+}
+
+fn xray_chain_outbound(
+    ctx: &ChainCtx,
+    src_id: i64,
+    src_node_id: i64,
+    t: &ChainTarget,
+) -> Result<Value> {
+    let (host, port) = target_endpoint(src_id, src_node_id, t)?;
+    let cred = target_cred(ctx, t);
+    let proto = t.protocol.trim().to_ascii_lowercase();
+    let settings = match proto.as_str() {
+        "vless" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            let encryption = t
+                .settings
+                .get("encryption")
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("mlkem768x25519plus."))
+                .unwrap_or("none");
+            let flow = t.settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+            json!({ "vnext": [{
+                "address": host, "port": port,
+                "users": [{ "id": cred.uuid, "encryption": encryption, "flow": flow }],
+            }]})
+        }
+        "vmess" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            json!({ "vnext": [{
+                "address": host, "port": port,
+                "users": [{ "id": cred.uuid, "alterId": 0, "security": "auto" }],
+            }]})
+        }
+        "trojan" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            json!({ "servers": [{
+                "address": host, "port": port, "password": cred.password,
+            }]})
+        }
+        "shadowsocks" => {
+            let method = t
+                .settings
+                .get("method")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow!("入站 {src_id} 链式代理目标入站 {} Shadowsocks 缺少 method", t.id)
+                })?;
+            let password = target_ss_password(ctx, t);
+            require_cred(src_id, t, "密码", &password)?;
+            json!({ "servers": [{
+                "address": host, "port": port, "method": method, "password": password,
+            }]})
+        }
+        "socks" | "http" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            json!({ "servers": [{
+                "address": host, "port": port,
+                "users": [{ "user": cred.username, "pass": cred.password }],
+            }]})
+        }
+        _ => unreachable!("validate_chain_target gates xray target protocols"),
+    };
+    Ok(json!({
+        "tag": format!("chain-{}", t.id),
+        "protocol": proto,
+        "settings": settings,
+        "streamSettings": xray_client_stream(src_id, t, &host)?,
+    }))
+}
+
+fn singbox_client_tls(src_id: i64, t: &ChainTarget, host: &str) -> Result<Option<Value>> {
+    let sec = t
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    match sec.as_str() {
+        "tls" => {
+            let mut tls = json!({
+                "enabled": true,
+                "server_name": target_sni_or_host(src_id, t, host)?,
+            });
+            if t.security
+                .get("insecure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                tls["insecure"] = json!(true);
+            }
+            if let Some(alpn) = sec_str_array(&t.security, &["alpn"]) {
+                tls["alpn"] = json!(alpn);
+            } else if matches!(t.protocol.as_str(), "tuic" | "hysteria2") {
+                tls["alpn"] = json!(["h3"]);
+            }
+            Ok(Some(tls))
+        }
+        "reality" => {
+            let public_key = sec_str(&t.security, &["realityPublicKey", "publicKey"]);
+            if public_key.is_empty() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）Reality 缺少 publicKey",
+                    t.id, t.name
+                ));
+            }
+            let short_id = sec_str_array(&t.security, &["realityShortIds", "shortIds"])
+                .and_then(|v| v.into_iter().next())
+                .unwrap_or_default();
+            Ok(Some(json!({
+                "enabled": true,
+                "server_name": target_sni_or_host(src_id, t, host)?,
+                "utls": { "enabled": true, "fingerprint": "chrome" },
+                "reality": {
+                    "enabled": true,
+                    "public_key": public_key,
+                    "short_id": short_id,
+                },
+            })))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn singbox_client_transport(t: &ChainTarget) -> Option<Value> {
+    let net = t
+        .transport
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp")
+        .trim()
+        .to_ascii_lowercase();
+    let path = t
+        .transport
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    let thost = t.transport.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    match net.as_str() {
+        "ws" => {
+            let mut tr = json!({ "type": "ws", "path": path });
+            if !thost.is_empty() {
+                tr["headers"] = json!({ "Host": thost });
+            }
+            Some(tr)
+        }
+        "grpc" => {
+            let sn = t
+                .transport
+                .get("serviceName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Some(json!({ "type": "grpc", "service_name": sn }))
+        }
+        "httpupgrade" => {
+            let mut tr = json!({ "type": "httpupgrade", "path": path });
+            if !thost.is_empty() {
+                tr["host"] = json!(thost);
+            }
+            Some(tr)
+        }
+        "http" => {
+            let mut tr = json!({ "type": "http", "path": path });
+            if !thost.is_empty() {
+                tr["host"] = json!([thost]);
+            }
+            Some(tr)
+        }
+        _ => None,
+    }
+}
+
+fn singbox_chain_outbounds(
+    ctx: &ChainCtx,
+    src_id: i64,
+    src_node_id: i64,
+    t: &ChainTarget,
+) -> Result<Vec<Value>> {
+    let (host, port) = target_endpoint(src_id, src_node_id, t)?;
+    let cred = target_cred(ctx, t);
+    let proto = t.protocol.trim().to_ascii_lowercase();
+    let tag = format!("chain-{}", t.id);
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), json!(proto));
+    obj.insert("tag".into(), json!(&tag));
+    obj.insert("server".into(), json!(&host));
+    obj.insert("server_port".into(), json!(port));
+    match proto.as_str() {
+        "vless" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            if let Some(enc) = t.settings.get("encryption").and_then(|v| v.as_str()) {
+                if enc.starts_with("mlkem768x25519plus.") {
+                    return Err(anyhow!(
+                        "入站 {src_id} 链式代理目标入站 {}（{}）启用了 VLESS Encryption，sing-box 出站不支持，请改用 xray 源内核或关闭目标 Encryption",
+                        t.id, t.name
+                    ));
+                }
+            }
+            obj.insert("uuid".into(), json!(cred.uuid));
+            let flow = t.settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+            let net = t
+                .transport
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp");
+            let sec = t
+                .security
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            if !flow.is_empty()
+                && (net.is_empty() || net == "tcp")
+                && (sec == "tls" || sec == "reality")
+            {
+                obj.insert("flow".into(), json!(flow));
+            }
+        }
+        "vmess" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            obj.insert("uuid".into(), json!(cred.uuid));
+            obj.insert("security".into(), json!("auto"));
+            obj.insert("alter_id".into(), json!(0));
+        }
+        "trojan" | "anytls" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("password".into(), json!(cred.password));
+        }
+        "hysteria2" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("password".into(), json!(cred.password));
+            if let Some(obfs_pwd) = t
+                .settings
+                .get("obfsPassword")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    "obfs".into(),
+                    json!({ "type": "salamander", "password": obfs_pwd }),
+                );
+            }
+        }
+        "tuic" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("uuid".into(), json!(cred.uuid));
+            obj.insert("password".into(), json!(cred.password));
+            obj.insert("congestion_control".into(), json!("bbr"));
+        }
+        "naive" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("username".into(), json!(cred.username));
+            obj.insert("password".into(), json!(cred.password));
+        }
+        "shadowsocks" => {
+            let method = t
+                .settings
+                .get("method")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow!("入站 {src_id} 链式代理目标入站 {} Shadowsocks 缺少 method", t.id)
+                })?;
+            let password = target_ss_password(ctx, t);
+            require_cred(src_id, t, "密码", &password)?;
+            obj.insert("method".into(), json!(method));
+            obj.insert("password".into(), json!(password));
+        }
+        "socks" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("version".into(), json!("5"));
+            obj.insert("username".into(), json!(cred.username));
+            obj.insert("password".into(), json!(cred.password));
+        }
+        "http" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("username".into(), json!(cred.username));
+            obj.insert("password".into(), json!(cred.password));
+        }
+        _ => unreachable!("validate_chain_target gates singbox target protocols"),
+    }
+    if matches!(
+        proto.as_str(),
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http"
+    ) {
+        if let Some(tr) = singbox_client_transport(t) {
+            obj.insert("transport".into(), tr);
+        }
+    }
+    let sec = t
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    if sec == "shadowtls" {
+        // sing-box + Shadowsocks only (validate_chain_target): the SS
+        // outbound detours through a shadowtls client outbound.
+        let st_pwd = t
+            .security
+            .get("shadowTlsPassword")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        require_cred(src_id, t, "ShadowTLS 密码", st_pwd)?;
+        let st_tag = format!("chain-{}-st", t.id);
+        obj.insert("detour".into(), json!(&st_tag));
+        let shadow = json!({
+            "type": "shadowtls",
+            "tag": st_tag,
+            "server": host,
+            "server_port": port,
+            "version": 3,
+            "password": st_pwd,
+            "tls": {
+                "enabled": true,
+                "server_name": target_sni_or_host(src_id, t, &host)?,
+            },
+        });
+        return Ok(vec![Value::Object(obj), shadow]);
+    }
+    if let Some(tls) = singbox_client_tls(src_id, t, &host)? {
+        obj.insert("tls".into(), tls);
+    }
+    Ok(vec![Value::Object(obj)])
+}
+
+/// Validate every chain reference of the given inbounds and build the
+/// deduplicated client outbounds. Returns target_id -> outbound tag.
+/// `default_block` takes precedence over a default `outbound_id`
+/// (the UI keeps them exclusive); split proxy rules are always honored.
+fn collect_chain_outbounds(
+    kernel_type: &str,
+    inbounds: &[&InboundRow],
+    ctx: &ChainCtx,
+) -> Result<(HashMap<i64, String>, Vec<Value>)> {
+    let mut tags: HashMap<i64, String> = HashMap::new();
+    let mut outbounds: Vec<Value> = Vec::new();
+    for ib in inbounds {
+        let rules = parse_split_rules(ib.id, &ib.split_rules)?;
+        let mut ids: Vec<i64> = Vec::new();
+        if !ib.default_block && ib.outbound_id > 0 {
+            ids.push(ib.outbound_id);
+        }
+        for r in &rules {
+            if r.action == "proxy" {
+                ids.push(r.outbound_id);
+            }
+        }
+        for target_id in ids {
+            if tags.contains_key(&target_id) {
+                continue;
+            }
+            let t = validate_chain_target(ctx, ib.id, kernel_type, target_id)?;
+            let built = match kernel_type {
+                "xray" => vec![xray_chain_outbound(ctx, ib.id, ib.node_id, t)?],
+                "singbox" => singbox_chain_outbounds(ctx, ib.id, ib.node_id, t)?,
+                other => {
+                    return Err(anyhow!(
+                        "入站 {} 内核 {other} 不支持链式代理分流",
+                        ib.id
+                    ))
+                }
+            };
+            tags.insert(target_id, format!("chain-{target_id}"));
+            outbounds.extend(built);
+        }
+    }
+    Ok((tags, outbounds))
+}
+
+/// Snell/Mieru have no routing/outbound concept: any split or chain
+/// configuration on them is an explicit error instead of being
+/// silently ignored (traffic would go direct).
+fn reject_split_on_unsupported(kernel_type: &str, inbounds: &[&InboundRow]) -> Result<()> {
+    for ib in inbounds {
+        let rules = parse_split_rules(ib.id, &ib.split_rules)?;
+        if ib.outbound_id > 0 || ib.default_block || !rules.is_empty() {
+            return Err(anyhow!(
+                "入站 {} 内核 {kernel_type} 不支持入站分流/链式代理（outbound_id/default_block/split_rules 已配置），请清除分流设置或改用 xray/sing-box 入站",
+                ib.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Reject dangerous or silently-downgrading kernel/protocol/transport/
 /// security combinations at render time instead of shipping a config that
 /// runs weaker than the admin configured (M9/M10).
@@ -553,7 +1698,15 @@ pub fn build_kernel_apply_request(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let (node_id, kernel_type, version, enabled) = krow;
-    let mirror = get_config_value(conn, "github_proxy_url").unwrap_or_default();
+    // The acceleration switch gates the mirror: off means direct
+    // GitHub downloads even if a proxy URL is still configured.
+    let proxy_enabled = get_config_value(conn, "github_proxy_enabled")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+    let mirror = if proxy_enabled {
+        get_config_value(conn, "github_proxy_url").unwrap_or_default()
+    } else {
+        String::new()
+    };
     let sha_overrides = get_config_value(conn, KERNEL_SHA256_OVERRIDES_KEY).unwrap_or_default();
     let geodata_config = get_config_value(conn, GEODATA_FILES_KEY).unwrap_or_default();
     // M20: an enabled kernel must have a pinned-hash download spec for
@@ -610,11 +1763,12 @@ pub fn build_kernel_apply_request(
     }
 
     let clients = clients_by_inbound(conn);
+    let chain = ChainCtx::load(conn);
     let (files, args, processes) = match kernel_type.as_str() {
-        "xray" => render_xray(&active_inbounds, &clients),
-        "singbox" => render_singbox(&active_inbounds, &clients),
-        "snell" => render_snell(&active_inbounds),
-        "mieru" => render_mieru(&active_inbounds, &clients),
+        "xray" => render_xray(&active_inbounds, &clients, &chain)?,
+        "singbox" => render_singbox(&active_inbounds, &clients, &chain)?,
+        "snell" => render_snell(&active_inbounds)?,
+        "mieru" => render_mieru(&active_inbounds, &clients)?,
         other => (
             vec![KernelFile {
                 name: "config.json".into(),
@@ -804,37 +1958,30 @@ fn xray_domain_strategy(strategy: &str) -> Option<&'static str> {
     }
 }
 
-fn format_xray_domain(raw: &str) -> String {
-    let d = raw.trim();
-    if d.starts_with("domain:")
-        || d.starts_with("full:")
-        || d.starts_with("regexp:")
-        || d.starts_with("geosite:")
-    {
-        d.to_string()
-    } else {
-        format!("domain:{d}")
+fn render_xray(
+    inbounds: &[&InboundRow],
+    clients: &HashMap<i64, Vec<ClientCred>>,
+    chain: &ChainCtx,
+) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+    let (chain_tags, chain_outbounds) = collect_chain_outbounds("xray", inbounds, chain)?;
+    // Parse + expand split rules up front so category/matcher errors
+    // surface before any config is produced.
+    let mut per_ib_rules: Vec<Vec<(SplitRule, Matchers)>> = Vec::new();
+    for ib in inbounds {
+        let mut expanded = Vec::new();
+        for rule in parse_split_rules(ib.id, &ib.split_rules)? {
+            let matchers = expand_matchers("xray", ib.id, &rule)?;
+            expanded.push((rule, matchers));
+        }
+        per_ib_rules.push(expanded);
     }
-}
-
-fn str_list(val: Option<&Value>) -> Vec<String> {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>) -> (Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>) {
     let mut strategy_outbounds: Vec<String> = Vec::new();
     let mut routing_rules: Vec<Value> = Vec::new();
 
     let xray_inbounds: Vec<Value> = inbounds
         .iter()
-        .map(|ib| {
+        .enumerate()
+        .map(|(idx, ib)| {
             let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
             let eff_listen = if ib.mux_port > 0 {
                 "127.0.0.1"
@@ -1034,45 +2181,49 @@ fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>
                 "direct".to_string()
             };
 
-            if let Some(rules) = ib.split_rules.as_array() {
-                for r in rules {
-                    let domains: Vec<String> = str_list(r.get("domains"))
-                        .into_iter()
-                        .map(|d| format_xray_domain(&d))
-                        .collect();
-                    let ips: Vec<String> = str_list(r.get("ips"))
-                        .into_iter()
-                        .filter_map(|ip| normalize_cidr(&ip))
-                        .collect();
-                    if domains.is_empty() && ips.is_empty() {
-                        continue;
-                    }
-                    let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("direct");
-                    let out_tag = if action == "block" {
-                        "block"
-                    } else {
-                        direct_tag.as_str()
-                    };
-                    let mut rule = json!({
-                        "type": "field",
-                        "inboundTag": [&in_tag],
-                        "outboundTag": out_tag,
-                    });
-                    if !domains.is_empty() {
-                        rule["domain"] = json!(domains);
-                    }
-                    if !ips.is_empty() {
-                        rule["ip"] = json!(ips);
-                    }
-                    routing_rules.push(rule);
+            let mut needs_sniffing = false;
+            for (rule, matchers) in &per_ib_rules[idx] {
+                if !matchers.domains.is_empty() {
+                    needs_sniffing = true;
                 }
+                let out_tag: &str = match rule.action.as_str() {
+                    "block" => "block",
+                    "proxy" => chain_tags
+                        .get(&rule.outbound_id)
+                        .map(|t| t.as_str())
+                        .unwrap_or("direct"),
+                    _ => direct_tag.as_str(),
+                };
+                let mut routing_rule = json!({
+                    "type": "field",
+                    "inboundTag": [&in_tag],
+                    "outboundTag": out_tag,
+                });
+                if !matchers.domains.is_empty() {
+                    routing_rule["domain"] = json!(matchers.domains);
+                }
+                if !matchers.ips.is_empty() {
+                    routing_rule["ip"] = json!(matchers.ips);
+                }
+                routing_rules.push(routing_rule);
             }
+            // Unmatched traffic: default_block wins over a default
+            // chain outbound (UI keeps them exclusive); otherwise the
+            // chain target, else the (possibly strategy) direct.
             if ib.default_block {
                 routing_rules.push(json!({
                     "type": "field",
                     "inboundTag": [&in_tag],
                     "outboundTag": "block",
                 }));
+            } else if ib.outbound_id > 0 {
+                if let Some(tag) = chain_tags.get(&ib.outbound_id) {
+                    routing_rules.push(json!({
+                        "type": "field",
+                        "inboundTag": [&in_tag],
+                        "outboundTag": tag,
+                    }));
+                }
             } else if direct_tag != "direct" {
                 routing_rules.push(json!({
                     "type": "field",
@@ -1084,23 +2235,43 @@ fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>
             // WireGuard is its own UDP transport in Xray; a
             // streamSettings network of "udp" is rejected at startup
             // ("unknown transport protocol: udp") and kills the kernel.
+            // Domain split rules only match IP-destined traffic when
+            // sniffing extracts the domain; routeOnly keeps the
+            // original destination for dialing.
+            let sniffing = if needs_sniffing {
+                Some(json!({
+                    "enabled": true,
+                    "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": true,
+                }))
+            } else {
+                None
+            };
             if ib.protocol == "wireguard" {
-                json!({
+                let mut obj = json!({
                     "tag": in_tag,
                     "listen": eff_listen,
                     "port": eff_port,
                     "protocol": ib.protocol,
                     "settings": settings,
-                })
+                });
+                if let Some(sn) = sniffing {
+                    obj["sniffing"] = sn;
+                }
+                obj
             } else {
-                json!({
+                let mut obj = json!({
                     "tag": in_tag,
                     "listen": eff_listen,
                     "port": eff_port,
                     "protocol": ib.protocol,
                     "settings": settings,
                     "streamSettings": stream,
-                })
+                });
+                if let Some(sn) = sniffing {
+                    obj["sniffing"] = sn;
+                }
+                obj
             }
         })
         .collect();
@@ -1109,6 +2280,7 @@ fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>
         json!({ "tag": "direct", "protocol": "freedom" }),
         json!({ "tag": "block", "protocol": "blackhole" }),
     ];
+    outbounds.extend(chain_outbounds);
     for strat in strategy_outbounds {
         if let Some(ds) = xray_domain_strategy(&strat) {
             outbounds.push(json!({
@@ -1135,22 +2307,37 @@ fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>
         });
     }
 
-    (
+    Ok((
         vec![KernelFile {
             name: "config.json".into(),
             content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
         }],
         vec!["run".into(), "-c".into(), "config.json".into()],
         vec![],
-    )
+    ))
 }
 
-fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>) -> (Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>) {
+fn render_singbox(
+    inbounds: &[&InboundRow],
+    clients: &HashMap<i64, Vec<ClientCred>>,
+    chain: &ChainCtx,
+) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+    let (chain_tags, chain_outbounds) = collect_chain_outbounds("singbox", inbounds, chain)?;
+    let mut per_ib_rules: Vec<Vec<(SplitRule, Matchers)>> = Vec::new();
+    for ib in inbounds {
+        let mut expanded = Vec::new();
+        for rule in parse_split_rules(ib.id, &ib.split_rules)? {
+            let matchers = expand_matchers("singbox", ib.id, &rule)?;
+            expanded.push((rule, matchers));
+        }
+        per_ib_rules.push(expanded);
+    }
     let mut route_rules: Vec<Value> = Vec::new();
 
     let sb_inbounds: Vec<Value> = inbounds
         .iter()
-        .flat_map(|ib| {
+        .enumerate()
+        .flat_map(|(idx, ib)| {
             let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
             let eff_listen = if ib.mux_port > 0 {
                 "127.0.0.1"
@@ -1368,6 +2555,17 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
                 obj.insert("tls".into(), tls);
             }
 
+            // Domain split rules need sniffing to match IP-destined
+            // traffic (SNI/Host extraction), before resolve/route.
+            if per_ib_rules[idx]
+                .iter()
+                .any(|(_, m)| !m.domains.is_empty())
+            {
+                route_rules.push(json!({
+                    "inbound": [&in_tag],
+                    "action": "sniff",
+                }));
+            }
             if matches!(
                 ib.outbound_ip_strategy.as_str(),
                 "ipv4_only" | "ipv6_only" | "prefer_ipv4" | "prefer_ipv6"
@@ -1379,61 +2577,70 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
                 }));
             }
 
-            if let Some(rules) = ib.split_rules.as_array() {
-                for r in rules {
-                    let mut exact_domains = Vec::new();
-                    let mut suffix_domains = Vec::new();
-                    for raw_d in str_list(r.get("domains")) {
-                        if let Some(x) = raw_d.strip_prefix("full:") {
-                            if !x.is_empty() {
-                                exact_domains.push(x.to_string());
-                            }
-                        } else if let Some(x) = raw_d.strip_prefix("domain:") {
-                            if !x.is_empty() {
-                                suffix_domains.push(x.to_string());
-                            }
-                        } else if !raw_d.contains(':') {
-                            suffix_domains.push(raw_d);
-                        }
+            for (rule, matchers) in &per_ib_rules[idx] {
+                let mut exact_domains = Vec::new();
+                let mut suffix_domains = Vec::new();
+                let mut keyword_domains = Vec::new();
+                for d in &matchers.domains {
+                    if let Some(x) = d.strip_prefix("full:") {
+                        exact_domains.push(x.to_string());
+                    } else if let Some(x) = d.strip_prefix("domain:") {
+                        suffix_domains.push(x.to_string());
+                    } else if let Some(x) = d.strip_prefix("keyword:") {
+                        keyword_domains.push(x.to_string());
                     }
-                    let ip_cidrs: Vec<String> = str_list(r.get("ips"))
-                        .into_iter()
-                        .filter_map(|ip| normalize_cidr(&ip))
-                        .collect();
-                    if exact_domains.is_empty() && suffix_domains.is_empty() && ip_cidrs.is_empty() {
-                        continue;
-                    }
-                    let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("direct");
-                    let mut rule = if action == "block" {
-                        json!({
-                            "inbound": [&in_tag],
-                            "action": "reject",
-                        })
-                    } else {
-                        json!({
-                            "inbound": [&in_tag],
-                            "action": "route",
-                            "outbound": "direct",
-                        })
-                    };
-                    if !exact_domains.is_empty() {
-                        rule["domain"] = json!(exact_domains);
-                    }
-                    if !suffix_domains.is_empty() {
-                        rule["domain_suffix"] = json!(suffix_domains);
-                    }
-                    if !ip_cidrs.is_empty() {
-                        rule["ip_cidr"] = json!(ip_cidrs);
-                    }
-                    route_rules.push(rule);
+                    // geosite:/regexp: are rejected in expand_matchers
+                    // for sing-box, so nothing else can appear here.
                 }
+                let mut route_rule = match rule.action.as_str() {
+                    "block" => json!({
+                        "inbound": [&in_tag],
+                        "action": "reject",
+                    }),
+                    "proxy" => json!({
+                        "inbound": [&in_tag],
+                        "action": "route",
+                        "outbound": chain_tags
+                            .get(&rule.outbound_id)
+                            .map(|t| t.as_str())
+                            .unwrap_or("direct"),
+                    }),
+                    _ => json!({
+                        "inbound": [&in_tag],
+                        "action": "route",
+                        "outbound": "direct",
+                    }),
+                };
+                if !exact_domains.is_empty() {
+                    route_rule["domain"] = json!(exact_domains);
+                }
+                if !suffix_domains.is_empty() {
+                    route_rule["domain_suffix"] = json!(suffix_domains);
+                }
+                if !keyword_domains.is_empty() {
+                    route_rule["domain_keyword"] = json!(keyword_domains);
+                }
+                if !matchers.ips.is_empty() {
+                    route_rule["ip_cidr"] = json!(matchers.ips);
+                }
+                route_rules.push(route_rule);
             }
 
+            // Unmatched traffic: default_block wins over a default
+            // chain outbound; otherwise chain, else route final direct.
             if ib.default_block {
                 route_rules.push(json!({
                     "inbound": [&in_tag],
                     "action": "reject",
                 }));
+            } else if ib.outbound_id > 0 {
+                if let Some(tag) = chain_tags.get(&ib.outbound_id) {
+                    route_rules.push(json!({
+                        "inbound": [&in_tag],
+                        "action": "route",
+                        "outbound": tag,
+                    }));
+                }
             }
 
             // ShadowTLS: public shadowtls inbound detours to the
@@ -1467,12 +2674,12 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
         })
         .collect();
 
+    let mut sb_outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
+    sb_outbounds.extend(chain_outbounds);
     let mut cfg = json!({
         "log": { "level": "warn" },
         "inbounds": sb_inbounds,
-        "outbounds": [
-            { "type": "direct", "tag": "direct" }
-        ]
+        "outbounds": sb_outbounds
     });
     if !route_rules.is_empty() {
         cfg["route"] = json!({
@@ -1481,17 +2688,20 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
         });
     }
 
-    (
+    Ok((
         vec![KernelFile {
             name: "config.json".into(),
             content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
         }],
         vec!["run".into(), "-c".into(), "config.json".into()],
         vec![],
-    )
+    ))
 }
 
-fn render_snell(inbounds: &[&InboundRow]) -> (Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>) {
+fn render_snell(
+    inbounds: &[&InboundRow],
+) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+    reject_split_on_unsupported("snell", inbounds)?;
     let mut files = Vec::new();
     let mut processes = Vec::new();
     for ib in inbounds {
@@ -1536,10 +2746,14 @@ fn render_snell(inbounds: &[&InboundRow]) -> (Vec<KernelFile>, Vec<String>, Vec<
             env: HashMap::new(),
         });
     }
-    (files, vec![], processes)
+    Ok((files, vec![], processes))
 }
 
-fn render_mieru(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>) -> (Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>) {
+fn render_mieru(
+    inbounds: &[&InboundRow],
+    clients: &HashMap<i64, Vec<ClientCred>>,
+) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+    reject_split_on_unsupported("mieru", inbounds)?;
     let bindings: Vec<Value> = inbounds
         .iter()
         .map(|ib| {
@@ -1572,7 +2786,7 @@ fn render_mieru(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>
     let mut env = HashMap::new();
     env.insert("MITA_CONFIG_JSON_FILE".into(), "config.json".into());
     env.insert("MITA_LOG_NO_TIMESTAMP".into(), "1".into());
-    (
+    Ok((
         vec![KernelFile {
             name: "config.json".into(),
             content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
@@ -1584,7 +2798,7 @@ fn render_mieru(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>
             args: vec!["run".into()],
             env,
         }],
-    )
+    ))
 }
 
 pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
@@ -1621,6 +2835,17 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
         }
         build_kernel_apply_request(&conn, kernel_id)?
     };
+    // Panel-relay mirror URLs get a short-lived signature so the agent
+    // can download without an admin session; the endpoint rejects
+    // unsigned non-admin requests.
+    let mut req = req;
+    if let Some(download) = req.download.as_mut() {
+        download.url = crate::routes::config::sign_github_proxy_url(
+            &download.url,
+            &state.jwt_secret,
+            Utc::now().timestamp(),
+        );
+    }
     let hash = req.hash.clone();
     let payload = serde_json::to_value(&req)?;
     let resp = state
@@ -1975,7 +3200,7 @@ mod tests {
             "alpn": ["h2"]
         });
 
-        let (files, _, _) = render_singbox(&[&ib1, &ib2], &HashMap::new());
+        let (files, _, _) = render_singbox(&[&ib1, &ib2], &HashMap::new(), &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert_eq!(cfg["inbounds"][0]["transport"]["type"], "ws");
         assert_eq!(cfg["inbounds"][0]["transport"]["headers"]["Host"], "cdn.example.com");
@@ -1984,15 +3209,16 @@ mod tests {
         assert_eq!(cfg["inbounds"][1]["transport"]["service_name"], "grpc-svc");
         assert_eq!(cfg["inbounds"][1]["tls"]["certificate_path"], "/etc/ssl/cert.pem");
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0]["action"], "resolve");
-        assert_eq!(rules[0]["strategy"], "prefer_ipv4");
-        assert_eq!(rules[1]["action"], "reject");
-        assert_eq!(rules[1]["domain"][0], "exact.example.com");
-        assert_eq!(rules[1]["domain_suffix"][0], "ads.example.com");
-        assert_eq!(rules[1]["ip_cidr"][0], "1.1.1.1/32");
-        assert_eq!(rules[2]["action"], "route");
-        assert_eq!(rules[2]["outbound"], "direct");
-        assert_eq!(rules[3]["action"], "reject");
+        assert_eq!(rules[0]["action"], "sniff");
+        assert_eq!(rules[1]["action"], "resolve");
+        assert_eq!(rules[1]["strategy"], "prefer_ipv4");
+        assert_eq!(rules[2]["action"], "reject");
+        assert_eq!(rules[2]["domain"][0], "exact.example.com");
+        assert_eq!(rules[2]["domain_suffix"][0], "ads.example.com");
+        assert_eq!(rules[2]["ip_cidr"][0], "1.1.1.1/32");
+        assert_eq!(rules[3]["action"], "route");
+        assert_eq!(rules[3]["outbound"], "direct");
+        assert_eq!(rules[4]["action"], "reject");
         assert_eq!(cfg["route"]["final"], "direct");
     }
 
@@ -2024,7 +3250,7 @@ mod tests {
             "keyFile": "/etc/ssl/key.pem"
         });
 
-        let (files, _, _) = render_xray(&[&ib1, &ib2], &HashMap::new());
+        let (files, _, _) = render_xray(&[&ib1, &ib2], &HashMap::new(), &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert_eq!(cfg["inbounds"][0]["streamSettings"]["xhttpSettings"]["mode"], "packet-up");
         assert_eq!(cfg["inbounds"][0]["streamSettings"]["realitySettings"]["xver"], 1);
@@ -2045,7 +3271,7 @@ mod tests {
             ClientCred { subscription_id: 0, uuid: "admin-uuid".into(), password: "admin-pw".into() },
             ClientCred { subscription_id: 42, uuid: "sub-uuid".into(), password: "sub-pw".into() },
         ]);
-        let (files, _, _) = render_xray(&[&ib], &clients);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         let rendered = cfg["inbounds"][0]["settings"]["clients"].as_array().unwrap();
         assert_eq!(rendered.len(), 2);
@@ -2062,7 +3288,7 @@ mod tests {
         clients.insert(9, vec![
             ClientCred { subscription_id: 3, uuid: "u".into(), password: "sub-pw".into() },
         ]);
-        let (files, _, _) = render_singbox(&[&ib], &clients);
+        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         let user_psk = cfg["inbounds"][0]["users"][0]["password"].as_str().unwrap();
         assert_eq!(user_psk, derive_ss2022_user_psk(9, "sub-pw", 16));
@@ -2134,5 +3360,304 @@ mod tests {
         assert!(ensure_inbound_credentials("tuic", &mut tuic_settings, &mut tuic_sec, None));
         assert!(!tuic_settings["uuid"].as_str().unwrap_or("").is_empty());
         assert!(!tuic_settings["password"].as_str().unwrap_or("").is_empty());
+    }
+
+    fn admin_cred() -> ClientCred {
+        ClientCred {
+            subscription_id: 0,
+            uuid: "admin-uuid".into(),
+            password: "admin-pw".into(),
+        }
+    }
+
+    fn empty_chain() -> ChainCtx {
+        ChainCtx::from_targets(vec![], admin_cred())
+    }
+
+    fn sample_target(id: i64, protocol: &str, node_id: i64) -> ChainTarget {
+        ChainTarget {
+            id,
+            node_id,
+            name: format!("target-{id}"),
+            protocol: protocol.into(),
+            listen: "::".into(),
+            port: 20000 + id,
+            mux_port: 0,
+            transport: json!({ "type": "tcp" }),
+            security: json!({ "type": "none" }),
+            settings: json!({}),
+            extra: json!({}),
+            enabled: true,
+            kernel_enabled: true,
+            source_id: 0,
+            share_host: String::new(),
+            share_port: 0,
+            server_ip: "203.0.113.7".into(),
+            server_ip_v4: String::new(),
+            outbound_id: 0,
+            split_rules: json!([]),
+            default_block: false,
+            accept_proxy_protocol: false,
+        }
+    }
+
+    fn expect_err<T>(r: Result<T>) -> String {
+        match r {
+            Ok(_) => panic!("expected Err"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn xray_chain_outbound_and_routing() {
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 2;
+        ib.split_rules = json!([
+            { "categories": ["ai"], "action": "proxy", "outboundId": 3 },
+            { "domains": ["ads.example.com"], "action": "block" },
+            { "categories": ["cn"], "action": "direct" }
+        ]);
+        // Same-node VLESS+Reality target: dialed via loopback with the
+        // admin client credential.
+        let mut t2 = sample_target(2, "vless", 1);
+        t2.port = 2443;
+        t2.settings = json!({ "flow": "xtls-rprx-vision" });
+        t2.security = json!({
+            "type": "reality", "sni": "www.microsoft.com",
+            "realityPublicKey": "pubkey", "realityShortIds": ["ab"]
+        });
+        // Cross-node Trojan+WS+TLS target: share_host/share_port口径.
+        let mut t3 = sample_target(3, "trojan", 2);
+        t3.port = 443;
+        t3.share_host = "jp.example.com".into();
+        t3.share_port = 8443;
+        t3.transport = json!({ "type": "ws", "path": "/tj", "host": "cdn.example.com" });
+        t3.security = json!({ "type": "tls", "sni": "jp.example.com" });
+        let chain = ChainCtx::from_targets(vec![t2, t3], admin_cred());
+
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let chain2 = outbounds.iter().find(|o| o["tag"] == "chain-2").unwrap();
+        assert_eq!(chain2["protocol"], "vless");
+        assert_eq!(chain2["settings"]["vnext"][0]["address"], "127.0.0.1");
+        assert_eq!(chain2["settings"]["vnext"][0]["port"], 2443);
+        assert_eq!(chain2["settings"]["vnext"][0]["users"][0]["id"], "admin-uuid");
+        assert_eq!(chain2["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision");
+        assert_eq!(chain2["streamSettings"]["realitySettings"]["publicKey"], "pubkey");
+        assert_eq!(chain2["streamSettings"]["realitySettings"]["shortId"], "ab");
+        assert_eq!(chain2["streamSettings"]["realitySettings"]["serverName"], "www.microsoft.com");
+        let chain3 = outbounds.iter().find(|o| o["tag"] == "chain-3").unwrap();
+        assert_eq!(chain3["protocol"], "trojan");
+        assert_eq!(chain3["settings"]["servers"][0]["address"], "jp.example.com");
+        assert_eq!(chain3["settings"]["servers"][0]["port"], 8443);
+        assert_eq!(chain3["settings"]["servers"][0]["password"], "admin-pw");
+        assert_eq!(chain3["streamSettings"]["wsSettings"]["path"], "/tj");
+        assert_eq!(chain3["streamSettings"]["wsSettings"]["host"], "cdn.example.com");
+        assert_eq!(chain3["streamSettings"]["tlsSettings"]["serverName"], "jp.example.com");
+
+        assert_eq!(cfg["inbounds"][0]["sniffing"]["enabled"], true);
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[0]["outboundTag"], "chain-3");
+        assert!(rules[0]["domain"].as_array().unwrap().iter().any(|d| d == "domain:openai.com"));
+        assert_eq!(rules[1]["outboundTag"], "block");
+        assert_eq!(rules[2]["outboundTag"], "direct");
+        assert!(rules[2]["ip"].as_array().unwrap().iter().any(|d| d == "geoip:cn"));
+        assert!(rules[2]["domain"].as_array().unwrap().iter().any(|d| d == "domain:baidu.com"));
+        // Unmatched traffic goes to the default chain outbound.
+        assert_eq!(rules[3]["outboundTag"], "chain-2");
+        assert!(rules[3].get("domain").is_none() && rules[3].get("ip").is_none());
+    }
+
+    #[test]
+    fn singbox_chain_outbound_and_routing() {
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 2;
+        ib.split_rules = json!([
+            { "categories": ["private"], "action": "direct" },
+            { "domains": ["example.org"], "action": "proxy", "outboundId": 3 }
+        ]);
+        // Cross-node Hysteria2 default target via server_ip.
+        let mut t2 = sample_target(2, "hysteria2", 2);
+        t2.server_ip = "198.51.100.9".into();
+        t2.port = 36712;
+        t2.settings = json!({ "obfsPassword": "obfs-pw" });
+        t2.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        // Same-node SS2022+ShadowTLS behind the SNI mux: dialed on the
+        // loopback mux port, detouring through a shadowtls outbound.
+        let mut t3 = sample_target(3, "shadowsocks", 1);
+        t3.port = 18388;
+        t3.mux_port = 28388;
+        t3.settings = json!({ "method": "2022-blake3-aes-128-gcm", "password": "server-psk" });
+        t3.security = json!({
+            "type": "shadowtls", "sni": "www.microsoft.com",
+            "shadowTlsPassword": "st-pw"
+        });
+        let chain = ChainCtx::from_targets(vec![t2, t3], admin_cred());
+
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let chain2 = outbounds.iter().find(|o| o["tag"] == "chain-2").unwrap();
+        assert_eq!(chain2["type"], "hysteria2");
+        assert_eq!(chain2["server"], "198.51.100.9");
+        assert_eq!(chain2["server_port"], 36712);
+        assert_eq!(chain2["password"], "admin-pw");
+        assert_eq!(chain2["obfs"]["password"], "obfs-pw");
+        assert_eq!(chain2["tls"]["server_name"], "hy.example.com");
+        assert_eq!(chain2["tls"]["alpn"][0], "h3");
+        let chain3 = outbounds.iter().find(|o| o["tag"] == "chain-3").unwrap();
+        assert_eq!(chain3["type"], "shadowsocks");
+        assert_eq!(chain3["server"], "127.0.0.1");
+        assert_eq!(chain3["server_port"], 28388);
+        assert_eq!(
+            chain3["password"],
+            json!(format!("server-psk:{}", derive_ss2022_user_psk(3, "admin-pw", 16)))
+        );
+        assert_eq!(chain3["detour"], "chain-3-st");
+        let st = outbounds.iter().find(|o| o["tag"] == "chain-3-st").unwrap();
+        assert_eq!(st["type"], "shadowtls");
+        assert_eq!(st["password"], "st-pw");
+        assert_eq!(st["tls"]["server_name"], "www.microsoft.com");
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["action"], "sniff");
+        assert_eq!(rules[1]["outbound"], "direct");
+        assert!(rules[1]["ip_cidr"].as_array().unwrap().iter().any(|d| d == "192.168.0.0/16"));
+        assert!(rules[1]["domain_suffix"].as_array().unwrap().iter().any(|d| d == "lan"));
+        assert_eq!(rules[2]["outbound"], "chain-3");
+        assert_eq!(rules[2]["domain_suffix"][0], "example.org");
+        assert_eq!(rules[3]["outbound"], "chain-2");
+        assert_eq!(cfg["route"]["final"], "direct");
+    }
+
+    #[test]
+    fn singbox_chain_tuic_anytls_naive() {
+        for proto in ["tuic", "anytls", "naive"] {
+            let mut ib = sample_inbound(1, "vless");
+            ib.outbound_id = 2;
+            let mut t = sample_target(2, proto, 2);
+            t.security = json!({ "type": "tls", "sni": "t.example.com" });
+            let chain = ChainCtx::from_targets(vec![t], admin_cred());
+            let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &chain).unwrap();
+            let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+            let ob = cfg["outbounds"].as_array().unwrap()
+                .iter().find(|o| o["tag"] == "chain-2").unwrap().clone();
+            assert_eq!(ob["type"], proto);
+            assert_eq!(ob["server"], "203.0.113.7");
+            assert_eq!(ob["password"], "admin-pw");
+            assert_eq!(ob["tls"]["server_name"], "t.example.com");
+            if proto == "tuic" {
+                assert_eq!(ob["uuid"], "admin-uuid");
+            }
+            if proto == "naive" {
+                assert_eq!(ob["username"], "admin");
+            }
+        }
+    }
+
+    #[test]
+    fn chain_target_errors_are_explicit() {
+        // Missing target.
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 99;
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &empty_chain()));
+        assert!(e.contains("不存在"), "{e}");
+
+        // Disabled target.
+        let mut t = sample_target(2, "vless", 1);
+        t.enabled = false;
+        ib.outbound_id = 2;
+        let chain = ChainCtx::from_targets(vec![t], admin_cred());
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("已禁用"), "{e}");
+
+        // Self reference.
+        ib.outbound_id = 1;
+        let chain = ChainCtx::from_targets(vec![sample_target(1, "vless", 1)], admin_cred());
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("自引用"), "{e}");
+
+        // Cycle A -> B -> A.
+        ib.outbound_id = 2;
+        let mut tb = sample_target(2, "vless", 1);
+        tb.outbound_id = 1;
+        let chain = ChainCtx::from_targets(vec![tb], admin_cred());
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("成环"), "{e}");
+
+        // Cycle B -> C -> B not involving the source.
+        let mut tb = sample_target(2, "vless", 1);
+        tb.outbound_id = 3;
+        let mut tc = sample_target(3, "vless", 1);
+        tc.outbound_id = 2;
+        let chain = ChainCtx::from_targets(vec![tb, tc], admin_cred());
+        let e = expect_err(render_singbox(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("成环"), "{e}");
+
+        // Unsupported target protocols per source kernel.
+        let chain = ChainCtx::from_targets(vec![sample_target(2, "snell", 1)], admin_cred());
+        let e = expect_err(render_singbox(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("不支持作为"), "{e}");
+        let mut th = sample_target(2, "hysteria2", 1);
+        th.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        let chain = ChainCtx::from_targets(vec![th], admin_cred());
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("不支持作为"), "{e}");
+
+        // Proxy rule without a target, unknown category, noncn, and
+        // sing-box geoip categories are errors, not silent direct.
+        let mut ib2 = sample_inbound(1, "vless");
+        ib2.split_rules = json!([{ "domains": ["a.com"], "action": "proxy" }]);
+        let e = expect_err(render_xray(&[&ib2], &HashMap::new(), &empty_chain()));
+        assert!(e.contains("outboundId"), "{e}");
+        ib2.split_rules = json!([{ "categories": ["nope"], "action": "direct" }]);
+        let e = expect_err(render_xray(&[&ib2], &HashMap::new(), &empty_chain()));
+        assert!(e.contains("未知分类"), "{e}");
+        ib2.split_rules = json!([{ "categories": ["noncn"], "action": "direct" }]);
+        let e = expect_err(render_xray(&[&ib2], &HashMap::new(), &empty_chain()));
+        assert!(e.contains("默认出站"), "{e}");
+        ib2.split_rules = json!([{ "categories": ["cn"], "action": "direct" }]);
+        let e = expect_err(render_singbox(&[&ib2], &HashMap::new(), &empty_chain()));
+        assert!(e.contains("geoip:cn"), "{e}");
+    }
+
+    #[test]
+    fn snell_mieru_split_config_rejected() {
+        let mut ib = sample_inbound(1, "snell");
+        ib.outbound_id = 2;
+        let e = expect_err(render_snell(&[&ib]));
+        assert!(e.contains("不支持入站分流"), "{e}");
+        ib.outbound_id = 0;
+        ib.split_rules = json!([{ "domains": ["a.com"], "action": "proxy", "outboundId": 2 }]);
+        assert!(render_snell(&[&ib]).is_err());
+        ib.split_rules = json!([]);
+        assert!(render_snell(&[&ib]).is_ok());
+
+        let mut ib = sample_inbound(1, "mieru");
+        ib.split_rules = json!([{ "categories": ["ads"], "action": "block" }]);
+        let e = expect_err(render_mieru(&[&ib], &HashMap::new()));
+        assert!(e.contains("不支持入站分流"), "{e}");
+        ib.split_rules = json!([]);
+        ib.default_block = true;
+        assert!(render_mieru(&[&ib], &HashMap::new()).is_err());
+        ib.default_block = false;
+        assert!(render_mieru(&[&ib], &HashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn split_categories_json_shape() {
+        let cats = split_categories_json();
+        let arr = cats.as_array().unwrap();
+        assert!(!arr.is_empty());
+        for c in arr {
+            assert!(!c["key"].as_str().unwrap_or("").is_empty());
+            assert!(!c["label"].as_str().unwrap_or("").is_empty());
+            assert!(!c["group"].as_str().unwrap_or("").is_empty());
+        }
+        let keys: Vec<&str> = arr.iter().map(|c| c["key"].as_str().unwrap()).collect();
+        assert!(keys.contains(&"ai") && keys.contains(&"cn") && keys.contains(&"private"));
+        assert!(!keys.contains(&"noncn"));
     }
 }

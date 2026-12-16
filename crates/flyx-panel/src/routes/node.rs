@@ -6,6 +6,7 @@ use crate::routes::helpers::{
     i64_field, i64_vec_field, ok, ok_empty, opt_str_field, random_token_hex, str_field,
     traffic_range_since_sec, ApiResult,
 };
+use crate::routes::monitor::configured_latency_targets;
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Extension, Query, State},
@@ -19,6 +20,63 @@ use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::time::Duration;
+
+
+/// Rebuild the {ok, checkedAt, points} latency snapshot from the
+/// latest persisted sample per configured test point.
+fn latency_snapshot_from_history(state: &AppState, node_id: i64) -> Option<Value> {
+    let targets = configured_latency_targets(state, node_id)?;
+    if targets.is_empty() {
+        return None;
+    }
+    let conn = state.db.get().ok()?;
+    let mut points = Vec::new();
+    let mut checked_at = 0i64;
+    for t in &targets {
+        let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let pinned = t.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+        let row: Option<(f64, f64, bool, i64)> = conn
+            .query_row(
+                "SELECT latency_ms, loss_pct, ok, checked_at
+                 FROM node_latency_history
+                 WHERE node_id = ?1 AND point_name = ?2
+                 ORDER BY checked_at DESC LIMIT 1",
+                params![node_id, name],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, i32>(2)? != 0,
+                        r.get(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((lat, loss, ok_flag, ts)) = row {
+            checked_at = checked_at.max(ts);
+            points.push(json!({
+                "name": name,
+                "ok": ok_flag,
+                "latencyMs": lat,
+                "lossPct": loss,
+                "pinned": pinned,
+            }));
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "ok": points.iter().any(|p| p["ok"].as_bool().unwrap_or(false)),
+        "checkedAt": checked_at,
+        "points": points,
+    }))
+}
 
 pub async fn node_list(State(state): State<AppState>) -> ApiResult {
     let mut items: Vec<Value> = {
@@ -97,10 +155,17 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
     for item in &mut items {
         let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
         let online = online_ids.contains(&id);
+        // Cache miss (e.g. panel restart): rebuild the snapshot from
+        // persisted node_latency_history instead of showing nothing
+        // until the next probe round.
+        let latency = latency_cache
+            .get(&id)
+            .cloned()
+            .or_else(|| latency_snapshot_from_history(&state, id));
         if let Some(obj) = item.as_object_mut() {
             obj.insert("status".into(), json!(if online { 1 } else { 0 }));
-            if let Some(lat) = latency_cache.get(&id) {
-                obj.insert("latency".into(), lat.clone());
+            if let Some(lat) = latency {
+                obj.insert("latency".into(), lat);
             }
         }
     }

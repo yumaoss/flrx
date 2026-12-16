@@ -1,11 +1,13 @@
 use crate::db::{get_config_value, record_audit, set_config_value};
 use crate::middleware::AuthUser;
-use crate::routes::helpers::{err_code, err_msg, i64_field, ok, ok_empty, str_field, ApiResult};
+use crate::routes::helpers::{
+    err_code, err_msg, fetch_public_http_bytes, i64_field, ok, ok_empty, str_field, ApiResult,
+};
 use crate::routes::node::is_valid_node_secret;
 use crate::state::AppState;
 use axum::{
-    extract::State,
-    http::{header, HeaderMap, StatusCode},
+    extract::{Path, State},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::IntoResponse,
     Extension, Json,
 };
@@ -29,6 +31,9 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
     "cloudflare_site_key",
     "hide_footer_brand",
     "status_page_enabled",
+    // Display preference the settings copy promises applies to every
+    // user; ordinary users read it through config/get.
+    "forward_compact_mode",
 ];
 
 
@@ -501,6 +506,194 @@ pub async fn system_check_updates(State(state): State<AppState>) -> ApiResult {
     }))
 }
 
+
+// ---------------------------------------------------------------------------
+// GitHub download proxy (面板中转 preset: {panel}/api/v1/open_api/gh)
+//
+// Kernel downloads are rewritten to `{mirror}/{original github url}`.
+// When the mirror is this panel, agents cannot present an admin JWT, so
+// the panel signs the download URL it hands to the agent with a
+// short-lived token (see sign_github_proxy_url). Direct use requires an
+// admin session. Either way the proxy only serves allow-listed GitHub
+// hosts, only while `github_proxy_enabled` is on, and caps the body.
+// ---------------------------------------------------------------------------
+
+const GITHUB_PROXY_MAX_BYTES: usize = 256 * 1024 * 1024;
+const GITHUB_PROXY_TOKEN_TTL_SECS: i64 = 3600;
+
+fn github_proxy_signature(secret: &str, exp: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("flyx-gh-proxy-v1:{exp}:{secret}").as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Insert a signed, expiring token into a panel-mirror download URL of
+/// the form `{origin}/api/v1/open_api/gh/https://github.com/...`.
+/// Non-panel mirrors are returned unchanged.
+pub(crate) fn sign_github_proxy_url(url: &str, secret: &str, now_secs: i64) -> String {
+    let Some(idx) = url.find("/api/v1/open_api/gh/") else {
+        return url.to_string();
+    };
+    let exp = now_secs + GITHUB_PROXY_TOKEN_TTL_SECS;
+    let sig = github_proxy_signature(secret, exp);
+    format!(
+        "{}/api/v1/open_api/gh/t/{exp}.{sig}/{}",
+        &url[..idx],
+        &url[idx + "/api/v1/open_api/gh/".len()..]
+    )
+}
+
+fn github_proxy_token_valid(secret: &str, token: &str, now_secs: i64) -> bool {
+    let Some((exp_raw, sig)) = token.split_once('.') else {
+        return false;
+    };
+    let Ok(exp) = exp_raw.parse::<i64>() else {
+        return false;
+    };
+    if exp < now_secs || exp > now_secs + GITHUB_PROXY_TOKEN_TTL_SECS + 300 {
+        return false;
+    }
+    let expected = github_proxy_signature(secret, exp);
+    // Constant-time compare over equal-length hex strings.
+    sig.len() == expected.len()
+        && sig
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// Normalize the wildcard tail into an upstream GitHub URL, accepting
+/// `https://github.com/...`, the slash-collapsed `https:/github.com/...`
+/// some proxies produce, and bare `github.com/...`. Only allow-listed
+/// GitHub hosts over https pass.
+fn github_proxy_upstream_url(tail: &str, query: Option<&str>) -> Option<String> {
+    let tail = tail.trim_start_matches('/');
+    let candidate = if let Some(rest) = tail.strip_prefix("https://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = tail.strip_prefix("https:/") {
+        format!("https://{rest}")
+    } else {
+        format!("https://{tail}")
+    };
+    let url = reqwest::Url::parse(&candidate).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    match url.host_str() {
+        Some(
+            "github.com"
+            | "api.github.com"
+            | "raw.githubusercontent.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "codeload.github.com",
+        ) => {}
+        _ => return None,
+    }
+    let mut out = url.to_string();
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        out.push('?');
+        out.push_str(q);
+    }
+    Some(out)
+}
+
+fn github_proxy_admin_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    let header_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().strip_prefix("Bearer ").unwrap_or(s.trim()).to_string())
+        .unwrap_or_default();
+    let token = if header_token.is_empty() {
+        crate::middleware::extract_cookie_token(headers).unwrap_or_default()
+    } else {
+        header_token
+    };
+    if token.is_empty() {
+        return false;
+    }
+    let Some(claims) = flyx_common::crypto::validate_token(&token, &state.jwt_secret) else {
+        return false;
+    };
+    if claims.role_id != 0 {
+        return false;
+    }
+    let Ok(user_id) = claims.sub.parse::<i64>() else {
+        return false;
+    };
+    crate::middleware::check_user_auth_state(state, user_id, &claims).is_some()
+}
+
+pub async fn github_proxy(
+    State(state): State<AppState>,
+    Path(tail): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let enabled = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| get_config_value(&conn, "github_proxy_enabled"))
+        .is_some_and(|v| config_truthy(&v));
+    if !enabled {
+        return (StatusCode::FORBIDDEN, "GitHub 加速未开启").into_response();
+    }
+    // Optional signed-token segment issued to agents by the panel.
+    let (tail, signed_ok) = match tail.strip_prefix("t/") {
+        Some(rest) => match rest.split_once('/') {
+            Some((token, upstream)) => (
+                upstream.to_string(),
+                github_proxy_token_valid(
+                    &state.jwt_secret,
+                    token,
+                    Utc::now().timestamp(),
+                ),
+            ),
+            None => (tail.clone(), false),
+        },
+        None => (tail.clone(), false),
+    };
+    if !signed_ok && !github_proxy_admin_authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "需要管理员登录或有效的面板签名").into_response();
+    }
+    let Some(upstream) = github_proxy_upstream_url(&tail, uri.query()) else {
+        return (StatusCode::BAD_REQUEST, "仅代理 GitHub 域名").into_response();
+    };
+    match fetch_public_http_bytes(&upstream, Some("flyx-panel"), GITHUB_PROXY_MAX_BYTES).await {
+        Ok((body, upstream_headers)) => {
+            let mut resp_headers = HeaderMap::new();
+            if let Some(ct) = upstream_headers.get(header::CONTENT_TYPE) {
+                resp_headers.insert(header::CONTENT_TYPE, ct.clone());
+            }
+            if let Some(cd) = upstream_headers.get(header::CONTENT_DISPOSITION) {
+                resp_headers.insert(header::CONTENT_DISPOSITION, cd.clone());
+            }
+            (StatusCode::OK, resp_headers, body).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("GitHub 代理下载失败: {e}")).into_response(),
+    }
+}
+
+/// Backup type selection. The settings UI offers six legacy types;
+/// selecting all six (or sending no types) is a full backup and also
+/// carries subscriptions / remote sources / node groups / templates,
+/// which have no dedicated checkbox yet. Explicit new type names are
+/// honoured for API callers.
+fn backup_type_selected(types: &[String], name: &str) -> bool {
+    const LEGACY: [&str; 6] = ["users", "nodes", "tunnels", "forwards", "configs", "inbounds"];
+    if types.is_empty() || types.iter().any(|t| t == name) {
+        return true;
+    }
+    let full_legacy = LEGACY.iter().all(|t| types.iter().any(|x| x == t));
+    full_legacy
+        && matches!(
+            name,
+            "subscriptions" | "remoteSources" | "nodeGroups" | "subscriptionTemplates"
+        )
+}
+
 pub async fn backup_export(
     State(state): State<AppState>,
     auth: Option<Extension<AuthUser>>,
@@ -515,8 +708,7 @@ pub async fn backup_export(
                 .collect()
         })
         .unwrap_or_default();
-    let export_all = types.is_empty();
-    let has = |name: &str| export_all || types.iter().any(|t| t == name);
+    let has = |name: &str| backup_type_selected(&types, name);
 
     let Ok(conn) = state.db.get() else {
         return (
@@ -682,7 +874,7 @@ pub async fn backup_export(
         }));
     }
 
-    if has("nodes") || has("kernels") || has("nodeKernels") {
+    if has("nodes") || has("inbounds") || has("kernels") || has("nodeKernels") {
         payload.insert("nodeKernels".into(), dump_table(&conn, "SELECT id, node_id, kernel_type, version, enabled, created_time, updated_time FROM node_kernel", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
@@ -696,8 +888,8 @@ pub async fn backup_export(
         }));
     }
 
-    if has("nodes") || has("kernels") || has("nodeInbounds") {
-        payload.insert("nodeInbounds".into(), dump_table(&conn, "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags FROM node_inbound", |r| {
+    if has("nodes") || has("inbounds") || has("kernels") || has("nodeInbounds") {
+        payload.insert("nodeInbounds".into(), dump_table(&conn, "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name FROM node_inbound", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "kernelId": r.get::<_, i64>(1)?,
@@ -730,6 +922,105 @@ pub async fn backup_export(
                 "rateDownMbps": r.get::<_, i64>(28)?,
                 "outboundIpStrategy": r.get::<_, String>(29)?,
                 "tags": r.get::<_, String>(30)?,
+                "sourceId": r.get::<_, i64>(31)?,
+                "sourceOrder": r.get::<_, i64>(32)?,
+                "importedName": r.get::<_, String>(33)?,
+            }))
+        }));
+    }
+
+
+    if has("remoteSources") {
+        payload.insert("remoteSources".into(), dump_table(&conn, "SELECT id, name, url, interval_hours, relay_only, kind, role, enabled, last_fetch, last_error, node_count, userinfo, user_agent, created_time, updated_time FROM remote_source", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "url": r.get::<_, String>(2)?,
+                "intervalHours": r.get::<_, i64>(3)?,
+                "relayOnly": r.get::<_, i32>(4)?,
+                "kind": r.get::<_, String>(5)?,
+                "role": r.get::<_, String>(6)?,
+                "enabled": r.get::<_, i32>(7)?,
+                "lastFetch": r.get::<_, i64>(8)?,
+                "lastError": r.get::<_, String>(9)?,
+                "nodeCount": r.get::<_, i32>(10)?,
+                "userinfo": r.get::<_, String>(11)?,
+                "userAgent": r.get::<_, String>(12)?,
+                "createdTime": r.get::<_, i64>(13)?,
+                "updatedTime": r.get::<_, i64>(14)?,
+            }))
+        }));
+    }
+
+    if has("nodeGroups") {
+        payload.insert("nodeGroups".into(), dump_table(&conn, "SELECT id, name, source_all, inbound_ids, source_ids, options, inx, created_time, updated_time FROM node_group", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "sourceAll": r.get::<_, i32>(2)?,
+                "inboundIds": r.get::<_, String>(3)?,
+                "sourceIds": r.get::<_, String>(4)?,
+                "options": r.get::<_, String>(5)?,
+                "inx": r.get::<_, i64>(6)?,
+                "createdTime": r.get::<_, i64>(7)?,
+                "updatedTime": r.get::<_, i64>(8)?,
+            }))
+        }));
+    }
+
+    if has("subscriptionTemplates") {
+        payload.insert("subscriptionTemplates".into(), dump_table(&conn, "SELECT id, name, kind, content, builder_config, source_url, last_fetch, last_error, created_time, updated_time FROM subscription_template", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "content": r.get::<_, String>(3)?,
+                "builderConfig": r.get::<_, String>(4)?,
+                "sourceUrl": r.get::<_, String>(5)?,
+                "lastFetch": r.get::<_, i64>(6)?,
+                "lastError": r.get::<_, String>(7)?,
+                "createdTime": r.get::<_, i64>(8)?,
+                "updatedTime": r.get::<_, i64>(9)?,
+            }))
+        }));
+    }
+
+    if has("subscriptions") {
+        payload.insert("subscriptions".into(), dump_table(&conn, "SELECT id, name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, upload_bytes, download_bytes, traffic_limit, reset_day, traffic_reset_time, traffic_since, max_online_ips, ip_action, ip_suspend_minutes, ip_suspended_until, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time FROM subscription", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "token": r.get::<_, String>(3)?,
+                "uuid": r.get::<_, String>(4)?,
+                "password": r.get::<_, String>(5)?,
+                "sourceAll": r.get::<_, i32>(6)?,
+                "inboundIds": r.get::<_, String>(7)?,
+                "sourceIds": r.get::<_, String>(8)?,
+                "groupIds": r.get::<_, String>(9)?,
+                "options": r.get::<_, String>(10)?,
+                "expireTime": r.get::<_, i64>(11)?,
+                "enabled": r.get::<_, i32>(12)?,
+                "appliedActive": r.get::<_, i32>(13)?,
+                "uploadBytes": r.get::<_, i64>(14)?,
+                "downloadBytes": r.get::<_, i64>(15)?,
+                "trafficLimit": r.get::<_, i64>(16)?,
+                "resetDay": r.get::<_, i64>(17)?,
+                "trafficResetTime": r.get::<_, i64>(18)?,
+                "trafficSince": r.get::<_, i64>(19)?,
+                "maxOnlineIps": r.get::<_, i64>(20)?,
+                "ipAction": r.get::<_, String>(21)?,
+                "ipSuspendMinutes": r.get::<_, i64>(22)?,
+                "ipSuspendedUntil": r.get::<_, i64>(23)?,
+                "maxPullIps": r.get::<_, i64>(24)?,
+                "remark": r.get::<_, String>(25)?,
+                "pinned": r.get::<_, i32>(26)?,
+                "groupName": r.get::<_, String>(27)?,
+                "tags": r.get::<_, String>(28)?,
+                "userId": r.get::<_, i64>(29)?,
+                "inx": r.get::<_, i64>(30)?,
+                "createdTime": r.get::<_, i64>(31)?,
+                "updatedTime": r.get::<_, i64>(32)?,
             }))
         }));
     }
@@ -763,6 +1054,13 @@ pub async fn backup_export(
     }
     if non_empty("nodeInbounds") {
         sensitive_categories.push("inbound_credentials_and_private_keys");
+    }
+    if non_empty("subscriptions") {
+        sensitive_categories.push("subscription_tokens_and_credentials");
+    }
+    if non_empty("remoteSources") {
+        // Source URLs commonly embed access tokens.
+        sensitive_categories.push("remote_source_urls");
     }
     let contains_secrets = !sensitive_categories.is_empty();
     payload.insert("requestedTypes".into(), json!(types));
@@ -887,8 +1185,7 @@ pub async fn backup_import(
                 .collect()
         })
         .unwrap_or_default();
-    let import_all = types.is_empty();
-    let has = |name: &str| import_all || types.iter().any(|t| t == name);
+    let has = |name: &str| backup_type_selected(&types, name);
 
     let now = Utc::now().timestamp_millis();
     let mut configs_imported = 0i64;
@@ -901,6 +1198,11 @@ pub async fn backup_import(
     let mut user_tunnels_imported = 0i64;
     let mut node_kernels_imported = 0i64;
     let mut node_inbounds_imported = 0i64;
+    let mut admin_users_skipped = 0i64;
+    let mut subscriptions_imported = 0i64;
+    let mut remote_sources_imported = 0i64;
+    let mut node_groups_imported = 0i64;
+    let mut subscription_templates_imported = 0i64;
 
     {
         let Ok(mut conn) = state.db.get() else {
@@ -954,7 +1256,22 @@ pub async fn backup_import(
                     let uname = u.get("user").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let pwd = u.get("pwd").and_then(|v| v.as_str()).unwrap_or("");
                     let role_id = u.get("roleId").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-                    if role_id == 0 || uname.is_empty() || pwd.is_empty() {
+                    if role_id == 0 {
+                        // Security stance: admin accounts (and their
+                        // password hashes) are never restored from a
+                        // backup, even with confirmSensitive. Report
+                        // the skip instead of silently dropping it;
+                        // the entry rides skippedSensitive so the UI
+                        // shows it, but confirming will not restore it.
+                        admin_users_skipped += 1;
+                        skipped_sensitive.push(skipped_entry(
+                            "admin_account",
+                            if uname.is_empty() { "(unnamed admin)" } else { uname },
+                            "管理员账号不从备份恢复（安全口径，确认敏感导入也不会恢复其密码）",
+                        ));
+                        continue;
+                    }
+                    if uname.is_empty() || pwd.is_empty() {
                         continue;
                     }
                     let exp_time = u.get("expTime").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1457,7 +1774,7 @@ pub async fn backup_import(
             }
         }
 
-        if has("nodes") || has("kernels") || has("nodeKernels") {
+        if has("nodes") || has("inbounds") || has("kernels") || has("nodeKernels") {
             if let Some(nks) = req.get("nodeKernels").and_then(|v| v.as_array()) {
                 for nk in nks {
                     let id = nk.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1498,7 +1815,7 @@ pub async fn backup_import(
             }
         }
 
-        if has("nodes") || has("kernels") || has("nodeInbounds") {
+        if has("nodes") || has("inbounds") || has("kernels") || has("nodeInbounds") {
             if let Some(nis) = req.get("nodeInbounds").and_then(|v| v.as_array()) {
                 for ni in nis {
                     let id = ni.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1507,7 +1824,15 @@ pub async fn backup_import(
                     let name = ni.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let protocol = ni.get("protocol").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let port = ni.get("port").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if kernel_id <= 0 || node_id <= 0 || name.is_empty() || protocol.is_empty() || !(1..=65535).contains(&port) {
+                    let source_id = ni.get("sourceId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let source_order = ni.get("sourceOrder").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let imported_name = ni.get("importedName").and_then(|v| v.as_str()).unwrap_or("");
+                    // Local inbounds need kernel+node; remote-source
+                    // inbounds legitimately carry kernel_id/node_id 0
+                    // with a source_id.
+                    let local_ok = kernel_id > 0 && node_id > 0;
+                    let remote_ok = kernel_id == 0 && node_id == 0 && source_id > 0;
+                    if !(local_ok || remote_ok) || name.is_empty() || protocol.is_empty() || !(1..=65535).contains(&port) {
                         continue;
                     }
                     let listen = ni.get("listen").and_then(|v| v.as_str()).unwrap_or("::");
@@ -1586,8 +1911,8 @@ pub async fn backup_import(
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO node_inbound (id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
+                            "INSERT INTO node_inbound (id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)
                              ON CONFLICT(id) DO UPDATE SET
                                 kernel_id = excluded.kernel_id,
                                 node_id = excluded.node_id,
@@ -1617,30 +1942,318 @@ pub async fn backup_import(
                                 rate_up_mbps = excluded.rate_up_mbps,
                                 rate_down_mbps = excluded.rate_down_mbps,
                                 outbound_ip_strategy = excluded.outbound_ip_strategy,
-                                tags = excluded.tags",
+                                tags = excluded.tags,
+                                source_id = excluded.source_id,
+                                source_order = excluded.source_order,
+                                imported_name = excluded.imported_name",
                             params![
                                 id, kernel_id, node_id, name, protocol, listen, port, transport,
                                 security, settings, extra, share_address_mode, share_host, share_port,
                                 mux_port, remark, relay_only, accept_pp, relay_wl, wl_extra, enabled,
                                 inx, created_time, now, outbound_id, split_rules, default_block,
-                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags
+                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags,
+                                source_id, source_order, imported_name
                             ],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
+                            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
                             params![
                                 kernel_id, node_id, name, protocol, listen, port, transport,
                                 security, settings, extra, share_address_mode, share_host, share_port,
                                 mux_port, remark, relay_only, accept_pp, relay_wl, wl_extra, enabled,
                                 inx, created_time, now, outbound_id, split_rules, default_block,
-                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags
+                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags,
+                                source_id, source_order, imported_name
                             ],
                         )
                     };
                     if res.is_ok() {
                         node_inbounds_imported += 1;
+                    }
+                }
+            }
+        }
+
+
+        if has("remoteSources") {
+            if let Some(rows) = req.get("remoteSources").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let url = row.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() || !(url.starts_with("https://") || url.starts_with("http://")) {
+                        continue;
+                    }
+                    // Source URLs often embed access tokens: unconfirmed
+                    // import keeps the existing URL, new sources skip.
+                    let effective_url: String = if confirm_sensitive {
+                        url.to_string()
+                    } else {
+                        let existing: Option<String> = if id > 0 {
+                            tx.query_row(
+                                "SELECT url FROM remote_source WHERE id = ?1",
+                                params![id],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        match existing {
+                            Some(old) => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "remote_source_url",
+                                    name,
+                                    "未确认：保留现有远程源 URL",
+                                ));
+                                old
+                            }
+                            None => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "remote_source_url",
+                                    name,
+                                    "未确认：新远程源不以备份 URL 创建，整条跳过",
+                                ));
+                                continue;
+                            }
+                        }
+                    };
+                    let interval_hours = row.get("intervalHours").and_then(|v| v.as_i64()).unwrap_or(6).clamp(1, 720);
+                    let relay_only = row.get("relayOnly").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("subscription");
+                    let role = row.get("role").and_then(|v| v.as_str()).unwrap_or("landing");
+                    let enabled = row.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let user_agent = row.get("userAgent").and_then(|v| v.as_str()).unwrap_or("");
+                    let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO remote_source (id, name, url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, url = excluded.url,
+                                interval_hours = excluded.interval_hours, relay_only = excluded.relay_only,
+                                kind = excluded.kind, role = excluded.role, enabled = excluded.enabled,
+                                user_agent = excluded.user_agent, updated_time = excluded.updated_time",
+                            params![id, name, effective_url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, now],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO remote_source (name, url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            params![name, effective_url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, now],
+                        )
+                    };
+                    if res.is_ok() {
+                        remote_sources_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("nodeGroups") {
+            if let Some(rows) = req.get("nodeGroups").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let source_all = row.get("sourceAll").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let inbound_ids = row.get("inboundIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let source_ids = row.get("sourceIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let options = row.get("options").and_then(|v| v.as_str()).unwrap_or("{}");
+                    let inx = row.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO node_group (id, name, source_all, inbound_ids, source_ids, options, inx, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, source_all = excluded.source_all,
+                                inbound_ids = excluded.inbound_ids, source_ids = excluded.source_ids,
+                                options = excluded.options, inx = excluded.inx, updated_time = excluded.updated_time",
+                            params![id, name, source_all, inbound_ids, source_ids, options, inx, created_time, now],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO node_group (name, source_all, inbound_ids, source_ids, options, inx, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![name, source_all, inbound_ids, source_ids, options, inx, created_time, now],
+                        )
+                    };
+                    if res.is_ok() {
+                        node_groups_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("subscriptionTemplates") {
+            if let Some(rows) = req.get("subscriptionTemplates").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("clash");
+                    let content = row.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let builder_config = row.get("builderConfig").and_then(|v| v.as_str()).unwrap_or("{}");
+                    // Template source URLs can embed tokens too.
+                    let source_url = row.get("sourceUrl").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let effective_source_url: String = if confirm_sensitive || source_url.is_empty() {
+                        source_url.to_string()
+                    } else {
+                        let existing: Option<String> = if id > 0 {
+                            tx.query_row(
+                                "SELECT source_url FROM subscription_template WHERE id = ?1",
+                                params![id],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        match existing {
+                            Some(old) => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "template_source_url",
+                                    name,
+                                    "未确认：保留现有模板来源 URL",
+                                ));
+                                old
+                            }
+                            None => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "template_source_url",
+                                    name,
+                                    "未确认：新模板不带备份来源 URL 导入（内容照常恢复）",
+                                ));
+                                String::new()
+                            }
+                        }
+                    };
+                    let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO subscription_template (id, name, kind, content, builder_config, source_url, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind,
+                                content = excluded.content, builder_config = excluded.builder_config,
+                                source_url = excluded.source_url, updated_time = excluded.updated_time",
+                            params![id, name, kind, content, builder_config, effective_source_url, created_time, now],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO subscription_template (name, kind, content, builder_config, source_url, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![name, kind, content, builder_config, effective_source_url, created_time, now],
+                        )
+                    };
+                    if res.is_ok() {
+                        subscription_templates_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("subscriptions") {
+            if let Some(rows) = req.get("subscriptions").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let token = row.get("token").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let uuid = row.get("uuid").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let password = row.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                    if name.is_empty() || token.is_empty() {
+                        continue;
+                    }
+                    // Token/uuid/password are live credentials: same
+                    // confirmSensitive stance as user password hashes.
+                    let (effective_token, effective_uuid, effective_password): (String, String, String) =
+                        if confirm_sensitive {
+                            (token.to_string(), uuid.to_string(), password.to_string())
+                        } else {
+                            let existing: Option<(String, String, String)> = if id > 0 {
+                                tx.query_row(
+                                    "SELECT token, uuid, password FROM subscription WHERE id = ?1",
+                                    params![id],
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+                            match existing {
+                                Some(old) => {
+                                    skipped_sensitive.push(skipped_entry(
+                                        "subscription_credentials",
+                                        name,
+                                        "未确认：保留现有订阅 token/uuid/password",
+                                    ));
+                                    old
+                                }
+                                None => {
+                                    skipped_sensitive.push(skipped_entry(
+                                        "subscription_credentials",
+                                        name,
+                                        "未确认：新订阅不以备份凭据创建，整条跳过",
+                                    ));
+                                    continue;
+                                }
+                            }
+                        };
+                    let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("clash");
+                    let source_all = row.get("sourceAll").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let inbound_ids = row.get("inboundIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let source_ids = row.get("sourceIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let group_ids = row.get("groupIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let options = row.get("options").and_then(|v| v.as_str()).unwrap_or("{}");
+                    let expire_time = row.get("expireTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let enabled = row.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let traffic_limit = row.get("trafficLimit").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let reset_day = row.get("resetDay").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let max_online_ips = row.get("maxOnlineIps").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ip_action = row.get("ipAction").and_then(|v| v.as_str()).unwrap_or("suspend");
+                    let ip_suspend_minutes = row.get("ipSuspendMinutes").and_then(|v| v.as_i64()).unwrap_or(60);
+                    let max_pull_ips = row.get("maxPullIps").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let remark = row.get("remark").and_then(|v| v.as_str()).unwrap_or("");
+                    let pinned = row.get("pinned").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let group_name = row.get("groupName").and_then(|v| v.as_str()).unwrap_or("");
+                    let tags = row.get("tags").and_then(|v| v.as_str()).unwrap_or("");
+                    let user_id = row.get("userId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let inx = row.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    // applied_active resets to 0 so the reconciler
+                    // re-applies access (and kernel sync) after import.
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO subscription (id, name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind,
+                                token = excluded.token, uuid = excluded.uuid, password = excluded.password,
+                                source_all = excluded.source_all, inbound_ids = excluded.inbound_ids,
+                                source_ids = excluded.source_ids, group_ids = excluded.group_ids,
+                                options = excluded.options, expire_time = excluded.expire_time,
+                                enabled = excluded.enabled, applied_active = 0,
+                                traffic_limit = excluded.traffic_limit, reset_day = excluded.reset_day,
+                                max_online_ips = excluded.max_online_ips, ip_action = excluded.ip_action,
+                                ip_suspend_minutes = excluded.ip_suspend_minutes,
+                                max_pull_ips = excluded.max_pull_ips, remark = excluded.remark,
+                                pinned = excluded.pinned, group_name = excluded.group_name,
+                                tags = excluded.tags, user_id = excluded.user_id, inx = excluded.inx,
+                                updated_time = excluded.updated_time",
+                            params![id, name, kind, effective_token, effective_uuid, effective_password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, now],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO subscription (name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                            params![name, kind, effective_token, effective_uuid, effective_password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, now],
+                        )
+                    };
+                    if res.is_ok() {
+                        subscriptions_imported += 1;
                     }
                 }
             }
@@ -1670,7 +2283,10 @@ pub async fn backup_import(
         "confirmSensitive": confirm_sensitive,
         "skippedSensitive": skipped_sensitive,
         "autoSync": false,
-        "notice": "导入完成，未自动同步 nft/内核；请检查 skippedSensitive 后手动重新下发/同步节点配置",
+        // Imported rules only go live after a manual re-sync (H6);
+        // needsSync lets the UI say so instead of implying success.
+        "needsSync": true,
+        "notice": "导入完成，未自动同步 nft/内核；请检查 skippedSensitive 后手动重新下发/同步节点配置。管理员账号不从备份恢复。",
         "configsImported": configs_imported,
         "usersImported": users_imported,
         "nodesImported": nodes_imported,
@@ -1681,6 +2297,13 @@ pub async fn backup_import(
         "userTunnelsImported": user_tunnels_imported,
         "nodeKernelsImported": node_kernels_imported,
         "nodeInboundsImported": node_inbounds_imported,
+        // Frontend summary key for the 入站配置 type.
+        "inboundsImported": node_inbounds_imported,
+        "adminUsersSkipped": admin_users_skipped,
+        "subscriptionsImported": subscriptions_imported,
+        "remoteSourcesImported": remote_sources_imported,
+        "nodeGroupsImported": node_groups_imported,
+        "subscriptionTemplatesImported": subscription_templates_imported,
     }))
 }
 
@@ -1772,5 +2395,54 @@ mod tests {
         assert!(!version_is_newer("4.0.1", "not-a-version"));
         assert_eq!(current_panel_version("4.0.0-rust"), env!("CARGO_PKG_VERSION"));
         assert_eq!(current_panel_version(" 9.9.9 "), "9.9.9");
+    }
+
+    #[test]
+    fn github_proxy_url_allowlist_and_signing() {
+        assert_eq!(
+            github_proxy_upstream_url("https://github.com/a/b/releases/download/v1/x.zip", None)
+                .as_deref(),
+            Some("https://github.com/a/b/releases/download/v1/x.zip")
+        );
+        assert!(github_proxy_upstream_url("https:/raw.githubusercontent.com/a/b/main/x", None).is_some());
+        assert!(github_proxy_upstream_url("github.com/a/b", Some("x=1")).unwrap().ends_with("?x=1"));
+        assert!(github_proxy_upstream_url("https://evil.example/a", None).is_none());
+        assert!(github_proxy_upstream_url("https://github.com.evil.example/a", None).is_none());
+        assert!(github_proxy_upstream_url("https://user@github.com/a", None).is_none());
+
+        let signed = sign_github_proxy_url(
+            "http://panel.example:6365/api/v1/open_api/gh/https://github.com/a/b/x.zip",
+            "secret",
+            1_000,
+        );
+        let token = signed
+            .split("/gh/t/")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap();
+        assert!(github_proxy_token_valid("secret", token, 1_500));
+        assert!(!github_proxy_token_valid("secret", token, 1_000 + 3601));
+        assert!(!github_proxy_token_valid("other", token, 1_500));
+        // Public mirrors are not panel-signed.
+        assert_eq!(
+            sign_github_proxy_url("https://mirror.example/https://github.com/a", "secret", 1),
+            "https://mirror.example/https://github.com/a"
+        );
+    }
+
+    #[test]
+    fn backup_type_selection_full_legacy_includes_subscriptions() {
+        let legacy: Vec<String> = ["users", "nodes", "tunnels", "forwards", "configs", "inbounds"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(backup_type_selected(&legacy, "inbounds"));
+        assert!(backup_type_selected(&legacy, "subscriptions"));
+        assert!(backup_type_selected(&legacy, "remoteSources"));
+        assert!(backup_type_selected(&legacy, "nodeGroups"));
+        let only_inbounds = vec!["inbounds".to_string()];
+        assert!(backup_type_selected(&only_inbounds, "inbounds"));
+        assert!(!backup_type_selected(&only_inbounds, "subscriptions"));
+        assert!(backup_type_selected(&[], "subscriptions"));
     }
 }

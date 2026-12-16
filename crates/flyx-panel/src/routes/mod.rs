@@ -82,6 +82,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/node/nftables/test", post(node::node_nftables_test))
         .route("/api/v1/node/nftables/reconcile", post(node::node_nftables_reconcile))
         .route("/api/v1/node/nftables/clear", post(node::node_nftables_clear))
+        .route("/api/v1/open_api/gh/{*tail}", get(config::github_proxy))
         .route("/api/v1/open_api/agent/challenge", get(node::agent_challenge))
         .route("/api/v1/open_api/agent/install.sh", get(node::agent_install_script))
         .route("/api/v1/open_api/agent/binary", get(node::agent_binary_download))

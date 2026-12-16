@@ -49,7 +49,7 @@ pub fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
 
 /// Cloud metadata endpoints that must never be reachable, even when a
 /// private-target policy is enabled (M5).
-fn is_metadata_ip(ip: IpAddr) -> bool {
+pub fn is_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => matches!(
             v4.octets(),
@@ -121,6 +121,34 @@ pub fn is_always_forbidden_ip(ip: IpAddr) -> bool {
                     && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 1))
                 || s[0] == 0x2002
                 || (s[0] == 0x2001 && s[1] == 0x0000)
+        }
+    }
+}
+
+/// Panel HTTP fetch authorization. Public addresses are always allowed.
+/// When the admin explicitly enables local fetching (for example a
+/// same-host Sub-Store), loopback and RFC1918/ULA addresses are allowed
+/// per the settings copy, but cloud metadata and every other
+/// always-forbidden class (link-local, CGNAT, benchmarking, reserved,
+/// translation/compat forms) remain blocked.
+pub fn fetch_target_ip_allowed(ip: IpAddr, allow_local: bool) -> bool {
+    if is_metadata_ip(ip) {
+        return false;
+    }
+    if !is_forbidden_ssrf_ip(ip) {
+        return true;
+    }
+    if !allow_local {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| fetch_target_ip_allowed(IpAddr::V4(v4), true))
         }
     }
 }
@@ -221,5 +249,28 @@ mod tests {
             assert!(target_ip_allowed(ip(public), false, false), "{public}");
             assert!(target_ip_allowed(ip(public), true, true), "{public}");
         }
+    }
+
+    #[test]
+    fn fetch_target_local_opt_in_keeps_metadata_blocked() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for local in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "::1", "fd00::1"] {
+            assert!(!fetch_target_ip_allowed(ip(local), false), "{local}");
+            assert!(fetch_target_ip_allowed(ip(local), true), "{local}");
+        }
+        for blocked in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "169.254.1.1",
+            "fe80::1",
+            "100.64.0.1",
+            "198.18.0.1",
+        ] {
+            assert!(!fetch_target_ip_allowed(ip(blocked), true), "{blocked}");
+        }
+        assert!(fetch_target_ip_allowed(ip("1.1.1.1"), false));
     }
 }

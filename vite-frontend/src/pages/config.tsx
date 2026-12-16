@@ -1493,6 +1493,27 @@ export default function ConfigPage() {
         toast.success(
           summary ? tr("导入成功：{summary}", { summary }) : tr("导入成功"),
         );
+        const adminSkipped = response.data?.adminUsersSkipped ?? 0;
+        const extras = [
+          skipped.length > 0
+            ? tr("跳过敏感项 {n} 项", { n: skipped.length })
+            : "",
+          adminSkipped > 0
+            ? tr("跳过管理员账号 {n} 个（不从备份恢复）", {
+                n: adminSkipped,
+              })
+            : "",
+        ]
+          .filter(Boolean)
+          .join(tr("、"));
+        if (extras) toast(extras, { icon: "⚠️", duration: 8000 });
+        if (response.data?.needsSync) {
+          toast(
+            response.data.notice ||
+              tr("导入未自动同步，请手动重新下发/同步节点配置"),
+            { icon: "⚠️", duration: 10000 },
+          );
+        }
         setImportTypes([]);
         setImportFileName("");
         setPendingImport(null);

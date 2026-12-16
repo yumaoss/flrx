@@ -524,9 +524,9 @@ const NodeMetricsChartCard = React.memo(function NodeMetricsChartCard({
 });
 
 const DEFAULT_SERVICE_MONITOR_LIMITS: ServiceMonitorLimitsApiData = {
-  checkerScanIntervalSec: 1,
-  minIntervalSec: 1,
-  defaultIntervalSec: 1,
+  checkerScanIntervalSec: 15,
+  minIntervalSec: 15,
+  defaultIntervalSec: 60,
   minTimeoutSec: 1,
   defaultTimeoutSec: 5,
   maxTimeoutSec: 60,
@@ -1207,10 +1207,8 @@ export function MonitorView({
     ],
   );
 
-  // Backend batches DB writes every 30s, but latest API reads from in-memory cache.
-  // The cache timestamp reflects the real check time (every ~1s), so stale detection
-  // should still allow for the batch report interval + scan jitter.
-  const SERVICE_MONITOR_REPORT_INTERVAL_MS = 30_000; // matches backend serviceMonitorReportInterval
+  // Backend scans due monitors every 15s and writes each result
+  // immediately; stale budget = one check interval + scan + grace.
 
   const isResultStale = useCallback(
     (
@@ -1225,9 +1223,7 @@ export function MonitorView({
       }
 
       const intervalMs = resolveMonitorIntervalSec(monitor) * 1000;
-      // Budget = batch report interval + one check interval + scan jitter + grace
       const budgetMs =
-        SERVICE_MONITOR_REPORT_INTERVAL_MS +
         intervalMs +
         resolvedServiceMonitorLimits.checkerScanIntervalSec * 1000 +
         5000;
@@ -1653,7 +1649,7 @@ export function MonitorView({
                               {resolvedActiveMonitor.target}
                             </span>
                             <span className="text-xs text-default-500">
-                              每秒测试，30秒上报
+                              按设定间隔测试（15秒扫描周期）
                             </span>
                             {activeLatestResult &&
                             Number.isFinite(activeLatestResult.latencyMs) ? (

@@ -328,7 +328,7 @@ const QualityChartCard = React.memo(function QualityChartCard({
                       name === "entryToExit"
                         ? "入口→出口"
                         : name === "exitToBing"
-                          ? "出口→测试目标"
+                          ? "出口直连→测试目标"
                           : name;
 
                     return [`${n.toFixed(1)}ms`, label];
@@ -1324,7 +1324,7 @@ export function TunnelMonitorView() {
                 title={probeTargetLabel(quality)}
               >
                 <Globe className="w-3 h-3" />
-                出口 → 测试目标 延迟
+                出口直连 → 测试目标 延迟
               </span>
               <LatencyDisplay
                 loading={qualityLoading}
@@ -1350,7 +1350,7 @@ export function TunnelMonitorView() {
                 className="text-xs text-default-500"
                 title={probeTargetLabel(quality)}
               >
-                出口 → 测试目标 丢包
+                出口直连 → 测试目标 丢包
               </span>
               <span
                 className={`text-sm font-semibold font-mono ${(quality?.exitToBingLoss ?? 0) > 0 ? "text-warning" : ""}`}
@@ -1497,7 +1497,7 @@ export function TunnelMonitorView() {
                 ? quality.errorMessage
                 : [
                     `入口→出口 ${latencyText(quality.entryToExitLatency)}`,
-                    `出口→目标 ${latencyText(quality.exitToBingLatency)}`,
+                    `出口直连→目标 ${latencyText(quality.exitToBingLatency)}`,
                     quality.timestamp
                       ? `更新 ${new Date(quality.timestamp).toLocaleTimeString("zh-CN")}`
                       : "",

@@ -8,7 +8,7 @@ use crate::kernel::subscription::{
     template_catalog_json, template_service_groups,
 };
 use crate::routes::helpers::{
-    bool_field, encode_tags_field, err_code, err_msg, extract_client_ip, fetch_public_http_bytes,
+    bool_field, encode_tags_field, err_code, err_msg, extract_client_ip, fetch_http_bytes,
     i64_field, i64_vec_field, ok, ok_empty, parse_tags_vec, str_field, traffic_range_since_sec,
     ApiResult,
 };
@@ -29,6 +29,19 @@ use uuid::Uuid;
 /// After any subscription mutation, push credential changes to agents:
 /// reconcile handles deactivation rotation, sync_all covers selector or
 /// credential changes that are not activity transitions.
+/// Admin opt-in (`fetch_allow_local`): subscription sources, URL
+/// templates and icon libraries may be fetched from loopback/private
+/// addresses (e.g. a same-host Sub-Store). Metadata stays blocked in
+/// the fetch helper regardless.
+fn fetch_allow_local(state: &AppState) -> bool {
+    state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| crate::db::get_config_value(&conn, "fetch_allow_local"))
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+}
+
 fn spawn_access_sync(state: &AppState) {
     let st = state.clone();
     tokio::spawn(async move {
@@ -1002,7 +1015,7 @@ pub async fn refresh_remote_source_by_id(state: &AppState, id: i64) -> Result<us
         .map_err(|_| "订阅源不存在".to_string())?
     };
     let ua_opt = (!ua.trim().is_empty()).then_some(ua.trim());
-    let (bytes, headers) = match fetch_public_http_bytes(&url, ua_opt, 10 * 1024 * 1024).await {
+    let (bytes, headers) = match fetch_http_bytes(&url, ua_opt, 10 * 1024 * 1024, fetch_allow_local(state)).await {
         Ok(res) => res,
         Err(err) => {
             if let Ok(conn) = state.db.get() {
@@ -1401,7 +1414,7 @@ pub async fn template_refresh(State(state): State<AppState>, Json(req): Json<Val
         return err_msg("该模板未配置远程订阅源 URL");
     }
 
-    let fetched = fetch_public_http_bytes(&source_url, None, 2 * 1024 * 1024).await;
+    let fetched = fetch_http_bytes(&source_url, None, 2 * 1024 * 1024, fetch_allow_local(&state)).await;
     let now = Utc::now().timestamp_millis();
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
@@ -1467,9 +1480,12 @@ fn all_icon_libraries(conn: &rusqlite::Connection) -> Vec<Value> {
     libs
 }
 
-fn validate_icon_library_url(url: &str) -> Result<String, String> {
+fn validate_icon_library_url(url: &str, allow_local: bool) -> Result<String, String> {
     let url = url.trim().to_string();
-    if !url.starts_with("https://") || url.len() > 2048 || url.chars().any(|c| c.is_whitespace()) {
+    // https always; plain http only under the fetch_allow_local opt-in
+    // (a LAN icon library), where the fetch helper still blocks metadata.
+    let scheme_ok = url.starts_with("https://") || (allow_local && url.starts_with("http://"));
+    if !scheme_ok || url.len() > 2048 || url.chars().any(|c| c.is_whitespace()) {
         return Err("图标库地址必须是 https URL".into());
     }
     Ok(url)
@@ -1529,12 +1545,12 @@ pub async fn icon_library_list(State(state): State<AppState>) -> ApiResult {
     }))
 }
 
-pub async fn icon_library_icons(Json(req): Json<Value>) -> ApiResult {
-    let url = match validate_icon_library_url(&str_field(&req, &["url"])) {
+pub async fn icon_library_icons(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let url = match validate_icon_library_url(&str_field(&req, &["url"]), fetch_allow_local(&state)) {
         Ok(u) => u,
         Err(e) => return err_msg(e),
     };
-    match fetch_public_http_bytes(&url, None, 4 * 1024 * 1024).await {
+    match fetch_http_bytes(&url, None, 4 * 1024 * 1024, fetch_allow_local(&state)).await {
         Ok((bytes, _)) => {
             let body = String::from_utf8_lossy(&bytes);
             match parse_icon_library(&body) {
@@ -1547,12 +1563,12 @@ pub async fn icon_library_icons(Json(req): Json<Value>) -> ApiResult {
 }
 
 pub async fn icon_library_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
-    let url = match validate_icon_library_url(&str_field(&req, &["url"])) {
+    let url = match validate_icon_library_url(&str_field(&req, &["url"]), fetch_allow_local(&state)) {
         Ok(u) => u,
         Err(e) => return err_msg(e),
     };
     // Verify it really is an icon library before persisting.
-    let name = match fetch_public_http_bytes(&url, None, 4 * 1024 * 1024).await {
+    let name = match fetch_http_bytes(&url, None, 4 * 1024 * 1024, fetch_allow_local(&state)).await {
         Ok((bytes, _)) => match parse_icon_library(&String::from_utf8_lossy(&bytes)) {
             Ok((name, _)) => if name.is_empty() { "自定义图标库".to_string() } else { name },
             Err(e) => return err_msg(e),

@@ -766,7 +766,7 @@ function Editor({
             >
               <div className="space-y-1">
                 <label className="text-sm font-medium" htmlFor="sub-max-ip">
-                  {t("同时在线 IP 上限")}
+                  {t("同时在线 IP 上限（暂不支持）")}
                 </label>
                 <QuickPickRow
                   picks={[
@@ -781,7 +781,8 @@ function Editor({
                   ]}
                 >
                   <input
-                    className="block h-10 w-full rounded-lg border border-divider bg-background px-2 pr-9 text-sm"
+                    className="block h-10 w-full rounded-lg border border-divider bg-background px-2 pr-9 text-sm opacity-60"
+                    disabled
                     id="sub-max-ip"
                     inputMode="numeric"
                     placeholder={t("不限")}
@@ -798,7 +799,7 @@ function Editor({
                 </QuickPickRow>
                 <p className="text-xs text-default-500">
                   {t(
-                    "跨所有服务器合并统计（IPv6 按 /64 合并），连续 2 个采集周期超限后触发处理，避免切换网络误杀",
+                    "在线 IP 统计暂不支持：内核不提供 per-user 源 IP，设置上限不会自动开启追踪，也不会触发超限处理。24 小时拉取 IP 限制可用。",
                   )}
                 </p>
               </div>

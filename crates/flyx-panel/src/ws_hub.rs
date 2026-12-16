@@ -1087,9 +1087,15 @@ async fn process_system_info(state: &crate::state::AppState, node_id: i64, info:
                         .unwrap_or(0),
                 };
                 if now - last_ts >= 15_000 {
+                    let swap_usage = if info.swap_total > 0 {
+                        (info.swap_used.min(info.swap_total) as f64 / info.swap_total as f64)
+                            * 100.0
+                    } else {
+                        0.0
+                    };
                     let _ = tx.execute(
-                        "INSERT INTO node_metric (node_id, timestamp, cpu_usage, memory_usage, disk_usage, net_in_bytes, net_out_bytes, net_in_speed, net_out_speed, load1, load5, load15, tcp_conns, udp_conns, uptime)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                        "INSERT INTO node_metric (node_id, timestamp, cpu_usage, memory_usage, disk_usage, net_in_bytes, net_out_bytes, net_in_speed, net_out_speed, load1, load5, load15, tcp_conns, udp_conns, uptime, swap_usage, process_count)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                         params![
                             node_id,
                             now,
@@ -1105,7 +1111,9 @@ async fn process_system_info(state: &crate::state::AppState, node_id: i64, info:
                             info.load15,
                             info.tcp_conns,
                             info.udp_conns,
-                            info.uptime as i64
+                            info.uptime as i64,
+                            swap_usage,
+                            info.process_count.max(0)
                         ],
                     );
                     recorded_metric_ts = Some(now);

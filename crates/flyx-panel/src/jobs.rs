@@ -8,7 +8,7 @@ use crate::nft_sync::{
 };
 use crate::routes::monitor::{configured_latency_targets, probe_single_node_latency, run_service_check};
 use crate::routes::topology::{
-    baseline_median, derive_topology, entry_node_ids, external_display_name, link_status,
+    baseline_median, derive_topology, external_display_name, link_status,
     load_references, record_link_sample_round, reference_series_id, Topology,
 };
 use crate::routes::subscription::refresh_remote_source_by_id;
@@ -438,12 +438,35 @@ fn ingest_kernel_status_tx(
     tx.commit()
 }
 
+/// `monitor_retention_days`: monitor history retention, default 7,
+/// clamped to 1..=365 so a typo cannot wipe or unboundedly grow history.
+fn monitor_retention_days(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|d| d.clamp(1, 365))
+        .unwrap_or(7)
+}
+
+/// `monitor_tunnel_quality_interval_sec`: tunnel quality probe cadence,
+/// default 1s (matching the settings copy), clamped to 1..=3600. The
+/// quality semaphore skips ticks while a round is still running, so a
+/// 1s setting probes as fast as rounds complete rather than queueing.
+fn tunnel_quality_interval_sec(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|d| d.clamp(1, 3600) as u64)
+        .unwrap_or(1)
+}
+
+fn config_value(state: &AppState, key: &str) -> Option<String> {
+    state.db.get().ok().and_then(|c| get_config_value(&c, key))
+}
+
 pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
     tokio::spawn(async move {
         // Per-link topology sampling runs every 10s (linkscope flags
         // lastReport older than 15s as 上报已中断); it has its own
         // semaphore so a slow round skips ticks instead of piling up,
         // and it no longer waits behind the 30s quality sampling.
+        let mut tick_1s = interval(Duration::from_secs(1));
         let mut tick_10s = interval(Duration::from_secs(10));
         let mut tick_15s = interval(Duration::from_secs(15));
         let mut tick_30s = interval(Duration::from_secs(30));
@@ -451,6 +474,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         let mut tick_1h = interval(Duration::from_secs(3600));
 
         // Skip initial immediate ticks so startup stays clean
+        tick_1s.tick().await;
         tick_10s.tick().await;
         tick_15s.tick().await;
         tick_30s.tick().await;
@@ -466,6 +490,9 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
             Arc::new(Mutex::new(RegionDetectState::default()));
         let monitor_last_checked: Arc<Mutex<HashMap<i64, i64>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        // Last tunnel-quality probe round start; None = probe on the
+        // first 1s tick after the startup round.
+        let mut last_quality_probe: Option<Instant> = None;
 
         {
             let init_state = state.clone();
@@ -489,7 +516,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                     return;
                 }
                 if let Ok(_p) = q_sem.try_acquire_owned() {
-                    sample_tunnel_quality_and_metrics(&init_state).await;
+                    sample_tunnel_quality_and_metrics(&init_state, true, true).await;
                 }
                 if let Ok(_p) = l_sem.try_acquire_owned() {
                     sample_link_measurements(&init_state).await;
@@ -509,6 +536,23 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break;
+                    }
+                }
+                _ = tick_1s.tick() => {
+                    let interval_sec = tunnel_quality_interval_sec(
+                        config_value(&state, "monitor_tunnel_quality_interval_sec").as_deref(),
+                    );
+                    let due = last_quality_probe
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(interval_sec));
+                    if due {
+                        if let Ok(permit) = quality_sem.clone().try_acquire_owned() {
+                            last_quality_probe = Some(Instant::now());
+                            let st = state.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                sample_tunnel_quality_and_metrics(&st, true, false).await;
+                            });
+                        }
                     }
                 }
                 _ = tick_10s.tick() => {
@@ -552,7 +596,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         let st = state.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            sample_tunnel_quality_and_metrics(&st).await;
+                            sample_tunnel_quality_and_metrics(&st, false, true).await;
                         });
                     }
                 }
@@ -565,6 +609,12 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         let st = state.clone();
                         tokio::spawn(async move {
                             crate::notify_events::evaluate_notify_events(&st).await;
+                        });
+                    }
+                    {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            crate::routes::kernel::probe_inbounds_periodic(&st).await;
                         });
                     }
                     sample_uptime_and_resets(&state).await;
@@ -713,7 +763,11 @@ async fn run_due_monitor_services(
     }
 }
 
-async fn sample_tunnel_quality_and_metrics(state: &AppState) {
+async fn sample_tunnel_quality_and_metrics(
+    state: &AppState,
+    probe_quality: bool,
+    record_metrics: bool,
+) {
     let (quality_enabled, tunnels) = {
         let Ok(conn) = state.db.get() else {
             return;
@@ -721,38 +775,57 @@ async fn sample_tunnel_quality_and_metrics(state: &AppState) {
         let enabled = get_config_value(&conn, "monitor_tunnel_quality_enabled")
             .map(|v| v != "false")
             .unwrap_or(true);
-        let rows: Vec<(i64, String, i64, i64, i64, i64)> = conn
+        // Entry/exit follow chain order (entry 1, chain 2, exit 3),
+        // matching derive_topology's hop ordering.
+        let rows: Vec<(i64, String, i64, i64, i64, i64, i64)> = conn
             .prepare(
                 "SELECT t.id, COALESCE(t.probe_target_host, ''), COALESCE(t.probe_target_port, 0),
-                        COALESCE((SELECT ct.node_id FROM chain_tunnel ct WHERE ct.tunnel_id = t.id LIMIT 1), 0),
+                        COALESCE((SELECT ct.node_id FROM chain_tunnel ct WHERE ct.tunnel_id = t.id
+                                  ORDER BY CASE ct.chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 WHEN '3' THEN 3 ELSE 4 END,
+                                           COALESCE(ct.inx, 0), ct.id LIMIT 1), 0),
+                        COALESCE((SELECT ct.node_id FROM chain_tunnel ct WHERE ct.tunnel_id = t.id
+                                  ORDER BY CASE ct.chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 WHEN '3' THEN 3 ELSE 4 END DESC,
+                                           COALESCE(ct.inx, 0) DESC, ct.id DESC LIMIT 1), 0),
                         COALESCE((SELECT SUM(in_flow) FROM forward WHERE tunnel_id = t.id), 0),
                         COALESCE((SELECT SUM(out_flow) FROM forward WHERE tunnel_id = t.id), 0)
                  FROM tunnel t WHERE t.status = 1",
             )
             .ok()
             .and_then(|mut s| {
-                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
-                    .ok()
-                    .map(|it| it.flatten().collect())
+                s.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
         (enabled, rows)
     };
 
     let now = Utc::now().timestamp_millis();
-    for (tid, host, port, entry_nid, bin, bout) in tunnels {
+    for (tid, host, port, entry_nid, exit_nid, bin, bout) in tunnels {
         let mut avg_ms = 0.0;
-        if quality_enabled && entry_nid > 0 && state.ws.is_node_online(entry_nid).await {
+        if probe_quality && quality_enabled && exit_nid > 0 && state.ws.is_node_online(exit_nid).await {
             let probe_host = if host.trim().is_empty() {
                 "www.bing.com".to_string()
             } else {
                 host.trim().to_string()
             };
             let probe_port = if port > 0 && port <= 65535 { port as u16 } else { 443 };
+            // Exit -> target: probed directly from the exit node
+            // (does not traverse the tunnel; the UI labels it so).
             let (ok_flag, ms, loss, err_msg) = match state
                 .ws
                 .send_command(
-                    entry_nid,
+                    exit_nid,
                     "TcpPing",
                     json!({ "ip": probe_host, "port": probe_port, "count": 3, "timeout": 3000, "allowPrivate": true }),
                     Duration::from_secs(10),
@@ -771,21 +844,88 @@ async fn sample_tunnel_quality_and_metrics(state: &AppState) {
                 Ok(r) => (false, 0.0, 100.0, r.message),
                 Err(e) => (false, 0.0, 100.0, e.to_string()),
             };
-            avg_ms = ms;
+            // Entry -> exit: aggregate the real per-segment samples
+            // (link_measurement, 10s cadence) over the hop links.
+            let (entry_lat, entry_loss, entry_ok) = {
+                let mut result = (0.0, 0.0, entry_nid == exit_nid);
+                if let Ok(conn) = state.db.get() {
+                    let topo = derive_topology(&conn, &[]);
+                    let hop_keys: Vec<String> = topo
+                        .links
+                        .iter()
+                        .filter(|l| l.tunnel_id == tid && l.to_node_id.is_some())
+                        .map(|l| l.key.clone())
+                        .collect();
+                    if hop_keys.is_empty() {
+                        result = (0.0, 0.0, true);
+                    } else {
+                        let mut latency = 0.0;
+                        let mut survive = 1.0f64;
+                        let mut complete = true;
+                        for key in &hop_keys {
+                            let latest: Option<(f64, f64, bool, i64)> = conn
+                                .query_row(
+                                    "SELECT latency_ms, loss_pct, success, timestamp
+                                     FROM link_measurement WHERE link_key = ?1
+                                     ORDER BY timestamp DESC LIMIT 1",
+                                    params![key],
+                                    |r| {
+                                        Ok((
+                                            r.get(0)?,
+                                            r.get(1)?,
+                                            r.get::<_, i32>(2)? != 0,
+                                            r.get(3)?,
+                                        ))
+                                    },
+                                )
+                                .optional()
+                                .ok()
+                                .flatten();
+                            match latest {
+                                Some((lat, loss, true, ts)) if now - ts <= 90_000 => {
+                                    latency += lat;
+                                    survive *= 1.0 - loss.clamp(0.0, 100.0) / 100.0;
+                                }
+                                _ => complete = false,
+                            }
+                        }
+                        result = if complete {
+                            (latency, (1.0 - survive) * 100.0, true)
+                        } else {
+                            (-1.0, 100.0, false)
+                        };
+                    }
+                }
+                result
+            };
+            avg_ms = if ok_flag && entry_ok { entry_lat + ms } else { ms };
             if let Ok(conn) = state.db.get() {
                 let _ = conn.execute(
                     "INSERT INTO tunnel_quality (tunnel_id, entry_to_exit_latency, exit_to_bing_latency, entry_to_exit_loss, exit_to_bing_loss, probe_target_host, probe_target_port, success, error_message, timestamp)
-                     VALUES (?1, 0.0, ?2, 0.0, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![tid, ms, loss, probe_host, probe_port as i64, if ok_flag { 1 } else { 0 }, err_msg, now],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        tid,
+                        entry_lat,
+                        if ok_flag { ms } else { -1.0 },
+                        entry_loss,
+                        loss,
+                        probe_host,
+                        probe_port as i64,
+                        if ok_flag { 1 } else { 0 }, // success = exit probe; entry stored separately
+                        err_msg,
+                        now
+                    ],
                 );
             }
         }
-        if let Ok(conn) = state.db.get() {
-            let _ = conn.execute(
-                "INSERT INTO tunnel_metric (tunnel_id, node_id, timestamp, bytes_in, bytes_out, connections, errors, avg_latency_ms)
+        if record_metrics {
+            if let Ok(conn) = state.db.get() {
+                let _ = conn.execute(
+                    "INSERT INTO tunnel_metric (tunnel_id, node_id, timestamp, bytes_in, bytes_out, connections, errors, avg_latency_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6)",
-                params![tid, entry_nid, now, bin, bout, avg_ms],
-            );
+                    params![tid, entry_nid, now, bin, bout, avg_ms],
+                );
+            }
         }
     }
 }
@@ -865,12 +1005,13 @@ async fn sample_link_measurements(state: &AppState) {
     record_link_sample_round(Utc::now().timestamp_millis());
     evaluate_link_anomalies(state, &topo).await;
 
-    // Fixed ingress: probe each entry node's configured latency test
-    // points (TcpPing count 3 / timeout 3000 inside
-    // probe_single_node_latency, written to node_latency_history).
+    // Latency test points: probe every online node that has configured
+    // points (the settings copy says all servers are tested), not only
+    // topology entry nodes. TcpPing count 3 / timeout 3000 inside
+    // probe_single_node_latency, written to node_latency_history.
     // Only when the admin configured test points — the default
-    // Cloudflare/Google pool is never probed for topology. Runs
-    // detached under its own guard; entry set mirrors ls state.
+    // Cloudflare/Google pool is never probed. Runs detached under its
+    // own guard.
     let round = LINK_SAMPLE_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if round % 6 == 0
         && REFERENCE_PROBE_RUNNING
@@ -883,7 +1024,7 @@ async fn sample_link_measurements(state: &AppState) {
             .is_ok()
     {
         let st = state.clone();
-        let entries = entry_node_ids(&topo);
+        let entries: Vec<i64> = topo.nodes.iter().map(|n| n.id).collect();
         tokio::spawn(async move {
             let mut probed_points = 0usize;
             for node_id in entries {
@@ -1501,13 +1642,19 @@ fn prune_old_history(state: &AppState) {
     if let Ok(conn) = state.db.get() {
         let now = Utc::now().timestamp_millis();
         let now_sec = Utc::now().timestamp();
-        prune_table_chunked(&conn, "node_metric", "timestamp", now - 7 * 86_400_000);
+        // Monitor history follows the admin's monitor_retention_days
+        // (default 7, clamped 1..=365); billing/uptime/pull-log windows
+        // keep their own fixed horizons below.
+        let retention_ms = monitor_retention_days(
+            get_config_value(&conn, "monitor_retention_days").as_deref(),
+        ) * 86_400_000;
+        prune_table_chunked(&conn, "node_metric", "timestamp", now - retention_ms);
         prune_table_chunked(&conn, "subscription_pull_log", "created_time", now - 30 * 86_400_000);
-        prune_table_chunked(&conn, "monitor_result", "checked_at", now - 7 * 86_400_000);
-        prune_table_chunked(&conn, "tunnel_quality", "timestamp", now - 7 * 86_400_000);
-        prune_table_chunked(&conn, "link_measurement", "timestamp", now - 7 * 86_400_000);
-        prune_table_chunked(&conn, "tunnel_metric", "timestamp", now - 7 * 86_400_000);
-        prune_table_chunked(&conn, "node_latency_history", "checked_at", now - 7 * 86_400_000);
+        prune_table_chunked(&conn, "monitor_result", "checked_at", now - retention_ms);
+        prune_table_chunked(&conn, "tunnel_quality", "timestamp", now - retention_ms);
+        prune_table_chunked(&conn, "link_measurement", "timestamp", now - retention_ms);
+        prune_table_chunked(&conn, "tunnel_metric", "timestamp", now - retention_ms);
+        prune_table_chunked(&conn, "node_latency_history", "checked_at", now - retention_ms);
         prune_table_chunked(&conn, "node_uptime", "bucket", now_sec - 35 * 86_400);
         prune_table_chunked(&conn, "node_traffic_sample", "bucket", now_sec - 180 * 86_400);
         prune_table_chunked(&conn, "subscription_traffic", "hour", now_sec - 180 * 86_400);
@@ -1733,5 +1880,19 @@ mod tests {
         assert_eq!(advance_link_alert(&mut st3, "ok", t0 + 2, t0 + 2), None);
         assert_eq!(advance_link_alert(&mut st3, "bad", t0 + 3, t0 + 3), None);
         assert_eq!(advance_link_alert(&mut st3, "bad", t0 + 4, t0 + 4), None);
+    }
+
+    #[test]
+    fn monitor_config_parsing_clamps() {
+        assert_eq!(monitor_retention_days(None), 7);
+        assert_eq!(monitor_retention_days(Some("30")), 30);
+        assert_eq!(monitor_retention_days(Some("0")), 1);
+        assert_eq!(monitor_retention_days(Some("9999")), 365);
+        assert_eq!(monitor_retention_days(Some("junk")), 7);
+        assert_eq!(tunnel_quality_interval_sec(None), 1);
+        assert_eq!(tunnel_quality_interval_sec(Some("15")), 15);
+        assert_eq!(tunnel_quality_interval_sec(Some("0")), 1);
+        assert_eq!(tunnel_quality_interval_sec(Some("99999")), 3600);
+        assert_eq!(tunnel_quality_interval_sec(Some("junk")), 1);
     }
 }

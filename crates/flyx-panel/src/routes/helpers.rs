@@ -202,15 +202,29 @@ pub fn compute_flow_limit_bytes(flow_gb: i64, flow_mib: i64) -> i64 {
     }
 }
 
-pub use flyx_common::netsec::is_forbidden_ssrf_ip;
+pub use flyx_common::netsec::{fetch_target_ip_allowed, is_forbidden_ssrf_ip};
 
 pub async fn resolve_public_host_port(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    resolve_fetch_host_port(host, port, false).await
+}
+
+/// Resolve a panel-fetch target. `allow_local` is the admin's explicit
+/// `fetch_allow_local` opt-in for subscription/template/icon downloads:
+/// loopback/private targets become reachable, while metadata and other
+/// always-forbidden classes stay blocked (see netsec). Every DNS answer
+/// is checked and the returned address is pinned by the caller, so a
+/// rebinding answer cannot slip a second, unchecked address through.
+pub async fn resolve_fetch_host_port(
+    host: &str,
+    port: u16,
+    allow_local: bool,
+) -> Result<std::net::SocketAddr, String> {
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.is_empty() {
         return Err("目标主机不能为空".into());
     }
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
-        if is_forbidden_ssrf_ip(ip) {
+        if !fetch_target_ip_allowed(ip, allow_local) {
             return Err("禁止访问内网、回环或保留地址".into());
         }
         return Ok(std::net::SocketAddr::new(ip, port));
@@ -225,20 +239,27 @@ pub async fn resolve_public_host_port(host: &str, port: u16) -> Result<std::net:
     .await
     .map_err(|_| "解析目标主机超时".to_string())?
     .map_err(|e| format!("解析目标主机失败: {e}"))?;
-    let mut first_pub = None;
+    let mut first_allowed = None;
     for a in addrs {
-        if is_forbidden_ssrf_ip(a.ip()) {
+        if !fetch_target_ip_allowed(a.ip(), allow_local) {
             return Err("目标域名解析到内网或保留地址，已拒绝".into());
         }
-        if first_pub.is_none() {
-            first_pub = Some(a);
+        if first_allowed.is_none() {
+            first_allowed = Some(a);
         }
     }
-    first_pub.ok_or_else(|| "无法解析目标主机".into())
+    first_allowed.ok_or_else(|| "无法解析目标主机".into())
 }
 
 pub async fn validate_public_http_target(
     raw: &str,
+) -> Result<(reqwest::Url, String, std::net::SocketAddr), String> {
+    validate_fetch_http_target(raw, false).await
+}
+
+pub async fn validate_fetch_http_target(
+    raw: &str,
+    allow_local: bool,
 ) -> Result<(reqwest::Url, String, std::net::SocketAddr), String> {
     let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("URL 无效: {e}"))?;
     let scheme = url.scheme();
@@ -250,7 +271,7 @@ pub async fn validate_public_http_target(
         .ok_or_else(|| "URL 缺少主机名".to_string())?
         .to_string();
     let port = url.port_or_known_default().unwrap_or(80);
-    let addr = resolve_public_host_port(&host, port).await?;
+    let addr = resolve_fetch_host_port(&host, port, allow_local).await?;
     Ok((url, host, addr))
 }
 
@@ -287,9 +308,20 @@ pub async fn fetch_public_http_bytes(
     user_agent: Option<&str>,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, reqwest::header::HeaderMap), String> {
+    fetch_http_bytes(raw_url, user_agent, max_bytes, false).await
+}
+
+/// Fetch with the admin `fetch_allow_local` opt-in applied to the
+/// initial URL and every redirect hop.
+pub async fn fetch_http_bytes(
+    raw_url: &str,
+    user_agent: Option<&str>,
+    max_bytes: usize,
+    allow_local: bool,
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap), String> {
     let mut current_url = raw_url.trim().to_string();
     for _hop in 0..=5 {
-        let (url, host, addr) = validate_public_http_target(&current_url).await?;
+        let (url, host, addr) = validate_fetch_http_target(&current_url, allow_local).await?;
         let client = build_pinned_public_client(&host, addr, user_agent)?;
         let mut resp = client
             .get(url.clone())

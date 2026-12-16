@@ -415,6 +415,16 @@ CREATE TABLE IF NOT EXISTS node_inbound_counter (
     UNIQUE(inbound_id, protocol, direction)
 );
 
+CREATE TABLE IF NOT EXISTS inbound_probe_result (
+    inbound_id INTEGER PRIMARY KEY,
+    ok INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    latency_ms REAL,
+    loss_pct REAL,
+    error TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS node_inbound_relay (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     inbound_id INTEGER NOT NULL,
@@ -577,7 +587,9 @@ CREATE TABLE IF NOT EXISTS node_metric (
     load15 REAL NOT NULL DEFAULT 0,
     tcp_conns INTEGER NOT NULL DEFAULT 0,
     udp_conns INTEGER NOT NULL DEFAULT 0,
-    uptime INTEGER NOT NULL DEFAULT 0
+    uptime INTEGER NOT NULL DEFAULT 0,
+    swap_usage REAL NOT NULL DEFAULT 0,
+    process_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS node_latency_history (
@@ -730,10 +742,33 @@ CREATE INDEX IF NOT EXISTS idx_monitor_result_sid_id ON monitor_result(service_i
         "#,
     )?;
     ensure_forward_port_columns(conn)?;
+    ensure_node_metric_columns(conn)?;
     ensure_failover_columns(conn)?;
     ensure_node_columns(conn)?;
     ensure_user_columns(conn)?;
     repair_invalid_ss2022_inbounds(conn)?;
+    Ok(())
+}
+
+/// Swap/process columns for the status-page history; pre-existing
+/// rows keep the 0 default and average in as 0.
+fn ensure_node_metric_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_metric)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    for (name, ddl) in [
+        ("swap_usage", "REAL NOT NULL DEFAULT 0"),
+        ("process_count", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(
+                &format!("ALTER TABLE node_metric ADD COLUMN {name} {ddl}"),
+                [],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -923,7 +958,7 @@ fn seed_defaults(conn: &Connection, configured_jwt_secret: &str, admin_seed: Adm
         ("captcha_enabled", "false"),
         ("captcha_type", "turnstile"),
         ("status_page_enabled", "false"),
-        ("status_page_title", "FLYX 节点状态"),
+        ("status_page_title", ""),
         ("status_theme_selected", "default"),
     ];
     for (k, v) in default_configs {
@@ -1010,4 +1045,45 @@ pub fn set_config_value(conn: &Connection, key: &str, value: &str) -> Result<()>
         params![key, value, now],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_metric_columns_migrate_old_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_metric (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id INTEGER NOT NULL,
+                timestamp INTEGER NOT NULL,
+                cpu_usage REAL NOT NULL DEFAULT 0
+            );
+            INSERT INTO node_metric (node_id, timestamp, cpu_usage) VALUES (1, 1000, 42.0);",
+        )
+        .unwrap();
+        ensure_node_metric_columns(&conn).unwrap();
+        // Idempotent on an already-migrated table.
+        ensure_node_metric_columns(&conn).unwrap();
+        let (swap, procs): (f64, i64) = conn
+            .query_row(
+                "SELECT swap_usage, process_count FROM node_metric WHERE node_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((swap, procs), (0.0, 0));
+        conn.execute(
+            "INSERT INTO node_metric (node_id, timestamp, swap_usage, process_count)
+             VALUES (1, 2000, 25.5, 123)",
+            [],
+        )
+        .unwrap();
+        let avg_swap: f64 = conn
+            .query_row("SELECT AVG(swap_usage) FROM node_metric", [], |r| r.get(0))
+            .unwrap();
+        assert!((avg_swap - 12.75).abs() < 1e-9);
+    }
 }
