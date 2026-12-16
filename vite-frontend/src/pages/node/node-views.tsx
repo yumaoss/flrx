@@ -118,7 +118,7 @@ export function nodeNeedsAttention(
 }
 
 function withRegionFlag(node: Node): string {
-  const flag = nodeRegionFlag(node.region || node.regionDetected || "");
+  const flag = nodeRegionFlag(node.region || "") || nodeRegionFlag(node.regionDetected || "");
 
   if (!flag || /^\s*[\u{1F1E6}-\u{1F1FF}]/u.test(node.name)) return node.name;
 

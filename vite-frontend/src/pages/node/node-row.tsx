@@ -230,7 +230,7 @@ const NodeRowContent = memo(function NodeRowContent({
 
 /** The name with the node's country flag in front (admin's choice, else detected). */
 function withRegionFlag(node: Node): string {
-  const flag = nodeRegionFlag(node.region || node.regionDetected || "");
+  const flag = nodeRegionFlag(node.region || "") || nodeRegionFlag(node.regionDetected || "");
 
   // Names that already start with a flag ("🇭🇰 香港") keep their own.
   if (!flag || /^\s*[\u{1F1E6}-\u{1F1FF}]/u.test(node.name)) return node.name;

@@ -100,7 +100,7 @@ function nodeLatencyMs(n: NodeApiItem): number | undefined {
 }
 
 function withFlag(n: NodeApiItem): string {
-  const flag = nodeRegionFlag(n.region || n.regionDetected || "");
+  const flag = nodeRegionFlag(n.region || "") || nodeRegionFlag(n.regionDetected || "");
 
   if (!flag || /^\s*[\u{1F1E6}-\u{1F1FF}]/u.test(n.name)) return n.name;
 

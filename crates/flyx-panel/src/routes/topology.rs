@@ -17,7 +17,22 @@ pub struct TopoNode {
     pub id: i64,
     pub name: String,
     pub region: String,
+    /// ISO 3166-1 alpha-2 code for the flag sprite, "" when unknown.
+    /// Kept separate from `region`: a manually entered place name
+    /// ("香港") must not hide the auto-detected code ("HK").
+    pub country_code: String,
     pub online: bool,
+}
+
+/// Normalize a region value to an uppercase alpha-2 country code;
+/// anything that is not exactly two ASCII letters yields "".
+pub fn country_code_of(region: &str) -> String {
+    let r = region.trim();
+    if r.len() == 2 && r.bytes().all(|b| b.is_ascii_alphabetic()) {
+        r.to_ascii_uppercase()
+    } else {
+        String::new()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -87,10 +102,18 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                 let region: String = r.get(2)?;
                 let detected: String = r.get(3)?;
                 let status: i64 = r.get(4)?;
+                // A manually entered code wins; otherwise fall back to
+                // the auto-detected one so place-name regions still
+                // get a flag.
+                let mut country_code = country_code_of(&region);
+                if country_code.is_empty() {
+                    country_code = country_code_of(&detected);
+                }
                 Ok(TopoNode {
                     id,
                     name: r.get(1)?,
                     region: if region.is_empty() { detected } else { region },
+                    country_code,
                     online: if online_ids.is_empty() {
                         status == 1
                     } else {
@@ -506,7 +529,8 @@ pub async fn topology_state(
 
     ok(json!({
         "nodes": topo.nodes.iter().map(|n| json!({
-            "id": n.id, "name": n.name, "region": n.region, "online": n.online,
+            "id": n.id, "name": n.name, "region": n.region,
+            "countryCode": n.country_code, "online": n.online,
         })).collect::<Vec<_>>(),
         "links": links_json,
         "routes": routes_json,
@@ -892,7 +916,7 @@ pub fn build_ls_state(
                 "place": n.region,
                 "provider": "",
                 "kind": "agent",
-                "countryCode": "",
+                "countryCode": n.country_code,
                 "icon": "server",
                 "role": "",
                 "source": "system",
@@ -1613,8 +1637,8 @@ mod tests {
     fn ls_state_shape() {
         let topo = Topology {
             nodes: vec![
-                TopoNode { id: 1, name: "entry".into(), region: "广州".into(), online: true },
-                TopoNode { id: 2, name: "relay".into(), region: "香港".into(), online: false },
+                TopoNode { id: 1, name: "entry".into(), region: "广州".into(), country_code: String::new(), online: true },
+                TopoNode { id: 2, name: "relay".into(), region: "香港".into(), country_code: "HK".into(), online: false },
             ],
             links: vec![
                 TopoLink { key: "t1:0".into(), tunnel_id: 1, from_node_id: 1, to_node_id: Some(2), to_label: "relay".into(), target_host: "1.2.3.4".into(), target_port: 443 },
@@ -1640,6 +1664,11 @@ mod tests {
         assert_eq!(state["nodes"][0]["id"], "n1");
         assert_eq!(state["nodes"][0]["col"], 0);
         assert_eq!(state["nodes"][1]["state"], "offline");
+        // Place-name region keeps its text but still carries the flag code.
+        assert_eq!(state["nodes"][0]["countryCode"], "");
+        assert_eq!(state["nodes"][1]["place"], "香港");
+        assert_eq!(state["nodes"][1]["countryCode"], "HK");
+        assert_eq!(state["nodes"][2]["countryCode"], "");
         assert_eq!(state["nodes"][2]["kind"], "peer");
         assert_eq!(state["nodes"][2]["col"], 2);
         assert_eq!(state["links"][0]["from"], "n1");
@@ -1655,6 +1684,16 @@ mod tests {
         assert_eq!(state["summaries"]["all"]["delay"], 50.0);
         assert_eq!(state["trends"]["all"].as_array().unwrap().len(), 22);
         assert_eq!(state["lastReport"], 1000);
+    }
+
+    #[test]
+    fn country_code_of_forms() {
+        assert_eq!(country_code_of("HK"), "HK");
+        assert_eq!(country_code_of(" us "), "US");
+        assert_eq!(country_code_of("香港"), "");
+        assert_eq!(country_code_of("USA"), "");
+        assert_eq!(country_code_of("H1"), "");
+        assert_eq!(country_code_of(""), "");
     }
 
     #[test]

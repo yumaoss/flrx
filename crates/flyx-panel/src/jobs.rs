@@ -11,12 +11,14 @@ use crate::routes::topology::derive_topology;
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
 use chrono::{Datelike, NaiveDate, Utc};
+use flyx_common::netsec::is_forbidden_ssrf_ip;
 use flyx_common::protocol::{KernelStatus, NftForwardCollectResponse};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::time::{interval, Duration};
 use tracing::warn;
@@ -449,6 +451,9 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         let quality_sem = Arc::new(Semaphore::new(1));
         let monitor_sem = Arc::new(Semaphore::new(1));
         let remote_sem = Arc::new(Semaphore::new(1));
+        let region_sem = Arc::new(Semaphore::new(1));
+        let region_state: Arc<Mutex<RegionDetectState>> =
+            Arc::new(Mutex::new(RegionDetectState::default()));
         let monitor_last_checked: Arc<Mutex<HashMap<i64, i64>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -457,6 +462,8 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
             let q_sem = quality_sem.clone();
             let m_sem = monitor_sem.clone();
             let m_last = monitor_last_checked.clone();
+            let r_sem = region_sem.clone();
+            let r_state = region_state.clone();
             let mut init_sd = shutdown_rx.clone();
             tokio::spawn(async move {
                 tokio::select! {
@@ -476,6 +483,9 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                 }
                 if let Ok(_p) = m_sem.try_acquire_owned() {
                     run_due_monitor_services(&init_state, &m_last).await;
+                }
+                if let Ok(_p) = r_sem.try_acquire_owned() {
+                    detect_node_regions(&init_state, &r_state).await;
                 }
             });
         }
@@ -512,6 +522,14 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                     // Expiry/quota/IP-suspension transitions revoke kernel
                     // client credentials within a minute.
                     reconcile_subscription_access(&state).await;
+                    if let Ok(permit) = region_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        let rs = region_state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            detect_node_regions(&st, &rs).await;
+                        });
+                    }
                 }
                 _ = tick_1h.tick() => {
                     if let Ok(permit) = remote_sem.clone().try_acquire_owned() {
@@ -786,6 +804,323 @@ async fn sample_link_measurements(state: &AppState) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Node region auto-detection (flag icons on the node list / topology page).
+//
+// Privacy: the only data sent out is the node's own public IP, to
+// ipapi.co (primary) or ip-api.com (fallback), to map it to a country
+// code. No credentials, node names, or traffic data leave the panel.
+// Admins can disable this with config `region_detect_enabled=false`.
+// ---------------------------------------------------------------------------
+
+/// HTTP lookups per round; the rest wait for the next 60s tick.
+const REGION_DETECT_MAX_LOOKUPS: usize = 5;
+/// DNS resolutions per round, bounding round duration on domain nodes.
+const REGION_DETECT_MAX_RESOLVES: usize = 16;
+/// Failure backoff, and how often an already-detected domain node's
+/// DNS is re-checked for an IP change.
+const REGION_DETECT_RETRY_AFTER: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+struct RegionDetectState {
+    /// node_id -> last failed detection attempt.
+    failures: HashMap<i64, Instant>,
+    /// node_id -> last DNS re-check of an already-detected domain node.
+    domain_checked: HashMap<i64, Instant>,
+}
+
+fn region_detect_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("false" | "0" | "no" | "off")
+    )
+}
+
+/// Public, geolocatable address: not private/loopback/link-local/
+/// CGNAT/reserved (netsec list) and not a documentation range.
+fn is_public_ip(ip: IpAddr) -> bool {
+    if is_forbidden_ssrf_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !v4.is_documentation(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            !(s[0] == 0x2001 && s[1] == 0x0db8)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostCandidate {
+    Ip(IpAddr),
+    Domain(String),
+}
+
+fn host_candidate(raw: &str) -> Option<HostCandidate> {
+    let mut h = raw.trim();
+    if h.is_empty() {
+        return None;
+    }
+    if let Some(inner) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        h = inner;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return Some(HostCandidate::Ip(ip));
+    }
+    // Tolerate host:port stored in server_ip.
+    if let Some((host, port)) = h.rsplit_once(':') {
+        if !host.contains(':') && !host.is_empty() && port.parse::<u16>().is_ok() {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return Some(HostCandidate::Ip(ip));
+            }
+            return Some(HostCandidate::Domain(host.to_string()));
+        }
+    }
+    if h.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        Some(HostCandidate::Domain(h.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Detection sources in priority order: server_ip_v4, then server_ip.
+fn node_host_candidates(server_ip_v4: &str, server_ip: &str) -> Vec<HostCandidate> {
+    let mut out: Vec<HostCandidate> = Vec::new();
+    for raw in [server_ip_v4, server_ip] {
+        if let Some(c) = host_candidate(raw) {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// First public address among DNS answers. Unlike the SSRF guard this
+/// does not reject on a private sibling answer: the chosen IP is only
+/// sent to a geo lookup service, never connected to.
+fn pick_public_ip(addrs: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
+    addrs.into_iter().find(|ip| is_public_ip(*ip))
+}
+
+fn parse_country_code(raw: &str) -> Option<String> {
+    let code = crate::routes::topology::country_code_of(raw);
+    // "XX" is the providers' unknown-country placeholder, not a flag.
+    if code.is_empty() || code == "XX" {
+        None
+    } else {
+        Some(code)
+    }
+}
+
+fn region_lookup_needed(detected: &str, detected_from: &str, ip: IpAddr) -> bool {
+    detected.trim().is_empty() || detected_from.trim() != ip.to_string()
+}
+
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Option<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len() + chunk.len() > cap {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).ok()
+}
+
+async fn lookup_country_code(http: &reqwest::Client, ip: IpAddr) -> Option<String> {
+    // Primary: ipapi.co returns the bare two-letter code as plain text.
+    if let Ok(resp) = http
+        .get(format!("https://ipapi.co/{ip}/country/"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Some(body) = read_body_capped(resp, 4096).await {
+                if let Some(code) = parse_country_code(&body) {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    // Fallback: ip-api.com JSON (free tier is HTTP-only).
+    let resp = http
+        .get(format!("http://ip-api.com/json/{ip}?fields=countryCode"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = read_body_capped(resp, 16_384).await?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    parse_country_code(v.get("countryCode")?.as_str()?)
+}
+
+/// Fill `node.region_detected` for nodes that lack it or whose public
+/// IP changed since the last detection. Runs on the 60s tick (plus
+/// once shortly after startup), capped per round, never blocking the
+/// job loop: callers spawn it behind a semaphore.
+async fn detect_node_regions(state: &AppState, detect_state: &Mutex<RegionDetectState>) {
+    let (enabled, nodes) = {
+        let Ok(conn) = state.db.get() else {
+            return;
+        };
+        let enabled =
+            region_detect_enabled(get_config_value(&conn, "region_detect_enabled").as_deref());
+        let rows: Vec<(i64, String, String, String, String)> = conn
+            .prepare(
+                "SELECT id, COALESCE(server_ip_v4, ''), COALESCE(server_ip, ''),
+                        COALESCE(region_detected, ''), COALESCE(region_detected_from, '')
+                 FROM node ORDER BY inx ASC, id ASC",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        (enabled, rows)
+    };
+    if !enabled {
+        return;
+    }
+
+    let mut lookups = 0usize;
+    let mut resolves = 0usize;
+    'nodes: for (id, server_ip_v4, server_ip, detected, detected_from) in nodes {
+        if lookups >= REGION_DETECT_MAX_LOOKUPS {
+            break;
+        }
+        {
+            let ds = detect_state.lock().await;
+            if ds
+                .failures
+                .get(&id)
+                .is_some_and(|t| t.elapsed() < REGION_DETECT_RETRY_AFTER)
+            {
+                continue;
+            }
+        }
+        let candidates = node_host_candidates(&server_ip_v4, &server_ip);
+        let mut chosen: Option<IpAddr> = None;
+        let mut chosen_via_domain = false;
+        for cand in &candidates {
+            match cand {
+                HostCandidate::Ip(ip) => {
+                    if is_public_ip(*ip) {
+                        chosen = Some(*ip);
+                        break;
+                    }
+                    // Private/reserved literal: try the next source.
+                }
+                HostCandidate::Domain(host) => {
+                    // Already detected: re-resolving every minute just
+                    // to spot an IP change is wasteful; hourly is enough.
+                    if !detected.trim().is_empty() {
+                        let ds = detect_state.lock().await;
+                        if ds
+                            .domain_checked
+                            .get(&id)
+                            .is_some_and(|t| t.elapsed() < REGION_DETECT_RETRY_AFTER)
+                        {
+                            continue 'nodes;
+                        }
+                    }
+                    if resolves >= REGION_DETECT_MAX_RESOLVES {
+                        continue 'nodes;
+                    }
+                    resolves += 1;
+                    // Bound DNS like helpers::resolve_public_host_port:
+                    // lookup_host runs getaddrinfo on the blocking pool.
+                    let resolved = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        tokio::net::lookup_host((host.as_str(), 443u16)),
+                    )
+                    .await;
+                    match resolved {
+                        Ok(Ok(addrs)) => {
+                            if let Some(ip) = pick_public_ip(addrs.map(|a| a.ip())) {
+                                chosen = Some(ip);
+                                chosen_via_domain = true;
+                                break;
+                            }
+                            // Domain resolves only to private/reserved
+                            // addresses: try the next source.
+                        }
+                        _ => {
+                            // DNS failure/timeout: do not fall through
+                            // to a different source IP and flap the
+                            // recorded origin; back off instead.
+                            detect_state
+                                .lock()
+                                .await
+                                .failures
+                                .insert(id, Instant::now());
+                            continue 'nodes;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(ip) = chosen else {
+            // No public source IP (private-only node, empty fields):
+            // retry hourly rather than re-checking every minute.
+            if !candidates.is_empty() && detected.trim().is_empty() {
+                detect_state
+                    .lock()
+                    .await
+                    .failures
+                    .insert(id, Instant::now());
+            }
+            continue;
+        };
+        if !region_lookup_needed(&detected, &detected_from, ip) {
+            if chosen_via_domain {
+                detect_state
+                    .lock()
+                    .await
+                    .domain_checked
+                    .insert(id, Instant::now());
+            }
+            continue;
+        }
+        lookups += 1;
+        match lookup_country_code(&state.http, ip).await {
+            Some(code) => {
+                if let Ok(conn) = state.db.get() {
+                    let _ = conn.execute(
+                        "UPDATE node SET region_detected = ?1, region_detected_from = ?2
+                         WHERE id = ?3",
+                        params![code, ip.to_string(), id],
+                    );
+                }
+                let mut ds = detect_state.lock().await;
+                ds.failures.remove(&id);
+                if chosen_via_domain {
+                    ds.domain_checked.insert(id, Instant::now());
+                }
+            }
+            None => {
+                warn!(node_id = id, %ip, "region detection lookup failed");
+                detect_state
+                    .lock()
+                    .await
+                    .failures
+                    .insert(id, Instant::now());
+            }
+        }
+    }
+}
+
 async fn refresh_due_remote_sources(state: &AppState) {
     let due: Vec<i64> = state
         .db
@@ -918,6 +1253,91 @@ mod tests {
         conn.execute("UPDATE node_group SET inbound_ids = '10' WHERE id = 5", [])
             .unwrap();
         assert!(subscription_served_by_node(&conn, 1, &node_inbounds));
+    }
+
+    #[test]
+    fn region_candidates_prefer_v4_and_dedupe() {
+        let ip = |s: &str| HostCandidate::Ip(s.parse().unwrap());
+        assert_eq!(
+            node_host_candidates("1.2.3.4", "example.com"),
+            vec![ip("1.2.3.4"), HostCandidate::Domain("example.com".into())]
+        );
+        assert_eq!(node_host_candidates("", "5.6.7.8"), vec![ip("5.6.7.8")]);
+        assert_eq!(node_host_candidates("1.2.3.4", "1.2.3.4"), vec![ip("1.2.3.4")]);
+        assert_eq!(node_host_candidates("  ", ""), vec![]);
+        // host:port and bracketed IPv6 forms are tolerated.
+        assert_eq!(node_host_candidates("", "1.2.3.4:8443"), vec![ip("1.2.3.4")]);
+        assert_eq!(
+            node_host_candidates("", "[2606:4700:4700::1111]"),
+            vec![ip("2606:4700:4700::1111")]
+        );
+        assert_eq!(node_host_candidates("", "not a host!"), vec![]);
+    }
+
+    #[test]
+    fn region_public_ip_skips_private_and_reserved() {
+        for public in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(is_public_ip(public.parse().unwrap()), "{public}");
+        }
+        for blocked in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "192.0.2.1",
+            "198.51.100.2",
+            "203.0.113.9",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "2001:db8::1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(!is_public_ip(blocked.parse().unwrap()), "{blocked}");
+        }
+        // DNS answers: first public wins, private siblings are skipped.
+        let addrs: Vec<IpAddr> = ["10.0.0.1", "192.168.1.1", "1.1.1.1", "8.8.8.8"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(pick_public_ip(addrs), Some("1.1.1.1".parse().unwrap()));
+        assert_eq!(pick_public_ip(["10.0.0.1".parse::<IpAddr>().unwrap()]), None);
+    }
+
+    #[test]
+    fn region_country_code_validation() {
+        assert_eq!(parse_country_code("HK"), Some("HK".into()));
+        assert_eq!(parse_country_code(" us\n"), Some("US".into()));
+        assert_eq!(parse_country_code("XX"), None);
+        assert_eq!(parse_country_code("USA"), None);
+        assert_eq!(parse_country_code("H1"), None);
+        assert_eq!(parse_country_code(""), None);
+        assert_eq!(parse_country_code("{\"error\":true}"), None);
+    }
+
+    #[test]
+    fn region_lookup_needed_rules() {
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        assert!(region_lookup_needed("", "", ip));
+        assert!(region_lookup_needed("", "1.2.3.4", ip));
+        assert!(!region_lookup_needed("HK", "1.2.3.4", ip));
+        assert!(region_lookup_needed("HK", "5.6.7.8", ip));
+        assert!(region_lookup_needed("HK", "", ip));
+    }
+
+    #[test]
+    fn region_detect_enabled_parsing() {
+        assert!(region_detect_enabled(None));
+        assert!(region_detect_enabled(Some("true")));
+        assert!(region_detect_enabled(Some("1")));
+        assert!(!region_detect_enabled(Some("false")));
+        assert!(!region_detect_enabled(Some(" FALSE ")));
+        assert!(!region_detect_enabled(Some("0")));
+        assert!(!region_detect_enabled(Some("off")));
     }
 
     #[test]
