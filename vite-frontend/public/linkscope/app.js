@@ -2297,7 +2297,7 @@
       $('#sign-out').hidden = !frame.signedIn;
       $('#phone-sign-out').hidden = !frame.signedIn;
       $$('[data-admin-link]').forEach((link) => {
-        link.href = '/';
+        link.href = '/dashboard';
       });
       $('#clock').textContent = D.time(frame.now, true);
       const stale = frame.lastReport == null || frame.now - frame.lastReport > 15000;

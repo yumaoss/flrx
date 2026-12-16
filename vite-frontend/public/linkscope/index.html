@@ -60,7 +60,7 @@
               </button>
             </div>
             <div class="map-tools">
-              <a class="icon-button admin-link" data-admin-link href="/" target="_top" aria-label="返回面板" title="拓扑管理"
+              <a class="icon-button admin-link" data-admin-link href="/dashboard" target="_top" aria-label="进入面板" title="进入面板"
                 ><i data-icon="settings"></i
               ></a>
               <button
@@ -74,12 +74,12 @@
                 <i data-icon="expand"></i>
               </button>
             </div>
-            <button class="control" id="sign-out" type="button" hidden>退出</button>
+            <button class="control" id="sign-out" type="button">退出</button>
             <button id="phone-menu-open" class="phone-only icon-button" type="button" aria-label="面板设置" aria-haspopup="dialog"><i data-icon="settings"></i></button>
           </div>
         </header>
         <div id="topology-canvas" class="topology-canvas">
-          <div id="empty-map" hidden>尚未配置节点<a data-admin hidden href="/" target="_top">返回面板</a></div>
+          <div id="empty-map" hidden>尚未配置节点<a data-admin hidden href="/dashboard" target="_top">进入面板</a></div>
           <div id="map-stage" class="map-stage">
             <svg id="map-lines" aria-hidden="true"></svg>
             <div id="map-labels"></div>
@@ -135,8 +135,8 @@
       </div></div>
       <button type="button" id="phone-install"><i data-icon="install"></i>添加到主屏幕</button>
       <p id="install-help" role="status" hidden></p>
-      <a data-admin-link href="/" target="_top"><i data-icon="settings"></i>拓扑管理</a>
-      <button id="phone-sign-out" type="button" hidden>退出登录</button>
+      <a data-admin-link href="/dashboard" target="_top"><i data-icon="settings"></i>进入面板</a>
+      <button id="phone-sign-out" type="button">退出登录</button>
     </dialog>
   </body>
 </html>

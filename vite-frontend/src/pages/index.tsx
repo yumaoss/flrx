@@ -137,7 +137,11 @@ export default function IndexPage() {
       writeLoginSession(result.data);
       toast.success(t("登录成功"));
       navigate(
-        result.data.requirePasswordChange ? "/change-password" : "/dashboard",
+        result.data.requirePasswordChange
+          ? "/change-password"
+          : result.data.role_id === 0
+            ? "/topology"
+            : "/forward",
       );
     } catch {
       toast.error(t("通行证密钥登录已取消或失败"));
@@ -213,7 +217,7 @@ export default function IndexPage() {
 
       // 登录成功
       toast.success(t("登录成功"));
-      navigate(response.data.role_id === 0 ? "/dashboard" : "/forward");
+      navigate(response.data.role_id === 0 ? "/topology" : "/forward");
     } catch {
       toast.error(t("网络错误，请稍后重试"));
     } finally {

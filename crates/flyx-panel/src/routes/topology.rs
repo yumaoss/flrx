@@ -11,6 +11,37 @@ use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+/// Completion time (ms) of the most recent per-link sampling round
+/// run by jobs.rs; 0 = no round has completed since panel start.
+///
+/// linkscope's frontend flags `now - lastReport > 15s` as 上报已中断.
+/// Our honest equivalent of "last report" is the last completed
+/// sampling round: samples are written during the round, so the
+/// newest sample alone can lag the round end (and with a 10s round
+/// interval, either timestamp stays inside the 15s window while the
+/// sampler is alive; if rounds stop, lastReport goes stale for real).
+static LAST_LINK_SAMPLE_ROUND_MS: AtomicI64 = AtomicI64::new(0);
+
+/// Record a completed sampling round (called by jobs.rs).
+pub fn record_link_sample_round(ts_ms: i64) {
+    LAST_LINK_SAMPLE_ROUND_MS.fetch_max(ts_ms, Ordering::Relaxed);
+}
+
+/// Last completed sampling round, if any since panel start.
+pub fn last_link_sample_round() -> Option<i64> {
+    match LAST_LINK_SAMPLE_ROUND_MS.load(Ordering::Relaxed) {
+        0 => None,
+        ts => Some(ts),
+    }
+}
+
+/// ls `lastReport`: newest sample vs last completed sampling round,
+/// whichever is later; `None` only when neither exists yet.
+pub fn ls_last_report(latest_sample_ms: Option<i64>, last_round_ms: Option<i64>) -> Option<i64> {
+    latest_sample_ms.max(last_round_ms)
+}
 
 #[derive(Debug, Clone)]
 pub struct TopoNode {
@@ -650,11 +681,13 @@ fn ls_bad(msg: &str) -> (StatusCode, Json<Value>) {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
 }
 
-/// Latest host reading per node from node_metric (linkscope host shape).
-fn load_node_readings(conn: &Connection) -> HashMap<i64, Value> {
+/// Latest host reading per node from node_metric (linkscope host
+/// shape), plus each reading's timestamp (ms) for the node `last`.
+fn load_node_readings(conn: &Connection) -> (HashMap<i64, Value>, HashMap<i64, i64>) {
     let mut out = HashMap::new();
+    let mut last = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT node_id, cpu_usage, memory_usage, disk_usage, net_in_speed, net_out_speed
+        "SELECT node_id, cpu_usage, memory_usage, disk_usage, net_in_speed, net_out_speed, timestamp
          FROM node_metric WHERE id IN (SELECT MAX(id) FROM node_metric GROUP BY node_id)",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
@@ -665,10 +698,12 @@ fn load_node_readings(conn: &Connection) -> HashMap<i64, Value> {
                 r.get::<_, f64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         }) {
             for row in rows.flatten() {
-                let (id, cpu, mem, disk, in_bps, out_bps) = row;
+                let (id, cpu, mem, disk, in_bps, out_bps, ts) = row;
+                last.insert(id, ts);
                 // net_*_speed are bytes/s; linkscope up/down are Mbps.
                 out.insert(
                     id,
@@ -681,7 +716,7 @@ fn load_node_readings(conn: &Connection) -> HashMap<i64, Value> {
             }
         }
     }
-    out
+    (out, last)
 }
 
 fn load_samples_since(conn: &Connection, start_ms: i64) -> Vec<Sample> {
@@ -861,9 +896,11 @@ pub fn build_ls_state(
     latest: &HashMap<String, (f64, f64, bool, i64)>,
     baselines: &HashMap<String, Option<f64>>,
     readings: &HashMap<i64, Value>,
+    metric_last: &HashMap<i64, i64>,
     samples_1h: &[Sample],
     now: i64,
     trend_scope: Option<&str>,
+    last_sample_round_ms: Option<i64>,
 ) -> Value {
     let ext_id = |l: &TopoLink| format!("ext-{}", l.key);
     let node_ls_id = |id: i64| format!("n{id}");
@@ -892,8 +929,12 @@ pub fn build_ls_state(
         .flat_map(|l| [Some(l.from_node_id), l.to_node_id])
         .flatten()
         .collect();
+    // Node `last` = newest evidence the node reported: its latest
+    // link sample or its latest host metric, whichever is newer.
+    // (The frontend only displays this; node staleness comes from the
+    // `state` field, which tracks the live ws connection.)
     let last_by_node: HashMap<i64, i64> = {
-        let mut m: HashMap<i64, i64> = HashMap::new();
+        let mut m: HashMap<i64, i64> = metric_last.clone();
         for l in &topo.links {
             if let Some((_, _, _, ts)) = latest.get(&l.key) {
                 let e = m.entry(l.from_node_id).or_insert(*ts);
@@ -1165,7 +1206,7 @@ pub fn build_ls_state(
         "routes": routes_json,
         "summaries": summaries,
         "events": [],
-        "lastReport": latest.values().map(|x| x.3).max(),
+        "lastReport": ls_last_report(latest.values().map(|x| x.3).max(), last_sample_round_ms),
         "accessRole": "admin",
         "signedIn": true,
         "trends": trends,
@@ -1199,7 +1240,7 @@ pub async fn ls_state(
         .into_iter()
         .map(|(k, v)| (k, baseline_median(v)))
         .collect();
-    let readings = load_node_readings(&conn);
+    let (readings, metric_last) = load_node_readings(&conn);
     let samples_1h: Vec<Sample> = samples_24h
         .into_iter()
         .filter(|s| s.ts >= now - 3_600_000 - 90_000)
@@ -1211,9 +1252,11 @@ pub async fn ls_state(
             &latest,
             &baselines,
             &readings,
+            &metric_last,
             &samples_1h,
             now,
             q.trend.as_deref(),
+            last_link_sample_round(),
         )),
     )
 }
@@ -1656,7 +1699,18 @@ mod tests {
         latest.insert("t1:f9".to_string(), (30.0, 0.0, true, 1000));
         let baselines = HashMap::new();
         let readings = HashMap::new();
-        let state = build_ls_state(&topo, &latest, &baselines, &readings, &[], 2000, Some("all"));
+        let metric_last: HashMap<i64, i64> = [(1, 1500)].into_iter().collect();
+        let state = build_ls_state(
+            &topo,
+            &latest,
+            &baselines,
+            &readings,
+            &metric_last,
+            &[],
+            2000,
+            Some("all"),
+            Some(1800),
+        );
         assert_eq!(state["accessRole"], "admin");
         assert_eq!(state["signedIn"], true);
         assert_eq!(state["revision"], 1);
@@ -1683,7 +1737,12 @@ mod tests {
         assert_eq!(state["summaries"]["all"]["online"], 1);
         assert_eq!(state["summaries"]["all"]["delay"], 50.0);
         assert_eq!(state["trends"]["all"].as_array().unwrap().len(), 22);
-        assert_eq!(state["lastReport"], 1000);
+        // lastReport = last completed sampling round when it is newer
+        // than the newest sample (else the page cries 上报已中断).
+        assert_eq!(state["lastReport"], 1800);
+        // Node last merges link samples with host-metric timestamps.
+        assert_eq!(state["nodes"][0]["last"], 1500);
+        assert_eq!(state["nodes"][1]["last"], 1000);
     }
 
     #[test]
@@ -1694,6 +1753,18 @@ mod tests {
         assert_eq!(country_code_of("USA"), "");
         assert_eq!(country_code_of("H1"), "");
         assert_eq!(country_code_of(""), "");
+    }
+
+    #[test]
+    fn ls_last_report_picks_newer_of_sample_and_round() {
+        assert_eq!(ls_last_report(Some(1000), Some(1800)), Some(1800));
+        assert_eq!(ls_last_report(Some(2000), Some(1800)), Some(2000));
+        assert_eq!(ls_last_report(Some(1000), None), Some(1000));
+        assert_eq!(ls_last_report(None, Some(1800)), Some(1800));
+        assert_eq!(ls_last_report(None, None), None);
+        // Round recording is monotonic and starts unset-or-set.
+        record_link_sample_round(123_456);
+        assert!(last_link_sample_round().is_some_and(|ts| ts >= 123_456));
     }
 
     #[test]

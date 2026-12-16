@@ -7,7 +7,7 @@ use crate::nft_sync::{
     MAX_TELEMETRY_SAMPLES,
 };
 use crate::routes::monitor::run_service_check;
-use crate::routes::topology::derive_topology;
+use crate::routes::topology::{derive_topology, record_link_sample_round};
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
 use chrono::{Datelike, NaiveDate, Utc};
@@ -437,18 +437,25 @@ fn ingest_kernel_status_tx(
 
 pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
     tokio::spawn(async move {
+        // Per-link topology sampling runs every 10s (linkscope flags
+        // lastReport older than 15s as 上报已中断); it has its own
+        // semaphore so a slow round skips ticks instead of piling up,
+        // and it no longer waits behind the 30s quality sampling.
+        let mut tick_10s = interval(Duration::from_secs(10));
         let mut tick_15s = interval(Duration::from_secs(15));
         let mut tick_30s = interval(Duration::from_secs(30));
         let mut tick_60s = interval(Duration::from_secs(60));
         let mut tick_1h = interval(Duration::from_secs(3600));
 
         // Skip initial immediate ticks so startup stays clean
+        tick_10s.tick().await;
         tick_15s.tick().await;
         tick_30s.tick().await;
         tick_60s.tick().await;
         tick_1h.tick().await;
 
         let quality_sem = Arc::new(Semaphore::new(1));
+        let link_sem = Arc::new(Semaphore::new(1));
         let monitor_sem = Arc::new(Semaphore::new(1));
         let remote_sem = Arc::new(Semaphore::new(1));
         let region_sem = Arc::new(Semaphore::new(1));
@@ -460,6 +467,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         {
             let init_state = state.clone();
             let q_sem = quality_sem.clone();
+            let l_sem = link_sem.clone();
             let m_sem = monitor_sem.clone();
             let m_last = monitor_last_checked.clone();
             let r_sem = region_sem.clone();
@@ -479,6 +487,8 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                 }
                 if let Ok(_p) = q_sem.try_acquire_owned() {
                     sample_tunnel_quality_and_metrics(&init_state).await;
+                }
+                if let Ok(_p) = l_sem.try_acquire_owned() {
                     sample_link_measurements(&init_state).await;
                 }
                 if let Ok(_p) = m_sem.try_acquire_owned() {
@@ -497,6 +507,18 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         break;
                     }
                 }
+                _ = tick_10s.tick() => {
+                    // try_acquire: if the previous round is still
+                    // running (many links, serial TcpPing), skip this
+                    // tick rather than queueing rounds back to back.
+                    if let Ok(permit) = link_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            sample_link_measurements(&st).await;
+                        });
+                    }
+                }
                 _ = tick_15s.tick() => {
                     if let Ok(permit) = monitor_sem.clone().try_acquire_owned() {
                         let st = state.clone();
@@ -513,7 +535,6 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         tokio::spawn(async move {
                             let _permit = permit;
                             sample_tunnel_quality_and_metrics(&st).await;
-                            sample_link_measurements(&st).await;
                         });
                     }
                 }
@@ -743,6 +764,8 @@ async fn sample_tunnel_quality_and_metrics(state: &AppState) {
 
 /// Topology per-link sampling: TcpPing each derived link from its
 /// from-node agent and record latency/loss for state + history.
+/// Runs every 10s; on completion it stamps the round time that the
+/// ls state reports as `lastReport`.
 async fn sample_link_measurements(state: &AppState) {
     let links = {
         let Ok(conn) = state.db.get() else {
@@ -802,6 +825,7 @@ async fn sample_link_measurements(state: &AppState) {
             );
         }
     }
+    record_link_sample_round(Utc::now().timestamp_millis());
 }
 
 // ---------------------------------------------------------------------------

@@ -89,7 +89,7 @@ function preloadPages() {
   }, 2000);
 }
 
-const defaultHomePath = () => (isAdmin() ? "/dashboard" : "/forward");
+const defaultHomePath = () => (isAdmin() ? "/topology" : "/forward");
 
 const ProtectedRoute = ({
   children,
@@ -280,7 +280,7 @@ function App() {
       />
       <Route
         element={
-          <ProtectedRoute adminOnly>
+          <ProtectedRoute adminOnly skipLayout>
             <TopologyPage />
           </ProtectedRoute>
         }

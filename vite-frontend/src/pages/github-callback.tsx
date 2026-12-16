@@ -50,7 +50,11 @@ export default function GithubCallbackPage() {
         writeLoginSession(res.data);
         toast.success("登录成功");
         navigate(
-          res.data.requirePasswordChange ? "/change-password" : "/dashboard",
+          res.data.requirePasswordChange
+            ? "/change-password"
+            : res.data.role_id === 0
+              ? "/topology"
+              : "/forward",
           { replace: true },
         );
       })
