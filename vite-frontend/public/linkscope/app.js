@@ -13,7 +13,7 @@
     offline: '离线',
     ingress: '无探针',
     ping: 'Ping 观测',
-    shared: '拼车节点',
+    shared: '落地节点',
     normal: '正常',
     degraded: '质量异常',
     critical: '严重',
@@ -185,7 +185,7 @@
     return (
       (n.unlimited || n.quotaGiB != null
         ? quotaReading(n)
-        : `<span class="card-reading">${n.kind === 'ping' ? '自建' : '拼车'}</span>`) + measured
+        : `<span class="card-reading">${'落地'}</span>`) + measured
     );
   }
   // The card edge shows probe state: solid mint online, dashed grey offline, quiet without a probe.
@@ -1611,7 +1611,7 @@
       return factBlock(
         '观测信息',
         'globe',
-        line('节点类型', shared ? '拼车落地 · 车主提供代理连接' : '自建落地 · 可 Ping') +
+        line('节点类型', shared ? '落地目标 · TCP 探测' : '落地目标 · TCP 探测') +
           line('主机探针', '未部署') +
           line('测量方式', shared ? 'TCP 延迟与超时率' : 'ICMP 延迟与丢包率') +
           line('测量来源', observers.join('、') || '暂无采样') +
