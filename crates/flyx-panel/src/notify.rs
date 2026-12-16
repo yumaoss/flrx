@@ -85,6 +85,58 @@ pub async fn send_telegram(
         .map_err(|_| "Telegram API 请求失败: 发送失败".to_string())
 }
 
+/// Human title for a webhook payload: the notice's first line with
+/// leading decoration (emoji / symbols) stripped, falling back to a
+/// per-event label.
+fn webhook_title(event_key: &str, text: &str) -> String {
+    let first = text.lines().next().unwrap_or("").trim();
+    let cleaned: String = first
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    match event_key {
+        "node_offline" => "服务器掉线 / 恢复",
+        "inbound_down" => "节点连不上 / 恢复",
+        "latency_bad" => "延迟 / 丢包异常",
+        "link_anomaly" => "拓扑链路异常 / 恢复",
+        "tunnel_failover" => "入口故障切换 / 恢复",
+        "route_change" => "回程线路变化",
+        "kernel_error" => "内核运行出错",
+        "node_expiry" => "服务器即将到期",
+        "user_quota" => "分享订阅流量 / 到期",
+        "backup_failed" => "Gist 备份失败",
+        "daily_report" => "每日汇总",
+        "test" => "通知测试",
+        _ => "FLYX 通知",
+    }
+    .to_string()
+}
+
+/// Webhook payload, matching the shape promised in the settings UI:
+/// `{"event","title","message","text","time","app"}`. `ts` (epoch
+/// ms) is kept as a compatibility field for receivers built against
+/// the earlier payload. `time` is RFC 3339 UTC.
+pub fn webhook_payload(event_key: &str, text: &str, app: &str, now_ms: i64) -> serde_json::Value {
+    let time = chrono::DateTime::from_timestamp_millis(now_ms)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default();
+    let app = if app.trim().is_empty() { "FLYX" } else { app.trim() };
+    json!({
+        "event": event_key,
+        "title": webhook_title(event_key, text),
+        "message": text,
+        "text": text,
+        "time": time,
+        "app": app,
+        "ts": now_ms,
+    })
+}
+
 /// Send one webhook notification. Error is generic (the URL may carry
 /// a secret path/query).
 pub async fn send_webhook(
@@ -92,13 +144,18 @@ pub async fn send_webhook(
     event_key: &str,
     text: &str,
 ) -> Result<reqwest::StatusCode, String> {
+    send_webhook_app(url, event_key, text, "FLYX").await
+}
+
+pub async fn send_webhook_app(
+    url: &str,
+    event_key: &str,
+    text: &str,
+    app: &str,
+) -> Result<reqwest::StatusCode, String> {
     post_public_json(
         url,
-        &json!({
-            "event": event_key,
-            "message": text,
-            "ts": Utc::now().timestamp_millis(),
-        }),
+        &webhook_payload(event_key, text, app, Utc::now().timestamp_millis()),
     )
     .await
     .map_err(|_| "Webhook URL 被拒绝或发送失败: 发送失败".to_string())
@@ -109,7 +166,7 @@ pub async fn send_webhook(
 /// No-op when notifications are disabled or the event is not
 /// selected. Failures are logged (channel + generic reason only).
 pub async fn send_notify(state: &AppState, event_key: &str, text: &str) {
-    let (token, chat_id, api_base, webhook) = {
+    let (token, chat_id, api_base, webhook, app) = {
         let Ok(conn) = state.db.get() else {
             return;
         };
@@ -127,7 +184,10 @@ pub async fn send_notify(state: &AppState, event_key: &str, text: &str) {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "https://api.telegram.org".into());
         let webhook = get_config_value(&conn, "notify_webhook_url").unwrap_or_default();
-        (token, chat_id, api_base, webhook)
+        let app = get_config_value(&conn, "app_name")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "FLYX".into());
+        (token, chat_id, api_base, webhook, app)
     };
 
     if !token.trim().is_empty() && !chat_id.trim().is_empty() {
@@ -138,7 +198,7 @@ pub async fn send_notify(state: &AppState, event_key: &str, text: &str) {
         }
     }
     if !webhook.trim().is_empty() {
-        match send_webhook(webhook.trim(), event_key, text).await {
+        match send_webhook_app(webhook.trim(), event_key, text, &app).await {
             Ok(status) if status.is_success() => {}
             Ok(status) => warn!(event_key, %status, "webhook notify rejected"),
             Err(e) => warn!(event_key, error = %e, "webhook notify failed"),
@@ -167,6 +227,29 @@ mod tests {
         assert!(event_selected(Some("LINK_ANOMALY"), "link_anomaly"));
         assert!(!event_selected(Some("node_offline,expiry"), "link_anomaly"));
         assert!(!event_selected(Some("link_anomaly2"), "link_anomaly"));
+    }
+
+    #[test]
+    fn webhook_payload_shape() {
+        // 2026-12-16T01:00:00Z
+        let p = webhook_payload(
+            "node_offline",
+            "🔴 服务器掉线\n节点: hk-1",
+            "My Panel",
+            1_797_000_000_000,
+        );
+        assert_eq!(p["event"], "node_offline");
+        assert_eq!(p["title"], "服务器掉线");
+        assert_eq!(p["message"], p["text"]);
+        assert!(p["message"].as_str().unwrap().contains("hk-1"));
+        assert_eq!(p["app"], "My Panel");
+        assert_eq!(p["ts"], 1_797_000_000_000i64);
+        assert!(p["time"].as_str().unwrap().ends_with('Z'));
+        // Empty app / empty text fall back honestly.
+        let p = webhook_payload("route_change", "", "  ", 0);
+        assert_eq!(p["title"], "回程线路变化");
+        assert_eq!(p["app"], "FLYX");
+        assert_eq!(p["time"], "1970-01-01T00:00:00Z");
     }
 
     #[test]

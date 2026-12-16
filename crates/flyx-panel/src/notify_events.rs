@@ -10,16 +10,18 @@
 //! subscription quota/expiry, daily report) persist markers in
 //! vite_config so a panel restart does not re-send them.
 //!
-//! `route_change` has no evaluator: there is no periodic
-//! return-route classification (only a manual traceroute endpoint
-//! with no CN2/163 labelling) to observe. `backup_failed` is fired
-//! by the Gist auto-backup job in gist_backup.rs.
+//! `route_change` probes each node's return path once a day via the
+//! agent Traceroute command and compares the hop-path hash with the
+//! last successful baseline (a differing path is re-probed once
+//! before alerting, so ECMP jitter does not spam). It does not
+//! classify carriers (no CN2/163 labelling). `backup_failed` is
+//! fired by the Gist auto-backup job in gist_backup.rs.
 
 use crate::db::{get_config_value, set_config_value};
 use crate::notify::{event_enabled, send_notify};
 use crate::routes::monitor::{configured_latency_targets, probe_single_node_latency};
 use crate::state::AppState;
-use chrono::{Datelike, Timelike, Utc};
+use chrono::{Datelike, Offset, Timelike, Utc};
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -49,10 +51,102 @@ const ALERT_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 const MAX_PROBES_PER_ROUND: usize = 200;
 
 fn fmt_time(now_ms: i64) -> String {
-    let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    fmt_time_tz(now_ms, default_notify_tz())
+}
+
+fn default_notify_tz() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(8 * 3600).unwrap()
+}
+
+/// Notification timezone from `notify_timezone`. Empty/unset keeps
+/// the historical UTC+8 default so existing installs do not shift.
+/// Accepted: fixed offsets (`UTC+8`, `UTC-5:30`, `+08:00`, `+8`),
+/// `UTC`/`GMT`, a few no-DST IANA aliases, and `local`/`server`/
+/// `system` for the panel host's current offset. Anything else
+/// falls back to UTC+8 rather than guessing a DST rule.
+fn parse_notify_tz(raw: Option<&str>) -> chrono::FixedOffset {
+    let Some(raw) = raw.map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+        return default_notify_tz();
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "local" | "server" | "system" => return *chrono::Local::now().offset(),
+        "utc" | "gmt" | "z" => return chrono::FixedOffset::east_opt(0).unwrap(),
+        "asia/shanghai" | "asia/chongqing" | "asia/hong_kong" | "asia/taipei"
+        | "asia/singapore" | "asia/kuala_lumpur" | "asia/manila" => {
+            return default_notify_tz()
+        }
+        "asia/tokyo" | "asia/seoul" => {
+            return chrono::FixedOffset::east_opt(9 * 3600).unwrap()
+        }
+        _ => {}
+    }
+    let body = raw
+        .strip_prefix("UTC")
+        .or_else(|| raw.strip_prefix("utc"))
+        .or_else(|| raw.strip_prefix("GMT"))
+        .or_else(|| raw.strip_prefix("gmt"))
+        .unwrap_or(raw)
+        .trim();
+    let (sign, rest) = match body.strip_prefix('-') {
+        Some(r) => (-1i32, r),
+        None => (1i32, body.strip_prefix('+').unwrap_or(body)),
+    };
+    let (hours, minutes) = match rest.split_once(':') {
+        Some((h, m)) => (h.parse::<i32>(), m.parse::<i32>()),
+        None if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) => {
+            (rest[..2].parse::<i32>(), rest[2..].parse::<i32>())
+        }
+        None => (rest.parse::<i32>(), Ok(0)),
+    };
+    if let (Ok(h), Ok(m)) = (hours, minutes) {
+        if (0..=14).contains(&h) && (0..60).contains(&m) && h * 60 + m <= 14 * 60 {
+            if let Some(tz) = chrono::FixedOffset::east_opt(sign * (h * 3600 + m * 60)) {
+                return tz;
+            }
+        }
+    }
+    default_notify_tz()
+}
+
+fn tz_label(tz: chrono::FixedOffset) -> String {
+    let secs = tz.local_minus_utc();
+    let sign = if secs < 0 { '-' } else { '+' };
+    let abs = secs.abs();
+    if abs % 3600 == 0 {
+        format!("UTC{sign}{}", abs / 3600)
+    } else {
+        format!("UTC{sign}{}:{:02}", abs / 3600, (abs % 3600) / 60)
+    }
+}
+
+fn fmt_time_tz(now_ms: i64, tz: chrono::FixedOffset) -> String {
     chrono::DateTime::from_timestamp_millis(now_ms)
-        .map(|t| t.with_timezone(&tz).format("%Y-%m-%d %H:%M:%S UTC+8").to_string())
+        .map(|t| {
+            format!(
+                "{} {}",
+                t.with_timezone(&tz).format("%Y-%m-%d %H:%M:%S"),
+                tz_label(tz)
+            )
+        })
         .unwrap_or_default()
+}
+
+fn date_in_tz(now_ms: i64, tz: chrono::FixedOffset) -> String {
+    chrono::DateTime::from_timestamp_millis(now_ms)
+        .map(|t| {
+            let local = t.with_timezone(&tz);
+            format!("{:04}-{:02}-{:02}", local.year(), local.month(), local.day())
+        })
+        .unwrap_or_default()
+}
+
+fn notify_tz(state: &AppState) -> chrono::FixedOffset {
+    state
+        .db
+        .get()
+        .ok()
+        .map(|conn| parse_notify_tz(get_config_value(&conn, "notify_timezone").as_deref()))
+        .unwrap_or_else(default_notify_tz)
 }
 
 /// Names come from admin-entered fields; keep them single-line and
@@ -971,10 +1065,315 @@ async fn evaluate_user_quota(state: &AppState) {
 }
 
 // ---------------------------------------------------------------------------
-// daily_report: notify_daily_hour (default 9), UTC+8 — the same
-// fixed offset the rest of the panel's notices use. Sent once per
-// day at/after the configured hour; the date marker persists
-// across restarts.
+// route_change: once a day per node, traceroute from the node to a
+// domestic target (default 223.5.5.5, `notify_route_change_target`
+// overrides) via the agent, hash the hop path, compare with the
+// last successful baseline. A differing path is re-probed once
+// before alerting so ECMP jitter does not spam; the confirmed path
+// becomes the new baseline. No carrier classification (CN2/163
+// labelling is not attempted). Offline nodes are skipped (recorded,
+// retried later the same day); probe failures are recorded and
+// retried the next day. State persists in vite_config.
+// ---------------------------------------------------------------------------
+
+const ROUTE_CHANGE_STATE_KEY: &str = "notify_route_change_state";
+const ROUTE_CHANGE_DEFAULT_TARGET: &str = "223.5.5.5";
+const ROUTE_CHANGE_MAX_PROBES_PER_ROUND: usize = 20;
+
+static ROUTE_CHANGE_PROBING: AtomicBool = AtomicBool::new(false);
+
+fn valid_route_target(raw: &str) -> bool {
+    let t = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    !t.is_empty()
+        && t.len() <= 253
+        && (t.parse::<std::net::IpAddr>().is_ok()
+            || (!t.starts_with('-')
+                && !t.starts_with('.')
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')))
+}
+
+/// Hop IPs from an agent Traceroute response, normalized for path
+/// comparison: unanswered hops (`*`/empty) dropped, consecutive
+/// duplicates collapsed.
+fn normalize_route_hops(data: &Value) -> Vec<String> {
+    let mut hops: Vec<String> = Vec::new();
+    if let Some(arr) = data.get("hops").and_then(|v| v.as_array()) {
+        for h in arr {
+            let ip = h.get("ip").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if ip.is_empty() || ip == "*" || ip.parse::<std::net::IpAddr>().is_err() {
+                continue;
+            }
+            if hops.last().map(|p: &String| p.as_str()) != Some(ip) {
+                hops.push(ip.to_string());
+            }
+        }
+    }
+    hops
+}
+
+fn route_path_hash(hops: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(hops.join(">").as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RouteDecision {
+    /// No usable baseline yet: store silently.
+    Baseline,
+    Unchanged,
+    /// First probe differed but the confirm probe matched the
+    /// baseline: transient jitter, keep the baseline.
+    Transient,
+    /// Confirm probe still differs: alert, new baseline.
+    Changed,
+}
+
+fn route_decision(prev: Option<&str>, first: &str, confirm: Option<&str>) -> RouteDecision {
+    match prev {
+        None => RouteDecision::Baseline,
+        Some(p) if p == first => RouteDecision::Unchanged,
+        Some(p) => match confirm {
+            Some(c) if c == p => RouteDecision::Transient,
+            Some(_) => RouteDecision::Changed,
+            // Unconfirmed difference never alerts; caller keeps the
+            // old baseline and retries tomorrow.
+            None => RouteDecision::Transient,
+        },
+    }
+}
+
+async fn probe_route_once(state: &AppState, node_id: i64, target: &str) -> Result<Vec<String>, String> {
+    let is_ipv6 = target
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_ipv6())
+        .unwrap_or(false);
+    let resp = state
+        .ws
+        .send_command(
+            node_id,
+            "Traceroute",
+            json!({ "ip": target, "hops": 24, "ipv6": is_ipv6, "allowPrivate": true }),
+            Duration::from_secs(25),
+        )
+        .await
+        .map_err(|e| clean_name(&e.to_string(), "探测失败"))?;
+    if !resp.success {
+        return Err(clean_name(&resp.message, "探测失败"));
+    }
+    let data = resp.data.unwrap_or_else(|| json!({}));
+    let hops = normalize_route_hops(&data);
+    if hops.len() < 2 {
+        let err = data
+            .get("error")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("路径跳点不足，无法比对");
+        return Err(clean_name(err, "路径跳点不足，无法比对"));
+    }
+    Ok(hops)
+}
+
+fn load_route_state(state: &AppState) -> serde_json::Map<String, Value> {
+    state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| get_config_value(&conn, ROUTE_CHANGE_STATE_KEY))
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn save_route_state(state: &AppState, map: &serde_json::Map<String, Value>) {
+    if let Ok(conn) = state.db.get() {
+        let _ = set_config_value(
+            &conn,
+            ROUTE_CHANGE_STATE_KEY,
+            &Value::Object(map.clone()).to_string(),
+        );
+    }
+}
+
+/// Minute-tick entry: cheap checks inline, probing in a background
+/// task (serial traceroutes must not block other evaluators).
+fn evaluate_route_change(state: &AppState) {
+    if !global_enabled(state, "route_change") {
+        return;
+    }
+    if ROUTE_CHANGE_PROBING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let st = state.clone();
+    tokio::spawn(async move {
+        route_change_round(&st).await;
+        ROUTE_CHANGE_PROBING.store(false, Ordering::SeqCst);
+    });
+}
+
+async fn route_change_round(state: &AppState) {
+    if !global_enabled(state, "route_change") {
+        return;
+    }
+    let now = Utc::now().timestamp_millis();
+    let tz = notify_tz(state);
+    let today = date_in_tz(now, tz);
+    let target = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| get_config_value(&conn, "notify_route_change_target"))
+        .map(|v| v.trim().to_string())
+        .filter(|v| valid_route_target(v))
+        .unwrap_or_else(|| ROUTE_CHANGE_DEFAULT_TARGET.to_string());
+    let nodes = load_nodes(state);
+    let online: HashSet<i64> = state.ws.online_node_ids().await.into_iter().collect();
+    let mut map = load_route_state(state);
+    // Prune entries for deleted nodes.
+    let live: HashSet<String> = nodes.iter().map(|n| n.id.to_string()).collect();
+    map.retain(|k, _| live.contains(k));
+
+    let mut probed = 0usize;
+    for node in &nodes {
+        if !node_event_enabled(&node.notify_events, "route_change") {
+            continue;
+        }
+        let key = node.id.to_string();
+        let prev = map
+            .get(&key)
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if prev.get("attemptedDate").and_then(|v| v.as_str()) == Some(today.as_str()) {
+            continue;
+        }
+        if !online.contains(&node.id) {
+            // Honest skip, recorded once a day; retried on later
+            // ticks today if the node comes back.
+            if prev.get("skipDate").and_then(|v| v.as_str()) != Some(today.as_str()) {
+                let mut entry = prev.clone();
+                entry["skipDate"] = json!(today);
+                entry["status"] = json!("skipped_offline");
+                entry["updatedAt"] = json!(now);
+                map.insert(key, entry);
+                save_route_state(state, &map);
+            }
+            continue;
+        }
+        if probed >= ROUTE_CHANGE_MAX_PROBES_PER_ROUND {
+            break;
+        }
+        probed += 1;
+        let name = clean_name(&node.name, "未命名服务器");
+        // A target change invalidates the old baseline.
+        let prev_hash = if prev.get("target").and_then(|v| v.as_str()) == Some(target.as_str()) {
+            prev.get("hash").and_then(|v| v.as_str()).map(|s| s.to_string())
+        } else {
+            None
+        };
+        let prev_hops = prev.get("hops").and_then(|v| v.as_i64()).unwrap_or(0);
+
+        let first = probe_route_once(state, node.id, &target).await;
+        let (entry, notice) = match first {
+            Err(err) => (
+                json!({
+                    "hash": prev_hash.clone().unwrap_or_default(),
+                    "hops": prev_hops,
+                    "target": target,
+                    "attemptedDate": today,
+                    "status": "failed",
+                    "error": err,
+                    "updatedAt": now,
+                }),
+                None,
+            ),
+            Ok(hops) => {
+                let hash = route_path_hash(&hops);
+                match route_decision(prev_hash.as_deref(), &hash, None) {
+                    RouteDecision::Baseline | RouteDecision::Unchanged => (
+                        json!({
+                            "hash": hash, "hops": hops.len(), "target": target,
+                            "attemptedDate": today, "checkedDate": today,
+                            "status": "ok", "error": "", "updatedAt": now,
+                        }),
+                        None,
+                    ),
+                    _ => {
+                        // Differed: confirm once before alerting.
+                        match probe_route_once(state, node.id, &target).await {
+                            Ok(confirm_hops) => {
+                                let confirm_hash = route_path_hash(&confirm_hops);
+                                match route_decision(
+                                    prev_hash.as_deref(),
+                                    &hash,
+                                    Some(&confirm_hash),
+                                ) {
+                                    RouteDecision::Changed => {
+                                        let text = format!(
+                                            "🔀 回程线路变化\n服务器: {name}\n探测目标: {target}\n路径: {} 跳 → {} 跳（路径哈希 {} → {}）\n时间: {}",
+                                            prev_hops,
+                                            confirm_hops.len(),
+                                            prev_hash.as_deref().unwrap_or("").chars().take(8).collect::<String>(),
+                                            confirm_hash.chars().take(8).collect::<String>(),
+                                            fmt_time_tz(now, tz),
+                                        );
+                                        (
+                                            json!({
+                                                "hash": confirm_hash, "hops": confirm_hops.len(),
+                                                "target": target, "attemptedDate": today,
+                                                "checkedDate": today, "status": "changed",
+                                                "error": "", "updatedAt": now,
+                                            }),
+                                            Some(text),
+                                        )
+                                    }
+                                    _ => (
+                                        json!({
+                                            "hash": prev_hash.clone().unwrap_or_default(),
+                                            "hops": prev_hops, "target": target,
+                                            "attemptedDate": today, "checkedDate": today,
+                                            "status": "ok", "error": "", "updatedAt": now,
+                                        }),
+                                        None,
+                                    ),
+                                }
+                            }
+                            Err(err) => (
+                                json!({
+                                    "hash": prev_hash.clone().unwrap_or_default(),
+                                    "hops": prev_hops, "target": target,
+                                    "attemptedDate": today, "status": "unconfirmed",
+                                    "error": err, "updatedAt": now,
+                                }),
+                                None,
+                            ),
+                        }
+                    }
+                }
+            }
+        };
+        map.insert(key, entry);
+        save_route_state(state, &map);
+        if let Some(text) = notice {
+            dispatch(state, "route_change", text);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// daily_report: notify_daily_hour (default 9) in the notification
+// timezone (`notify_timezone`, default UTC+8 for compatibility;
+// `local` = panel host offset). Sent once per day at/after the
+// configured hour; the date marker persists across restarts.
 // ---------------------------------------------------------------------------
 
 fn parse_daily_hour(raw: Option<&str>) -> u32 {
@@ -983,10 +1382,14 @@ fn parse_daily_hour(raw: Option<&str>) -> u32 {
         .unwrap_or(9)
 }
 
-/// Some(date) when the daily report is due: at/after `hour` UTC+8
-/// and not yet sent on that date.
-fn daily_due_date(now_ms: i64, hour: u32, last_sent_date: Option<&str>) -> Option<String> {
-    let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+/// Some(date) when the daily report is due: at/after `hour` in
+/// `tz` and not yet sent on that date.
+fn daily_due_date(
+    now_ms: i64,
+    hour: u32,
+    last_sent_date: Option<&str>,
+    tz: chrono::FixedOffset,
+) -> Option<String> {
     let local = chrono::DateTime::from_timestamp_millis(now_ms)?.with_timezone(&tz);
     if local.hour() < hour {
         return None;
@@ -1012,8 +1415,9 @@ async fn evaluate_daily_report(state: &AppState, online: &HashSet<i64>) {
         return;
     };
     let hour = parse_daily_hour(get_config_value(&conn, "notify_daily_hour").as_deref());
+    let tz = parse_notify_tz(get_config_value(&conn, "notify_timezone").as_deref());
     let last = get_config_value(&conn, DAILY_MARKER_KEY);
-    let Some(date) = daily_due_date(now, hour, last.as_deref()) else {
+    let Some(date) = daily_due_date(now, hour, last.as_deref(), tz) else {
         return;
     };
     let total = nodes.len();
@@ -1090,7 +1494,7 @@ async fn evaluate_daily_report(state: &AppState, online: &HashSet<i64>) {
     if !offline_names.is_empty() {
         text.push_str(&format!("\n离线服务器: {}", offline_names.join("、")));
     }
-    text.push_str(&format!("\n时间: {}", fmt_time(now)));
+    text.push_str(&format!("\n时间: {}", fmt_time_tz(now, tz)));
     dispatch(state, "daily_report", text);
 }
 
@@ -1113,6 +1517,7 @@ pub async fn evaluate_notify_events(state: &AppState) {
     evaluate_user_quota(state).await;
     let online: HashSet<i64> = state.ws.online_node_ids().await.into_iter().collect();
     evaluate_daily_report(state, &online).await;
+    evaluate_route_change(state);
     evaluate_inbound_down(state).await;
     evaluate_latency_bad(state).await;
     EVALUATING.store(false, Ordering::SeqCst);
@@ -1301,6 +1706,76 @@ mod tests {
     }
 
     #[test]
+    fn notify_timezone_parsing() {
+        // Default / invalid keep the historical UTC+8.
+        assert_eq!(parse_notify_tz(None).local_minus_utc(), 8 * 3600);
+        assert_eq!(parse_notify_tz(Some("")).local_minus_utc(), 8 * 3600);
+        assert_eq!(parse_notify_tz(Some("Mars/Olympus")).local_minus_utc(), 8 * 3600);
+        assert_eq!(parse_notify_tz(Some("Asia/Shanghai")).local_minus_utc(), 8 * 3600);
+        assert_eq!(parse_notify_tz(Some("UTC")).local_minus_utc(), 0);
+        assert_eq!(parse_notify_tz(Some("UTC+9")).local_minus_utc(), 9 * 3600);
+        assert_eq!(parse_notify_tz(Some("UTC-5:30")).local_minus_utc(), -(5 * 3600 + 1800));
+        assert_eq!(parse_notify_tz(Some("+08:00")).local_minus_utc(), 8 * 3600);
+        assert_eq!(parse_notify_tz(Some("-0500")).local_minus_utc(), -5 * 3600);
+        assert_eq!(parse_notify_tz(Some("UTC+99")).local_minus_utc(), 8 * 3600);
+        assert_eq!(tz_label(parse_notify_tz(Some("UTC-5:30"))), "UTC-5:30");
+        assert_eq!(tz_label(parse_notify_tz(None)), "UTC+8");
+        // Daily due honours the configured offset: 01:00Z is 09:00
+        // at UTC+8 but 10:00 at UTC+9 (previous date at UTC-5).
+        let t = chrono::DateTime::parse_from_rfc3339("2026-12-16T01:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            daily_due_date(t, 9, None, parse_notify_tz(Some("UTC+9"))).as_deref(),
+            Some("2026-12-16")
+        );
+        assert_eq!(daily_due_date(t, 9, None, parse_notify_tz(Some("UTC-5"))).as_deref(), Some("2026-12-15"));
+        assert_eq!(date_in_tz(t, parse_notify_tz(Some("UTC-5"))), "2026-12-15");
+    }
+
+    #[test]
+    fn route_change_path_hash_and_decision() {
+        let data = json!({"hops": [
+            {"hop": 1, "ip": "10.0.0.1"},
+            {"hop": 2, "ip": "*"},
+            {"hop": 3, "ip": "59.43.1.1"},
+            {"hop": 4, "ip": "59.43.1.1"},
+            {"hop": 5, "ip": "223.5.5.5"},
+        ]});
+        let hops = normalize_route_hops(&data);
+        assert_eq!(hops, vec!["10.0.0.1", "59.43.1.1", "223.5.5.5"]);
+        let h1 = route_path_hash(&hops);
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, route_path_hash(&hops.clone()));
+        let other = route_path_hash(&["10.0.0.1".into(), "202.97.1.1".into(), "223.5.5.5".into()]);
+        assert_ne!(h1, other);
+
+        assert_eq!(route_decision(None, &h1, None), RouteDecision::Baseline);
+        assert_eq!(route_decision(Some(&h1), &h1, None), RouteDecision::Unchanged);
+        // Differed then confirm matched baseline: transient.
+        assert_eq!(
+            route_decision(Some(&h1), &other, Some(&h1)),
+            RouteDecision::Transient
+        );
+        // Differed and confirm still differs: changed.
+        assert_eq!(
+            route_decision(Some(&h1), &other, Some(&other)),
+            RouteDecision::Changed
+        );
+        // Unconfirmed never alerts.
+        assert_eq!(
+            route_decision(Some(&h1), &other, None),
+            RouteDecision::Transient
+        );
+
+        assert!(valid_route_target("223.5.5.5"));
+        assert!(valid_route_target("dns.example.com"));
+        assert!(!valid_route_target("-oProxyCommand=x"));
+        assert!(!valid_route_target(""));
+        assert!(!valid_route_target("a b"));
+    }
+
+    #[test]
     fn daily_report_due_rules() {
         assert_eq!(parse_daily_hour(None), 9);
         assert_eq!(parse_daily_hour(Some("")), 9);
@@ -1314,26 +1789,26 @@ mod tests {
             .unwrap()
             .timestamp_millis();
         assert_eq!(
-            daily_due_date(nine_am_cst - 60_000, 9, None),
+            daily_due_date(nine_am_cst - 60_000, 9, None, default_notify_tz()),
             None,
             "before the configured hour"
         );
         assert_eq!(
-            daily_due_date(nine_am_cst, 9, None).as_deref(),
+            daily_due_date(nine_am_cst, 9, None, default_notify_tz()).as_deref(),
             Some("2026-12-16")
         );
         assert_eq!(
-            daily_due_date(nine_am_cst + 3_600_000, 9, Some("2026-12-16")),
+            daily_due_date(nine_am_cst + 3_600_000, 9, Some("2026-12-16"), default_notify_tz()),
             None,
             "already sent today"
         );
         assert_eq!(
-            daily_due_date(nine_am_cst + DAY_MS, 9, Some("2026-12-16")).as_deref(),
+            daily_due_date(nine_am_cst + DAY_MS, 9, Some("2026-12-16"), default_notify_tz()).as_deref(),
             Some("2026-12-17")
         );
         // Panel down at the hour: still due later the same day.
         assert_eq!(
-            daily_due_date(nine_am_cst + 10 * 3_600_000, 9, Some("2026-12-15")).as_deref(),
+            daily_due_date(nine_am_cst + 10 * 3_600_000, 9, Some("2026-12-15"), default_notify_tz()).as_deref(),
             Some("2026-12-16")
         );
     }

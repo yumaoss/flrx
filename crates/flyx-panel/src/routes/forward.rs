@@ -1,8 +1,9 @@
 use crate::middleware::AuthUser;
 use crate::nft_sync::{set_forward_port_blocked, sync_node_nft_forwards};
 use crate::routes::helpers::{
-    compute_flow_limit_bytes, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty,
-    parse_port_ranges, port_in_ranges, resolve_public_host_port, str_field, ApiResult,
+    compute_flow_limit_bytes, diagnosis_stream_error, err_code, err_msg, i64_field, i64_vec_field,
+    ndjson_response, ok, ok_empty, parse_port_ranges, port_in_ranges, resolve_public_host_port,
+    str_field, ApiResult, DiagnosisEmitter,
 };
 use crate::state::AppState;
 use axum::{
@@ -10,7 +11,8 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use flyx_common::nft::parse_single_target;
+use flyx_common::nft::parse_multi_target;
+use flyx_common::protocol::normalized_strategy;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -249,10 +251,59 @@ pub(crate) struct TunnelHop {
     pub node_name: String,
 }
 
+/// Pick a hop's connect address honoring the tunnel ip_preference
+/// ("" auto / "v4" / "v6"). An explicitly configured connect_ip always
+/// wins (admin pinned it); otherwise the preferred family's address
+/// is used, falling back to the other family, then server_ip (which
+/// may be a domain). Auto keeps the historical v4-first order.
+pub(crate) fn pick_connect_ip(
+    ip_preference: &str,
+    explicit: &str,
+    server_ip: &str,
+    server_ip_v4: &str,
+    server_ip_v6: &str,
+) -> String {
+    let explicit = explicit.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    let v4 = server_ip_v4.trim();
+    let v6 = server_ip_v6.trim();
+    let base = server_ip.trim();
+    let base_is_v6 = base
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_ipv6())
+        .unwrap_or(false);
+    let candidates: [&str; 3] = match ip_preference.trim() {
+        "v6" => [v6, if base_is_v6 { base } else { "" }, v4],
+        "v4" => [v4, if base_is_v6 { "" } else { base }, v6],
+        _ => [v4, base, v6],
+    };
+    for c in candidates {
+        if !c.is_empty() {
+            return c.to_string();
+        }
+    }
+    base.to_string()
+}
+
 pub(crate) fn load_tunnel_hops(conn: &rusqlite::Connection, tunnel_id: i64) -> Vec<TunnelHop> {
+    let ip_preference: String = conn
+        .query_row(
+            "SELECT COALESCE(ip_preference, '') FROM tunnel WHERE id = ?1",
+            params![tunnel_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let mut stmt = match conn.prepare(
         "SELECT ct.node_id, CAST(ct.chain_type AS INTEGER), COALESCE(ct.inx, 0),
-                COALESCE(NULLIF(ct.connect_ip, ''), NULLIF(n.server_ip_v4, ''), n.server_ip, ''),
+                COALESCE(ct.connect_ip, ''), COALESCE(n.server_ip, ''),
+                COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, ''),
                 COALESCE(n.port, '1000-65535'), COALESCE(n.name, '')
          FROM chain_tunnel ct
          JOIN node n ON n.id = ct.node_id
@@ -263,19 +314,37 @@ pub(crate) fn load_tunnel_hops(conn: &rusqlite::Connection, tunnel_id: i64) -> V
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    stmt.query_map(params![tunnel_id], |r| {
-        Ok(TunnelHop {
-            node_id: r.get(0)?,
-            chain_type: r.get(1)?,
-            inx: r.get(2)?,
-            connect_ip: r.get::<_, String>(3)?.trim().to_string(),
-            port_spec: r.get(4)?,
-            node_name: r.get(5)?,
+    let rows: Vec<(i64, i32, i64, String, String, String, String, String, String)> = stmt
+        .query_map(params![tunnel_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
         })
-    })
-    .ok()
-    .map(|it| it.flatten().collect())
-    .unwrap_or_default()
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    rows.into_iter()
+        .map(
+            |(node_id, chain_type, inx, explicit, server_ip, v4, v6, port_spec, node_name)| {
+                TunnelHop {
+                    node_id,
+                    chain_type,
+                    inx,
+                    connect_ip: pick_connect_ip(&ip_preference, &explicit, &server_ip, &v4, &v6),
+                    port_spec,
+                    node_name,
+                }
+            },
+        )
+        .collect()
 }
 
 pub(crate) fn format_host_port(host: &str, port: u16) -> String {
@@ -389,6 +458,7 @@ type ForwardListRow = (
     String,
     Option<String>,
     i32,
+    String,
 );
 
 pub async fn forward_list(
@@ -399,14 +469,14 @@ pub async fn forward_list(
         return err_code(-2, "数据库错误");
     };
     let sql = if auth.role_id == 0 {
-        "SELECT f.id, f.user_id, f.user_name, f.name, f.tunnel_id, t.name, t.traffic_ratio, f.remote_addr, f.in_flow, f.out_flow, f.status, f.inx, f.updated_time, fp.port, COALESCE(fp.in_ip, ''), n.server_ip, COALESCE(t.type, 1)
+        "SELECT f.id, f.user_id, f.user_name, f.name, f.tunnel_id, t.name, t.traffic_ratio, f.remote_addr, f.in_flow, f.out_flow, f.status, f.inx, f.updated_time, fp.port, COALESCE(fp.in_ip, ''), n.server_ip, COALESCE(t.type, 1), COALESCE(f.strategy, 'fifo')
          FROM forward f
          LEFT JOIN tunnel t ON t.id = f.tunnel_id
          LEFT JOIN forward_port fp ON fp.forward_id = f.id AND fp.hop_index = 0
          LEFT JOIN node n ON n.id = fp.node_id
          ORDER BY f.inx ASC, f.id ASC"
     } else {
-        "SELECT f.id, f.user_id, f.user_name, f.name, f.tunnel_id, t.name, t.traffic_ratio, f.remote_addr, f.in_flow, f.out_flow, f.status, f.inx, f.updated_time, fp.port, COALESCE(fp.in_ip, ''), n.server_ip, COALESCE(t.type, 1)
+        "SELECT f.id, f.user_id, f.user_name, f.name, f.tunnel_id, t.name, t.traffic_ratio, f.remote_addr, f.in_flow, f.out_flow, f.status, f.inx, f.updated_time, fp.port, COALESCE(fp.in_ip, ''), n.server_ip, COALESCE(t.type, 1), COALESCE(f.strategy, 'fifo')
          FROM forward f
          LEFT JOIN tunnel t ON t.id = f.tunnel_id
          LEFT JOIN forward_port fp ON fp.forward_id = f.id AND fp.hop_index = 0
@@ -439,6 +509,7 @@ pub async fn forward_list(
                 r.get(14)?,
                 r.get(15)?,
                 r.get(16)?,
+                r.get(17)?,
             ))
         })
         .ok()
@@ -464,6 +535,7 @@ pub async fn forward_list(
                 r.get(14)?,
                 r.get(15)?,
                 r.get(16)?,
+                r.get(17)?,
             ))
         })
         .ok()
@@ -490,6 +562,7 @@ pub async fn forward_list(
         in_ip,
         node_ip,
         tunnel_type,
+        strategy,
     ) in rows_raw
     {
         let hop_path = hop_paths_cache
@@ -545,10 +618,35 @@ pub async fn forward_list(
             "hopCount": hop_count,
             "hopPath": hop_path,
             "forwardMode": "agent",
-            "strategy": "fifo",
+            "strategy": normalized_strategy(&strategy),
         }));
     }
     ok(json!(list))
+}
+
+/// Validate a forward write's landing targets + strategy. Returns the
+/// normalized comma-joined remote_addr and strategy to store. A single
+/// target always stores fifo (strategy only matters multi-target).
+fn validate_forward_targets(
+    remote_addr: &str,
+    strategy_raw: &str,
+) -> Result<(String, &'static str, Vec<(String, u16)>), String> {
+    let targets = parse_multi_target(remote_addr).map_err(|e| e.to_string())?;
+    let strat = strategy_raw.trim().to_ascii_lowercase();
+    if !strat.is_empty() && !["fifo", "round", "rand"].contains(&strat.as_str()) {
+        return Err(format!("策略不合法: {strategy_raw}（应为 fifo 主备 / round 轮询 / rand 随机）"));
+    }
+    let strategy = if targets.len() > 1 {
+        normalized_strategy(&strat)
+    } else {
+        "fifo"
+    };
+    let normalized_addr = targets
+        .iter()
+        .map(|(h, p)| format_host_port(h, *p))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok((normalized_addr, strategy, targets))
 }
 
 pub async fn forward_create(
@@ -568,13 +666,16 @@ pub async fn forward_create(
     if name.is_empty() || tunnel_id <= 0 || remote_addr.is_empty() {
         return err_msg("转发名称、隧道和目标地址不能为空");
     }
-    let (target_host, target_port) = match parse_single_target(&remote_addr) {
-        Ok(t) => t,
-        Err(e) => return err_msg(e.to_string()),
-    };
+    let (remote_addr, strategy, targets) =
+        match validate_forward_targets(&remote_addr, &str_field(&req, &["strategy"])) {
+            Ok(v) => v,
+            Err(e) => return err_msg(e),
+        };
     if auth.role_id != 0 {
-        if let Err(e) = resolve_public_host_port(&target_host, target_port).await {
-            return err_msg(format!("目标地址不允许访问内网或保留地址: {e}"));
+        for (target_host, target_port) in &targets {
+            if let Err(e) = resolve_public_host_port(target_host, *target_port).await {
+                return err_msg(format!("目标地址不允许访问内网或保留地址: {e}"));
+            }
         }
     }
 
@@ -630,8 +731,8 @@ pub async fn forward_create(
 
         if let Err(e) = tx.execute(
             "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, strategy, created_time, updated_time, status, inx)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'fifo', ?6, ?6, 1, ?7)",
-            params![auth.user_id, auth.username, name, tunnel_id, remote_addr, now, inx],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1, ?8)",
+            params![auth.user_id, auth.username, name, tunnel_id, remote_addr, strategy, now, inx],
         ) {
             return err_code(-2, format!("创建转发失败: {e}"));
         }
@@ -676,13 +777,16 @@ pub async fn forward_update(
     if id <= 0 || name.is_empty() || remote_addr.is_empty() {
         return err_msg("转发参数不完整");
     }
-    let (target_host, target_port) = match parse_single_target(&remote_addr) {
-        Ok(t) => t,
-        Err(e) => return err_msg(e.to_string()),
-    };
+    let (remote_addr, strategy, targets) =
+        match validate_forward_targets(&remote_addr, &str_field(&req, &["strategy"])) {
+            Ok(v) => v,
+            Err(e) => return err_msg(e),
+        };
     if auth.role_id != 0 {
-        if let Err(e) = resolve_public_host_port(&target_host, target_port).await {
-            return err_msg(format!("目标地址不允许访问内网或保留地址: {e}"));
+        for (target_host, target_port) in &targets {
+            if let Err(e) = resolve_public_host_port(target_host, *target_port).await {
+                return err_msg(format!("目标地址不允许访问内网或保留地址: {e}"));
+            }
         }
     }
 
@@ -735,8 +839,8 @@ pub async fn forward_update(
         }
         let now = Utc::now().timestamp_millis();
         if let Err(e) = tx.execute(
-            "UPDATE forward SET name = ?1, tunnel_id = ?2, remote_addr = ?3, updated_time = ?4 WHERE id = ?5",
-            params![name, target_tid, remote_addr, now, id],
+            "UPDATE forward SET name = ?1, tunnel_id = ?2, remote_addr = ?3, strategy = ?4, updated_time = ?5 WHERE id = ?6",
+            params![name, target_tid, remote_addr, strategy, now, id],
         ) {
             return err_code(-2, format!("更新转发失败: {e}"));
         }
@@ -986,22 +1090,76 @@ pub async fn forward_reset_flow(State(state): State<AppState>, Json(req): Json<V
     ok_empty()
 }
 
-pub async fn forward_diagnose(
-    State(state): State<AppState>,
-    Extension(auth): Extension<AuthUser>,
-    Json(req): Json<Value>,
-) -> ApiResult {
+/// One planned forward-diagnosis probe with display fields already
+/// resolved (non-admin redaction applied at plan time). Planning is
+/// separated from execution so the streaming endpoint can announce the
+/// exact total and return validation errors as plain HTTP errors.
+struct ForwardDiagnoseStep {
+    node_id: i64,
+    probe_host: String,
+    port: u16,
+    allow_private: bool,
+    redact_msg: bool,
+    description: String,
+    display_node_name: String,
+    display_node_id: String,
+    display_target_ip: String,
+    display_target_port: u16,
+    chain_type: i32,
+    inx: i64,
+}
+
+impl ForwardDiagnoseStep {
+    fn skeleton(&self) -> Value {
+        json!({
+            "success": false,
+            "diagnosing": true,
+            "description": self.description,
+            "nodeName": self.display_node_name,
+            "nodeId": self.display_node_id,
+            "targetIp": self.display_target_ip,
+            "targetPort": self.display_target_port,
+            "averageTime": 0.0,
+            "packetLoss": 0.0,
+            "fromChainType": self.chain_type,
+            "fromInx": self.inx,
+            "inIp": "",
+            "message": "诊断中…",
+        })
+    }
+
+    fn failure(&self, message: String) -> Value {
+        let mut item = self.skeleton();
+        item["diagnosing"] = json!(false);
+        item["packetLoss"] = json!(100.0);
+        item["message"] = json!(if self.redact_msg {
+            "中间跳连接探测失败".to_string()
+        } else {
+            message
+        });
+        item
+    }
+}
+
+struct ForwardDiagnosePlan {
+    forward_name: String,
+    steps: Vec<ForwardDiagnoseStep>,
+}
+
+async fn prepare_forward_diagnose(
+    state: &AppState,
+    auth: &AuthUser,
+    req: &Value,
+) -> Result<ForwardDiagnosePlan, (i32, String)> {
     if !state
         .check_rate_limit_ns("diag_user", &auth.user_id.to_string(), 10, 60)
         .await
     {
-        return err_code(429, "探测请求过于频繁，请稍后重试");
+        return Err((429, "探测请求过于频繁，请稍后重试".to_string()));
     }
-    let id = i64_field(&req, &["forwardId", "id"], 0);
+    let id = i64_field(req, &["forwardId", "id"], 0);
     let (fname, remote_addr, hops) = {
-        let Ok(conn) = state.db.get() else {
-            return err_code(-2, "数据库错误");
-        };
+        let conn = state.db.get().map_err(|_| (-2, "数据库错误".to_string()))?;
         let row: Option<(i64, i64, i32, String, String)> = conn
             .query_row(
                 "SELECT user_id, tunnel_id, status, name, remote_addr FROM forward WHERE id = ?1",
@@ -1012,20 +1170,20 @@ pub async fn forward_diagnose(
             .ok()
             .flatten();
         let Some((owner_id, tunnel_id, f_status, fname, remote_addr)) = row else {
-            return err_msg("转发不存在");
+            return Err((-1, "转发不存在".to_string()));
         };
         if auth.role_id != 0 {
             if owner_id != auth.user_id {
-                return err_code(403, "无权操作此转发");
+                return Err((403, "无权操作此转发".to_string()));
             }
             if f_status != 1 {
-                return err_msg("当前转发规则已暂停或停用");
+                return Err((-1, "当前转发规则已暂停或停用".to_string()));
             }
             if !user_can_use_tunnel(&conn, auth.user_id, tunnel_id) {
-                return err_code(403, "无权使用该隧道或隧道流量已超限");
+                return Err((403, "无权使用该隧道或隧道流量已超限".to_string()));
             }
             if let Err(reason) = check_user_quota_and_expiry(&conn, auth.user_id) {
-                return err_msg(reason);
+                return Err((-1, reason.to_string()));
             }
         }
         let hops: Vec<(i64, i64, String, String)> = conn
@@ -1044,37 +1202,48 @@ pub async fn forward_diagnose(
             })
             .unwrap_or_default();
         if hops.is_empty() {
-            return err_msg("转发缺少节点配置");
+            return Err((-1, "转发缺少节点配置".to_string()));
         }
         (fname, remote_addr, hops)
     };
 
-    let non_admin_resolved_ip: Option<String> = if auth.role_id != 0 {
-        let Ok((host, port)) = parse_single_target(&remote_addr) else {
-            return err_msg("目标地址格式无效");
-        };
-        match resolve_public_host_port(&host, port).await {
-            Ok(addr) => Some(addr.ip().to_string()),
-            Err(e) => return err_msg(format!("目标地址不允许探测内网或保留地址: {e}")),
+    // Multi-target forwards diagnose every landing target.
+    let landing_targets = parse_multi_target(&remote_addr)
+        .map_err(|_| (-1, "目标地址格式无效".to_string()))?;
+    let non_admin_resolved_ips: Vec<String> = if auth.role_id != 0 {
+        let mut ips = Vec::new();
+        for (host, port) in &landing_targets {
+            match resolve_public_host_port(host, *port).await {
+                Ok(addr) => ips.push(addr.ip().to_string()),
+                Err(e) => {
+                    return Err((
+                        -1,
+                        format!("目标地址不允许探测内网或保留地址: {e}"),
+                    ))
+                }
+            }
         }
+        ips
     } else {
-        None
+        Vec::new()
     };
 
     let hop_count = hops.len();
     let hop_names: Vec<String> = hops.iter().map(|h| h.2.clone()).collect();
-    let mut results = Vec::new();
+    let mut steps = Vec::new();
     for (idx, (hop_idx, nid, nname, hop_target)) in hops.into_iter().enumerate() {
-        let eff_target = if hop_target.trim().is_empty() {
-            remote_addr.as_str()
+        let is_last_hop = idx + 1 == hop_count;
+        let step_targets: Vec<(String, u16)> = if is_last_hop {
+            landing_targets.clone()
         } else {
-            hop_target.as_str()
+            match parse_multi_target(&hop_target) {
+                Ok(mut v) => vec![v.remove(0)],
+                Err(_) => continue,
+            }
         };
-        let Ok((host, port)) = parse_single_target(eff_target) else {
-            continue;
-        };
+        for (target_idx, (host, port)) in step_targets.into_iter().enumerate() {
         let is_last = idx + 1 == hop_count;
-        let (from_chain_type, desc) = if hop_count == 1 {
+        let (chain_type, description) = if hop_count == 1 {
             (1, "入口节点 -> 目标地址 TCP 探测".to_string())
         } else if idx == 0 {
             (1, "入口节点 -> 下一跳 TCP 探测".to_string())
@@ -1085,13 +1254,13 @@ pub async fn forward_diagnose(
         };
 
         let (probe_host, allow_private) = if is_last {
-            if let Some(ref resolved_ip) = non_admin_resolved_ip {
-                (resolved_ip.as_str(), false)
+            if let Some(resolved_ip) = non_admin_resolved_ips.get(target_idx) {
+                (resolved_ip.clone(), false)
             } else {
-                (host.as_str(), true)
+                (host.clone(), true)
             }
         } else {
-            (host.as_str(), true)
+            (host.clone(), true)
         };
         let (display_target_ip, display_target_port) = if !is_last && auth.role_id != 0 {
             let next_name = hop_names
@@ -1105,97 +1274,160 @@ pub async fn forward_diagnose(
             (host.clone(), port)
         };
 
-        let redact_msg = !is_last && auth.role_id != 0;
-        let display_node_name = if auth.role_id == 0 {
-            nname.clone()
-        } else if hop_count <= 1 || idx == 0 {
-            "入口".to_string()
-        } else if is_last {
-            "出口".to_string()
-        } else {
-            format!("中转#{idx}")
-        };
-        let display_node_id = if auth.role_id == 0 {
-            nid.to_string()
-        } else {
-            String::new()
-        };
-        match state
-            .ws
-            .send_command(
-                nid,
-                "TcpPing",
-                json!({
-                    "ip": probe_host,
-                    "port": port,
-                    "count": 4,
-                    "timeout": 3000,
-                    "allowPrivate": allow_private
-                }),
-                Duration::from_secs(15),
-            )
-            .await
-        {
-            Ok(r) if r.success => {
-                let d = r.data.unwrap_or_else(|| json!({}));
-                let ping_ok = d.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
-                let raw_msg = d.get("errorMessage").and_then(|v| v.as_str()).unwrap_or("");
-                let safe_msg = if redact_msg && !ping_ok && !raw_msg.is_empty() {
-                    "中间跳连接探测失败".to_string()
-                } else {
-                    raw_msg.to_string()
-                };
-                results.push(json!({
-                    "success": ping_ok,
-                    "description": desc,
-                    "nodeName": display_node_name,
-                    "nodeId": display_node_id,
-                    "targetIp": display_target_ip,
-                    "targetPort": display_target_port,
-                    "averageTime": d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    "packetLoss": d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    "fromChainType": from_chain_type,
-                    "fromInx": hop_idx,
-                    "inIp": "",
-                    "message": safe_msg,
-                }));
-            }
-            Ok(r) => results.push(json!({
-                "success": false,
-                "description": desc,
-                "nodeName": display_node_name,
-                "nodeId": display_node_id,
-                "targetIp": display_target_ip,
-                "targetPort": display_target_port,
-                "averageTime": 0.0,
-                "packetLoss": 100.0,
-                "fromChainType": from_chain_type,
-                "fromInx": hop_idx,
-                "inIp": "",
-                "message": if redact_msg { "中间跳连接探测失败".to_string() } else { r.message },
-            })),
-            Err(e) => results.push(json!({
-                "success": false,
-                "description": desc,
-                "nodeName": display_node_name,
-                "nodeId": display_node_id,
-                "targetIp": display_target_ip,
-                "targetPort": display_target_port,
-                "averageTime": 0.0,
-                "packetLoss": 100.0,
-                "fromChainType": from_chain_type,
-                "fromInx": hop_idx,
-                "inIp": "",
-                "message": if redact_msg { "中间跳连接探测失败".to_string() } else { e.to_string() },
-            })),
+        steps.push(ForwardDiagnoseStep {
+            node_id: nid,
+            probe_host,
+            port,
+            allow_private,
+            redact_msg: !is_last && auth.role_id != 0,
+            description,
+            display_node_name: if auth.role_id == 0 {
+                nname.clone()
+            } else if hop_count <= 1 || idx == 0 {
+                "入口".to_string()
+            } else if is_last {
+                "出口".to_string()
+            } else {
+                format!("中转#{idx}")
+            },
+            display_node_id: if auth.role_id == 0 {
+                nid.to_string()
+            } else {
+                String::new()
+            },
+            display_target_ip,
+            display_target_port,
+            chain_type,
+            inx: hop_idx,
+        });
         }
     }
 
+    Ok(ForwardDiagnosePlan {
+        forward_name: fname,
+        steps,
+    })
+}
+
+async fn run_forward_diagnose_step(state: &AppState, step: &ForwardDiagnoseStep) -> Value {
+    match state
+        .ws
+        .send_command(
+            step.node_id,
+            "TcpPing",
+            json!({
+                "ip": step.probe_host,
+                "port": step.port,
+                "count": 4,
+                "timeout": 3000,
+                "allowPrivate": step.allow_private
+            }),
+            Duration::from_secs(15),
+        )
+        .await
+    {
+        Ok(r) if r.success => {
+            let d = r.data.unwrap_or_else(|| json!({}));
+            let ping_ok = d.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+            let raw_msg = d.get("errorMessage").and_then(|v| v.as_str()).unwrap_or("");
+            let safe_msg = if step.redact_msg && !ping_ok && !raw_msg.is_empty() {
+                "中间跳连接探测失败".to_string()
+            } else {
+                raw_msg.to_string()
+            };
+            let mut item = step.skeleton();
+            item["diagnosing"] = json!(false);
+            item["success"] = json!(ping_ok);
+            item["averageTime"] =
+                json!(d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0));
+            item["packetLoss"] =
+                json!(d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(0.0));
+            item["message"] = json!(safe_msg);
+            item
+        }
+        Ok(r) => step.failure(r.message),
+        Err(e) => step.failure(e.to_string()),
+    }
+}
+
+/// Execute a prepared plan, streaming each result as it lands. With a
+/// deadline (streaming endpoint) remaining steps are reported as
+/// timed-out failures. Returns (results, timed_out).
+async fn execute_forward_diagnose(
+    state: &AppState,
+    plan: ForwardDiagnosePlan,
+    emitter: &mut DiagnosisEmitter,
+    deadline: Option<tokio::time::Instant>,
+) -> (Vec<Value>, bool) {
+    emitter.start(
+        plan.steps.len(),
+        json!({ "forwardName": plan.forward_name }),
+        plan.steps.iter().map(|s| s.skeleton()).collect(),
+    );
+    let mut results = Vec::new();
+    let mut timed_out = false;
+    for step in &plan.steps {
+        let result = if timed_out
+            || deadline.map(|d| tokio::time::Instant::now() >= d).unwrap_or(false)
+        {
+            timed_out = true;
+            step.failure("诊断超时，未执行".to_string())
+        } else {
+            match deadline {
+                Some(d) => {
+                    match tokio::time::timeout_at(d, run_forward_diagnose_step(state, step)).await {
+                        Ok(v) => v,
+                        Err(_) => {
+                            timed_out = true;
+                            step.failure("诊断超时".to_string())
+                        }
+                    }
+                }
+                None => run_forward_diagnose_step(state, step).await,
+            }
+        };
+        emitter.item(&result);
+        results.push(result);
+    }
+    emitter.done(timed_out);
+    (results, timed_out)
+}
+
+pub async fn forward_diagnose(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let plan = match prepare_forward_diagnose(&state, &auth, &req).await {
+        Ok(p) => p,
+        Err((code, msg)) => return err_code(code, msg),
+    };
+    let forward_name = plan.forward_name.clone();
+    let mut emitter = DiagnosisEmitter::detached();
+    let (results, _timed_out) = execute_forward_diagnose(&state, plan, &mut emitter, None).await;
     ok(json!({
-        "forwardName": fname,
+        "forwardName": forward_name,
         "timestamp": Utc::now().timestamp_millis(),
         "results": results,
     }))
+}
+
+pub async fn forward_diagnose_stream(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> axum::response::Response {
+    let plan = match prepare_forward_diagnose(&state, &auth, &req).await {
+        Ok(p) => p,
+        Err((code, msg)) => return diagnosis_stream_error(code, msg),
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        let mut emitter = DiagnosisEmitter::attached(tx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(110);
+        let _ = execute_forward_diagnose(&state, plan, &mut emitter, Some(deadline)).await;
+    });
+    ndjson_response(rx)
 }
 
 pub async fn forward_update_order(
@@ -1836,5 +2068,52 @@ mod tests {
         assert!(!ip_in_node_address_set("127.0.0.1", &declared));
         assert!(!ip_in_node_address_set("not-an-ip", &declared));
         assert!(!ip_in_node_address_set("", &declared));
+    }
+
+    #[test]
+    fn pick_connect_ip_honors_preference() {
+        // Explicit connect_ip always wins.
+        assert_eq!(
+            pick_connect_ip("v6", "192.0.2.99", "192.0.2.1", "192.0.2.2", "2001:db8::2"),
+            "192.0.2.99"
+        );
+        // v6 preference picks v6, v4 picks v4, auto keeps v4-first.
+        assert_eq!(
+            pick_connect_ip("v6", "", "192.0.2.1", "192.0.2.2", "2001:db8::2"),
+            "2001:db8::2"
+        );
+        assert_eq!(
+            pick_connect_ip("v4", "", "2001:db8::1", "192.0.2.2", "2001:db8::2"),
+            "192.0.2.2"
+        );
+        assert_eq!(
+            pick_connect_ip("", "", "192.0.2.1", "192.0.2.2", "2001:db8::2"),
+            "192.0.2.2"
+        );
+        // Fallbacks: preferred family missing -> other family / base.
+        assert_eq!(pick_connect_ip("v6", "", "192.0.2.1", "", ""), "192.0.2.1");
+        assert_eq!(
+            pick_connect_ip("v6", "", "example.com", "192.0.2.2", ""),
+            "192.0.2.2"
+        );
+        assert_eq!(
+            pick_connect_ip("v4", "", "2001:db8::1", "", "2001:db8::2"),
+            "2001:db8::2"
+        );
+    }
+
+    #[test]
+    fn validate_forward_targets_multi_and_strategy() {
+        let (addr, strategy, targets) =
+            validate_forward_targets("1.2.3.4:443, [2001:db8::1]:8443", "round").unwrap();
+        assert_eq!(addr, "1.2.3.4:443,[2001:db8::1]:8443");
+        assert_eq!(strategy, "round");
+        assert_eq!(targets.len(), 2);
+        // Single target forces fifo.
+        let (_, strategy, _) = validate_forward_targets("1.2.3.4:443", "rand").unwrap();
+        assert_eq!(strategy, "fifo");
+        // Bad strategy / bad target rejected.
+        assert!(validate_forward_targets("1.2.3.4:443,5.6.7.8:443", "bogus").is_err());
+        assert!(validate_forward_targets("bad host:443", "fifo").is_err());
     }
 }

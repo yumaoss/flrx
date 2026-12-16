@@ -28,7 +28,6 @@ import type {
   TunnelQualityApiItem,
   StorageSummaryApiData,
   SystemUpgradeCheckApiData,
-  SystemUpgradeRunApiData,
   SystemUpgradeVersionApiData,
   KernelCapabilitiesApiData,
   KernelApiItem,
@@ -194,6 +193,10 @@ export interface NodeBatchDeleteResult {
 /** `uninstall` also removes the agent and what it installed on the server. */
 export const deleteNode = (id: number, uninstall = false) =>
   Network.post<NodeDeleteResult>("/node/delete", { id, uninstall });
+/** Rotating evicts the live agent session; the returned secret must be
+ * put into the agent config (or a fresh install command) to reconnect. */
+export const rotateNodeSecret = (id: number) =>
+  Network.post<{ id: number; secret: string }>("/node/rotate-secret", { id });
 export interface NodeInstallCommands {
   script: string;
   docker: string;
@@ -587,23 +590,26 @@ export const updateConfig = (name: string, value: string) =>
 export const getStorageSummary = () =>
   Network.get<StorageSummaryApiData>("/system/storage");
 
-export const getSystemUpgradeVersion = () =>
-  Network.post<SystemUpgradeVersionApiData>("/system/version");
+export interface AuditLogApiItem {
+  id: number;
+  timestamp: number;
+  actorId: number;
+  actorName: string;
+  action: string;
+  ip: string;
+  detail: string;
+}
+export const getAuditLogs = (limit = 100) =>
+  Network.post<AuditLogApiItem[]>("/system/audit", { limit });
+
+export const getSystemUpgradeVersion = (channel: ReleaseChannel = "stable") =>
+  Network.post<SystemUpgradeVersionApiData>("/system/version", { channel });
 
 export const checkSystemUpgrade = (channel: ReleaseChannel = "stable") =>
   Network.post<SystemUpgradeCheckApiData>("/system/check-updates", {
     channel,
   });
 
-export const runSystemUpgrade = (
-  version?: string,
-  channel: ReleaseChannel = "stable",
-) =>
-  Network.post<SystemUpgradeRunApiData>(
-    "/system/upgrade",
-    { version: version || "", channel },
-    { timeout: 60 * 1000 },
-  );
 
 export const exportBackupData = () => Network.post("/backup/export");
 export const importBackupData = (data: BackupImportPayload) =>
@@ -674,9 +680,6 @@ export const restoreGistBackup = (data: {
 
 // 验证码相关接口
 export const checkCaptcha = () => Network.post("/captcha/check");
-export const generateCaptcha = () => Network.post(`/captcha/generate`);
-export const verifyCaptcha = (data: { captchaId: string; trackData: string }) =>
-  Network.post("/captcha/verify", data);
 
 // 批量操作接口
 export const batchDeleteForwards = (ids: number[]) =>
@@ -697,40 +700,6 @@ export const batchChangeTunnel = (data: {
   forwardIds: number[];
   targetTunnelId: number;
 }) => Network.post<BatchOperationResult>("/forward/batch-change-tunnel", data);
-
-// 面板共享 (Federation) 接口
-export const getPeerShareList = () =>
-  Network.post<Array<Record<string, unknown>>>("/federation/share/list");
-export const createPeerShare = (data: {
-  name: string;
-  nodeId: number;
-  maxBandwidth?: number;
-  expiryTime?: number;
-  portRangeStart?: number;
-  portRangeEnd?: number;
-  allowedDomains?: string;
-  allowedIps?: string;
-}) => Network.post("/federation/share/create", data);
-export const updatePeerShare = (data: {
-  id: number;
-  name: string;
-  maxBandwidth: number;
-  expiryTime: number;
-  portRangeStart: number;
-  portRangeEnd: number;
-  allowedDomains: string;
-  allowedIps: string;
-}) => Network.post("/federation/share/update", data);
-export const deletePeerShare = (id: number) =>
-  Network.post("/federation/share/delete", { id });
-export const resetPeerShareFlow = (id: number) =>
-  Network.post("/federation/share/reset-flow", { id });
-export const getPeerRemoteUsageList = () =>
-  Network.post<Array<Record<string, unknown>>>(
-    "/federation/share/remote-usage/list",
-  );
-export const importRemoteNode = (data: { remoteUrl: string; token: string }) =>
-  Network.post("/federation/node/import", data);
 
 export interface BackupTypes {
   users?: boolean;

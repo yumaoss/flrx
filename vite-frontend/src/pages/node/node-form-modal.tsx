@@ -492,7 +492,7 @@ export function NodeFormModal({
                 <div className="space-y-4 pb-2">
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <Input
-                      description="多 IP 服务器指定用哪个出去，不懂留空"
+                      description="转发流量 SNAT 到该出口 IP；填网卡名则用该网卡主 IP，不懂留空"
                       errorMessage={errors.interfaceName}
                       isInvalid={!!errors.interfaceName}
                       label="出口网卡名或 IP"
@@ -509,6 +509,7 @@ export function NodeFormModal({
                       onChange={(e) => set("extraIPs", e.target.value)}
                     />
                     <Input
+                      description="只接受发往该地址的 TCP 转发；[::] 为全部地址"
                       errorMessage={errors.tcpListenAddr}
                       isInvalid={!!errors.tcpListenAddr}
                       label="TCP 监听地址"
@@ -517,6 +518,7 @@ export function NodeFormModal({
                       onChange={(e) => set("tcpListenAddr", e.target.value)}
                     />
                     <Input
+                      description="只接受发往该地址的 UDP 转发；[::] 为全部地址"
                       errorMessage={errors.udpListenAddr}
                       isInvalid={!!errors.udpListenAddr}
                       label="UDP 监听地址"

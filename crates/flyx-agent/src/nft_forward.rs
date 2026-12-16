@@ -6,7 +6,8 @@ use flyx_common::nft::{
     validate_forward_plan, QUOTA_TABLE_SCRIPT,
 };
 use flyx_common::protocol::{
-    NftCounterSample, NftForwardCollectResponse, NftForwardPlan, NftForwardRule,
+    normalized_strategy, NftCounterSample, NftForwardCollectResponse, NftForwardPlan,
+    NftForwardRule, NftTarget, STRATEGY_FIFO,
 };
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -164,7 +165,7 @@ struct ForwardState {
     quota_blocked_ports: BTreeSet<u16>,
     counter_generation: String,
     counters: BTreeMap<String, CounterState>,
-    last_applied_ips: HashMap<i64, String>,
+    last_applied_ips: HashMap<i64, Vec<String>>,
     last_applied_rules: Vec<NftForwardRule>,
     plan_version: u64,
     last_error: String,
@@ -342,7 +343,8 @@ impl NftForwardManager {
         // concurrency and a total deadline, so set_blocked/clear are
         // never stuck behind a slow plan (M18).
         let prev_ips = self.mu.lock().await.last_applied_ips.clone();
-        let (resolved, warnings) = resolve_plan_hosts(&plan, &prev_ips, self.allow_private_targets).await;
+        let (resolved, warnings) =
+            resolve_plan_hosts(&plan, &prev_ips, self.allow_private_targets).await?;
         for w in &warnings {
             warn!("{w}");
         }
@@ -408,7 +410,15 @@ impl NftForwardManager {
             guard.last_applied_ips = resolved
                 .rules
                 .iter()
-                .map(|r| (r.forward_id, r.target_host.clone()))
+                .map(|r| {
+                    (
+                        r.forward_id,
+                        r.effective_targets()
+                            .iter()
+                            .map(|t| format!("{}:{}", t.host, t.port))
+                            .collect(),
+                    )
+                })
                 .collect();
             guard.last_applied_rules = resolved.rules.clone();
             guard.desired_plan = Some(plan);
@@ -552,7 +562,17 @@ impl NftForwardManager {
         if plan.rules.is_empty() {
             return;
         }
-        let (resolved, warnings) = resolve_plan_hosts(&plan, &prev_ips, self.allow_private_targets).await;
+        // Also re-probes 主备 (fifo) multi-target health, so a dead
+        // primary fails over (and a recovered primary fails back)
+        // within one refresh tick.
+        let (resolved, warnings) =
+            match resolve_plan_hosts(&plan, &prev_ips, self.allow_private_targets).await {
+                Ok(v) => v,
+                Err(err) => {
+                    warn!(%err, "failed to resolve nft forward plan on refresh");
+                    return;
+                }
+            };
         for w in &warnings {
             warn!("{w}");
         }
@@ -564,10 +584,15 @@ impl NftForwardManager {
                 return;
             }
             let changed = resolved.rules.iter().any(|r| {
+                let now: Vec<String> = r
+                    .effective_targets()
+                    .iter()
+                    .map(|t| format!("{}:{}", t.host, t.port))
+                    .collect();
                 guard
                     .last_applied_ips
                     .get(&r.forward_id)
-                    .map(|old| old != &r.target_host)
+                    .map(|old| old != &now)
                     .unwrap_or(true)
             });
             if !changed {
@@ -737,6 +762,8 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
                     || new.bind_ip != old.bind_ip
                     || new.target_host != old.target_host
                     || new.target_port != old.target_port
+                    || new.effective_targets() != old.effective_targets()
+                    || normalized_strategy(&new.strategy) != normalized_strategy(&old.strategy)
                     || normalized_protocols(&new.protocols)
                         != normalized_protocols(&old.protocols)
             }
@@ -779,20 +806,39 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
     }
 }
 
-async fn resolve_plan_hosts(
-    plan: &NftForwardPlan,
-    prev_ips: &HashMap<i64, String>,
+/// Resolve every rule's target host(s) to IPs and the plan egress
+/// selector to a concrete SNAT address. 主备 (fifo) multi-target rules
+/// are health-probed here and collapsed to the first healthy target;
+/// 轮询/随机 keep the full list for kernel numgen selection.
+fn resolve_plan_hosts<'a>(
+    plan: &'a NftForwardPlan,
+    prev_ips: &'a HashMap<i64, Vec<String>>,
     local_policy: bool,
-) -> (NftForwardPlan, Vec<String>) {
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(NftForwardPlan, Vec<String>)>> + Send + 'a>,
+> {
+    Box::pin(resolve_plan_hosts_inner(plan, prev_ips, local_policy))
+}
+
+async fn resolve_plan_hosts_inner(
+    plan: &NftForwardPlan,
+    prev_ips: &HashMap<i64, Vec<String>>,
+    local_policy: bool,
+) -> Result<(NftForwardPlan, Vec<String>)> {
     // Bounded concurrency + total deadline (M18): a plan full of
     // unresolvable domains finishes in ~DNS_TOTAL_TIMEOUT, not
     // rules * per-host timeout.
     let deadline = tokio::time::Instant::now() + DNS_TOTAL_TIMEOUT;
-    let results: Vec<(Option<NftForwardRule>, Vec<String>)> =
-        stream::iter(plan.rules.iter().cloned().map(|rule| {
-            let prev = prev_ips.get(&rule.forward_id).cloned();
-            async move { resolve_one_host(rule, prev.as_deref(), deadline, local_policy).await }
-        }))
+    let futs: Vec<_> = plan
+        .rules
+        .iter()
+        .cloned()
+        .map(|rule| {
+            let prev = prev_ips.get(&rule.forward_id).cloned().unwrap_or_default();
+            async move { resolve_rule_targets(rule, prev, deadline, local_policy).await }
+        })
+        .collect();
+    let results: Vec<(Option<NftForwardRule>, Vec<String>)> = stream::iter(futs)
         .buffer_unordered(DNS_CONCURRENCY)
         .collect()
         .await;
@@ -800,6 +846,9 @@ async fn resolve_plan_hosts(
         generation: plan.generation.clone(),
         node_id: plan.node_id,
         rules: Vec::with_capacity(plan.rules.len()),
+        egress: plan.egress.clone(),
+        tcp_listen_addr: plan.tcp_listen_addr.clone(),
+        udp_listen_addr: plan.udp_listen_addr.clone(),
     };
     let mut warnings = Vec::new();
     for (rule, mut w) in results {
@@ -810,143 +859,294 @@ async fn resolve_plan_hosts(
     }
     // buffer_unordered completion order varies; keep rendering deterministic.
     out.rules.sort_by_key(|r| r.forward_id);
-    (out, warnings)
+
+    // Egress: an IP literal is used as-is; an interface name resolves
+    // to that interface's primary IP for SNAT. Failure is a hard apply
+    // error — silently falling back to masquerade would make the
+    // setting a fake promise again.
+    let egress = out.egress.trim().to_string();
+    if !egress.is_empty()
+        && egress
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_err()
+    {
+        let ip = resolve_interface_ip(egress.clone()).await?;
+        out.egress = ip.to_string();
+    }
+    Ok((out, warnings))
 }
 
-async fn resolve_one_host(
+/// Primary IP of a local interface via `ip -j addr`. IPv4 preferred;
+/// link-local IPv6 is skipped (not a usable SNAT source).
+async fn resolve_interface_ip(name: String) -> Result<IpAddr> {
+    let name = name.as_str();
+    if !Path::new(&format!("/sys/class/net/{name}")).exists() {
+        bail!("出口网卡 {name} 不存在，请检查节点出口网卡名/IP 设置");
+    }
+    for family in ["-4", "-6"] {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            Command::new("ip")
+                .args(["-j", family, "addr", "show", "dev", name])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(output)) = output {
+            if output.status.success() {
+                if let Some(ip) =
+                    parse_ip_addr_json(&String::from_utf8_lossy(&output.stdout))
+                {
+                    return Ok(ip);
+                }
+            }
+        }
+    }
+    bail!("出口网卡 {name} 没有可用的 IP 地址（或 ip 命令不可用），无法设置出口 SNAT")
+}
+
+/// First usable `local` address from `ip -j addr` JSON output.
+fn parse_ip_addr_json(raw: &str) -> Option<IpAddr> {
+    let doc: serde_json::Value = serde_json::from_str(raw).ok()?;
+    for iface in doc.as_array()? {
+        for addr in iface.get("addr_info")?.as_array()? {
+            let Some(local) = addr.get("local").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(ip) = local.parse::<IpAddr>() else {
+                continue;
+            };
+            if ip.is_loopback() || ip.is_unspecified() {
+                continue;
+            }
+            if let IpAddr::V6(v6) = ip {
+                // fe80::/10 link-local cannot be a SNAT source.
+                if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                    continue;
+                }
+            }
+            return Some(ip);
+        }
+    }
+    None
+}
+
+const FIFO_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// TCP connect probe for 主备 target health. Forwarding is tcp+udp;
+/// a target that refuses/times out TCP is treated as down.
+async fn tcp_probe(ip: IpAddr, port: u16) -> bool {
+    tokio::time::timeout(
+        FIFO_PROBE_TIMEOUT,
+        tokio::net::TcpStream::connect((ip, port)),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+}
+
+/// Pick the first healthy target (probed concurrently, order decides).
+/// None healthy -> None (caller keeps the first target).
+async fn pick_fifo_target(targets: Vec<(IpAddr, u16)>) -> Option<usize> {
+    let n = targets.len().max(1);
+    let futs: Vec<_> = targets.iter().map(|(ip, port)| tcp_probe(*ip, *port)).collect();
+    let probes: Vec<bool> = stream::iter(futs)
+        .buffered(n)
+        .collect()
+        .await;
+    probes.iter().position(|ok| *ok)
+}
+
+async fn resolve_rule_targets(
     rule: NftForwardRule,
-    prev_ip_str: Option<&str>,
+    prev: Vec<String>,
     deadline: tokio::time::Instant,
     local_policy: bool,
 ) -> (Option<NftForwardRule>, Vec<String>) {
     let mut warnings = Vec::new();
+    let mut r = rule;
+    let bind_trimmed = r
+        .bind_ip
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let want_family: Option<bool> = if bind_trimmed.is_empty()
+        || bind_trimmed == "0.0.0.0"
+        || bind_trimmed == "::"
     {
-        let mut r = rule;
-        let bind_trimmed = r
-            .bind_ip
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let want_family: Option<bool> = if bind_trimmed.is_empty()
-            || bind_trimmed == "0.0.0.0"
-            || bind_trimmed == "::"
-        {
-            None
-        } else if let Ok(bip) = bind_trimmed.parse::<IpAddr>() {
-            Some(bip.is_ipv6())
-        } else {
-            warnings.push(format!(
-                "转发 {} 非法 bind_ip '{}'，已跳过",
-                r.forward_id, r.bind_ip
-            ));
-            return (None, warnings);
-        };
+        None
+    } else if let Ok(bip) = bind_trimmed.parse::<IpAddr>() {
+        Some(bip.is_ipv6())
+    } else {
+        warnings.push(format!(
+            "转发 {} 非法 bind_ip '{}'，已跳过",
+            r.forward_id, r.bind_ip
+        ));
+        return (None, warnings);
+    };
+    // Previously applied target IPs, for DNS-failure fallback.
+    let prev_ips: Vec<IpAddr> = prev
+        .iter()
+        .filter_map(|s| {
+            let host = s.rsplit_once(':').map(|(h, _)| h).unwrap_or(s);
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .ok()
+        })
+        .collect();
 
-        let trimmed = r
-            .target_host
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            if !target_ip_allowed(ip, r.allow_private_target, local_policy) {
-                warnings.push(format!(
-                    "转发 {} 目标 IP {ip} 为内网或保留地址，已拒绝（如需私网转发，请在 agent 本地开启 allow_private_targets）",
-                    r.forward_id
-                ));
-                return (None, warnings);
-            }
-            if let Some(want_v6) = want_family {
-                if ip.is_ipv6() != want_v6 {
-                    warnings.push(format!(
-                        "转发 {} bind_ip 与目标 IP 地址族不匹配，已跳过",
-                        r.forward_id
-                    ));
-                    return (None, warnings);
-                }
-            }
-            r.target_host = ip.to_string();
-            return (Some(r), warnings);
-        }
-
-        let prev_ip = prev_ip_str
-            .and_then(|s| s.parse::<IpAddr>().ok())
-            .filter(|ip| want_family.is_none_or(|v6| ip.is_ipv6() == v6))
-            .filter(|ip| target_ip_allowed(*ip, r.allow_private_target, local_policy));
-
-        let lookup_target = format!("{trimmed}:{}", r.target_port);
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let per_host = DNS_PER_HOST_TIMEOUT.min(remaining);
-        let addrs: Vec<_> = match tokio::time::timeout(
-            per_host,
-            tokio::net::lookup_host(&lookup_target),
+    let declared = r.effective_targets();
+    let multi = declared.len() > 1;
+    let mut resolved: Vec<(IpAddr, u16)> = Vec::new();
+    for target in &declared {
+        match resolve_target_ip(
+            r.forward_id,
+            target.host.clone(),
+            target.port,
+            want_family,
+            prev_ips.clone(),
+            deadline,
+            local_policy,
+            r.allow_private_target,
         )
         .await
         {
-            Ok(Ok(it)) => it.collect(),
-            Ok(Err(e)) => {
-                if let Some(fallback_ip) = prev_ip {
-                    warnings.push(format!(
-                        "转发 {} 解析目标域名 {trimmed} 失败，沿用上次 IP {fallback_ip}: {e}",
-                        r.forward_id
-                    ));
-                    r.target_host = fallback_ip.to_string();
-                    return (Some(r), warnings);
-                } else {
-                    warnings.push(format!(
-                        "转发 {} 解析目标域名 {trimmed} 失败，已跳过: {e}",
-                        r.forward_id
-                    ));
+            Ok(ip) => {
+                if !resolved.contains(&(ip, target.port)) {
+                    resolved.push((ip, target.port));
                 }
-                return (None, warnings);
             }
-            Err(_) => {
-                if let Some(fallback_ip) = prev_ip {
-                    warnings.push(format!(
-                        "转发 {} 解析目标域名 {trimmed} 超时，沿用上次 IP {fallback_ip}",
-                        r.forward_id
-                    ));
-                    r.target_host = fallback_ip.to_string();
-                    return (Some(r), warnings);
-                } else {
-                    warnings.push(format!(
-                        "转发 {} 解析目标域名 {trimmed} 超时，已跳过",
-                        r.forward_id
-                    ));
-                }
-                return (None, warnings);
-            }
-        };
-        let matching_ips: Vec<IpAddr> = addrs
-            .into_iter()
-            .map(|a| a.ip())
-            .filter(|ip| want_family.is_none_or(|v6| ip.is_ipv6() == v6))
-            .filter(|ip| target_ip_allowed(*ip, r.allow_private_target, local_policy))
-            .collect();
-        let chosen = prev_ip
-            .filter(|p| matching_ips.contains(p))
-            .or_else(|| matching_ips.iter().find(|ip| ip.is_ipv4()).copied())
-            .or_else(|| matching_ips.first().copied());
-        let Some(ip) = chosen else {
-            if let Some(fallback_ip) = prev_ip {
-                warnings.push(format!(
-                    "转发 {} 目标域名 {trimmed} 无合法可用解析结果，沿用上次 IP {fallback_ip}",
-                    r.forward_id
-                ));
-                r.target_host = fallback_ip.to_string();
-                return (Some(r), warnings);
-            } else {
-                warnings.push(format!(
-                    "转发 {} 目标域名 {trimmed} 无合法可用解析结果，已跳过",
-                    r.forward_id
-                ));
-            }
-            return (None, warnings);
-        };
-        r.target_host = ip.to_string();
-        return (Some(r), warnings);
+            Err(w) => warnings.push(w),
+        }
     }
+    if resolved.is_empty() {
+        return (None, warnings);
+    }
+
+    let strategy = normalized_strategy(&r.strategy);
+    if multi && strategy == STRATEGY_FIFO && !r.paused {
+        match pick_fifo_target(resolved.clone()).await {
+            Some(idx) => {
+                let chosen = resolved[idx];
+                if idx > 0 {
+                    warnings.push(format!(
+                        "转发 {} 主备切换：目标 {}:{} 不健康，使用 {}:{}",
+                        r.forward_id, resolved[0].0, resolved[0].1, chosen.0, chosen.1
+                    ));
+                }
+                resolved = vec![chosen];
+            }
+            None => {
+                warnings.push(format!(
+                    "转发 {} 主备全部目标 TCP 探测失败，暂用第一个 {}:{}",
+                    r.forward_id, resolved[0].0, resolved[0].1
+                ));
+                resolved.truncate(1);
+            }
+        }
+    }
+
+    r.target_host = resolved[0].0.to_string();
+    r.target_port = resolved[0].1;
+    r.targets = if resolved.len() > 1 {
+        resolved
+            .iter()
+            .map(|(ip, port)| NftTarget {
+                host: ip.to_string(),
+                port: *port,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (Some(r), warnings)
 }
 
+/// Resolve one target host to an allowed IP, with previous-IP fallback
+/// on DNS failure. Err carries the operator-facing warning.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_target_ip(
+    forward_id: i64,
+    host: String,
+    port: u16,
+    want_family: Option<bool>,
+    prev_ips: Vec<IpAddr>,
+    deadline: tokio::time::Instant,
+    local_policy: bool,
+    allow_private_target: bool,
+) -> std::result::Result<IpAddr, String> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if !target_ip_allowed(ip, allow_private_target, local_policy) {
+            return Err(format!(
+                "转发 {forward_id} 目标 IP {ip} 为内网或保留地址，已拒绝（如需私网转发，请在 agent 本地开启 allow_private_targets）"
+            ));
+        }
+        if let Some(want_v6) = want_family {
+            if ip.is_ipv6() != want_v6 {
+                return Err(format!(
+                    "转发 {forward_id} bind_ip 与目标 IP 地址族不匹配，已跳过"
+                ));
+            }
+        }
+        return Ok(ip);
+    }
+
+    let prev_ip = prev_ips
+        .iter()
+        .copied()
+        .find(|ip| want_family.is_none_or(|v6| ip.is_ipv6() == v6))
+        .filter(|ip| target_ip_allowed(*ip, allow_private_target, local_policy));
+
+    let lookup_target = format!("{trimmed}:{port}");
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let per_host = DNS_PER_HOST_TIMEOUT.min(remaining);
+    let addrs: Vec<_> = match tokio::time::timeout(per_host, tokio::net::lookup_host(&lookup_target))
+        .await
+    {
+        Ok(Ok(it)) => it.collect(),
+        Ok(Err(e)) => {
+            return match prev_ip {
+                Some(fallback_ip) => Ok(fallback_ip),
+                None => Err(format!(
+                    "转发 {forward_id} 解析目标域名 {trimmed} 失败，已跳过: {e}"
+                )),
+            };
+        }
+        Err(_) => {
+            return match prev_ip {
+                Some(fallback_ip) => Ok(fallback_ip),
+                None => Err(format!(
+                    "转发 {forward_id} 解析目标域名 {trimmed} 超时，已跳过"
+                )),
+            };
+        }
+    };
+    let matching_ips: Vec<IpAddr> = addrs
+        .into_iter()
+        .map(|a| a.ip())
+        .filter(|ip| want_family.is_none_or(|v6| ip.is_ipv6() == v6))
+        .filter(|ip| target_ip_allowed(*ip, allow_private_target, local_policy))
+        .collect();
+    // Prefer the previously applied IP when still present (stable
+    // target across refreshes), then IPv4, then anything.
+    let chosen = prev_ip
+        .filter(|p| matching_ips.contains(p))
+        .or_else(|| matching_ips.iter().find(|ip| ip.is_ipv4()).copied())
+        .or_else(|| matching_ips.first().copied());
+    match chosen.or(prev_ip) {
+        Some(ip) => Ok(ip),
+        None => Err(format!(
+            "转发 {forward_id} 目标域名 {trimmed} 无合法可用解析结果，已跳过"
+        )),
+    }
+}
 fn ensure_ip_forwarding(enable_v6: bool) {
     if let Err(e) = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n") {
         warn!(%e, "failed to enable ipv4 ip_forward");
@@ -1143,6 +1343,8 @@ mod tests {
                     protocols: vec!["tcp".into(), "udp".into()],
                     paused: false,
                     allow_private_target: true,
+                    targets: Vec::new(),
+                    strategy: String::new(),
                 },
                 NftForwardRule {
                     forward_id: 2,
@@ -1153,8 +1355,11 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: true,
                     allow_private_target: true,
+                    targets: Vec::new(),
+                    strategy: String::new(),
                 },
             ],
+            ..Default::default()
         };
 
         mgr.apply_plan(plan).await.unwrap();
@@ -1193,7 +1398,10 @@ mod tests {
                 protocols: vec!["tcp".into()],
                 paused: false,
                 allow_private_target: true,
+                targets: Vec::new(),
+                strategy: String::new(),
             }],
+            ..Default::default()
         };
 
         mgr.apply_plan(plan).await.unwrap();
@@ -1230,6 +1438,8 @@ mod tests {
             protocols: vec!["tcp".into()],
             paused,
             allow_private_target: true,
+            targets: Vec::new(),
+            strategy: String::new(),
         }
     }
 
@@ -1238,6 +1448,7 @@ mod tests {
             generation: generation.into(),
             node_id: 1,
             rules,
+            ..Default::default()
         }
     }
 
@@ -1376,25 +1587,107 @@ mod tests {
 
         // Panel intent alone (no local policy): rejected.
         let (resolved, warnings) =
-            resolve_one_host(rule.clone(), None, deadline, false).await;
+            resolve_rule_targets(rule.clone(), &[], deadline, false).await;
         assert!(resolved.is_none());
         assert!(warnings.iter().any(|w| w.contains("allow_private_targets")));
 
         // Intent + local policy: allowed.
-        let (resolved, _) = resolve_one_host(rule.clone(), None, deadline, true).await;
+        let (resolved, _) = resolve_rule_targets(rule.clone(), &[], deadline, true).await;
         assert_eq!(resolved.unwrap().target_host, "192.168.1.10");
 
         // Local policy without panel intent: rejected.
         rule.allow_private_target = false;
-        let (resolved, _) = resolve_one_host(rule.clone(), None, deadline, true).await;
+        let (resolved, _) = resolve_rule_targets(rule.clone(), &[], deadline, true).await;
         assert!(resolved.is_none());
 
         // Metadata / loopback: rejected even with both flags.
         rule.allow_private_target = true;
         for host in ["169.254.169.254", "127.0.0.1", "fd00:ec2::254"] {
             rule.target_host = host.into();
-            let (resolved, _) = resolve_one_host(rule.clone(), None, deadline, true).await;
+            let (resolved, _) = resolve_rule_targets(rule.clone(), &[], deadline, true).await;
             assert!(resolved.is_none(), "{host} must always be rejected");
         }
+    }
+
+    #[test]
+    fn parse_ip_addr_json_picks_usable_address() {
+        let raw = r#"[{"ifname":"eth0","addr_info":[
+            {"family":"inet","local":"203.0.113.9","prefixlen":24},
+            {"family":"inet","local":"203.0.113.10","prefixlen":24}]}]"#;
+        assert_eq!(
+            parse_ip_addr_json(raw),
+            Some("203.0.113.9".parse::<IpAddr>().unwrap())
+        );
+        // Link-local v6 skipped, global v6 picked.
+        let raw6 = r#"[{"ifname":"eth0","addr_info":[
+            {"family":"inet6","local":"fe80::1","prefixlen":64},
+            {"family":"inet6","local":"2001:db8::5","prefixlen":64}]}]"#;
+        assert_eq!(
+            parse_ip_addr_json(raw6),
+            Some("2001:db8::5".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(parse_ip_addr_json("[]"), None);
+        assert_eq!(parse_ip_addr_json("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn fifo_picks_first_healthy_and_round_keeps_all() {
+        // Healthy target: a real local TCP listener. Dead target:
+        // a port we bind then drop (connection refused).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_port = listener.local_addr().unwrap().port();
+        let dead_port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        tokio::spawn(async move {
+            loop {
+                let _ = listener.accept().await;
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut rule = test_rule(1, 10001, false);
+        rule.allow_private_target = true;
+        rule.target_host = "127.0.0.1".into();
+        rule.target_port = dead_port;
+        rule.targets = vec![
+            NftTarget { host: "127.0.0.1".into(), port: dead_port },
+            NftTarget { host: "127.0.0.1".into(), port: healthy_port },
+        ];
+
+        // Loopback is always rejected as a target, so probe the picker
+        // directly and use public-IP literals for the resolve path.
+        let picked = pick_fifo_target(&[
+            ("127.0.0.1".parse().unwrap(), dead_port),
+            ("127.0.0.1".parse().unwrap(), healthy_port),
+        ])
+        .await;
+        assert_eq!(picked, Some(1));
+        assert_eq!(
+            pick_fifo_target(&[("127.0.0.1".parse().unwrap(), dead_port)]).await,
+            None
+        );
+
+        // Round-robin resolution keeps both targets for numgen.
+        rule.strategy = "round".into();
+        rule.target_host = "198.51.100.2".into();
+        rule.target_port = 443;
+        rule.targets = vec![
+            NftTarget { host: "198.51.100.2".into(), port: 443 },
+            NftTarget { host: "198.51.100.3".into(), port: 8443 },
+        ];
+        let (resolved, _) = resolve_rule_targets(rule.clone(), &[], deadline, true).await;
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.effective_targets().len(), 2);
+        assert_eq!(resolved.target_host, "198.51.100.2");
+
+        // 主备 with both targets unreachable collapses to the first.
+        rule.strategy = "fifo".into();
+        let (resolved, warnings) = resolve_rule_targets(rule, &[], deadline, true).await;
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.effective_targets().len(), 1);
+        assert_eq!(resolved.target_host, "198.51.100.2");
+        assert!(warnings.iter().any(|w| w.contains("主备全部目标")));
     }
 }

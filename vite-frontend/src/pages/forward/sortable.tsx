@@ -203,12 +203,5 @@ export const ForwardPageShell = ({
     </AnimatedPage>
   );
 
-export const getForwardDisplayFlow = (forward: Forward): number => {
-  const directFlow = (forward.inFlow || 0) + (forward.outFlow || 0);
-
-  if (directFlow > 0) {
-    return directFlow;
-  }
-
-  return forward.federationShareFlow || 0;
-};
+export const getForwardDisplayFlow = (forward: Forward): number =>
+  (forward.inFlow || 0) + (forward.outFlow || 0);

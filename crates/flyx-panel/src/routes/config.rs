@@ -14,7 +14,7 @@ use axum::{
 use chrono::Utc;
 use flyx_common::crypto::{decrypt_backup, encrypt_backup, BackupEnvelope, BACKUP_ENVELOPE_FORMAT};
 use flyx_common::netsec::is_forbidden_ssrf_ip;
-use flyx_common::nft::parse_single_target;
+use flyx_common::nft::parse_multi_target;
 use rusqlite::{params, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -44,12 +44,18 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
 // come from another operator or have been tampered with. Sensitive fields
 // (credentials that grant access) are therefore skipped on import unless
 // the admin explicitly passes confirmSensitive=true after reviewing the
-// skippedSensitive list returned by a first, unconfirmed import. Exports
-// can be password-encrypted; plaintext exports are labelled with the
-// secret categories they contain.
+// skippedSensitive list returned by a first, unconfirmed import. Only
+// password-encrypted exports carry secret values; plaintext exports
+// mask every secret (mask_backup_secrets), say so in
+// secretsMasked/secretNotice, and import skips masked values so a
+// restore never plants the mask as a live credential.
 // ---------------------------------------------------------------------------
 
-/// Config keys whose values are access-granting secrets.
+/// Config keys whose values are access-granting secrets. Sensitive
+/// values are masked in config/get + config/list for every caller
+/// (admin included) and in plaintext backups; only an encrypted
+/// backup carries them. Saving the mask back keeps the stored value
+/// (see prepare_config_value), so settings forms round-trip safely.
 fn is_sensitive_config_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
     matches!(
@@ -61,11 +67,17 @@ fn is_sensitive_config_key(key: &str) -> bool {
             | "admin_client_password"
             | "global_client_uuid"
             | "global_client_password"
+            // Webhook URLs commonly embed an access token in the path.
+            | "notify_webhook_url"
     ) || k.contains("secret")
         || k.contains("token")
         || k.contains("password")
+        || k.contains("passwd")
         || k.contains("private_key")
         || k.contains("privatekey")
+        || k.contains("api_key")
+        || k.contains("apikey")
+        || k.contains("credential")
 }
 
 /// Node secrets must carry real entropy: panel-generated secrets are
@@ -124,12 +136,14 @@ fn strip_disallowed_cert_paths(security: &str) -> (String, Vec<String>) {
 /// link-local/metadata space. Hostnames cannot be judged statically and
 /// remain subject to agent-side checks.
 fn target_is_private(addr: &str) -> bool {
-    let Ok((host, _port)) = parse_single_target(addr) else {
+    let Ok(targets) = parse_multi_target(addr) else {
         return false;
     };
-    host.parse::<std::net::IpAddr>()
-        .map(is_forbidden_ssrf_ip)
-        .unwrap_or(false)
+    targets.iter().any(|(host, _port)| {
+        host.parse::<std::net::IpAddr>()
+            .map(is_forbidden_ssrf_ip)
+            .unwrap_or(false)
+    })
 }
 
 fn skipped_entry(category: &str, identifier: &str, reason: &str) -> Value {
@@ -158,12 +172,27 @@ fn audit_backup(
 
 /// Values as stored: the GitHub OAuth secret is AES-GCM-encrypted at
 /// rest; the masked placeholder round-trips as "keep existing".
+/// Saving the mask placeholder for a sensitive key means "keep the
+/// stored value" (config/get + config/list only ever return the mask,
+/// and settings forms submit it back unchanged). Returns the value to
+/// store, or None when `val` is a real new value.
+fn mask_keep_existing(key: &str, val: &str, existing: Option<String>) -> Option<String> {
+    if is_sensitive_config_key(key) && val.trim() == SECRET_MASK {
+        Some(existing.unwrap_or_default())
+    } else {
+        None
+    }
+}
+
 fn prepare_config_value(
     state: &AppState,
     conn: &rusqlite::Connection,
     key: &str,
     val: &str,
 ) -> Result<String, String> {
+    if let Some(kept) = mask_keep_existing(key, val, get_config_value(conn, key)) {
+        return Ok(kept);
+    }
     if key != "github_oauth_secret" {
         return Ok(val.to_string());
     }
@@ -210,15 +239,26 @@ fn prepare_config_value(
 
 const SECRET_MASK: &str = "********";
 
+/// Mask every sensitive value, for every caller: no endpoint returns a
+/// stored secret, not even to an admin (the mask round-trips as
+/// "keep existing" on save). Empty stays empty so forms can tell
+/// "not configured" from "configured".
 fn mask_config_value(key: &str, val: &str) -> String {
-    if key == "github_oauth_secret" && !val.trim().is_empty() {
+    if is_sensitive_config_key(key) && !val.trim().is_empty() {
         SECRET_MASK.to_string()
     } else {
         val.to_string()
     }
 }
 
-pub async fn config_list(State(state): State<AppState>) -> ApiResult {
+pub async fn config_list(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+) -> ApiResult {
+    // The middleware already restricts this route to admins; enforce
+    // it here too so a routing change can never leak the full config
+    // (non-admins only ever see the public allowlist, masked).
+    let is_admin = matches!(auth, Some(Extension(ref u)) if u.role_id == 0);
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
@@ -230,6 +270,9 @@ pub async fn config_list(State(state): State<AppState>) -> ApiResult {
     let mut map = HashMap::new();
     if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
         for (k, v) in rows.flatten() {
+            if !is_admin && !PUBLIC_CONFIG_KEYS.contains(&k.as_str()) {
+                continue;
+            }
             let masked = mask_config_value(&k, &v);
             map.insert(k, masked);
         }
@@ -256,7 +299,10 @@ pub async fn config_get(
     let Some(val) = get_config_value(&conn, &name) else {
         return err_code(-1, "配置不存在");
     };
-    let val = if is_admin { mask_config_value(&name, &val) } else { val };
+    // Masked for admins and non-admins alike: the public allowlist
+    // contains no secrets today, and masking keeps that true even if
+    // a sensitive key is ever added to it by mistake.
+    let val = mask_config_value(&name, &val);
     ok(json!({ "name": name, "value": val }))
 }
 
@@ -271,7 +317,7 @@ pub async fn public_config_get(State(state): State<AppState>, Json(req): Json<Va
     let Some(val) = get_config_value(&conn, &name) else {
         return err_code(-1, "配置不存在");
     };
-    ok(json!({ "name": name, "value": val }))
+    ok(json!({ "name": name, "value": mask_config_value(&name, &val) }))
 }
 
 
@@ -484,20 +530,157 @@ pub async fn audit_list(State(state): State<AppState>, Json(req): Json<Value>) -
     ok(json!(rows))
 }
 
-pub async fn system_version(State(state): State<AppState>) -> ApiResult {
-    ok(json!({
-        "currentVersion": state.cfg.version,
-        "latestVersion": state.cfg.version,
-        "hasUpdate": false,
-        "channel": "stable",
-        "reason": "原生 Rust 版本，请使用 systemd 手动升级二进制",
-        "capability": {
-            "capable": false,
-            "reasons": ["当前为原生 Rust 无 Docker 部署，暂不支持面板内在线自升级"],
-            "deployDir": "/opt/flyx-panel",
-            "backendContainer": "",
+/// Panel self-upgrade is intentionally not offered: the panel runs as
+/// an unprivileged user and cannot replace its own root-owned binary or
+/// restart its systemd unit. `capable` stays false with honest manual
+/// instructions; there is no /system/upgrade endpoint.
+fn system_upgrade_capability() -> Value {
+    let deploy_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.display().to_string()))
+        .unwrap_or_default();
+    json!({
+        "capable": false,
+        "reasons": ["不支持面板内在线自升级：请下载新版发布包，校验 checksums.txt 后手动替换二进制与前端文件并重启服务"],
+        "deployDir": deploy_dir,
+        "backendContainer": "",
+    })
+}
+
+/// Normalize a requested release channel. The frontend speaks
+/// stable/dev; "prerelease" is accepted as an alias for dev. Returns
+/// (cache key, label to echo back).
+fn normalize_release_channel(raw: &str) -> Option<(&'static str, &'static str)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "stable" => Some(("stable", "stable")),
+        "dev" => Some(("dev", "dev")),
+        "prerelease" | "pre-release" | "beta" => Some(("dev", "prerelease")),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct CachedUpdateCheck {
+    latest_version: String,
+    release_url: String,
+    notes: String,
+    releases: Vec<Value>,
+    checked_at_ms: i64,
+}
+
+fn update_check_cache() -> &'static std::sync::Mutex<HashMap<&'static str, CachedUpdateCheck>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<&'static str, CachedUpdateCheck>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn cached_update_check(channel_key: &str) -> Option<CachedUpdateCheck> {
+    update_check_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(channel_key).cloned())
+}
+
+/// Parse a GitHub releases list into the entries eligible for a
+/// channel: stable excludes prereleases, dev/prerelease includes them.
+/// Sorted newest-version-first; drafts and unparseable tags dropped.
+fn parse_panel_releases(body: &Value, channel_key: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let Some(items) = body.as_array() else {
+        return out;
+    };
+    for item in items {
+        if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
         }
-    }))
+        let prerelease = item
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if channel_key == "stable" && prerelease {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+        if parse_version(&version).is_none() {
+            continue;
+        }
+        let release_url = item
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://github.com/yumaoss/flrx/releases")
+            .to_string();
+        let notes: String = item
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(2000)
+            .collect();
+        out.push(json!({
+            "version": version,
+            "name": item.get("name").and_then(|v| v.as_str()).filter(|n| !n.trim().is_empty()).unwrap_or(tag),
+            "publishedAt": item.get("published_at").and_then(|v| v.as_str()).unwrap_or(""),
+            "prerelease": prerelease,
+            "channel": if prerelease { "dev" } else { "stable" },
+            "releaseUrl": release_url,
+            "notes": notes,
+        }));
+    }
+    out.sort_by(|a, b| {
+        let av = a.get("version").and_then(|v| v.as_str()).unwrap_or("");
+        let bv = b.get("version").and_then(|v| v.as_str()).unwrap_or("");
+        version_is_newer(av, bv).cmp(&version_is_newer(bv, av))
+    });
+    out
+}
+
+pub async fn system_version(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let current = current_panel_version(&state.cfg.version);
+    let Some((channel_key, channel_label)) =
+        normalize_release_channel(&str_field(&req, &["channel"]))
+    else {
+        return err_msg("更新通道无效，可选 stable 或 prerelease");
+    };
+    // Only report what a previous check-updates actually learned.
+    // Without a cache entry the latest version is unknown — never
+    // claim "already latest".
+    match cached_update_check(channel_key) {
+        Some(cached) => {
+            let has_update = version_is_newer(&current, &cached.latest_version);
+            ok(json!({
+                "currentVersion": current,
+                "latestVersion": cached.latest_version,
+                "hasUpdate": has_update,
+                "updateKnown": true,
+                "checkedAt": cached.checked_at_ms,
+                "channel": channel_label,
+                "reason": if has_update {
+                    "发现新版本，请下载发布包后手动升级二进制并重启服务"
+                } else {
+                    "当前已是最新版本"
+                },
+                "releaseUrl": cached.release_url,
+                "notes": cached.notes,
+                "capability": system_upgrade_capability(),
+            }))
+        }
+        None => ok(json!({
+            "currentVersion": current,
+            "latestVersion": "",
+            "hasUpdate": false,
+            "updateKnown": false,
+            "checkedAt": 0,
+            "channel": channel_label,
+            "reason": "尚未检查更新，点击“检查更新”获取最新版本",
+            "releaseUrl": "https://github.com/yumaoss/flrx/releases",
+            "notes": "",
+            "capability": system_upgrade_capability(),
+        })),
+    }
 }
 
 /// Parse a semver-ish version ("v4.1.0", "4.0.0-rust") into
@@ -548,22 +731,26 @@ fn current_panel_version(cfg_version: &str) -> String {
     }
 }
 
-pub async fn system_check_updates(State(state): State<AppState>) -> ApiResult {
+pub async fn system_check_updates(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> ApiResult {
     let current = current_panel_version(&state.cfg.version);
-    let capability = json!({
-        "capable": false,
-        "reasons": ["暂不支持面板内在线自升级，请下载新版发布包后手动升级二进制并重启服务"],
-        "deployDir": "/opt/flyx-panel",
-        "backendContainer": "",
-    });
+    let Some((channel_key, channel_label)) =
+        normalize_release_channel(&str_field(&req, &["channel"]))
+    else {
+        return err_msg("更新通道无效，可选 stable 或 prerelease");
+    };
     // Really query GitHub; on any failure return an explicit error
-    // instead of falsely reporting "already latest".
+    // instead of falsely reporting "already latest". The list endpoint
+    // is used for both channels: stable filters prereleases out,
+    // dev/prerelease keeps them.
     let resp = state
         .http
-        .get("https://api.github.com/repos/yumaoss/flrx/releases/latest")
+        .get("https://api.github.com/repos/yumaoss/flrx/releases?per_page=30")
         .header(header::USER_AGENT, "flyx-panel")
         .header(header::ACCEPT, "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(10))
         .send()
         .await;
     let resp = match resp {
@@ -576,50 +763,54 @@ pub async fn system_check_updates(State(state): State<AppState>) -> ApiResult {
             resp.status()
         ));
     }
-    let release: Value = match resp.json().await {
+    let body: Value = match resp.json().await {
         Ok(v) => v,
         Err(e) => return err_msg(format!("检查更新失败：解析 GitHub Release 信息失败（{e}）")),
     };
-    let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
-        return err_msg("检查更新失败：GitHub Release 信息缺少 tag_name");
+    let releases = parse_panel_releases(&body, channel_key);
+    let Some(latest_entry) = releases.first() else {
+        return err_msg(if channel_key == "stable" {
+            "检查更新失败：GitHub 上暂无稳定版发布"
+        } else {
+            "检查更新失败：GitHub 上暂无可用发布版本"
+        });
     };
-    let latest = tag.trim().trim_start_matches(['v', 'V']).to_string();
-    if parse_version(&latest).is_none() {
-        return err_msg(format!("检查更新失败：无法解析最新版本号 {tag}"));
-    }
-    let has_update = version_is_newer(&current, &latest);
-    let release_url = release
-        .get("html_url")
+    let latest = latest_entry
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let release_url = latest_entry
+        .get("releaseUrl")
         .and_then(|v| v.as_str())
         .unwrap_or("https://github.com/yumaoss/flrx/releases")
         .to_string();
-    let notes: String = release
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .chars()
-        .take(2000)
-        .collect();
-    let name = release
-        .get("name")
-        .and_then(|v| v.as_str())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or(tag)
-        .to_string();
-    let published_at = release
-        .get("published_at")
+    let notes = latest_entry
+        .get("notes")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let prerelease = release
-        .get("prerelease")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let has_update = version_is_newer(&current, &latest);
+    let checked_at = Utc::now().timestamp_millis();
+    if let Ok(mut guard) = update_check_cache().lock() {
+        guard.insert(
+            channel_key,
+            CachedUpdateCheck {
+                latest_version: latest.clone(),
+                release_url: release_url.clone(),
+                notes: notes.clone(),
+                releases: releases.clone(),
+                checked_at_ms: checked_at,
+            },
+        );
+    }
     ok(json!({
         "currentVersion": current,
         "latestVersion": latest,
         "hasUpdate": has_update,
-        "channel": "stable",
+        "updateKnown": true,
+        "checkedAt": checked_at,
+        "channel": channel_label,
         "reason": if has_update {
             "发现新版本，请下载发布包后手动升级二进制并重启服务"
         } else {
@@ -627,16 +818,8 @@ pub async fn system_check_updates(State(state): State<AppState>) -> ApiResult {
         },
         "releaseUrl": release_url,
         "notes": notes,
-        "capability": capability,
-        "releases": [{
-            "version": latest,
-            "name": name,
-            "publishedAt": published_at,
-            "prerelease": prerelease,
-            "channel": "stable",
-            "releaseUrl": release_url,
-            "notes": notes,
-        }]
+        "capability": system_upgrade_capability(),
+        "releases": releases,
     }))
 }
 
@@ -828,11 +1011,171 @@ fn backup_type_selected(types: &[String], name: &str) -> bool {
         )
 }
 
+/// Notice carried by every export so the admin knows the secret
+///口径 without reading docs: encrypted backups carry secret values,
+/// plaintext backups mask them and restoring one requires re-filling.
+const BACKUP_SECRET_NOTICE_ENCRYPTED: &str =
+    "加密备份包含 secret 明文值（配置 secret、节点 secret、订阅凭据、用户密码哈希、入站凭据等），请妥善保管备份口令；Gist 令牌/备份密码、Cloudflare 故障转移令牌、通行证与 GitHub 绑定不在备份内，恢复后需重新填写/绑定";
+const BACKUP_SECRET_NOTICE_MASKED: &str =
+    "明文备份已掩码全部 secret（配置 secret、节点 secret、订阅 token/uuid/password、用户密码哈希、远程源 URL、入站凭据等显示为 ********）；恢复后这些 secret 需重新填写/重置，如需完整恢复请改用加密备份导出";
+
+fn mask_json_string_field(obj: &mut serde_json::Map<String, Value>, field: &str) {
+    if let Some(v) = obj.get(field).and_then(|v| v.as_str()) {
+        if !v.trim().is_empty() {
+            obj.insert(field.to_string(), json!(SECRET_MASK));
+        }
+    }
+}
+
+/// Credential-ish keys inside inbound settings/security/extra JSON.
+fn is_credential_json_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "id" | "uuid" | "auth" | "shortid" | "shortids" | "psk" | "key"
+    ) || k.contains("password")
+        || k.contains("passwd")
+        || k.contains("secret")
+        || k.contains("token")
+        || k.contains("private")
+        || k.contains("credential")
+}
+
+fn scrub_credential_json(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            for (k, v) in obj.iter_mut() {
+                if is_credential_json_key(k) {
+                    match v {
+                        Value::String(s) if !s.trim().is_empty() => *s = SECRET_MASK.to_string(),
+                        Value::Array(items) => {
+                            for item in items.iter_mut() {
+                                if let Value::String(s) = item {
+                                    if !s.trim().is_empty() {
+                                        *s = SECRET_MASK.to_string();
+                                    }
+                                } else {
+                                    scrub_credential_json(item);
+                                }
+                            }
+                        }
+                        other => scrub_credential_json(other),
+                    }
+                } else {
+                    scrub_credential_json(v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_credential_json(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mask credential values inside a JSON-string field (inbound
+/// settings/security/extra). Unparseable non-empty content is masked
+/// whole rather than leaked.
+fn mask_json_string_credentials(obj: &mut serde_json::Map<String, Value>, field: &str) {
+    let Some(raw) = obj.get(field).and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+        return;
+    };
+    if raw.trim().is_empty() {
+        return;
+    }
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(mut parsed) => {
+            scrub_credential_json(&mut parsed);
+            obj.insert(field.to_string(), json!(parsed.to_string()));
+        }
+        Err(_) => {
+            obj.insert(field.to_string(), json!(SECRET_MASK));
+        }
+    }
+}
+
+/// Plaintext-backup口径: no secret value leaves in a plaintext file.
+/// Every known secret field is replaced with the mask; import skips
+/// masked values (see backup_import) so a restore never plants the
+/// mask as a live credential — the admin re-fills them instead.
+fn mask_backup_secrets(payload: &mut serde_json::Map<String, Value>) {
+    if let Some(cfgs) = payload.get_mut("configs").and_then(|v| v.as_object_mut()) {
+        for (k, v) in cfgs.iter_mut() {
+            if is_sensitive_config_key(k) {
+                if let Value::String(s) = v {
+                    if !s.trim().is_empty() {
+                        *s = SECRET_MASK.to_string();
+                    }
+                }
+            }
+        }
+    }
+    let row_fields: [(&str, &[&str]); 5] = [
+        ("users", &["pwd"]),
+        ("nodes", &["secret"]),
+        ("subscriptions", &["token", "uuid", "password"]),
+        ("remoteSources", &["url", "userinfo"]),
+        ("subscriptionTemplates", &["sourceUrl"]),
+    ];
+    for (table, fields) in row_fields {
+        if let Some(rows) = payload.get_mut(table).and_then(|v| v.as_array_mut()) {
+            for row in rows {
+                if let Value::Object(obj) = row {
+                    for field in fields {
+                        mask_json_string_field(obj, field);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rows) = payload.get_mut("nodeInbounds").and_then(|v| v.as_array_mut()) {
+        for row in rows {
+            if let Value::Object(obj) = row {
+                for field in ["settings", "security", "extra"] {
+                    mask_json_string_credentials(obj, field);
+                }
+            }
+        }
+    }
+}
+
 pub async fn backup_export(
+    state: State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    req: Json<Value>,
+) -> impl IntoResponse {
+    backup_export_inner(state, auth, req, false).await
+}
+
+/// Full-fidelity export for a caller that encrypts the returned body
+/// itself before it leaves the panel (Gist upload with a backup
+/// password). The HTTP route must never use this: a plaintext
+/// response body would carry every secret. `gist_backup::upload_inner`
+/// currently calls `backup_export` and encrypts afterwards, so its
+/// encrypted Gist backups now contain masked secrets until it is
+/// switched to this entry point when a password is set.
+#[allow(dead_code)]
+pub(crate) async fn backup_export_for_encrypted_envelope(
+    state: State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    req: Json<Value>,
+) -> impl IntoResponse {
+    backup_export_inner(state, auth, req, true).await
+}
+
+async fn backup_export_inner(
     State(state): State<AppState>,
     auth: Option<Extension<AuthUser>>,
     Json(req): Json<Value>,
+    caller_will_encrypt: bool,
 ) -> impl IntoResponse {
+    // Secret口径 is decided up front: only an encrypted backup (a
+    // password here, or a caller that encrypts the envelope itself)
+    // carries secret values; a plaintext backup masks them all.
+    let password = str_field(&req, &["password", "backupPassword"]);
+    let include_secrets = caller_will_encrypt || !password.is_empty();
     let types: Vec<String> = req
         .get("types")
         .and_then(|v| v.as_array())
@@ -861,6 +1204,22 @@ pub async fn backup_export(
         if let Ok(mut stmt) = conn.prepare("SELECT name, value FROM vite_config WHERE name != 'jwt_secret'") {
             if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
                 for (k, v) in rows.flatten() {
+                    // Encrypted backup carries the GitHub secret as a
+                    // plaintext value (import re-encrypts it under
+                    // the restoring panel's master key), so a restore
+                    // does not depend on migrating master.key. When
+                    // it cannot be decrypted the ciphertext is kept
+                    // and import reports it must be re-entered.
+                    let v = if include_secrets && k == "github_oauth_secret" {
+                        state
+                            .master_key
+                            .decrypt(&state.jwt_secret, "github-oauth", b"github_oauth_secret", &v)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(v)
+                    } else {
+                        v
+                    };
                     cfgs.insert(k, json!(v));
                 }
             }
@@ -957,7 +1316,7 @@ pub async fn backup_export(
     }
 
     if has("forwards") {
-        payload.insert("forwards".into(), dump_table(&conn, "SELECT id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, status, inx, created_time FROM forward", |r| {
+        payload.insert("forwards".into(), dump_table(&conn, "SELECT id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, status, inx, created_time, COALESCE(strategy, 'fifo') FROM forward", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "userId": r.get::<_, i64>(1)?,
@@ -970,6 +1329,7 @@ pub async fn backup_export(
                 "status": r.get::<_, i32>(8)?,
                 "inx": r.get::<_, i64>(9)?,
                 "createdTime": r.get::<_, i64>(10)?,
+                "strategy": r.get::<_, String>(11)?,
             }))
         }));
     }
@@ -1169,7 +1529,10 @@ pub async fn backup_export(
         .collect();
     let mut sensitive_categories: Vec<&str> = Vec::new();
     if let Some(cfgs) = payload.get("configs").and_then(|v| v.as_object()) {
-        if cfgs.keys().any(|k| is_sensitive_config_key(k)) {
+        if cfgs.iter().any(|(k, v)| {
+            is_sensitive_config_key(k)
+                && v.as_str().is_some_and(|s| !s.trim().is_empty())
+        }) {
             sensitive_categories.push("config_secrets");
         }
     }
@@ -1196,16 +1559,31 @@ pub async fn backup_export(
         // Source URLs commonly embed access tokens.
         sensitive_categories.push("remote_source_urls");
     }
-    let contains_secrets = !sensitive_categories.is_empty();
+    // Plaintext口径: mask every secret value before serialization.
+    // `sensitiveCategories` then lists what was masked, and
+    // `containsSecrets` describes the file as written (false once
+    // masked), with `secretsMasked` + `secretNotice` telling the
+    // admin a restore needs those secrets re-filled.
+    let secrets_masked = !include_secrets && !sensitive_categories.is_empty();
+    if !include_secrets {
+        mask_backup_secrets(&mut payload);
+    }
+    let contains_secrets = include_secrets && !sensitive_categories.is_empty();
+    let secret_notice = if include_secrets {
+        BACKUP_SECRET_NOTICE_ENCRYPTED
+    } else {
+        BACKUP_SECRET_NOTICE_MASKED
+    };
     payload.insert("requestedTypes".into(), json!(types));
     payload.insert("includedTypes".into(), json!(included_types.clone()));
     payload.insert("containsSecrets".into(), json!(contains_secrets));
+    payload.insert("secretsMasked".into(), json!(secrets_masked));
+    payload.insert("secretNotice".into(), json!(secret_notice));
     payload.insert(
         "sensitiveCategories".into(),
         json!(sensitive_categories.clone()),
     );
 
-    let password = str_field(&req, &["password", "backupPassword"]);
     let plain_body = serde_json::to_vec_pretty(&Value::Object(payload)).unwrap_or_default();
     let (body, encrypted) = if password.is_empty() {
         (plain_body, false)
@@ -1216,6 +1594,8 @@ pub async fn backup_export(
                 if let Value::Object(ref mut obj) = outer {
                     obj.insert("encrypted".into(), json!(true));
                     obj.insert("containsSecrets".into(), json!(contains_secrets));
+                    obj.insert("secretsMasked".into(), json!(secrets_masked));
+                    obj.insert("secretNotice".into(), json!(secret_notice));
                     obj.insert(
                         "sensitiveCategories".into(),
                         json!(sensitive_categories.clone()),
@@ -1239,7 +1619,7 @@ pub async fn backup_export(
         &auth,
         "backup.export",
         &format!(
-            "encrypted={encrypted} containsSecrets={contains_secrets} categories={} includedTypes={}",
+            "encrypted={encrypted} containsSecrets={contains_secrets} secretsMasked={secrets_masked} categories={} includedTypes={}",
             sensitive_categories.join(","),
             included_types.join(",")
         ),
@@ -1260,6 +1640,12 @@ pub async fn backup_export(
     headers.insert(
         "x-flyx-backup-encrypted",
         if encrypted { "true" } else { "false" }.parse().unwrap(),
+    );
+    // Lets the UI warn "明文备份 secret 已掩码，恢复后需重填" without
+    // parsing the downloaded file.
+    headers.insert(
+        "x-flyx-secrets-masked",
+        if secrets_masked { "true" } else { "false" }.parse().unwrap(),
     );
     (StatusCode::OK, headers, body).into_response()
 }
@@ -1368,11 +1754,33 @@ pub async fn backup_import(
                         continue;
                     }
                     if let Some(s) = v.as_str() {
+                        // Masked plaintext-backup value: never plant
+                        // the mask as a live secret; keep whatever is
+                        // configured here and tell the admin to refill.
+                        if is_sensitive_config_key(k) && s.trim() == SECRET_MASK {
+                            skipped_sensitive.push(skipped_entry(
+                                "config_secret",
+                                k,
+                                "明文备份中该 secret 已掩码，未导入；恢复后请在系统设置中重新填写",
+                            ));
+                            continue;
+                        }
+                        // GitHub secret arrives as plaintext from an
+                        // encrypted backup (or ciphertext from an old
+                        // one): store it encrypted under this panel's
+                        // master key, exactly like a settings save.
+                        let stored = match prepare_config_value(&state, &tx, k, s) {
+                            Ok(stored) => stored,
+                            Err(e) => {
+                                skipped_sensitive.push(skipped_entry("config_secret", k, &e));
+                                continue;
+                            }
+                        };
                         if tx
                             .execute(
                                 "INSERT INTO vite_config (name, value, time) VALUES (?1, ?2, ?3)
                                  ON CONFLICT(name) DO UPDATE SET value = excluded.value, time = excluded.time",
-                                params![k, s, now],
+                                params![k, stored, now],
                             )
                             .is_ok()
                         {
@@ -1406,6 +1814,14 @@ pub async fn backup_import(
                         continue;
                     }
                     if uname.is_empty() || pwd.is_empty() {
+                        continue;
+                    }
+                    if pwd.trim() == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "user_password_hash",
+                            uname,
+                            "明文备份中密码哈希已掩码，未导入该用户；恢复后请重新创建用户或重置密码（完整恢复请用加密备份）",
+                        ));
                         continue;
                     }
                     let exp_time = u.get("expTime").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1519,6 +1935,14 @@ pub async fn backup_import(
                     let secret = n.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let server_ip = n.get("serverIp").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let port = n.get("port").and_then(|v| v.as_str()).unwrap_or("1000-65535");
+                    if secret == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "node_secret",
+                            name,
+                            "明文备份中节点 secret 已掩码，未导入该节点；恢复后请重新创建节点/轮换 secret（完整恢复请用加密备份）",
+                        ));
+                        continue;
+                    }
                     if name.is_empty() || server_ip.is_empty() || !is_valid_node_secret(secret) {
                         continue;
                     }
@@ -1761,7 +2185,7 @@ pub async fn backup_import(
                     let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let tunnel_id = f.get("tunnelId").and_then(|v| v.as_i64()).unwrap_or(0);
                     let remote_addr = f.get("remoteAddr").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    if name.is_empty() || tunnel_id <= 0 || parse_single_target(remote_addr).is_err() {
+                    if name.is_empty() || tunnel_id <= 0 || parse_multi_target(remote_addr).is_err() {
                         continue;
                     }
                     if !confirm_sensitive && target_is_private(remote_addr) {
@@ -1777,29 +2201,33 @@ pub async fn backup_import(
                     let status = f.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
                     let inx = f.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
                     let created_time = f.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    let strategy = flyx_common::protocol::normalized_strategy(
+                        f.get("strategy").and_then(|v| v.as_str()).unwrap_or("fifo"),
+                    );
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, updated_time, status, inx)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, updated_time, status, inx)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                              ON CONFLICT(id) DO UPDATE SET
                                 user_id = excluded.user_id,
                                 user_name = excluded.user_name,
                                 name = excluded.name,
                                 tunnel_id = excluded.tunnel_id,
                                 remote_addr = excluded.remote_addr,
+                                strategy = excluded.strategy,
                                 in_flow = excluded.in_flow,
                                 out_flow = excluded.out_flow,
                                 updated_time = excluded.updated_time,
                                 status = excluded.status,
                                 inx = excluded.inx",
-                            params![id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, now, status, inx],
+                            params![id, user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, now, status, inx],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, updated_time, status, inx)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                            params![user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, now, status, inx],
+                            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, updated_time, status, inx)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                            params![user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, now, status, inx],
                         )
                     };
                     if res.is_ok() {
@@ -1974,6 +2402,19 @@ pub async fn backup_import(
                     let mut security = ni.get("security").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let mut settings = ni.get("settings").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let extra = ni.get("extra").and_then(|v| v.as_str()).unwrap_or("");
+                    if security.contains(SECRET_MASK)
+                        || settings.contains(SECRET_MASK)
+                        || extra.contains(SECRET_MASK)
+                    {
+                        // Plaintext backup: structure restores, but
+                        // credential values are the mask and must be
+                        // re-filled before this inbound can serve.
+                        skipped_sensitive.push(skipped_entry(
+                            "inbound_credentials",
+                            name,
+                            "明文备份中入站凭据已掩码，入站结构已导入但凭据需重新填写/重置后才能使用（完整恢复请用加密备份）",
+                        ));
+                    }
                     let share_address_mode = ni.get("shareAddressMode").and_then(|v| v.as_str()).unwrap_or("auto");
                     let share_host = ni.get("shareHost").and_then(|v| v.as_str()).unwrap_or("");
                     let share_port = ni.get("sharePort").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -2117,6 +2558,14 @@ pub async fn backup_import(
                     let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                     let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let url = row.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if url == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "remote_source_url",
+                            name,
+                            "明文备份中远程源 URL 已掩码，未导入该远程源；恢复后请重新填写 URL（完整恢复请用加密备份）",
+                        ));
+                        continue;
+                    }
                     if name.is_empty() || !(url.starts_with("https://") || url.starts_with("http://")) {
                         continue;
                     }
@@ -2235,6 +2684,16 @@ pub async fn backup_import(
                     let builder_config = row.get("builderConfig").and_then(|v| v.as_str()).unwrap_or("{}");
                     // Template source URLs can embed tokens too.
                     let source_url = row.get("sourceUrl").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let source_url = if source_url == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "template_source_url",
+                            name,
+                            "明文备份中模板来源 URL 已掩码，未导入该 URL；恢复后请重新填写",
+                        ));
+                        ""
+                    } else {
+                        source_url
+                    };
                     let effective_source_url: String = if confirm_sensitive || source_url.is_empty() {
                         source_url.to_string()
                     } else {
@@ -2300,6 +2759,14 @@ pub async fn backup_import(
                     let uuid = row.get("uuid").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let password = row.get("password").and_then(|v| v.as_str()).unwrap_or("");
                     if name.is_empty() || token.is_empty() {
+                        continue;
+                    }
+                    if token == SECRET_MASK || uuid == SECRET_MASK || password.trim() == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "subscription_credentials",
+                            name,
+                            "明文备份中订阅 token/uuid/password 已掩码，未导入该订阅；恢复后请重新创建订阅（完整恢复请用加密备份）",
+                        ));
                         continue;
                     }
                     // Token/uuid/password are live credentials: same
@@ -2466,13 +2933,103 @@ mod tests {
             "admin_client_password",
             "global_client_password",
             "turnstile_secret_key",
+            "cloudflare_secret_key",
+            "github_oauth_secret",
+            "notify_telegram_bot_token",
+            "notify_webhook_url",
             "api_token",
+            "some_api_key",
         ] {
             assert!(is_sensitive_config_key(key), "{key}");
         }
-        for key in ["site_name", "app_name", "status_page_enabled", "captcha_enabled"] {
+        for key in ["site_name", "app_name", "status_page_enabled", "captcha_enabled", "cloudflare_site_key", "ip", "panel_domain"] {
             assert!(!is_sensitive_config_key(key), "{key}");
         }
+        // The public allowlist must never contain a sensitive key.
+        for key in PUBLIC_CONFIG_KEYS {
+            assert!(!is_sensitive_config_key(key), "public key {key} is sensitive");
+        }
+    }
+
+    #[test]
+    fn config_values_masked_for_every_caller() {
+        assert_eq!(mask_config_value("github_oauth_secret", "enc2:abc"), SECRET_MASK);
+        assert_eq!(mask_config_value("cloudflare_secret_key", "plain"), SECRET_MASK);
+        assert_eq!(mask_config_value("notify_telegram_bot_token", "123:abc"), SECRET_MASK);
+        assert_eq!(mask_config_value("notify_webhook_url", "https://h/hook?t=1"), SECRET_MASK);
+        assert_eq!(mask_config_value("global_sub_token", "tok"), SECRET_MASK);
+        // Empty stays empty (not configured), non-sensitive untouched.
+        assert_eq!(mask_config_value("github_oauth_secret", ""), "");
+        assert_eq!(mask_config_value("app_name", "FLYX"), "FLYX");
+        assert_eq!(mask_config_value("cloudflare_site_key", "0x-site"), "0x-site");
+        // Saving the mask back keeps the stored secret; a real new
+        // value (or clearing) passes through.
+        assert_eq!(
+            mask_keep_existing("cloudflare_secret_key", SECRET_MASK, Some("old".into())).as_deref(),
+            Some("old")
+        );
+        assert_eq!(mask_keep_existing("cloudflare_secret_key", "new", Some("old".into())), None);
+        assert_eq!(mask_keep_existing("cloudflare_secret_key", "", Some("old".into())), None);
+        assert_eq!(mask_keep_existing("app_name", SECRET_MASK, Some("old".into())), None);
+    }
+
+    #[test]
+    fn plaintext_backup_masks_all_secret_fields() {
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "configs".into(),
+            json!({
+                "app_name": "FLYX",
+                "github_oauth_secret": "enc2:cipher",
+                "cloudflare_secret_key": "cf-secret",
+                "notify_telegram_bot_token": "123:abc",
+                "notify_webhook_url": "https://h/hook?t=1",
+                "global_sub_token": "sub-token",
+                "ip": "https://panel.example.com",
+            }),
+        );
+        payload.insert("users".into(), json!([{ "user": "alice", "pwd": "$2b$hash" }]));
+        payload.insert("nodes".into(), json!([{ "name": "n1", "secret": "node-secret" }]));
+        payload.insert(
+            "subscriptions".into(),
+            json!([{ "name": "s1", "token": "tok", "uuid": "uuid-1", "password": "pw" }]),
+        );
+        payload.insert(
+            "remoteSources".into(),
+            json!([{ "name": "r1", "url": "https://h/sub?token=x", "userinfo": "u:p" }]),
+        );
+        payload.insert(
+            "subscriptionTemplates".into(),
+            json!([{ "name": "t1", "sourceUrl": "https://h/t?token=x", "content": "keep" }]),
+        );
+        payload.insert(
+            "nodeInbounds".into(),
+            json!([{
+                "name": "in1",
+                "settings": "{\"clients\":[{\"id\":\"uuid-1\",\"password\":\"pw\"}],\"decryption\":\"none\"}",
+                "security": "{\"realitySettings\":{\"privateKey\":\"priv\",\"shortIds\":[\"abcd\"]}}",
+                "extra": "not-json-secret",
+            }]),
+        );
+        mask_backup_secrets(&mut payload);
+        let payload = Value::Object(payload);
+        let text = payload.to_string();
+        for leaked in [
+            "enc2:cipher", "cf-secret", "123:abc", "hook?t=1", "sub-token", "$2b$hash",
+            "node-secret", "uuid-1", "sub?token=x", "t?token=x", "abcd",
+            "not-json-secret",
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+        }
+        // Non-secret structure survives for restore.
+        assert_eq!(payload["configs"]["app_name"], "FLYX");
+        assert_eq!(payload["configs"]["ip"], "https://panel.example.com");
+        assert_eq!(payload["users"][0]["user"], "alice");
+        assert_eq!(payload["subscriptionTemplates"][0]["content"], "keep");
+        let settings: Value =
+            serde_json::from_str(payload["nodeInbounds"][0]["settings"].as_str().unwrap()).unwrap();
+        assert_eq!(settings["clients"][0]["id"], SECRET_MASK);
+        assert_eq!(settings["decryption"], "none");
     }
 
     #[test]
@@ -2580,5 +3137,48 @@ mod tests {
         assert!(backup_type_selected(&only_inbounds, "inbounds"));
         assert!(!backup_type_selected(&only_inbounds, "subscriptions"));
         assert!(backup_type_selected(&[], "subscriptions"));
+    }
+
+    #[test]
+    fn release_channel_normalization() {
+        assert_eq!(normalize_release_channel(""), Some(("stable", "stable")));
+        assert_eq!(normalize_release_channel("stable"), Some(("stable", "stable")));
+        assert_eq!(normalize_release_channel("dev"), Some(("dev", "dev")));
+        assert_eq!(
+            normalize_release_channel("prerelease"),
+            Some(("dev", "prerelease"))
+        );
+        assert_eq!(normalize_release_channel("nightly"), None);
+    }
+
+    #[test]
+    fn panel_releases_filtered_by_channel_and_sorted() {
+        let body = json!([
+            { "tag_name": "v4.1.0", "name": "FLYX v4.1.0", "published_at": "2026-12-16T00:00:00Z", "prerelease": false, "draft": false, "html_url": "https://example/4.1.0", "body": "notes" },
+            { "tag_name": "v4.2.0-beta.1", "name": "", "published_at": "", "prerelease": true, "draft": false },
+            { "tag_name": "v4.0.1", "name": "", "published_at": "", "prerelease": false, "draft": false },
+            { "tag_name": "v9.9.9", "prerelease": false, "draft": true },
+            { "tag_name": "not-a-version", "prerelease": false, "draft": false }
+        ]);
+        let stable = parse_panel_releases(&body, "stable");
+        assert_eq!(stable.len(), 2);
+        assert_eq!(stable[0]["version"], "4.1.0");
+        assert_eq!(stable[0]["channel"], "stable");
+        assert_eq!(stable[1]["version"], "4.0.1");
+
+        let dev = parse_panel_releases(&body, "dev");
+        assert_eq!(dev.len(), 3);
+        assert_eq!(dev[0]["version"], "4.2.0-beta.1");
+        assert_eq!(dev[0]["channel"], "dev");
+        assert_eq!(dev[0]["prerelease"], true);
+    }
+
+    #[test]
+    fn version_newer_comparison() {
+        assert!(version_is_newer("4.0.1", "4.1.0"));
+        assert!(!version_is_newer("4.1.0", "4.1.0"));
+        assert!(!version_is_newer("4.1.0", "4.1.0-beta.1"));
+        assert!(version_is_newer("4.1.0-beta.1", "4.1.0"));
+        assert!(!version_is_newer("4.1.0", "garbage"));
     }
 }

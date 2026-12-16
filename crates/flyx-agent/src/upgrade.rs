@@ -10,7 +10,10 @@
 //! Install strategy: back up the running binary to `<exe>.bak`, then
 //! atomically rename the verified new binary over `<exe>` and restart
 //! (systemd unit restart when running under systemd, otherwise exec
-//! self with the original arguments).
+//! self with the original arguments). The bundle download, checksum,
+//! tar extraction, and every install copy are streamed through temp
+//! files on disk: a 256 MiB bundle/binary is never held in memory,
+//! let alone copied several times over.
 //!
 //! Sandbox caveat: the shipped systemd unit runs the agent as the
 //! unprivileged `flyx-agent` user with `ProtectSystem=strict`, so
@@ -35,6 +38,45 @@ const RELEASE_REPO: &str = "yumaoss/flrx";
 const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_AGENT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 1024 * 1024;
+/// Backup/rollback copies of an already-installed binary may exceed
+/// the release cap; streaming keeps memory flat regardless.
+const MAX_BACKUP_BYTES: u64 = 1024 * 1024 * 1024;
+/// Cap on decompressed bytes scanned while looking for the agent
+/// entry, so a gzip bomb in a non-target entry cannot burn unbounded
+/// CPU (the bundle itself is already capped at 256 MiB compressed).
+const MAX_DECOMPRESSED_SCAN_BYTES: u64 = 1024 * 1024 * 1024;
+
+// Timeout alignment with the panel (routes/node.rs): the panel waits
+// 300s for the AgentUpgrade command response (120s for rollback,
+// which is local file work plus the 10s smoke test). The agent's
+// whole download+verify+install budget stays explicitly below the
+// panel's 300s so the panel hears the real outcome instead of a
+// command timeout while the agent keeps going.
+const PANEL_UPGRADE_TIMEOUT: Duration = Duration::from_secs(300);
+const AGENT_UPGRADE_BUDGET: Duration = Duration::from_secs(270);
+const CHECKSUMS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Reserved out of the budget for extraction, the smoke test, and
+/// the install copies after the bundle download finishes.
+const INSTALL_RESERVE: Duration = Duration::from_secs(30);
+const SMOKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bundle download timeout given time already spent (checksums):
+/// whatever remains of the agent budget after reserving install
+/// time. Worst case 30s checksums + 210s bundle + 30s install =
+/// 270s < the panel's 300s.
+fn bundle_download_timeout(elapsed: Duration) -> Result<Duration> {
+    AGENT_UPGRADE_BUDGET
+        .checked_sub(elapsed + INSTALL_RESERVE)
+        .filter(|t| *t >= Duration::from_secs(10))
+        .ok_or_else(|| {
+            anyhow!(
+                "升级总预算已耗尽（已用 {}s，上限 {}s，面板等待上限 {}s），已中止",
+                elapsed.as_secs(),
+                AGENT_UPGRADE_BUDGET.as_secs(),
+                PANEL_UPGRADE_TIMEOUT.as_secs()
+            )
+        })
+}
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -223,17 +265,75 @@ pub fn parse_checksum(text: &str, asset: &str) -> Option<String> {
     None
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
+fn hex_digest(hasher: Sha256) -> String {
+    hasher
+        .finalize()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
 }
 
-async fn download_capped(client: &reqwest::Client, url: &str, cap: u64) -> Result<Vec<u8>> {
+/// Stream-copy at most `cap` bytes; one byte over the cap is an
+/// error. Memory stays flat regardless of the sizes involved.
+fn copy_capped(reader: &mut impl Read, writer: &mut impl Write, cap: u64) -> Result<u64> {
+    let copied = std::io::copy(&mut reader.take(cap + 1), writer)?;
+    if copied > cap {
+        bail!("文件超过大小上限 {cap} 字节");
+    }
+    Ok(copied)
+}
+
+/// Temp file removed on drop, including error paths.
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Create a uniquely-named file with O_EXCL (never follows a
+/// pre-planted symlink) under `dir`.
+fn create_unique_file(dir: &Path, prefix: &str, mode: u32) -> Result<(TempFileGuard, std::fs::File)> {
+    std::fs::create_dir_all(dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
+    #[cfg(not(unix))]
+    let _ = mode;
+    for _ in 0..16 {
+        let path = dir.join(format!("{prefix}{}", unique_suffix()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&path) {
+            Ok(file) => return Ok((TempFileGuard(path), file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("创建临时文件失败: {}", path.display()))
+            }
+        }
+    }
+    bail!("无法在 {} 创建唯一临时文件", dir.display())
+}
+
+async fn download_capped(
+    client: &reqwest::Client,
+    url: &str,
+    cap: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let mut resp = client
         .get(url)
         .header(reqwest::header::USER_AGENT, "flyx-agent")
+        .timeout(timeout)
         .send()
         .await
         .with_context(|| format!("下载失败: {url}"))?;
@@ -255,13 +355,77 @@ async fn download_capped(client: &reqwest::Client, url: &str, cap: u64) -> Resul
     Ok(buf)
 }
 
-/// Extract `flyx-agent` from the release bundle tar.gz. Only a
+/// Stream a download straight to `file`, hashing as bytes arrive;
+/// returns the SHA-256 hex digest. The bundle never enters memory.
+async fn download_to_file_capped(
+    client: &reqwest::Client,
+    url: &str,
+    cap: u64,
+    timeout: Duration,
+    file: &mut std::fs::File,
+) -> Result<String> {
+    let mut resp = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "flyx-agent")
+        .timeout(timeout)
+        .send()
+        .await
+        .with_context(|| format!("下载失败: {url}"))?;
+    if !resp.status().is_success() {
+        bail!("下载失败: {url} 返回 HTTP {}", resp.status());
+    }
+    if let Some(len) = resp.content_length() {
+        if len > cap {
+            bail!("下载文件过大（{len} 字节，上限 {cap}）: {url}");
+        }
+    }
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.context("读取下载内容失败")? {
+        total += chunk.len() as u64;
+        if total > cap {
+            bail!("下载文件超过大小上限 {cap} 字节: {url}");
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).context("写入下载临时文件失败")?;
+    }
+    file.sync_all().context("fsync 下载临时文件失败")?;
+    Ok(hex_digest(hasher))
+}
+
+/// ELF identity from the first bytes of a file (no whole-file read).
+fn read_elf_header_file(path: &Path) -> Result<(u8, u8, u16)> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开文件失败: {}", path.display()))?;
+    let mut head = Vec::with_capacity(64);
+    std::io::Read::by_ref(&mut file)
+        .take(64)
+        .read_to_end(&mut head)
+        .with_context(|| format!("读取文件头失败: {}", path.display()))?;
+    parse_elf_header(&head)
+}
+
+fn validate_elf_file_for_host(path: &Path) -> Result<()> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开文件失败: {}", path.display()))?;
+    let mut head = Vec::with_capacity(64);
+    std::io::Read::by_ref(&mut file)
+        .take(64)
+        .read_to_end(&mut head)
+        .with_context(|| format!("读取文件头失败: {}", path.display()))?;
+    validate_elf_for_host(&head)
+}
+
+/// Extract `flyx-agent` from the release bundle tar.gz on disk,
+/// streaming only that entry to a temp file in `dest_dir`. Only a
 /// regular file whose path ends with `target/release/flyx-agent`
 /// (bundle layout) or is exactly `flyx-agent` is accepted; links
 /// and oversized entries are rejected.
-fn extract_agent_binary(bundle: &[u8]) -> Result<Vec<u8>> {
+fn extract_agent_binary_file(bundle_path: &Path, dest_dir: &Path) -> Result<TempFileGuard> {
+    let bundle = std::fs::File::open(bundle_path)
+        .with_context(|| format!("打开发布包失败: {}", bundle_path.display()))?;
     let gz = flate2::read::GzDecoder::new(bundle);
-    let mut archive = tar::Archive::new(gz);
+    let mut archive = tar::Archive::new(gz.take(MAX_DECOMPRESSED_SCAN_BYTES));
     for entry in archive.entries().context("发布包解包失败")? {
         let mut entry = entry.context("发布包条目读取失败")?;
         let path = entry
@@ -278,18 +442,14 @@ fn extract_agent_binary(bundle: &[u8]) -> Result<Vec<u8>> {
         if entry.size() > MAX_AGENT_BYTES {
             bail!("发布包中 flyx-agent 过大，拒绝安装");
         }
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry
-            .by_ref()
-            .take(MAX_AGENT_BYTES + 1)
-            .read_to_end(&mut buf)
+        let (guard, mut file) = create_unique_file(dest_dir, ".candidate-", 0o755)?;
+        copy_capped(&mut entry, &mut file, MAX_AGENT_BYTES)
             .context("读取发布包中 flyx-agent 失败")?;
-        if buf.len() as u64 > MAX_AGENT_BYTES {
-            bail!("发布包中 flyx-agent 过大，拒绝安装");
-        }
-        validate_elf_for_host(&buf)
+        file.sync_all().context("fsync 新版 agent 候选文件失败")?;
+        drop(file);
+        validate_elf_file_for_host(guard.path())
             .map_err(|e| anyhow!("发布包中 flyx-agent 校验失败：{e}"))?;
-        return Ok(buf);
+        return Ok(guard);
     }
     bail!("发布包中未找到 flyx-agent 二进制")
 }
@@ -318,39 +478,28 @@ fn unique_suffix() -> String {
     )
 }
 
-/// Write via a uniquely-named temp file created with O_EXCL (never
-/// follows a pre-planted symlink), fsync the file, atomically rename
-/// over the destination, then fsync the directory so a crash cannot
-/// leave a torn binary behind.
-fn write_executable_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
-    let tmp = dir.join(format!(".{file_name}.tmp-{}", unique_suffix()));
-    let write_result = (|| -> Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o755);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .with_context(|| format!("创建临时文件失败: {}", tmp.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("写入失败: {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("fsync 失败: {}", tmp.display()))?;
-        Ok(())
-    })();
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+/// Stream-copy `src` to a uniquely-named temp file in `dir`
+/// (O_EXCL, never follows a pre-planted symlink), fsync, atomically
+/// rename over `dir/file_name`, then fsync the directory so a crash
+/// cannot leave a torn binary behind.
+fn write_executable_atomic_from(
+    dir: &Path,
+    file_name: &str,
+    src: &Path,
+    cap: u64,
+) -> Result<PathBuf> {
+    let (tmp, mut file) =
+        create_unique_file(dir, &format!(".{file_name}.tmp-"), 0o755)?;
+    let mut source = std::fs::File::open(src)
+        .with_context(|| format!("打开源文件失败: {}", src.display()))?;
+    copy_capped(&mut source, &mut file, cap)
+        .with_context(|| format!("复制 {} 失败", src.display()))?;
+    file.sync_all()
+        .with_context(|| format!("fsync 失败: {}", tmp.path().display()))?;
+    drop(file);
     let dest = dir.join(file_name);
-    if let Err(e) = std::fs::rename(&tmp, &dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("原子替换失败: {}", dest.display()));
-    }
+    std::fs::rename(tmp.path(), &dest)
+        .with_context(|| format!("原子替换失败: {}", dest.display()))?;
     #[cfg(unix)]
     {
         if let Ok(dir_file) = std::fs::File::open(dir) {
@@ -358,6 +507,19 @@ fn write_executable_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<
         }
     }
     Ok(dest)
+}
+
+/// Stream-copy `src` into a fresh temp file in `dir` (used so the
+/// rollback source backup is never overwritten before it is read).
+fn stage_copy(src: &Path, dir: &Path, prefix: &str, cap: u64) -> Result<TempFileGuard> {
+    let (guard, mut file) = create_unique_file(dir, prefix, 0o755)?;
+    let mut source = std::fs::File::open(src)
+        .with_context(|| format!("打开源文件失败: {}", src.display()))?;
+    copy_capped(&mut source, &mut file, cap)
+        .with_context(|| format!("复制 {} 失败", src.display()))?;
+    file.sync_all()
+        .with_context(|| format!("fsync 失败: {}", guard.path().display()))?;
+    Ok(guard)
 }
 
 /// Run the candidate binary with `--version` before it replaces
@@ -371,7 +533,7 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + SMOKE_TIMEOUT;
     let status = loop {
         match child.try_wait().context("新版 agent 冒烟测试等待失败")? {
             Some(status) => break status,
@@ -379,7 +541,10 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    bail!("新版 agent --version 冒烟测试超时（10s），拒绝安装");
+                    bail!(
+                        "新版 agent --version 冒烟测试超时（{}s），拒绝安装",
+                        SMOKE_TIMEOUT.as_secs()
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -624,62 +789,80 @@ pub async fn upgrade_agent_with_options(
             "目标版本 v{version} 低于当前版本 v{current}，降级需要显式确认（allowDowngrade），已拒绝"
         );
     }
+    let started = std::time::Instant::now();
     let arch = release_arch()?;
     let asset = asset_name(arch);
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(240))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(AGENT_UPGRADE_BUDGET)
         .build()
         .context("创建下载客户端失败")?;
 
     // Checksums first: a missing asset line (e.g. arm64 before an
     // arm64 bundle exists) is an explicit error, never a fallback.
     let sums_url = release_url(&version, "checksums.txt");
-    let sums = download_capped(&client, &sums_url, MAX_CHECKSUMS_BYTES)
-        .await
-        .with_context(|| format!("获取 v{version} 的 checksums.txt 失败，该版本可能不存在"))?;
+    let sums = download_capped(
+        &client,
+        &sums_url,
+        MAX_CHECKSUMS_BYTES,
+        CHECKSUMS_TIMEOUT,
+    )
+    .await
+    .with_context(|| format!("获取 v{version} 的 checksums.txt 失败，该版本可能不存在"))?;
     let sums_text = String::from_utf8_lossy(&sums);
     let expected = parse_checksum(&sums_text, &asset).ok_or_else(|| {
         anyhow!("v{version} 发布包不含 {asset}（{arch} 架构暂无官方发布包），无法升级")
     })?;
 
+    // Stream the bundle to a staging temp file, hashing on the way;
+    // extract only the agent entry, also streamed to a temp file.
+    let dir = staging_dir();
+    let (bundle_guard, mut bundle_file) = create_unique_file(&dir, ".bundle-", 0o600)?;
     let bundle_url = release_url(&version, &asset);
-    let bundle = download_capped(&client, &bundle_url, MAX_BUNDLE_BYTES).await?;
-    let actual = sha256_hex(&bundle);
+    let actual = download_to_file_capped(
+        &client,
+        &bundle_url,
+        MAX_BUNDLE_BYTES,
+        bundle_download_timeout(started.elapsed())?,
+        &mut bundle_file,
+    )
+    .await?;
+    drop(bundle_file);
     if actual != expected {
         bail!("SHA-256 校验失败：期望 {expected}，实际 {actual}，拒绝安装");
     }
-    let binary = extract_agent_binary(&bundle)?;
-    install_binary(&binary, &version, Some(&version))
+    let candidate = extract_agent_binary_file(bundle_guard.path(), &dir)?;
+    drop(bundle_guard);
+    install_binary_file(
+        candidate.path(),
+        &version,
+        Some(&version),
+        MAX_AGENT_BYTES,
+    )
 }
 
 /// Verify candidate ELF matches the running binary's ELF identity,
-/// then smoke-test it from the staging dir. Nothing is replaced
-/// until both pass.
-fn verify_candidate(binary: &[u8], exe: &Path, expected: Option<&str>) -> Result<()> {
-    validate_elf_for_host(binary)?;
-    if let Ok(current) = std::fs::read(exe) {
-        let (c_class, c_data, c_machine) = parse_elf_header(&current)
-            .unwrap_or((2, 1, host_elf_machine().unwrap_or(0)));
-        let (class, data, machine) = parse_elf_header(binary)?;
-        if (class, data, machine) != (c_class, c_data, c_machine) {
+/// then smoke-test the candidate file. Nothing is replaced until
+/// both pass.
+fn verify_candidate_file(candidate: &Path, exe: &Path, expected: Option<&str>) -> Result<()> {
+    validate_elf_file_for_host(candidate)?;
+    if let Ok(current) = read_elf_header_file(exe) {
+        let (class, data, machine) = read_elf_header_file(candidate)?;
+        if (class, data, machine) != current {
+            let (c_class, c_data, c_machine) = current;
             bail!(
                 "新版 agent ELF 与当前二进制不一致（class={class} data={data} machine={machine}，当前 class={c_class} data={c_data} machine={c_machine}），拒绝安装"
             );
         }
     }
-    let dir = staging_dir();
-    let candidate_name = format!(".candidate-{}", unique_suffix());
-    let candidate = write_executable_atomic(&dir, &candidate_name, binary)
-        .context("写入新版 agent 候选文件失败")?;
-    let result = smoke_test_binary(&candidate, expected);
-    let _ = std::fs::remove_file(&candidate);
-    result
+    smoke_test_binary(candidate, expected)
 }
 
-fn install_binary(
-    binary: &[u8],
+fn install_binary_file(
+    binary_path: &Path,
     version: &str,
     expected_version: Option<&str>,
+    max_candidate_bytes: u64,
 ) -> Result<UpgradeOutcome> {
     let exe = std::env::current_exe().context("无法确定当前 agent 二进制路径")?;
     let exe_dir = exe
@@ -691,17 +874,20 @@ fn install_binary(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "flyx-agent".into());
 
-    verify_candidate(binary, &exe, expected_version)?;
+    verify_candidate_file(binary_path, &exe, expected_version)?;
 
-    // Preferred: back up + atomically replace in place.
+    // Preferred: back up + atomically replace in place (all copies
+    // streamed file-to-file).
     let in_place = (|| -> Result<PathBuf> {
         let bak = bak_path(&exe);
-        let current = std::fs::read(&exe)
-            .with_context(|| format!("读取当前二进制失败: {}", exe.display()))?;
-        let bak_written =
-            write_executable_atomic(&exe_dir, &format!("{exe_name}.bak"), &current)
-                .with_context(|| format!("备份当前二进制失败: {}", bak.display()))?;
-        write_executable_atomic(&exe_dir, &exe_name, binary)?;
+        let bak_written = write_executable_atomic_from(
+            &exe_dir,
+            &format!("{exe_name}.bak"),
+            &exe,
+            MAX_BACKUP_BYTES,
+        )
+        .with_context(|| format!("备份当前二进制失败: {}", bak.display()))?;
+        write_executable_atomic_from(&exe_dir, &exe_name, binary_path, max_candidate_bytes)?;
         Ok(bak_written)
     })();
 
@@ -723,15 +909,17 @@ fn install_binary(
             warn!(%e, "in-place agent replace failed; staging upgrade in data dir");
             let dir = staging_dir();
             let mut staged_bak = dir.join(format!("{exe_name}.bak"));
-            if let Ok(current) = std::fs::read(&exe) {
-                if let Ok(written) =
-                    write_executable_atomic(&dir, &format!("{exe_name}.bak"), &current)
-                {
-                    staged_bak = written;
-                }
+            if let Ok(written) = write_executable_atomic_from(
+                &dir,
+                &format!("{exe_name}.bak"),
+                &exe,
+                MAX_BACKUP_BYTES,
+            ) {
+                staged_bak = written;
             }
-            let staged = write_executable_atomic(&dir, &exe_name, binary)
-                .context("暂存新版 agent 二进制失败")?;
+            let staged =
+                write_executable_atomic_from(&dir, &exe_name, binary_path, max_candidate_bytes)
+                    .context("暂存新版 agent 二进制失败")?;
             schedule_restart(staged.clone(), false, staged_bak);
             Ok(UpgradeOutcome {
                 version: version.to_string(),
@@ -756,14 +944,32 @@ pub async fn rollback_agent() -> Result<UpgradeOutcome> {
         .unwrap_or_else(|| "flyx-agent".into());
     let bak = bak_path(&exe);
     let staged_bak = staging_dir().join(format!("{exe_name}.bak"));
-    let backup_bytes = std::fs::read(&bak)
-        .or_else(|_| std::fs::read(&staged_bak))
-        .map_err(|_| anyhow!("没有可回退的备份二进制（{} 不存在），请先升级一次或手动恢复", bak.display()))?;
-    validate_elf_for_host(&backup_bytes)
+    let backup_path = if bak.is_file() {
+        bak.clone()
+    } else if staged_bak.is_file() {
+        staged_bak
+    } else {
+        bail!(
+            "没有可回退的备份二进制（{} 不存在），请先升级一次或手动恢复",
+            bak.display()
+        );
+    };
+    validate_elf_file_for_host(&backup_path)
         .map_err(|e| anyhow!("备份二进制校验失败，拒绝回退：{e}"))?;
+    // Copy the backup aside first (streamed): the install path
+    // overwrites `.bak` with the current binary, which must not
+    // destroy the rollback source before it is installed.
+    let candidate = stage_copy(
+        &backup_path,
+        &staging_dir(),
+        ".rollback-candidate-",
+        MAX_BACKUP_BYTES,
+    )
+    .context("暂存备份二进制失败")?;
     // Reuse install path: it backs up the current binary first, so
     // rollback is itself reversible, and smoke-tests the backup.
-    let mut outcome = install_binary(&backup_bytes, "rollback", None)?;
+    let mut outcome =
+        install_binary_file(candidate.path(), "rollback", None, MAX_BACKUP_BYTES)?;
     outcome.message = if outcome.staged {
         "已回退到备份版本（暂存运行，服务重启后回到当前版本，请手动安装暂存文件以持久化），agent 正在重启".into()
     } else {
@@ -846,5 +1052,113 @@ mod tests {
         assert!(!is_downgrade("4.1.1", "4.1.0"));
         assert!(!is_downgrade("4.2.0-rc.1", "4.1.0"));
         assert_eq!(compare_versions("v4.1.0", "4.1.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn timeout_budget_stays_below_panel() {
+        // Panel waits 300s; agent budget is explicitly smaller.
+        assert!(AGENT_UPGRADE_BUDGET < PANEL_UPGRADE_TIMEOUT);
+        assert_eq!(
+            CHECKSUMS_TIMEOUT + INSTALL_RESERVE + bundle_download_timeout(CHECKSUMS_TIMEOUT).unwrap(),
+            AGENT_UPGRADE_BUDGET
+        );
+        assert_eq!(
+            bundle_download_timeout(Duration::ZERO).unwrap(),
+            Duration::from_secs(240)
+        );
+        // Budget exhausted: explicit error, no unbounded download.
+        assert!(bundle_download_timeout(Duration::from_secs(250)).is_err());
+        assert!(SMOKE_TIMEOUT <= INSTALL_RESERVE);
+    }
+
+    #[test]
+    fn copy_capped_enforces_limit() {
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(copy_capped(&mut &b"abc"[..], &mut out, 3).unwrap(), 3);
+        assert_eq!(out, b"abc");
+        let mut out: Vec<u8> = Vec::new();
+        assert!(copy_capped(&mut &b"abcd"[..], &mut out, 3).is_err());
+    }
+
+    fn temp_test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("flyx-upgrade-test-{}", unique_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_bundle(dir: &Path, entries: &[(&str, &[u8])]) -> PathBuf {
+        let bundle_path = dir.join("bundle.tar.gz");
+        let file = std::fs::File::create(&bundle_path).unwrap();
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        for (path, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, path, data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+        bundle_path
+    }
+
+    #[test]
+    fn extract_streams_only_agent_entry_to_file() {
+        let dir = temp_test_dir();
+        let host = host_elf_machine().unwrap();
+        let mut agent = elf_header(2, 1, 3, host);
+        agent.extend_from_slice(b"payload");
+        let bundle = make_bundle(
+            &dir,
+            &[
+                ("flrx/target/release/flyx-panel", b"not the agent"),
+                ("flrx/target/release/flyx-agent", &agent),
+                ("flrx/README.md", b"docs"),
+            ],
+        );
+        let candidate = extract_agent_binary_file(&bundle, &dir).unwrap();
+        assert_eq!(std::fs::read(candidate.path()).unwrap(), agent);
+        let candidate_path = candidate.path().to_path_buf();
+        drop(candidate);
+        assert!(!candidate_path.exists(), "temp candidate cleaned up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_rejects_missing_and_non_elf_agent() {
+        let dir = temp_test_dir();
+        let bundle = make_bundle(&dir, &[("flrx/README.md", b"docs")]);
+        assert!(extract_agent_binary_file(&bundle, &dir).is_err());
+        let bundle = make_bundle(&dir, &[("flyx-agent", b"#!/bin/sh\necho hi\n")]);
+        assert!(extract_agent_binary_file(&bundle, &dir).is_err());
+        // Wrong-arch ELF is rejected at extraction, before install.
+        let other = if host_elf_machine().unwrap() == 62 { 183 } else { 62 };
+        let bundle = make_bundle(
+            &dir,
+            &[("flrx/target/release/flyx-agent", &elf_header(2, 1, 3, other))],
+        );
+        assert!(extract_agent_binary_file(&bundle, &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_install_copy_from_file() {
+        let dir = temp_test_dir();
+        let src = dir.join("candidate");
+        std::fs::write(&src, b"new-binary").unwrap();
+        std::fs::write(dir.join("flyx-agent"), b"old").unwrap();
+        let dest =
+            write_executable_atomic_from(&dir, "flyx-agent", &src, MAX_AGENT_BYTES).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        // Cap is enforced on the streamed copy.
+        assert!(write_executable_atomic_from(&dir, "flyx-agent", &src, 4).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,8 +2,8 @@ use crate::middleware::AuthUser;
 use crate::nft_sync::sync_node_nft_forwards;
 use crate::routes::forward::{load_tunnel_hops, rebuild_forward_ports};
 use crate::routes::helpers::{
-    bool_field, err_code, err_msg, f64_field, i64_field, i64_vec_field, ok, ok_empty, str_field,
-    ApiResult,
+    bool_field, diagnosis_stream_error, err_code, err_msg, f64_field, i64_field, i64_vec_field,
+    ndjson_response, ok, ok_empty, str_field, ApiResult, DiagnosisEmitter,
 };
 use crate::state::AppState;
 use axum::{
@@ -11,7 +11,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use flyx_common::nft::parse_single_target;
+use flyx_common::nft::{parse_multi_target, parse_single_target};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -297,7 +297,10 @@ pub async fn tunnel_create(State(state): State<AppState>, Json(req): Json<Value>
     let ratio = f64_field(&req, &["trafficRatio"], 1.0);
     let flow = i64_field(&req, &["flow"], 1);
     let in_ip = str_field(&req, &["inIp"]);
-    let ip_pref = str_field(&req, &["ipPreference"]);
+    let ip_pref = str_field(&req, &["ipPreference"]).trim().to_ascii_lowercase();
+    if !matches!(ip_pref.as_str(), "" | "v4" | "v6") {
+        return err_msg("隧道连接地址偏好不合法（应为自动 / v4 / v6）");
+    }
     let probe_host = str_field(&req, &["probeTargetHost"]);
     let probe_port = i64_field(&req, &["probeTargetPort"], 0);
 
@@ -373,10 +376,14 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
             cur_in_ip
         };
         let ip_pref = if req.get("ipPreference").is_some() {
-            str_field(&req, &["ipPreference"])
+            str_field(&req, &["ipPreference"]).trim().to_ascii_lowercase()
         } else {
-            cur_ip_pref
+            cur_ip_pref.clone()
         };
+        if !matches!(ip_pref.as_str(), "" | "v4" | "v6") {
+            return err_msg("隧道连接地址偏好不合法（应为自动 / v4 / v6）");
+        }
+        let ip_pref_changed = ip_pref != cur_ip_pref;
         let probe_host = if req.get("probeTargetHost").is_some() {
             str_field(&req, &["probeTargetHost"])
         } else {
@@ -471,6 +478,34 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
                     Ok(v) => v,
                     Err(e) => return err_msg(format!("迁移转发端口失败: {e}")),
                 };
+                for nid in changed_nodes {
+                    nodes.insert(nid);
+                }
+            }
+        } else if ip_pref_changed {
+            // Hop connect addresses are baked into forward_port
+            // target_addr; rebuild so the new preference takes effect
+            // immediately instead of on the next chain edit.
+            let fwds: Vec<(i64, String)> = tx
+                .prepare(
+                    "SELECT f.id, COALESCE(fp.in_ip, '')
+                     FROM forward f
+                     LEFT JOIN forward_port fp ON fp.forward_id = f.id AND fp.hop_index = 0
+                     WHERE f.tunnel_id = ?1",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+            for (fid, entry_in_ip) in fwds {
+                let (_, changed_nodes) =
+                    match rebuild_forward_ports(&tx, fid, id, 0, &entry_in_ip) {
+                        Ok(v) => v,
+                        Err(e) => return err_msg(format!("迁移转发端口失败: {e}")),
+                    };
                 for nid in changed_nodes {
                     nodes.insert(nid);
                 }
@@ -924,12 +959,105 @@ pub async fn tunnel_update_order(
     ok_empty()
 }
 
-pub async fn tunnel_diagnose(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
-    let tunnel_id = i64_field(&req, &["tunnelId", "id"], 0);
+/// One planned diagnosis probe. Planning (DB reads + validation) is
+/// separated from execution so the streaming endpoint can announce the
+/// exact total up front and return validation errors as plain HTTP
+/// errors (triggering the frontend's non-stream fallback).
+enum TunnelDiagnoseStep {
+    Nft {
+        node_id: i64,
+        node_name: String,
+        description: String,
+        chain_type: i32,
+        inx: i64,
+    },
+    Tcp {
+        node_id: i64,
+        node_name: String,
+        description: String,
+        host: String,
+        port: u16,
+        chain_type: i32,
+        inx: i64,
+    },
+}
+
+impl TunnelDiagnoseStep {
+    fn skeleton(&self) -> Value {
+        let (description, node_name, node_id, target_ip, target_port, chain_type, inx) =
+            match self {
+                TunnelDiagnoseStep::Nft {
+                    node_id,
+                    node_name,
+                    description,
+                    chain_type,
+                    inx,
+                } => (
+                    description,
+                    node_name,
+                    *node_id,
+                    "nftables".to_string(),
+                    0,
+                    *chain_type,
+                    *inx,
+                ),
+                TunnelDiagnoseStep::Tcp {
+                    node_id,
+                    node_name,
+                    description,
+                    host,
+                    port,
+                    chain_type,
+                    inx,
+                } => (
+                    description,
+                    node_name,
+                    *node_id,
+                    host.clone(),
+                    *port,
+                    *chain_type,
+                    *inx,
+                ),
+            };
+        json!({
+            "success": false,
+            "diagnosing": true,
+            "description": description,
+            "nodeName": node_name,
+            "nodeId": node_id.to_string(),
+            "targetIp": target_ip,
+            "targetPort": target_port,
+            "averageTime": 0.0,
+            "packetLoss": 0.0,
+            "fromChainType": chain_type,
+            "fromInx": inx,
+            "inIp": "",
+            "message": "诊断中…",
+        })
+    }
+
+    fn failure(&self, message: String) -> Value {
+        let mut item = self.skeleton();
+        item["diagnosing"] = json!(false);
+        item["packetLoss"] = json!(100.0);
+        item["message"] = json!(message);
+        item
+    }
+}
+
+struct TunnelDiagnosePlan {
+    tunnel_name: String,
+    tunnel_type: String,
+    steps: Vec<TunnelDiagnoseStep>,
+}
+
+fn prepare_tunnel_diagnose(
+    state: &AppState,
+    req: &Value,
+) -> Result<TunnelDiagnosePlan, (i32, String)> {
+    let tunnel_id = i64_field(req, &["tunnelId", "id"], 0);
     let (tname, typ, hops, sample_links, target_host, target_port) = {
-        let Ok(conn) = state.db.get() else {
-            return err_code(-2, "数据库错误");
-        };
+        let conn = state.db.get().map_err(|_| (-2, "数据库错误".to_string()))?;
         let meta: Option<(String, i32, String, i64)> = conn
             .query_row(
                 "SELECT name, type, probe_target_host, probe_target_port FROM tunnel WHERE id = ?1",
@@ -940,7 +1068,7 @@ pub async fn tunnel_diagnose(State(state): State<AppState>, Json(req): Json<Valu
             .ok()
             .flatten();
         let Some((tname, typ, probe_host, probe_port)) = meta else {
-            return err_msg("隧道不存在");
+            return Err((-1, "隧道不存在".to_string()));
         };
 
         let hops = load_tunnel_hops(&conn, tunnel_id);
@@ -958,9 +1086,11 @@ pub async fn tunnel_diagnose(State(state): State<AppState>, Json(req): Json<Valu
         let mut sample_links: Vec<(i64, i64, String, String)> = Vec::new();
         if let Some((sample_fid, remote)) = sample_fwd {
             if target_host.is_empty() || target_port == 0 {
-                if let Ok((h, p)) = parse_single_target(&remote) {
-                    target_host = h;
-                    target_port = p;
+                if let Ok(targets) = parse_multi_target(&remote) {
+                    if let Some((h, p)) = targets.into_iter().next() {
+                        target_host = h;
+                        target_port = p;
+                    }
                 }
             }
             if let Ok(mut stmt) = conn.prepare(
@@ -978,29 +1108,21 @@ pub async fn tunnel_diagnose(State(state): State<AppState>, Json(req): Json<Valu
         (tname, typ, hops, sample_links, target_host, target_port)
     };
 
-    let mut results = Vec::new();
+    let mut steps = Vec::new();
     for hop in &hops {
-        let nft_ok = crate::nft_sync::test_node_nftables(&state, hop.node_id).await;
         let role_label = match hop.chain_type {
             1 => "入口".to_string(),
             2 => format!("第{}跳", hop.inx),
             3 => "出口".to_string(),
             _ => "节点".to_string(),
         };
-        results.push(json!({
-            "success": nft_ok.is_ok(),
-            "description": format!("{role_label} Agent nftables 内核态检查"),
-            "nodeName": hop.node_name,
-            "nodeId": hop.node_id.to_string(),
-            "targetIp": "nftables",
-            "targetPort": 0,
-            "averageTime": 0.0,
-            "packetLoss": if nft_ok.is_ok() { 0.0 } else { 100.0 },
-            "fromChainType": hop.chain_type,
-            "fromInx": hop.inx,
-            "inIp": "",
-            "message": nft_ok.err().map(|e| e.to_string()).unwrap_or_else(|| "nftables 可用".into()),
-        }));
+        steps.push(TunnelDiagnoseStep::Nft {
+            node_id: hop.node_id,
+            node_name: hop.node_name.clone(),
+            description: format!("{role_label} Agent nftables 内核态检查"),
+            chain_type: hop.chain_type,
+            inx: hop.inx,
+        });
     }
 
     for (idx, (hop_idx, nid, nname, hop_target)) in sample_links.iter().enumerate() {
@@ -1010,142 +1132,173 @@ pub async fn tunnel_diagnose(State(state): State<AppState>, Json(req): Json<Valu
         let Ok((h, p)) = parse_single_target(hop_target) else {
             continue;
         };
-        let from_ct = if idx == 0 { 1 } else { 2 };
-        let desc = if idx == 0 {
-            "入口节点 -> 下一跳 TCP 连通性".to_string()
+        steps.push(TunnelDiagnoseStep::Tcp {
+            node_id: *nid,
+            node_name: nname.clone(),
+            description: if idx == 0 {
+                "入口节点 -> 下一跳 TCP 连通性".to_string()
+            } else {
+                format!("第{idx}跳节点 -> 下一跳 TCP 连通性")
+            },
+            host: h,
+            port: p,
+            chain_type: if idx == 0 { 1 } else { 2 },
+            inx: *hop_idx,
+        });
+    }
+
+    if let Some(exit_hop) = hops.last() {
+        if !target_host.is_empty() && target_port > 0 {
+            steps.push(TunnelDiagnoseStep::Tcp {
+                node_id: exit_hop.node_id,
+                node_name: exit_hop.node_name.clone(),
+                description: if typ == 2 {
+                    "出口节点 -> 目标地址 TCP 连通性".to_string()
+                } else {
+                    "入口节点 -> 目标地址 TCP 连通性".to_string()
+                },
+                host: target_host,
+                port: target_port,
+                chain_type: exit_hop.chain_type,
+                inx: exit_hop.inx,
+            });
+        }
+    }
+
+    Ok(TunnelDiagnosePlan {
+        tunnel_name: tname,
+        tunnel_type: if typ == 2 {
+            "隧道转发 (Agent nft 多跳)".to_string()
         } else {
-            format!("第{idx}跳节点 -> 下一跳 TCP 连通性")
-        };
-        match state
+            "端口转发 (Agent nft)".to_string()
+        },
+        steps,
+    })
+}
+
+async fn run_tunnel_diagnose_step(state: &AppState, step: &TunnelDiagnoseStep) -> Value {
+    match step {
+        TunnelDiagnoseStep::Nft { node_id, .. } => {
+            let nft_ok = crate::nft_sync::test_node_nftables(state, *node_id).await;
+            let mut item = step.skeleton();
+            item["diagnosing"] = json!(false);
+            item["success"] = json!(nft_ok.is_ok());
+            item["packetLoss"] = json!(if nft_ok.is_ok() { 0.0 } else { 100.0 });
+            item["message"] = json!(nft_ok
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "nftables 可用".into()));
+            item
+        }
+        TunnelDiagnoseStep::Tcp {
+            node_id, host, port, ..
+        } => match state
             .ws
             .send_command(
-                *nid,
+                *node_id,
                 "TcpPing",
-                json!({"ip": h, "port": p, "count": 4, "timeout": 3000, "allowPrivate": true}),
+                json!({"ip": host, "port": port, "count": 4, "timeout": 3000, "allowPrivate": true}),
                 Duration::from_secs(15),
             )
             .await
         {
             Ok(r) if r.success => {
                 let d = r.data.unwrap_or_else(|| json!({}));
-                results.push(json!({
-                    "success": d.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
-                    "description": desc,
-                    "nodeName": nname,
-                    "nodeId": nid.to_string(),
-                    "targetIp": h,
-                    "targetPort": p,
-                    "averageTime": d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    "packetLoss": d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    "fromChainType": from_ct,
-                    "fromInx": hop_idx,
-                    "inIp": "",
-                    "message": d.get("errorMessage").and_then(|v| v.as_str()).unwrap_or(""),
-                }));
+                let mut item = step.skeleton();
+                item["diagnosing"] = json!(false);
+                item["success"] =
+                    json!(d.get("success").and_then(|v| v.as_bool()).unwrap_or(false));
+                item["averageTime"] =
+                    json!(d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0));
+                item["packetLoss"] =
+                    json!(d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(0.0));
+                item["message"] =
+                    json!(d.get("errorMessage").and_then(|v| v.as_str()).unwrap_or(""));
+                item
             }
-            Ok(r) => results.push(json!({
-                "success": false,
-                "description": desc,
-                "nodeName": nname,
-                "nodeId": nid.to_string(),
-                "targetIp": h,
-                "targetPort": p,
-                "averageTime": 0.0,
-                "packetLoss": 100.0,
-                "fromChainType": from_ct,
-                "fromInx": hop_idx,
-                "inIp": "",
-                "message": r.message,
-            })),
-            Err(e) => results.push(json!({
-                "success": false,
-                "description": desc,
-                "nodeName": nname,
-                "nodeId": nid.to_string(),
-                "targetIp": h,
-                "targetPort": p,
-                "averageTime": 0.0,
-                "packetLoss": 100.0,
-                "fromChainType": from_ct,
-                "fromInx": hop_idx,
-                "inIp": "",
-                "message": e.to_string(),
-            })),
-        }
+            Ok(r) => step.failure(r.message),
+            Err(e) => step.failure(e.to_string()),
+        },
     }
+}
 
-    if let Some(exit_hop) = hops.last() {
-        if !target_host.is_empty() && target_port > 0 {
-            let desc = if typ == 2 {
-                "出口节点 -> 目标地址 TCP 连通性"
-            } else {
-                "入口节点 -> 目标地址 TCP 连通性"
-            };
-            match state
-                .ws
-                .send_command(
-                    exit_hop.node_id,
-                    "TcpPing",
-                    json!({"ip": target_host, "port": target_port, "count": 4, "timeout": 3000, "allowPrivate": true}),
-                    Duration::from_secs(15),
-                )
-                .await
-            {
-                Ok(r) if r.success => {
-                    let d = r.data.unwrap_or_else(|| json!({}));
-                    results.push(json!({
-                        "success": d.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
-                        "description": desc,
-                        "nodeName": exit_hop.node_name,
-                        "nodeId": exit_hop.node_id.to_string(),
-                        "targetIp": target_host,
-                        "targetPort": target_port,
-                        "averageTime": d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        "packetLoss": d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        "fromChainType": exit_hop.chain_type,
-                        "fromInx": exit_hop.inx,
-                        "inIp": "",
-                        "message": d.get("errorMessage").and_then(|v| v.as_str()).unwrap_or(""),
-                    }));
-                }
-                Ok(r) => results.push(json!({
-                    "success": false,
-                    "description": desc,
-                    "nodeName": exit_hop.node_name,
-                    "nodeId": exit_hop.node_id.to_string(),
-                    "targetIp": target_host,
-                    "targetPort": target_port,
-                    "averageTime": 0.0,
-                    "packetLoss": 100.0,
-                    "fromChainType": exit_hop.chain_type,
-                    "fromInx": exit_hop.inx,
-                    "inIp": "",
-                    "message": r.message,
-                })),
-                Err(e) => results.push(json!({
-                    "success": false,
-                    "description": desc,
-                    "nodeName": exit_hop.node_name,
-                    "nodeId": exit_hop.node_id.to_string(),
-                    "targetIp": target_host,
-                    "targetPort": target_port,
-                    "averageTime": 0.0,
-                    "packetLoss": 100.0,
-                    "fromChainType": exit_hop.chain_type,
-                    "fromInx": exit_hop.inx,
-                    "inIp": "",
-                    "message": e.to_string(),
-                })),
+/// Execute a prepared plan, streaming each result as it lands. When a
+/// deadline is set (streaming endpoint, inside the frontend's 2-minute
+/// budget) remaining steps are reported as timed-out failures instead
+/// of running past it. Returns (results, timed_out).
+async fn execute_tunnel_diagnose(
+    state: &AppState,
+    plan: TunnelDiagnosePlan,
+    emitter: &mut DiagnosisEmitter,
+    deadline: Option<tokio::time::Instant>,
+) -> (Vec<Value>, bool) {
+    emitter.start(
+        plan.steps.len(),
+        json!({
+            "tunnelName": plan.tunnel_name,
+            "tunnelType": plan.tunnel_type,
+        }),
+        plan.steps.iter().map(|s| s.skeleton()).collect(),
+    );
+    let mut results = Vec::new();
+    let mut timed_out = false;
+    for step in &plan.steps {
+        let result = if timed_out
+            || deadline.map(|d| tokio::time::Instant::now() >= d).unwrap_or(false)
+        {
+            timed_out = true;
+            step.failure("诊断超时，未执行".to_string())
+        } else {
+            match deadline {
+                Some(d) => match tokio::time::timeout_at(d, run_tunnel_diagnose_step(state, step)).await {
+                    Ok(v) => v,
+                    Err(_) => {
+                        timed_out = true;
+                        step.failure("诊断超时".to_string())
+                    }
+                },
+                None => run_tunnel_diagnose_step(state, step).await,
             }
-        }
+        };
+        emitter.item(&result);
+        results.push(result);
     }
+    emitter.done(timed_out);
+    (results, timed_out)
+}
 
+pub async fn tunnel_diagnose(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let plan = match prepare_tunnel_diagnose(&state, &req) {
+        Ok(p) => p,
+        Err((code, msg)) => return err_code(code, msg),
+    };
+    let tunnel_name = plan.tunnel_name.clone();
+    let tunnel_type = plan.tunnel_type.clone();
+    let mut emitter = DiagnosisEmitter::detached();
+    let (results, _timed_out) = execute_tunnel_diagnose(&state, plan, &mut emitter, None).await;
     ok(json!({
-        "tunnelName": tname,
-        "tunnelType": if typ == 2 { "隧道转发 (Agent nft 多跳)" } else { "端口转发 (Agent nft)" },
+        "tunnelName": tunnel_name,
+        "tunnelType": tunnel_type,
         "timestamp": Utc::now().timestamp_millis(),
         "results": results,
     }))
+}
+
+pub async fn tunnel_diagnose_stream(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> axum::response::Response {
+    let plan = match prepare_tunnel_diagnose(&state, &req) {
+        Ok(p) => p,
+        Err((code, msg)) => return diagnosis_stream_error(code, msg),
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        let mut emitter = DiagnosisEmitter::attached(tx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(110);
+        let _ = execute_tunnel_diagnose(&state, plan, &mut emitter, Some(deadline)).await;
+    });
+    ndjson_response(rx)
 }
 
 pub async fn tunnel_entry_failover_get(

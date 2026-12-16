@@ -1,5 +1,8 @@
 use crate::db::{get_config_value, set_config_value};
-use crate::kernel::share::derive_ss2022_user_psk;
+use crate::kernel::share::{
+    derive_ss2022_user_psk, mieru_handshake_mode, mieru_multiplexing, settings_port_hopping,
+    snell_mode, ss_subscription_users_enabled,
+};
 use crate::kernel::subscription::{collect_subscription_nodes, TEMPLATE_CATEGORIES};
 use crate::kernel::{
     generate_ss2022_password, geo_data_specs, is_valid_ss2022_password, kernel_download_spec,
@@ -245,7 +248,9 @@ pub fn load_kernel_inbounds(conn: &Connection, kernel_id: i64) -> Vec<InboundRow
             transport: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_else(|_| json!({})),
             security: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_else(|_| json!({})),
             settings: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_else(|_| json!({})),
-            extra: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_else(|_| json!({})),
+            extra: normalize_extra(
+                &serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_else(|_| json!({})),
+            ),
             mux_port: r.get(11)?,
             accept_proxy_protocol: r.get::<_, i32>(12)? != 0,
             relay_whitelist: r.get::<_, i32>(13)? != 0,
@@ -1562,6 +1567,348 @@ fn reject_split_on_unsupported(kernel_type: &str, inbounds: &[&InboundRow]) -> R
     Ok(())
 }
 
+
+// ---------- advanced config (extra) deep merge ----------
+
+/// Normalize a stored `extra` value to a JSON object. The form sends
+/// the advanced config as a JSON *string*, and older rows stored it
+/// double-encoded (`"{\"sniffing\":...}"`); imported nodes store a
+/// plain object (`{"server": ...}`). Both shapes become the object.
+pub fn normalize_extra(value: &Value) -> Value {
+    match value {
+        Value::Object(_) => value.clone(),
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return json!({});
+            }
+            match serde_json::from_str::<Value>(text) {
+                Ok(v @ Value::Object(_)) => v,
+                // One more level of string encoding, just in case.
+                Ok(Value::String(inner)) => {
+                    serde_json::from_str::<Value>(inner.trim())
+                        .ok()
+                        .filter(|v| v.is_object())
+                        .unwrap_or_else(|| json!({}))
+                }
+                _ => json!({}),
+            }
+        }
+        _ => json!({}),
+    }
+}
+
+/// Keys inside `extra` that are panel-internal bookkeeping, not kernel
+/// config: imported-node address and the legacy hop range. They are
+/// consumed elsewhere and never merged into a kernel inbound.
+fn extra_internal_key(key: &str) -> bool {
+    matches!(key, "server" | "hopFrom" | "hopTo") || key.starts_with('_')
+}
+
+/// Paths (dot-joined) the advanced config may never override: inbound
+/// identity/addressing and every credential the panel renders. A
+/// conflict is an explicit error, never a silent win for either side.
+const EXTRA_PROTECTED_PATHS: &[&str] = &[
+    "tag", "listen", "port", "protocol", "type", "listen_port", "users", "detour",
+    "settings.clients", "settings.users", "settings.password", "settings.method",
+    "settings.decryption", "settings.secretKey", "settings.peers", "settings.accounts",
+    "streamSettings.network", "streamSettings.security",
+    "streamSettings.sockopt.acceptProxyProtocol",
+    "streamSettings.realitySettings.privateKey",
+    "streamSettings.tlsSettings.certificates",
+    "password", "method", "private_key", "peers", "transport.type",
+    "tls.certificate_path", "tls.key_path", "tls.acme", "tls.reality.private_key",
+    "tls.reality.handshake",
+];
+
+fn extra_path_protected(path: &str) -> bool {
+    EXTRA_PROTECTED_PATHS.iter().any(|p| {
+        path == *p || path.starts_with(&format!("{p}."))
+    })
+}
+
+/// Validate an advanced-config object at save time: shape, size, and
+/// no protected paths. Render re-checks the same way, so a legacy row
+/// that restates a managed field errors explicitly until it is edited
+/// (the field is shown in the form; deleting it fixes the inbound).
+pub fn validate_advanced_extra(extra: &Value) -> Result<(), String> {
+    let extra = normalize_extra(extra);
+    let Some(obj) = extra.as_object() else {
+        return Err("高级配置必须是 JSON 对象".into());
+    };
+    if extra.to_string().len() > 64 * 1024 {
+        return Err("高级配置过大（上限 64KB）".into());
+    }
+    fn walk(value: &Value, path: &str, depth: usize) -> Result<(), String> {
+        if depth > 8 {
+            return Err("高级配置嵌套过深".into());
+        }
+        if let Value::Object(map) = value {
+            for (k, v) in map {
+                let child = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                if path.is_empty() && extra_internal_key(k) {
+                    continue;
+                }
+                if extra_path_protected(&child) {
+                    return Err(format!(
+                        "高级配置不能覆盖关键字段 {child}（标签/监听/端口/协议/凭据由面板管理）"
+                    ));
+                }
+                walk(v, &child, depth + 1)?;
+            }
+        } else if let Value::Array(items) = value {
+            for item in items {
+                walk(item, path, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+    walk(&Value::Object(obj.clone()), "", 0)
+}
+
+fn deep_merge_extra(
+    ib_id: i64,
+    target: &mut Value,
+    extra: &Value,
+    path: &str,
+) -> Result<()> {
+    let (Some(target_obj), Some(extra_obj)) = (target.as_object_mut(), extra.as_object())
+    else {
+        return Ok(());
+    };
+    for (key, value) in extra_obj {
+        if path.is_empty() && extra_internal_key(key) {
+            continue;
+        }
+        let child = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        if extra_path_protected(&child) {
+            match target_obj.get(key) {
+                // Identical restatement of a managed value is harmless
+                // (old rows); anything else is a conflict to surface.
+                Some(existing) if existing == value => continue,
+                _ => {
+                    return Err(anyhow!(
+                        "入站 {ib_id} 高级配置不能覆盖关键字段 {child}（标签/监听/端口/协议/凭据由面板管理），请删除该字段"
+                    ))
+                }
+            }
+        }
+        match (target_obj.get_mut(key), value) {
+            (Some(existing), Value::Object(_)) if existing.is_object() => {
+                deep_merge_extra(ib_id, existing, value, &child)?;
+            }
+            _ => {
+                target_obj.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deep-merge the inbound's advanced config into its rendered kernel
+/// inbound object (xray / sing-box). Extra fields win over rendered
+/// defaults except protected identity/credential paths.
+fn merge_advanced_extra(ib: &InboundRow, target: &mut Value) -> Result<()> {
+    let extra = normalize_extra(&ib.extra);
+    if extra.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok(());
+    }
+    validate_advanced_extra(&extra).map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+    // Sniffing the panel turned on for domain split rules must stay
+    // on; turning it off via extra would silently break the rules.
+    if target.get("sniffing").is_some()
+        && extra
+            .get("sniffing")
+            .and_then(|v| v.get("enabled"))
+            .and_then(|v| v.as_bool())
+            == Some(false)
+    {
+        return Err(anyhow!(
+            "入站 {} 高级配置不能关闭 sniffing（分流规则依赖它提取域名）",
+            ib.id
+        ));
+    }
+    deep_merge_extra(ib.id, target, &extra, "")
+}
+
+/// Validate the formerly-cold settings fields against what the
+/// selected kernel/protocol can actually do. Unsupported or malformed
+/// values are explicit errors at save and at render, never stored
+/// and silently ignored.
+pub fn validate_inbound_settings(
+    kernel_type: &str,
+    protocol: &str,
+    settings: &Value,
+    extra: &Value,
+) -> Result<(), String> {
+    let proto = protocol.trim().to_ascii_lowercase();
+    let get_str = |key: &str| {
+        settings
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+
+    // backendPort has no UI and no kernel meaning; refuse it instead
+    // of persisting a number nothing reads. (The form no longer sends
+    // it, so editing an old inbound clears it.)
+    if let Some(v) = settings.get("backendPort") {
+        let nonzero = v.as_i64().is_some_and(|n| n != 0)
+            || v.as_str().is_some_and(|t| !t.trim().is_empty() && t.trim() != "0");
+        if nonzero {
+            return Err("backendPort 不受支持（无对应内核字段），请清空该字段".into());
+        }
+    }
+
+    // Hysteria2 port hopping: nft redirect on the agent + ports/mport
+    // in client configs. Only sing-box Hysteria2 has the client side.
+    let hopping = settings_port_hopping(settings)?;
+    if hopping.is_some() && proto != "hysteria2" {
+        return Err("端口跳跃仅支持 Hysteria2 入站".into());
+    }
+    if hopping.is_some() && kernel_type != "singbox" {
+        return Err("端口跳跃需要 sing-box 内核的 Hysteria2 入站".into());
+    }
+
+    // Hysteria2 masquerade: sing-box inbound field (URL string form).
+    let masquerade = get_str("masquerade");
+    if !masquerade.is_empty() {
+        if proto != "hysteria2" || kernel_type != "singbox" {
+            return Err("伪装网站仅支持 sing-box 内核的 Hysteria2 入站".into());
+        }
+        let lower = masquerade.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Err(
+                "伪装网站必须是 http:// 或 https:// 地址（file:// 本地文件伪装不受支持）"
+                    .into(),
+            );
+        }
+        if !get_str("obfsPassword").is_empty() {
+            return Err(
+                "Salamander 混淆与伪装网站不能同时启用（混淆后端口不再呈现 HTTP/3 网站）"
+                    .into(),
+            );
+        }
+    }
+
+    // Snell v6 shaping mode.
+    let snell_mode_raw = get_str("snellMode");
+    if !snell_mode_raw.is_empty() {
+        if proto != "snell" {
+            return Err("Snell 流量整形模式仅适用于 Snell 入站".into());
+        }
+        let version = settings
+            .get("snellVersion")
+            .and_then(|v| {
+                v.as_i64().or_else(|| {
+                    v.as_str()
+                        .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
+                })
+            })
+            .unwrap_or(5);
+        if version != 6 {
+            return Err("Snell 流量整形模式仅 v6 支持，请先把 Snell 版本改为 v6".into());
+        }
+        match snell_mode_raw.to_ascii_lowercase().as_str() {
+            "default" | "unshaped" => {}
+            "unsafe-raw" => {
+                return Err(
+                    "Snell unsafe-raw 模式无加密无认证，面板拒绝下发；请用 default 或 unshaped"
+                        .into(),
+                )
+            }
+            other => return Err(format!("Snell 流量整形模式无效: {other}")),
+        }
+    }
+    if proto == "snell" {
+        if let Some(v) = settings.get("snellVersion") {
+            let version = v.as_i64().or_else(|| {
+                v.as_str()
+                    .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
+            });
+            if let Some(version) = version {
+                if !matches!(version, 4 | 5 | 6) {
+                    return Err(format!("Snell 版本无效: {version}（支持 4/5/6）"));
+                }
+            }
+        }
+    }
+
+    // Mieru client knobs (multiplexing / handshake are client-side;
+    // they are rendered into share links and mihomo configs, and the
+    // MTU also into the mita server config).
+    if proto == "mieru" {
+        let mux = get_str("mieruMultiplexing");
+        if !mux.is_empty() && mieru_multiplexing(settings).is_none() {
+            return Err(format!("Mieru 多路复用级别无效: {mux}"));
+        }
+        let hs = get_str("mieruHandshakeMode");
+        if !hs.is_empty() && mieru_handshake_mode(settings).is_none() {
+            return Err(format!("Mieru 握手模式无效: {hs}"));
+        }
+        if let Some(mtu) = settings.get("mtu").and_then(|v| v.as_i64()) {
+            if mtu != 0 && !(1280..=1500).contains(&mtu) {
+                return Err("Mieru MTU 应在 1280-1500 之间".into());
+            }
+        }
+    } else if !get_str("mieruMultiplexing").is_empty()
+        || !get_str("mieruHandshakeMode").is_empty()
+    {
+        return Err("Mieru 多路复用/握手模式仅适用于 Mieru 入站".into());
+    }
+
+    // Shadowsocks per-subscription users.
+    if let Some(flag) = settings.get("ssSubscriptionUsers") {
+        let on = matches!(flag, Value::Bool(true))
+            || flag.as_i64().is_some_and(|n| n != 0);
+        if on && proto != "shadowsocks" {
+            return Err("订阅用户开关仅适用于 Shadowsocks 入站".into());
+        }
+        if on && proto == "shadowsocks" {
+            let method = get_str("method");
+            let is_2022 = crate::kernel::ss2022_key_len(&method).is_some();
+            if kernel_type == "singbox" && !is_2022 {
+                return Err(
+                    "sing-box 的传统 Shadowsocks 方法不支持订阅多用户（仅 2022 方法支持）；请改用 Xray 内核或关闭订阅用户开关"
+                        .into(),
+                );
+            }
+            if kernel_type != "xray" && kernel_type != "singbox" {
+                return Err("订阅多用户仅支持 Xray / sing-box 内核".into());
+            }
+        }
+    }
+
+    // Advanced config: only xray/sing-box inbounds have a JSON object
+    // to merge into. Snell/Mieru configs are generated line/field
+    // formats; refuse extra keys there instead of dropping them.
+    let extra_obj = normalize_extra(extra);
+    if let Some(obj) = extra_obj.as_object() {
+        let native_keys: Vec<&String> =
+            obj.keys().filter(|k| !extra_internal_key(k)).collect();
+        if !native_keys.is_empty() {
+            if matches!(kernel_type, "snell" | "mieru") {
+                return Err(format!(
+                    "高级配置 (JSON) 仅支持 Xray / sing-box 内核，{kernel_type} 入站的 {} 字段无处合并，请删除",
+                    native_keys[0]
+                ));
+            }
+            validate_advanced_extra(&extra_obj)?;
+        }
+    }
+    Ok(())
+}
+
 /// Reject dangerous or silently-downgrading kernel/protocol/transport/
 /// security combinations at render time instead of shipping a config that
 /// runs weaker than the admin configured (M9/M10).
@@ -1587,6 +1934,14 @@ fn validate_inbound_combo(kernel_type: &str, ib: &InboundRow) -> Result<()> {
     if !known.contains(&proto.as_str()) {
         return Err(anyhow!(
             "入站 {} 协议 {proto} 不被内核 {kernel_type} 支持",
+            ib.id
+        ));
+    }
+    validate_inbound_settings(kernel_type, &proto, &ib.settings, &ib.extra)
+        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+    if proto == "hysteria2" && ib.mux_port > 0 {
+        return Err(anyhow!(
+            "入站 {} Hysteria2 是 QUIC/UDP 协议，不支持 SNI mux，请取消 mux 端口",
             ib.id
         ));
     }
@@ -1737,18 +2092,34 @@ pub fn build_kernel_apply_request(
         let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
         let network = protocol_network(&ib.protocol);
         let allow = build_allow_list(conn, ib)?;
-        let hop_from = ib
+        let extra_obj = normalize_extra(&ib.extra);
+        let mut hop_from = ib
             .transport
             .get("hopFrom")
-            .or_else(|| ib.extra.get("hopFrom"))
+            .or_else(|| extra_obj.get("hopFrom"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u16;
-        let hop_to = ib
+        let mut hop_to = ib
             .transport
             .get("hopTo")
-            .or_else(|| ib.extra.get("hopTo"))
+            .or_else(|| extra_obj.get("hopTo"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u16;
+        // Hysteria2 port hopping: the agent nft-redirects the whole
+        // UDP range to the inbound port; clients learn the range via
+        // ports/mport in share links and subscriptions.
+        if let Some((from, to)) = settings_port_hopping(&ib.settings)
+            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+        {
+            if hop_from > 0 && (hop_from, hop_to) != (from, to) {
+                return Err(anyhow!(
+                    "入站 {} 端口跳跃与高级配置 hopFrom/hopTo 冲突（{}-{} vs {}-{}），请只保留一处",
+                    ib.id, from, to, hop_from, hop_to
+                ));
+            }
+            hop_from = from;
+            hop_to = to;
+        }
 
         ports.push(KernelPort {
             inbound_id: ib.id,
@@ -1981,7 +2352,7 @@ fn render_xray(
     let xray_inbounds: Vec<Value> = inbounds
         .iter()
         .enumerate()
-        .map(|(idx, ib)| {
+        .map(|(idx, ib)| -> Result<Value> {
             let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
             let eff_listen = if ib.mux_port > 0 {
                 "127.0.0.1"
@@ -2128,7 +2499,18 @@ fn render_xray(
                 "shadowsocks" => {
                     let method = ib.settings.get("method").and_then(|v| v.as_str()).unwrap_or("aes-256-gcm");
                     let server_pwd = ib.settings.get("password").and_then(|v| v.as_str()).unwrap_or("");
-                    if let Some(key_len) = ss2022_key_len(method) {
+                    // ssSubscriptionUsers switch: on renders one client
+                    // per entitled subscription (2022 derived PSK, or
+                    // the subscription password itself for legacy AEAD
+                    // methods, which Xray also supports multi-user);
+                    // off renders only the shared inbound password.
+                    if !ss_subscription_users_enabled(&ib.settings, method) {
+                        json!({
+                            "method": method,
+                            "password": server_pwd,
+                            "network": "tcp,udp",
+                        })
+                    } else if let Some(key_len) = ss2022_key_len(method) {
                         json!({
                             "method": method,
                             "password": server_pwd,
@@ -2139,12 +2521,15 @@ fn render_xray(
                             })).collect::<Vec<_>>(),
                         })
                     } else {
-                        // Legacy methods have no multi-user form; the shared
-                        // password is rotated on subscription deactivation.
                         json!({
                             "method": method,
                             "password": server_pwd,
                             "network": "tcp,udp",
+                            "clients": creds.iter().map(|c| json!({
+                                "password": c.password,
+                                "email": c.label(),
+                                "method": method,
+                            })).collect::<Vec<_>>(),
                         })
                     }
                 }
@@ -2247,34 +2632,34 @@ fn render_xray(
             } else {
                 None
             };
-            if ib.protocol == "wireguard" {
-                let mut obj = json!({
+            let mut obj = if ib.protocol == "wireguard" {
+                json!({
                     "tag": in_tag,
                     "listen": eff_listen,
                     "port": eff_port,
                     "protocol": ib.protocol,
                     "settings": settings,
-                });
-                if let Some(sn) = sniffing {
-                    obj["sniffing"] = sn;
-                }
-                obj
+                })
             } else {
-                let mut obj = json!({
+                json!({
                     "tag": in_tag,
                     "listen": eff_listen,
                     "port": eff_port,
                     "protocol": ib.protocol,
                     "settings": settings,
                     "streamSettings": stream,
-                });
-                if let Some(sn) = sniffing {
-                    obj["sniffing"] = sn;
-                }
-                obj
+                })
+            };
+            if let Some(sn) = sniffing {
+                obj["sniffing"] = sn;
             }
+            // Advanced config (extra) deep-merge: sniffing/sockopt and
+            // friends land here; identity/credential paths conflict
+            // loudly instead of being silently overridden.
+            merge_advanced_extra(ib, &mut obj)?;
+            Ok(obj)
         })
-        .collect();
+        .collect::<Result<Vec<Value>>>()?;
 
     let mut outbounds = vec![
         json!({ "tag": "direct", "protocol": "freedom" }),
@@ -2337,7 +2722,7 @@ fn render_singbox(
     let sb_inbounds: Vec<Value> = inbounds
         .iter()
         .enumerate()
-        .flat_map(|(idx, ib)| {
+        .map(|(idx, ib)| -> Result<Vec<Value>> {
             let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
             let eff_listen = if ib.mux_port > 0 {
                 "127.0.0.1"
@@ -2365,6 +2750,11 @@ fn render_singbox(
                             "obfs".into(),
                             json!({ "type": "salamander", "password": obfs_pwd }),
                         );
+                    }
+                    // Masquerade: unauthenticated HTTP/3 visitors get
+                    // the configured site reverse-proxied by sing-box.
+                    if let Some(masq) = ib.settings.get("masquerade").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                        obj.insert("masquerade".into(), json!(masq));
                     }
                 }
                 "tuic" => {
@@ -2417,13 +2807,15 @@ fn render_singbox(
                         json!(ib.settings.get("password").and_then(|v| v.as_str()).unwrap_or("")),
                     );
                     if let Some(key_len) = ss2022_key_len(method) {
-                        obj.insert(
-                            "users".into(),
-                            json!(creds.iter().map(|c| json!({
-                                "name": c.label(),
-                                "password": derive_ss2022_user_psk(ib.id, &c.password, key_len),
-                            })).collect::<Vec<_>>()),
-                        );
+                        if ss_subscription_users_enabled(&ib.settings, method) {
+                            obj.insert(
+                                "users".into(),
+                                json!(creds.iter().map(|c| json!({
+                                    "name": c.label(),
+                                    "password": derive_ss2022_user_psk(ib.id, &c.password, key_len),
+                                })).collect::<Vec<_>>()),
+                            );
+                        }
                     }
                 }
                 "wireguard" => {
@@ -2643,6 +3035,16 @@ fn render_singbox(
                 }
             }
 
+            // Advanced config deep-merge into the main inbound
+            // (the ShadowTLS wrapper below is panel-managed).
+            {
+                let mut merged = Value::Object(std::mem::take(&mut obj));
+                merge_advanced_extra(ib, &mut merged)?;
+                if let Value::Object(map) = merged {
+                    obj = map;
+                }
+            }
+
             // ShadowTLS: public shadowtls inbound detours to the
             // shadowsocks inbound, which must not listen itself.
             if sec_type == "shadowtls" {
@@ -2668,10 +3070,13 @@ fn render_singbox(
                     "handshake": { "server": handshake_host, "server_port": 443 },
                     "detour": in_tag,
                 });
-                return vec![shadow, Value::Object(obj)];
+                return Ok(vec![shadow, Value::Object(obj)]);
             }
-            vec![Value::Object(obj)]
+            Ok(vec![Value::Object(obj)])
         })
+        .collect::<Result<Vec<Vec<Value>>>>()?
+        .into_iter()
+        .flatten()
         .collect();
 
     let mut sb_outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
@@ -2732,9 +3137,29 @@ fn render_snell(
             raw_listen
         };
         let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
-        let content = format!(
-            "[snell-server]\nlisten = {listen}:{eff_port}\npsk = {psk}\nipv6 = true\n"
+        let version = ib
+            .settings
+            .get("snellVersion")
+            .and_then(|v| {
+                v.as_i64().or_else(|| {
+                    v.as_str()
+                        .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
+                })
+            })
+            .unwrap_or(5);
+        let mut content = format!(
+            "[snell-server]\nlisten = {listen}:{eff_port}\npsk = {psk}\n"
         );
+        if version == 6 {
+            // v6 config dialect: dns-ip-preference replaces ipv6, and
+            // the shaping mode must match the client exactly.
+            content.push_str("dns-ip-preference = default\n");
+            if let Some(mode) = snell_mode(&ib.settings) {
+                content.push_str(&format!("mode = {mode}\n"));
+            }
+        } else {
+            content.push_str("ipv6 = true\n");
+        }
         files.push(KernelFile {
             name: fname.clone(),
             content,
@@ -2778,11 +3203,31 @@ fn render_mieru(
             }
         }
     }
-    let cfg = json!({
+    // MTU is a mita server setting (and mirrored to clients); all
+    // inbounds on one kernel share one mita process, so conflicting
+    // values are an explicit error instead of first-wins.
+    let mut mtu: Option<i64> = None;
+    for ib in inbounds {
+        if let Some(v) = ib.settings.get("mtu").and_then(|v| v.as_i64()).filter(|v| *v > 0) {
+            match mtu {
+                None => mtu = Some(v),
+                Some(cur) if cur != v => {
+                    return Err(anyhow!(
+                        "同一 Mieru 内核的入站 MTU 不一致（{cur} vs {v}），mita 只有一个 MTU 设置，请统一"
+                    ))
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut cfg = json!({
         "portBindings": bindings,
         "users": users,
         "loggingLevel": "WARN",
     });
+    if let Some(mtu) = mtu {
+        cfg["mtu"] = json!(mtu);
+    }
     let mut env = HashMap::new();
     env.insert("MITA_CONFIG_JSON_FILE".into(), "config.json".into());
     env.insert("MITA_LOG_NO_TIMESTAMP".into(), "1".into());
@@ -2958,8 +3403,12 @@ fn rotate_single_credential_inbounds(conn: &Connection, subscription_id: i64) {
         let single_cred = match node.protocol.as_str() {
             "snell" => true,
             "shadowsocks" => {
+                // Shared-password form (switch off, or legacy method
+                // without per-subscription users) is single-credential:
+                // deactivation must rotate it. Per-subscription users
+                // disappear from the client list by construction.
                 let method = node.settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                ss2022_key_len(method).is_none()
+                !ss_subscription_users_enabled(&node.settings, method)
             }
             _ => false,
         };
@@ -2981,7 +3430,19 @@ fn rotate_single_credential_inbounds(conn: &Connection, subscription_id: i64) {
             let mut settings: Value =
                 serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
             if settings.is_object() {
-                settings["password"] = json!(Uuid::new_v4().simple().to_string());
+                // SS-2022 server PSKs are base64 keys of a fixed length;
+                // a uuid-shaped rotation would be healed into yet
+                // another password on sync, so generate the right form.
+                let rotated = if node.protocol == "shadowsocks" {
+                    let method = settings
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("aes-256-gcm");
+                    generate_ss2022_password(method)
+                } else {
+                    Uuid::new_v4().simple().to_string()
+                };
+                settings["password"] = json!(rotated);
                 let _ = conn.execute(
                     "UPDATE node_inbound SET settings = ?1, updated_time = ?2 WHERE id = ?3",
                     params![settings.to_string(), now, node.id],
@@ -3659,5 +4120,164 @@ mod tests {
         let keys: Vec<&str> = arr.iter().map(|c| c["key"].as_str().unwrap()).collect();
         assert!(keys.contains(&"ai") && keys.contains(&"cn") && keys.contains(&"private"));
         assert!(!keys.contains(&"noncn"));
+    }
+
+    #[test]
+    fn advanced_extra_deep_merge_and_protected_paths() {
+        // xray: sniffing + sockopt land, managed fields stay.
+        let mut ib = sample_inbound(1, "vless");
+        ib.settings = json!({ "uuid": "u1" });
+        ib.transport = json!({ "type": "tcp" });
+        ib.security = json!({ "type": "none" });
+        ib.extra = json!({
+            "sniffing": { "enabled": true, "destOverride": ["http", "tls"] },
+            "streamSettings": { "sockopt": { "tcpFastOpen": true, "mark": 255 } },
+            "settings": { "flow": "xtls-rprx-vision" }
+        });
+        let clients: HashMap<i64, Vec<ClientCred>> = HashMap::new();
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let inbound = &cfg["inbounds"][0];
+        assert_eq!(inbound["sniffing"]["enabled"], true);
+        assert_eq!(inbound["streamSettings"]["sockopt"]["tcpFastOpen"], true);
+        assert_eq!(inbound["streamSettings"]["sockopt"]["mark"], 255);
+        assert_eq!(inbound["streamSettings"]["network"], "tcp");
+        assert_eq!(inbound["settings"]["flow"], "xtls-rprx-vision");
+        assert_eq!(inbound["tag"], "in-1");
+        assert_eq!(inbound["port"], ib.port);
+
+        // Double-encoded extra (legacy stored form) still merges.
+        ib.extra = json!(r#"{"sniffing":{"enabled":true}}"#);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["sniffing"]["enabled"], true);
+
+        // Protected paths conflict loudly.
+        for bad in [
+            json!({ "port": 9999 }),
+            json!({ "tag": "evil" }),
+            json!({ "settings": { "clients": [] } }),
+            json!({ "streamSettings": { "network": "ws" } }),
+        ] {
+            ib.extra = bad;
+            assert!(
+                render_xray(&[&ib], &clients, &empty_chain()).is_err(),
+                "extra {} must be rejected",
+                ib.extra
+            );
+            assert!(validate_advanced_extra(&ib.extra).is_err());
+        }
+    }
+
+    #[test]
+    fn singbox_masquerade_and_extra_merge() {
+        let mut ib = sample_inbound(2, "hysteria2");
+        ib.settings = json!({
+            "password": "p1",
+            "masquerade": "https://www.bing.com",
+            "portHopping": "20000-30000"
+        });
+        ib.transport = json!({ "type": "quic" });
+        ib.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+        ib.extra = json!({ "up_mbps": 100, "down_mbps": 200 });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        let clients: HashMap<i64, Vec<ClientCred>> = HashMap::new();
+        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let inbound = &cfg["inbounds"][0];
+        assert_eq!(inbound["masquerade"], "https://www.bing.com");
+        assert_eq!(inbound["up_mbps"], 100);
+        assert_eq!(inbound["listen_port"], ib.port);
+
+        // masquerade + obfs conflict, file:// and bad hopping rejected.
+        ib.settings["obfsPassword"] = json!("obfspw");
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.settings = json!({ "password": "p1", "masquerade": "file:///etc" });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.settings = json!({ "password": "p1", "portHopping": "80-30000" });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.settings = json!({ "password": "p1", "backendPort": 8443 });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+    }
+
+    #[test]
+    fn ss_subscription_users_render_gate() {
+        let clients: HashMap<i64, Vec<ClientCred>> =
+            HashMap::from([(3, vec![admin_cred()])]);
+        // Legacy method + switch on: per-subscription clients rendered.
+        let mut ib = sample_inbound(3, "shadowsocks");
+        ib.settings = json!({
+            "method": "aes-256-gcm", "password": "shared",
+            "ssSubscriptionUsers": true
+        });
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let settings = &cfg["inbounds"][0]["settings"];
+        assert_eq!(settings["clients"][0]["password"], "admin-pw");
+        assert_eq!(settings["clients"][0]["email"], "admin");
+        // Switch off: shared password only, no clients.
+        ib.settings["ssSubscriptionUsers"] = json!(false);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["inbounds"][0]["settings"].get("clients").is_none());
+        // 2022 + switch off on sing-box: no users either.
+        let server_psk = generate_ss2022_password("2022-blake3-aes-128-gcm");
+        ib.settings = json!({
+            "method": "2022-blake3-aes-128-gcm", "password": server_psk,
+            "ssSubscriptionUsers": false
+        });
+        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["inbounds"][0].get("users").is_none());
+        // sing-box legacy + switch on is an explicit error.
+        ib.settings = json!({
+            "method": "aes-256-gcm", "password": "shared",
+            "ssSubscriptionUsers": true
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+    }
+
+    #[test]
+    fn snell_mode_and_mieru_mtu_render() {
+        let mut ib = sample_inbound(4, "snell");
+        ib.settings = json!({
+            "password": "psk-psk-psk-psk", "snellVersion": 6, "snellMode": "unshaped"
+        });
+        assert!(validate_inbound_combo("snell", &ib).is_ok());
+        let (files, _, _) = render_snell(&[&ib]).unwrap();
+        assert!(files[0].content.contains("mode = unshaped"), "{}", files[0].content);
+        assert!(files[0].content.contains("dns-ip-preference = default"));
+        // Mode on v5 and unsafe-raw are explicit errors.
+        ib.settings["snellVersion"] = json!(5);
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+        ib.settings["snellVersion"] = json!(6);
+        ib.settings["snellMode"] = json!("unsafe-raw");
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+        // Advanced JSON on snell has nowhere to merge.
+        ib.settings["snellMode"] = json!("unshaped");
+        ib.extra = json!({ "sniffing": { "enabled": true } });
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+
+        let mut m1 = sample_inbound(5, "mieru");
+        m1.settings = json!({
+            "password": "p1", "mtu": 1400,
+            "mieruMultiplexing": "MULTIPLEXING_HIGH",
+            "mieruHandshakeMode": "HANDSHAKE_NO_WAIT"
+        });
+        m1.transport = json!({ "type": "tcp" });
+        assert!(validate_inbound_combo("mieru", &m1).is_ok());
+        let clients: HashMap<i64, Vec<ClientCred>> = HashMap::new();
+        let (files, _, _) = render_mieru(&[&m1], &clients).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["mtu"], 1400);
+        // Conflicting MTU across one kernel errors.
+        let mut m2 = sample_inbound(6, "mieru");
+        m2.settings = json!({ "password": "p2", "mtu": 1280 });
+        m2.transport = json!({ "type": "tcp" });
+        assert!(render_mieru(&[&m1, &m2], &clients).is_err());
+        // Invalid enum values error at validation.
+        m1.settings["mieruMultiplexing"] = json!("MULTIPLEXING_TURBO");
+        assert!(validate_inbound_combo("mieru", &m1).is_err());
     }
 }

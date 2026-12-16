@@ -4,8 +4,9 @@
 //! these endpoints serve the current state plus bucketed history.
 
 use crate::middleware::AuthUser;
+use crate::routes::forward::pick_connect_ip;
 use crate::routes::helpers::{
-    billing_cycle_start_sec, err_code, err_msg, i64_field, ok, str_field, ApiResult,
+    billing_cycle_start_sec, effective_traffic_adjust, err_code, err_msg, i64_field, ok, str_field, ApiResult,
 };
 use crate::state::AppState;
 use axum::{extract::State, Extension, Json};
@@ -64,7 +65,7 @@ pub struct TopoNode {
     pub interface_name: String,
     pub version: String,
     // Traffic quota from the node settings (traffic_quota_gb etc.),
-    // resolved in derive_topology with the same口径 as status.rs /
+    // resolved in derive_topology with the same semantics as status.rs /
     // node_traffic_month. None = quota not configured.
     pub quota_gib: Option<f64>,
     pub used_gib: Option<f64>,
@@ -173,14 +174,15 @@ pub fn parse_host_port(addr: &str) -> (String, u16) {
 /// Derive nodes/links/routes from the existing model. `online_ids` is
 /// the ws hub's live set; node.status is the fallback when empty.
 pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
-    // (node, quota_gb, traffic_calc, reset_day, adjust_up, adjust_down)
-    let node_rows: Vec<(TopoNode, i64, String, i64, i64, i64)> = conn
+    // (node, quota_gb, traffic_calc, reset_day, adjust_up, adjust_down, adjust_period)
+    let node_rows: Vec<(TopoNode, i64, String, i64, i64, i64, i64)> = conn
         .prepare(
             "SELECT id, name, region, region_detected, status, host_os, host_kernel, host_arch,
                         host_cpu_name, COALESCE(interface_name, ''), COALESCE(version, ''),
                         COALESCE(traffic_quota_gb, 0), COALESCE(traffic_calc, ''),
                         COALESCE(traffic_reset_day, 0), COALESCE(traffic_adjust_up, 0),
-                        COALESCE(traffic_adjust_down, 0)
+                        COALESCE(traffic_adjust_down, 0),
+                        COALESCE(traffic_adjust_period, 0)
                  FROM node ORDER BY inx ASC, id ASC",
         )
         .ok()
@@ -217,19 +219,19 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                     used_gib: None,
                     direction: "both",
                     reset_day: None,
-                }, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?))
+                }, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?))
             })
             .ok()
             .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
-    // Current-period traffic per node, same口径 as status.rs and
+    // Current-period traffic per node, same semantics as status.rs and
     // node_traffic_month: node_traffic_sample sums since the node's
     // billing-cycle start (traffic_reset_day), in_bytes + adjust_down
     // = month_down, out_bytes + adjust_up = month_up, clamped >= 0.
     let nodes: Vec<TopoNode> = node_rows
         .into_iter()
-        .map(|(mut n, quota_gb, calc, reset_day, adj_up, adj_down)| {
+        .map(|(mut n, quota_gb, calc, reset_day, adj_up, adj_down, adj_period)| {
             if quota_gb > 0 {
                 let since = billing_cycle_start_sec(reset_day);
                 let (inf, outf): (i64, i64) = conn
@@ -240,6 +242,8 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap_or((0, 0));
+                let (adj_up, adj_down) =
+                    effective_traffic_adjust(adj_up, adj_down, adj_period, since);
                 let month_down = inf.saturating_add(adj_down).max(0);
                 let month_up = outf.saturating_add(adj_up).max(0);
                 let (quota, used, direction) =
@@ -255,24 +259,33 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
         })
         .collect();
 
-    let tunnels: Vec<(i64, String)> = conn
-        .prepare("SELECT id, name FROM tunnel WHERE status = 1 ORDER BY inx ASC, id ASC")
+    let tunnels: Vec<(i64, String, String)> = conn
+        .prepare(
+            "SELECT id, name, COALESCE(ip_preference, '') FROM tunnel WHERE status = 1 ORDER BY inx ASC, id ASC",
+        )
         .ok()
         .and_then(|mut s| {
-            s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-                .ok()
-                .map(|it| it.flatten().collect())
+            s.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
 
     let mut links: Vec<TopoLink> = Vec::new();
     let mut routes: Vec<TopoRoute> = Vec::new();
-    for (tunnel_id, name) in tunnels {
+    for (tunnel_id, name, ip_preference) in tunnels {
         // Hops in forwarding order: entry (1), chain (2), exit (3).
         let hops: Vec<(i64, String, String, i64)> = conn
             .prepare(
                 "SELECT ct.node_id,
-                        COALESCE(NULLIF(ct.connect_ip, ''), NULLIF(n.server_ip_v4, ''), n.server_ip, ''),
+                        COALESCE(ct.connect_ip, ''), COALESCE(n.server_ip, ''),
+                        COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, ''),
                         COALESCE(n.name, ''), COALESCE(ct.port, 0)
                  FROM chain_tunnel ct JOIN node n ON n.id = ct.node_id
                  WHERE ct.tunnel_id = ?1
@@ -284,9 +297,15 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                 s.query_map(params![tunnel_id], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?.trim().to_string(),
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
+                        pick_connect_ip(
+                            &ip_preference,
+                            &r.get::<_, String>(1)?,
+                            &r.get::<_, String>(2)?,
+                            &r.get::<_, String>(3)?,
+                            &r.get::<_, String>(4)?,
+                        ),
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
                     ))
                 })
                 .ok()
@@ -341,7 +360,14 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
         let mut forward_json: Vec<Value> = Vec::new();
         if let Some((last_id, _, _, _)) = hops.last() {
             for (fid, fname, remote) in &forwards {
-                let (host, port) = parse_host_port(remote);
+                // Multi-target forwards: probe the first landing
+                // target for the final segment.
+                let first = remote
+                    .split([',', '\n', ';'])
+                    .map(str::trim)
+                    .find(|t| !t.is_empty())
+                    .unwrap_or(remote.as_str());
+                let (host, port) = parse_host_port(first);
                 let key = format!("t{tunnel_id}:f{fid}");
                 link_keys.push(key.clone());
                 links.push(TopoLink {

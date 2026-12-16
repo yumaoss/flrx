@@ -2,7 +2,8 @@ use crate::db::{get_config_value, record_audit};
 use crate::middleware::AuthUser;
 use crate::nft_sync::{clear_node_nftables, sync_node_nft_forwards, test_node_nftables};
 use crate::routes::helpers::{
-    billing_cycle_start_sec, bool_field, err_code, err_msg, extract_client_ip, f64_field,
+    billing_cycle_start_sec, bool_field, effective_traffic_adjust, err_code, err_msg,
+    extract_client_ip, f64_field,
     i64_field, i64_vec_field, ok, ok_empty, opt_str_field, random_token_hex, str_field,
     traffic_range_since_sec, ApiResult,
 };
@@ -84,7 +85,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
             return err_code(-2, "数据库错误");
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down
+            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, COALESCE(traffic_adjust_period, 0)
              FROM node ORDER BY inx ASC, id ASC",
         ) {
             Ok(s) => s,
@@ -140,6 +141,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "trafficResetDay": r.get::<_, i64>(35)?,
                 "trafficAdjustUp": r.get::<_, i64>(36)?,
                 "trafficAdjustDown": r.get::<_, i64>(37)?,
+                "trafficAdjustPeriod": r.get::<_, i64>(38)?,
                 "http": 0,
                 "tls": 0,
                 "socks": 0,
@@ -170,6 +172,25 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
         }
     }
     ok(json!(items))
+}
+
+/// Validate node egress/listen fields at save time so a typo fails
+/// here with a clear message instead of at agent apply time.
+fn validate_node_forward_fields(
+    interface_name: &str,
+    tcp_listen: &str,
+    udp_listen: &str,
+) -> Result<(), String> {
+    if !flyx_common::nft::valid_egress_selector(interface_name) {
+        return Err(format!(
+            "出口网卡名/IP 不合法: {interface_name}（应为网卡名如 eth0，或出口 IP）"
+        ));
+    }
+    flyx_common::nft::parse_listen_addr(tcp_listen)
+        .map_err(|_| format!("TCP 监听地址不合法: {tcp_listen}（应为 IP 或 [::] / 0.0.0.0 通配）"))?;
+    flyx_common::nft::parse_listen_addr(udp_listen)
+        .map_err(|_| format!("UDP 监听地址不合法: {udp_listen}（应为 IP 或 [::] / 0.0.0.0 通配）"))?;
+    Ok(())
 }
 
 pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -205,6 +226,13 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
         let s = str_field(&req, &["udpListenAddr"]);
         if s.is_empty() { "[::]".to_string() } else { s }
     };
+    if let Err(e) = validate_node_forward_fields(
+        &str_field(&req, &["interfaceName"]),
+        &tcp_listen,
+        &udp_listen,
+    ) {
+        return err_msg(e);
+    }
     let notify_events = req
         .get("notifyEvents")
         .filter(|v| !v.is_null())
@@ -277,18 +305,59 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             Ok(t) => t,
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        let old_ips: Option<(String, String)> = tx
+        let old_row: Option<(String, String, String, String, String, String, i64)> = tx
             .query_row(
-                "SELECT server_ip, COALESCE(server_ip_v4, '') FROM node WHERE id = ?1",
+                "SELECT server_ip, COALESCE(server_ip_v4, ''), COALESCE(server_ip_v6, ''),
+                        COALESCE(interface_name, ''), COALESCE(tcp_listen_addr, ''),
+                        COALESCE(udp_listen_addr, ''), COALESCE(traffic_reset_day, 0)
+                 FROM node WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )
             .optional()
             .ok()
             .flatten();
-        let Some((old_server_ip, old_v4)) = old_ips else {
+        let Some((
+            old_server_ip,
+            old_v4,
+            old_v6,
+            old_interface,
+            old_tcp_listen,
+            old_udp_listen,
+            old_reset_day,
+        )) = old_row
+        else {
             return err_msg("服务器不存在");
         };
+        // Validate egress/listen before any write; effective values
+        // mirror the update semantics below (empty listen = keep).
+        let new_interface = opt_str_field(&req, &["interfaceName"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let new_tcp_listen = opt_str_field(&req, &["tcpListenAddr"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| old_tcp_listen.clone());
+        let new_udp_listen = opt_str_field(&req, &["udpListenAddr"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| old_udp_listen.clone());
+        if let Err(e) =
+            validate_node_forward_fields(&new_interface, &new_tcp_listen, &new_udp_listen)
+        {
+            return err_msg(e);
+        }
+        let forward_fields_changed = new_interface != old_interface
+            || new_tcp_listen != old_tcp_listen
+            || new_udp_listen != old_udp_listen;
         let now = Utc::now().timestamp_millis();
         let port = {
             let p = str_field(&req, &["port"]);
@@ -298,6 +367,9 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         let expiry_opt = (expiry_time > 0).then_some(expiry_time);
         let new_v4_opt = opt_str_field(&req, &["serverIpV4"]).filter(|s| !s.is_empty());
         let new_v4_cmp = new_v4_opt.clone().unwrap_or_default();
+        let new_v6_cmp = opt_str_field(&req, &["serverIpV6"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
 
         let _ = tx.execute(
             "UPDATE node SET name = ?1, remark = ?2, expiry_time = ?3, renewal_cycle = ?4, server_ip = ?5, server_ip_v4 = ?6, server_ip_v6 = ?7, extra_ips = ?8, port = ?9, interface_name = ?10, updated_time = ?11, forward_mode = 'agent'
@@ -373,7 +445,20 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         if let Some(corr) = req.get("trafficCorrection").and_then(|v| v.as_object()) {
             let up_gb = corr.get("upGb").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let down_gb = corr.get("downGb").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let period = corr.get("period").and_then(|v| v.as_i64()).unwrap_or(0);
+            // Stamp the billing cycle this correction belongs to so
+            // it expires at rollover instead of applying forever. An
+            // explicit API period is respected.
+            let explicit_period = corr.get("period").and_then(|v| v.as_i64()).unwrap_or(0);
+            let period = if explicit_period > 0 {
+                explicit_period
+            } else {
+                let reset_day = if req.get("trafficResetDay").is_some() {
+                    i64_field(&req, &["trafficResetDay"], old_reset_day)
+                } else {
+                    old_reset_day
+                };
+                billing_cycle_start_sec(reset_day)
+            };
             let up_bytes = (up_gb * 1024.0 * 1024.0 * 1024.0).round() as i64;
             let down_bytes = (down_gb * 1024.0 * 1024.0 * 1024.0).round() as i64;
             let _ = tx.execute(
@@ -383,7 +468,11 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         }
 
         let mut affected = std::collections::HashSet::new();
-        if old_server_ip != server_ip || old_v4 != new_v4_cmp {
+        if forward_fields_changed {
+            // Egress/listen changes only take effect via a fresh plan.
+            affected.insert(id);
+        }
+        if old_server_ip != server_ip || old_v4 != new_v4_cmp || old_v6 != new_v6_cmp {
             let mh_fwds: Vec<(i64, i64, String)> = tx
                 .prepare(
                     "SELECT DISTINCT f.id, f.tunnel_id, COALESCE(fp0.in_ip, '')
@@ -1314,18 +1403,24 @@ pub async fn node_traffic_month(State(state): State<AppState>) -> ApiResult {
         return err_code(-2, "数据库错误");
     };
     let mut map = serde_json::Map::new();
-    let node_rows: Vec<(i64, i64, i64, i64)> = conn
-        .prepare("SELECT id, traffic_reset_day, traffic_adjust_up, traffic_adjust_down FROM node")
+    let node_rows: Vec<(i64, i64, i64, i64, i64)> = conn
+        .prepare(
+            "SELECT id, traffic_reset_day, traffic_adjust_up, traffic_adjust_down,
+                    COALESCE(traffic_adjust_period, 0) FROM node",
+        )
         .ok()
         .and_then(|mut s| {
-            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .ok()
-                .map(|it| it.flatten().collect())
+            s.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
 
-    for (nid, reset_day, adj_up, adj_down) in node_rows {
+    for (nid, reset_day, adj_up, adj_down, adj_period) in node_rows {
         let since = billing_cycle_start_sec(reset_day);
+        let (adj_up, adj_down) = effective_traffic_adjust(adj_up, adj_down, adj_period, since);
         let (inf, outf): (i64, i64) = conn
             .query_row(
                 "SELECT COALESCE(SUM(in_bytes), 0), COALESCE(SUM(out_bytes), 0) FROM node_traffic_sample WHERE node_id = ?1 AND bucket >= ?2",
@@ -1494,6 +1589,16 @@ fn releases_cache() -> &'static ReleasesCache {
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// Append one streamed chunk, refusing to grow past `cap` so an
+/// oversized response is aborted while reading, not after download.
+fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), ()> {
+    if buf.len().saturating_add(chunk.len()) > cap {
+        return Err(());
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
 async fn fetch_node_releases(state: &AppState) -> Result<Vec<Value>, String> {
     const TTL_MS: i64 = 10 * 60 * 1000;
     let now = Utc::now().timestamp_millis();
@@ -1504,7 +1609,7 @@ async fn fetch_node_releases(state: &AppState) -> Result<Vec<Value>, String> {
             }
         }
     }
-    let resp = state
+    let mut resp = state
         .http
         .get("https://api.github.com/repos/yumaoss/flrx/releases?per_page=30")
         .header(header::USER_AGENT, "flyx-panel")
@@ -1519,9 +1624,25 @@ async fn fetch_node_releases(state: &AppState) -> Result<Vec<Value>, String> {
             resp.status()
         ));
     }
-    let body: Value = resp
-        .json()
+    // Stream with a hard cap instead of `resp.json()`, which would
+    // buffer an unbounded (or gzip-inflated) body before parsing.
+    const MAX_RELEASES_BYTES: usize = 4 * 1024 * 1024;
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_RELEASES_BYTES as u64)
+    {
+        return Err("获取版本列表失败：GitHub 响应过大".into());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
+        .map_err(|e| format!("获取版本列表失败：读取 GitHub 响应失败（{e}）"))?
+    {
+        append_capped(&mut buf, &chunk, MAX_RELEASES_BYTES)
+            .map_err(|_| "获取版本列表失败：GitHub 响应过大".to_string())?;
+    }
+    let body: Value = serde_json::from_slice(&buf)
         .map_err(|e| format!("获取版本列表失败：解析 GitHub Release 信息失败（{e}）"))?;
     let items = parse_github_releases(&body);
     if items.is_empty() {
@@ -1750,13 +1871,41 @@ pub async fn node_batch_upgrade(
         Ok(v) => v,
         Err(e) => return err_msg(e),
     };
-    // Sequential dispatch: each node downloads/restarts independently
-    // and reports its own result.
+    // Bounded-concurrency dispatch (4 at a time): each node
+    // downloads/restarts independently and reports its own result.
+    // Sequential dispatch of 100 nodes at the 300s per-node timeout
+    // could block for hours; unbounded would stampede GitHub and the
+    // panel. Results keep request order.
     let allow_downgrade = bool_field(&req, &["allowDowngrade", "confirmDowngrade"], false);
-    let mut results = Vec::new();
-    for id in &ids {
-        results.push(upgrade_one_node(&state, &auth, *id, &version, allow_downgrade).await);
+    const BATCH_UPGRADE_CONCURRENCY: usize = 4;
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(BATCH_UPGRADE_CONCURRENCY));
+    let mut join = tokio::task::JoinSet::new();
+    for (idx, id) in ids.iter().enumerate() {
+        let state = state.clone();
+        let auth = auth.clone();
+        let version = version.clone();
+        let semaphore = semaphore.clone();
+        let id = *id;
+        join.spawn(async move {
+            let _permit = semaphore.acquire_owned().await;
+            (idx, upgrade_one_node(&state, &auth, id, &version, allow_downgrade).await)
+        });
     }
+    let mut slots: Vec<Option<Value>> = (0..ids.len()).map(|_| None).collect();
+    while let Some(joined) = join.join_next().await {
+        if let Ok((idx, result)) = joined {
+            slots[idx] = Some(result);
+        }
+    }
+    let results: Vec<Value> = slots
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.unwrap_or_else(|| {
+                json!({ "id": ids[idx], "success": false, "message": "升级任务异常终止" })
+            })
+        })
+        .collect();
     let success_count = results
         .iter()
         .filter(|r| r.get("success").and_then(|v| v.as_bool()).unwrap_or(false))
@@ -1827,6 +1976,17 @@ mod upgrade_tests {
         assert_eq!(items[0]["channel"], "stable");
         assert_eq!(items[1]["channel"], "dev");
         assert_eq!(items[1]["name"], "v4.2.0-beta.1");
+    }
+    #[test]
+    fn releases_body_cap_is_enforced_while_streaming() {
+        let mut buf = Vec::new();
+        assert!(append_capped(&mut buf, b"1234", 8).is_ok());
+        assert!(append_capped(&mut buf, b"5678", 8).is_ok());
+        assert_eq!(buf, b"12345678");
+        // One byte past the cap is refused and nothing is appended.
+        assert!(append_capped(&mut buf, b"9", 8).is_err());
+        assert_eq!(buf, b"12345678");
+        assert!(append_capped(&mut Vec::new(), b"123456789", 8).is_err());
     }
     #[test]
     fn downgrade_detection() {

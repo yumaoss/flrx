@@ -262,12 +262,25 @@ impl MasterKey {
 /// restored onto a machine with a different master key) are left
 /// untouched and logged — the admin re-enters them in the UI, where
 /// the decrypt error says exactly that.
+///
+/// Coverage: Gist token/password, Cloudflare failover tokens and the
+/// GitHub OAuth client secret — legacy `enc:`/`enc:v1:` ciphertexts
+/// and legacy plaintext rows alike. After this migration the read
+/// paths refuse plaintext (gist_backup and alt_auth already do;
+/// failover::decrypt_token still accepts it and is the remaining
+/// gap). Other vite_config secrets (Turnstile secret, Telegram bot
+/// token, webhook URL, global subscription token) are still stored
+/// and read as plaintext by their owners (auth/notify/monitor/
+/// subscription) and cannot be encrypted here without changing those
+/// read paths.
 pub fn migrate_stored_secrets(state: &crate::state::AppState) {
     let Ok(conn) = state.db.get() else { return };
-    let master = &state.master_key;
-    let jwt = state.jwt_secret.as_str();
+    migrate_stored_secrets_conn(&state.master_key, &state.jwt_secret, &conn);
+}
 
-    // Gist token/password (plaintext rows are corruption: leave them).
+fn migrate_stored_secrets_conn(master: &MasterKey, jwt: &str, conn: &rusqlite::Connection) {
+    // Gist token/password (legacy plaintext is encrypted too; the
+    // read path refuses plaintext, so leaving it would strand it).
     if let Ok((token_enc, password_enc)) = conn.query_row(
         "SELECT token_enc, password_enc FROM gist_backup_config WHERE id = 1",
         [],
@@ -277,12 +290,23 @@ pub fn migrate_stored_secrets(state: &crate::state::AppState) {
             ("token_enc", "token", token_enc),
             ("password_enc", "password", password_enc),
         ] {
-            if stored.is_empty() || MasterKey::is_current(&stored) {
+            let stored = stored.trim().to_string();
+            if stored.is_empty() || stored == "********" || MasterKey::is_current(&stored) {
                 continue;
             }
             let aad = format!("gist-backup:{kind}");
-            match master.decrypt(jwt, "gist-backup", aad.as_bytes(), &stored) {
-                Ok(Some(plain)) => {
+            let plain = match master.decrypt(jwt, "gist-backup", aad.as_bytes(), &stored) {
+                Ok(Some(plain)) => Some(plain),
+                // Legacy plaintext row: encrypt it now; after startup
+                // the gist read path refuses plaintext outright.
+                Ok(None) => {
+                    warn!(column, "gist credential stored as plaintext; encrypting it under master key");
+                    Some(stored.clone())
+                }
+                Err(_) => None,
+            };
+            match plain {
+                Some(plain) => {
                     if let Ok(enc) = master.encrypt("gist-backup", aad.as_bytes(), &plain) {
                         let _ = conn.execute(
                             &format!("UPDATE gist_backup_config SET {column} = ?1 WHERE id = 1"),
@@ -291,7 +315,7 @@ pub fn migrate_stored_secrets(state: &crate::state::AppState) {
                         info!(column, "re-encrypted gist credential under master key");
                     }
                 }
-                _ => warn!(column, "gist credential undecryptable under current master key; left as-is, re-enter it in backup settings"),
+                None => warn!(column, "gist credential undecryptable under current master key; left as-is, re-enter it in backup settings"),
             }
         }
     }
@@ -305,7 +329,8 @@ pub fn migrate_stored_secrets(state: &crate::state::AppState) {
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default();
         for (tunnel_id, stored) in rows {
-            if stored.is_empty() || MasterKey::is_current(&stored) {
+            let stored = stored.trim().to_string();
+            if stored.is_empty() || stored == "********" || MasterKey::is_current(&stored) {
                 continue;
             }
             let aad = format!("tunnel:{tunnel_id}");
@@ -479,5 +504,88 @@ mod tests {
         std::fs::write(&key_file, "garbage").unwrap();
         assert!(MasterKey::load(&db_path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_encrypts_plaintext_and_legacy_secrets() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE gist_backup_config (id INTEGER PRIMARY KEY, token_enc TEXT, password_enc TEXT);
+             CREATE TABLE tunnel_entry_failover (tunnel_id INTEGER PRIMARY KEY, api_token TEXT);
+             CREATE TABLE vite_config (name TEXT PRIMARY KEY, value TEXT, time INTEGER);",
+        )
+        .unwrap();
+        let m = master(11);
+        // Gist: plaintext token + legacy enc:v1: password.
+        let legacy = AesCrypto::new("old-jwt|gist-backup").unwrap();
+        let legacy_pw = format!(
+            "enc:v1:{}",
+            legacy.encrypt_with_aad(b"backup-pw", b"gist-backup:password").unwrap()
+        );
+        conn.execute(
+            "INSERT INTO gist_backup_config VALUES (1, 'ghp_plain_token', ?1)",
+            rusqlite::params![legacy_pw],
+        )
+        .unwrap();
+        // CF failover: plaintext token, undecryptable ciphertext, mask.
+        conn.execute_batch(
+            "INSERT INTO tunnel_entry_failover VALUES (1, 'cf-plain-token');
+             INSERT INTO tunnel_entry_failover VALUES (2, 'enc2:not-valid');
+             INSERT INTO tunnel_entry_failover VALUES (3, '********');
+             INSERT INTO vite_config VALUES ('github_oauth_secret', 'plain-client-secret', 0);",
+        )
+        .unwrap();
+
+        migrate_stored_secrets_conn(&m, "old-jwt", &conn);
+
+        let (token_enc, password_enc): (String, String) = conn
+            .query_row("SELECT token_enc, password_enc FROM gist_backup_config WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!(token_enc.starts_with("enc2:"), "{token_enc}");
+        assert!(password_enc.starts_with("enc2:"), "{password_enc}");
+        assert_eq!(
+            m.decrypt("any-jwt", "gist-backup", b"gist-backup:token", &token_enc).unwrap().as_deref(),
+            Some("ghp_plain_token")
+        );
+        assert_eq!(
+            m.decrypt("any-jwt", "gist-backup", b"gist-backup:password", &password_enc).unwrap().as_deref(),
+            Some("backup-pw")
+        );
+
+        let cf: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT api_token FROM tunnel_entry_failover ORDER BY tunnel_id")
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .flatten()
+                .collect()
+        };
+        assert!(cf[0].starts_with("enc2:"), "{}", cf[0]);
+        assert_eq!(
+            m.decrypt("any-jwt", "cf-failover", b"tunnel:1", &cf[0]).unwrap().as_deref(),
+            Some("cf-plain-token")
+        );
+        // Undecryptable and mask rows are left untouched, not encrypted.
+        assert_eq!(cf[1], "enc2:not-valid");
+        assert_eq!(cf[2], "********");
+
+        let github: String = conn
+            .query_row("SELECT value FROM vite_config WHERE name = 'github_oauth_secret'", [], |r| r.get(0))
+            .unwrap();
+        assert!(github.starts_with("enc2:"), "{github}");
+        assert_eq!(
+            m.decrypt("any-jwt", "github-oauth", b"github_oauth_secret", &github).unwrap().as_deref(),
+            Some("plain-client-secret")
+        );
+
+        // Idempotent: a second run changes nothing.
+        migrate_stored_secrets_conn(&m, "old-jwt", &conn);
+        let github2: String = conn
+            .query_row("SELECT value FROM vite_config WHERE name = 'github_oauth_secret'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(github, github2);
     }
 }

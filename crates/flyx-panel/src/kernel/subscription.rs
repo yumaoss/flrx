@@ -1,8 +1,9 @@
 use crate::kernel::share::{
-    build_share_uri, effective_client_password, effective_uuid, node_alpn, node_alter_id, node_fingerprint,
-    node_insecure, node_obfs, node_ports, node_public_key, node_short_id, node_sni,
-    node_username, transport_host, transport_path, transport_service_name, value_bool,
-    value_i64, value_str, ShareNode,
+    build_share_uri, effective_client_password, effective_uuid, mieru_handshake_mode,
+    mieru_multiplexing, node_alpn, node_alter_id, node_fingerprint, node_insecure, node_obfs,
+    node_ports, node_public_key, node_short_id, node_sni, node_username, resolve_share_address,
+    snell_mode, transport_host, transport_path, transport_service_name,
+    value_bool, value_i64, value_str, ShareNode,
 };
 use base64::{engine::general_purpose, Engine as _};
 use regex::{Regex, RegexBuilder};
@@ -222,10 +223,11 @@ fn fetch_nodes_by_selector(
     let relays = load_relay_entries(conn);
 
     let mut stmt = match conn.prepare(
-        "SELECT ib.id, ib.name, ib.protocol, COALESCE(NULLIF(ib.share_host, ''), n.server_ip, ''),
+        "SELECT ib.id, ib.name, ib.protocol, COALESCE(ib.share_host, ''),
                 CASE WHEN ib.share_port > 0 THEN ib.share_port ELSE ib.port END,
                 ib.settings, ib.transport, ib.security, ib.extra, n.region, ib.tags, ib.remark, ib.source_id,
-                ib.relay_only, ib.accept_proxy_protocol
+                ib.relay_only, ib.accept_proxy_protocol, COALESCE(ib.share_address_mode, 'auto'),
+                COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, '')
          FROM node_inbound ib
          LEFT JOIN node n ON n.id = ib.node_id
          WHERE ib.enabled = 1
@@ -253,13 +255,19 @@ fn fetch_nodes_by_selector(
             r.get::<_, i64>(12)?,
             r.get::<_, i32>(13)? != 0,
             r.get::<_, i32>(14)? != 0,
+            r.get::<_, String>(15)?,
+            r.get::<_, String>(16)?,
+            r.get::<_, String>(17)?,
+            r.get::<_, String>(18)?,
         ))
     }) {
-        for (id, name, protocol, server, port, settings_s, transport_s, security_s, extra_s, region, tags, remark, src_id, relay_only, accept_proxy_protocol) in rows.flatten() {
+        for (id, name, protocol, share_host, port, settings_s, transport_s, security_s, extra_s, region, tags, remark, src_id, relay_only, accept_proxy_protocol, share_mode, server_ip, server_ip_v4, server_ip_v6) in rows.flatten() {
             if !source_all && !wanted_ibs.contains(&id) && (src_id == 0 || !wanted_srcs.contains(&src_id)) {
                 continue;
             }
-            let extra: Value = serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({}));
+            let extra: Value = crate::kernel::render::normalize_extra(
+                &serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})),
+            );
             let base = ShareNode {
                 id,
                 name: name.clone(),
@@ -280,8 +288,17 @@ fn fetch_nodes_by_selector(
             // usable relay the inbound contributes nothing.
             let relay_only = relay_only || accept_proxy_protocol;
             if !relay_only {
-                let eff_server = if !server.is_empty() {
-                    server
+                // shareAddressMode picks the dial address; imported
+                // nodes (no node row) keep their stored server.
+                let (resolved, _fell_back) = resolve_share_address(
+                    &share_mode,
+                    &share_host,
+                    &server_ip,
+                    &server_ip_v4,
+                    &server_ip_v6,
+                );
+                let eff_server = if !resolved.is_empty() {
+                    resolved
                 } else {
                     extra
                         .get("server")
@@ -301,6 +318,15 @@ fn fetch_nodes_by_selector(
             }
             if let Some(entries) = relays.get(&id) {
                 for entry in entries {
+                    // Port hopping redirects on the landing node only;
+                    // a relay entry is one forwarded port, so clients
+                    // must not hop away from it.
+                    let mut relay_base = base.clone();
+                    if let Some(obj) = relay_base.settings.as_object_mut() {
+                        obj.remove("portHopping");
+                        obj.remove("ports");
+                        obj.remove("mport");
+                    }
                     let mut relay_node = ShareNode {
                         name: if entry.name.is_empty() {
                             name.clone()
@@ -314,7 +340,7 @@ fn fetch_nodes_by_selector(
                         } else {
                             entry.region.clone()
                         },
-                        ..base.clone()
+                        ..relay_base
                     };
                     set_node_meta(&mut relay_node, &name, src_id, "relay", entry.id);
                     out.push(relay_node);
@@ -510,12 +536,45 @@ pub fn region_info(region: &str, name: &str) -> Option<(&'static str, &'static s
     None
 }
 
+/// Names that already mean something in generated profiles: builtin
+/// policies (DIRECT/REJECT/...), our own groups, and service-group
+/// names. A node or unknown region using one would shadow / hijack
+/// that meaning in group and rule lines.
+fn is_reserved_group_name(name: &str) -> bool {
+    let n = name.trim();
+    const RESERVED: &[&str] = &[
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "direct",
+        "reject", "block", "Proxy", "proxy", MAIN_GROUP, FINAL_GROUP,
+        "自动选择", "落地节点", "中转节点",
+    ];
+    RESERVED.iter().any(|r| r.eq_ignore_ascii_case(n))
+        || TEMPLATE_CATEGORIES.iter().any(|c| c.name == n)
+}
+
 pub fn region_display(region: &str, name: &str) -> String {
     match region_info(region, name) {
         Some((_, flag, display)) => format!("{flag} {display}"),
         None => {
-            let r = region.trim();
-            if r.is_empty() { "其他".into() } else { r.to_string() }
+            // Unknown region text is spliced into group lines in
+            // every format (`{region} = url-test, ...` in Surge/Loon,
+            // `url-latency-benchmark={region}, ...` in QX), so only a
+            // safe charset may pass; anything with a delimiter
+            // (comma, '=', newline, brackets, ...) or a reserved
+            // group name falls back to 「其他」instead of injecting
+            // config structure. A leading flag emoji / symbols are
+            // stripped before validating the remainder.
+            let stripped = region
+                .trim()
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .trim();
+            let safe = !stripped.is_empty()
+                && stripped.chars().count() <= 32
+                && stripped.chars().any(|c| c.is_alphanumeric())
+                && stripped.chars().all(|c| {
+                    c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '·' | '(' | ')' | '&')
+                })
+                && !is_reserved_group_name(stripped);
+            if safe { stripped.to_string() } else { "其他".into() }
         }
     }
 }
@@ -1232,6 +1291,10 @@ fn render_clash_yaml_ctx(
     let mut names = Vec::new();
     let mut emitted_nodes: Vec<ShareNode> = Vec::new();
     let mut used_names: HashSet<String> = ctx.info_names.iter().cloned().collect();
+    let region_groups: HashSet<String> = nodes
+        .iter()
+        .map(|n| region_display(&n.region, &n.name))
+        .collect();
     let chain = chain_active(nodes);
     for n in nodes {
         let uuid = effective_uuid(n, uuid_override);
@@ -1256,14 +1319,10 @@ fn render_clash_yaml_ctx(
         let base_name = if n.name.trim().is_empty() {
             format!("{}:{}", n.server, n.port)
         } else {
-            n.name.clone()
+            n.name.trim().to_string()
         };
-        let mut unique_name = base_name.clone();
-        let mut suffix = 2usize;
-        while !used_names.insert(unique_name.clone()) {
-            unique_name = format!("{base_name} #{suffix}");
-            suffix += 1;
-        }
+        let unique_name =
+            dedupe_display_name(&base_name, &mut used_names, &region_groups);
 
         let mut p = serde_json::Map::new();
         p.insert("name".into(), json!(unique_name));
@@ -1511,7 +1570,15 @@ fn render_clash_yaml_ctx(
             "snell" => {
                 p.insert("type".into(), json!("snell"));
                 p.insert("psk".into(), json!(pwd));
-                p.insert("version".into(), json!(snell_version(&n.settings)));
+                let version = snell_version(&n.settings);
+                p.insert("version".into(), json!(version));
+                if version == 6 {
+                    if let Some(mode) = snell_mode(&n.settings) {
+                        if mode != "default" {
+                            p.insert("mode".into(), json!(mode));
+                        }
+                    }
+                }
                 let (obfs_ty, _) = node_obfs(n);
                 if !obfs_ty.is_empty() {
                     let mut opts = json!({ "mode": obfs_ty });
@@ -1556,6 +1623,15 @@ fn render_clash_yaml_ctx(
                     p.insert("password".into(), json!(pwd));
                 }
                 p.insert("transport".into(), json!(net.to_ascii_uppercase()));
+                if let Some(mux) = mieru_multiplexing(&n.settings) {
+                    p.insert("multiplexing".into(), json!(mux));
+                }
+                if let Some(hs) = mieru_handshake_mode(&n.settings) {
+                    p.insert("handshake-mode".into(), json!(hs));
+                }
+                if let Some(mtu) = value_i64(&n.settings, &["mtu"]).filter(|v| *v > 0) {
+                    p.insert("mtu".into(), json!(mtu));
+                }
             }
             "anytls" => {
                 p.insert("type".into(), json!("anytls"));
@@ -1723,9 +1799,64 @@ pub fn render_mihomo_proxy_yaml(
     serde_yaml::to_string(&serde_yaml::Value::Mapping(out)).unwrap_or_default()
 }
 
+/// Pick `base`, or `base #2`, `base #3`, ... avoiding both names
+/// already emitted and reserved group/policy names (plus any extra
+/// reserved names for this render, e.g. region groups).
+fn dedupe_display_name(
+    base: &str,
+    used: &mut HashSet<String>,
+    extra_reserved: &HashSet<String>,
+) -> String {
+    let taken = |candidate: &str, used: &HashSet<String>| {
+        used.contains(candidate)
+            || extra_reserved.contains(candidate)
+            || is_reserved_group_name(candidate)
+    };
+    let mut unique = base.to_string();
+    let mut suffix = 2usize;
+    while taken(&unique, used) {
+        unique = format!("{base} #{suffix}");
+        suffix += 1;
+    }
+    used.insert(unique.clone());
+    unique
+}
+
+/// Single-node Surge `[Proxy]` line for the inbound share preview,
+/// using the same rendering as Surge subscriptions. Empty when Surge
+/// has no proxy type for the protocol (vless/vmess/mieru/naive).
+pub fn render_surge_proxy_line(
+    node: &ShareNode,
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+) -> String {
+    let full = render_surge_ctx(
+        std::slice::from_ref(node),
+        uuid_override,
+        pwd_override,
+        username_override,
+        &PipelineCtx::default(),
+    );
+    // Line 0 is "[Proxy]"; the node line follows when emitted.
+    full.lines()
+        .nth(1)
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('['))
+        .unwrap_or("")
+        .to_string()
+}
+
 /// Unique display names (clash/sing-box/surge/loon/qx all key nodes
 /// by name/tag, duplicates make clients drop or shadow entries).
-fn unique_names(nodes: &[ShareNode]) -> Vec<String> {
+/// A node named like a builtin policy or a group we emit (DIRECT,
+/// 节点选择, its region group, a service group, ...) is suffixed so
+/// it cannot hijack that group's semantics in member/rule lines.
+fn unique_names(nodes: &[ShareNode], info_names: &[String]) -> Vec<String> {
+    let mut region_groups: HashSet<String> = nodes
+        .iter()
+        .map(|n| region_display(&n.region, &n.name))
+        .collect();
+    region_groups.extend(info_names.iter().cloned());
     let mut used = HashSet::new();
     nodes
         .iter()
@@ -1733,15 +1864,9 @@ fn unique_names(nodes: &[ShareNode]) -> Vec<String> {
             let base = if n.name.trim().is_empty() {
                 format!("{}:{}", n.server, n.port)
             } else {
-                n.name.clone()
+                n.name.trim().to_string()
             };
-            let mut unique = base.clone();
-            let mut suffix = 2usize;
-            while !used.insert(unique.clone()) {
-                unique = format!("{base} #{suffix}");
-                suffix += 1;
-            }
-            unique
+            dedupe_display_name(&base, &mut used, &region_groups)
         })
         .collect()
 }
@@ -1845,7 +1970,7 @@ fn render_singbox_json_ctx(
     username_override: Option<&str>,
     ctx: &PipelineCtx,
 ) -> String {
-    let names = unique_names(nodes);
+    let names = unique_names(nodes, &ctx.info_names);
     let mut outbounds = Vec::new();
     let mut tags = Vec::new();
     let mut emitted_nodes: Vec<ShareNode> = Vec::new();
@@ -2164,6 +2289,25 @@ fn sanitize_kv_value(s: &str) -> String {
         .to_string()
 }
 
+/// Names a text-format (Surge/Loon/QX) node must not take after
+/// sanitizing: info placeholders and region groups, in their
+/// sanitized form. Sanitizing can create collisions the raw-name
+/// dedupe cannot see (`A,B` and `AB`, or `DIRECT,` -> `DIRECT`), so
+/// these formats re-dedupe the sanitized name before emitting.
+fn text_format_reserved_names(nodes: &[ShareNode], ctx: &PipelineCtx) -> HashSet<String> {
+    let mut out: HashSet<String> = ctx
+        .info_names
+        .iter()
+        .map(|n| sanitize_surge_token(n))
+        .collect();
+    out.extend(
+        nodes
+            .iter()
+            .map(|n| sanitize_surge_token(&region_display(&n.region, &n.name))),
+    );
+    out
+}
+
 struct NodeFields {
     name: String,
     server: String,
@@ -2234,7 +2378,9 @@ fn render_surge_ctx(
     username_override: Option<&str>,
     ctx: &PipelineCtx,
 ) -> String {
-    let names = unique_names(nodes);
+    let names = unique_names(nodes, &ctx.info_names);
+    let text_reserved = text_format_reserved_names(nodes, ctx);
+    let mut used_text_names: HashSet<String> = HashSet::new();
     let mut lines = vec!["[Proxy]".to_string()];
     for info in &ctx.info_names {
         lines.push(format!("{} = ss, 127.0.0.1, 1, encrypt-method=aes-256-gcm, password=info", sanitize_surge_token(info)));
@@ -2243,10 +2389,14 @@ fn render_surge_ctx(
     let mut emitted_nodes: Vec<ShareNode> = Vec::new();
     let chain = chain_active(nodes);
     for (n, name) in nodes.iter().zip(names.iter()) {
-        let Some(f) = node_fields(n, name, uuid_override, pwd_override, username_override)
+        let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
             continue;
         };
+        // Re-check after sanitizing: `A,B`/`AB` and `DIRECT,`/`DIRECT`
+        // only collide (or hit a reserved name) at this point.
+        let sanitized_base = f.name.clone();
+        f.name = dedupe_display_name(&sanitized_base, &mut used_text_names, &text_reserved);
         let mut parts: Vec<String> = Vec::new();
         // Surge has no vmess/vless/mieru/naive proxy type; those nodes
         // are skipped rather than emitted as lines Surge rejects.
@@ -2254,6 +2404,13 @@ fn render_surge_ctx(
             "snell" => {
                 push_kv(&mut parts, "psk", &f.pwd);
                 parts.push(format!("version={}", snell_version(&n.settings)));
+                if snell_version(&n.settings) == 6 {
+                    if let Some(mode) = snell_mode(&n.settings) {
+                        if mode != "default" {
+                            parts.push(format!("mode={mode}"));
+                        }
+                    }
+                }
                 let (obfs_ty, _) = node_obfs(n);
                 push_kv(&mut parts, "obfs", &sanitize_kv_value(&obfs_ty));
                 push_kv(
@@ -2464,7 +2621,9 @@ fn render_loon_ctx(
     username_override: Option<&str>,
     ctx: &PipelineCtx,
 ) -> String {
-    let names = unique_names(nodes);
+    let names = unique_names(nodes, &ctx.info_names);
+    let text_reserved = text_format_reserved_names(nodes, ctx);
+    let mut used_text_names: HashSet<String> = HashSet::new();
     let mut lines = Vec::new();
     let mut emitted: Vec<String> = Vec::new();
     let mut emitted_nodes: Vec<ShareNode> = Vec::new();
@@ -2475,10 +2634,14 @@ fn render_loon_ctx(
         lines.push(format!("{} = Shadowsocks, 127.0.0.1, 1, aes-256-gcm, \"info\"", sanitize_surge_token(info)));
     }
     for (n, name) in nodes.iter().zip(names.iter()) {
-        let Some(f) = node_fields(n, name, uuid_override, pwd_override, username_override)
+        let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
             continue;
         };
+        // Re-check after sanitizing: `A,B`/`AB` and `DIRECT,`/`DIRECT`
+        // only collide (or hit a reserved name) at this point.
+        let sanitized_base = f.name.clone();
+        f.name = dedupe_display_name(&sanitized_base, &mut used_text_names, &text_reserved);
         let mut parts: Vec<String> = Vec::new();
         let push_tls = |parts: &mut Vec<String>| {
             if f.tls {
@@ -2636,6 +2799,13 @@ fn render_loon_ctx(
             "snell" => {
                 push_kv(&mut parts, "psk", &quoted(&f.pwd));
                 parts.push(format!("version={}", snell_version(&n.settings)));
+                if snell_version(&n.settings) == 6 {
+                    if let Some(mode) = snell_mode(&n.settings) {
+                        if mode != "default" {
+                            parts.push(format!("mode={mode}"));
+                        }
+                    }
+                }
                 let (obfs_ty, _) = node_obfs(n);
                 push_kv(&mut parts, "obfs", &sanitize_kv_value(&obfs_ty));
                 push_kv(
@@ -2722,7 +2892,9 @@ fn render_qx_ctx(
     username_override: Option<&str>,
     ctx: &PipelineCtx,
 ) -> String {
-    let names = unique_names(nodes);
+    let names = unique_names(nodes, &ctx.info_names);
+    let text_reserved = text_format_reserved_names(nodes, ctx);
+    let mut used_text_names: HashSet<String> = HashSet::new();
     let mut lines = Vec::new();
     let mut emitted: Vec<String> = Vec::new();
     let mut emitted_nodes: Vec<ShareNode> = Vec::new();
@@ -2733,10 +2905,14 @@ fn render_qx_ctx(
         lines.push(format!("shadowsocks=127.0.0.1:1, method=aes-256-gcm, password=info, tag={}", sanitize_surge_token(info)));
     }
     for (n, name) in nodes.iter().zip(names.iter()) {
-        let Some(f) = node_fields(n, name, uuid_override, pwd_override, username_override)
+        let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
             continue;
         };
+        // Re-check after sanitizing: `A,B`/`AB` and `DIRECT,`/`DIRECT`
+        // only collide (or hit a reserved name) at this point.
+        let sanitized_base = f.name.clone();
+        f.name = dedupe_display_name(&sanitized_base, &mut used_text_names, &text_reserved);
         let mut parts: Vec<String> = Vec::new();
         // QX obfs= encodes the transport+TLS combination.
         let qx_obfs = |f: &NodeFields| -> &'static str {
@@ -2871,6 +3047,13 @@ fn render_qx_ctx(
             "snell" => {
                 push_kv(&mut parts, "psk", &f.pwd);
                 parts.push(format!("version={}", snell_version(&n.settings)));
+                if snell_version(&n.settings) == 6 {
+                    if let Some(mode) = snell_mode(&n.settings) {
+                        if mode != "default" {
+                            parts.push(format!("mode={mode}"));
+                        }
+                    }
+                }
                 let (obfs_ty, _) = node_obfs(n);
                 push_kv(&mut parts, "obfs", &sanitize_kv_value(&obfs_ty));
                 push_kv(
@@ -3052,21 +3235,22 @@ mod tests {
     fn relay_only_inbound_emits_only_relay_entries() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, region TEXT);
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, server_ip_v6 TEXT, region TEXT);
              CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, node_id INTEGER, name TEXT, protocol TEXT,
                share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
                security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
-               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER);
+               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
+               share_address_mode TEXT);
              CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
              CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
              CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
                name TEXT, share_host TEXT);
-             INSERT INTO node VALUES (1, '10.0.0.1', '', 'HK'), (2, '10.0.0.2', '203.0.113.9', 'JP');
+             INSERT INTO node VALUES (1, '10.0.0.1', '', '', 'HK'), (2, '10.0.0.2', '203.0.113.9', '', 'JP');
              INSERT INTO node_inbound VALUES
-               (1, 1, 'direct', 'vless', '', 0, 443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 0),
-               (2, 1, 'relayonly', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 1),
-               (3, 1, 'relayonly-norelay', 'vless', '', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 2),
-               (4, 1, 'proxyproto', 'vless', '', 0, 10443, '{}', '{}', '{}', '{}', '', '', 0, 0, 1, 1, 3);
+               (1, 1, 'direct', 'vless', '', 0, 443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 0, 'auto'),
+               (2, 1, 'relayonly', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 1, 'auto'),
+               (3, 1, 'relayonly-norelay', 'vless', '', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 2, 'auto'),
+               (4, 1, 'proxyproto', 'vless', '', 0, 10443, '{}', '{}', '{}', '{}', '', '', 0, 0, 1, 1, 3, 'auto');
              INSERT INTO forward VALUES (10, 'fwd-a', 1), (11, 'fwd-off', 0);
              INSERT INTO forward_port VALUES (10, 2, 31000, 0), (11, 2, 31001, 0);
              INSERT INTO node_inbound_relay VALUES
@@ -3093,6 +3277,74 @@ mod tests {
             ]
         );
         assert_eq!(nodes[1].region, "JP");
+    }
+
+    #[test]
+    fn share_address_mode_and_relay_strips_port_hopping() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, server_ip_v6 TEXT, region TEXT);
+             CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, node_id INTEGER, name TEXT, protocol TEXT,
+               share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
+               security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
+               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
+               share_address_mode TEXT);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
+               name TEXT, share_host TEXT);
+             INSERT INTO node VALUES (1, 'node.example.com', '203.0.113.1', '2001:db8::1', 'HK'),
+               (2, '10.0.0.2', '203.0.113.9', '', 'JP');
+             INSERT INTO node_inbound VALUES
+               (1, 1, 'v6', 'hysteria2', '', 0, 443,
+                '{\"password\":\"p\",\"portHopping\":\"20000-30000\"}', '{}',
+                '{\"type\":\"tls\",\"sni\":\"cdn.example.com\"}', '{}', '', '', 0, 0, 0, 1, 0, 'ipv6'),
+               (2, 1, 'v4', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 1, 'ipv4'),
+               (3, 1, 'custom', 'vless', 'share.example.com', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 2, 'custom');
+             INSERT INTO forward VALUES (10, 'fwd-a', 1);
+             INSERT INTO forward_port VALUES (10, 2, 31000, 0);
+             INSERT INTO node_inbound_relay VALUES (1, 1, 10, 'hy2 via jp', '');",
+        )
+        .unwrap();
+        let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
+        let by_name = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(by_name("v6").server, "2001:db8::1");
+        assert_eq!(node_ports(by_name("v6")), "20000-30000");
+        assert_eq!(by_name("v4").server, "203.0.113.1");
+        assert_eq!(by_name("custom").server, "share.example.com");
+        // Relay entry: single forwarded port, no hopping.
+        let relay = by_name("hy2 via jp");
+        assert_eq!(relay.server, "203.0.113.9");
+        assert_eq!(node_ports(relay), "");
+    }
+
+    #[test]
+    fn snell_mode_and_mieru_client_fields_render() {
+        let mut snell = sample_node("Snell6", "snell", "JP");
+        snell.settings = json!({ "password": "p1", "snellVersion": 6, "snellMode": "unshaped" });
+        let mut mieru = sample_node("Mieru", "mieru", "JP");
+        mieru.settings = json!({
+            "username": "alice", "password": "wonder", "mtu": 1400,
+            "mieruMultiplexing": "MULTIPLEXING_HIGH",
+            "mieruHandshakeMode": "HANDSHAKE_NO_WAIT"
+        });
+        mieru.transport = json!({ "type": "tcp" });
+        mieru.security = json!({ "type": "none" });
+        let (yaml, _) = render_subscription_body(&[snell.clone(), mieru], "clash", None, None, None);
+        assert!(yaml.contains("mode: unshaped"), "{yaml}");
+        assert!(yaml.contains("multiplexing: MULTIPLEXING_HIGH"), "{yaml}");
+        assert!(yaml.contains("handshake-mode: HANDSHAKE_NO_WAIT"), "{yaml}");
+        assert!(yaml.contains("mtu: 1400"), "{yaml}");
+        let (surge, _) = render_subscription_body(&[snell.clone()], "surge", None, None, None);
+        assert!(surge.contains("version=6"), "{surge}");
+        assert!(surge.contains("mode=unshaped"), "{surge}");
+        // Single-node Surge line for the share preview.
+        let line = render_surge_proxy_line(&snell, None, None, None);
+        assert!(line.contains("= snell,"), "{line}");
+        assert!(line.contains("mode=unshaped"), "{line}");
+        // Protocols Surge cannot express yield an empty line.
+        let vless = sample_node("VL", "vless", "JP");
+        assert_eq!(render_surge_proxy_line(&vless, None, None, None), "");
     }
 
     #[test]
@@ -3286,6 +3538,74 @@ fn category(key: &str) -> Option<&'static TemplateCategory> {
     TEMPLATE_CATEGORIES.iter().find(|c| c.key == key)
 }
 
+/// A group/policy name that is safe to splice into every generated
+/// format: rule lines are comma-separated (`DOMAIN-SUFFIX,x,<target>`)
+/// and Surge/Loon group lines are `name = select, ...`, so commas,
+/// '=', newlines/control and section brackets are rejected. Builder
+/// config is stored operator input; an invalid name must fail closed
+/// (rule dropped / default target) instead of injecting config lines.
+fn valid_group_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty()
+        && n == name
+        && n.chars().count() <= 64
+        && !n.chars().any(|c| {
+            c.is_control() || matches!(c, ',' | '=' | '[' | ']' | ';')
+        })
+}
+
+/// Custom builder group name: safe charset and not a name the
+/// generated profile already defines (main/service groups, DIRECT).
+fn valid_builder_group_name(name: &str) -> bool {
+    valid_group_name(name) && !is_reserved_group_name(name)
+}
+
+/// Builder rule value validation, per rule type. Anything that could
+/// break out of its comma-separated field (or is not a plausible
+/// value for the type) is rejected at expansion time.
+fn valid_builder_rule_value(ty: &str, value: &str) -> bool {
+    match ty {
+        "domain" | "domain_suffix" => {
+            let host = value.strip_prefix("*.").unwrap_or(value);
+            !host.is_empty()
+                && host.len() <= 253
+                && !host.starts_with('.')
+                && !host.contains("..")
+                && host.trim_end_matches('.').split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+                })
+        }
+        "domain_keyword" => {
+            !value.is_empty()
+                && value.chars().count() <= 128
+                && !value.chars().any(|c| c.is_control() || c == ',')
+        }
+        "ip_cidr" => match value.split_once('/') {
+            Some((addr, prefix)) => {
+                let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+                    return false;
+                };
+                let max = if ip.is_ipv6() { 128 } else { 32 };
+                prefix.parse::<u32>().is_ok_and(|n| n <= max)
+            }
+            None => value.parse::<std::net::IpAddr>().is_ok(),
+        },
+        _ => false,
+    }
+}
+
+/// Value safe as one comma-separated `key=value` parameter on a
+/// Surge line (filter regex / icon URL): no comma or control chars.
+fn valid_surge_param_value(v: &str) -> bool {
+    !v.is_empty() && !v.chars().any(|c| c.is_control() || c == ',')
+}
+
 fn builder_groups(builder: &Value) -> Vec<Value> {
     builder.get("groups").and_then(|v| v.as_array()).cloned().unwrap_or_default()
 }
@@ -3303,14 +3623,24 @@ fn builder_icon(builder: &Value, key: &str) -> String {
 /// the final group. Members are the category default target first.
 pub fn template_service_groups(builder: &Value) -> Vec<Value> {
     if !builder_service_groups(builder) { return Vec::new(); }
-    let final_target = builder.get("final").and_then(|v| v.as_str()).unwrap_or(MAIN_GROUP);
+    let final_target = builder
+        .get("final")
+        .and_then(|v| v.as_str())
+        .map(|t| t.trim())
+        .filter(|t| valid_group_name(t))
+        .unwrap_or(MAIN_GROUP);
     let mut out = Vec::new();
     for r in builder_rules(builder) {
         if r.get("type").and_then(|v| v.as_str()) != Some("category") { continue; }
         let key = r.get("value").and_then(|v| v.as_str()).unwrap_or("");
         let Some(cat) = category(key) else { continue };
         if out.iter().any(|g: &Value| g["key"] == key) { continue; }
-        let target = r.get("target").and_then(|v| v.as_str()).unwrap_or(cat.target);
+        let target = r
+            .get("target")
+            .and_then(|v| v.as_str())
+            .map(|t| t.trim())
+            .filter(|t| valid_group_name(t))
+            .unwrap_or(cat.target);
         let mut members = vec![target.to_string()];
         for m in [MAIN_GROUP, "DIRECT", "REJECT"] {
             if !members.iter().any(|x| x == m) { members.push(m.into()); }
@@ -3334,8 +3664,9 @@ fn expand_builder_rules(builder: &Value) -> Vec<ExpandedRule> {
     for r in builder_rules(builder).iter().take(MAX_OPTIONS_ARRAY) {
         let ty = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let value = r.get("value").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let target = r.get("target").and_then(|v| v.as_str()).unwrap_or(MAIN_GROUP).to_string();
-        if value.is_empty() { continue; }
+        let target = r.get("target").and_then(|v| v.as_str()).unwrap_or(MAIN_GROUP).trim().to_string();
+        if value.is_empty() || (!(ty == "category" && service) && !valid_group_name(&target)) { continue; }
+        if ty != "category" && !valid_builder_rule_value(ty, &value) { continue; }
         match ty {
             "category" => {
                 if !seen_categories.insert(value.clone()) { continue; }
@@ -3364,9 +3695,18 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
     let groups = builder_groups(builder);
     let service = template_service_groups(builder);
     let rules = expand_builder_rules(builder);
-    let final_target = builder.get("final").and_then(|v| v.as_str()).unwrap_or(MAIN_GROUP).to_string();
+    let final_target = builder
+        .get("final")
+        .and_then(|v| v.as_str())
+        .map(|t| t.trim())
+        .filter(|t| valid_group_name(t))
+        .unwrap_or(MAIN_GROUP)
+        .to_string();
     let final_dest = if builder_service_groups(builder) { FINAL_GROUP.to_string() } else { final_target.clone() };
-    let group_names: Vec<String> = groups.iter().filter_map(|g| g.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+    let group_names: Vec<String> = groups.iter()
+        .filter_map(|g| g.get("name").and_then(|v| v.as_str()))
+        .filter(|n| valid_builder_group_name(n))
+        .map(|s| s.to_string()).collect();
     match kind {
         "clash" => {
             let mut pg: Vec<Value> = Vec::new();
@@ -3378,7 +3718,7 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
             pg.push(main);
             for g in &groups {
                 let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if name.is_empty() { continue; }
+                if !valid_builder_group_name(name) { continue; }
                 let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test");
                 let mut grp = json!({"name": name, "type": ty, "include-all": true});
                 let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
@@ -3424,7 +3764,7 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
             outbounds.push(json!({"type": "selector", "tag": MAIN_GROUP, "outbounds": main_out}));
             for g in &groups {
                 let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if name.is_empty() { continue; }
+                if !valid_builder_group_name(name) { continue; }
                 let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test");
                 let mut grp = json!({
                     "type": if ty == "url-test" { "urltest" } else { "selector" },
@@ -3478,13 +3818,18 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
             lines.push(format!("{MAIN_GROUP} = select, {}, include-all-proxies=1", main_members.join(", ")));
             for g in &groups {
                 let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if name.is_empty() { continue; }
-                let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test");
+                if !valid_builder_group_name(name) { continue; }
+                // Whitelist the group type and drop filter/icon values
+                // that would break out of their comma-separated slot.
+                let ty = match g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test") {
+                    t @ ("select" | "url-test" | "fallback" | "load-balance") => t,
+                    _ => "url-test",
+                };
                 let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
                 let mut line = format!("{name} = {ty}, include-all-proxies=1");
-                if !filter.is_empty() { line.push_str(&format!(", policy-regex-filter={filter}")); }
+                if valid_surge_param_value(filter) { line.push_str(&format!(", policy-regex-filter={filter}")); }
                 if ty == "url-test" { line.push_str(", url=http://www.gstatic.com/generate_204, interval=300"); }
-                if let Some(icon) = g.get("icon").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(icon) = g.get("icon").and_then(|v| v.as_str()).filter(|s| valid_surge_param_value(s)) {
                     line.push_str(&format!(", icon-url={icon}"));
                 }
                 lines.push(line);
@@ -4071,4 +4416,147 @@ mod template_tests {
         assert!(nodes.iter().all(|n| n.name.len() <= MAX_NODE_NAME_BYTES));
     }
 
+    #[test]
+    fn unknown_region_cannot_inject_group_lines() {
+        // Safe unknown regions pass through; delimiters / reserved
+        // names fall back to 其他.
+        assert_eq!(region_display("Custom-1", "n"), "Custom-1");
+        assert_eq!(region_display("芬兰", "n"), "芬兰");
+        assert_eq!(region_display("🇫🇮 芬兰", "n"), "芬兰");
+        for evil in [
+            "a,b", "a=b", "a\n[Rule]\nFINAL,DIRECT", "DIRECT", "节点选择",
+            "AI 服务", "[Proxy Group]", "x;DROP", "",
+        ] {
+            assert_eq!(region_display(evil, "n"), "其他", "{evil:?}");
+        }
+        let nodes = vec![pipe_node(
+            1, "node1", "x = select, DIRECT\n[Rule]\nFINAL,DIRECT", "direct", 0,
+        )];
+        let opts = r#"{"regionGroups":true}"#;
+        for fmt in ["surge", "loon", "qx", "clash", "singbox"] {
+            let (body, _) =
+                render_subscription_body_pipeline(&nodes, fmt, None, None, None, opts, None);
+            assert!(body.contains("其他"), "{fmt}: {body}");
+            assert!(!body.contains("FINAL,DIRECT"), "{fmt}: {body}");
+            assert!(!body.contains("x = select"), "{fmt}: {body}");
+        }
+        let (surge, _) =
+            render_subscription_body_pipeline(&nodes, "surge", None, None, None, opts, None);
+        assert_eq!(surge.matches("[Rule]").count(), 1, "{surge}");
+        assert!(surge.contains("其他 = url-test"), "{surge}");
+    }
+
+    #[test]
+    fn builder_rules_reject_value_and_target_injection() {
+        let b = json!({
+            "version": 1, "serviceGroups": true,
+            "groups": [
+                {"name": "香港", "type": "url-test\n[Rule]\nFINAL,DIRECT",
+                 "filter": "a,b", "icon": "https://x/y.png,z"},
+                {"name": "evil\n[Rule]\nFINAL,DIRECT", "type": "select"},
+                {"name": "DIRECT", "type": "select"},
+            ],
+            "rules": [
+                {"type": "domain_suffix", "value": "evil.com,DIRECT", "target": "节点选择"},
+                {"type": "domain_suffix", "value": "ok.example.com", "target": "x,DIRECT"},
+                {"type": "domain", "value": "a.example.com", "target": "香港"},
+                {"type": "domain_keyword", "value": "a,b", "target": "香港"},
+                {"type": "domain_keyword", "value": "keyword", "target": "香港"},
+                {"type": "ip_cidr", "value": "999.0.0.0/8", "target": "DIRECT"},
+                {"type": "ip_cidr", "value": "10.0.0.0/8", "target": "DIRECT"},
+                {"type": "ip_cidr", "value": "2001:db8::/129", "target": "DIRECT"},
+                {"type": "category", "value": "cn", "target": "evil\n[Rule]"},
+            ],
+            "final": "bad,DIRECT",
+        });
+        let clash = builder_to_content("clash", &b).unwrap();
+        let doc: Value = serde_yaml::from_str(&clash).unwrap();
+        let rules: Vec<&str> = doc["rules"].as_array().unwrap()
+            .iter().filter_map(|r| r.as_str()).collect();
+        assert!(rules.contains(&"DOMAIN,a.example.com,香港"), "{rules:?}");
+        assert!(rules.contains(&"DOMAIN-KEYWORD,keyword,香港"), "{rules:?}");
+        assert!(rules.contains(&"IP-CIDR,10.0.0.0/8,DIRECT"), "{rules:?}");
+        assert!(rules.contains(&"GEOIP,CN,国内直连"), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains("evil")), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains("ok.example.com")), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains("999.")), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains("2001:db8")), "{rules:?}");
+        // Service-group member fell back to the category default.
+        let cn = doc["proxy-groups"].as_array().unwrap()
+            .iter().find(|g| g["name"] == "国内直连").unwrap();
+        assert_eq!(cn["proxies"][0], "DIRECT");
+        assert!(!clash.contains("evil"), "{clash}");
+
+        let surge = builder_to_content("surge", &b).unwrap();
+        assert!(!surge.contains("evil"), "{surge}");
+        assert!(!surge.contains("FINAL,DIRECT"), "{surge}");
+        assert_eq!(surge.matches("[Rule]").count(), 1, "{surge}");
+        assert!(surge.contains("香港 = url-test, include-all-proxies=1"), "{surge}");
+        assert!(!surge.contains("\nDIRECT ="), "{surge}");
+        assert!(!surge.contains("policy-regex-filter"), "{surge}");
+        assert!(!surge.contains("icon-url"), "{surge}");
+
+        // Invalid final with service groups off falls back to main.
+        let mut b2 = b.clone();
+        b2["serviceGroups"] = json!(false);
+        let surge = builder_to_content("surge", &b2).unwrap();
+        assert!(surge.contains("FINAL,节点选择"), "{surge}");
+        let clash = builder_to_content("clash", &b2).unwrap();
+        assert!(clash.contains("MATCH,节点选择"), "{clash}");
+    }
+
+    #[test]
+    fn reserved_node_names_are_suffixed() {
+        let nodes = vec![
+            pipe_node(1, "DIRECT", "HK", "direct", 0),
+            pipe_node(2, "direct", "HK", "direct", 0),
+            pipe_node(3, "节点选择", "HK", "direct", 0),
+            pipe_node(4, "🇭🇰 香港", "HK", "direct", 0),
+            pipe_node(5, "AI 服务", "HK", "direct", 0),
+            pipe_node(6, "REJECT", "HK", "direct", 0),
+            pipe_node(7, "普通节点", "HK", "direct", 0),
+        ];
+        let (clash, _) = render_subscription_body(&nodes, "clash", None, None, None);
+        let doc: Value = serde_yaml::from_str(&clash).unwrap();
+        let names: Vec<&str> = doc["proxies"].as_array().unwrap()
+            .iter().filter_map(|p| p["name"].as_str()).collect();
+        for reserved in ["DIRECT", "direct", "节点选择", "🇭🇰 香港", "AI 服务", "REJECT"] {
+            assert!(!names.contains(&reserved), "{names:?}");
+        }
+        assert!(names.contains(&"DIRECT #2"), "{names:?}");
+        assert!(names.contains(&"普通节点"), "{names:?}");
+        // Sing-box tags likewise (direct/block are its builtins).
+        let (sb, _) = render_subscription_body(&nodes, "singbox", None, None, None);
+        let doc: Value = serde_json::from_str(&sb).unwrap();
+        let tags: Vec<&str> = doc["outbounds"].as_array().unwrap()
+            .iter().filter_map(|o| o["tag"].as_str()).collect();
+        assert_eq!(tags.iter().filter(|t| **t == "direct").count(), 1, "{tags:?}");
+        assert!(tags.contains(&"direct #2"), "{tags:?}");
+    }
+
+    #[test]
+    fn text_format_names_rededuped_after_sanitize() {
+        // Collisions / reserved hits that only appear after Surge
+        // sanitizing strips ',' and '='.
+        let nodes = vec![
+            pipe_node(1, "A,B", "HK", "direct", 0),
+            pipe_node(2, "AB", "HK", "direct", 0),
+            pipe_node(3, "DIRECT,", "HK", "direct", 0),
+            pipe_node(4, "C=D", "HK", "direct", 0),
+            pipe_node(5, "CD", "HK", "direct", 0),
+        ];
+        for fmt in ["surge", "loon"] {
+            let (body, _) = render_subscription_body(&nodes, fmt, None, None, None);
+            assert!(body.contains("AB = ss"), "{fmt}: {body}");
+            assert!(body.contains("AB #2 = ss"), "{fmt}: {body}");
+            assert!(body.contains("DIRECT #2 = ss"), "{fmt}: {body}");
+            assert!(!body.contains("\nDIRECT = ss"), "{fmt}: {body}");
+            assert!(body.contains("CD #2 = ss"), "{fmt}: {body}");
+        }
+        let (qx, _) = render_subscription_body(&nodes, "qx", None, None, None);
+        assert!(qx.lines().any(|l| l.ends_with("tag=AB")), "{qx}");
+        assert!(qx.contains("tag=AB #2"), "{qx}");
+        assert!(qx.contains("tag=DIRECT #2"), "{qx}");
+        assert!(!qx.lines().any(|l| l.ends_with("tag=DIRECT")), "{qx}");
+    }
 }

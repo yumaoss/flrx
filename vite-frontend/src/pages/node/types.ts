@@ -124,33 +124,6 @@ export interface NodeForm {
 
 export type NodeTab = "local" | "remote";
 
-export interface RemoteUsageBinding {
-  bindingId: number;
-  tunnelId: number;
-  tunnelName: string;
-  chainType: number;
-  hopInx: number;
-  allocatedPort: number;
-  resourceKey: string;
-  remoteBindingId: string;
-  updatedTime: number;
-}
-
-export interface RemoteUsageNode {
-  nodeId: number;
-  nodeName: string;
-  remoteUrl: string;
-  shareId: number;
-  portRangeStart: number;
-  portRangeEnd: number;
-  maxBandwidth: number;
-  currentFlow: number;
-  usedPorts: number[];
-  bindings: RemoteUsageBinding[];
-  activeBindingNum: number;
-  syncError?: string;
-}
-
 export type NodeExpiryState =
   | "permanent"
   | "healthy"

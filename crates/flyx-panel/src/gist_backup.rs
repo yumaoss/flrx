@@ -23,8 +23,10 @@
 
 use crate::db::record_audit;
 use crate::middleware::AuthUser;
-use crate::routes::config::{backup_export, backup_import};
-use crate::routes::helpers::{bool_field, err_code, err_msg, i64_field, ok, str_field, ApiResult};
+use crate::routes::config::{backup_export, backup_export_for_encrypted_envelope, backup_import};
+use crate::routes::helpers::{
+    bool_field, encode_url_path_segment, err_code, err_msg, i64_field, ok, str_field, ApiResult,
+};
 use crate::state::AppState;
 use axum::{extract::State, response::IntoResponse, Extension, Json};
 use chrono::Utc;
@@ -184,10 +186,10 @@ fn status_value(state: &AppState, cfg: &StoredConfig) -> Value {
         .flatten()
         .map(|t| token_hint(&t))
         .unwrap_or_default();
-    let gist_url = if !cfg.gist_url.is_empty() {
+    let gist_url = if valid_gist_html_url(&cfg.gist_url) {
         cfg.gist_url.clone()
     } else if !cfg.gist_id.is_empty() {
-        format!("https://gist.github.com/{}", cfg.gist_id)
+        format!("https://gist.github.com/{}", encode_segment(&cfg.gist_id))
     } else {
         String::new()
     };
@@ -313,7 +315,34 @@ fn gist_owner_id(gist: &Value) -> Option<i64> {
 }
 
 fn encode_segment(segment: &str) -> String {
-    urlencoding::encode(segment).into_owned()
+    // Also encodes `.` so a stored/returned id like `..` cannot
+    // traverse out of /gists/ when spliced into the API path.
+    encode_url_path_segment(segment)
+}
+
+/// The html_url GitHub returns is stored and later rendered as a
+/// link; accept only a plain gist.github.com URL (no userinfo, no
+/// non-default port), never a look-alike prefix.
+fn valid_gist_html_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.host_str() == Some("gist.github.com")
+}
+
+/// `github_call` paths are internal constants plus encoded segments;
+/// refuse anything that could turn the fixed api.github.com prefix
+/// into a different origin or escape the API root.
+fn valid_github_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && !path.contains("://")
+        && !path.chars().any(|c| c.is_control() || c == ' ')
 }
 
 fn sanitize_error(message: &str, secret: &str) -> String {
@@ -378,6 +407,9 @@ async fn github_call(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, String> {
+    if !valid_github_path(path) {
+        return Err("GitHub API 路径无效".into());
+    }
     let url = format!("https://api.github.com{path}");
     let mut req = state
         .http
@@ -633,15 +665,18 @@ async fn upload_inner(
         (cfg, token, password)
     };
 
-    // Reuse the local full-backup export exactly (plaintext here;
-    // encryption below mirrors the export envelope metadata).
-    let response = backup_export(
-        State(state.clone()),
-        auth.clone(),
-        Json(json!({})),
-    )
-    .await
-    .into_response();
+    // With a backup password the payload is encrypted below, so it
+    // may carry real secrets; without one it is a plaintext Gist
+    // backup and secrets must stay masked.
+    let response = if password.is_some() {
+        backup_export_for_encrypted_envelope(State(state.clone()), auth.clone(), Json(json!({})))
+            .await
+            .into_response()
+    } else {
+        backup_export(State(state.clone()), auth.clone(), Json(json!({})))
+            .await
+            .into_response()
+    };
     if !response.status().is_success() {
         return Err("生成备份内容失败".into());
     }
@@ -790,9 +825,9 @@ async fn upload_inner(
     let gist_url = result
         .get("html_url")
         .and_then(|v| v.as_str())
-        .filter(|u| u.starts_with("https://gist.github.com/"))
+        .filter(|u| valid_gist_html_url(u))
         .map(|u| u.to_string())
-        .unwrap_or_else(|| format!("https://gist.github.com/{gist_id}"));
+        .unwrap_or_else(|| format!("https://gist.github.com/{}", encode_segment(&gist_id)));
 
     let now = Utc::now().timestamp_millis();
     if let Ok(conn) = state.db.get() {
@@ -1277,12 +1312,39 @@ mod tests {
         assert_eq!(gist_owner_id(&json!({"owner": {"id": 42}})), Some(42));
         assert_eq!(gist_owner_id(&json!({})), None);
         assert_eq!(encode_segment("a/b c"), "a%2Fb%20c");
+        assert_eq!(encode_segment(".."), "%2E%2E");
+        assert_eq!(encode_segment("../user"), "%2E%2E%2Fuser");
         assert!(!valid_raw_url(
             "https://user@gist.githubusercontent.com/x"
         ));
         assert!(!valid_raw_url(
+            "https://user:pass@gist.githubusercontent.com/x"
+        ));
+        assert!(!valid_raw_url(
             "https://gist.githubusercontent.com:8443/x"
         ));
+        assert!(!valid_raw_url(
+            "https://gist.githubusercontent.com:80/x"
+        ));
+        // Explicit default https port is the only port allowed.
+        assert!(valid_raw_url(
+            "https://gist.githubusercontent.com:443/x"
+        ));
+        assert!(valid_gist_html_url("https://gist.github.com/abc123"));
+        for bad in [
+            "https://gist.github.com@evil.example/abc",
+            "https://user@gist.github.com/abc",
+            "https://gist.github.com:8443/abc",
+            "http://gist.github.com/abc",
+            "javascript:alert(1)",
+        ] {
+            assert!(!valid_gist_html_url(bad), "{bad}");
+        }
+        assert!(valid_github_path("/gists/abc123"));
+        assert!(valid_github_path("/user"));
+        for bad in ["gists/abc", "//evil.example/x", "/gists\\..\\user", "https://evil.example/x", "/gists/a b"] {
+            assert!(!valid_github_path(bad), "{bad}");
+        }
     }
 
     #[test]

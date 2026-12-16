@@ -18,6 +18,8 @@
 //! and re-encrypted on the next save.
 
 use crate::db::record_audit;
+use crate::routes::forward::pick_connect_ip;
+use crate::routes::helpers::encode_url_path_segment;
 use crate::state::AppState;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -27,7 +29,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tracing::warn;
+use tracing::{info, warn};
 
 pub const DEFAULT_CHECK_INTERVAL_SEC: i64 = 30;
 pub const DEFAULT_FAIL_THRESHOLD: i64 = 2;
@@ -169,6 +171,80 @@ pub fn plan_record_ops(
     Ok(plan)
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Drift {
+    /// DNS already matches the desired active entry exactly.
+    InSync { record_id: String },
+    /// Own record missing/changed externally; repair via upsert.
+    Repair { reason: String },
+}
+
+/// Compare the live DNS records for `domain` against the desired
+/// active entry IP. This is the per-round reconciliation check: an
+/// active record deleted or edited outside the panel (content,
+/// family, marker comment, TTL, duplicates) is detected next round
+/// and repaired, instead of only being noticed at the next switch.
+/// Foreign records are an explicit error, never touched.
+pub fn assess_dns_drift(
+    records: &[Value],
+    domain: &str,
+    expected_ip: &str,
+    tunnel_id: i64,
+    known_record_id: &str,
+) -> Result<Drift, String> {
+    let expected: IpAddr = expected_ip
+        .parse()
+        .map_err(|_| format!("入口 IP 无效：{expected_ip}"))?;
+    let (want, other) = if expected.is_ipv4() {
+        ("A", "AAAA")
+    } else {
+        ("AAAA", "A")
+    };
+    let plan = plan_record_ops(records, want, other, tunnel_id, known_record_id)?;
+    let Some((record_id, _proxied)) = plan.patch else {
+        return Ok(Drift::Repair {
+            reason: "active DNS 记录缺失（可能被外部删除）".into(),
+        });
+    };
+    let mut reasons: Vec<String> = Vec::new();
+    if !plan.delete_ids.is_empty() {
+        reasons.push("存在多余的自有 DNS 记录（重复或异族）".into());
+    }
+    if let Some(rec) = records
+        .iter()
+        .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(record_id.as_str()))
+    {
+        let content = rec.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        match content.parse::<IpAddr>() {
+            Ok(actual) if actual == expected => {}
+            _ => reasons.push(format!(
+                "active DNS 记录内容漂移（现为 {content}，应为 {expected_ip}）"
+            )),
+        }
+        let name = rec.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if !name.trim_end_matches('.').eq_ignore_ascii_case(domain) {
+            reasons.push("active DNS 记录名称漂移".into());
+        }
+        let comment = rec.get("comment").and_then(|v| v.as_str()).unwrap_or("");
+        if comment != record_marker(tunnel_id) {
+            reasons.push("active DNS 记录归属标记漂移".into());
+        }
+        // Proxied records have CF-managed TTL (1 = auto); only
+        // DNS-only records are expected to carry our 60s TTL.
+        let proxied = rec.get("proxied").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !proxied && rec.get("ttl").and_then(|v| v.as_i64()).unwrap_or(0) != 60 {
+            reasons.push("active DNS 记录 TTL 漂移".into());
+        }
+    }
+    if reasons.is_empty() {
+        Ok(Drift::InSync { record_id })
+    } else {
+        Ok(Drift::Repair {
+            reason: reasons.join("；"),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub node_id: i64,
@@ -294,9 +370,12 @@ pub fn decrypt_token(state: &AppState, tunnel_id: i64, stored: &str) -> Option<S
         stored,
     ) {
         Ok(Some(plain)) => Some(plain),
-        // Legacy plaintext row (pre-encryption); accepted on read and
-        // re-encrypted by the startup migration / next save.
-        Ok(None) => Some(stored.to_string()),
+        // Plaintext rows are re-encrypted by the startup migration;
+        // anything still plaintext here is rejected, not accepted.
+        Ok(None) => {
+            warn!(tunnel_id, "failover token stored as plaintext; rejected, re-save the Cloudflare token");
+            None
+        }
         Err(e) => {
             warn!(tunnel_id, "failover token undecryptable: {e}");
             None
@@ -369,18 +448,29 @@ pub fn load_config(conn: &Connection, tunnel_id: i64) -> Option<FailoverConfig> 
 }
 
 /// Entry candidates: chain_type=1 hops in order, then the configured
-/// backup node if not already present. IP prefers connect_ip, then
-/// server_ip_v4, then server_ip.
+/// backup node if not already present. IP selection honors the
+/// tunnel ip_preference (explicit connect_ip wins).
 pub fn load_entries(
     conn: &Connection,
     tunnel_id: i64,
     backup_node_id: i64,
     online_ids: &[i64],
 ) -> Vec<Entry> {
+    let ip_preference: String = conn
+        .query_row(
+            "SELECT COALESCE(ip_preference, '') FROM tunnel WHERE id = ?1",
+            params![tunnel_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let mut entries: Vec<Entry> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT ct.node_id, COALESCE(NULLIF(n.name,''), '节点#' || ct.node_id),
-                COALESCE(NULLIF(ct.connect_ip,''), NULLIF(n.server_ip_v4,''), n.server_ip, '')
+                COALESCE(ct.connect_ip,''), COALESCE(n.server_ip,''),
+                COALESCE(n.server_ip_v4,''), COALESCE(n.server_ip_v6,'')
          FROM chain_tunnel ct LEFT JOIN node n ON n.id = ct.node_id
          WHERE ct.tunnel_id = ?1 AND ct.chain_type = '1'
          ORDER BY COALESCE(ct.inx,0) ASC, ct.id ASC",
@@ -389,7 +479,13 @@ pub fn load_entries(
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                pick_connect_ip(
+                    &ip_preference,
+                    &r.get::<_, String>(2)?,
+                    &r.get::<_, String>(3)?,
+                    &r.get::<_, String>(4)?,
+                    &r.get::<_, String>(5)?,
+                ),
             ))
         }) {
             for (node_id, name, ip) in rows.flatten() {
@@ -408,10 +504,22 @@ pub fn load_entries(
     if backup_node_id > 0 && !entries.iter().any(|e| e.node_id == backup_node_id) {
         if let Ok((name, ip)) = conn.query_row(
             "SELECT COALESCE(NULLIF(name,''), '节点#' || id),
-                    COALESCE(NULLIF(server_ip_v4,''), server_ip, '')
+                    COALESCE(server_ip,''), COALESCE(server_ip_v4,''),
+                    COALESCE(server_ip_v6,'')
              FROM node WHERE id = ?1",
             params![backup_node_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    pick_connect_ip(
+                        &ip_preference,
+                        "",
+                        &r.get::<_, String>(1)?,
+                        &r.get::<_, String>(2)?,
+                        &r.get::<_, String>(3)?,
+                    ),
+                ))
+            },
         ) {
             entries.push(Entry {
                 node_id: backup_node_id,
@@ -480,7 +588,14 @@ impl CfClient<'_> {
             .await
             .map_err(|_| "Cloudflare API 请求失败（网络错误）".to_string())?;
         let status = resp.status();
-        // Bounded body read: never buffer an unbounded CF response.
+        if resp
+            .content_length()
+            .is_some_and(|len| len > CF_MAX_RESPONSE_BYTES as u64)
+        {
+            return Err("Cloudflare API 响应过大，已中止".into());
+        }
+        // Bounded streaming body read (1 MiB cap): never buffer an
+        // unbounded CF response.
         let mut buf: Vec<u8> = Vec::new();
         loop {
             match resp.chunk().await {
@@ -521,7 +636,8 @@ impl CfClient<'_> {
         for i in 0..labels.len().saturating_sub(1) {
             let zone_name = labels[i..].join(".");
             let url = format!(
-                "https://api.cloudflare.com/client/v4/zones?name={zone_name}&status=active"
+                "https://api.cloudflare.com/client/v4/zones?name={}&status=active",
+                urlencoding::encode(&zone_name)
             );
             let value = self.call(reqwest::Method::GET, &url, None).await?;
             if let Some(zone) = value
@@ -541,6 +657,8 @@ impl CfClient<'_> {
 
     /// A configured zone id must actually cover the domain; a stale
     /// zone (domain edited, zone kept) must never receive writes.
+    /// The id is path-segment encoded regardless of validation, so a
+    /// stored/CF-supplied id containing `../` cannot traverse.
     async fn verify_zone(&self, zone_id: &str, domain: &str) -> Result<(), String> {
         if zone_id.is_empty()
             || !zone_id
@@ -549,7 +667,10 @@ impl CfClient<'_> {
         {
             return Err("Cloudflare Zone ID 无效".into());
         }
-        let url = format!("https://api.cloudflare.com/client/v4/zones/{zone_id}");
+        let url = format!(
+            "https://api.cloudflare.com/client/v4/zones/{}",
+            encode_url_path_segment(zone_id)
+        );
         let value = self.call(reqwest::Method::GET, &url, None).await?;
         let name = value
             .get("result")
@@ -565,10 +686,57 @@ impl CfClient<'_> {
         }
     }
 
+    fn records_base(zone_id: &str) -> String {
+        format!(
+            "https://api.cloudflare.com/client/v4/zones/{}/dns_records",
+            encode_url_path_segment(zone_id)
+        )
+    }
+
+    /// All A/AAAA/TXT... records for `domain`, paginated (a foreign
+    /// record hiding past page 1 must still abort a takeover).
+    async fn list_records(&self, zone_id: &str, domain: &str) -> Result<Vec<Value>, String> {
+        let base = Self::records_base(zone_id);
+        let mut records: Vec<Value> = Vec::new();
+        for page in 1..=10 {
+            let list = self
+                .call(
+                    reqwest::Method::GET,
+                    &format!(
+                        "{base}?name={}&per_page=100&page={page}",
+                        urlencoding::encode(domain)
+                    ),
+                    None,
+                )
+                .await?;
+            let batch = list
+                .get("result")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let total_pages = list
+                .get("result_info")
+                .and_then(|v| v.get("total_pages"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1);
+            records.extend(batch);
+            if page >= total_pages {
+                return Ok(records);
+            }
+            if page == 10 {
+                return Err("域名 DNS 记录过多（超过 1000 条），拒绝自动对账/切换".into());
+            }
+        }
+        Ok(records)
+    }
+
     /// Point `domain` at `ip` using only records we own (comment
     /// marker, or the previously stored record id for legacy rows).
     /// Foreign A/AAAA records abort the switch untouched; an own
     /// record's proxied flag is preserved, new records are DNS-only.
+    /// Deleting an own stale record failing aborts the whole upsert
+    /// with an explicit error (never swallowed: a stale family left
+    /// answering alongside the new one is worse than no switch).
     /// Returns the record id.
     async fn upsert_record(
         &self,
@@ -587,27 +755,19 @@ impl CfClient<'_> {
             ("AAAA", "A")
         };
         self.verify_zone(zone_id, domain).await?;
-        let base = format!(
-            "https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records"
-        );
-        let list = self
-            .call(
-                reqwest::Method::GET,
-                &format!("{base}?name={domain}&per_page=100"),
-                None,
-            )
-            .await?;
-        let records = list
-            .get("result")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let base = Self::records_base(zone_id);
+        let records = self.list_records(zone_id, domain).await?;
         let plan = plan_record_ops(&records, want, other, tunnel_id, known_record_id)?;
         for rid in &plan.delete_ids {
-            // Own stale records only; failure aborts rather than
-            // leaving a stale family answering alongside the new one.
-            self.call(reqwest::Method::DELETE, &format!("{base}/{rid}"), None)
-                .await?;
+            self.call(
+                reqwest::Method::DELETE,
+                &format!("{base}/{}", encode_url_path_segment(rid)),
+                None,
+            )
+            .await
+            .map_err(|e| {
+                format!("删除自有旧 DNS 记录失败，已中止切换/修复（未写入新记录）：{e}")
+            })?;
         }
         let marker = record_marker(tunnel_id);
         let (value, fallback_id) = match &plan.patch {
@@ -619,10 +779,11 @@ impl CfClient<'_> {
                 (
                     self.call(
                         reqwest::Method::PATCH,
-                        &format!("{base}/{rid}"),
+                        &format!("{base}/{}", encode_url_path_segment(rid)),
                         Some(body),
                     )
-                    .await?,
+                    .await
+                    .map_err(|e| format!("更新自有 DNS 记录失败：{e}"))?,
                     rid.clone(),
                 )
             }
@@ -632,7 +793,9 @@ impl CfClient<'_> {
                     "ttl": 60, "proxied": false, "comment": marker,
                 });
                 (
-                    self.call(reqwest::Method::POST, &base, Some(body)).await?,
+                    self.call(reqwest::Method::POST, &base, Some(body))
+                        .await
+                        .map_err(|e| format!("创建 DNS 记录失败：{e}"))?,
                     String::new(),
                 )
             }
@@ -644,20 +807,65 @@ impl CfClient<'_> {
             .unwrap_or(&fallback_id)
             .to_string())
     }
+
+    /// Per-round drift reconciliation for the desired active entry:
+    /// list live records, and repair (via the same guarded upsert)
+    /// when the active record was deleted/edited externally or does
+    /// not exist yet. Returns (zone_id, record_id, repair_reason);
+    /// `repair_reason` is None when already in sync. Foreign records
+    /// and CF failures are explicit errors for the status field.
+    async fn reconcile_record(
+        &self,
+        tunnel_id: i64,
+        zone_id: &str,
+        domain: &str,
+        expected_ip: &str,
+        known_record_id: &str,
+    ) -> Result<(String, String, Option<String>), String> {
+        let zone_id = if zone_id.is_empty() {
+            self.resolve_zone(domain).await?
+        } else {
+            zone_id.to_string()
+        };
+        let records = self.list_records(&zone_id, domain).await?;
+        match assess_dns_drift(&records, domain, expected_ip, tunnel_id, known_record_id)? {
+            Drift::InSync { record_id } => Ok((zone_id, record_id, None)),
+            Drift::Repair { reason } => {
+                let record_id = self
+                    .upsert_record(tunnel_id, &zone_id, domain, expected_ip, known_record_id)
+                    .await?;
+                Ok((zone_id, record_id, Some(reason)))
+            }
+        }
+    }
 }
 
 /// One evaluation round for every configured tunnel whose check
-/// interval has elapsed. Spawned from the 30s job tick.
+/// interval has elapsed. Spawned from the 10s job tick (single-
+/// flight); each tunnel's own check interval is respected inside.
 pub async fn evaluate_failovers(state: &AppState) {
     let tunnel_ids: Vec<i64> = {
-        let Ok(conn) = state.db.get() else { return };
-        let Ok(mut stmt) = conn.prepare("SELECT tunnel_id FROM tunnel_entry_failover") else {
-            return;
+        let conn = match state.db.get() {
+            Ok(conn) => conn,
+            Err(e) => {
+                warn!(%e, "failover round skipped: db pool unavailable");
+                return;
+            }
         };
-        let ids = stmt
-            .query_map([], |r| r.get::<_, i64>(0))
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default();
+        let mut stmt = match conn.prepare("SELECT tunnel_id FROM tunnel_entry_failover") {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                warn!(%e, "failover round skipped: cannot list configs");
+                return;
+            }
+        };
+        let ids: Vec<i64> = match stmt.query_map([], |r| r.get::<_, i64>(0)) {
+            Ok(rows) => rows.flatten().collect(),
+            Err(e) => {
+                warn!(%e, "failover round skipped: cannot list configs");
+                return;
+            }
+        };
         ids
     };
     for tunnel_id in tunnel_ids {
@@ -691,8 +899,9 @@ fn config_unchanged(state: &AppState, tunnel_id: i64, fingerprint: &str) -> bool
 }
 
 fn audit_failover(state: &AppState, action: &str, detail: String) {
-    if let Ok(conn) = state.db.get() {
-        record_audit(&conn, 0, "system", action, "", &detail);
+    match state.db.get() {
+        Ok(conn) => record_audit(&conn, 0, "system", action, "", &detail),
+        Err(e) => warn!(%e, action, "failover audit write failed: db pool unavailable"),
     }
 }
 
@@ -703,7 +912,13 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
     };
     let now = Utc::now().timestamp_millis();
     let (cfg, mut entries) = {
-        let Ok(conn) = state.db.get() else { return };
+        let conn = match state.db.get() {
+            Ok(conn) => conn,
+            Err(e) => {
+                warn!(tunnel_id, %e, "failover round skipped: db pool unavailable");
+                return;
+            }
+        };
         let Some(cfg) = load_config(&conn, tunnel_id) else {
             return;
         };
@@ -718,8 +933,13 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
              WHERE tunnel_id=?2 AND last_check_at=?3",
             params![now, tunnel_id, cfg.last_check_at],
         );
-        if claimed != Ok(1) {
-            return;
+        match claimed {
+            Ok(1) => {}
+            Ok(_) => return, // lost the CAS claim
+            Err(e) => {
+                warn!(tunnel_id, %e, "failover round claim write failed");
+                return;
+            }
         }
         let online = state.ws.online_node_ids().await;
         let entries = load_entries(&conn, tunnel_id, cfg.backup_node_id, &online);
@@ -829,12 +1049,96 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
                 );
             }
         }
-    } else if active_node_id == 0 {
-        active_node_id = next.active_node_id;
-        if let Some(e) = entries.iter().find(|e| e.node_id == active_node_id) {
-            if active_ip.is_empty() {
-                active_ip = e.ip.clone();
+    } else {
+        // No switch this round: reconcile live DNS against the
+        // desired active entry, so a record deleted/edited outside
+        // the panel (or never created) is detected and repaired
+        // now, not at the next failover. Repair is not a switch:
+        // it does not consume the cooldown or move last_switch_at.
+        let desired_id = if cfg.state.active_node_id == 0 {
+            next.active_node_id
+        } else {
+            cfg.state.active_node_id
+        };
+        let desired = entries.iter().find(|e| e.node_id == desired_id);
+        match desired {
+            None if entries.is_empty() => {
+                last_error =
+                    "入口列表为空，无法对账 DNS 记录（请检查隧道入口配置）".into();
             }
+            None => {
+                // Active node left the entry list: state is stale.
+                // Surface it and leave DNS untouched rather than
+                // guessing a new target.
+                last_error = format!(
+                    "当前 active 入口节点 #{desired_id} 已不在入口列表中，DNS 记录未自动变更，请检查隧道入口配置"
+                );
+            }
+            Some(target) => {
+                active_node_id = desired_id;
+                if !config_unchanged(state, tunnel_id, &fingerprint) {
+                    warn!(tunnel_id, "failover config changed mid-round; reconcile abandoned");
+                    return;
+                }
+                match decrypt_token(state, tunnel_id, &cfg.api_token_enc) {
+                    Some(token) => {
+                        let cf = CfClient {
+                            http: &state.http,
+                            token,
+                        };
+                        match cf
+                            .reconcile_record(
+                                tunnel_id,
+                                &cfg.zone_id,
+                                &cfg.domain,
+                                &target.ip,
+                                &cfg.record_id,
+                            )
+                            .await
+                        {
+                            Ok((zid, rid, repaired)) => {
+                                zone_id = zid;
+                                record_id = rid;
+                                active_ip = target.ip.clone();
+                                if let Some(reason) = repaired {
+                                    info!(
+                                        tunnel_id,
+                                        domain = %cfg.domain,
+                                        "failover DNS drift repaired: {reason}"
+                                    );
+                                    audit_failover(
+                                        state,
+                                        "tunnel.failover_drift_repaired",
+                                        format!(
+                                            "tunnel_id={tunnel_id} domain={} active_node_id={desired_id} reason={reason}",
+                                            cfg.domain
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                last_error = format!("DNS 记录对账失败：{e}");
+                                warn!(tunnel_id, "failover DNS reconcile failed: {last_error}");
+                            }
+                        }
+                    }
+                    None => {
+                        last_error = "Cloudflare API Token 缺失或无法解密（主密钥不一致时请在隧道设置中重新填写 Token）".into();
+                    }
+                }
+            }
+        }
+        // Audit a reconcile/state error once per distinct error,
+        // not every round while it persists.
+        if !last_error.is_empty() && last_error != cfg.last_error {
+            audit_failover(
+                state,
+                "tunnel.failover_failed",
+                format!(
+                    "tunnel_id={tunnel_id} domain={} error={last_error}",
+                    cfg.domain
+                ),
+            );
         }
     }
 
@@ -845,39 +1149,64 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
         warn!(tunnel_id, "failover config changed mid-round; write-back abandoned");
         return;
     }
-    if let Ok(conn) = state.db.get() {
-        let updated = conn.execute(
-            "UPDATE tunnel_entry_failover SET zone_id=?1, record_id=?2,
-                active_node_id=?3, active_ip=?4, fail_streak=?5,
-                recover_streak=?6, last_switch_at=?7,
-                last_error=?8, entries_json=?9
-             WHERE tunnel_id=?10 AND last_check_at=?11
-               AND domain=?12 AND api_token=?13 AND port=?14
-               AND COALESCE(backup_node_id,0)=?15
-               AND COALESCE(fail_threshold,2)=?16
-               AND COALESCE(recover_threshold,2)=?17",
-            params![
-                zone_id,
-                record_id,
-                active_node_id,
-                active_ip,
-                next.fail_streak,
-                next.recover_streak,
-                last_switch_at,
-                last_error,
-                entries_json,
-                tunnel_id,
-                now,
-                cfg.domain,
-                cfg.api_token_enc,
-                cfg.port,
-                cfg.backup_node_id,
-                cfg.fail_threshold,
-                cfg.recover_threshold
-            ],
-        );
-        if updated != Ok(1) {
+    let conn = match state.db.get() {
+        Ok(conn) => conn,
+        Err(e) => {
+            // State (incl. any DNS change above) could not be
+            // persisted; next round re-derives it via reconciliation,
+            // but the failure itself must be visible in logs.
+            warn!(tunnel_id, %e, "failover write-back failed: db pool unavailable; state not persisted");
+            return;
+        }
+    };
+    let updated = conn.execute(
+        "UPDATE tunnel_entry_failover SET zone_id=?1, record_id=?2,
+            active_node_id=?3, active_ip=?4, fail_streak=?5,
+            recover_streak=?6, last_switch_at=?7,
+            last_error=?8, entries_json=?9
+         WHERE tunnel_id=?10 AND last_check_at=?11
+           AND domain=?12 AND api_token=?13 AND port=?14
+           AND COALESCE(backup_node_id,0)=?15
+           AND COALESCE(fail_threshold,2)=?16
+           AND COALESCE(recover_threshold,2)=?17",
+        params![
+            zone_id,
+            record_id,
+            active_node_id,
+            active_ip,
+            next.fail_streak,
+            next.recover_streak,
+            last_switch_at,
+            last_error,
+            entries_json,
+            tunnel_id,
+            now,
+            cfg.domain,
+            cfg.api_token_enc,
+            cfg.port,
+            cfg.backup_node_id,
+            cfg.fail_threshold,
+            cfg.recover_threshold
+        ],
+    );
+    match updated {
+        Ok(1) => {}
+        Ok(_) => {
             warn!(tunnel_id, "failover write-back skipped (config changed)");
+        }
+        Err(e) => {
+            warn!(tunnel_id, %e, "failover write-back failed; state not persisted");
+            // Best effort: surface the persistence failure in the
+            // status field itself. If this also fails, the log above
+            // is the record and next round reconciles from live DNS.
+            let status = format!("状态写库失败：{e}");
+            if let Err(e2) = conn.execute(
+                "UPDATE tunnel_entry_failover SET last_error=?1
+                 WHERE tunnel_id=?2 AND last_check_at=?3",
+                params![status, tunnel_id, now],
+            ) {
+                warn!(tunnel_id, %e2, "failover error-status write also failed");
+            }
         }
     }
 }
@@ -1000,4 +1329,111 @@ mod tests {
         assert!(!out.contains('\n'));
         assert!(out.len() <= 200);
     }
+
+    fn full_rec(id: &str, rtype: &str, content: &str, comment: &str, ttl: i64) -> Value {
+        json!({
+            "id": id, "type": rtype, "name": "entry.example.com",
+            "content": content, "comment": comment, "ttl": ttl,
+            "proxied": false,
+        })
+    }
+
+    #[test]
+    fn drift_in_sync_and_stale_record_id() {
+        let marker = record_marker(7);
+        let records = vec![full_rec("r1", "A", "1.2.3.4", &marker, 60)];
+        assert_eq!(
+            assess_dns_drift(&records, "entry.example.com", "1.2.3.4", 7, "r1").unwrap(),
+            Drift::InSync { record_id: "r1".into() }
+        );
+        // Stored record id stale (record recreated externally with
+        // our marker): in sync, caller adopts the live id.
+        assert_eq!(
+            assess_dns_drift(&records, "entry.example.com", "1.2.3.4", 7, "stale").unwrap(),
+            Drift::InSync { record_id: "r1".into() }
+        );
+        // IPv6 formatting differences are not drift.
+        let records = vec![full_rec(
+            "r6",
+            "AAAA",
+            "2001:0db8:0000:0000:0000:0000:0000:0001",
+            &marker,
+            60,
+        )];
+        assert!(matches!(
+            assess_dns_drift(&records, "entry.example.com", "2001:db8::1", 7, "r6").unwrap(),
+            Drift::InSync { .. }
+        ));
+    }
+
+    #[test]
+    fn drift_detects_external_changes() {
+        let marker = record_marker(7);
+        // Deleted externally.
+        assert!(matches!(
+            assess_dns_drift(&[], "entry.example.com", "1.2.3.4", 7, "r1").unwrap(),
+            Drift::Repair { .. }
+        ));
+        // Content edited externally.
+        let records = vec![full_rec("r1", "A", "9.9.9.9", &marker, 60)];
+        match assess_dns_drift(&records, "entry.example.com", "1.2.3.4", 7, "r1").unwrap() {
+            Drift::Repair { reason } => assert!(reason.contains("内容漂移"), "{reason}"),
+            other => panic!("expected repair, got {other:?}"),
+        }
+        // Marker stripped (still ours via known id) / TTL changed.
+        let records = vec![full_rec("r1", "A", "1.2.3.4", "", 60)];
+        assert!(matches!(
+            assess_dns_drift(&records, "entry.example.com", "1.2.3.4", 7, "r1").unwrap(),
+            Drift::Repair { .. }
+        ));
+        let records = vec![full_rec("r1", "A", "1.2.3.4", &marker, 300)];
+        assert!(matches!(
+            assess_dns_drift(&records, "entry.example.com", "1.2.3.4", 7, "r1").unwrap(),
+            Drift::Repair { .. }
+        ));
+        // Duplicate own record + stale other-family record.
+        let records = vec![
+            full_rec("r1", "A", "1.2.3.4", &marker, 60),
+            full_rec("r2", "A", "1.2.3.4", &marker, 60),
+            full_rec("r3", "AAAA", "2001:db8::1", &marker, 60),
+        ];
+        assert!(matches!(
+            assess_dns_drift(&records, "entry.example.com", "1.2.3.4", 7, "r1").unwrap(),
+            Drift::Repair { .. }
+        ));
+        // Proxied record with CF-auto TTL is not drift.
+        let mut proxied_rec = full_rec("r1", "A", "1.2.3.4", &marker, 1);
+        proxied_rec["proxied"] = json!(true);
+        assert!(matches!(
+            assess_dns_drift(&[proxied_rec], "entry.example.com", "1.2.3.4", 7, "r1").unwrap(),
+            Drift::InSync { .. }
+        ));
+        // Node IP changed: DNS still points at the old active IP.
+        let records = vec![full_rec("r1", "A", "1.2.3.4", &marker, 60)];
+        assert!(matches!(
+            assess_dns_drift(&records, "entry.example.com", "1.2.3.99", 7, "r1").unwrap(),
+            Drift::Repair { .. }
+        ));
+    }
+
+    #[test]
+    fn drift_foreign_record_is_explicit_error() {
+        let records = vec![full_rec("x", "A", "1.2.3.4", "", 60)];
+        assert!(assess_dns_drift(&records, "entry.example.com", "1.2.3.4", 7, "").is_err());
+        assert!(assess_dns_drift(&[], "entry.example.com", "not-an-ip", 7, "").is_err());
+    }
+
+    #[test]
+    fn cf_ids_and_query_params_are_encoded() {
+        // rid / zone_id path segments: traversal and delimiters are
+        // percent-encoded, never raw.
+        let enc = encode_url_path_segment("../zones/abc?x=1#y");
+        assert!(!enc.contains('/'), "{enc}");
+        assert!(!enc.contains('?'), "{enc}");
+        assert!(!enc.contains('#'), "{enc}");
+        assert!(enc.contains("%2F"), "{enc}");
+        // name= query values cannot inject extra parameters.
+        assert_eq!(urlencoding::encode("a.example.com&status=disabled"), "a.example.com%26status%3Ddisabled");
+    }
+
 }

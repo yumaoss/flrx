@@ -1,9 +1,12 @@
 use crate::state::{ActiveIdGuard, AppState};
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
-use flyx_common::nft::{parse_single_target, plan_hashes, COUNTER_DIR_FROM_TARGET, COUNTER_DIR_TO_TARGET};
+use flyx_common::nft::{
+    parse_multi_target, plan_hashes, COUNTER_DIR_FROM_TARGET, COUNTER_DIR_TO_TARGET,
+};
 use flyx_common::protocol::{
-    NftBlockRequest, NftForwardCollectResponse, NftForwardPlan, NftForwardRule,
+    normalized_strategy, NftBlockRequest, NftForwardCollectResponse, NftForwardPlan,
+    NftForwardRule, NftTarget,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -125,10 +128,23 @@ fn generation_accepted(node_id: i64, generation: &str) -> bool {
 }
 
 pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForwardPlan> {
+    // Node-level egress / listen restrictions travel with the plan so
+    // the agent renders SNAT + destination-address matches.
+    let (egress, tcp_listen_addr, udp_listen_addr): (String, String, String) = conn
+        .query_row(
+            "SELECT COALESCE(interface_name, ''), COALESCE(tcp_listen_addr, ''), COALESCE(udp_listen_addr, '')
+             FROM node WHERE id = ?1",
+            params![node_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+
     let mut stmt = conn.prepare(
         "SELECT f.id, fp.port, COALESCE(fp.in_ip, ''),
                 CASE WHEN COALESCE(fp.target_addr, '') != '' THEN fp.target_addr ELSE f.remote_addr END,
-                f.status, COALESCE(fp.target_addr, ''), COALESCE(u.role_id, 1)
+                f.status, COALESCE(fp.target_addr, ''), COALESCE(u.role_id, 1),
+                COALESCE(f.strategy, 'fifo')
          FROM forward f
          JOIN forward_port fp ON fp.forward_id = f.id
          JOIN tunnel t ON t.id = f.tunnel_id
@@ -146,17 +162,31 @@ pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForward
             r.get::<_, i32>(4)?,
             r.get::<_, String>(5)?,
             r.get::<_, i32>(6)?,
+            r.get::<_, String>(7)?,
         ))
     })?;
 
     let mut rules = Vec::new();
     for row in rows {
-        let (forward_id, port, in_ip, remote_addr, status, raw_target_addr, role_id) = row?;
+        let (forward_id, port, in_ip, remote_addr, status, raw_target_addr, role_id, strategy) =
+            row?;
         if port <= 0 || port > 65535 {
             continue;
         }
-        let Ok((target_host, target_port)) = parse_single_target(&remote_addr) else {
+        // Chain hops (target_addr set) are single-target by
+        // construction; only the final hop carries the forward's
+        // possibly multi-target remote_addr + strategy.
+        let Ok(parsed) = parse_multi_target(&remote_addr) else {
             continue;
+        };
+        let (target_host, target_port) = parsed[0].clone();
+        let targets = if parsed.len() > 1 {
+            parsed
+                .into_iter()
+                .map(|(host, port)| NftTarget { host, port })
+                .collect()
+        } else {
+            Vec::new()
         };
         rules.push(NftForwardRule {
             forward_id,
@@ -164,6 +194,8 @@ pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForward
             bind_ip: in_ip.trim().to_string(),
             target_host,
             target_port,
+            targets,
+            strategy: normalized_strategy(&strategy).to_string(),
             protocols: vec!["tcp".to_string(), "udp".to_string()],
             paused: status != 1,
             allow_private_target: role_id == 0 || !raw_target_addr.trim().is_empty(),
@@ -174,6 +206,9 @@ pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForward
         generation: format!("g{}", Utc::now().timestamp_millis()),
         node_id,
         rules,
+        egress: egress.trim().to_string(),
+        tcp_listen_addr: tcp_listen_addr.trim().to_string(),
+        udp_listen_addr: udp_listen_addr.trim().to_string(),
     })
 }
 

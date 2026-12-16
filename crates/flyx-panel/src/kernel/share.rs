@@ -80,11 +80,20 @@ pub fn effective_client_password(node: &ShareNode, pwd_override: Option<&str>) -
                 .get("method")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if !ss_subscription_users_enabled(&node.settings, method) {
+                // Switch off: one shared inbound password for everyone;
+                // revocation rotates it (see render::reconcile).
+                return inbound_pwd.to_string();
+            }
             match (crate::kernel::ss2022_key_len(method), client_pwd) {
                 (Some(key_len), Some(cp)) => format!(
                     "{inbound_pwd}:{}",
                     derive_ss2022_user_psk(node.id, cp, key_len)
                 ),
+                // Legacy AEAD methods on Xray carry per-user passwords
+                // in the inbound client list, so the subscription
+                // password itself is the client credential.
+                (None, Some(cp)) => cp.to_string(),
                 _ => inbound_pwd.to_string(),
             }
         }
@@ -92,6 +101,181 @@ pub fn effective_client_password(node: &ShareNode, pwd_override: Option<&str>) -
     }
 }
 
+
+/// Whether this Shadowsocks inbound renders per-subscription users.
+///
+/// The `ssSubscriptionUsers` switch is explicit when present. When it
+/// is absent (inbounds created before the switch existed, imported
+/// nodes) the historical behaviour is kept: SS-2022 multi-user on,
+/// legacy methods shared-password. The frontend now always sends the
+/// boolean for Xray Shadowsocks, and defaults the form from the same
+/// rule, so editing a legacy inbound does not silently flip it.
+pub fn ss_subscription_users_enabled(settings: &Value, method: &str) -> bool {
+    match settings.get("ssSubscriptionUsers") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(v)) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => crate::kernel::ss2022_key_len(method).is_some(),
+    }
+}
+
+/// Parse a Hysteria2 port-hopping range ("20000-30000" / "20000:30000").
+/// Bounds mirror the agent's nft validation: start >= 1024 (never the
+/// reserved range), end <= 65535, span <= 16384 ports.
+pub fn parse_port_hopping(raw: &str) -> Result<Option<(u16, u16)>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = raw.split(['-', ':']);
+    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!(
+            "端口跳跃格式应为 起始-结束（例如 20000-30000），当前: {raw}"
+        ));
+    };
+    let parse = |v: &str| -> Result<u32, String> {
+        v.trim()
+            .parse::<u32>()
+            .map_err(|_| format!("端口跳跃格式应为 起始-结束（例如 20000-30000），当前: {raw}"))
+    };
+    let (from, to) = (parse(a)?, parse(b)?);
+    if from < 1024 || to > 65535 || from >= to {
+        return Err(format!(
+            "端口跳跃范围非法: {raw}（需 1024 <= 起始 < 结束 <= 65535）"
+        ));
+    }
+    if to - from > 16_384 {
+        return Err(format!(
+            "端口跳跃范围 {raw} 过宽（上限 16384 个端口）"
+        ));
+    }
+    Ok(Some((from as u16, to as u16)))
+}
+
+/// Resolve the address clients should dial for an inbound, honouring
+/// `shareAddressMode`:
+/// - `custom`: the admin-entered share host;
+/// - `ipv4` / `ipv6`: the node's address of that family (falling back
+///   to `server_ip` when it already is that family);
+/// - `auto` (default): share host, then the node's main address.
+/// Returns `(address, fell_back)`: when the requested family/custom
+/// host is missing the auto address is used and `fell_back` is true
+/// so callers can label it instead of silently serving another
+/// address than the admin selected.
+pub fn resolve_share_address(
+    mode: &str,
+    share_host: &str,
+    server_ip: &str,
+    server_ip_v4: &str,
+    server_ip_v6: &str,
+) -> (String, bool) {
+    let clean = |v: &str| v.trim().trim_matches(['[', ']']).to_string();
+    let (share_host, server_ip, v4, v6) = (
+        clean(share_host),
+        clean(server_ip),
+        clean(server_ip_v4),
+        clean(server_ip_v6),
+    );
+    let auto = [share_host.clone(), server_ip.clone(), v4.clone(), v6.clone()]
+        .into_iter()
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    let is_v4 = |v: &str| v.parse::<std::net::Ipv4Addr>().is_ok();
+    let is_v6 = |v: &str| v.parse::<std::net::Ipv6Addr>().is_ok();
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "custom" => {
+            if share_host.is_empty() {
+                (auto, true)
+            } else {
+                (share_host, false)
+            }
+        }
+        "ipv4" => {
+            if !v4.is_empty() {
+                (v4, false)
+            } else if is_v4(&server_ip) {
+                (server_ip, false)
+            } else {
+                (auto, true)
+            }
+        }
+        "ipv6" => {
+            if !v6.is_empty() {
+                (v6, false)
+            } else if is_v6(&server_ip) {
+                (server_ip, false)
+            } else {
+                (auto, true)
+            }
+        }
+        _ => (auto, false),
+    }
+}
+
+/// Port-hopping range configured on a native inbound's settings
+/// (`portHopping`), validated. Imported nodes use `ports`/`mport`
+/// client fields instead and are not re-validated here.
+pub fn settings_port_hopping(settings: &Value) -> Result<Option<(u16, u16)>, String> {
+    match settings.get("portHopping") {
+        Some(Value::String(v)) => parse_port_hopping(v),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err("端口跳跃必须是起始-结束字符串".into()),
+    }
+}
+
+/// Snell v6 traffic-shaping mode from settings, when set and valid.
+/// Only meaningful with snellVersion 6; callers gate on the version.
+pub fn snell_mode(settings: &Value) -> Option<&'static str> {
+    match settings
+        .get("snellMode")
+        .or_else(|| settings.get("mode"))
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("default") => Some("default"),
+        Some("unshaped") => Some("unshaped"),
+        Some("unsafe-raw") => Some("unsafe-raw"),
+        _ => None,
+    }
+}
+
+/// Mieru client multiplexing level (client-side only; mita has no
+/// such server setting), validated against the known enum.
+pub fn mieru_multiplexing(settings: &Value) -> Option<&'static str> {
+    match settings
+        .get("mieruMultiplexing")
+        .or_else(|| settings.get("multiplexing"))
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("MULTIPLEXING_OFF") => Some("MULTIPLEXING_OFF"),
+        Some("MULTIPLEXING_LOW") => Some("MULTIPLEXING_LOW"),
+        Some("MULTIPLEXING_MIDDLE") => Some("MULTIPLEXING_MIDDLE"),
+        Some("MULTIPLEXING_HIGH") => Some("MULTIPLEXING_HIGH"),
+        _ => None,
+    }
+}
+
+/// Mieru client handshake mode (client-side only), validated.
+pub fn mieru_handshake_mode(settings: &Value) -> Option<&'static str> {
+    match settings
+        .get("mieruHandshakeMode")
+        .or_else(|| settings.get("handshakeMode"))
+        .or_else(|| settings.get("handshake-mode"))
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("HANDSHAKE_STANDARD") => Some("HANDSHAKE_STANDARD"),
+        Some("HANDSHAKE_NO_WAIT") => Some("HANDSHAKE_NO_WAIT"),
+        _ => None,
+    }
+}
 
 // ---------- shared field accessors ----------
 //
@@ -256,8 +440,12 @@ pub(crate) fn node_username(node: &ShareNode, username_override: Option<&str>) -
 /// Port-hopping range ("20000-30000" / "20000,30000-31000"), from
 /// whichever alias the importer stored.
 pub(crate) fn node_ports(node: &ShareNode) -> String {
-    if let Some(s) = value_str(&node.settings, &["ports", "mport", "portRange", "port-range"]) {
-        return s.to_string();
+    if let Some(s) = value_str(
+        &node.settings,
+        &["ports", "mport", "portRange", "port-range", "portHopping"],
+    ) {
+        // Clients expect "20000-30000"; the form also accepts a colon.
+        return s.trim().replace(':', "-");
     }
     match node.settings.get("ports") {
         Some(Value::Array(items)) => items
@@ -419,7 +607,13 @@ pub fn build_share_uri(
             let mut obj = json!({
                 "v": "2",
                 "ps": node.name,
-                "add": strip_crlf(&node.server),
+                // JSON value, not URI authority: keep the bare host
+                // (no IPv6 brackets), control chars stripped.
+                "add": strip_crlf(&node.server)
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| strip_crlf(&node.server)),
                 "port": port.to_string(),
                 "id": uuid,
                 "aid": node_alter_id(node).to_string(),
@@ -541,6 +735,13 @@ pub fn build_share_uri(
         "snell" => {
             let ver = value_i64(&node.settings, &["snellVersion", "version"]).unwrap_or(5);
             let mut params = vec![format!("version={ver}")];
+            if ver == 6 {
+                if let Some(mode) = snell_mode(&node.settings) {
+                    if mode != "default" {
+                        push_param(&mut params, "mode", mode);
+                    }
+                }
+            }
             let (obfs_ty, _) = node_obfs(node);
             push_param(&mut params, "obfs", &obfs_ty);
             push_param(
@@ -569,6 +770,23 @@ pub fn build_share_uri(
             let mut params = Vec::new();
             if sec_type == "tls" || node.protocol == "naive" {
                 push_tls_params(&mut params, node, "tls");
+            }
+            if node.protocol == "mieru" {
+                // Client-side mieru knobs ride the link so official /
+                // mihomo clients pick them up; defaults are omitted.
+                if let Some(mux) = mieru_multiplexing(&node.settings) {
+                    if mux != "MULTIPLEXING_LOW" {
+                        push_param(&mut params, "multiplexing", mux);
+                    }
+                }
+                if let Some(hs) = mieru_handshake_mode(&node.settings) {
+                    if hs != "HANDSHAKE_STANDARD" {
+                        push_param(&mut params, "handshake-mode", hs);
+                    }
+                }
+                if let Some(mtu) = value_i64(&node.settings, &["mtu"]).filter(|v| *v > 0) {
+                    push_param(&mut params, "mtu", &mtu.to_string());
+                }
             }
             let q = if params.is_empty() {
                 String::new()
@@ -1128,6 +1346,7 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 "obfsHost",
                 qget(&qmap, &["obfs-host", "obfsHost", "host"]),
             );
+            insert_str(&mut settings, "snellMode", qget(&qmap, &["mode", "snellMode"]));
             let mut transport = serde_json::Map::new();
             transport.insert("type".into(), json!("tcp"));
             let mut security = serde_json::Map::new();
@@ -1163,6 +1382,21 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 qget(&qmap, &["username", "user"]).or(Some(username.as_str())),
             );
             settings.insert("password".into(), json!(password));
+            if protocol == "mieru" {
+                insert_str(
+                    &mut settings,
+                    "mieruMultiplexing",
+                    qget(&qmap, &["multiplexing", "mieruMultiplexing"]),
+                );
+                insert_str(
+                    &mut settings,
+                    "mieruHandshakeMode",
+                    qget(&qmap, &["handshake-mode", "handshakeMode", "mieruHandshakeMode"]),
+                );
+                if let Some(mtu) = qget(&qmap, &["mtu"]).and_then(|v| v.parse::<i64>().ok()) {
+                    settings.insert("mtu".into(), json!(mtu));
+                }
+            }
             let default_sec = if matches!(scheme.as_str(), "https" | "naive" | "naive+https") {
                 "tls"
             } else {
@@ -1261,9 +1495,25 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         if let Some(v) = value_i64(p, &["version", "snellVersion"]) {
             settings.insert("snellVersion".into(), json!(v));
         }
+        insert_str(&mut settings, "snellMode", value_str(p, &["mode", "snellMode"]));
         if let Some(opts) = p.get("obfs-opts") {
             insert_str(&mut settings, "obfs", value_str(opts, &["mode", "obfs"]));
             insert_str(&mut settings, "obfsHost", value_str(opts, &["host"]));
+        }
+    }
+    if protocol == "mieru" {
+        insert_str(
+            &mut settings,
+            "mieruMultiplexing",
+            value_str(p, &["multiplexing", "mieruMultiplexing"]),
+        );
+        insert_str(
+            &mut settings,
+            "mieruHandshakeMode",
+            value_str(p, &["handshake-mode", "handshakeMode", "mieruHandshakeMode"]),
+        );
+        if let Some(mtu) = value_i64(p, &["mtu"]) {
+            settings.insert("mtu".into(), json!(mtu));
         }
     }
     if let Some(v) = value_bool(p, &["udp"]) {
@@ -1615,14 +1865,80 @@ fn strip_crlf(s: &str) -> String {
         .to_string()
 }
 
+/// Host for the authority part of a share URI. The stored server is
+/// operator/importer-controlled, so it must never be spliced in raw:
+/// an `@`, `/`, `?`, `#`, space or stray `:` would let it rewrite the
+/// authority (point the link at a different host) or break the line.
+/// - IP literals: IPv6 bracketed (zone id percent-encoded), IPv4 plain.
+/// - Plain ASCII hostnames pass through unchanged.
+/// - IDN names are punycoded via the URL parser's IDNA handling.
+/// - Anything else is percent-encoded byte-wise, so delimiters lose
+///   their syntactic meaning instead of injecting structure.
 fn format_host(host: &str) -> String {
     let clean = strip_crlf(host);
-    let t = clean.trim_start_matches('[').trim_end_matches(']');
-    if t.contains(':') {
-        format!("[{t}]")
-    } else {
-        t.to_string()
+    let t = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean.as_str())
+        .trim();
+    if t.is_empty() {
+        return String::new();
     }
+    // IPv6, optionally with a zone id (`fe80::1%eth0` -> `%25eth0`).
+    let (addr_part, zone) = match t.split_once('%') {
+        Some((a, z)) if a.contains(':') => (a, Some(z)),
+        _ => (t, None),
+    };
+    if let Ok(ip) = addr_part.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V6(v6) => match zone {
+                Some(z) if !z.is_empty() => {
+                    format!("[{v6}%25{}]", urlencoding::encode(z))
+                }
+                _ => format!("[{v6}]"),
+            },
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+        };
+    }
+    let is_hostname = !t.starts_with('.')
+        && !t.contains("..")
+        && t.trim_end_matches('.').split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    if is_hostname {
+        return t.to_string();
+    }
+    // IDN: only hand the URL parser a bare name (no delimiters it
+    // could reinterpret); it returns the punycode form.
+    if !t.chars().any(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !"-._".contains(c))
+        && t.chars().any(|c| !c.is_ascii())
+    {
+        if let Ok(url) = Url::parse(&format!("http://{t}/")) {
+            if let Some(h) = url.host_str() {
+                if !h.is_empty() {
+                    return h.to_string();
+                }
+            }
+        }
+    }
+    // Fallback: percent-encode everything outside the reg-name-safe
+    // set. In particular `@ / ? # : [ ]` and whitespace/control are
+    // encoded, never structural.
+    let mut out = String::with_capacity(t.len());
+    for b in t.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1855,5 +2171,138 @@ proxies:
         assert_eq!(items[1].settings["ports"], "20000-30000");
         assert_eq!(items[1].settings["obfsPassword"], "obfspw");
         assert_eq!(items[2].settings["username"], "alice");
+    }
+
+    #[test]
+    fn share_uri_host_encoding() {
+        // IPv6 bracketed, with or without stored brackets; zone encoded.
+        assert_eq!(format_host("::1"), "[::1]");
+        assert_eq!(format_host("[2001:db8::1]"), "[2001:db8::1]");
+        assert_eq!(format_host("fe80::1%eth0"), "[fe80::1%25eth0]");
+        assert_eq!(format_host("1.2.3.4"), "1.2.3.4");
+        assert_eq!(format_host("cdn.example.com"), "cdn.example.com");
+        // IDN punycoded.
+        assert_eq!(format_host("münchen.de"), "xn--mnchen-3ya.de");
+        // Authority delimiters lose their meaning.
+        assert_eq!(format_host("evil.com@attacker.com"), "evil.com%40attacker.com");
+        assert_eq!(format_host("a b.com"), "a%20b.com");
+        assert_eq!(format_host("a/b?c#d"), "a%2Fb%3Fc%23d");
+        assert_eq!(format_host("example.com:evil"), "example.com%3Aevil");
+        assert_eq!(format_host("x\r\ny.com"), "xy.com");
+        // Every protocol URI goes through format_host: a hostile
+        // server cannot move the authority in any of them.
+        for proto in [
+            "vless", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls",
+            "snell", "socks", "http", "mieru", "naive", "unknownproto",
+        ] {
+            let n = ShareNode {
+                id: 1,
+                name: "n".into(),
+                protocol: proto.into(),
+                server: "evil.com@attacker.com".into(),
+                port: 443,
+                settings: json!({"uuid": "u", "password": "p", "username": "user"}),
+                transport: json!({"type": "tcp"}),
+                security: json!({"type": "tls"}),
+                extra: json!({}),
+                region: String::new(),
+                tags: String::new(),
+                remark: String::new(),
+            };
+            let uri = build_share_uri(&n, None, None, None);
+            assert!(
+                uri.contains("@evil.com%40attacker.com:443")
+                    || uri.contains("://evil.com%40attacker.com:443"),
+                "{proto}: {uri}"
+            );
+            assert!(!uri.contains("@attacker.com"), "{proto}: {uri}");
+        }
+        // IPv6 server in a real URI.
+        let mut n = parse_import_text("trojan://pw@[2001:db8::2]:443#v6")
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(build_share_uri(&n, None, None, None).contains("@[2001:db8::2]:443"));
+        n.server = "::1".into();
+        assert!(build_share_uri(&n, None, None, None).contains("@[::1]:443"));
+    }
+
+    #[test]
+    fn port_hopping_parse_and_node_ports() {
+        assert_eq!(parse_port_hopping("").unwrap(), None);
+        assert_eq!(parse_port_hopping("20000-30000").unwrap(), Some((20000, 30000)));
+        assert_eq!(parse_port_hopping("20000:30000").unwrap(), Some((20000, 30000)));
+        assert!(parse_port_hopping("80-30000").is_err());
+        assert!(parse_port_hopping("30000-20000").is_err());
+        assert!(parse_port_hopping("20000-60000").is_err()); // span cap
+        assert!(parse_port_hopping("abc").is_err());
+        assert!(parse_port_hopping("20000-30000-40000").is_err());
+        // Native inbound settings feed share links / mihomo ports.
+        let mut n = parse_import_text("hysteria2://pw@1.2.3.4:443?sni=cdn.example.com#hy")
+            .into_iter()
+            .next()
+            .unwrap();
+        n.settings["portHopping"] = json!("20000:30000");
+        assert_eq!(node_ports(&n), "20000-30000");
+        let uri = build_share_uri(&n, None, Some("subpw"), None);
+        assert!(uri.contains("mport=20000-30000"), "{uri}");
+    }
+
+    #[test]
+    fn share_address_mode_resolution() {
+        let (addr, fb) = resolve_share_address("ipv6", "", "node.example.com", "203.0.113.1", "2001:db8::1");
+        assert_eq!((addr.as_str(), fb), ("2001:db8::1", false));
+        let (addr, fb) = resolve_share_address("ipv4", "", "node.example.com", "203.0.113.1", "2001:db8::1");
+        assert_eq!((addr.as_str(), fb), ("203.0.113.1", false));
+        // Missing family falls back and says so.
+        let (addr, fb) = resolve_share_address("ipv6", "", "203.0.113.1", "203.0.113.1", "");
+        assert_eq!((addr.as_str(), fb), ("203.0.113.1", true));
+        // server_ip already of the requested family counts.
+        let (addr, fb) = resolve_share_address("ipv6", "", "2001:db8::9", "", "");
+        assert_eq!((addr.as_str(), fb), ("2001:db8::9", false));
+        let (addr, fb) = resolve_share_address("custom", "share.example.com", "1.2.3.4", "", "");
+        assert_eq!((addr.as_str(), fb), ("share.example.com", false));
+        let (addr, fb) = resolve_share_address("custom", "", "1.2.3.4", "", "");
+        assert_eq!((addr.as_str(), fb), ("1.2.3.4", true));
+        let (addr, fb) = resolve_share_address("auto", "", "node.example.com", "203.0.113.1", "");
+        assert_eq!((addr.as_str(), fb), ("node.example.com", false));
+    }
+
+    #[test]
+    fn ss_subscription_users_switch_controls_password() {
+        let mk = |settings: Value| ShareNode {
+            id: 7,
+            name: "ss".into(),
+            protocol: "shadowsocks".into(),
+            server: "1.2.3.4".into(),
+            port: 443,
+            settings,
+            transport: json!({ "type": "tcp" }),
+            security: json!({ "type": "none" }),
+            extra: json!({}),
+            region: String::new(),
+            tags: String::new(),
+            remark: String::new(),
+        };
+        // Legacy method, switch on: subscription password is the credential.
+        let n = mk(json!({ "method": "aes-256-gcm", "password": "shared", "ssSubscriptionUsers": true }));
+        assert_eq!(effective_client_password(&n, Some("subpw")), "subpw");
+        // Switch off: shared password for everyone.
+        let n = mk(json!({ "method": "aes-256-gcm", "password": "shared", "ssSubscriptionUsers": false }));
+        assert_eq!(effective_client_password(&n, Some("subpw")), "shared");
+        // Absent flag keeps historical behaviour: legacy shared...
+        let n = mk(json!({ "method": "aes-256-gcm", "password": "shared" }));
+        assert_eq!(effective_client_password(&n, Some("subpw")), "shared");
+        // ...2022 multi-user server:user form...
+        let server_psk = crate::kernel::generate_ss2022_password("2022-blake3-aes-128-gcm");
+        let n = mk(json!({ "method": "2022-blake3-aes-128-gcm", "password": server_psk }));
+        let eff = effective_client_password(&n, Some("subpw"));
+        assert!(eff.starts_with(&format!("{server_psk}:")), "{eff}");
+        // ...unless explicitly switched off.
+        let n = mk(json!({
+            "method": "2022-blake3-aes-128-gcm", "password": server_psk,
+            "ssSubscriptionUsers": false
+        }));
+        assert_eq!(effective_client_password(&n, Some("subpw")), server_psk);
     }
 }

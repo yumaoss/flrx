@@ -1,8 +1,12 @@
 use crate::kernel::{capabilities_json, generate_ss2022_password};
 use crate::kernel::render::{
-    admin_client_credential, ensure_inbound_credentials, sync_node_kernel, sync_node_port_mux,
+    admin_client_credential, ensure_inbound_credentials, normalize_extra, sync_node_kernel,
+    sync_node_port_mux, validate_advanced_extra, validate_inbound_settings,
 };
-use crate::kernel::share::{build_share_uri, parse_import_text, ShareNode};
+use crate::kernel::share::{
+    build_share_uri, parse_import_text, resolve_share_address, ShareNode,
+};
+use crate::kernel::subscription::render_surge_proxy_line;
 use crate::middleware::AuthUser;
 use crate::nft_sync::sync_node_nft_forwards;
 use crate::routes::forward::{allocate_port, load_tunnel_hops, rebuild_forward_ports};
@@ -16,8 +20,9 @@ use crate::state::AppState;
 use std::collections::HashMap;
 use axum::{extract::{Extension, State}, Json};
 
-type InboundUpdateRow = (i64, i64, String, String, String, i64, String, i32, String, i64);
-type InboundShareRow = (String, String, String, i64, String, String, String, String, String);
+type InboundUpdateRow = (
+    i64, i64, String, String, String, i64, String, i32, String, i64, String, String, String,
+);
 type PortMuxDetailRow = (i32, String, i64, String, String, i32, String, String, String, String, i64);
 type PortMuxListRow = (i64, i32, String, i64, String, String, i32, String, String, String, String, i64);
 use chrono::Utc;
@@ -467,7 +472,8 @@ pub async fn inbound_list(State(state): State<AppState>) -> ApiResult {
                     ib.source_id, COALESCE(rs.name, ''), ib.outbound_id, ib.split_rules, ib.default_block,
                     ib.rate_up_mbps, ib.rate_down_mbps, ib.outbound_ip_strategy, ib.tags,
                     (SELECT COUNT(*) FROM node_inbound_relay r WHERE r.inbound_id = ib.id),
-                    pr.ok, pr.skipped, pr.latency_ms, pr.loss_pct, pr.error, pr.checked_at
+                    pr.ok, pr.skipped, pr.latency_ms, pr.loss_pct, pr.error, pr.checked_at,
+                    COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, '')
              FROM node_inbound ib
              LEFT JOIN node_kernel k ON k.id = ib.kernel_id
              LEFT JOIN node n ON n.id = ib.node_id
@@ -489,7 +495,14 @@ pub async fn inbound_list(State(state): State<AppState>) -> ApiResult {
             let extra_str: String = r.get(14)?;
             let server_ip: String = r.get(6)?;
             let share_host: String = r.get(16)?;
-            let eff_addr = if share_host.is_empty() { server_ip.clone() } else { share_host.clone() };
+            let share_mode: String = r.get(15)?;
+            let (eff_addr, share_fell_back) = resolve_share_address(
+                &share_mode,
+                &share_host,
+                &server_ip,
+                &r.get::<_, String>(45)?,
+                &r.get::<_, String>(46)?,
+            );
             Ok(json!({
                 "id": id,
                 "kernelId": r.get::<_, i64>(1)?,
@@ -507,9 +520,19 @@ pub async fn inbound_list(State(state): State<AppState>) -> ApiResult {
                 "settings": settings,
                 "transport": transport,
                 "security": security,
-                "extra": extra_str,
-                "shareAddressMode": r.get::<_, String>(15)?,
+                "extra": ({
+                    let v = normalize_extra(
+                        &serde_json::from_str(&extra_str).unwrap_or_else(|_| json!({})),
+                    );
+                    if v.as_object().is_some_and(|o| o.is_empty()) {
+                        String::new()
+                    } else {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    }
+                }),
+                "shareAddressMode": share_mode,
                 "shareAddress": eff_addr,
+                "shareAddressFallback": share_fell_back,
                 "shareHost": share_host,
                 "sharePort": r.get::<_, i64>(17)?,
                 "muxPort": r.get::<_, i64>(18)?,
@@ -632,6 +655,80 @@ async fn ensure_vless_encryption(
     Ok(())
 }
 
+/// Parse the advanced-config field from a create/update payload.
+/// The form sends a JSON string; API clients may send an object.
+/// Absent means "keep existing" on update / empty on create. The
+/// stored form is always the canonical object JSON text.
+fn parse_extra_payload(req: &Value, existing: Option<&str>) -> Result<String, String> {
+    match req.get("extra") {
+        None => Ok(existing
+            .map(|e| normalize_extra(&serde_json::from_str(e).unwrap_or_else(|_| json!({}))).to_string())
+            .unwrap_or_else(|| "{}".into())),
+        Some(Value::Null) => Ok("{}".into()),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Ok("{}".into());
+            }
+            let parsed: Value = serde_json::from_str(text)
+                .map_err(|_| "高级配置不是合法的 JSON".to_string())?;
+            if !parsed.is_object() {
+                return Err("高级配置必须是 JSON 对象".into());
+            }
+            validate_advanced_extra(&parsed)?;
+            Ok(parsed.to_string())
+        }
+        Some(v @ Value::Object(_)) => {
+            validate_advanced_extra(v)?;
+            Ok(v.to_string())
+        }
+        Some(_) => Err("高级配置必须是 JSON 对象".into()),
+    }
+}
+
+fn parse_share_address_mode(req: &Value, existing: Option<&str>) -> Result<String, String> {
+    let mode = match req.get("shareAddressMode") {
+        Some(v) => v.as_str().unwrap_or("").trim().to_ascii_lowercase(),
+        None => existing.unwrap_or("auto").trim().to_ascii_lowercase(),
+    };
+    let mode = if mode.is_empty() { "auto".to_string() } else { mode };
+    if !matches!(mode.as_str(), "auto" | "ipv4" | "ipv6" | "custom") {
+        return Err(format!("分享地址模式无效: {mode}（auto/ipv4/ipv6/custom）"));
+    }
+    if mode == "custom" && str_field(req, &["shareHost"]).trim().is_empty() {
+        // On update the stored share host may already be set; the
+        // caller passes the effective host via req when it matters.
+        // Only reject when the payload explicitly carries an empty host.
+        if req.get("shareHost").is_some() {
+            return Err("自定义分享地址模式需要填写分享地址".into());
+        }
+    }
+    Ok(mode)
+}
+
+/// Kernel type for validation: payload first, then the kernel row.
+fn resolve_kernel_type(
+    conn: &rusqlite::Connection,
+    kernel_id: i64,
+    payload_type: &str,
+) -> String {
+    let t = payload_type.trim().to_ascii_lowercase();
+    if !t.is_empty() {
+        return t;
+    }
+    if kernel_id > 0 {
+        return conn
+            .query_row(
+                "SELECT kernel_type FROM node_kernel WHERE id = ?1",
+                params![kernel_id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+    }
+    String::new()
+}
+
 pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let mut kernel_id = i64_field(&req, &["kernelId"], 0);
     let mut node_id = i64_field(&req, &["nodeId"], 0);
@@ -690,7 +787,21 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
 
     let transport = req.get("transport").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
     let security = security_val.to_string();
-    let extra = req.get("extra").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+    let extra = match parse_extra_payload(&req, None) {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    let share_address_mode = match parse_share_address_mode(&req, None) {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    {
+        let ktype = resolve_kernel_type(&conn, kernel_id, &kernel_type);
+        let extra_val: Value = serde_json::from_str(&extra).unwrap_or_else(|_| json!({}));
+        if let Err(e) = validate_inbound_settings(&ktype, &protocol, &settings, &extra_val) {
+            return err_msg(e);
+        }
+    }
     let outbound_id = i64_field(&req, &["outboundId"], 0);
     let split_rules = req
         .get("splitRules")
@@ -720,10 +831,7 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
             security,
             settings.to_string(),
             extra,
-            {
-                let m = str_field(&req, &["shareAddressMode"]);
-                if m.is_empty() { "auto".into() } else { m }
-            },
+            share_address_mode,
             str_field(&req, &["shareHost"]),
             i64_field(&req, &["sharePort"], 0),
             str_field(&req, &["remark"]),
@@ -768,14 +876,14 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     };
     let row: Option<InboundUpdateRow> = conn
         .query_row(
-            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port FROM node_inbound WHERE id = ?1",
+            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host FROM node_inbound WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port)) = row else {
+    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host)) = row else {
         return err_msg("入站不存在");
     };
     // Port cleared while editing keeps the current port: silently moving
@@ -828,8 +936,42 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
         cur_ip_strategy
     };
 
+    // Advanced config + share address mode: previously missing from
+    // the UPDATE, so edits to both were silently discarded.
+    let extra = match parse_extra_payload(&req, Some(&cur_extra_s)) {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    let share_host_eff = if req.get("shareHost").is_some() {
+        str_field(&req, &["shareHost"])
+    } else {
+        cur_share_host.clone()
+    };
+    let share_address_mode = {
+        // Validate custom mode against the effective host.
+        let mut probe = req.clone();
+        if let Some(obj) = probe.as_object_mut() {
+            obj.insert("shareHost".into(), json!(share_host_eff));
+        }
+        match parse_share_address_mode(&probe, Some(&cur_share_mode)) {
+            Ok(v) => v,
+            Err(e) => return err_msg(e),
+        }
+    };
+    {
+        let ktype = resolve_kernel_type(
+            &conn,
+            kernel_id,
+            &str_field(&req, &["kernelType"]),
+        );
+        let extra_val: Value = serde_json::from_str(&extra).unwrap_or_else(|_| json!({}));
+        if let Err(e) = validate_inbound_settings(&ktype, &protocol, &settings, &extra_val) {
+            return err_msg(e);
+        }
+    }
+
     let _ = conn.execute(
-        "UPDATE node_inbound SET name = ?1, port = ?2, listen = ?3, transport = ?4, security = ?5, settings = ?6, share_host = ?7, share_port = ?8, remark = ?9, relay_only = ?10, accept_proxy_protocol = ?11, relay_whitelist = ?12, whitelist_extra = ?13, enabled = ?14, rate_up_mbps = ?15, rate_down_mbps = ?16, tags = ?17, outbound_id = ?18, split_rules = ?19, default_block = ?20, outbound_ip_strategy = ?21, updated_time = ?22 WHERE id = ?23",
+        "UPDATE node_inbound SET name = ?1, port = ?2, listen = ?3, transport = ?4, security = ?5, settings = ?6, share_host = ?7, share_port = ?8, remark = ?9, relay_only = ?10, accept_proxy_protocol = ?11, relay_whitelist = ?12, whitelist_extra = ?13, enabled = ?14, rate_up_mbps = ?15, rate_down_mbps = ?16, tags = ?17, outbound_id = ?18, split_rules = ?19, default_block = ?20, outbound_ip_strategy = ?21, updated_time = ?22, extra = ?23, share_address_mode = ?24 WHERE id = ?25",
         params![
             name,
             port,
@@ -856,6 +998,8 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             default_block,
             outbound_ip_strategy,
             now,
+            extra,
+            share_address_mode,
             id,
         ],
     );
@@ -908,10 +1052,19 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
             let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![fid]);
             let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![fid]);
         }
+        if row.is_none() {
+            return err_msg("入站不存在");
+        }
         let _ = tx.execute("DELETE FROM node_inbound_relay WHERE inbound_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM node_inbound_counter WHERE inbound_id = ?1", params![id]);
-        let _ = tx.execute("DELETE FROM node_inbound WHERE id = ?1", params![id]);
-        let _ = tx.commit();
+        match tx.execute("DELETE FROM node_inbound WHERE id = ?1", params![id]) {
+            Ok(0) => return err_msg("入站不存在"),
+            Ok(_) => {}
+            Err(e) => return err_code(-2, format!("删除入站失败: {e}")),
+        }
+        if let Err(e) = tx.commit() {
+            return err_code(-2, format!("提交入站删除失败: {e}"));
+        }
         (row, r_nodes)
     };
 
@@ -930,11 +1083,21 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
 
 pub async fn inbound_batch_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let ids = i64_vec_field(&req, "ids");
-    let count = ids.len();
+    let mut success_count = 0usize;
+    let mut failures: Vec<Value> = Vec::new();
     for id in ids {
-        let _ = inbound_delete(State(state.clone()), Json(json!({"id": id}))).await;
+        let resp = inbound_delete(State(state.clone()), Json(json!({"id": id}))).await;
+        if resp.0.code == 0 {
+            success_count += 1;
+        } else {
+            failures.push(json!({ "id": id, "message": resp.0.msg }));
+        }
     }
-    ok(json!({ "successCount": count, "failCount": 0 }))
+    ok(json!({
+        "successCount": success_count,
+        "failCount": failures.len(),
+        "failures": failures,
+    }))
 }
 
 pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -948,10 +1111,17 @@ pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value
         .optional()
         .ok()
         .flatten();
-    let _ = conn.execute(
+    if row.is_none() {
+        return err_msg("入站不存在");
+    }
+    match conn.execute(
         "UPDATE node_inbound SET enabled = ?1 WHERE id = ?2",
         params![if enabled { 1 } else { 0 }, id],
-    );
+    ) {
+        Ok(0) => return err_msg("入站不存在"),
+        Ok(_) => {}
+        Err(e) => return err_code(-2, format!("更新入站状态失败: {e}")),
+    }
     drop(conn);
     if let Some((kid, nid)) = row {
         if kid > 0 && state.ws.is_node_online(nid).await {
@@ -964,11 +1134,22 @@ pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value
 pub async fn inbound_batch_toggle(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let ids = i64_vec_field(&req, "ids");
     let enabled = bool_field(&req, &["enabled"], true);
-    let count = ids.len();
+    let mut success_count = 0usize;
+    let mut failures: Vec<Value> = Vec::new();
     for id in ids {
-        let _ = inbound_toggle(State(state.clone()), Json(json!({"id": id, "enabled": enabled}))).await;
+        let resp =
+            inbound_toggle(State(state.clone()), Json(json!({"id": id, "enabled": enabled}))).await;
+        if resp.0.code == 0 {
+            success_count += 1;
+        } else {
+            failures.push(json!({ "id": id, "message": resp.0.msg }));
+        }
     }
-    ok(json!({ "successCount": count, "failCount": 0 }))
+    ok(json!({
+        "successCount": success_count,
+        "failCount": failures.len(),
+        "failures": failures,
+    }))
 }
 
 pub async fn inbound_tags(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1097,31 +1278,64 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let row: Option<InboundShareRow> = conn
+    let row = conn
         .query_row(
-            "SELECT ib.name, ib.protocol, COALESCE(NULLIF(ib.share_host, ''), n.server_ip, ''),
+            "SELECT ib.name, ib.protocol, COALESCE(ib.share_host, ''),
                     CASE WHEN ib.share_port > 0 THEN ib.share_port ELSE ib.port END,
-                    ib.settings, ib.transport, ib.security, ib.extra, ib.remark
+                    ib.settings, ib.transport, ib.security, ib.extra, ib.remark,
+                    ib.relay_only, ib.accept_proxy_protocol,
+                    COALESCE(ib.share_address_mode, 'auto'),
+                    COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
+                    COALESCE(n.server_ip_v6, '')
              FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id WHERE ib.id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i32>(9)? != 0,
+                    r.get::<_, i32>(10)? != 0,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
+                ))
+            },
         )
         .optional()
         .ok()
         .flatten();
-    let Some((name, protocol, server, port, settings_s, transport_s, security_s, extra_s, remark)) = row else {
+    let Some((
+        name, protocol, share_host, port, settings_s, transport_s, security_s, extra_s, remark,
+        relay_only_flag, accept_proxy_protocol, share_mode, server_ip, server_ip_v4, server_ip_v6,
+    )) = row
+    else {
         return err_msg("入站不存在");
     };
-    let sn = ShareNode {
+    // Same口径 as subscriptions: relayOnly (or PROXY-protocol accept)
+    // must never expose the direct address, including to the admin
+    // share preview — otherwise the preview leaks exactly what the
+    // relay is meant to hide.
+    let relay_only = relay_only_flag || accept_proxy_protocol;
+    let settings: Value = serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
+    let extra = normalize_extra(&serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})));
+    let base = ShareNode {
         id,
         name: name.clone(),
-        protocol,
-        server: server.clone(),
-        port: port as u16,
-        settings: serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({})),
+        protocol: protocol.clone(),
+        server: String::new(),
+        port: 0,
+        settings,
         transport: serde_json::from_str(&transport_s).unwrap_or_else(|_| json!({})),
         security: serde_json::from_str(&security_s).unwrap_or_else(|_| json!({})),
-        extra: serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})),
+        extra: extra.clone(),
         region: String::new(),
         tags: String::new(),
         remark,
@@ -1130,23 +1344,178 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
     // is rendered into every inbound's client list; the inbound's own
     // settings credential is no longer a usable client credential.
     let admin_cred = admin_client_credential(&conn);
-    let uri = build_share_uri(&sn, Some(&admin_cred.uuid), Some(&admin_cred.password), Some("admin"));
-    let mihomo = crate::kernel::subscription::render_mihomo_proxy_yaml(
-        &sn,
-        Some(&admin_cred.uuid),
-        Some(&admin_cred.password),
-        Some("admin"),
+
+    let make_entry = |node: &ShareNode, kind: &str, fell_back: bool| -> Value {
+        // Snell has no common link format (Surge line only) and
+        // WireGuard is shared as a config file; both get uri="" so
+        // the UI offers the right copy action.
+        let uri = if matches!(node.protocol.as_str(), "snell" | "wireguard") {
+            String::new()
+        } else {
+            build_share_uri(node, Some(&admin_cred.uuid), Some(&admin_cred.password), Some("admin"))
+        };
+        let mihomo = crate::kernel::subscription::render_mihomo_proxy_yaml(
+            node,
+            Some(&admin_cred.uuid),
+            Some(&admin_cred.password),
+            Some("admin"),
+        );
+        let surge = render_surge_proxy_line(
+            node,
+            Some(&admin_cred.uuid),
+            Some(&admin_cred.password),
+            Some("admin"),
+        );
+        let conf = if node.protocol == "wireguard" {
+            wireguard_client_conf(node)
+        } else {
+            String::new()
+        };
+        json!({
+            "kind": kind,
+            "name": node.name,
+            "host": node.server,
+            "port": node.port,
+            "uri": uri,
+            "mihomo": mihomo,
+            "surge": surge,
+            "conf": conf,
+            "direct": kind == "direct",
+            "shareAddressMode": share_mode,
+            "shareAddressFallback": fell_back,
+        })
+    };
+
+    let mut entries: Vec<Value> = Vec::new();
+    if !relay_only {
+        let (resolved, fell_back) = resolve_share_address(
+            &share_mode,
+            &share_host,
+            &server_ip,
+            &server_ip_v4,
+            &server_ip_v6,
+        );
+        let server = if !resolved.is_empty() {
+            resolved
+        } else {
+            extra
+                .get("server")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        if !server.is_empty() && port > 0 && port <= 65535 {
+            let direct = ShareNode {
+                server,
+                port: port as u16,
+                ..base.clone()
+            };
+            entries.push(make_entry(&direct, "direct", fell_back));
+        }
+    }
+    // Relay entries (enabled forwards with a hop-0 entry), same
+    // selection as subscription rendering.
+    let relay_rows: Vec<(String, String, i64, String, String)> = conn
+        .prepare(
+            "SELECT r.name, r.share_host, COALESCE(fp.port, 0),
+                    COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, '')
+             FROM node_inbound_relay r
+             JOIN forward f ON f.id = r.forward_id AND f.status = 1
+             LEFT JOIN forward_port fp ON fp.forward_id = r.forward_id AND fp.hop_index = 0
+             LEFT JOIN node n ON n.id = fp.node_id
+             WHERE r.inbound_id = ?1 ORDER BY r.id ASC",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map(params![id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+    for (relay_name, relay_share_host, relay_port, relay_ip, relay_v4) in relay_rows {
+        let host = [relay_share_host, relay_v4, relay_ip]
+            .into_iter()
+            .map(|h| h.trim().to_string())
+            .find(|h| !h.is_empty())
+            .unwrap_or_default();
+        if host.is_empty() || relay_port <= 0 || relay_port > 65535 {
+            continue;
+        }
+        let mut relay_base = base.clone();
+        // Port hopping is landing-side only; relay entries are a
+        // single forwarded port.
+        if let Some(obj) = relay_base.settings.as_object_mut() {
+            obj.remove("portHopping");
+            obj.remove("ports");
+            obj.remove("mport");
+        }
+        let relay_node = ShareNode {
+            name: if relay_name.trim().is_empty() {
+                name.clone()
+            } else {
+                relay_name
+            },
+            server: host,
+            port: relay_port as u16,
+            ..relay_base
+        };
+        entries.push(make_entry(&relay_node, "relay", false));
+    }
+    ok(json!(entries))
+}
+
+/// WireGuard client config for the inbound's single peer (the peer
+/// private key is the client half, rendered only into admin share /
+/// subscriptions the admin entitled — same as before).
+fn wireguard_client_conf(node: &ShareNode) -> String {
+    let get = |key: &str| {
+        node.settings
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let client_key = get("peerPrivateKey");
+    let server_key = get("publicKey");
+    if client_key.is_empty() || server_key.is_empty() {
+        return String::new();
+    }
+    let address = {
+        let a = get("peerAddress");
+        if a.is_empty() {
+            "10.0.0.2/32".to_string()
+        } else if a.contains('/') {
+            a
+        } else if a.contains(':') {
+            format!("{a}/128")
+        } else {
+            format!("{a}/32")
+        }
+    };
+    let endpoint = if node.server.contains(':') && !node.server.starts_with('[') {
+        format!("[{}]:{}", node.server, node.port)
+    } else {
+        format!("{}:{}", node.server, node.port)
+    };
+    let mut conf = format!(
+        "[Interface]\nPrivateKey = {client_key}\nAddress = {address}\nDNS = 1.1.1.1\n"
     );
-    ok(json!([{
-        "kind": "direct",
-        "name": name,
-        "host": server,
-        "port": port,
-        "uri": uri,
-        "mihomo": mihomo,
-        "surge": "",
-        "direct": true,
-    }]))
+    if let Some(mtu) = node.settings.get("mtu").and_then(|v| v.as_i64()).filter(|v| *v > 0) {
+        conf.push_str(&format!("MTU = {mtu}\n"));
+    }
+    conf.push_str(&format!(
+        "\n[Peer]\nPublicKey = {server_key}\nEndpoint = {endpoint}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n"
+    ));
+    conf
 }
 
 pub async fn inbound_import(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {

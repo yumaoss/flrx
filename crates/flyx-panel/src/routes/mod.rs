@@ -112,6 +112,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tunnel/batch-delete-preview", post(tunnel::tunnel_batch_delete_preview))
         .route("/api/v1/tunnel/batch-delete-with-forwards", post(tunnel::tunnel_batch_delete_with_forwards))
         .route("/api/v1/tunnel/diagnose", post(tunnel::tunnel_diagnose))
+        .route("/api/v1/tunnel/diagnose/stream", post(tunnel::tunnel_diagnose_stream))
         .route("/api/v1/tunnel/entry-failover/get", post(tunnel::tunnel_entry_failover_get))
         .route("/api/v1/tunnel/entry-failover/save", post(tunnel::tunnel_entry_failover_save))
         .route("/api/v1/tunnel/update-order", post(tunnel::tunnel_update_order))
@@ -129,6 +130,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/forward/resume", post(forward::forward_resume))
         .route("/api/v1/forward/reset-flow", post(forward::forward_reset_flow))
         .route("/api/v1/forward/diagnose", post(forward::forward_diagnose))
+        .route("/api/v1/forward/diagnose/stream", post(forward::forward_diagnose_stream))
         .route("/api/v1/forward/update-order", post(forward::forward_update_order))
         .route("/api/v1/forward/batch-delete", post(forward::forward_batch_delete))
         .route("/api/v1/forward/batch-pause", post(forward::forward_batch_pause))
@@ -236,9 +238,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/status-theme/preview", get(status::status_theme_preview))
         .route("/api/v1/status-theme/config/get", post(status::status_theme_config_get))
         .route("/api/v1/status-theme/config/save", post(status::status_theme_config_save))
-        // Federation read-only stubs to avoid 405 noise on node/forward pages
-        .route("/api/v1/federation/share/list", post(|| async { helpers::ok(serde_json::json!([])) }))
-        .route("/api/v1/federation/share/remote-usage/list", post(|| async { helpers::ok(serde_json::json!([])) }))
         .layer(middleware::from_fn_with_state(state.clone(), jwt_middleware));
 
     let router = Router::new()

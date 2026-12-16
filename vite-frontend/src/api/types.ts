@@ -156,6 +156,8 @@ export interface SystemUpgradeReleaseApiItem {
   publishedAt: string;
   prerelease: boolean;
   channel: "stable" | "dev";
+  releaseUrl?: string;
+  notes?: string;
 }
 
 export interface BatchOperationResult {
@@ -447,10 +449,16 @@ export interface SystemUpgradeCapabilityApiData {
 
 export interface SystemUpgradeVersionApiData {
   currentVersion: string;
+  /** Empty until a check-updates result is cached server-side. */
   latestVersion: string;
   hasUpdate: boolean;
-  channel: "stable" | "dev";
+  /** False when latestVersion is unknown (never checked). */
+  updateKnown?: boolean;
+  checkedAt?: number;
+  channel: "stable" | "dev" | "prerelease";
   reason?: string;
+  releaseUrl?: string;
+  notes?: string;
   capability: SystemUpgradeCapabilityApiData;
 }
 
@@ -458,14 +466,6 @@ export interface SystemUpgradeCheckApiData extends SystemUpgradeVersionApiData {
   releases: SystemUpgradeReleaseApiItem[];
 }
 
-export interface SystemUpgradeRunApiData {
-  version: string;
-  channel: "stable" | "dev";
-  composeAsset: string;
-  helperContainer: string;
-  backendImageId: string;
-  message: string;
-}
 
 export interface MonitorNodeApiItem {
   id: number;
@@ -613,7 +613,6 @@ export interface InboundSettings {
   snellMode?: string;
   masquerade?: string;
   obfsPassword?: string;
-  backendPort?: number;
   portHopping?: string;
   username?: string;
   decryption?: string;
@@ -803,6 +802,8 @@ export interface InboundApiItem {
   extra: string;
   shareAddressMode?: "auto" | "ipv4" | "ipv6" | "custom";
   shareAddress?: string;
+  /** Selected address family/custom host missing; shareAddress fell back. */
+  shareAddressFallback?: boolean;
   shareHost: string;
   sharePort?: number;
   muxPort?: number;
@@ -879,6 +880,9 @@ export interface InboundShareEntry {
   mihomo?: string;
   /** WireGuard client config (wg-quick format). */
   conf?: string;
+  shareAddressMode?: string;
+  /** Requested address family missing; host fell back to auto. */
+  shareAddressFallback?: boolean;
 }
 
 export interface InboundRelayApiItem {

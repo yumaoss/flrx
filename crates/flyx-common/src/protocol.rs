@@ -117,14 +117,47 @@ pub struct CommandResponse {
 
 // ─── Agent Kernel-Mode nftables Forwarding Protocol ───────────────────
 
+/// One landing target of a (possibly multi-target) forward rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NftTarget {
+    pub host: String,
+    pub port: u16,
+}
+
+/// Multi-target selection strategy values stored in
+/// `NftForwardRule::strategy` / `forward.strategy`.
+pub const STRATEGY_FIFO: &str = "fifo"; // 主备: first healthy target
+pub const STRATEGY_ROUND: &str = "round"; // 轮询: numgen inc
+pub const STRATEGY_RAND: &str = "rand"; // 随机: numgen random
+
+/// Normalize a strategy string; unknown/empty values mean 主备 (fifo),
+/// matching the historical DB default.
+pub fn normalized_strategy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        STRATEGY_ROUND => STRATEGY_ROUND,
+        STRATEGY_RAND => STRATEGY_RAND,
+        _ => STRATEGY_FIFO,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NftForwardRule {
     pub forward_id: i64,
     pub in_port: u16,
     #[serde(default)]
     pub bind_ip: String,
+    /// First target, kept for wire compatibility with older agents.
     pub target_host: String,
     pub target_port: u16,
+    /// All landing targets when the forward has more than one
+    /// (empty = single target in target_host/target_port). Newer
+    /// agents resolve/render every entry; older agents ignore this
+    /// field and keep forwarding to the first target only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<NftTarget>,
+    /// Multi-target strategy: fifo | round | rand (see constants).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub strategy: String,
     #[serde(default = "default_protocols")]
     pub protocols: Vec<String>,
     #[serde(default)]
@@ -134,6 +167,21 @@ pub struct NftForwardRule {
     /// authorized; metadata/loopback/link-local are always rejected.
     #[serde(default)]
     pub allow_private_target: bool,
+}
+
+impl NftForwardRule {
+    /// Effective target list: `targets` when populated, otherwise the
+    /// legacy single target_host/target_port pair.
+    pub fn effective_targets(&self) -> Vec<NftTarget> {
+        if self.targets.is_empty() {
+            vec![NftTarget {
+                host: self.target_host.clone(),
+                port: self.target_port,
+            }]
+        } else {
+            self.targets.clone()
+        }
+    }
 }
 
 fn default_protocols() -> Vec<String> {
@@ -148,6 +196,20 @@ pub struct NftForwardPlan {
     pub node_id: i64,
     #[serde(default)]
     pub rules: Vec<NftForwardRule>,
+    /// Node egress selection (`node.interface_name`): an IP literal
+    /// SNATs forwarded traffic to that source address; an interface
+    /// name is resolved by the agent to that interface's primary IP
+    /// and SNATs to it. Empty = masquerade (historical behavior).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub egress: String,
+    /// Node TCP listen address (`node.tcp_listen_addr`): a specific IP
+    /// restricts TCP DNAT to packets addressed to it; wildcard forms
+    /// ("", "[::]", "0.0.0.0", "::") accept any local address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tcp_listen_addr: String,
+    /// Node UDP listen address; same semantics as tcp_listen_addr.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub udp_listen_addr: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

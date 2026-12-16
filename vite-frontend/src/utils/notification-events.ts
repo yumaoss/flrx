@@ -17,7 +17,7 @@ export const NODE_NOTIFY_EVENTS = [
   {
     key: "link_anomaly",
     label: "拓扑链路异常 / 恢复",
-    description: "分段探测连续 3 轮异常（约 30 秒）才提醒，恢复时也通知，30 分钟内不重复",
+    description: "分段探测连续 3 轮异常（约 30 秒）才提醒，恢复时也通知，30 分钟内不重复；链路任一端服务器单独关闭则不提醒",
   },
   {
     key: "tunnel_failover",
@@ -27,7 +27,7 @@ export const NODE_NOTIFY_EVENTS = [
   {
     key: "route_change",
     label: "回程线路变化",
-    description: "例如 CN2 GIA 变成 163，每天检测回程时对比",
+    description: "每天对每台在线服务器向国内目标做一次回程 traceroute，与上次成功路径对比，跳点变化（复测确认）时提醒；不识别 CN2/163 等线路商",
   },
   {
     key: "kernel_error",

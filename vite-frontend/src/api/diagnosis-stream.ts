@@ -286,6 +286,21 @@ const runDiagnosisStream = async ({
         return;
       }
 
+      if (eventType === "error") {
+        const errorData =
+          parsed.data && typeof parsed.data === "object"
+            ? (parsed.data as RawObject)
+            : {};
+        const message =
+          typeof errorData.message === "string" && errorData.message.trim()
+            ? errorData.message
+            : "流式诊断失败";
+
+        onError?.(message);
+
+        return;
+      }
+
       if (eventType === "done") {
         completed = true;
         const donePayload =

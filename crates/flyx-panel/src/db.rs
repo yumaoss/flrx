@@ -778,6 +778,7 @@ CREATE INDEX IF NOT EXISTS idx_monitor_result_sid_id ON monitor_result(service_i
     ensure_node_metric_columns(conn)?;
     ensure_failover_columns(conn)?;
     ensure_node_columns(conn)?;
+    stamp_legacy_traffic_adjust(conn)?;
     ensure_user_columns(conn)?;
     repair_invalid_ss2022_inbounds(conn)?;
     Ok(())
@@ -785,6 +786,72 @@ CREATE INDEX IF NOT EXISTS idx_monitor_result_sid_id ON monitor_result(service_i
 
 /// Swap/process columns for the status-page history; pre-existing
 /// rows keep the 0 default and average in as 0.
+/// Traffic corrections entered before period tracking have
+/// traffic_adjust_period = 0. Stamp them with the current billing
+/// cycle so they keep applying this period and expire at the next
+/// rollover (see routes::helpers::effective_traffic_adjust).
+/// Idempotent: only unstamped non-zero corrections are touched.
+fn stamp_legacy_traffic_adjust(conn: &Connection) -> Result<()> {
+    use chrono::Datelike;
+    let rows: Vec<(i64, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, COALESCE(traffic_reset_day, 0) FROM node
+             WHERE COALESCE(traffic_adjust_period, 0) = 0
+               AND (COALESCE(traffic_adjust_up, 0) != 0
+                    OR COALESCE(traffic_adjust_down, 0) != 0)",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+            .flatten()
+            .collect();
+        rows
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // Same cycle-start computation as routes::helpers::
+    // billing_cycle_start_sec (kept local to avoid a db -> routes dep).
+    let cycle_start = |reset_day: i64| -> i64 {
+        let today = Utc::now().date_naive();
+        let target_day = if reset_day <= 0 {
+            1
+        } else {
+            reset_day.min(31) as u32
+        };
+        let days_in_month = |y: i32, m: u32| -> u32 {
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            chrono::NaiveDate::from_ymd_opt(ny, nm, 1)
+                .and_then(|d| d.pred_opt())
+                .map(|d| d.day())
+                .unwrap_or(28)
+        };
+        let cur_eff = target_day.min(days_in_month(today.year(), today.month()));
+        let start_date = if today.day() >= cur_eff {
+            chrono::NaiveDate::from_ymd_opt(today.year(), today.month(), cur_eff)
+                .unwrap_or(today)
+        } else {
+            let (py, pm) = if today.month() == 1 {
+                (today.year() - 1, 12)
+            } else {
+                (today.year(), today.month() - 1)
+            };
+            let prev_eff = target_day.min(days_in_month(py, pm));
+            chrono::NaiveDate::from_ymd_opt(py, pm, prev_eff).unwrap_or(today)
+        };
+        start_date
+            .and_hms_opt(0, 0, 0)
+            .map(|dt| dt.and_utc().timestamp())
+            .unwrap_or(0)
+    };
+    for (id, reset_day) in rows {
+        conn.execute(
+            "UPDATE node SET traffic_adjust_period = ?1 WHERE id = ?2",
+            params![cycle_start(reset_day), id],
+        )?;
+    }
+    Ok(())
+}
+
 fn ensure_node_metric_columns(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(node_metric)")?;
     let cols: Vec<String> = stmt

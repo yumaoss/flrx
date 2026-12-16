@@ -39,7 +39,6 @@ import {
   getStorageSummary,
   getSystemUpgradeVersion,
   checkSystemUpgrade,
-  runSystemUpgrade,
 } from "@/api";
 import { AnimatedPage } from "@/components/animated-page";
 import { PageHeader } from "@/components/page-kit";
@@ -76,6 +75,7 @@ import {
   Field,
 } from "@/pages/config/section";
 import { GistBackup } from "@/pages/config/gist-backup";
+import { AuditLogCard } from "@/pages/config/audit-card";
 import { isAdmin } from "@/utils/auth";
 import { getCachedConfigs, configCache, updateSiteConfig } from "@/config/site";
 import { githubCallbackUrl } from "@/utils/github-login";
@@ -390,8 +390,8 @@ const SEARCH_EXTRA: Array<[SectionKey, string, string?]> = [
   ["backup", "导入数据"],
   ["backup", "数据库占用"],
   ["backup", "上传到 GitHub Gist", "自动上传、加密密码"],
-  ["system", "面板自升级", "检查更新、立即升级"],
-  ["system", "目标版本", "更新通道"],
+  ["system", "检查更新", "最新版本、手动升级"],
+  ["system", "审计日志", "操作记录"],
 ];
 
 // 每个分组包含的配置项，用于判断分组是否有未保存的修改
@@ -581,16 +581,12 @@ export default function ConfigPage() {
   const [systemUpgradeInfo, setSystemUpgradeInfo] =
     useState<SystemUpgradeVersionApiData | null>(null);
   const [systemUpgradeChecking, setSystemUpgradeChecking] = useState(false);
-  const [systemUpgradeExecuting, setSystemUpgradeExecuting] = useState(false);
   const [systemUpgradeLoading, setSystemUpgradeLoading] = useState(true);
-  const [systemUpgradeModalOpen, setSystemUpgradeModalOpen] = useState(false);
   const [systemUpgradeReleases, setSystemUpgradeReleases] = useState<
     SystemUpgradeReleaseApiItem[]
   >([]);
   const [systemUpgradeCheckedChannel, setSystemUpgradeCheckedChannel] =
     useState<UpdateReleaseChannel | null>(null);
-  const [systemUpgradeSelectedVersion, setSystemUpgradeSelectedVersion] =
-    useState("");
   const [previewLoadFailed, setPreviewLoadFailed] = useState<
     Partial<Record<BrandPreviewKey, boolean>>
   >({});
@@ -600,24 +596,6 @@ export default function ConfigPage() {
   const [storageSummary, setStorageSummary] = useState("加载中...");
   const systemUpgradeReleasesMatchChannel =
     systemUpgradeCheckedChannel === updateChannel;
-  const systemUpgradeHasConfirmedUpdate = Boolean(
-    systemUpgradeInfo?.hasUpdate &&
-      systemUpgradeReleasesMatchChannel &&
-      systemUpgradeReleases.length > 0,
-  );
-  const canTriggerSystemUpgrade = Boolean(
-    !systemUpgradeLoading &&
-      !systemUpgradeChecking &&
-      !systemUpgradeExecuting &&
-      systemUpgradeInfo?.capability.capable !== false,
-  );
-  const canOpenSystemUpgradeModal = Boolean(
-    systemUpgradeInfo?.capability.capable &&
-      systemUpgradeHasConfirmedUpdate &&
-      !systemUpgradeLoading &&
-      !systemUpgradeChecking &&
-      !systemUpgradeExecuting,
-  );
 
   // 权限检查
   useEffect(() => {
@@ -680,7 +658,7 @@ export default function ConfigPage() {
   const loadSystemUpgradeInfo = async (channel = updateChannel) => {
     setSystemUpgradeLoading(true);
     try {
-      const response = await getSystemUpgradeVersion();
+      const response = await getSystemUpgradeVersion(channel);
 
       if (response.code === 0 && response.data) {
         setSystemUpgradeInfo({
@@ -726,7 +704,6 @@ export default function ConfigPage() {
         setSystemUpgradeInfo(data);
         setSystemUpgradeReleases(data.releases || []);
         setSystemUpgradeCheckedChannel(channel);
-        setSystemUpgradeSelectedVersion("");
         if (data.latestVersion && !data.hasUpdate) {
           toast.success("当前已是最新版本");
 
@@ -738,9 +715,7 @@ export default function ConfigPage() {
             : "未获取到可用版本",
         );
 
-        return Boolean(
-          data.capability.capable && data.hasUpdate && data.releases?.length,
-        );
+        return Boolean(data.hasUpdate && data.releases?.length);
       } else {
         setSystemUpgradeReleases([]);
         setSystemUpgradeCheckedChannel(null);
@@ -755,39 +730,6 @@ export default function ConfigPage() {
     }
 
     return false;
-  };
-
-  const handleOpenSystemUpgradeModal = async () => {
-    if (!canOpenSystemUpgradeModal) {
-      const checked = await handleCheckSystemUpgrade();
-
-      if (!checked) {
-        return;
-      }
-    }
-    setSystemUpgradeModalOpen(true);
-  };
-
-  const handleConfirmSystemUpgrade = async () => {
-    setSystemUpgradeExecuting(true);
-    try {
-      const response = await runSystemUpgrade(
-        systemUpgradeSelectedVersion || undefined,
-        updateChannel,
-      );
-
-      if (response.code === 0 && response.data) {
-        setSystemUpgradeModalOpen(false);
-        setSystemUpgradeSelectedVersion("");
-        toast.success("升级已开始，约 1 分钟后刷新页面", { duration: 8000 });
-      } else {
-        toast.error(response.msg || "面板升级失败");
-      }
-    } catch {
-      toast.error("面板升级失败，请重试");
-    } finally {
-      setSystemUpgradeExecuting(false);
-    }
   };
 
   const handleConfigChange = (key: string, value: string) => {
@@ -2034,7 +1976,7 @@ export default function ConfigPage() {
             )}
           </ConfigCard>
 
-          <ConfigCard title={tr("面板自升级")}>
+          <ConfigCard title={tr("检查更新")}>
             {systemUpgradeLoading ? (
               <div className="flex items-center gap-2 text-sm text-default-500">
                 <Spinner size="sm" />
@@ -2042,89 +1984,101 @@ export default function ConfigPage() {
               </div>
             ) : (
               <>
-                {!systemUpgradeInfo?.capability.capable && (
-                  <div className="rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-warning-800 dark:border-warning-900/40 dark:bg-warning-950/30 dark:text-warning-200">
-                    <p className="text-xs font-medium">{tr("当前无法升级")}</p>
-                    <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
-                      {(systemUpgradeInfo?.capability.reasons?.length
-                        ? systemUpgradeInfo.capability.reasons
-                        : [tr("当前不可升级")]
-                      ).map((reason) => (
-                        <li key={reason}>{reason}</li>
+                <div className="rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-warning-800 dark:border-warning-900/40 dark:bg-warning-950/30 dark:text-warning-200">
+                  <p className="text-xs font-medium">{tr("手动升级")}</p>
+                  <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
+                    {(systemUpgradeInfo?.capability.reasons?.length
+                      ? systemUpgradeInfo.capability.reasons
+                      : [
+                          tr(
+                            "不支持面板内在线自升级：请下载新版发布包，校验 checksums.txt 后手动替换二进制与前端文件并重启服务",
+                          ),
+                        ]
+                    ).map((reason) => (
+                      <li key={reason}>{reason}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                {systemUpgradeInfo?.hasUpdate &&
+                  systemUpgradeInfo.latestVersion && (
+                    <p className="text-sm">
+                      {tr("可升级 {version}", {
+                        version: systemUpgradeInfo.latestVersion,
+                      })}
+                    </p>
+                  )}
+                {systemUpgradeInfo &&
+                  systemUpgradeInfo.updateKnown === false && (
+                    <p className="text-xs text-default-500">
+                      {tr("尚未检查更新，点击“检查更新”获取最新版本")}
+                    </p>
+                  )}
+
+                {systemUpgradeReleasesMatchChannel &&
+                  systemUpgradeReleases.length > 0 && (
+                    <ul className="space-y-1 text-sm">
+                      {systemUpgradeReleases.slice(0, 5).map((release) => (
+                        <li
+                          key={release.version}
+                          className="flex items-baseline justify-between gap-3"
+                        >
+                          <span className="min-w-0 truncate">
+                            {release.releaseUrl ? (
+                              <a
+                                className="text-primary hover:underline"
+                                href={release.releaseUrl}
+                                rel="noreferrer"
+                                target="_blank"
+                              >
+                                {release.name || release.version}
+                              </a>
+                            ) : (
+                              release.name || release.version
+                            )}
+                          </span>
+                          <span className="shrink-0 text-xs text-default-500">
+                            {release.publishedAt
+                              ? release.publishedAt.slice(0, 10)
+                              : "-"}
+                          </span>
+                        </li>
                       ))}
                     </ul>
-                  </div>
-                )}
-
-                <Field
-                  help={tr("留空则升级到当前通道的最新版本")}
-                  label={tr("目标版本")}
-                >
-                  <Select
-                    aria-label={tr("目标版本")}
-                    isDisabled={
-                      !systemUpgradeReleasesMatchChannel ||
-                      systemUpgradeReleases.length === 0 ||
-                      systemUpgradeExecuting
-                    }
-                    placeholder={
-                      systemUpgradeReleasesMatchChannel &&
-                      systemUpgradeReleases.length > 0
-                        ? tr("留空则升级到当前通道的最新版本")
-                        : tr("检查更新")
-                    }
-                    selectedKeys={
-                      systemUpgradeSelectedVersion
-                        ? [systemUpgradeSelectedVersion]
-                        : []
-                    }
-                    size="sm"
-                    variant="bordered"
-                    onSelectionChange={(keys) => {
-                      const selected = Array.from(keys)[0] as
-                        | string
-                        | undefined;
-
-                      setSystemUpgradeSelectedVersion(selected || "");
-                    }}
-                  >
-                    {(systemUpgradeReleasesMatchChannel
-                      ? systemUpgradeReleases
-                      : []
-                    ).map((release) => (
-                      <SelectItem
-                        key={release.version}
-                        description={release.publishedAt || "-"}
-                      >
-                        {release.name || release.version}
-                      </SelectItem>
-                    ))}
-                  </Select>
-                </Field>
+                  )}
               </>
             )}
 
             <div className="flex justify-end gap-2 border-t border-divider/70 pt-3">
+              {systemUpgradeInfo?.releaseUrl && (
+                <Button
+                  size="sm"
+                  variant="flat"
+                  onPress={() =>
+                    window.open(
+                      systemUpgradeInfo.releaseUrl,
+                      "_blank",
+                      "noreferrer",
+                    )
+                  }
+                >
+                  {tr("打开发布页")}
+                </Button>
+              )}
               <Button
+                color="primary"
                 isLoading={systemUpgradeChecking}
                 size="sm"
-                variant="flat"
                 onPress={handleCheckSystemUpgrade}
               >
                 {tr("检查更新")}
               </Button>
-              <Button
-                color="primary"
-                isDisabled={!canTriggerSystemUpgrade}
-                isLoading={systemUpgradeExecuting}
-                size="sm"
-                onPress={handleOpenSystemUpgradeModal}
-              >
-                {tr("立即升级")}
-              </Button>
             </div>
           </ConfigCard>
         </ConfigCardGrid>
+        <ConfigCard title={tr("审计日志")}>
+          <AuditLogCard />
+        </ConfigCard>
       </ConfigSection>
     </div>
   );
@@ -2384,64 +2338,6 @@ export default function ConfigPage() {
         </ModalContent>
       </Modal>
 
-      <Modal
-        classNames={{
-          base: "!w-[calc(100%-32px)] !mx-auto sm:!w-full overflow-hidden",
-        }}
-        isOpen={systemUpgradeModalOpen}
-        onOpenChange={(open) => {
-          if (!systemUpgradeExecuting) {
-            setSystemUpgradeModalOpen(open);
-          }
-        }}
-      >
-        <ModalContent>
-          {(onClose) => (
-            <>
-              <ModalHeader>{tr("确认面板升级")}</ModalHeader>
-              <ModalBody>
-                <div className="space-y-3 text-sm text-default-700">
-                  <p>
-                    {tr(
-                      "升级过程需要访问 Docker Socket，并会在短时间内中断当前面板服务。",
-                    )}
-                  </p>
-                  <p>
-                    {tr(
-                      "请确认已经允许面板管理容器与宿主机 Docker 交互，并且可以接受升级期间的临时不可用。",
-                    )}
-                  </p>
-                  <div className="space-y-2 rounded-lg border border-warning-200 bg-warning-50 px-4 py-3 text-warning-800 dark:border-warning-900/40 dark:bg-warning-950/30 dark:text-warning-200">
-                    <p className="text-xs font-medium">{tr("升级前请确认")}</p>
-                    <ul className="list-disc space-y-1 pl-4 text-xs">
-                      <li>{tr("Docker Socket 可用且挂载权限正常。")}</li>
-                      <li>{tr("当前面板允许短暂停止和重启。")}</li>
-                      <li>{tr("已选择正确的更新通道与目标版本。")}</li>
-                    </ul>
-                  </div>
-                </div>
-              </ModalBody>
-              <ModalFooter>
-                <Button
-                  isDisabled={systemUpgradeExecuting}
-                  variant="light"
-                  onPress={onClose}
-                >
-                  {tr("取消")}
-                </Button>
-                <Button
-                  color="primary"
-                  isDisabled={systemUpgradeExecuting}
-                  isLoading={systemUpgradeExecuting}
-                  onPress={handleConfirmSystemUpgrade}
-                >
-                  {tr("升级")}
-                </Button>
-              </ModalFooter>
-            </>
-          )}
-        </ModalContent>
-      </Modal>
     </AnimatedPage>
   );
 }

@@ -12,6 +12,11 @@
 //! authData || SHA-256(clientDataJSON), RP id hash, origin, challenge
 //! and signature counter. Challenges are server-side, one-time,
 //! 5-minute expiry. Requires a secure context (HTTPS, or localhost).
+//! When a panel domain is configured (`panel_domain`/`panel_url`/
+//! `site_url`/`app_url`, or an explicit `https://domain` in the `ip`
+//! panel-address config) the RP ID is pinned to that domain and the
+//! request Origin must match it exactly; otherwise the RP is derived
+//! from the request Origin with a warning log.
 
 use crate::db::{get_config_value, record_audit};
 use crate::master_key::MasterKey;
@@ -200,7 +205,12 @@ async fn verify_admin_password(state: &AppState, auth: &AuthUser, password: &str
 
 /// Decrypt a stored GitHub secret value; None when undecryptable/empty.
 /// Current ciphertexts use the master key; legacy `enc:` values use the
-/// old JWT-derived key and are migrated at startup.
+/// old JWT-derived key and are migrated at startup. Plaintext rows are
+/// migrated to `enc2:` at startup (master_key::migrate_stored_secrets),
+/// so a plaintext value seen here was written after startup (hand-edited
+/// DB / unconfirmed import) and is refused, never silently accepted:
+/// the admin must re-enter the secret in settings, which stores it
+/// encrypted.
 fn decrypt_github_secret(master: &MasterKey, jwt_secret: &str, raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -208,8 +218,10 @@ fn decrypt_github_secret(master: &MasterKey, jwt_secret: &str, raw: &str) -> Opt
     }
     match master.decrypt(jwt_secret, "github-oauth", b"github_oauth_secret", raw) {
         Ok(Some(plain)) => Some(plain).filter(|v| !v.trim().is_empty()),
-        // Legacy plaintext value (hand-edited DB); accepted on read.
-        Ok(None) => Some(raw.to_string()),
+        Ok(None) => {
+            warn!("github oauth secret stored as plaintext; refusing it, re-enter the Client Secret in settings so it is stored encrypted");
+            None
+        }
         Err(e) => {
             warn!("github oauth secret undecryptable: {e}");
             None
@@ -309,7 +321,11 @@ pub async fn github_status(State(state): State<AppState>) -> ApiResult {
 fn github_configured(conn: &rusqlite::Connection) -> bool {
     truthy(get_config_value(conn, "github_login_enabled").as_deref())
         && get_config_value(conn, "github_oauth_client_id").is_some_and(|v| !v.trim().is_empty())
-        && get_config_value(conn, "github_oauth_secret").is_some_and(|v| !v.trim().is_empty())
+        // A plaintext secret is not "configured": startup migration
+        // encrypts legacy rows, and reads refuse plaintext (see
+        // decrypt_github_secret), so it must be re-entered in settings.
+        && get_config_value(conn, "github_oauth_secret")
+            .is_some_and(|v| MasterKey::is_encrypted(v.trim()))
 }
 
 fn github_client_id(conn: &rusqlite::Connection) -> String {
@@ -317,7 +333,8 @@ fn github_client_id(conn: &rusqlite::Connection) -> String {
 }
 
 /// Decrypt the stored client secret (config.rs stores `enc2:<b64>`
-/// under the master key; legacy `enc:`/plaintext still read).
+/// under the master key; legacy `enc:` still reads, plaintext is
+/// refused and must be re-entered).
 fn github_client_secret(state: &AppState, conn: &rusqlite::Connection) -> Option<String> {
     decrypt_github_secret(&state.master_key, &state.jwt_secret, &get_config_value(conn, "github_oauth_secret")?)
 }
@@ -556,7 +573,9 @@ async fn github_user_from_code(state: &AppState, code: &str, redirect_uri: &str)
         if !github_configured(&conn) {
             return Err("GitHub 登录未启用或未配置".into());
         }
-        let secret = github_client_secret(state, &conn).ok_or("GitHub Client Secret 无效")?;
+        let secret = github_client_secret(state, &conn).ok_or(
+            "GitHub Client Secret 无效或以明文存储，请在系统设置中重新填写 Client Secret 后再试",
+        )?;
         (github_client_id(&conn), secret)
     };
     let resp = state
@@ -789,21 +808,150 @@ fn challenges() -> &'static Mutex<HashMap<String, Challenge>> {
     CHALLENGES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// (rp_id, origin) from the Origin header; HTTPS required except localhost.
-fn rp_from_headers(headers: &HeaderMap) -> Result<(String, String), String> {
-    let origin = headers
+/// Explicit panel-domain config keys, in priority order. None of these
+/// shipped historically (the panel address lives in `ip`, see below),
+/// but an admin can set `panel_domain` via config update to pin the
+/// WebAuthn RP; the aliases cover restored/foreign configs.
+const PANEL_DOMAIN_KEYS: [&str; 4] = ["panel_domain", "panel_url", "site_url", "app_url"];
+
+/// Pick the configured panel origin to pin the RP to, if any.
+///
+/// An explicit panel-domain key always pins (an invalid value then
+/// fails closed in `parse_configured_panel_origin`). The legacy `ip`
+/// config is the *backend* address agents dial (`ip:port` or
+/// `domain:port`, possibly behind CDN/proxy), so a bare host:port there
+/// is not necessarily the browser origin and must not pin the RP; only
+/// an explicit `https://domain[:port]` (or `http://localhost[:port]`)
+/// value is an unambiguous browser origin and pins.
+fn select_configured_panel_origin(
+    explicit: Option<&str>,
+    ip_config: Option<&str>,
+) -> Option<String> {
+    if let Some(v) = explicit.map(str::trim).filter(|v| !v.is_empty()) {
+        return Some(v.to_string());
+    }
+    let ip = ip_config.map(str::trim).filter(|v| !v.is_empty())?;
+    let url = url::Url::parse(ip).ok()?;
+    let host = url.host_str()?;
+    let local = host == "localhost";
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && local);
+    // Domain hosts only: an IP literal cannot be an RP ID, and an
+    // https://<ip> backend address says nothing about the browser
+    // domain the admin actually uses.
+    let domain_ok = local || host.parse::<std::net::IpAddr>().is_err();
+    let path_ok = matches!(url.path(), "" | "/");
+    if scheme_ok && domain_ok && path_ok && url.username().is_empty() && url.password().is_none() {
+        Some(ip.to_string())
+    } else {
+        None
+    }
+}
+
+fn configured_panel_origin(conn: &rusqlite::Connection) -> Option<String> {
+    let explicit = PANEL_DOMAIN_KEYS
+        .iter()
+        .find_map(|key| get_config_value(conn, key).filter(|v| !v.trim().is_empty()));
+    select_configured_panel_origin(
+        explicit.as_deref(),
+        get_config_value(conn, "ip").as_deref(),
+    )
+}
+
+/// Parse a configured panel domain/origin into (rp_id, origin).
+/// Accepts `panel.example.com`, `panel.example.com:8443`,
+/// `https://panel.example.com[:port]` and the localhost http exception.
+/// Anything else (IP literal, http non-localhost, path/query/userinfo)
+/// is a hard error: a configured pin must never silently fall back to
+/// request-derived values.
+fn parse_configured_panel_origin(raw: &str) -> Result<(String, String), String> {
+    let raw = raw.trim().trim_end_matches('/');
+    let with_scheme = if raw.contains("://") {
+        raw.to_string()
+    } else if raw == "localhost" || raw.starts_with("localhost:") {
+        format!("http://{raw}")
+    } else {
+        format!("https://{raw}")
+    };
+    let url = url::Url::parse(&with_scheme)
+        .map_err(|_| "面板域名配置无效，请在系统设置中将 panel_domain（或面板地址 ip）改为 https://面板域名".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or("面板域名配置无效，请在系统设置中将 panel_domain（或面板地址 ip）改为 https://面板域名")?
+        .to_ascii_lowercase();
+    let local = host == "localhost";
+    if !local && host.parse::<std::net::IpAddr>().is_ok() {
+        return Err("面板域名配置是 IP 地址，通行证密钥的 RP ID 必须是域名；请将 panel_domain（或面板地址 ip）改为 https://面板域名".into());
+    }
+    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+        return Err("面板域名配置必须使用 https（本地开发可用 http://localhost），请修正 panel_domain（或面板地址 ip）".into());
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err("面板域名配置只能是域名或 https://域名[:端口]，不能带路径/参数/账号".into());
+    }
+    let origin = match url.port() {
+        // Url::port() is None for the scheme's default port, so the
+        // origin is already normalized (no :443 / :80 suffix).
+        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+        None => format!("{}://{}", url.scheme(), host),
+    };
+    Ok((host, origin))
+}
+
+/// Normalize a request Origin header to scheme://host[:port], or None
+/// when it is not a well-formed origin.
+fn normalize_request_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    Some(match url.port() {
+        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+        None => format!("{}://{}", url.scheme(), host),
+    })
+}
+
+/// (rp_id, origin) for a passkey ceremony.
+///
+/// When a panel domain is configured the RP ID is that domain and the
+/// request Origin must match the configured origin exactly — a passkey
+/// ceremony arriving on any other host (alternate domain pointing at
+/// this panel, phishing mirror) is refused. Without configuration the
+/// RP is derived from the request Origin (HTTPS required except
+/// localhost) and a warning is logged so the operator knows to pin it.
+fn resolve_rp(headers: &HeaderMap, configured: Option<&str>) -> Result<(String, String), String> {
+    let request_origin = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .ok_or("缺少 Origin，通行证密钥需要通过面板域名访问")?
         .trim()
         .to_string();
-    let url = url::Url::parse(&origin).map_err(|_| "Origin 无效".to_string())?;
+    if let Some(configured) = configured {
+        let (rp_id, origin) = parse_configured_panel_origin(configured)?;
+        if normalize_request_origin(&request_origin).as_deref() != Some(origin.as_str()) {
+            return Err(format!(
+                "通行证密钥只能通过面板配置域名 {origin} 使用，当前访问来源与配置域名不匹配"
+            ));
+        }
+        return Ok((rp_id, origin));
+    }
+    let url = url::Url::parse(&request_origin).map_err(|_| "Origin 无效".to_string())?;
     let host = url.host_str().ok_or("Origin 无效")?.to_string();
     let local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
     if url.scheme() != "https" && !(url.scheme() == "http" && local) {
         return Err("通行证密钥需要 HTTPS 域名访问面板（本地开发可用 http://localhost）".into());
     }
-    Ok((host, origin.trim_end_matches('/').to_string()))
+    let origin = normalize_request_origin(&request_origin).ok_or("Origin 无效")?;
+    warn!(
+        origin = %origin,
+        "webauthn RP ID/origin derived from request Origin (no panel domain configured); set panel_domain or an https:// panel address in the ip config to pin it"
+    );
+    Ok((host, origin))
 }
 
 fn new_challenge(kind: &'static str, user_id: i64, rp_id: String, origin: String) -> Option<(String, Vec<u8>)> {
@@ -865,7 +1013,13 @@ pub async fn passkey_register_begin(
     if let Err(_) = verify_admin_password(&state, &auth, &str_field(&req, &["password"]), &ip).await {
         return err_msg("当前密码不正确或无权限");
     }
-    let (rp_id, origin) = match rp_from_headers(&headers) {
+    let configured = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        configured_panel_origin(&conn)
+    };
+    let (rp_id, origin) = match resolve_rp(&headers, configured.as_deref()) {
         Ok(v) => v,
         Err(e) => return err_msg(e),
     };
@@ -918,7 +1072,13 @@ pub async fn passkey_login_begin(
     if !alt_auth_rate_ok(&state, "passkey_login_begin", &ip).await {
         return err_msg("请求过于频繁，请稍后再试");
     }
-    let (rp_id, origin) = match rp_from_headers(&headers) {
+    let configured = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        configured_panel_origin(&conn)
+    };
+    let (rp_id, origin) = match resolve_rp(&headers, configured.as_deref()) {
         Ok(v) => v,
         Err(e) => return err_msg(e),
     };
@@ -970,8 +1130,11 @@ fn check_client_data(client_data: &[u8], expected_type: &str, challenge: &[u8], 
     if value.get("origin").and_then(|v| v.as_str()) != Some(origin) {
         return Err("通行证来源不匹配".into());
     }
-    if value.get("crossOrigin").and_then(|v| v.as_bool()) == Some(true) {
-        return Err("通行证跨源响应不被接受".into());
+    // crossOrigin must be absent or literally false; a truthy
+    // non-boolean (e.g. "true") must not slip past the check.
+    match value.get("crossOrigin") {
+        None | Some(Value::Bool(false)) => {}
+        Some(_) => return Err("通行证跨源响应不被接受".into()),
     }
     Ok(())
 }
@@ -1575,6 +1738,123 @@ mod tests {
         })
         .to_string();
         assert!(check_client_data(cross.as_bytes(), "webauthn.get", &challenge, "https://panel.example.com").is_err());
+        // Non-boolean truthy crossOrigin must not bypass the check,
+        // and an explicit false is fine.
+        let cross_str = json!({
+            "type": "webauthn.get",
+            "challenge": URL_SAFE_NO_PAD.encode(&challenge),
+            "origin": "https://panel.example.com",
+            "crossOrigin": "true",
+        })
+        .to_string();
+        assert!(check_client_data(cross_str.as_bytes(), "webauthn.get", &challenge, "https://panel.example.com").is_err());
+        let same_origin = json!({
+            "type": "webauthn.get",
+            "challenge": URL_SAFE_NO_PAD.encode(&challenge),
+            "origin": "https://panel.example.com",
+            "crossOrigin": false,
+        })
+        .to_string();
+        assert!(check_client_data(same_origin.as_bytes(), "webauthn.get", &challenge, "https://panel.example.com").is_ok());
+    }
+
+    #[test]
+    fn rp_pinned_to_configured_panel_domain() {
+        let h = headers_with("panel.example.com", Some("https://panel.example.com"));
+        // Explicit domain config (bare or URL form) pins RP + origin.
+        for configured in ["panel.example.com", "https://panel.example.com", "https://panel.example.com:443/"] {
+            assert_eq!(
+                resolve_rp(&h, Some(configured)).unwrap(),
+                ("panel.example.com".to_string(), "https://panel.example.com".to_string()),
+                "{configured}"
+            );
+        }
+        // Any other origin is refused, even a subdomain or same host
+        // over http / another port.
+        for origin in [
+            "https://evil.example.com",
+            "https://sub.panel.example.com",
+            "http://panel.example.com",
+            "https://panel.example.com:8443",
+        ] {
+            let other = headers_with("panel.example.com", Some(origin));
+            assert!(resolve_rp(&other, Some("panel.example.com")).is_err(), "{origin}");
+        }
+        // Configured non-default port must match exactly.
+        let hp = headers_with("panel.example.com:8443", Some("https://panel.example.com:8443"));
+        assert_eq!(
+            resolve_rp(&hp, Some("https://panel.example.com:8443")).unwrap().0,
+            "panel.example.com"
+        );
+        assert!(resolve_rp(&h, Some("https://panel.example.com:8443")).is_err());
+        // Invalid configured values fail closed, never derive.
+        for bad in ["http://panel.example.com", "https://1.2.3.4", "1.2.3.4:6365", "https://panel.example.com/admin", "https://user@panel.example.com"] {
+            assert!(resolve_rp(&h, Some(bad)).is_err(), "{bad}");
+        }
+        // Localhost http exception, pinned exactly.
+        let hl = headers_with("localhost:5173", Some("http://localhost:5173"));
+        assert_eq!(
+            resolve_rp(&hl, Some("http://localhost:5173")).unwrap(),
+            ("localhost".to_string(), "http://localhost:5173".to_string())
+        );
+        assert!(resolve_rp(&hl, Some("localhost:9999")).is_err());
+        // No configuration: derive from Origin (https / localhost only).
+        assert_eq!(resolve_rp(&h, None).unwrap().0, "panel.example.com");
+        let h_http = headers_with("panel.example.com", Some("http://panel.example.com"));
+        assert!(resolve_rp(&h_http, None).is_err());
+        assert!(resolve_rp(&HeaderMap::new(), None).is_err());
+    }
+
+    #[test]
+    fn configured_panel_origin_selection() {
+        // Explicit key wins over ip.
+        assert_eq!(
+            select_configured_panel_origin(Some("panel.example.com"), Some("https://other.example.com")).as_deref(),
+            Some("panel.example.com")
+        );
+        // ip as explicit https domain URL pins...
+        assert_eq!(
+            select_configured_panel_origin(None, Some("https://panel.example.com")).as_deref(),
+            Some("https://panel.example.com")
+        );
+        assert_eq!(
+            select_configured_panel_origin(Some("  "), Some("http://localhost:6365")).as_deref(),
+            Some("http://localhost:6365")
+        );
+        // ...but the backend-address forms do not: bare ip:port /
+        // domain:port and https://<ip> say nothing about the browser
+        // origin, so the RP stays derived (with a warning log).
+        for ip in ["1.2.3.4:6365", "panel.example.com:6365", "https://1.2.3.4:6365", "http://panel.example.com", ""] {
+            assert_eq!(select_configured_panel_origin(None, Some(ip)), None, "{ip}");
+        }
+        assert_eq!(select_configured_panel_origin(None, None), None);
+    }
+
+    #[test]
+    fn plaintext_github_secret_refused_on_read() {
+        let master = MasterKey::from_bytes([5u8; 32], "test");
+        assert_eq!(decrypt_github_secret(&master, "jwt", "plain-secret"), None);
+        let enc = encrypt_github_secret(&master, "real-secret").unwrap();
+        assert_eq!(
+            decrypt_github_secret(&master, "jwt", &enc).as_deref(),
+            Some("real-secret")
+        );
+        // Plaintext in the DB does not count as configured either.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE vite_config (name TEXT PRIMARY KEY, value TEXT, time INTEGER);
+             INSERT INTO vite_config VALUES ('github_login_enabled', 'true', 0);
+             INSERT INTO vite_config VALUES ('github_oauth_client_id', 'cid', 0);
+             INSERT INTO vite_config VALUES ('github_oauth_secret', 'plain-secret', 0);",
+        )
+        .unwrap();
+        assert!(!github_configured(&conn));
+        conn.execute(
+            "UPDATE vite_config SET value = ?1 WHERE name = 'github_oauth_secret'",
+            params![enc],
+        )
+        .unwrap();
+        assert!(github_configured(&conn));
     }
 
     #[test]

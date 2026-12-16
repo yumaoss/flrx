@@ -1,6 +1,6 @@
 use crate::db::{get_config_value, set_config_value};
 use crate::routes::helpers::{
-    billing_cycle_start_sec, err_code, err_msg, extract_client_ip, ok, ok_empty, str_field, ApiResult,
+    billing_cycle_start_sec, effective_traffic_adjust, err_code, err_msg, extract_client_ip, ok, ok_empty, str_field, ApiResult,
 };
 use crate::state::AppState;
 use axum::{
@@ -461,7 +461,7 @@ pub async fn public_status(
             .unwrap_or_default();
 
         let Ok(mut stmt) = conn.prepare(
-            "SELECT id, name, region, region_detected, group_name, public_note, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, status_visible, price, currency, renewal_cycle, traffic_quota_gb, expiry_time, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, traffic_calc
+            "SELECT id, name, region, region_detected, group_name, public_note, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, status_visible, price, currency, renewal_cycle, traffic_quota_gb, expiry_time, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, traffic_calc, COALESCE(traffic_adjust_period, 0)
              FROM node ORDER BY inx ASC, id ASC",
         ) else {
             return err_code(-2, "数据库错误");
@@ -490,6 +490,7 @@ pub async fn public_status(
                     r.get::<_, i64>(18)?,
                     r.get::<_, i64>(19)?,
                     r.get::<_, String>(20)?,
+                    r.get::<_, i64>(21)?,
                 ))
             })
             .ok()
@@ -535,13 +536,15 @@ pub async fn public_status(
                     }
                 }
                 for r in &rows {
-                    if node_since.contains_key(&r.0) {
+                    if let Some(&since) = node_since.get(&r.0) {
                         let (inf, outf) = raw_totals.get(&r.0).copied().unwrap_or((0, 0));
+                        let (adj_up, adj_down) =
+                            effective_traffic_adjust(r.18, r.19, r.21, since);
                         month_traffic.insert(
                             r.0,
                             (
-                                inf.saturating_add(r.19).max(0),
-                                outf.saturating_add(r.18).max(0),
+                                inf.saturating_add(adj_down).max(0),
+                                outf.saturating_add(adj_up).max(0),
                             ),
                         );
                     }
@@ -599,7 +602,7 @@ pub async fn public_status(
     let mut d30_pcts = Vec::new();
 
     for (
-        (id, name, region, det, grp, note, os, _kernel, arch, cpu_name, virt, _visible, price, currency, cycle, quota_gb, expiry_opt, _, _, _, traffic_calc),
+        (id, name, region, det, grp, note, os, _kernel, arch, cpu_name, virt, _visible, price, currency, cycle, quota_gb, expiry_opt, _, _, _, traffic_calc, _),
         (month_down, month_up),
         up_rows,
     ) in rows_data
@@ -994,8 +997,22 @@ pub async fn public_status_ping_history(
 
 const THEME_PACKAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const THEME_EXTRACTED_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Per-file cap, enforced both at install time and when serving: a
+/// file larger than this could not have come from a valid package.
 const THEME_FILE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const THEME_MAX_ENTRIES: usize = 2000;
+/// theme.json cap, checked before reading (not just after) so a huge
+/// manifest placed on disk is never loaded into memory.
+const THEME_MANIFEST_MAX_BYTES: u64 = 256 * 1024;
+/// Hard cap on the tar stream the GzDecoder may produce: extracted
+/// data plus generous per-entry header/padding/pax overhead. Without
+/// it, entries we skip without reading (directories, pax extensions
+/// the tar crate consumes internally) could declare gigabytes of
+/// zero padding and keep the decoder spinning on a small package;
+/// past this cap the stream reads as truncated and the package is
+/// refused.
+const THEME_TAR_DECOMPRESSED_MAX_BYTES: u64 =
+    THEME_EXTRACTED_MAX_BYTES + (THEME_MAX_ENTRIES as u64) * 4096 + 1024 * 1024;
 const THEME_API_VERSION: i64 = 1;
 
 /// CSP for status-theme documents (/status*, /status-preview*), builtin
@@ -1080,7 +1097,7 @@ fn manifest_str(v: &Value, key: &str, max: usize) -> String {
 /// Parse and validate theme.json. `short` is the install directory name,
 /// so it must be a plain identifier and may not shadow the builtin.
 fn parse_theme_manifest(bytes: &[u8]) -> Result<ThemeManifest, String> {
-    if bytes.len() > 256 * 1024 {
+    if bytes.len() as u64 > THEME_MANIFEST_MAX_BYTES {
         return Err("theme.json 过大".into());
     }
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("theme.json 解析失败: {e}"))?;
@@ -1194,11 +1211,17 @@ fn read_theme_package(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     };
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
-        let mut tar = tar::Archive::new(gz);
+        // Bound total decompression (see THEME_TAR_DECOMPRESSED_MAX_BYTES):
+        // skipped entries are discarded through this reader, so their
+        // declared padding cannot keep the decoder busy unbounded.
+        let mut tar = tar::Archive::new(gz.take(THEME_TAR_DECOMPRESSED_MAX_BYTES));
         let entries = tar.entries().map_err(|e| format!("主题包读取失败: {e}"))?;
         let mut seen = 0usize;
+        let mut declared_total: u64 = 0;
         for entry in entries {
             let mut entry = entry.map_err(|e| format!("主题包读取失败: {e}"))?;
+            // Every entry counts, directories included: a package of
+            // nothing but directory entries hits the same cap.
             seen += 1;
             if seen > THEME_MAX_ENTRIES {
                 return Err("主题包条目过多".into());
@@ -1212,20 +1235,38 @@ fn read_theme_package(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
                 .map_err(|e| format!("主题包路径无效: {e}"))?
                 .to_string_lossy()
                 .to_string();
+            let declared = entry
+                .header()
+                .size()
+                .map_err(|e| format!("主题包条目大小无效: {e}"))?;
             if etype.is_dir() {
+                // A directory carries no data; a non-zero declared size
+                // is padding the iterator would have to decompress and
+                // discard just to reach the next header.
+                if declared != 0 {
+                    return Err(format!("主题包内目录条目声明了非零大小: {raw_path}"));
+                }
                 validate_theme_entry_path(&format!("{raw_path}/"))?;
                 continue;
             }
             if !etype.is_file() {
                 return Err(format!("主题包内不允许特殊文件: {raw_path}"));
             }
-            let Some(path) = validate_theme_entry_path(&raw_path)? else {
-                continue;
-            };
-            let size = entry.header().size().unwrap_or(0);
-            if size > THEME_FILE_MAX_BYTES {
-                return Err(format!("主题包内文件过大: {path}"));
+            if declared > THEME_FILE_MAX_BYTES {
+                return Err(format!("主题包内文件过大: {raw_path}"));
             }
+            // Refuse on declared size before decompressing this entry,
+            // so the extracted cap bounds work done, not just bytes kept.
+            declared_total = declared_total.saturating_add(declared);
+            if declared_total > THEME_EXTRACTED_MAX_BYTES {
+                return Err("主题包解压后超过 64MB 上限".into());
+            }
+            // A regular file must normalize to a real path; silently
+            // skipping one (".", "assets/") would discard its declared
+            // bytes through the decoder for every such entry.
+            let Some(path) = validate_theme_entry_path(&raw_path)? else {
+                return Err(format!("主题包内路径无效: {raw_path}"));
+            };
             let mut data = Vec::new();
             entry
                 .by_ref()
@@ -1240,9 +1281,11 @@ fn read_theme_package(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     } else if bytes.starts_with(b"PK\x03\x04") {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
             .map_err(|e| format!("主题包读取失败: {e}"))?;
+        // zip.len() counts every central-directory entry, dirs included.
         if zip.len() > THEME_MAX_ENTRIES {
             return Err("主题包条目过多".into());
         }
+        let mut declared_total: u64 = 0;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| format!("主题包读取失败: {e}"))?;
             // Unix symlink entries carry the link type in the mode bits.
@@ -1256,18 +1299,25 @@ fn read_theme_package(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
                 .map_err(|e| format!("主题包路径无效: {e}"))?
                 .to_string();
             if entry.is_dir() {
+                if entry.size() != 0 {
+                    return Err(format!("主题包内目录条目声明了非零大小: {raw_path}"));
+                }
                 validate_theme_entry_path(&raw_path)?;
                 continue;
             }
             if !entry.is_file() {
                 continue;
             }
-            let Some(path) = validate_theme_entry_path(&raw_path)? else {
-                continue;
-            };
             if entry.size() > THEME_FILE_MAX_BYTES {
-                return Err(format!("主题包内文件过大: {path}"));
+                return Err(format!("主题包内文件过大: {raw_path}"));
             }
+            declared_total = declared_total.saturating_add(entry.size());
+            if declared_total > THEME_EXTRACTED_MAX_BYTES {
+                return Err("主题包解压后超过 64MB 上限".into());
+            }
+            let Some(path) = validate_theme_entry_path(&raw_path)? else {
+                return Err(format!("主题包内路径无效: {raw_path}"));
+            };
             let mut data = Vec::new();
             entry
                 .by_ref()
@@ -1335,9 +1385,127 @@ fn theme_preview_file(dir: &std::path::Path, manifest: &ThemeManifest) -> Option
     None
 }
 
+/// Identity of a theme.json on disk for cache invalidation. The inode
+/// matters because install replaces a theme by renaming a fresh temp
+/// directory into place: the path stays the same, the file does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ManifestStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    ino: u64,
+}
+
+fn manifest_stamp(meta: &std::fs::Metadata) -> Option<ManifestStamp> {
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some(ManifestStamp {
+        // No mtime, no trustworthy stamp: caller bypasses the cache.
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+        ino,
+    })
+}
+
+/// Parsed-manifest cache keyed by theme directory. The public status
+/// routes resolve the active theme on every request; without this each
+/// one re-read and re-parsed theme.json. Only the parse result is
+/// cached (including "invalid", so a broken manifest is not re-parsed
+/// per request either) — the short/index.html checks in
+/// `read_installed_manifest` still run fresh on every call.
+#[derive(Default)]
+struct ManifestCache {
+    entries: HashMap<PathBuf, (ManifestStamp, Option<ThemeManifest>)>,
+}
+
+/// Bound on cached directories; theme dirs are admin-installed, so
+/// this is generous. At the cap the cache clears rather than growing
+/// (a scan over a directory full of junk folders cannot bloat it).
+const MANIFEST_CACHE_MAX_ENTRIES: usize = 128;
+
+impl ManifestCache {
+    /// Outer None = miss; inner None = cached "invalid manifest".
+    fn get(&self, dir: &std::path::Path, stamp: ManifestStamp) -> Option<Option<ThemeManifest>> {
+        match self.entries.get(dir) {
+            Some((cached_stamp, manifest)) if *cached_stamp == stamp => {
+                Some(manifest.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn insert(
+        &mut self,
+        dir: PathBuf,
+        stamp: ManifestStamp,
+        manifest: Option<ThemeManifest>,
+    ) {
+        if !self.entries.contains_key(&dir) && self.entries.len() >= MANIFEST_CACHE_MAX_ENTRIES {
+            self.entries.clear();
+        }
+        self.entries.insert(dir, (stamp, manifest));
+    }
+}
+
+fn manifest_cache() -> &'static std::sync::Mutex<ManifestCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ManifestCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ManifestCache::default()))
+}
+
+/// Lock the manifest cache, or None if poisoned (callers then just
+/// read from disk; a poisoned cache must not fail public requests).
+fn lock_manifest_cache() -> Option<std::sync::MutexGuard<'static, ManifestCache>> {
+    manifest_cache().lock().ok()
+}
+
+/// Read and parse dir/theme.json with the size cap checked before any
+/// bytes are loaded. Returns the parse result plus the stamp of the
+/// file actually read, or None when there is nothing cacheable (file
+/// missing/unreadable — an install may be about to create it).
+fn load_manifest_uncached(
+    dir: &std::path::Path,
+) -> Option<(Option<ManifestStamp>, Option<ThemeManifest>)> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(dir.join("theme.json")).ok()?;
+    let meta = file.metadata().ok()?;
+    let stamp = manifest_stamp(&meta);
+    if !meta.is_file() || meta.len() > THEME_MANIFEST_MAX_BYTES {
+        return Some((stamp, None));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // take(cap + 1): a file that grows between metadata and read is
+    // still bounded, and parse_theme_manifest refuses the overflow.
+    if file
+        .take(THEME_MANIFEST_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return None;
+    }
+    Some((stamp, parse_theme_manifest(&bytes).ok()))
+}
+
 fn read_installed_manifest(dir: &std::path::Path) -> Option<ThemeManifest> {
-    let bytes = std::fs::read(dir.join("theme.json")).ok()?;
-    let manifest = parse_theme_manifest(&bytes).ok()?;
+    // Cheap stat first: on a cache hit this is the only manifest IO
+    // (plus the index.html check below), no read and no parse.
+    let stamp = std::fs::metadata(dir.join("theme.json"))
+        .ok()
+        .and_then(|meta| manifest_stamp(&meta));
+    let manifest = match stamp.and_then(|s| lock_manifest_cache()?.get(dir, s)) {
+        Some(cached) => cached,
+        None => {
+            let (read_stamp, parsed) = load_manifest_uncached(dir)?;
+            if let (Some(s), Some(mut cache)) = (read_stamp, lock_manifest_cache()) {
+                cache.insert(dir.to_path_buf(), s, parsed.clone());
+            }
+            parsed
+        }
+    }?;
     // The directory name is authoritative; a renamed folder whose
     // manifest disagrees is not a theme we installed.
     if dir.file_name().and_then(|n| n.to_str()) != Some(manifest.short.as_str()) {
@@ -2154,20 +2322,21 @@ pub async fn status_theme_preview(
     if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    match tokio::fs::read(&canon_file).await {
-        Ok(bytes) => {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_TYPE,
-                guess_mime(&canon_file).parse().unwrap(),
-            );
-            headers.insert(
-                header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("private, max-age=300"),
-            );
-            (StatusCode::OK, headers, bytes).into_response()
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        guess_mime(&canon_file).parse().unwrap(),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, max-age=300"),
+    );
+    match theme_file_response(&canon_file, headers).await {
+        Ok(resp) => resp,
+        Err(ThemeFileError::TooLarge) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "theme file too large").into_response()
         }
-        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(ThemeFileError::Io) => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
 
@@ -2248,7 +2417,7 @@ pub async fn serve_status_root(
     if !status_page_enabled(&state) {
         return (StatusCode::NOT_FOUND, "状态页未启用").into_response();
     }
-    serve_status_asset(&state, &active_theme_dir(&state), "index.html", false).await
+    serve_status_asset(&active_theme_dir(&state), "index.html", false).await
 }
 
 pub async fn serve_status_path(
@@ -2260,7 +2429,7 @@ pub async fn serve_status_path(
     }
     let clean = path.trim_start_matches('/');
     let rel = if clean.is_empty() { "index.html" } else { clean };
-    serve_status_asset(&state, &active_theme_dir(&state), rel, false).await
+    serve_status_asset(&active_theme_dir(&state), rel, false).await
 }
 
 fn request_is_admin(state: &AppState, headers: &HeaderMap) -> bool {
@@ -2331,7 +2500,7 @@ async fn serve_status_preview(
     };
     // Preview is admin-only and works while the public page is off;
     // its responses are never shared-cacheable.
-    serve_status_asset(state, &dir, rel, true).await
+    serve_status_asset(&dir, rel, true).await
 }
 
 /// Normalize a requested theme path: empty and `.` segments drop out
@@ -2358,8 +2527,69 @@ fn normalize_status_rel_path(rel_path: &str) -> Option<String> {
     })
 }
 
+enum ThemeFileError {
+    Io,
+    TooLarge,
+}
+
+/// Stream one theme file with the per-file cap enforced. The whole
+/// file is never held in memory (a public asset request used to load
+/// it fully, per request), and a file over THEME_FILE_MAX_BYTES —
+/// which no valid package could have installed — is refused with
+/// TooLarge instead of being served. The cap is re-checked while
+/// streaming in case the file grows after the metadata check; the
+/// stream then errors rather than sending past the cap. Callers add
+/// their own headers; CSP/ACAO for theme paths come from the
+/// security-headers middleware and are unaffected.
+async fn theme_file_response(
+    target: &std::path::Path,
+    mut headers: HeaderMap,
+) -> Result<axum::response::Response, ThemeFileError> {
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::File::open(target)
+        .await
+        .map_err(|_| ThemeFileError::Io)?;
+    let meta = file.metadata().await.map_err(|_| ThemeFileError::Io)?;
+    if !meta.is_file() {
+        return Err(ThemeFileError::Io);
+    }
+    if meta.len() > THEME_FILE_MAX_BYTES {
+        return Err(ThemeFileError::TooLarge);
+    }
+    if let Ok(len) = meta.len().to_string().parse() {
+        headers.insert(header::CONTENT_LENGTH, len);
+    }
+    let stream = futures_util::stream::unfold(
+        (Some(file), 0u64),
+        |(state, sent)| async move {
+            let mut file = state?;
+            // One byte past the cap is enough to detect growth.
+            let want = (THEME_FILE_MAX_BYTES + 1 - sent).min(65_536) as usize;
+            let mut buf = vec![0u8; want];
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) if sent + n as u64 > THEME_FILE_MAX_BYTES => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "theme file exceeds size cap",
+                    )),
+                    (None, sent),
+                )),
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)),
+                        (Some(file), sent + n as u64),
+                    ))
+                }
+                Err(e) => Some((Err(e), (None, sent))),
+            }
+        },
+    );
+    Ok((StatusCode::OK, headers, axum::body::Body::from_stream(stream)).into_response())
+}
+
 async fn serve_status_asset(
-    _state: &AppState,
     base_dir: &std::path::Path,
     rel_path: &str,
     private_cache: bool,
@@ -2395,22 +2625,22 @@ async fn serve_status_asset(
             }
         }
     };
-    match tokio::fs::read(&target).await {
-        Ok(bytes) => {
-            let mime = guess_mime(&target);
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
-            if private_cache {
-                headers.insert(
-                    header::CACHE_CONTROL,
-                    axum::http::HeaderValue::from_static("private, no-cache"),
-                );
-            } else if let Some(cc) = asset_cache_control(&canon_base, &target) {
-                headers.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static(cc));
-            }
-            (StatusCode::OK, headers, bytes).into_response()
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, guess_mime(&target).parse().unwrap());
+    if private_cache {
+        headers.insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-cache"),
+        );
+    } else if let Some(cc) = asset_cache_control(&canon_base, &target) {
+        headers.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static(cc));
+    }
+    match theme_file_response(&target, headers).await {
+        Ok(resp) => resp,
+        Err(ThemeFileError::TooLarge) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "theme file too large").into_response()
         }
-        Err(_) => (
+        Err(ThemeFileError::Io) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
             "<html><body><h3>FLYX Status Page</h3><p>Status theme not built yet.</p></body></html>".as_bytes().to_vec(),
@@ -2730,6 +2960,192 @@ mod tests {
         }
         assert!(read_theme_package(&evil).is_err());
         assert!(read_theme_package(b"plain text").is_err());
+    }
+
+    fn tar_gz_entries(entries: &[(String, tar::EntryType, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let enc = flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            for (path, etype, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_entry_type(*etype);
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                builder.append_data(&mut hdr, path, &data[..]).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn theme_package_directory_entries_count_and_carry_no_data() {
+        let dirs = |n: usize| {
+            (0..n)
+                .map(|i| (format!("d{i}/"), tar::EntryType::Directory, Vec::new()))
+                .collect::<Vec<_>>()
+        };
+        // Directories count toward the entry cap like files do.
+        assert!(read_theme_package(&tar_gz_entries(&dirs(THEME_MAX_ENTRIES)))
+            .unwrap()
+            .is_empty());
+        let err = read_theme_package(&tar_gz_entries(&dirs(THEME_MAX_ENTRIES + 1))).unwrap_err();
+        assert!(err.contains("条目过多"), "{err}");
+        // A directory declaring data would make the iterator decompress
+        // and discard that padding; refuse it outright.
+        let evil = vec![(
+            "assets/".to_string(),
+            tar::EntryType::Directory,
+            vec![0u8; 4096],
+        )];
+        let err = read_theme_package(&tar_gz_entries(&evil)).unwrap_err();
+        assert!(err.contains("非零大小"), "{err}");
+        // A regular file whose path normalizes to nothing (directory
+        // spelling) is refused, not skipped past its declared bytes.
+        let evil = vec![(
+            "assets/".to_string(),
+            tar::EntryType::Regular,
+            vec![0u8; 4096],
+        )];
+        assert!(read_theme_package(&tar_gz_entries(&evil)).is_err());
+    }
+
+    fn temp_theme_dir(short: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flyx-status-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dir = root.join(short);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn manifest_cache_hits_only_on_same_stamp_and_is_bounded() {
+        let mut cache = ManifestCache::default();
+        let stamp = ManifestStamp {
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            len: 10,
+            ino: 1,
+        };
+        let manifest =
+            parse_theme_manifest(br#"{"name":"T","short":"demo","version":"1"}"#).unwrap();
+        cache.insert(PathBuf::from("/themes/demo"), stamp, Some(manifest));
+        assert_eq!(
+            cache
+                .get(std::path::Path::new("/themes/demo"), stamp)
+                .unwrap()
+                .unwrap()
+                .short,
+            "demo"
+        );
+        // Any stamp change (mtime, length, inode from a rename-install)
+        // is a miss, as is a different directory.
+        for changed in [
+            ManifestStamp {
+                modified: std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1),
+                ..stamp
+            },
+            ManifestStamp { len: 11, ..stamp },
+            ManifestStamp { ino: 2, ..stamp },
+        ] {
+            assert!(cache.get(std::path::Path::new("/themes/demo"), changed).is_none());
+        }
+        assert!(cache.get(std::path::Path::new("/themes/other"), stamp).is_none());
+        // Invalid manifests are cached too, so they are not re-parsed
+        // on every public request.
+        cache.insert(PathBuf::from("/themes/broken"), stamp, None);
+        assert!(matches!(
+            cache.get(std::path::Path::new("/themes/broken"), stamp),
+            Some(None)
+        ));
+        for i in 0..MANIFEST_CACHE_MAX_ENTRIES + 5 {
+            cache.insert(PathBuf::from(format!("/themes/t{i}")), stamp, None);
+        }
+        assert!(cache.entries.len() <= MANIFEST_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn installed_manifest_size_cap_and_cache_invalidation() {
+        let dir = temp_theme_dir("demo");
+        std::fs::write(dir.join("index.html"), "<html/>").unwrap();
+        // Oversize theme.json (valid JSON plus padding) is refused
+        // without being loaded.
+        let mut oversize = br#"{"name":"T","short":"demo","version":"1"}"#.to_vec();
+        oversize.resize(THEME_MANIFEST_MAX_BYTES as usize + 1, b' ');
+        std::fs::write(dir.join("theme.json"), &oversize).unwrap();
+        assert!(read_installed_manifest(&dir).is_none());
+        // Replacing it invalidates the cached negative result.
+        std::fs::write(
+            dir.join("theme.json"),
+            br#"{"name":"T","short":"demo","version":"1"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_installed_manifest(&dir).unwrap().version, "1");
+        // A changed manifest (different length) is re-read, not served
+        // stale from the cache.
+        std::fs::write(
+            dir.join("theme.json"),
+            br#"{"name":"T","short":"demo","version":"2.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_installed_manifest(&dir).unwrap().version, "2.0");
+        // index.html presence is checked fresh even on a cache hit.
+        std::fs::remove_file(dir.join("index.html")).unwrap();
+        assert!(read_installed_manifest(&dir).is_none());
+        std::fs::write(dir.join("index.html"), "<html/>").unwrap();
+        assert!(read_installed_manifest(&dir).is_some());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn theme_asset_streams_and_refuses_oversize() {
+        let dir = temp_theme_dir("demo");
+        std::fs::write(dir.join("index.html"), "<html>hi</html>").unwrap();
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("assets/app.js"), "console.log(1)").unwrap();
+        std::fs::write(dir.join("theme.json"), "{}").unwrap();
+
+        let resp = serve_status_asset(&dir, "assets/app.js", false).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "14");
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"console.log(1)");
+
+        let resp = serve_status_asset(&dir, "index.html", true).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-cache"
+        );
+
+        // Over the per-file cap: refused with 413, not loaded/served.
+        // Sparse, so the test does not write 32MB.
+        let big = std::fs::File::create(dir.join("big.wasm")).unwrap();
+        big.set_len(THEME_FILE_MAX_BYTES + 1).unwrap();
+        drop(big);
+        let resp = serve_status_asset(&dir, "big.wasm", false).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // The manifest itself is still never served as an asset.
+        let resp = serve_status_asset(&dir, "theme.json", false).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

@@ -567,6 +567,20 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                             sample_link_measurements(&st).await;
                         });
                     }
+                    // Entry DNS failover checks on the 10s tick so a
+                    // configured check interval as low as 10s (and
+                    // next-round DNS drift reconciliation) is honored
+                    // instead of rounded up to 30s; per-tunnel interval
+                    // is respected inside. Single-flight: a slow round
+                    // (serial probes + CF calls) skips later ticks
+                    // instead of overlapping them.
+                    if let Ok(permit) = failover_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            crate::failover::evaluate_failovers(&st).await;
+                        });
+                    }
                     // 10s cadence so the 90s node-offline threshold
                     // is not rounded up to the minute tick.
                     let st = state.clone();
@@ -585,17 +599,6 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                     }
                 }
                 _ = tick_30s.tick() => {
-                    // Entry DNS failover checks (per-tunnel interval
-                    // respected inside). Single-flight: a slow round
-                    // (serial probes + CF calls) skips later ticks
-                    // instead of overlapping them.
-                    if let Ok(permit) = failover_sem.clone().try_acquire_owned() {
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            crate::failover::evaluate_failovers(&st).await;
-                        });
-                    }
                     if let Ok(permit) = quality_sem.clone().try_acquire_owned() {
                         let st = state.clone();
                         tokio::spawn(async move {
@@ -1159,6 +1162,19 @@ struct AlertCandidate {
     label: String,
     latest: (f64, f64, bool, i64),
     baseline: Option<f64>,
+    /// Nodes this link belongs to for the per-node notify opt-out:
+    /// segment endpoints, or the entry node for a reference.
+    node_ids: Vec<i64>,
+}
+
+/// Per-node opt-out from `node.notify_events` (JSON object of
+/// event -> bool); only an explicit `false` disables. Mirrors
+/// notify_events::node_event_enabled.
+fn node_link_anomaly_enabled(raw: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return true;
+    };
+    v.get("link_anomaly").and_then(|x| x.as_bool()) != Some(false)
 }
 
 async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
@@ -1179,10 +1195,27 @@ async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
     };
 
     let mut candidates: Vec<AlertCandidate> = Vec::new();
+    let mut node_opt_out: HashSet<i64> = HashSet::new();
     {
         let Ok(conn) = state.db.get() else {
             return;
         };
+        // Per-node link_anomaly opt-out. A segment is suppressed
+        // when any endpoint node disabled the event; a reference
+        // when its entry node did.
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT id, COALESCE(notify_events, '') FROM node")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (id, raw) in rows.flatten() {
+                    if !node_link_anomaly_enabled(&raw) {
+                        node_opt_out.insert(id);
+                    }
+                }
+            }
+        }
         // Latest + 24h baseline per segment link.
         let mut latest: HashMap<String, (f64, f64, bool, i64)> = HashMap::new();
         let mut baseline_samples: HashMap<String, Vec<f64>> = HashMap::new();
@@ -1228,6 +1261,10 @@ async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
                 Some(route) => format!("线路 {route} 段 {segment}"),
                 None => format!("链路 {segment}"),
             };
+            let mut node_ids = vec![link.from_node_id];
+            if let Some(to) = link.to_node_id {
+                node_ids.push(to);
+            }
             candidates.push(AlertCandidate {
                 baseline: baseline_samples
                     .get(&link.key)
@@ -1235,6 +1272,7 @@ async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
                 key: link.key.clone(),
                 label,
                 latest: sample,
+                node_ids,
             });
         }
         // Fixed-ingress references (entry node probes the test point).
@@ -1254,6 +1292,7 @@ async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
                 label: format!("固定入口 {} → {}", r.name, node_name(r.node_id)),
                 latest: sample,
                 baseline: r.baseline,
+                node_ids: vec![r.node_id],
             });
         }
     }
@@ -1263,6 +1302,13 @@ async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
         let mut guard = LINK_ALERT_STATES.lock().unwrap_or_else(|e| e.into_inner());
         let states = guard.get_or_insert_with(HashMap::new);
         for c in candidates {
+            // Per-node opt-out: do not advance the state machine,
+            // and drop any alerting state so re-enabling later does
+            // not emit a stale recovery.
+            if c.node_ids.iter().any(|id| node_opt_out.contains(id)) {
+                states.remove(&c.key);
+                continue;
+            }
             let (latency, loss, success, ts) = c.latest;
             let status = link_status(Some((latency, loss, success)), c.baseline);
             let st = states.entry(c.key).or_default();
@@ -1846,6 +1892,16 @@ mod tests {
         assert_eq!(normalize_reported_ip("not-an-ip"), None);
         assert_eq!(normalize_reported_ip(""), None);
         assert_eq!(normalize_reported_ip("192.0.2.1/32"), None);
+    }
+
+    #[test]
+    fn link_anomaly_per_node_opt_out() {
+        assert!(node_link_anomaly_enabled(""));
+        assert!(node_link_anomaly_enabled("not json"));
+        assert!(node_link_anomaly_enabled("{}"));
+        assert!(node_link_anomaly_enabled(r#"{"link_anomaly":true}"#));
+        assert!(!node_link_anomaly_enabled(r#"{"link_anomaly":false}"#));
+        assert!(node_link_anomaly_enabled(r#"{"node_offline":false}"#));
     }
 
     #[test]
