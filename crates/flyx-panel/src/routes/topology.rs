@@ -574,21 +574,26 @@ pub fn bucketize(samples: &[Sample], start_ms: i64, end_ms: i64, bucket_ms: i64)
                 by_link.entry(&s.link_key).or_default().push(s.latency_ms);
             }
         }
-        let p50: Option<f64> = if by_link.is_empty() {
-            None
-        } else {
-            Some(
-                by_link
-                    .values()
-                    .filter_map(|v| median_of(v))
-                    .sum::<f64>(),
-            )
+        // Hops sum; final segments (":f") are alternatives, so only
+        // the best final counts (same rule as ls_segment_sum).
+        let combine = |pick: &dyn Fn(&Vec<f64>) -> Option<f64>| -> Option<f64> {
+            if by_link.is_empty() {
+                return None;
+            }
+            let mut sum = 0.0;
+            let mut best_final: Option<f64> = None;
+            for (key, values) in &by_link {
+                let Some(v) = pick(values) else { continue };
+                if key.contains(":f") {
+                    best_final = Some(best_final.map_or(v, |a: f64| a.min(v)));
+                } else {
+                    sum += v;
+                }
+            }
+            Some(sum + best_final.unwrap_or(0.0))
         };
-        let max_lat = in_bucket
-            .iter()
-            .filter(|s| s.success)
-            .map(|s| s.latency_ms)
-            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
+        let p50 = combine(&|v| median_of(v));
+        let max_lat = combine(&|v| v.iter().copied().reduce(f64::max));
         let loss_avg =
             in_bucket.iter().map(|s| s.loss_pct).sum::<f64>() / in_bucket.len() as f64;
         let fails = in_bucket.iter().filter(|s| !s.success).count();
@@ -712,7 +717,7 @@ pub async fn topology_state(
             let mut complete = true;
             for k in &hop_keys {
                 match latest.get(*k) {
-                    Some((lat, _, true, _)) => latency_sum += lat,
+                    Some((lat, _, true, ts)) if now - ts <= LINK_FRESH_MS => latency_sum += lat,
                     _ => complete = false,
                 }
             }
@@ -720,7 +725,7 @@ pub async fn topology_state(
                 let best = final_keys
                     .iter()
                     .filter_map(|k| latest.get(*k))
-                    .filter(|(_, _, success, _)| *success)
+                    .filter(|(_, _, success, ts)| *success && now - ts <= LINK_FRESH_MS)
                     .map(|(lat, _, _, _)| *lat)
                     .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.min(v))));
                 match best {
@@ -974,6 +979,12 @@ pub fn ls_layout(ids: &[String], edges: &[(String, String)]) -> HashMap<String, 
     out
 }
 
+/// A latest sample older than this no longer counts as measured
+/// (link sampling runs every 10s, reference probing every 60s);
+/// the original clears `reading` past its freshness window too.
+const LINK_FRESH_MS: i64 = 90_000;
+const REF_FRESH_MS: i64 = 180_000;
+
 fn ls_link_state(status: &str, has_latest: bool) -> &'static str {
     match status {
         "ok" => "normal",
@@ -997,6 +1008,7 @@ fn ls_bar_status(status: &str) -> &'static str {
 fn ls_segment_sum(
     route: &TopoRoute,
     latest: &HashMap<String, (f64, f64, bool, i64)>,
+    now: i64,
 ) -> Option<f64> {
     let hops: Vec<&String> = route.link_keys.iter().filter(|k| !k.contains(":f")).collect();
     let finals: Vec<&String> = route.link_keys.iter().filter(|k| k.contains(":f")).collect();
@@ -1006,7 +1018,7 @@ fn ls_segment_sum(
     let mut sum = 0.0;
     for k in &hops {
         match latest.get(*k) {
-            Some((lat, _, true, _)) => sum += lat,
+            Some((lat, _, true, ts)) if now - ts <= LINK_FRESH_MS => sum += lat,
             _ => return None,
         }
     }
@@ -1014,7 +1026,7 @@ fn ls_segment_sum(
         let best = finals
             .iter()
             .filter_map(|k| latest.get(*k))
-            .filter(|(_, _, success, _)| *success)
+            .filter(|(_, _, success, ts)| *success && now - ts <= LINK_FRESH_MS)
             .map(|(lat, _, _, _)| *lat)
             .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.min(v))))?;
         sum += best;
@@ -1022,11 +1034,42 @@ fn ls_segment_sum(
     Some(sum)
 }
 
+/// One host rate observation (node_metric) for the all-scope trend.
+#[derive(Debug, Clone)]
+pub struct RateSample {
+    pub node_id: i64,
+    pub up_mbps: f64,
+    pub down_mbps: f64,
+    pub ts: i64,
+}
+
+fn load_rate_samples(conn: &Connection, start_ms: i64, end_ms: i64) -> Vec<RateSample> {
+    conn.prepare(
+        "SELECT node_id, net_out_speed, net_in_speed, timestamp FROM node_metric
+         WHERE timestamp >= ?1 AND timestamp <= ?2 ORDER BY timestamp ASC",
+    )
+    .ok()
+    .and_then(|mut stmt| {
+        stmt.query_map(params![start_ms, end_ms], |r| {
+            Ok(RateSample {
+                node_id: r.get(0)?,
+                up_mbps: r.get::<_, i64>(1)? as f64 * 8.0 / 1_000_000.0,
+                down_mbps: r.get::<_, i64>(2)? as f64 * 8.0 / 1_000_000.0,
+                ts: r.get(3)?,
+            })
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+    })
+    .unwrap_or_default()
+}
+
 /// 22-point trend over the last hour (linkscope history count=22).
 /// Route: v={segmentSum,upload,estimates}; all: v={upload,download}.
 fn ls_trend(
     samples: &[Sample],
     ref_samples: &[Sample],
+    rate_samples: &[RateSample],
     route: Option<&TopoRoute>,
     entry_node_id: Option<i64>,
     now: i64,
@@ -1098,10 +1141,18 @@ fn ls_trend(
                     }
                 }
                 None => {
-                    if in_win.is_empty() {
+                    // Sum the newest rate per reporting node in window.
+                    let mut per_node: HashMap<i64, &RateSample> = HashMap::new();
+                    for r in rate_samples.iter().filter(|r| r.ts > lo && r.ts <= t + 90_000) {
+                        per_node.insert(r.node_id, r);
+                    }
+                    if per_node.is_empty() {
                         Value::Null
                     } else {
-                        json!({ "upload": null, "download": null })
+                        json!({
+                            "upload": per_node.values().map(|r| r.up_mbps).sum::<f64>(),
+                            "download": per_node.values().map(|r| r.down_mbps).sum::<f64>(),
+                        })
                     }
                 }
             };
@@ -1128,6 +1179,7 @@ pub fn build_ls_state(
     references: &[LsReference],
     samples_1h: &[Sample],
     ref_samples_1h: &[Sample],
+    rate_samples: &[RateSample],
     now: i64,
     trend_scope: Option<&str>,
     last_sample_round_ms: Option<i64>,
@@ -1253,7 +1305,7 @@ pub fn build_ls_state(
                         "provider": provider,
                         "mode": "TCP",
                         "at": r.latest.map(|x| x.3),
-                        "latency": r.latest.and_then(|(lat, _, ok, _)| ok.then_some(lat)),
+                        "latency": r.latest.and_then(|(lat, _, ok, ts)| (ok && now - ts <= REF_FRESH_MS).then_some(lat)),
                         "packetLoss": r.latest.map(|x| x.1),
                         "failureRate": r.latest.map(|x| x.1),
                         "loss": r.latest.map(|x| x.1),
@@ -1261,6 +1313,12 @@ pub fn build_ls_state(
                     })
                 })
                 .collect();
+            if !n.online {
+                // Stale host readings must not pose as current rates.
+                reading = json!({});
+            } else if let Some(obj) = reading.as_object_mut() {
+                obj.remove("uptime");
+            }
             let mut node = json!({
                 "id": id,
                 "name": n.name,
@@ -1273,8 +1331,7 @@ pub fn build_ls_state(
                 "source": "system",
                 "direction": n.direction,
                 "resetDay": n.reset_day,
-                "address": null,
-                "port": null,
+                "unlimited": false,
                 "quotaGiB": n.quota_gib,
                 "usedGiB": n.used_gib,
                 "remaining": match (n.quota_gib, n.used_gib) {
@@ -1314,8 +1371,7 @@ pub fn build_ls_state(
                 "source": "system",
                 "direction": "both",
                 "resetDay": null,
-                "address": null,
-                "port": null,
+                "unlimited": false,
                 "quotaGiB": null,
                 "usedGiB": null,
                 "remaining": null,
@@ -1402,8 +1458,13 @@ pub fn build_ls_state(
         .enumerate()
         .map(|(i, r)| {
             let (from, to) = &all_edges[i];
-            let status = link_status(r.latest.map(|(a, b, c, _)| (a, b, c)), r.baseline);
-            let elevated = matches!(r.latest, Some((latency, _, true, _))
+            let fresh = r.latest.is_some_and(|x| now - x.3 <= REF_FRESH_MS);
+            let status = if fresh {
+                link_status(r.latest.map(|(a, b, c, _)| (a, b, c)), r.baseline)
+            } else {
+                "unknown"
+            };
+            let elevated = fresh && matches!(r.latest, Some((latency, _, true, _))
                 if r.baseline.is_some_and(|b| latency >= b * 1.5 && latency - b > 5.0));
             let entry_name = topo
                 .nodes
@@ -1424,7 +1485,7 @@ pub fn build_ls_state(
                 "tone": "rose",
                 "last": r.latest.map(|x| x.3),
                 "reading": match r.latest {
-                    Some((latency, loss, ok, ts)) => json!({
+                    Some((latency, loss, ok, ts)) if fresh => json!({
                         "id": reference_series_id(&r.name, r.node_id),
                         "region": split_reference_name(&r.name).0,
                         "provider": split_reference_name(&r.name).1,
@@ -1440,7 +1501,7 @@ pub fn build_ls_state(
                         "forward": null,
                         "reverse": null,
                     }),
-                    None => json!({}),
+                    _ => json!({}),
                 },
                 "service": "固定入口反测",
                 "name": format!("{entry_name} → {}", r.name),
@@ -1450,11 +1511,11 @@ pub fn build_ls_state(
                 "rates": false,
                 "baseline": r.baseline,
                 "elevated": elevated,
-                "measured": r.latest.is_some(),
-                "state": ls_link_state(status, r.latest.is_some()),
+                "measured": fresh,
+                "state": ls_link_state(status, fresh),
                 "version": 1,
                 "standalone": true,
-                "pending": r.latest.is_none(),
+                "pending": !fresh,
                 "needsAddress": false,
                 "allowLocalChecks": true,
                 "flipped": false,
@@ -1474,10 +1535,15 @@ pub fn build_ls_state(
         .map(|(j, l)| {
             let i = references.len() + j;
             let lat = latest.get(&l.key).copied();
+            let fresh = lat.is_some_and(|x| now - x.3 <= LINK_FRESH_MS);
             let baseline = baselines.get(&l.key).copied().flatten();
-            let status = link_status(lat.map(|(a, b, c, _)| (a, b, c)), baseline);
+            let status = if fresh {
+                link_status(lat.map(|(a, b, c, _)| (a, b, c)), baseline)
+            } else {
+                "unknown"
+            };
             status_by_key.insert(l.key.clone(), status);
-            let elevated = matches!(lat, Some((latency, _, true, _))
+            let elevated = fresh && matches!(lat, Some((latency, _, true, _))
                 if baseline.is_some_and(|b| latency >= b * 1.5 && latency - b > 5.0));
             let (from, to) = &all_edges[i];
             let bundle = bundle_of(from, to, i);
@@ -1493,7 +1559,7 @@ pub fn build_ls_state(
                 "tone": "mint",
                 "last": lat.map(|x| x.3),
                 "reading": match lat {
-                    Some((latency, loss, success, _)) => json!({
+                    Some((latency, loss, success, _)) if fresh => json!({
                         "latency": if success { json!(latency) } else { Value::Null },
                         "packetLoss": null,
                         "failureRate": loss,
@@ -1502,21 +1568,21 @@ pub fn build_ls_state(
                         "forward": null,
                         "reverse": null,
                     }),
-                    None => json!({}),
+                    _ => json!({}),
                 },
-                "service": "",
-                "name": "",
+                "service": "TCP 探测",
+                "name": format!("{} → {}", topo.nodes.iter().find(|n| n.id == l.from_node_id).map(|n| n.name.as_str()).unwrap_or(""), external_display_name(l)),
                 "via": [],
                 "ports": [port_of(&out_groups, from, i), port_of(&in_groups, to, i)],
                 "bundle": bundle,
                 "rates": false,
                 "baseline": baseline,
                 "elevated": elevated,
-                "measured": lat.is_some(),
-                "state": ls_link_state(status, lat.is_some()),
+                "measured": fresh,
+                "state": ls_link_state(status, fresh),
                 "version": 1,
                 "standalone": true,
-                "pending": false,
+                "pending": !fresh,
                 "needsAddress": false,
                 "allowLocalChecks": true,
                 "flipped": false,
@@ -1561,12 +1627,7 @@ pub fn build_ls_state(
                 "entry": entry,
                 "tail": r.link_keys,
                 "test": false,
-                "testSource": "system",
-                "testMode": "http204",
-                "testProxy": null,
-                "testUrl": null,
                 "version": 1,
-                "allowLocalChecks": true,
                 "paths": paths,
                 "links": links,
                 "testReady": false,
@@ -1578,7 +1639,7 @@ pub fn build_ls_state(
     let mut segment_sums: Vec<f64> = Vec::new();
     let mut total_faults = 0i64;
     for r in &topo.routes {
-        let segment_sum = ls_segment_sum(r, latest);
+        let segment_sum = ls_segment_sum(r, latest, now);
         if let Some(v) = segment_sum {
             segment_sums.push(v);
         }
@@ -1588,7 +1649,9 @@ pub fn build_ls_state(
             .filter(|k| matches!(status_by_key.get(k.as_str()), Some(&"warn") | Some(&"bad")))
             .count() as i64;
         total_faults += faults;
-        let measured = r.link_keys.iter().filter(|k| latest.contains_key(*k)).count();
+        let measured = r.link_keys.iter()
+            .filter(|k| latest.get(*k).is_some_and(|x| now - x.3 <= LINK_FRESH_MS))
+            .count();
         // estimates[referenceId] = reference latency + segment sum;
         // segments/measured/faults exclude references (original).
         let entry_id = r
@@ -1599,7 +1662,7 @@ pub fn build_ls_state(
         let mut estimates = serde_json::Map::new();
         if let Some(sum) = segment_sum {
             for x in references.iter().filter(|x| Some(x.node_id) == entry_id) {
-                if let Some((lat, _, true, _)) = x.latest {
+                if let Some((lat, _, true, ts)) = x.latest.filter(|x| now - x.3 <= REF_FRESH_MS) {
                     estimates.insert(reference_series_id(&x.name, x.node_id), json!(lat + sum));
                 }
             }
@@ -1624,7 +1687,8 @@ pub fn build_ls_state(
     }
     let (mut upload, mut download) = (0.0f64, 0.0f64);
     let mut any_rate = false;
-    for v in readings.values() {
+    for n in topo.nodes.iter().filter(|n| n.online) {
+        let Some(v) = readings.get(&n.id) else { continue };
         if let (Some(u), Some(d)) = (
             v.get("up").and_then(|x| x.as_f64()),
             v.get("down").and_then(|x| x.as_f64()),
@@ -1670,9 +1734,51 @@ pub fn build_ls_state(
         });
         trends.insert(
             scope,
-            json!(ls_trend(samples_1h, ref_samples_1h, route, entry_id, now)),
+            json!(ls_trend(samples_1h, ref_samples_1h, rate_samples, route, entry_id, now)),
         );
     }
+
+    // Events: success<->failure transitions in the last hour,
+    // derived from the samples themselves (no separate event log).
+    let events = {
+        let node_name = |id: i64| {
+            topo.nodes.iter().find(|n| n.id == id).map(|n| n.name.clone()).unwrap_or_default()
+        };
+        let mut titles: HashMap<String, String> = HashMap::new();
+        for l in &topo.links {
+            titles.insert(l.key.clone(), format!("{} → {}", node_name(l.from_node_id), external_display_name(l)));
+        }
+        for r in references {
+            titles.insert(reference_series_id(&r.name, r.node_id), format!("{} → {}", node_name(r.node_id), r.name));
+        }
+        let mut by_key: HashMap<&str, Vec<&Sample>> = HashMap::new();
+        for sample in samples_1h.iter().chain(ref_samples_1h.iter()) {
+            if sample.ts >= now - 3_600_000 {
+                by_key.entry(&sample.link_key).or_default().push(sample);
+            }
+        }
+        let mut events: Vec<Value> = Vec::new();
+        for (key, group) in by_key {
+            let Some(title) = titles.get(key) else { continue };
+            for pair in group.windows(2) {
+                if pair[0].success != pair[1].success {
+                    let recovered = pair[1].success;
+                    events.push(json!({
+                        "type": "link",
+                        "id": key,
+                        "at": pair[1].ts,
+                        "title": title,
+                        "text": if recovered { "探测恢复" } else { "探测中断" },
+                        "tone": if recovered { "mint" } else { "amber" },
+                        "icon": if recovered { "check" } else { "alert" },
+                    }));
+                }
+            }
+        }
+        events.sort_by_key(|e| std::cmp::Reverse(e["at"].as_i64().unwrap_or(0)));
+        events.truncate(100);
+        events
+    };
 
     json!({
         "now": now,
@@ -1681,7 +1787,7 @@ pub fn build_ls_state(
         "links": links_json,
         "routes": routes_json,
         "summaries": summaries,
-        "events": [],
+        "events": events,
         "lastReport": ls_last_report(latest.values().map(|x| x.3).max(), last_sample_round_ms),
         "accessRole": "admin",
         "signedIn": true,
@@ -1829,6 +1935,7 @@ pub async fn ls_state(
         .filter(|s| s.ts >= now - 3_600_000 - 90_000)
         .collect();
     let (references, ref_samples_1h) = load_references(&state, &conn, &topo, now);
+    let rate_samples = load_rate_samples(&conn, now - 3_600_000 - 90_000, now);
     // Live host extras (cores/totals/boot) from agent SystemInfo;
     // absent for offline nodes, whose host config still shows the
     // persisted os/arch/cpu/nic/version.
@@ -1862,6 +1969,7 @@ pub async fn ls_state(
             &references,
             &samples_1h,
             &ref_samples_1h,
+            &rate_samples,
             now,
             q.trend.as_deref(),
             last_link_sample_round(),
@@ -1937,15 +2045,26 @@ pub async fn ls_history(
     if !matches!(minutes, 5 | 60 | 1440) {
         return ls_bad("历史查询参数无效");
     }
+    // Only the current measurement version exists; archived-version
+    // and carrier ids must at least be well-formed.
+    if q.version.as_deref().is_some_and(|v| v != "1") {
+        return ls_bad("历史查询参数无效");
+    }
+    if q.carrier.as_deref().is_some_and(|c| parse_reference_series_id(c).is_none()) {
+        return ls_bad("历史查询参数无效");
+    }
+    let resolution = q.resolution.as_deref().unwrap_or("");
+    if !matches!(resolution, "" | "bars" | "samples" | "averages" | "trend") {
+        return ls_bad("历史查询参数无效");
+    }
     let now = Utc::now().timestamp_millis();
     let end: i64 = q
         .end
         .as_deref()
         .and_then(|v| v.parse().ok())
         .unwrap_or(now)
-        .min(now);
+        .clamp(now - 7 * 86_400_000, now);
     let start = end - minutes * 60_000;
-    let resolution = q.resolution.as_deref().unwrap_or("");
     let Ok(conn) = state.db.get() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "数据库错误"})));
     };
@@ -1997,7 +2116,16 @@ pub async fn ls_history(
         );
     }
 
-    let samples = ls_history_samples(&conn, &topo, kind, id, start, end);
+    let mut samples = ls_history_samples(&conn, &topo, kind, id, start, end);
+    // Route summary with a chosen fixed ingress includes that
+    // reference leg, matching summaries.estimates (original path
+    // $.estimates."carrier" vs $.segmentSum).
+    if kind == "summary" {
+        if let Some(carrier) = q.carrier.as_deref() {
+            samples.extend(ls_history_samples(&conn, &topo, "reference", carrier, start, end));
+            samples.sort_by_key(|x| x.ts);
+        }
+    }
 
     if resolution == "bars" {
         // BAR_COUNTS: 60 -> 60 one-minute bars, 1440 -> 48 half-hour
@@ -2085,11 +2213,14 @@ pub async fn ls_history(
                 point
             })
             .collect();
-        let mut values: Vec<f64> = samples
-            .iter()
-            .filter(|s| s.success)
-            .map(|s| s.latency_ms)
-            .collect();
+        // Summary stats describe the summed series (bucket p50s),
+        // not raw per-segment samples; loss is not summed (original
+        // returns null loss for summaries).
+        let mut values: Vec<f64> = if kind == "summary" || kind == "route" {
+            points.iter().filter_map(|p| p["p50"].as_f64()).collect()
+        } else {
+            samples.iter().filter(|s| s.success).map(|s| s.latency_ms).collect()
+        };
         values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let losses: Vec<f64> = samples.iter().map(|s| s.loss_pct).collect();
         return (
@@ -2107,7 +2238,7 @@ pub async fn ls_history(
                         json!(values[((values.len() as f64 * 0.95).ceil() as usize).max(1) - 1])
                     },
                     "max": values.last().copied(),
-                    "loss": if losses.is_empty() { Value::Null } else {
+                    "loss": if losses.is_empty() || kind == "summary" || kind == "route" { Value::Null } else {
                         json!((losses.iter().sum::<f64>() / losses.len() as f64 * 100.0).round() / 100.0)
                     },
                 },
@@ -2130,7 +2261,7 @@ pub async fn ls_history(
             ref_samples.into_iter().filter(|s| s.ts <= end).collect();
         return (
             StatusCode::OK,
-            Json(json!(ls_trend(&samples, &ref_samples, route, entry_id, end))),
+            Json(json!(ls_trend(&samples, &ref_samples, &load_rate_samples(&conn, end - 3_600_000, end), route, entry_id, end))),
         );
     }
     if resolution == "samples" {
@@ -2382,6 +2513,12 @@ mod tests {
         )]
         .into_iter()
         .collect();
+        let samples_1h = vec![
+            Sample { link_key: "t1:0".into(), latency_ms: 20.0, loss_pct: 0.0, success: true, ts: 500 },
+            Sample { link_key: "t1:0".into(), latency_ms: 0.0, loss_pct: 100.0, success: false, ts: 800 },
+            Sample { link_key: "t1:0".into(), latency_ms: 20.0, loss_pct: 0.0, success: true, ts: 1000 },
+        ];
+        let rate_samples = vec![RateSample { node_id: 1, up_mbps: 2.0, down_mbps: 3.0, ts: 1900 }];
         let references = vec![LsReference {
             name: "广东电信".into(),
             node_id: 1,
@@ -2396,8 +2533,9 @@ mod tests {
             &metric_last,
             &hosts,
             &references,
+            &samples_1h,
             &[],
-            &[],
+            &rate_samples,
             2000,
             Some("all"),
             Some(1800),
@@ -2477,6 +2615,56 @@ mod tests {
         // Node last merges link samples with host-metric timestamps.
         assert_eq!(state["nodes"][0]["last"], 1500);
         assert_eq!(state["nodes"][1]["last"], 1000);
+        // Events derive from success/failure transitions.
+        let events = state["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["text"], "探测恢复");
+        assert_eq!(events[1]["text"], "探测中断");
+        assert_eq!(events[0]["id"], "t1:0");
+        // All-scope trend carries real host rates.
+        let trend = state["trends"]["all"].as_array().unwrap();
+        assert!(trend.iter().any(|p| p["v"]["upload"] == 2.0 && p["v"]["download"] == 3.0));
+        // No landing address / proxy fields leak into ls state.
+        assert!(!state.to_string().contains("testProxy"));
+        assert_eq!(state["nodes"][0]["unlimited"], false);
+    }
+
+    #[test]
+    fn ls_stale_latest_not_measured() {
+        let topo = Topology {
+            nodes: vec![TopoNode { id: 1, name: "entry".into(), region: String::new(), country_code: String::new(), online: false,
+                host_os: String::new(), host_kernel: String::new(), host_arch: String::new(),
+                host_cpu_name: String::new(), interface_name: String::new(), version: String::new(),
+                quota_gib: None, used_gib: None, direction: "both", reset_day: None }],
+            links: vec![TopoLink { key: "t1:f1".into(), tunnel_id: 1, from_node_id: 1, to_node_id: None,
+                to_label: "5.6.7.8:443".into(), forward_name: String::new(), target_host: "5.6.7.8".into(), target_port: 443 }],
+            routes: vec![TopoRoute { tunnel_id: 1, name: "r".into(), link_keys: vec!["t1:f1".into()], forwards: vec![] }],
+        };
+        let mut latest = HashMap::new();
+        latest.insert("t1:f1".to_string(), (30.0, 0.0, true, 1000));
+        let readings: HashMap<i64, Value> = [(1, json!({ "cpu": 1.0, "up": 9.0, "down": 9.0, "uptime": 5 }))].into_iter().collect();
+        let state = build_ls_state(&topo, &latest, &HashMap::new(), &readings, &HashMap::new(),
+            &HashMap::new(), &[], &[], &[], &[], 1000 + LINK_FRESH_MS + 1, Some("all"), None);
+        assert_eq!(state["links"][0]["measured"], false);
+        assert_eq!(state["links"][0]["state"], "unmeasured");
+        assert!(state["links"][0]["reading"].as_object().unwrap().is_empty());
+        assert!(state["summaries"]["t1"]["segmentSum"].is_null());
+        assert_eq!(state["summaries"]["t1"]["measured"], 0);
+        // Offline node: no stale reading, no rate contribution.
+        assert!(state["nodes"][0]["reading"].as_object().unwrap().is_empty());
+        assert!(state["summaries"]["all"]["upload"].is_null());
+    }
+
+    #[test]
+    fn bucketize_finals_are_alternatives() {
+        let samples = vec![
+            Sample { link_key: "t1:0".into(), latency_ms: 10.0, loss_pct: 0.0, success: true, ts: 1000 },
+            Sample { link_key: "t1:f1".into(), latency_ms: 30.0, loss_pct: 0.0, success: true, ts: 1000 },
+            Sample { link_key: "t1:f2".into(), latency_ms: 50.0, loss_pct: 0.0, success: true, ts: 1000 },
+        ];
+        let bars = bucketize(&samples, 0, 60_000, 60_000);
+        assert_eq!(bars[0]["p50"], 40.0); // hop 10 + best final 30
+        assert_eq!(bars[0]["max"], 40.0);
     }
 
     #[test]

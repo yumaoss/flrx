@@ -75,7 +75,7 @@
   const standalone = matchMedia('(display-mode: standalone)');
   let promptEvent;
   function syncInstall() {
-    install.hidden = standalone.matches || navigator.standalone === true;
+    install.hidden = true; // No manifest/SW when embedded in the panel.
     help.hidden = true;
   }
   syncInstall();

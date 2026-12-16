@@ -73,7 +73,7 @@
     r.latency != null
       ? fmt(r.latency) + ' ms'
       : r.packetLoss === 100
-        ? '无回包'
+        ? '未连通'
         : r.failureRate > 0
           ? '未连通'
           : '待测';
@@ -105,7 +105,7 @@
   const nodeButton = (n) => `data-open="node" data-id="${n.id}"`;
   const inputLinks = (n) => D.links.filter((l) => l.from === n.id || l.to === n.id);
   const connectedIds = (links) => new Set(links.flatMap((l) => [l.from, l.to]));
-  const nodeCaption = (n) => (n.sourceIp ? `${n.provider} · ${n.sourceIp}` : `${n.place} · ${n.provider}`);
+  const nodeCaption = (n) => (n.sourceIp ? `${n.provider} · ${n.sourceIp}` : [n.place, n.provider].filter(Boolean).join(' · '));
   const flowRates = (l) =>
     `<span class="flow-pair"><span title="正向速率">↑${linkVal(l, 'forward')}</span><span title="回程速率">↓${linkVal(l, 'reverse')}</span></span>`;
   const selectedRoute = () => D.routes.find((r) => r.id === state.route);
@@ -295,10 +295,10 @@
             'check',
             'mint',
             '',
-            '最近 45 秒内有探测结果的分段数 / 计入合计的分段数，超时也算一次探测',
+            '近 90 秒内有探测结果的分段数 / 计入合计的分段数，超时也算一次探测',
             '已测分段',
           ],
-          ['upload', '线路上行', 'upload', 'violet', 'Mbps', '客户端按线路记录的上行速率，每个接入只统计一次', '上行'],
+          ['upload', '线路上行', 'upload', 'violet', 'Mbps', '未采集线路级速率', '上行'],
           ['faults', '异常分段', 'alert', 'fault-reading', '段', '此线路当前触发质量告警的分段数', '异常'],
         ]
       : [
@@ -1372,7 +1372,7 @@
   function railNode(n) {
     const status = D.nodeState(n, state.now);
     return `<button type="button" class="rail-node ${n.tone}" data-state="${status}" ${nodeButton(n)} style="${borderStyle(n)}">
-      ${tileIcon(n)}<span class="node-copy"><strong>${n.name}</strong><small>${n.place} · ${n.provider}</small></span>
+      ${tileIcon(n)}<span class="node-copy"><strong>${n.name}</strong><small>${nodeCaption(n)}</small></span>
       <span class="card-vitals">${cardReadings(n, status)}</span></button>`;
   }
   // Collapse repeated changes of one link or host into a single row with a count.
@@ -1606,14 +1606,14 @@
     }
     if (n.kind && n.kind !== 'agent') {
       const shared = n.kind === 'shared';
-      const measured = adjacent.filter((l) => l.mode === (shared ? 'TCP' : 'ICMP') && l.observer !== n.id);
+      const measured = adjacent.filter((l) => l.mode === 'TCP' && l.observer !== n.id);
       const observers = [...new Set(measured.map((l) => D.nodeById[l.observer].name))];
       return factBlock(
         '观测信息',
         'globe',
         line('节点类型', shared ? '落地目标 · TCP 探测' : '落地目标 · TCP 探测') +
-          line('主机探针', '未部署') +
-          line('测量方式', shared ? 'TCP 延迟与超时率' : 'ICMP 延迟与丢包率') +
+          line('主机探针', '无（外部目标）') +
+          line('测量方式', 'TCP 延迟与超时率') +
           line('测量来源', observers.join('、') || '暂无采样') +
           line('最近测量', D.time(Math.max(0, ...measured.map((l) => l.last || 0)) || null, true)),
       );
@@ -1732,7 +1732,7 @@
     const source =
       (l.sourceIp ? '客户端连接记录' : observer ? observer.name + ' 探针' : '无分段观测') +
       ((l.source || observer?.source) === 'simulated' ? ' · 本地模拟上报' : '');
-    return `<div class="identity"><span class="node-icon ${tone}">${icon('links')}</span><div><h2 class="link-title" id="detail-title">${endpoints(l)}</h2><small>${l.service} · ${l.name}</small></div>${tcp ? pill(status) : ''}</div>
+    return `<div class="identity"><span class="node-icon ${tone}">${icon('links')}</span><div><h2 class="link-title" id="detail-title">${endpoints(l)}</h2><small>${[l.service, l.name].filter(Boolean).join(' · ')}</small></div>${tcp ? pill(status) : ''}</div>
       <div class="detail-stats">${rates}</div>${l.sourceIp ? '' : '<div id="version-picker"></div>'}${history}
       ${line('正向 / 回程速率', l.rates ? `${flowRates(l)} Mbps` : '未采集')}${line('测量方式', method)}${l.pending && l.needsAddress ? line('任务状态', '待配置对端探测地址') : ''}${line('观测来源', source)}${observer && l.mode ? line('探测方向', `${observer.name} → ${target.name}`) : ''}${baselineLine(l)}${line('最后测量', `<span data-link-last="${l.id}">${D.time(l.last, true)}</span>`)}
       <section class="detail-section"><h3>链路两端</h3>${[l.from, l.to]
@@ -1850,7 +1850,7 @@
     let heading = `<span class="sheet-kind" tabindex="-1">${icon('links')}${route ? '线路详情' : '链路详情'}</span>`;
     if (node) {
       const n = D.nodeById[id];
-      heading = `<div class="identity node-identity">${tileIcon(n)}<div><div class="name-line"><h2 id="detail-title" tabindex="-1">${n.name}</h2>${pill(D.nodeState(n, state.now))}</div><small>${n.sourceIp ? `${n.sourceIp} · ${n.provider}` : `${n.place} · ${n.provider} · ${n.role}`}</small></div></div>`;
+      heading = `<div class="identity node-identity">${tileIcon(n)}<div><div class="name-line"><h2 id="detail-title" tabindex="-1">${n.name}</h2>${pill(D.nodeState(n, state.now))}</div><small>${n.sourceIp ? `${n.sourceIp} · ${n.provider}` : [n.place, n.provider, n.role].filter(Boolean).join(' · ')}</small></div></div>`;
     }
     // On the phone the sheet's corner button steps back, to the previous detail or to the map.
     const close = phone.matches
