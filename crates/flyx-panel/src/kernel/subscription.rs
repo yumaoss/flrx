@@ -3,7 +3,7 @@ use base64::{engine::general_purpose, Engine as _};
 use regex::{Regex, RegexBuilder};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub fn detect_client_format(user_agent: &str, explicit_format: &str) -> &'static str {
     let f = explicit_format.trim().to_ascii_lowercase();
@@ -72,6 +72,72 @@ pub fn collect_subscription_nodes(
     all_nodes
 }
 
+/// One relay entry for an inbound: the forward's entry host/port that
+/// clients connect to instead of the inbound's own address.
+struct RelayEntry {
+    name: String,
+    host: String,
+    port: i64,
+    region: String,
+}
+
+/// Load enabled relay entries per inbound id. A relay is usable only
+/// when its forward is enabled and has a hop-0 entry port; the entry
+/// host prefers the relay's share_host, then the entry node's
+/// server_ip_v4 / server_ip (same口径 as inbound_relay_list).
+fn load_relay_entries(conn: &Connection) -> HashMap<i64, Vec<RelayEntry>> {
+    let mut map: HashMap<i64, Vec<RelayEntry>> = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT r.inbound_id, r.name, r.share_host, COALESCE(f.name, ''),
+                COALESCE(fp.port, 0), COALESCE(n.server_ip, ''),
+                COALESCE(n.server_ip_v4, ''), COALESCE(n.region, '')
+         FROM node_inbound_relay r
+         JOIN forward f ON f.id = r.forward_id AND f.status = 1
+         LEFT JOIN forward_port fp ON fp.forward_id = r.forward_id AND fp.hop_index = 0
+         LEFT JOIN node n ON n.id = fp.node_id
+         ORDER BY r.id ASC",
+    ) else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    }) {
+        for (inbound_id, name, share_host, fwd_name, port, server_ip, server_ip_v4, region) in
+            rows.flatten()
+        {
+            let host = [share_host, server_ip_v4, server_ip]
+                .into_iter()
+                .map(|h| h.trim().to_string())
+                .find(|h| !h.is_empty())
+                .unwrap_or_default();
+            if host.is_empty() || port <= 0 || port > 65535 {
+                continue;
+            }
+            let name = if !name.trim().is_empty() {
+                name.trim().to_string()
+            } else {
+                fwd_name.trim().to_string()
+            };
+            map.entry(inbound_id).or_default().push(RelayEntry {
+                name,
+                host,
+                port,
+                region,
+            });
+        }
+    }
+    map
+}
+
 fn fetch_nodes_by_selector(
     conn: &Connection,
     source_all: bool,
@@ -80,11 +146,13 @@ fn fetch_nodes_by_selector(
 ) -> Vec<ShareNode> {
     let wanted_ibs: HashSet<i64> = parse_id_list(inbound_ids_csv).into_iter().collect();
     let wanted_srcs: HashSet<i64> = parse_id_list(source_ids_csv).into_iter().collect();
+    let relays = load_relay_entries(conn);
 
     let mut stmt = match conn.prepare(
         "SELECT ib.id, ib.name, ib.protocol, COALESCE(NULLIF(ib.share_host, ''), n.server_ip, ''),
                 CASE WHEN ib.share_port > 0 THEN ib.share_port ELSE ib.port END,
-                ib.settings, ib.transport, ib.security, ib.extra, n.region, ib.tags, ib.remark, ib.source_id
+                ib.settings, ib.transport, ib.security, ib.extra, n.region, ib.tags, ib.remark, ib.source_id,
+                ib.relay_only, ib.accept_proxy_protocol
          FROM node_inbound ib
          LEFT JOIN node n ON n.id = ib.node_id
          WHERE ib.enabled = 1
@@ -110,39 +178,71 @@ fn fetch_nodes_by_selector(
             r.get::<_, String>(10)?,
             r.get::<_, String>(11)?,
             r.get::<_, i64>(12)?,
+            r.get::<_, i32>(13)? != 0,
+            r.get::<_, i32>(14)? != 0,
         ))
     }) {
-        for (id, name, protocol, server, port, settings_s, transport_s, security_s, extra_s, region, tags, remark, src_id) in rows.flatten() {
+        for (id, name, protocol, server, port, settings_s, transport_s, security_s, extra_s, region, tags, remark, src_id, relay_only, accept_proxy_protocol) in rows.flatten() {
             if !source_all && !wanted_ibs.contains(&id) && (src_id == 0 || !wanted_srcs.contains(&src_id)) {
                 continue;
             }
             let extra: Value = serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({}));
-            let eff_server = if !server.is_empty() {
-                server
-            } else {
-                extra
-                    .get("server")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string()
-            };
-            if eff_server.is_empty() || port <= 0 || port > 65535 {
-                continue;
-            }
-            out.push(ShareNode {
+            let base = ShareNode {
                 id,
-                name,
+                name: name.clone(),
                 protocol,
-                server: eff_server,
-                port: port as u16,
+                server: String::new(),
+                port: 0,
                 settings: serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({})),
                 transport: serde_json::from_str(&transport_s).unwrap_or_else(|_| json!({})),
                 security: serde_json::from_str(&security_s).unwrap_or_else(|_| json!({})),
-                extra,
-                region,
+                extra: extra.clone(),
+                region: region.clone(),
                 tags,
                 remark,
-            });
+            };
+            // relayOnly (or PROXY-protocol accept, which the UI forces
+            // into relay-only): the direct address must never appear in
+            // a subscription. Only relay entries are emitted; with no
+            // usable relay the inbound contributes nothing.
+            let relay_only = relay_only || accept_proxy_protocol;
+            if !relay_only {
+                let eff_server = if !server.is_empty() {
+                    server
+                } else {
+                    extra
+                        .get("server")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                if !eff_server.is_empty() && port > 0 && port <= 65535 {
+                    out.push(ShareNode {
+                        server: eff_server,
+                        port: port as u16,
+                        ..base.clone()
+                    });
+                }
+            }
+            if let Some(entries) = relays.get(&id) {
+                for entry in entries {
+                    out.push(ShareNode {
+                        name: if entry.name.is_empty() {
+                            name.clone()
+                        } else {
+                            entry.name.clone()
+                        },
+                        server: entry.host.clone(),
+                        port: entry.port as u16,
+                        region: if entry.region.is_empty() {
+                            region.clone()
+                        } else {
+                            entry.region.clone()
+                        },
+                        ..base.clone()
+                    });
+                }
+            }
         }
     }
     out
@@ -940,5 +1040,52 @@ mod tests {
         assert!(yaml.contains("version: 6"), "{yaml}");
         // Preview of an unsupported protocol is empty, not invalid YAML.
         assert_eq!(render_mihomo_proxy_yaml(&naive, None, None, None), "");
+    }
+
+    #[test]
+    fn relay_only_inbound_emits_only_relay_entries() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, region TEXT);
+             CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, node_id INTEGER, name TEXT, protocol TEXT,
+               share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
+               security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
+               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
+               name TEXT, share_host TEXT);
+             INSERT INTO node VALUES (1, '10.0.0.1', '', 'HK'), (2, '10.0.0.2', '203.0.113.9', 'JP');
+             INSERT INTO node_inbound VALUES
+               (1, 1, 'direct', 'vless', '', 0, 443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 0),
+               (2, 1, 'relayonly', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 1),
+               (3, 1, 'relayonly-norelay', 'vless', '', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 2),
+               (4, 1, 'proxyproto', 'vless', '', 0, 10443, '{}', '{}', '{}', '{}', '', '', 0, 0, 1, 1, 3);
+             INSERT INTO forward VALUES (10, 'fwd-a', 1), (11, 'fwd-off', 0);
+             INSERT INTO forward_port VALUES (10, 2, 31000, 0), (11, 2, 31001, 0);
+             INSERT INTO node_inbound_relay VALUES
+               (1, 2, 10, 'HK via JP', ''),
+               (2, 2, 11, 'disabled fwd', ''),
+               (3, 4, 10, '', 'relay.example.com');",
+        )
+        .unwrap();
+        let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
+        let got: Vec<(&str, &str, u16)> = nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.server.as_str(), n.port))
+            .collect();
+        // direct stays; relay_only direct address (10.0.0.1:8443) never
+        // appears, only the enabled relay entry; relay_only without a
+        // relay contributes nothing; accept_proxy_protocol is relay-only
+        // too and uses the relay share_host + forward name fallback.
+        assert_eq!(
+            got,
+            vec![
+                ("direct", "10.0.0.1", 443),
+                ("HK via JP", "203.0.113.9", 31000),
+                ("fwd-a", "relay.example.com", 31000),
+            ]
+        );
+        assert_eq!(nodes[1].region, "JP");
     }
 }

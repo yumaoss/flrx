@@ -232,6 +232,26 @@ async fn verify_turnstile_token(
     }
 }
 
+
+/// Whether admin password login is blocked by
+/// `admin_password_login_disabled`. GitHub/passkey login are not
+/// implemented yet (see `login_methods`), so config save refuses to
+/// enable this (see config.rs); this check is defense-in-depth for a
+/// value already in the DB (e.g. saved before the guard, or edited by
+/// hand). Recovery: restart the panel with `FLYX_ALLOW_PASSWORD_LOGIN=1`
+/// in its environment, or set the `admin_password_login_disabled` row
+/// in the `vite_config` table back to `false`. There is no
+/// `enable-password-login` CLI despite older UI copy.
+fn admin_password_login_blocked(disabled_cfg: Option<&str>, env_override: Option<&str>, role_id: i32) -> bool {
+    if role_id != 0 {
+        return false;
+    }
+    if matches!(env_override.map(str::trim), Some("1") | Some("true")) {
+        return false;
+    }
+    matches!(disabled_cfg.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("true") | Some("1"))
+}
+
 pub async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -291,7 +311,8 @@ pub async fn login(
             .optional()
             .ok()
             .flatten();
-        ((cap_enabled, cf_secret), user_row)
+        let pwd_login_disabled = get_config_value(&conn, "admin_password_login_disabled");
+        ((cap_enabled, cf_secret, pwd_login_disabled), user_row)
     };
 
     if captcha_cfg.0 {
@@ -314,6 +335,20 @@ pub async fn login(
         audit_event(&state, 0, &username, "login.failed", &client_ip, "unknown_user");
         return err_msg("用户名或密码错误").into_response();
     };
+
+    if admin_password_login_blocked(
+        captcha_cfg.2.as_deref(),
+        std::env::var("FLYX_ALLOW_PASSWORD_LOGIN").ok().as_deref(),
+        role_id,
+    ) {
+        state.release_login_attempt(&client_ip, &user_rl_key).await;
+        warn!(username = %username, ip = %client_ip, "login blocked: admin password login disabled");
+        audit_event(&state, user_id, &username, "login.blocked", &client_ip, "password_login_disabled");
+        return err_msg(
+            "管理员密码登录已被禁用。如需恢复，请在面板服务环境变量中设置 FLYX_ALLOW_PASSWORD_LOGIN=1 后重启面板，或将数据库 vite_config 表中 admin_password_login_disabled 改为 false",
+        )
+        .into_response();
+    }
 
     let pwd_for_verify = password.clone();
     let stored_clone = stored_pwd.clone();
@@ -1495,8 +1530,9 @@ pub async fn resume_user_forwards_if_allowed(state: &AppState, user_id: i64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        clear_login_lockout, is_weak_password, lockout_duration_secs, login_locked_remaining_secs,
-        password_policy_error, record_login_failure, LOCKOUT_THRESHOLD,
+        admin_password_login_blocked, clear_login_lockout, is_weak_password,
+        lockout_duration_secs, login_locked_remaining_secs, password_policy_error,
+        record_login_failure, LOCKOUT_THRESHOLD,
     };
 
     #[test]
@@ -1535,6 +1571,20 @@ mod tests {
         // Success clears.
         clear_login_lockout(user, ip);
         assert!(login_locked_remaining_secs(user, ip, after).is_none());
+    }
+
+    #[test]
+    fn admin_password_login_disabled_blocks_admin_only() {
+        assert!(admin_password_login_blocked(Some("true"), None, 0));
+        assert!(admin_password_login_blocked(Some("1"), None, 0));
+        assert!(!admin_password_login_blocked(Some("false"), None, 0));
+        assert!(!admin_password_login_blocked(None, None, 0));
+        // Ordinary users keep password login.
+        assert!(!admin_password_login_blocked(Some("true"), None, 1));
+        // Env override is the recovery path.
+        assert!(!admin_password_login_blocked(Some("true"), Some("1"), 0));
+        assert!(!admin_password_login_blocked(Some("true"), Some("true"), 0));
+        assert!(admin_password_login_blocked(Some("true"), Some("0"), 0));
     }
 
     #[test]

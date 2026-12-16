@@ -132,10 +132,12 @@ pub async fn public_status(
         if !enabled {
             return err_code(404, "状态页未启用");
         }
+        // Defaults must match status-page-card.tsx: traffic on,
+        // host/expiry/price off (sensitive, opt-in). Saved values win.
         let show_traffic = read_status_bool(&conn, "status_page_show_traffic", "status_show_traffic", true);
-        let show_host = read_status_bool(&conn, "status_page_show_host", "", true);
-        let show_expiry = read_status_bool(&conn, "status_page_show_expiry", "", true);
-        let show_price = read_status_bool(&conn, "status_page_show_price", "", true);
+        let show_host = read_status_bool(&conn, "status_page_show_host", "", false);
+        let show_expiry = read_status_bool(&conn, "status_page_show_expiry", "", false);
+        let show_price = read_status_bool(&conn, "status_page_show_price", "", false);
         let group_mode = get_config_value(&conn, "status_page_group_mode").unwrap_or_default();
         let hidden_nodes = get_config_value(&conn, "status_page_hidden_nodes")
             .map(|s| parse_hidden_node_ids(&s))
@@ -798,5 +800,46 @@ pub fn guess_mime(path: &std::path::Path) -> &'static str {
         "wasm" => "application/wasm",
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn_with(pairs: &[(&str, &str)]) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE vite_config (name TEXT PRIMARY KEY, value TEXT NOT NULL, time INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+        for (k, v) in pairs {
+            set_config_value(&conn, k, v).unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn status_show_defaults_match_frontend() {
+        let conn = conn_with(&[]);
+        // Unset: traffic on, host/expiry/price off (status-page-card.tsx).
+        assert!(read_status_bool(&conn, "status_page_show_traffic", "status_show_traffic", true));
+        assert!(!read_status_bool(&conn, "status_page_show_host", "", false));
+        assert!(!read_status_bool(&conn, "status_page_show_expiry", "", false));
+        assert!(!read_status_bool(&conn, "status_page_show_price", "", false));
+    }
+
+    #[test]
+    fn status_show_saved_values_win() {
+        let conn = conn_with(&[
+            ("status_page_show_traffic", "false"),
+            ("status_page_show_host", "true"),
+            ("status_page_show_expiry", "true"),
+            ("status_page_show_price", "true"),
+        ]);
+        assert!(!read_status_bool(&conn, "status_page_show_traffic", "status_show_traffic", true));
+        assert!(read_status_bool(&conn, "status_page_show_host", "", false));
+        assert!(read_status_bool(&conn, "status_page_show_expiry", "", false));
+        assert!(read_status_bool(&conn, "status_page_show_price", "", false));
     }
 }

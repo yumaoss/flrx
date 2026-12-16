@@ -205,6 +205,26 @@ pub async fn public_config_get(State(state): State<AppState>, Json(req): Json<Va
     ok(json!({ "name": name, "value": val }))
 }
 
+
+fn config_truthy(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
+}
+
+/// GitHub/passkey login are not implemented (auth::login_methods always
+/// reports them unavailable), so enabling
+/// `admin_password_login_disabled` would lock the admin out with no
+/// alternative way in. Refuse to turn it on until an alternative login
+/// actually exists; turning it off is always allowed, and re-saving an
+/// already-enabled value is allowed so other settings stay editable
+/// (login-side defense + FLYX_ALLOW_PASSWORD_LOGIN=1 cover recovery).
+fn password_login_disable_rejected(key: &str, new_val: &str, current_val: Option<&str>) -> bool {
+    key == "admin_password_login_disabled"
+        && config_truthy(new_val)
+        && !current_val.is_some_and(config_truthy)
+}
+
+const PASSWORD_LOGIN_DISABLE_ERR: &str = "GitHub/通行证登录尚未实现，禁止密码登录会锁死管理员账号，已拒绝保存";
+
 pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let Some(obj) = req.as_object() else {
         return err_msg("请求参数错误");
@@ -227,6 +247,13 @@ pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>
             } else {
                 v.to_string()
             };
+            if password_login_disable_rejected(
+                key,
+                &val_str,
+                get_config_value(&tx, key).as_deref(),
+            ) {
+                return err_msg(PASSWORD_LOGIN_DISABLE_ERR);
+            }
             if let Err(e) = set_config_value(&tx, key, &val_str) {
                 return err_code(-2, e.to_string());
             }
@@ -260,6 +287,10 @@ pub async fn config_update_single(
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
+        if password_login_disable_rejected(&name, &val, get_config_value(&conn, &name).as_deref())
+        {
+            return err_msg(PASSWORD_LOGIN_DISABLE_ERR);
+        }
         if let Err(e) = set_config_value(&conn, &name, &val) {
             return err_code(-2, e.to_string());
         }
@@ -330,20 +361,143 @@ pub async fn system_version(State(state): State<AppState>) -> ApiResult {
     }))
 }
 
+/// Parse a semver-ish version ("v4.1.0", "4.0.0-rust") into
+/// (major, minor, patch, prerelease). Missing components default to 0.
+fn parse_version(raw: &str) -> Option<(u64, u64, u64, String)> {
+    let t = raw.trim().trim_start_matches(['v', 'V']);
+    if t.is_empty() {
+        return None;
+    }
+    let (core, pre) = match t.split_once('-') {
+        Some((c, p)) => (c, p.split('+').next().unwrap_or("").to_string()),
+        None => (t.split('+').next().unwrap_or(t), String::new()),
+    };
+    let mut parts = [0u64; 3];
+    for (i, part) in core.split('.').enumerate() {
+        if i >= 3 {
+            return None;
+        }
+        parts[i] = part.parse().ok()?;
+    }
+    Some((parts[0], parts[1], parts[2], pre))
+}
+
+/// True when `latest` is a newer release than `current`. A release
+/// without a prerelease suffix outranks the same core with one.
+fn version_is_newer(current: &str, latest: &str) -> bool {
+    let (Some(cur), Some(lat)) = (parse_version(current), parse_version(latest)) else {
+        return false;
+    };
+    if (lat.0, lat.1, lat.2) != (cur.0, cur.1, cur.2) {
+        return (lat.0, lat.1, lat.2) > (cur.0, cur.1, cur.2);
+    }
+    match (cur.3.is_empty(), lat.3.is_empty()) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => lat.3 > cur.3,
+    }
+}
+
+/// Current panel version. `FLYX_VERSION` may override the display
+/// version, but the legacy "4.0.0-rust" default is not the real
+/// binary version, so fall back to the Cargo package version.
+fn current_panel_version(cfg_version: &str) -> String {
+    if cfg_version.trim().is_empty() || cfg_version.trim() == "4.0.0-rust" {
+        env!("CARGO_PKG_VERSION").to_string()
+    } else {
+        cfg_version.trim().to_string()
+    }
+}
+
 pub async fn system_check_updates(State(state): State<AppState>) -> ApiResult {
+    let current = current_panel_version(&state.cfg.version);
+    let capability = json!({
+        "capable": false,
+        "reasons": ["暂不支持面板内在线自升级，请下载新版发布包后手动升级二进制并重启服务"],
+        "deployDir": "/opt/flyx-panel",
+        "backendContainer": "",
+    });
+    // Really query GitHub; on any failure return an explicit error
+    // instead of falsely reporting "already latest".
+    let resp = state
+        .http
+        .get("https://api.github.com/repos/yumaoss/flrx/releases/latest")
+        .header(header::USER_AGENT, "flyx-panel")
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => return err_msg(format!("检查更新失败：无法连接 GitHub（{e}）")),
+    };
+    if !resp.status().is_success() {
+        return err_msg(format!(
+            "检查更新失败：GitHub 返回 HTTP {}（可能触发 API 限流，请稍后再试）",
+            resp.status()
+        ));
+    }
+    let release: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => return err_msg(format!("检查更新失败：解析 GitHub Release 信息失败（{e}）")),
+    };
+    let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
+        return err_msg("检查更新失败：GitHub Release 信息缺少 tag_name");
+    };
+    let latest = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    if parse_version(&latest).is_none() {
+        return err_msg(format!("检查更新失败：无法解析最新版本号 {tag}"));
+    }
+    let has_update = version_is_newer(&current, &latest);
+    let release_url = release
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/yumaoss/flrx/releases")
+        .to_string();
+    let notes: String = release
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(2000)
+        .collect();
+    let name = release
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or(tag)
+        .to_string();
+    let published_at = release
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let prerelease = release
+        .get("prerelease")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     ok(json!({
-        "currentVersion": state.cfg.version,
-        "latestVersion": state.cfg.version,
-        "hasUpdate": false,
+        "currentVersion": current,
+        "latestVersion": latest,
+        "hasUpdate": has_update,
         "channel": "stable",
-        "reason": "原生 Rust 版本，请使用 systemd 手动升级二进制",
-        "capability": {
-            "capable": false,
-            "reasons": ["当前为原生 Rust 无 Docker 部署，暂不支持面板内在线自升级"],
-            "deployDir": "/opt/flyx-panel",
-            "backendContainer": "",
+        "reason": if has_update {
+            "发现新版本，请下载发布包后手动升级二进制并重启服务"
+        } else {
+            "当前已是最新版本"
         },
-        "releases": []
+        "releaseUrl": release_url,
+        "notes": notes,
+        "capability": capability,
+        "releases": [{
+            "version": latest,
+            "name": name,
+            "publishedAt": published_at,
+            "prerelease": prerelease,
+            "channel": "stable",
+            "releaseUrl": release_url,
+            "notes": notes,
+        }]
     }))
 }
 
@@ -1565,6 +1719,19 @@ mod tests {
     }
 
     #[test]
+    fn password_login_disable_rejected_without_alternative() {
+        let key = "admin_password_login_disabled";
+        // Turning it on from off/unset is refused (no GitHub/passkey yet).
+        assert!(password_login_disable_rejected(key, "true", None));
+        assert!(password_login_disable_rejected(key, "1", Some("false")));
+        // Turning off, and re-saving an already-on value, stay allowed.
+        assert!(!password_login_disable_rejected(key, "false", Some("true")));
+        assert!(!password_login_disable_rejected(key, "true", Some("true")));
+        // Other keys unaffected.
+        assert!(!password_login_disable_rejected("captcha_enabled", "true", None));
+    }
+
+    #[test]
     fn weak_node_secret_rejected() {
         assert!(!node_secret_strong_enough("x"));
         assert!(!node_secret_strong_enough("short-secret-123"));
@@ -1592,5 +1759,18 @@ mod tests {
         assert!(target_is_private("[::1]:443"));
         assert!(!target_is_private("1.1.1.1:443"));
         assert!(!target_is_private("example.com:443"));
+    }
+
+    #[test]
+    fn version_compare_semver() {
+        assert!(version_is_newer("4.0.1", "4.1.0"));
+        assert!(version_is_newer("4.0.1", "v4.0.2"));
+        assert!(!version_is_newer("4.0.1", "4.0.1"));
+        assert!(!version_is_newer("4.1.0", "4.0.9"));
+        assert!(version_is_newer("4.0.0-rust", "4.0.0"));
+        assert!(!version_is_newer("4.0.0", "4.0.0-beta"));
+        assert!(!version_is_newer("4.0.1", "not-a-version"));
+        assert_eq!(current_panel_version("4.0.0-rust"), env!("CARGO_PKG_VERSION"));
+        assert_eq!(current_panel_version(" 9.9.9 "), "9.9.9");
     }
 }
