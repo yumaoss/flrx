@@ -86,10 +86,42 @@ if ! command -v nft >/dev/null 2>&1; then
   fi
 fi
 
+
+# If local build artifacts are missing, download the release bundle
+# from GitHub (override with FLYX_RELEASE_BASE / FLYX_VERSION).
+download_release_bundle() {
+  local arch asset base tmp
+  case "$(uname -m)" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) echo "不支持的架构: $(uname -m)，请从源码构建" >&2; return 1 ;;
+  esac
+  asset="flrx-linux-${arch}.tar.gz"
+  base="${FLYX_RELEASE_BASE:-https://github.com/yumaoss/flrx/releases/${FLYX_VERSION:-latest}/download}"
+  if [ -n "${FLYX_VERSION:-}" ] && [ "${FLYX_VERSION}" != "latest" ]; then
+    base="${FLYX_RELEASE_BASE:-https://github.com/yumaoss/flrx/releases/download/${FLYX_VERSION}}"
+  fi
+  tmp="$(mktemp -d)"
+  echo "下载发布包: ${base}/${asset}"
+  curl -fL --retry 3 -o "$tmp/$asset" "${base}/${asset}" || { echo "下载失败: ${base}/${asset}" >&2; return 1; }
+  if curl -fsL -o "$tmp/checksums.txt" "${base}/checksums.txt"; then
+    (cd "$tmp" && grep " ${asset}$" checksums.txt | sha256sum -c -) || { echo "SHA-256 校验失败" >&2; return 1; }
+  else
+    echo "警告: 未能下载 checksums.txt，跳过校验" >&2
+  fi
+  tar -xzf "$tmp/$asset" -C "$tmp"
+  REPO_ROOT="$(find "$tmp" -maxdepth 2 -type d -name scripts | head -1 | xargs -r dirname)"
+  [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/scripts" ] || { echo "发布包结构异常" >&2; return 1; }
+  SCRIPT_DIR="$REPO_ROOT/scripts"
+}
+
+if [ ! -f "$REPO_ROOT/target/release/flyx-agent" ]; then
+  download_release_bundle || true
+fi
 if [ -f "$REPO_ROOT/target/release/flyx-agent" ]; then
   install -m 0755 "$REPO_ROOT/target/release/flyx-agent" /usr/local/bin/flyx-agent
 elif [ ! -x /usr/local/bin/flyx-agent ]; then
-  echo "未找到 /usr/local/bin/flyx-agent，请先编译或从面板下载" >&2
+  echo "未找到 flyx-agent 二进制（下载发布包失败且本机未安装）" >&2
   exit 1
 fi
 

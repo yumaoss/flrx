@@ -26,13 +26,40 @@ if ! [[ "$BIND_ADDR" =~ ^[A-Za-z0-9._:-]+$ ]] && ! [[ "$BIND_ADDR" =~ ^\[[0-9A-F
   exit 1
 fi
 
-if [ ! -f "$REPO_ROOT/target/release/flyx-panel" ]; then
-  echo "未找到 target/release/flyx-panel，请先执行: cargo build --release --workspace" >&2
-  exit 1
-fi
 
-if [ ! -d "$REPO_ROOT/vite-frontend/dist" ]; then
-  echo "未找到 vite-frontend/dist，请先在 vite-frontend 目录执行: pnpm run build && pnpm run build:status-theme" >&2
+# If local build artifacts are missing, download the release bundle
+# from GitHub (override with FLYX_RELEASE_BASE / FLYX_VERSION).
+download_release_bundle() {
+  local arch asset base tmp
+  case "$(uname -m)" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) echo "不支持的架构: $(uname -m)，请从源码构建" >&2; return 1 ;;
+  esac
+  asset="flrx-linux-${arch}.tar.gz"
+  base="${FLYX_RELEASE_BASE:-https://github.com/yumaoss/flrx/releases/${FLYX_VERSION:-latest}/download}"
+  if [ -n "${FLYX_VERSION:-}" ] && [ "${FLYX_VERSION}" != "latest" ]; then
+    base="${FLYX_RELEASE_BASE:-https://github.com/yumaoss/flrx/releases/download/${FLYX_VERSION}}"
+  fi
+  tmp="$(mktemp -d)"
+  echo "下载发布包: ${base}/${asset}"
+  curl -fL --retry 3 -o "$tmp/$asset" "${base}/${asset}" || { echo "下载失败: ${base}/${asset}" >&2; return 1; }
+  if curl -fsL -o "$tmp/checksums.txt" "${base}/checksums.txt"; then
+    (cd "$tmp" && grep " ${asset}$" checksums.txt | sha256sum -c -) || { echo "SHA-256 校验失败" >&2; return 1; }
+  else
+    echo "警告: 未能下载 checksums.txt，跳过校验" >&2
+  fi
+  tar -xzf "$tmp/$asset" -C "$tmp"
+  REPO_ROOT="$(find "$tmp" -maxdepth 2 -type d -name scripts | head -1 | xargs -r dirname)"
+  [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/scripts" ] || { echo "发布包结构异常" >&2; return 1; }
+  SCRIPT_DIR="$REPO_ROOT/scripts"
+}
+
+if [ ! -f "$REPO_ROOT/target/release/flyx-panel" ] || [ ! -d "$REPO_ROOT/vite-frontend/dist" ]; then
+  download_release_bundle || exit 1
+fi
+if [ ! -f "$REPO_ROOT/target/release/flyx-panel" ] || [ ! -d "$REPO_ROOT/vite-frontend/dist" ]; then
+  echo "发布包缺少面板二进制或前端资源" >&2
   exit 1
 fi
 
