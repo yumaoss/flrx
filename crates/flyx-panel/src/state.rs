@@ -113,7 +113,7 @@ pub fn build_csp_header(frontend_dir: &Path, status_theme_dir: &Path) -> String 
     }
     script_src.push_str(" https://challenges.cloudflare.com https://challenges.fed.cloudflare.com https://challenges.cloudflare-cn.com https://challenges-staging.cloudflare.com");
     format!(
-        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' https: http: wss: ws:; frame-src https://challenges.cloudflare.com https://challenges.fed.cloudflare.com https://challenges.cloudflare-cn.com https://challenges-staging.cloudflare.com; worker-src 'self' blob:; manifest-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' https: http: wss: ws:; frame-src 'self' https://challenges.cloudflare.com https://challenges.fed.cloudflare.com https://challenges.cloudflare-cn.com https://challenges-staging.cloudflare.com; worker-src 'self' blob:; manifest-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
 }
 

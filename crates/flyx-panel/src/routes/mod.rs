@@ -262,20 +262,30 @@ async fn security_headers_middleware(
     next: Next,
 ) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
+    // The embedded linkscope topology page is framed by the panel itself.
+    let is_linkscope = req.uri().path().starts_with("/linkscope/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static(if is_linkscope { "SAMEORIGIN" } else { "DENY" }),
+    );
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    let csp = if is_linkscope {
+        state.csp.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+    } else {
+        state.csp.clone()
+    };
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&state.csp).unwrap_or_else(|_| {
+        HeaderValue::from_str(&csp).unwrap_or_else(|_| {
             HeaderValue::from_static("frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
         }),
     );
