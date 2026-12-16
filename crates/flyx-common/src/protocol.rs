@@ -231,6 +231,10 @@ pub struct KernelFile {
 pub struct GeoFile {
     pub name: String,
     pub url: String,
+    /// Pinned SHA-256 of the file content; agent refuses to download
+    /// without a valid hash. Default keeps old panels compatible.
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

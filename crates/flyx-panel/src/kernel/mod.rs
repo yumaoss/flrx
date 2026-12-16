@@ -589,10 +589,8 @@ pub fn kernel_download_spec(
 
 /// Build geodata specs from the `geodata_files` config. Every entry must
 /// carry a well-formed sha256; entries without one are never dispatched.
-/// Note: the current GeoFile protocol has no sha256 field, so even a
-/// hashed entry cannot be verified by the agent yet — dispatching it
-/// would be an unverified download, so configured geodata is refused
-/// with an explicit error until the protocol carries the hash.
+/// The hash travels in GeoFile.sha256; the agent downloads only when
+/// it matches and re-verifies the installed file on every start.
 pub fn geo_data_specs(config_json: &str) -> Result<Vec<GeoFile>, String> {
     let trimmed = config_json.trim();
     if trimmed.is_empty() {
@@ -619,13 +617,8 @@ pub fn geo_data_specs(config_json: &str) -> Result<Vec<GeoFile>, String> {
         out.push(GeoFile {
             name: name.to_string(),
             url: url.to_string(),
+            sha256: normalize_sha256(hash).unwrap_or_default(),
         });
-    }
-    if !out.is_empty() {
-        return Err(
-            "geodata 协议尚不支持传递 sha256，Agent 无法校验，拒绝下发；请等待协议升级或将 geodata 预置到节点"
-                .to_string(),
-        );
     }
     Ok(out)
 }
@@ -725,6 +718,8 @@ mod download_spec_tests {
         let with_hash = format!(
             r#"[{{"name":"geoip.dat","url":"https://example.com/geoip.dat","sha256":"{HASH_A}"}}]"#
         );
-        assert!(geo_data_specs(&with_hash).is_err());
+        let specs = geo_data_specs(&with_hash).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].sha256, HASH_A);
     }
 }

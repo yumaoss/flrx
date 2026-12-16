@@ -566,6 +566,15 @@ export default function ConfigPage() {
   const [exportSelectorOpen, setExportSelectorOpen] = useState(false);
   const [importSelectorOpen, setImportSelectorOpen] = useState(false);
   const [importFileName, setImportFileName] = useState("");
+  const [exportPassword, setExportPassword] = useState("");
+  const [importPassword, setImportPassword] = useState("");
+  const [pendingImport, setPendingImport] = useState<Record<
+    string,
+    unknown
+  > | null>(null);
+  const [skippedSensitive, setSkippedSensitive] = useState<
+    Array<{ category?: string; identifier?: string; reason?: string }>
+  >([]);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
 
   const logoFileInputRef = useRef<HTMLInputElement>(null);
@@ -1424,9 +1433,14 @@ export default function ConfigPage() {
 
       return;
     }
+    if (exportPassword && exportPassword.length < 8) {
+      toast.error("备份密码至少 8 位");
+      return;
+    }
     setExporting(true);
     try {
-      await exportBackup(exportTypes);
+      await exportBackup(exportTypes, exportPassword);
+      setExportPassword("");
       toast.success("导出成功");
       setExportSelectorOpen(false);
     } catch {
@@ -1447,56 +1461,52 @@ export default function ConfigPage() {
     requestAnimationFrame(() => backupFileInputRef.current?.click());
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-
-    if (!file) return;
-
-    if (importTypes.length === 0) {
-      toast.error("请先选择要导入的数据类型");
-
-      return;
-    }
-
-    setImportFileName(file.name);
+  const runImport = async (
+    data: Record<string, unknown>,
+    password: string,
+    confirmSensitive: boolean,
+  ) => {
     setImporting(true);
-
     try {
-      const text = await file.text();
-      const data = JSON.parse(text);
-
       const response = await importBackup({
         types: importTypes,
         ...data,
+        ...(password ? { password } : {}),
+        ...(confirmSensitive ? { confirmSensitive: true } : {}),
       });
-
       if (response.code === 0) {
+        const skipped = response.data?.skippedSensitive ?? [];
+        if (skipped.length > 0 && !confirmSensitive) {
+          setPendingImport(data);
+          setSkippedSensitive(skipped);
+          toast("部分敏感项未导入，请确认后继续", { icon: "⚠️" });
+          return;
+        }
         const summary = BACKUP_TYPE_OPTIONS.filter((option) =>
           importTypes.includes(option.value),
         )
           .flatMap((option) => {
             const count = response.data?.[option.importedKey];
-
             if (
               typeof count !== "number" ||
               !Number.isInteger(count) ||
               count < 0
             )
               return [];
-
             const label = tr(
               option.value === "inbounds" ? "入站" : option.label,
             );
-
             return [tr("{label} {count}", { label, count })];
           })
           .join(tr("、"));
-
         toast.success(
           summary ? tr("导入成功：{summary}", { summary }) : tr("导入成功"),
         );
         setImportTypes([]);
         setImportFileName("");
+        setPendingImport(null);
+        setSkippedSensitive([]);
+        setImportPassword("");
       } else {
         toast.error("导入失败: " + response.msg);
       }
@@ -1507,6 +1517,31 @@ export default function ConfigPage() {
       if (backupFileInputRef.current) {
         backupFileInputRef.current.value = "";
       }
+    }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (importTypes.length === 0) {
+      toast.error("请先选择要导入的数据类型");
+      return;
+    }
+    setImportFileName(file.name);
+    try {
+      const data = JSON.parse(await file.text());
+      const encrypted =
+        data?.encrypted === true ||
+        (typeof data?.format === "string" && data.format.includes("backup"));
+      if (encrypted && !importPassword) {
+        setPendingImport(data);
+        setSkippedSensitive([]);
+        toast("这是加密备份，请输入备份密码", { icon: "🔐" });
+        return;
+      }
+      await runImport(data, importPassword, false);
+    } catch {
+      toast.error("导入失败，请检查文件格式");
     }
   };
 
@@ -2205,6 +2240,16 @@ export default function ConfigPage() {
                   exportTypes,
                   setExportTypes,
                 )}
+                <Input
+                  label={tr("备份密码（可选）")}
+                  placeholder={tr("留空为明文导出；填写后加密，至少 8 位")}
+                  type="password"
+                  value={exportPassword}
+                  onChange={(e) => setExportPassword(e.target.value)}
+                />
+                <p className="text-xs text-default-500">
+                  {tr("备份包含节点密钥、订阅凭据等敏感信息，建议设置密码加密导出。")}
+                </p>
               </ModalBody>
               <ModalFooter>
                 <Button variant="light" onPress={onClose}>
@@ -2251,6 +2296,76 @@ export default function ConfigPage() {
                   onPress={triggerImportFilePicker}
                 >
                   {tr("下一步选择文件")}
+                </Button>
+              </ModalFooter>
+            </>
+          )}
+        </ModalContent>
+      </Modal>
+
+      <Modal
+        classNames={{
+          base: "!w-[calc(100%-32px)] !mx-auto sm:!w-full overflow-hidden",
+        }}
+        isOpen={pendingImport !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingImport(null);
+            setSkippedSensitive([]);
+          }
+        }}
+      >
+        <ModalContent>
+          {(onClose) => (
+            <>
+              <ModalHeader>
+                {skippedSensitive.length > 0
+                  ? tr("确认导入敏感项")
+                  : tr("输入备份密码")}
+              </ModalHeader>
+              <ModalBody>
+                {skippedSensitive.length > 0 ? (
+                  <div className="space-y-2 text-sm">
+                    <p>
+                      {tr("以下敏感项尚未导入，确认后将写入面板（覆盖现有凭据）：")}
+                    </p>
+                    <ul className="max-h-48 list-disc space-y-1 overflow-auto pl-5 text-xs">
+                      {skippedSensitive.map((item, i) => (
+                        <li key={i}>
+                          {[item.category, item.identifier, item.reason]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : (
+                  <Input
+                    label={tr("备份密码")}
+                    placeholder={tr("导出时设置的密码")}
+                    type="password"
+                    value={importPassword}
+                    onChange={(e) => setImportPassword(e.target.value)}
+                  />
+                )}
+              </ModalBody>
+              <ModalFooter>
+                <Button variant="light" onPress={onClose}>
+                  {tr("取消")}
+                </Button>
+                <Button
+                  color="primary"
+                  isLoading={importing}
+                  onPress={() =>
+                    pendingImport &&
+                    runImport(
+                      pendingImport,
+                      importPassword,
+                      skippedSensitive.length > 0,
+                    )
+                  }
+                >
+                  {skippedSensitive.length > 0 ? tr("确认导入") : tr("解密导入")}
                 </Button>
               </ModalFooter>
             </>

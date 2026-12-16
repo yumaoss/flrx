@@ -84,8 +84,6 @@ panel.example.com {
 ## 已知限制
 
 - WireGuard 入站为单 peer 共享配置，不支持按订阅单独撤销；禁用/过期订阅不会切断已分发的 WireGuard 客户端。
-- 备份导出支持密码加密（API 传 `password`），但前端暂无备份密码与敏感项确认的 UI，需通过 API 操作。
-- Geodata 文件暂不支持下发（协议缺少 sha256 字段，配置了会明确报错而非无校验下载）。
 - NaïveProxy 无法生成 mihomo 节点（mihomo 不支持该协议），预览会明确提示。
 - ACME 自动证书仅 sing-box 内核支持，在 agent 所在机器上由 sing-box 申请（HTTP-01 需域名解析到该机器且 80 端口可达，或使用 Cloudflare/阿里云 DNS-01）。
 - VLESS Encryption 客户端需 Xray 25.9+ / 新版 Mihomo / Surge 6+。

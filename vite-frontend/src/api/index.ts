@@ -697,10 +697,10 @@ export interface BackupTypes {
   inbounds?: boolean;
 }
 
-export const exportBackup = async (types: string[] = []) => {
+export const exportBackup = async (types: string[] = [], password = "") => {
   const response = await axios.post(
     "/backup/export",
-    { types },
+    password ? { types, password } : { types },
     {
       withCredentials: true,
       headers: {

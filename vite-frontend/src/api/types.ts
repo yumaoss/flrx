@@ -346,6 +346,11 @@ export interface BackupImportResult {
   permissionsImported?: number;
   configsImported?: number;
   inboundsImported?: number;
+  skippedSensitive?: Array<{
+    category?: string;
+    identifier?: string;
+    reason?: string;
+  }>;
   autoBackup?: unknown;
 }
 

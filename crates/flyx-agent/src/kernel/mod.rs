@@ -1107,29 +1107,57 @@ impl KernelManager {
             }
         }
 
-        // Geodata (M20): the protocol carries no pinned hash for geo
-        // files, so downloading them is refused outright; an existing
-        // file is only used when its recorded hash re-verifies. Panel
-        // currently never sends geo_data.
+        // Geodata: download only against the panel-pinned SHA-256;
+        // an existing file matching the pin is kept, a mismatched or
+        // unrecorded one is re-downloaded (or refused without URL).
         for geo in &req.geo_data {
             if !is_safe_name(&geo.name) {
                 bail!("非法 geodata 文件名: {}", geo.name);
             }
-            if !geo.url.trim().is_empty() {
+            let dest = kdir.join(&geo.name);
+            let pinned = geo.sha256.trim().to_ascii_lowercase();
+            if dest.exists() && is_valid_sha256_hex(&pinned) {
+                if let Ok(actual) = hash_file_sha256(&dest) {
+                    if actual == pinned {
+                        geo_sha256.insert(geo.name.clone(), actual);
+                        continue;
+                    }
+                }
+            }
+            if geo.url.trim().is_empty() {
+                if dest.exists() {
+                    let recorded = geo_sha256.get(&geo.name).cloned().unwrap_or_default();
+                    let actual =
+                        verify_recorded_hash(&dest, &recorded, &format!("geodata {}", geo.name))?;
+                    geo_sha256.insert(geo.name.clone(), actual);
+                    continue;
+                }
+                bail!("geodata {} 不存在且未提供下载 URL", geo.name);
+            }
+            if !is_valid_sha256_hex(&pinned) {
                 bail!(
                     "geodata {} 未提供 pinned SHA-256，拒绝下载未经校验的数据文件",
                     geo.name
                 );
             }
-            let dest = kdir.join(&geo.name);
-            if dest.exists() {
-                let recorded = geo_sha256.get(&geo.name).cloned().unwrap_or_default();
-                let actual =
-                    verify_recorded_hash(&dest, &recorded, &format!("geodata {}", geo.name))?;
-                geo_sha256.insert(geo.name.clone(), actual);
+            if download_budget == 0 {
+                bail!("本次 apply 下载配额已耗尽，拒绝继续下载 geodata {}", geo.name);
             }
+            let parsed = validate_http_url(geo.url.trim())?;
+            info!(url = %redact_url_for_log(geo.url.trim()), "downloading geodata");
+            let resp = self.http.get(parsed).send().await?.error_for_status()?;
+            let mut tmp = TempFileGuard::new(unique_tmp_path(&dest));
+            let cap = MAX_EXTRA_DOWNLOAD_BYTES.min(download_budget);
+            let (actual, used) =
+                stream_response_to_file_and_sha256(resp, tmp.path(), cap).await?;
+            download_budget = download_budget.saturating_sub(used);
+            if actual != pinned {
+                bail!("geodata {} SHA-256 校验失败: expected {pinned}, got {actual}", geo.name);
+            }
+            tokio::fs::rename(tmp.path(), &dest).await?;
+            tmp.disarm();
+            geo_sha256.insert(geo.name.clone(), actual);
         }
-        let _ = download_budget;
 
         // Write config files
         for f in &req.files {
@@ -2187,9 +2215,7 @@ fn validate_apply_request(req: &KernelApplyRequest) -> Result<()> {
         {
             bail!("geodata 文件名不能覆盖元数据或可执行文件: {}", geo.name);
         }
-        if !geo.url.trim().is_empty() {
-            // M20: GeoFile carries no pinned hash; unverified geodata
-            // downloads are refused (panel never sends geo_data today).
+        if !geo.url.trim().is_empty() && !is_valid_sha256_hex(&geo.sha256) {
             bail!("geodata {} 未提供 pinned SHA-256，拒绝下载未经校验的数据文件", geo.name);
         }
     }
@@ -2564,11 +2590,12 @@ fn extract_binary(data: &[u8], archive: &str, bin_name: &str) -> Result<Vec<u8>>
                 }
             }
             for i in 0..zip.len() {
-                let file = zip.by_index(i)?;
+                let mut file = zip.by_index(i)?;
                 if !file.is_file() {
                     continue;
                 }
-                let name = Path::new(file.name())
+                let file_name = file.name()?;
+                let name = Path::new(file_name.as_ref())
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
@@ -2802,7 +2829,7 @@ mod tests {
         assert!(validate_apply_request(&req).is_err());
         req.extras = vec![];
         req.geo_data = (0..=MAX_GEO_FILES)
-            .map(|i| GeoFile { name: format!("g{i}.dat"), url: "https://example.com/x".into() })
+            .map(|i| GeoFile { name: format!("g{i}.dat"), url: "https://example.com/x".into(), sha256: String::new() })
             .collect();
         assert!(validate_apply_request(&req).is_err());
         req.geo_data = vec![];
@@ -2858,6 +2885,7 @@ mod tests {
         req.geo_data.push(GeoFile {
             name: "geoip.dat".to_string(),
             url: String::new(),
+            sha256: String::new(),
         });
         assert!(validate_apply_request(&req).is_ok());
 

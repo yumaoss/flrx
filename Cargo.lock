@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "flyx-agent"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "flyx-common"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "flyx-panel"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "anyhow",
  "axum",
