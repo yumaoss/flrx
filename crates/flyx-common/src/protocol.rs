@@ -1,0 +1,448 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedMessage {
+    pub encrypted: bool,
+    pub data: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BroadcastMessage {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostFacts {
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub kernel: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub cpu_name: String,
+    #[serde(default)]
+    pub virtualization: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemInfo {
+    #[serde(default)]
+    pub uptime: u64,
+    #[serde(default)]
+    pub bytes_received: u64,
+    #[serde(default)]
+    pub bytes_transmitted: u64,
+    #[serde(default)]
+    pub cpu_usage: f64,
+    #[serde(default)]
+    pub memory_usage: f64,
+    #[serde(default)]
+    pub disk_usage: f64,
+    #[serde(default)]
+    pub load1: f64,
+    #[serde(default)]
+    pub load5: f64,
+    #[serde(default)]
+    pub load15: f64,
+    #[serde(default)]
+    pub tcp_conns: i64,
+    #[serde(default)]
+    pub udp_conns: i64,
+    #[serde(default)]
+    pub net_in_speed: i64,
+    #[serde(default)]
+    pub net_out_speed: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub cpu_cores: i32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mem_used: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mem_total: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub disk_used: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub disk_total: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub swap_used: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub swap_total: u64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub process_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsCommand {
+    #[serde(rename = "type")]
+    pub r#type: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandResponse {
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub success: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+// ─── Agent Kernel-Mode nftables Forwarding Protocol ───────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NftForwardRule {
+    pub forward_id: i64,
+    pub in_port: u16,
+    #[serde(default)]
+    pub bind_ip: String,
+    pub target_host: String,
+    pub target_port: u16,
+    #[serde(default = "default_protocols")]
+    pub protocols: Vec<String>,
+    #[serde(default)]
+    pub paused: bool,
+    /// Panel intent only (M5): the agent additionally requires its
+    /// local allow_private_targets policy before a private target is
+    /// authorized; metadata/loopback/link-local are always rejected.
+    #[serde(default)]
+    pub allow_private_target: bool,
+}
+
+fn default_protocols() -> Vec<String> {
+    vec!["tcp".to_string(), "udp".to_string()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NftForwardPlan {
+    #[serde(default)]
+    pub generation: String,
+    #[serde(default)]
+    pub node_id: i64,
+    #[serde(default)]
+    pub rules: Vec<NftForwardRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NftBlockRequest {
+    pub port: u16,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NftCounterSample {
+    #[serde(default)]
+    pub generation: String,
+    pub forward_id: i64,
+    pub direction: String, // "to-target" | "from-target"
+    pub protocol: String,  // "tcp" | "udp"
+    pub bytes: u64,
+    pub packets: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NftForwardCollectResponse {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub samples: Vec<NftCounterSample>,
+}
+
+// ─── Proxy Kernel & SNI Mux Protocol ──────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GitHubReleaseSpec {
+    pub repo: String,
+    #[serde(default)]
+    pub tag: String,
+    pub asset: String,
+    #[serde(default)]
+    pub proxy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KernelDownload {
+    pub url: String,
+    #[serde(rename = "checksumUrl", default)]
+    pub checksum_url: String,
+    pub archive: String, // "zip" | "tar.gz" | "raw"
+    #[serde(rename = "binName")]
+    pub bin_name: String,
+    #[serde(rename = "archMap", default)]
+    pub arch_map: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub sha256: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GitHubReleaseSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExtraBinary {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub download: Option<KernelDownload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProcessSpec {
+    pub name: String,
+    #[serde(default)]
+    pub bin: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KernelFile {
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GeoFile {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KernelPort {
+    #[serde(rename = "inboundId")]
+    pub inbound_id: i64,
+    pub port: u16,
+    pub network: String,
+    #[serde(default)]
+    pub allow: Option<Vec<String>>,
+    #[serde(rename = "hopFrom", default)]
+    pub hop_from: u16,
+    #[serde(rename = "hopTo", default)]
+    pub hop_to: u16,
+    #[serde(rename = "limitUpMbps", default)]
+    pub limit_up_mbps: i32,
+    #[serde(rename = "limitDownMbps", default)]
+    pub limit_down_mbps: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KernelApplyRequest {
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub version: String,
+    #[serde(default)]
+    pub download: Option<KernelDownload>,
+    #[serde(default)]
+    pub files: Vec<KernelFile>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<ProcessSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<ExtraBinary>,
+    #[serde(default)]
+    pub hash: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub ports: Vec<KernelPort>,
+    #[serde(rename = "userMarks", default, skip_serializing_if = "Vec::is_empty")]
+    pub user_marks: Vec<i64>,
+    #[serde(rename = "geoData", default, skip_serializing_if = "Vec::is_empty")]
+    pub geo_data: Vec<GeoFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KernelControlRequest {
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub action: String, // "start" | "stop" | "restart" | "logs" | "remove"
+    #[serde(default)]
+    pub lines: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KernelState {
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub running: bool,
+    pub enabled: bool,
+    pub pid: u32,
+    pub version: String,
+    #[serde(rename = "configHash")]
+    pub config_hash: String,
+    pub error: String,
+    pub restarts: i32,
+    #[serde(rename = "startedAt")]
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KernelCounter {
+    #[serde(rename = "inboundId")]
+    pub inbound_id: i64,
+    pub proto: String,
+    pub dir: String, // "in" | "out"
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UserCounter {
+    pub id: i64,
+    pub dir: String, // "up" | "down"
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UserOnlineIp {
+    pub id: i64,
+    pub ip: String,
+    #[serde(rename = "lastSeen")]
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MuxRoute {
+    pub sni: String,
+    pub target: String,
+    #[serde(rename = "proxyProtocol", default)]
+    pub proxy_protocol: bool,
+    #[serde(default)]
+    pub allow: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MuxConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub listen: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub routes: Vec<MuxRoute>,
+    #[serde(rename = "fallbackTarget", default)]
+    pub fallback_target: String,
+    #[serde(rename = "fallbackProxy", default)]
+    pub fallback_proxy: bool,
+    #[serde(default)]
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MuxState {
+    pub enabled: bool,
+    pub running: bool,
+    pub listen: String,
+    pub port: u16,
+    #[serde(rename = "configHash")]
+    pub config_hash: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(rename = "routeCount")]
+    pub route_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KernelStatus {
+    #[serde(default)]
+    pub kernels: Vec<KernelState>,
+    #[serde(default)]
+    pub counters: Vec<KernelCounter>,
+    #[serde(default)]
+    pub users: Vec<UserCounter>,
+    #[serde(rename = "userIps", default)]
+    pub user_ips: Vec<UserOnlineIp>,
+    #[serde(default)]
+    pub epoch: String,
+    #[serde(rename = "nftAvailable")]
+    pub nft_available: bool,
+    #[serde(rename = "nftError", default)]
+    pub nft_error: String,
+    #[serde(default)]
+    pub mux: Option<MuxState>,
+}
+
+// ─── Probes & Tuning ──────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PingRequest {
+    pub ip: String,
+    pub port: u16,
+    #[serde(default = "default_ping_count")]
+    pub count: usize,
+    #[serde(default = "default_ping_timeout")]
+    pub timeout: u64,
+    /// Panel intent only (M5); see NftForwardRule::allow_private_target.
+    #[serde(default, rename = "allowPrivate")]
+    pub allow_private: bool,
+}
+
+fn default_ping_count() -> usize {
+    4
+}
+fn default_ping_timeout() -> u64 {
+    3000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TracerouteRequest {
+    pub ip: String,
+    #[serde(default)]
+    pub hops: usize,
+    #[serde(default)]
+    pub ipv6: bool,
+    /// Panel intent only (M5); see NftForwardRule::allow_private_target.
+    #[serde(default, rename = "allowPrivate")]
+    pub allow_private: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceCheckRequest {
+    #[serde(rename = "serviceId", default)]
+    pub service_id: i64,
+    #[serde(rename = "type")]
+    pub check_type: String, // "tcp" | "icmp" | "http"
+    pub target: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default = "default_ping_timeout")]
+    pub timeout: u64,
+    /// Panel intent only (M5); see NftForwardRule::allow_private_target.
+    #[serde(default, rename = "allowPrivate")]
+    pub allow_private: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TuneApplyRequest {
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub sysctl: HashMap<String, String>,
+}

@@ -1,0 +1,17 @@
+/target/
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+.env
+.env.*
+!.env.production
+!.env.development
+*.pem
+*.key
+__pycache__/
+*.pyc
+node_modules/
+dist/
+dist-status-theme/

@@ -1,0 +1,1330 @@
+use crate::db::{get_config_value, record_audit};
+use crate::middleware::AuthUser;
+use crate::nft_sync::{clear_node_nftables, sync_node_nft_forwards, test_node_nftables};
+use crate::routes::helpers::{
+    billing_cycle_start_sec, bool_field, err_code, err_msg, extract_client_ip, f64_field,
+    i64_field, i64_vec_field, ok, ok_empty, opt_str_field, random_token_hex, str_field,
+    traffic_range_since_sec, ApiResult,
+};
+use crate::state::AppState;
+use axum::{
+    extract::{ConnectInfo, Extension, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use chrono::Utc;
+use tracing::info;
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::time::Duration;
+
+pub async fn node_list(State(state): State<AppState>) -> ApiResult {
+    let mut items: Vec<Value> = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down
+             FROM node ORDER BY inx ASC, id ASC",
+        ) {
+            Ok(s) => s,
+            Err(e) => return err_code(-2, e.to_string()),
+        };
+
+        let rows = match stmt.query_map([], |r| {
+            let latency_targets_raw: String = r.get(18)?;
+            let latency_targets = serde_json::from_str::<Value>(&latency_targets_raw)
+                .ok()
+                .filter(|v| v.get("points").and_then(|p| p.as_array()).is_some())
+                .unwrap_or(Value::Null);
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "remark": r.get::<_, Option<String>>(2)?,
+                "expiryTime": r.get::<_, Option<i64>>(3)?,
+                "renewalCycle": r.get::<_, Option<String>>(4)?,
+                "secret": r.get::<_, String>(5)?,
+                "ip": r.get::<_, String>(6)?,
+                "serverIp": r.get::<_, String>(6)?,
+                "serverIpV4": r.get::<_, Option<String>>(7)?,
+                "serverIpV6": r.get::<_, Option<String>>(8)?,
+                "extraIPs": r.get::<_, Option<String>>(9)?,
+                "port": r.get::<_, String>(10)?,
+                "interfaceName": r.get::<_, Option<String>>(11)?,
+                "version": r.get::<_, Option<String>>(12)?,
+                "status": r.get::<_, i32>(13)?,
+                "tcpListenAddr": r.get::<_, String>(14)?,
+                "udpListenAddr": r.get::<_, String>(15)?,
+                "inx": r.get::<_, i64>(16)?,
+                "isRemote": 0,
+                "forwardMode": "agent",
+                "sshConfig": Value::Null,
+                "expiryReminderDismissed": r.get::<_, i32>(17)?,
+                "latencyTargets": latency_targets,
+                "notifyEvents": serde_json::from_str::<Value>(&r.get::<_, String>(19)?).unwrap_or(Value::Null),
+                "nftError": r.get::<_, String>(20)?,
+                "hostOs": r.get::<_, String>(21)?,
+                "hostKernel": r.get::<_, String>(22)?,
+                "hostArch": r.get::<_, String>(23)?,
+                "hostCpuName": r.get::<_, String>(24)?,
+                "hostVirtualization": r.get::<_, String>(25)?,
+                "region": r.get::<_, String>(26)?,
+                "regionDetected": r.get::<_, String>(27)?,
+                "group": r.get::<_, String>(28)?,
+                "publicNote": r.get::<_, String>(29)?,
+                "statusVisible": r.get::<_, i32>(30)? == 1,
+                "price": r.get::<_, f64>(31)?,
+                "currency": r.get::<_, String>(32)?,
+                "trafficQuotaGb": r.get::<_, i64>(33)?,
+                "trafficCalc": r.get::<_, String>(34)?,
+                "trafficResetDay": r.get::<_, i64>(35)?,
+                "trafficAdjustUp": r.get::<_, i64>(36)?,
+                "trafficAdjustDown": r.get::<_, i64>(37)?,
+                "http": 0,
+                "tls": 0,
+                "socks": 0,
+            }))
+        }) {
+            Ok(r) => r,
+            Err(e) => return err_code(-2, e.to_string()),
+        };
+        rows.flatten().collect()
+    };
+    let online_ids = state.ws.online_node_ids().await;
+    let latency_cache = state.latency_cache.read().await;
+    for item in &mut items {
+        let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let online = online_ids.contains(&id);
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("status".into(), json!(if online { 1 } else { 0 }));
+            if let Some(lat) = latency_cache.get(&id) {
+                obj.insert("latency".into(), lat.clone());
+            }
+        }
+    }
+    ok(json!(items))
+}
+
+pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let name = str_field(&req, &["name"]);
+    let server_ip = str_field(&req, &["serverIp", "ip"]);
+    if name.is_empty() || server_ip.is_empty() {
+        return err_msg("服务器名称和地址不能为空");
+    }
+
+    let req_mode = str_field(&req, &["forwardMode"]);
+    if !req_mode.is_empty() && req_mode != "agent" {
+        return err_msg("当前仅支持 Agent 内核态 (nftables) 转发模式");
+    }
+
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let next_inx: i64 = conn
+        .query_row("SELECT COALESCE(MAX(inx), -1) + 1 FROM node", [], |r| r.get(0))
+        .unwrap_or(0);
+    let now = Utc::now().timestamp_millis();
+    let secret = random_token_hex(16);
+
+    let port = {
+        let p = str_field(&req, &["port"]);
+        if p.is_empty() { "1000-65535".to_string() } else { p }
+    };
+    let tcp_listen = {
+        let s = str_field(&req, &["tcpListenAddr"]);
+        if s.is_empty() { "[::]".to_string() } else { s }
+    };
+    let udp_listen = {
+        let s = str_field(&req, &["udpListenAddr"]);
+        if s.is_empty() { "[::]".to_string() } else { s }
+    };
+    let notify_events = req
+        .get("notifyEvents")
+        .filter(|v| !v.is_null())
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let expiry_time = i64_field(&req, &["expiryTime"], 0);
+    let expiry_opt = (expiry_time > 0).then_some(expiry_time);
+
+    let key_id = flyx_common::crypto::ws_auth_key_id(&secret);
+    if let Err(e) = conn.execute(
+        "INSERT INTO node (name, remark, expiry_time, renewal_cycle, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, created_time, updated_time, status, tcp_listen_addr, udp_listen_addr, inx, forward_mode, notify_events, region, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 0, ?14, ?15, ?16, 'agent', ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+        params![
+            name,
+            opt_str_field(&req, &["remark"]).filter(|s| !s.is_empty()),
+            expiry_opt,
+            opt_str_field(&req, &["renewalCycle"]).filter(|s| !s.is_empty()),
+            secret,
+            key_id,
+            server_ip,
+            opt_str_field(&req, &["serverIpV4"]).filter(|s| !s.is_empty()),
+            opt_str_field(&req, &["serverIpV6"]).filter(|s| !s.is_empty()),
+            opt_str_field(&req, &["extraIPs"]).filter(|s| !s.is_empty()),
+            port,
+            opt_str_field(&req, &["interfaceName"]).filter(|s| !s.is_empty()),
+            now,
+            tcp_listen,
+            udp_listen,
+            next_inx,
+            notify_events,
+            str_field(&req, &["region"]).to_ascii_uppercase(),
+            str_field(&req, &["group", "groupName"]),
+            str_field(&req, &["publicNote"]),
+            if bool_field(&req, &["statusVisible"], true) { 1 } else { 0 },
+            f64_field(&req, &["price"], 0.0),
+            {
+                let c = str_field(&req, &["currency"]);
+                if c.is_empty() { "CNY".to_string() } else { c }
+            },
+            i64_field(&req, &["trafficQuotaGb"], 0),
+            str_field(&req, &["trafficCalc"]),
+            i64_field(&req, &["trafficResetDay"], 0),
+        ],
+    ) {
+        return err_code(-2, format!("创建服务器失败: {e}"));
+    }
+
+    let created_id = conn.last_insert_rowid();
+    drop(conn);
+    state.invalidate_public_status_cache().await;
+    ok(json!({ "id": created_id }))
+}
+
+pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("服务器ID不能为空");
+    }
+    let name = str_field(&req, &["name"]);
+    let server_ip = str_field(&req, &["serverIp", "ip"]);
+    if name.is_empty() || server_ip.is_empty() {
+        return err_msg("服务器名称和地址不能为空");
+    }
+
+    let nodes_to_sync: Vec<i64> = {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let old_ips: Option<(String, String)> = tx
+            .query_row(
+                "SELECT server_ip, COALESCE(server_ip_v4, '') FROM node WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((old_server_ip, old_v4)) = old_ips else {
+            return err_msg("服务器不存在");
+        };
+        let now = Utc::now().timestamp_millis();
+        let port = {
+            let p = str_field(&req, &["port"]);
+            if p.is_empty() { "1000-65535".to_string() } else { p }
+        };
+        let expiry_time = i64_field(&req, &["expiryTime"], 0);
+        let expiry_opt = (expiry_time > 0).then_some(expiry_time);
+        let new_v4_opt = opt_str_field(&req, &["serverIpV4"]).filter(|s| !s.is_empty());
+        let new_v4_cmp = new_v4_opt.clone().unwrap_or_default();
+
+        let _ = tx.execute(
+            "UPDATE node SET name = ?1, remark = ?2, expiry_time = ?3, renewal_cycle = ?4, server_ip = ?5, server_ip_v4 = ?6, server_ip_v6 = ?7, extra_ips = ?8, port = ?9, interface_name = ?10, updated_time = ?11, forward_mode = 'agent'
+             WHERE id = ?12",
+            params![
+                name,
+                opt_str_field(&req, &["remark"]).filter(|s| !s.is_empty()),
+                expiry_opt,
+                opt_str_field(&req, &["renewalCycle"]).filter(|s| !s.is_empty()),
+                server_ip,
+                new_v4_opt,
+                opt_str_field(&req, &["serverIpV6"]).filter(|s| !s.is_empty()),
+                opt_str_field(&req, &["extraIPs"]).filter(|s| !s.is_empty()),
+                port,
+                opt_str_field(&req, &["interfaceName"]).filter(|s| !s.is_empty()),
+                now,
+                id,
+            ],
+        );
+
+        if let Some(region) = opt_str_field(&req, &["region"]) {
+            let _ = tx.execute("UPDATE node SET region = ?1 WHERE id = ?2", params![region.to_ascii_uppercase(), id]);
+        }
+        if let Some(grp) = opt_str_field(&req, &["group", "groupName"]) {
+            let _ = tx.execute("UPDATE node SET group_name = ?1 WHERE id = ?2", params![grp, id]);
+        }
+        if let Some(note) = opt_str_field(&req, &["publicNote"]) {
+            let _ = tx.execute("UPDATE node SET public_note = ?1 WHERE id = ?2", params![note, id]);
+        }
+        if req.get("statusVisible").is_some() {
+            let vis = if bool_field(&req, &["statusVisible"], true) { 1 } else { 0 };
+            let _ = tx.execute("UPDATE node SET status_visible = ?1 WHERE id = ?2", params![vis, id]);
+        }
+        if req.get("trafficQuotaGb").is_some() {
+            let _ = tx.execute(
+                "UPDATE node SET traffic_quota_gb = ?1, traffic_calc = ?2, traffic_reset_day = ?3 WHERE id = ?4",
+                params![
+                    i64_field(&req, &["trafficQuotaGb"], 0),
+                    str_field(&req, &["trafficCalc"]),
+                    i64_field(&req, &["trafficResetDay"], 0),
+                    id
+                ],
+            );
+        }
+        if req.get("notifyEvents").is_some() {
+            let ne = req
+                .get("notifyEvents")
+                .filter(|v| !v.is_null())
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let _ = tx.execute("UPDATE node SET notify_events = ?1 WHERE id = ?2", params![ne, id]);
+        }
+        if req.get("price").is_some() {
+            let price = f64_field(&req, &["price"], 0.0);
+            let _ = tx.execute("UPDATE node SET price = ?1 WHERE id = ?2", params![price, id]);
+        }
+        if req.get("currency").is_some() {
+            let currency = str_field(&req, &["currency"]);
+            if !currency.is_empty() {
+                let _ = tx.execute("UPDATE node SET currency = ?1 WHERE id = ?2", params![currency, id]);
+            }
+        }
+        if let Some(tcp_addr) = opt_str_field(&req, &["tcpListenAddr"]) {
+            if !tcp_addr.is_empty() {
+                let _ = tx.execute("UPDATE node SET tcp_listen_addr = ?1 WHERE id = ?2", params![tcp_addr, id]);
+            }
+        }
+        if let Some(udp_addr) = opt_str_field(&req, &["udpListenAddr"]) {
+            if !udp_addr.is_empty() {
+                let _ = tx.execute("UPDATE node SET udp_listen_addr = ?1 WHERE id = ?2", params![udp_addr, id]);
+            }
+        }
+        if let Some(corr) = req.get("trafficCorrection").and_then(|v| v.as_object()) {
+            let up_gb = corr.get("upGb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let down_gb = corr.get("downGb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let period = corr.get("period").and_then(|v| v.as_i64()).unwrap_or(0);
+            let up_bytes = (up_gb * 1024.0 * 1024.0 * 1024.0).round() as i64;
+            let down_bytes = (down_gb * 1024.0 * 1024.0 * 1024.0).round() as i64;
+            let _ = tx.execute(
+                "UPDATE node SET traffic_adjust_up = ?1, traffic_adjust_down = ?2, traffic_adjust_period = ?3 WHERE id = ?4",
+                params![up_bytes, down_bytes, period, id],
+            );
+        }
+
+        let mut affected = std::collections::HashSet::new();
+        if old_server_ip != server_ip || old_v4 != new_v4_cmp {
+            let mh_fwds: Vec<(i64, i64, String)> = tx
+                .prepare(
+                    "SELECT DISTINCT f.id, f.tunnel_id, COALESCE(fp0.in_ip, '')
+                     FROM forward f
+                     JOIN tunnel t ON t.id = f.tunnel_id AND t.type = 2
+                     JOIN forward_port fp ON fp.forward_id = f.id AND fp.node_id = ?1
+                     LEFT JOIN forward_port fp0 ON fp0.forward_id = f.id AND fp0.hop_index = 0",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+            for (fid, tid, entry_in_ip) in mh_fwds {
+                if let Ok((_, changed)) =
+                    crate::routes::forward::rebuild_forward_ports(&tx, fid, tid, 0, &entry_in_ip)
+                {
+                    for nid in changed {
+                        affected.insert(nid);
+                    }
+                }
+            }
+        }
+
+        if tx.commit().is_err() {
+            return err_code(-2, "提交服务器更新失败");
+        }
+        affected.into_iter().collect()
+    };
+
+    for nid in nodes_to_sync {
+        if nid > 0 && state.ws.is_node_online(nid).await {
+            let _ = sync_node_nft_forwards(&state, nid).await;
+        }
+    }
+    state.invalidate_public_status_cache().await;
+    ok_empty()
+}
+
+pub async fn node_billing(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("服务器ID不能为空");
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let expiry_time = i64_field(&req, &["expiryTime"], 0);
+    let expiry_opt = (expiry_time > 0).then_some(expiry_time);
+    let _ = conn.execute(
+        "UPDATE node SET price = ?1, currency = ?2, renewal_cycle = ?3, expiry_time = ?4 WHERE id = ?5",
+        params![
+            f64_field(&req, &["price"], 0.0),
+            str_field(&req, &["currency"]),
+            opt_str_field(&req, &["renewalCycle"]).filter(|s| !s.is_empty()),
+            expiry_opt,
+            id,
+        ],
+    );
+    ok_empty()
+}
+
+pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let uninstall = bool_field(&req, &["uninstall"], false);
+    if id <= 0 {
+        return err_msg("服务器ID不能为空");
+    }
+    let mut outcome = "done";
+    if uninstall && state.ws.is_node_online(id).await {
+        let res = state
+            .ws
+            .send_command(id, "UninstallAgent", json!({}), Duration::from_secs(10))
+            .await;
+        if res.is_err() {
+            outcome = "pending";
+        }
+    } else if uninstall {
+        outcome = "pending";
+    } else if state.ws.is_node_online(id).await {
+        let _ = clear_node_nftables(&state, id).await;
+    }
+
+    let sibling_nodes = {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        match delete_node_rows(&mut conn, id) {
+            Ok(sibs) => sibs,
+            Err(e) => return err_code(-2, format!("删除服务器数据失败: {e}")),
+        }
+    };
+    state.live_store.remove(id).await;
+    state.latency_cache.write().await.remove(&id);
+    state.nft_sync_locks.write().await.remove(&id);
+    state.ws.evict_node(id).await;
+    for sib in sibling_nodes {
+        if state.ws.is_node_online(sib).await {
+            let _ = sync_node_nft_forwards(&state, sib).await;
+        }
+    }
+    state.invalidate_public_status_cache().await;
+    ok(json!({ "uninstall": outcome }))
+}
+
+pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let ids = i64_vec_field(&req, "ids");
+    let uninstall = bool_field(&req, &["uninstall"], false);
+    let mut deleted = 0i64;
+    let mut failed = 0i64;
+    let mut uninstalled = 0i64;
+    let mut pending = 0i64;
+
+    for id in ids {
+        if uninstall && state.ws.is_node_online(id).await {
+            if state
+                .ws
+                .send_command(id, "UninstallAgent", json!({}), Duration::from_secs(8))
+                .await
+                .is_ok()
+            {
+                uninstalled += 1;
+            } else {
+                pending += 1;
+            }
+        } else if uninstall {
+            pending += 1;
+        } else if state.ws.is_node_online(id).await {
+            let _ = clear_node_nftables(&state, id).await;
+        }
+        let sibling_nodes = {
+            if let Ok(mut conn) = state.db.get() {
+                match delete_node_rows(&mut conn, id) {
+                    Ok(sibs) => {
+                        deleted += 1;
+                        sibs
+                    }
+                    Err(_) => {
+                        failed += 1;
+                        Vec::new()
+                    }
+                }
+            } else {
+                failed += 1;
+                Vec::new()
+            }
+        };
+        state.live_store.remove(id).await;
+        state.latency_cache.write().await.remove(&id);
+        state.nft_sync_locks.write().await.remove(&id);
+        state.ws.evict_node(id).await;
+        for sib in sibling_nodes {
+            if state.ws.is_node_online(sib).await {
+                let _ = sync_node_nft_forwards(&state, sib).await;
+            }
+        }
+    }
+    state.invalidate_public_status_cache().await;
+    ok(json!({
+        "deleted": deleted,
+        "failed": failed,
+        "uninstalled": uninstalled,
+        "pending": pending,
+        "unsupported": 0
+    }))
+}
+
+fn delete_node_rows(conn: &mut rusqlite::Connection, node_id: i64) -> rusqlite::Result<Vec<i64>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let orphan_fids: Vec<i64> = tx
+        .prepare("SELECT DISTINCT forward_id FROM forward_port WHERE node_id = ?1")?
+        .query_map(params![node_id], |r| r.get(0))?
+        .flatten()
+        .collect();
+    let mut sibling_nodes = std::collections::HashSet::new();
+    for fid in orphan_fids {
+        if let Ok(mut stmt) = tx.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1 AND node_id != ?2") {
+            if let Ok(rows) = stmt.query_map(params![fid, node_id], |r| r.get::<_, i64>(0)) {
+                for sib in rows.flatten() {
+                    if sib > 0 {
+                        sibling_nodes.insert(sib);
+                    }
+                }
+            }
+        }
+        tx.execute("DELETE FROM node_inbound_relay WHERE forward_id = ?1", params![fid])?;
+        tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![fid])?;
+        tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![fid])?;
+        tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![fid])?;
+        tx.execute("DELETE FROM forward WHERE id = ?1", params![fid])?;
+    }
+    tx.execute("DELETE FROM forward_port WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM chain_tunnel WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM nft_rule_binding WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM nft_counter_state WHERE node_id = ?1", params![node_id])?;
+    tx.execute(
+        "DELETE FROM node_inbound_relay WHERE inbound_id IN (SELECT id FROM node_inbound WHERE node_id = ?1)",
+        params![node_id],
+    )?;
+    tx.execute(
+        "DELETE FROM node_inbound_counter WHERE inbound_id IN (SELECT id FROM node_inbound WHERE node_id = ?1)",
+        params![node_id],
+    )?;
+    tx.execute("DELETE FROM node_inbound WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_kernel WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_port_mux WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_metric WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_uptime WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_latency_history WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_route WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_traffic_baseline WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_traffic_sample WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM subscription_counter WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node WHERE id = ?1", params![node_id])?;
+    tx.commit()?;
+    Ok(sibling_nodes.into_iter().collect())
+}
+
+pub async fn node_install(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let secret: Option<String> = conn
+        .query_row("SELECT secret FROM node WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let Some(secret) = secret else {
+        return err_msg("服务器不存在");
+    };
+    if !is_valid_node_secret(&secret) {
+        return err_msg("节点密钥格式非法，拒绝生成安装脚本");
+    }
+
+    let Some(base_url) = resolve_panel_public_url(&conn) else {
+        return err_msg("请先在系统配置中设置面板公网地址 (ip)");
+    };
+    let panel_host = base_url
+        .strip_prefix("https://")
+        .or_else(|| base_url.strip_prefix("http://"))
+        .unwrap_or("")
+        .trim_end_matches('/');
+    if panel_host.is_empty() || !is_valid_panel_host(panel_host) {
+        return err_msg("面板公网地址格式非法，请检查系统配置中的面板地址");
+    }
+    if base_url.starts_with("http://") && !is_loopback_panel_host(panel_host) {
+        return err_msg("非本机面板地址必须使用 HTTPS，请将面板公网地址改为 https:// 后重试");
+    }
+    drop(conn);
+    let token = state.issue_install_token(id).await;
+    info!(node_id = id, "agent install token issued");
+    if let Ok(conn) = state.db.get() {
+        record_audit(
+            &conn,
+            auth.user_id,
+            &auth.username,
+            "node.install_token_issued",
+            "",
+            &format!("node_id={id}"),
+        );
+    }
+    let script = format!(
+        "curl -fsSL '{base_url}/api/v1/open_api/agent/install.sh?token={token}' | sudo bash"
+    );
+
+    ok(json!({
+        "script": script,
+        "docker": "",
+        "dockerPrivileged": "",
+        "dockerCompose": "",
+        "dockerComposePrivileged": "",
+        "systemd": true
+    }))
+}
+
+pub async fn node_rotate_secret(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("服务器ID不能为空");
+    }
+    let secret = random_token_hex(16);
+    let key_id = flyx_common::crypto::ws_auth_key_id(&secret);
+    let now = Utc::now().timestamp_millis();
+    let changed = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        conn.execute(
+            "UPDATE node SET secret = ?1, key_id = ?2, status = 0, updated_time = ?3 WHERE id = ?4",
+            params![secret, key_id, now, id],
+        )
+        .unwrap_or(0)
+    };
+    if changed == 0 {
+        return err_msg("服务器不存在");
+    }
+    state.ws.evict_node(id).await;
+    info!(node_id = id, "node secret rotated; existing node session was evicted");
+    if let Ok(conn) = state.db.get() {
+        record_audit(
+            &conn,
+            auth.user_id,
+            &auth.username,
+            "node.secret_rotated",
+            "",
+            &format!("node_id={id}"),
+        );
+    }
+    state
+        .ws
+        .broadcast_to_admins(&flyx_common::protocol::BroadcastMessage {
+            id,
+            r#type: "status".to_string(),
+            data: serde_json::json!(0),
+        })
+        .await;
+    ok(json!({ "id": id, "secret": secret }))
+}
+
+#[derive(Deserialize)]
+pub struct AgentInstallQuery {
+    #[serde(default)]
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+pub struct AgentArchQuery {
+    #[serde(default)]
+    pub arch: String,
+}
+
+pub(crate) fn is_valid_node_secret(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_valid_panel_host(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 255
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+}
+
+fn is_loopback_panel_host(host: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(&format!("http://{host}")) else {
+        return false;
+    };
+    let Some(h) = parsed.host_str() else {
+        return false;
+    };
+    let clean = h.trim_start_matches('[').trim_end_matches(']');
+    clean.eq_ignore_ascii_case("localhost")
+        || clean
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+fn normalize_arch(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" => "amd64",
+        "aarch64" | "arm64" => "arm64",
+        "armv7l" | "armv7" | "arm" => "armv7",
+        _ => "",
+    }
+}
+
+async fn resolve_agent_binary_sha256(state: &AppState, arch: &str) -> String {
+    let agent_bin_dir = &state.cfg.agent_bin_dir;
+    let host_arch = normalize_arch(std::env::consts::ARCH);
+    let mut candidates = vec![agent_bin_dir.join(format!("flyx-agent-{arch}"))];
+    if arch == host_arch {
+        candidates.push(agent_bin_dir.join("flyx-agent"));
+        if let Some(d) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        {
+            candidates.push(d.join("flyx-agent"));
+        }
+        candidates.push(std::path::PathBuf::from("/usr/local/bin/flyx-agent"));
+    }
+    for p in candidates {
+        if p.as_os_str().is_empty() || !p.is_file() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = p.to_string_lossy().to_string();
+        if let Some((clen, cmtime, cached)) = state.agent_sha_cache.read().await.get(&key).cloned()
+        {
+            if clen == len && cmtime == mtime {
+                return cached;
+            }
+        }
+        let p_clone = p.clone();
+        let hash_res =
+            tokio::task::spawn_blocking(move || flyx_common::crypto::sha256_file_hex(&p_clone).ok())
+                .await
+                .ok()
+                .flatten();
+        if let Some(sha) = hash_res {
+            state
+                .agent_sha_cache
+                .write()
+                .await
+                .insert(key, (len, mtime, sha.clone()));
+            return sha;
+        }
+    }
+    String::new()
+}
+
+pub async fn agent_challenge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> ApiResult {
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    if !state
+        .check_rate_limit(&format!("challenge_ip:{client_ip}"), 60, 60)
+        .await
+    {
+        return err_code(429, "rate limit exceeded");
+    }
+    let challenge = state.issue_ws_challenge().await;
+    info!("issued one-time agent WebSocket challenge");
+    ok(json!({ "challenge": challenge, "expiresIn": 60 }))
+}
+
+pub async fn agent_install_script(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    Query(q): Query<AgentInstallQuery>,
+) -> impl IntoResponse {
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    if !state
+        .check_rate_limit(&format!("inst_ip:{client_ip}"), 30, 60)
+        .await
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
+    }
+    let token = q.token.trim().to_string();
+    if token.is_empty() || token.len() > 128 {
+        return (StatusCode::FORBIDDEN, "invalid install token").into_response();
+    }
+    let Some(node_id) = state.consume_install_token(&token).await else {
+        return (StatusCode::FORBIDDEN, "invalid or expired install token").into_response();
+    };
+    info!(node_id, "agent install script fetched with one-time token");
+    if let Ok(conn) = state.db.get() {
+        record_audit(
+            &conn,
+            0,
+            "agent-install",
+            "node.install_script_fetched",
+            &client_ip,
+            &format!("node_id={node_id}"),
+        );
+    }
+
+    let (base_url_opt, secret_opt) = {
+        let Ok(conn) = state.db.get() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+        };
+        let secret = conn
+            .query_row(
+                "SELECT secret FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let url = resolve_panel_public_url(&conn);
+        (url, secret)
+    };
+    let Some(secret) = secret_opt else {
+        return (StatusCode::FORBIDDEN, "node not found").into_response();
+    };
+    if !is_valid_node_secret(&secret) {
+        return (StatusCode::FORBIDDEN, "invalid node secret").into_response();
+    }
+    let Some(base_url) = base_url_opt else {
+        return (StatusCode::BAD_REQUEST, "panel public url not configured").into_response();
+    };
+
+    let (scheme, rest) = if let Some(r) = base_url.strip_prefix("https://") {
+        ("wss", r)
+    } else if let Some(r) = base_url.strip_prefix("http://") {
+        ("ws", r)
+    } else {
+        return (StatusCode::BAD_REQUEST, "invalid panel host").into_response();
+    };
+    let panel_host = rest.trim_end_matches('/');
+    if !is_valid_panel_host(panel_host) {
+        return (StatusCode::BAD_REQUEST, "invalid panel host").into_response();
+    }
+    if scheme == "ws" && !is_loopback_panel_host(panel_host) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "panel public url must use HTTPS for non-loopback hosts",
+        )
+            .into_response();
+    }
+    let clean_base = format!(
+        "{}://{panel_host}",
+        if scheme == "wss" { "https" } else { "http" }
+    );
+
+    let sha_amd64 = resolve_agent_binary_sha256(&state, "amd64").await;
+    let sha_arm64 = resolve_agent_binary_sha256(&state, "arm64").await;
+    let sha_armv7 = resolve_agent_binary_sha256(&state, "armv7").await;
+    let insecure_ws_warning = if scheme == "ws" {
+        "echo \"警告: 当前面板使用明文 http/ws 连接，存在密钥泄露风险；生产环境请配置 HTTPS 反向代理！\" >&2\n"
+    } else {
+        ""
+    };
+    let allow_insecure_json = if scheme == "ws" {
+        ",\n  \"allow_insecure_ws\": true"
+    } else {
+        ""
+    };
+
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+PANEL_ADDR='{panel_host}'
+PANEL_SCHEME='{scheme}'
+NODE_SECRET='{secret}'
+BIN_PATH="/usr/local/bin/flyx-agent"
+CFG_DIR="/etc/flyx-agent"
+DATA_DIR="/var/lib/flyx-agent"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "请使用 root 权限执行安装脚本" >&2
+  exit 1
+fi
+
+if ! id -u flyx-kernel >/dev/null 2>&1; then
+  if command -v useradd >/dev/null 2>&1; then
+    if ! useradd --system --no-create-home --shell /usr/sbin/nologin --user-group flyx-kernel 2>/dev/null; then
+      if command -v groupadd >/dev/null 2>&1; then
+        groupadd --system flyx-kernel 2>/dev/null || true
+      fi
+      useradd --system --no-create-home --shell /usr/sbin/nologin -g flyx-kernel flyx-kernel 2>/dev/null || true
+    fi
+  fi
+fi
+
+{insecure_ws_warning}if ! command -v nft >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update && apt-get install -y nftables
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y nftables
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y nftables
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache nftables
+  fi
+fi
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) EXPECTED_SHA='{sha_amd64}' ;;
+  aarch64|arm64) EXPECTED_SHA='{sha_arm64}' ;;
+  armv7l|armv7|arm) EXPECTED_SHA='{sha_armv7}' ;;
+  *) EXPECTED_SHA='' ;;
+esac
+if [ -z "$EXPECTED_SHA" ]; then
+  echo "面板端未配置对应架构 ($ARCH) 的 flyx-agent 校验指纹，终止安装" >&2
+  exit 1
+fi
+
+umask 077
+mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
+curl -fsSL -H "X-Node-Secret: $NODE_SECRET" '{clean_base}/api/v1/open_api/agent/binary?arch='"$ARCH" -o "$BIN_PATH.tmp"
+if ! echo "$EXPECTED_SHA  $BIN_PATH.tmp" | sha256sum -c -; then
+  rm -f "$BIN_PATH.tmp"
+  echo "flyx-agent 二进制 SHA-256 校验失败，终止安装" >&2
+  exit 1
+fi
+chmod +x "$BIN_PATH.tmp"
+mv "$BIN_PATH.tmp" "$BIN_PATH"
+
+(
+  umask 077
+  cat > "$CFG_DIR/config.json.tmp" <<EOF
+{{
+  "addr": "$PANEL_ADDR",
+  "secret": "$NODE_SECRET",
+  "scheme": "$PANEL_SCHEME",
+  "data_dir": "$DATA_DIR"{allow_insecure_json}
+}}
+EOF
+  chmod 600 "$CFG_DIR/config.json.tmp"
+  mv "$CFG_DIR/config.json.tmp" "$CFG_DIR/config.json"
+)
+
+cat > /etc/systemd/system/flyx-agent.service <<'EOF'
+[Unit]
+Description=FLYX Kernel-Mode nftables Agent (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/flyx-agent --config /etc/flyx-agent/config.json
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d /proc/sys/net
+ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_KILL CAP_SETUID CAP_SETGID
+UMask=0077
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable flyx-agent
+systemctl restart flyx-agent
+echo "flyx-agent 已安装并启动！"
+"#
+    );
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8".parse().unwrap());
+    (StatusCode::OK, resp_headers, script).into_response()
+}
+
+pub async fn agent_binary_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    Query(q): Query<AgentArchQuery>,
+) -> impl IntoResponse {
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    if !state
+        .check_rate_limit(&format!("bin_ip:{client_ip}"), 20, 60)
+        .await
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
+    }
+
+    let secret = headers
+        .get("x-node-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(secret) = secret else {
+        return (StatusCode::FORBIDDEN, "missing node secret header").into_response();
+    };
+    if !is_valid_node_secret(secret) {
+        return (StatusCode::FORBIDDEN, "invalid node secret").into_response();
+    }
+    let valid_node = {
+        let Ok(conn) = state.db.get() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+        };
+        conn.query_row(
+            "SELECT id FROM node WHERE secret = ?1",
+            params![secret],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    };
+    if !valid_node {
+        return (StatusCode::FORBIDDEN, "invalid node secret").into_response();
+    }
+
+    let req_arch_raw = q.arch.trim();
+    let req_arch = normalize_arch(req_arch_raw);
+    let host_arch = normalize_arch(std::env::consts::ARCH);
+
+    let mut candidates = Vec::new();
+    if !req_arch.is_empty() {
+        candidates.push(state.cfg.agent_bin_dir.join(format!("flyx-agent-{req_arch}")));
+    }
+    if req_arch_raw.is_empty() || (!req_arch.is_empty() && req_arch == host_arch) {
+        candidates.push(state.cfg.agent_bin_dir.join("flyx-agent"));
+        if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            candidates.push(d.join("flyx-agent"));
+        }
+        candidates.push(std::path::PathBuf::from("/usr/local/bin/flyx-agent"));
+    }
+
+    for p in candidates {
+        if !p.as_os_str().is_empty() && p.is_file() {
+            if let Ok(file) = tokio::fs::File::open(&p).await {
+                let mut h = HeaderMap::new();
+                h.insert(header::CONTENT_TYPE, "application/octet-stream".parse().unwrap());
+                if let Ok(meta) = file.metadata().await {
+                    if let Ok(val) = meta.len().to_string().parse() {
+                        h.insert(header::CONTENT_LENGTH, val);
+                    }
+                }
+                let stream = futures_util::stream::unfold(file, |mut f| async move {
+                    let mut buf = vec![0u8; 65_536];
+                    match tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
+                        Ok(0) => None,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), f))
+                        }
+                        Err(e) => Some((Err(e), f)),
+                    }
+                });
+                return (StatusCode::OK, h, axum::body::Body::from_stream(stream)).into_response();
+            }
+        }
+    }
+    (StatusCode::NOT_FOUND, "agent binary not found").into_response()
+}
+
+fn resolve_panel_public_url(conn: &rusqlite::Connection) -> Option<String> {
+    let ip = get_config_value(conn, "ip")?;
+    let trimmed = ip.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    Some(format!("https://{trimmed}"))
+}
+
+pub async fn node_update_order(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    if let Some(arr) = req.get("nodes").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = i64_field(item, &["id"], 0);
+            let inx = i64_field(item, &["inx"], 0);
+            if id > 0 {
+                let _ = conn.execute("UPDATE node SET inx = ?1 WHERE id = ?2", params![inx, id]);
+            }
+        }
+    }
+    ok_empty()
+}
+
+pub async fn node_dismiss_expiry_reminder(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "UPDATE node SET expiry_reminder_dismissed = 1 WHERE id = ?1",
+            params![id],
+        );
+    }
+    ok_empty()
+}
+
+pub async fn node_check_status(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId"], 0);
+    let online_ids = state.ws.online_node_ids().await;
+    if node_id > 0 {
+        return ok(json!({ "online": online_ids.contains(&node_id) }));
+    }
+    ok(json!({ "onlineIds": online_ids }))
+}
+
+pub async fn node_tune(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let action = str_field(&req, &["action"]);
+    let host_kernel: String = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT host_kernel FROM node WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .unwrap_or_default();
+    let cmd_type = match action.as_str() {
+        "auto" | "deep" => "TuneApply",
+        "restore" | "restoreAuto" => "TuneRestore",
+        "cancel" => "TuneCancel",
+        _ => "TuneStatus",
+    };
+    match state
+        .ws
+        .send_command(id, cmd_type, json!({"profile": action}), Duration::from_secs(20))
+        .await
+    {
+        Ok(resp) if resp.success => {
+            let raw = resp.data.unwrap_or_else(|| json!({}));
+            if raw.get("groups").and_then(|v| v.as_array()).is_some() {
+                return ok(raw);
+            }
+            let sysctl = raw.get("sysctl").and_then(|v| v.as_object());
+            let mut settings = Vec::new();
+            if let Some(map) = sysctl {
+                let mut keys: Vec<_> = map.keys().cloned().collect();
+                keys.sort();
+                for k in keys {
+                    let cur = map.get(&k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    settings.push(json!({
+                        "key": k,
+                        "current": cur,
+                        "target": cur,
+                        "supported": true,
+                        "ok": true,
+                    }));
+                }
+            }
+            let congestion = sysctl
+                .and_then(|m| m.get("net.ipv4.tcp_congestion_control"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let available = raw
+                .get("availableCongestionControls")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let has_backup = raw.get("confExists").and_then(|v| v.as_bool()).unwrap_or(false);
+            let groups = if settings.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({
+                    "id": "core",
+                    "name": "网络与 BBR 参数",
+                    "desc": "当前内核 sysctl 转发与拥塞控制参数",
+                    "applied": has_backup || congestion == "bbr",
+                    "settings": settings,
+                })]
+            };
+            ok(json!({
+                "automatic": raw.get("supported").and_then(|v| v.as_bool()).unwrap_or(true),
+                "kernel": host_kernel,
+                "congestion": congestion,
+                "available": available,
+                "hasBackup": has_backup,
+                "groups": groups,
+            }))
+        }
+        Ok(resp) => err_msg(resp.message),
+        Err(e) => err_msg(e.to_string()),
+    }
+}
+
+pub async fn node_nftables_test(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId"], 0);
+    match test_node_nftables(&state, node_id).await {
+        Ok(()) => ok(json!({ "ok": true, "message": "Agent nftables 校验通过" })),
+        Err(e) => err_msg(format!("nftables 校验失败: {e}")),
+    }
+}
+
+pub async fn node_nftables_reconcile(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId"], 0);
+    match sync_node_nft_forwards(&state, node_id).await {
+        Ok(()) => ok(json!({ "ok": true, "message": "已下发 nftables 规则" })),
+        Err(e) => err_msg(format!("下发 nftables 规则失败: {e}")),
+    }
+}
+
+pub async fn node_nftables_clear(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId"], 0);
+    match clear_node_nftables(&state, node_id).await {
+        Ok(()) => ok(json!({ "ok": true, "message": "已清理 nftables 规则" })),
+        Err(e) => err_msg(format!("清理失败: {e}")),
+    }
+}
+
+pub async fn node_traffic_month(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let mut map = serde_json::Map::new();
+    let node_rows: Vec<(i64, i64, i64, i64)> = conn
+        .prepare("SELECT id, traffic_reset_day, traffic_adjust_up, traffic_adjust_down FROM node")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .ok()
+                .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+
+    for (nid, reset_day, adj_up, adj_down) in node_rows {
+        let since = billing_cycle_start_sec(reset_day);
+        let (inf, outf): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(in_bytes), 0), COALESCE(SUM(out_bytes), 0) FROM node_traffic_sample WHERE node_id = ?1 AND bucket >= ?2",
+                params![nid, since],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let eff_in = inf.saturating_add(adj_down).max(0);
+        let eff_out = outf.saturating_add(adj_up).max(0);
+        if eff_in > 0 || eff_out > 0 {
+            map.insert(nid.to_string(), json!([eff_in, eff_out]));
+        }
+    }
+    ok(Value::Object(map))
+}
+
+pub async fn node_traffic_history(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId"], 0);
+    let range = {
+        let r = str_field(&req, &["range"]);
+        if r.is_empty() { "day".into() } else { r }
+    };
+    let since_sec = traffic_range_since_sec(&range);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let sql = if node_id > 0 {
+        "SELECT bucket, in_bytes, out_bytes FROM node_traffic_sample WHERE node_id = ?1 AND bucket >= ?2 ORDER BY bucket DESC LIMIT 240"
+    } else {
+        "SELECT bucket, SUM(in_bytes), SUM(out_bytes) FROM node_traffic_sample WHERE bucket >= ?1 GROUP BY bucket ORDER BY bucket DESC LIMIT 240"
+    };
+    let mut points = Vec::new();
+    let mut up_sum = 0i64;
+    let mut down_sum = 0i64;
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        let mapper = |r: &rusqlite::Row<'_>| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        };
+        let rows = if node_id > 0 {
+            stmt.query_map(params![node_id, since_sec], mapper)
+        } else {
+            stmt.query_map(params![since_sec], mapper)
+        };
+        if let Ok(it) = rows {
+            for (b, inf, outf) in it.flatten() {
+                up_sum = up_sum.saturating_add(outf);
+                down_sum = down_sum.saturating_add(inf);
+                points.push(json!({ "time": b.saturating_mul(1000), "up": outf, "down": inf }));
+            }
+        }
+    }
+    points.reverse();
+    ok(json!({
+        "range": range,
+        "points": points,
+        "up": up_sum,
+        "down": down_sum,
+        "since": since_sec.saturating_mul(1000),
+    }))
+}
+
+pub async fn node_releases() -> ApiResult {
+    ok(json!([]))
+}

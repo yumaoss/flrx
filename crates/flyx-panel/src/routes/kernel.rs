@@ -1,0 +1,1715 @@
+use crate::kernel::{capabilities_json, generate_ss2022_password};
+use crate::kernel::render::{
+    admin_client_credential, ensure_inbound_credentials, sync_node_kernel, sync_node_port_mux,
+};
+use crate::kernel::share::{build_share_uri, parse_import_text, ShareNode};
+use crate::middleware::AuthUser;
+use crate::nft_sync::sync_node_nft_forwards;
+use crate::routes::forward::{allocate_port, load_tunnel_hops, rebuild_forward_ports};
+use crate::routes::helpers::{
+    bool_field, encode_tags_field, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty,
+    parse_tags_vec, resolve_public_host_port, str_field, ApiResult,
+};
+use crate::state::AppState;
+use axum::{extract::{Extension, State}, Json};
+
+type InboundUpdateRow = (i64, i64, String, String, String, i64, String, i32, String, i64);
+type InboundShareRow = (String, String, String, i64, String, String, String, String, String);
+type PortMuxDetailRow = (i32, String, i64, String, String, i32, String, String, String, String, i64);
+type PortMuxListRow = (i64, i32, String, i64, String, String, i32, String, String, String, String, i64);
+use chrono::Utc;
+use flyx_common::crypto::{generate_reality_keypair, generate_reality_short_id, generate_wireguard_keypair};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use tokio::time::Duration;
+use uuid::Uuid;
+
+pub async fn kernel_capabilities() -> ApiResult {
+    ok(capabilities_json())
+}
+
+pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId"], 0);
+    let rows_with_counts: Vec<(Value, i64)> = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let sql = if node_id > 0 {
+            "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time
+             FROM node_kernel k LEFT JOIN node n ON n.id = k.node_id WHERE k.node_id = ?1 ORDER BY k.id ASC"
+        } else {
+            "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time
+             FROM node_kernel k LEFT JOIN node n ON n.id = k.node_id ORDER BY k.node_id ASC, k.id ASC"
+        };
+
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return err_code(-2, "数据库错误");
+        };
+        let mapper = |r: &rusqlite::Row<'_>| {
+            let kid: i64 = r.get(0)?;
+            let nid: i64 = r.get(1)?;
+            let nname: String = r.get(2)?;
+            let ktype: String = r.get(4)?;
+            let ver: String = r.get(5)?;
+            let inst_ver: String = r.get(6)?;
+            let db_status: String = r.get(7)?;
+            let last_err: String = r.get(8)?;
+            let cfg_hash: String = r.get(9)?;
+            let app_hash: String = r.get(10)?;
+            let enabled: bool = r.get::<_, i32>(11)? != 0;
+            let updated: i64 = r.get(12)?;
+            Ok((
+                kid, nid, nname, ktype, ver, inst_ver, db_status, last_err, cfg_hash, app_hash,
+                enabled, updated,
+            ))
+        };
+
+        let raw_rows: Vec<_> = if node_id > 0 {
+            stmt.query_map(params![node_id], mapper).ok().map(|it| it.flatten().collect()).unwrap_or_default()
+        } else {
+            stmt.query_map([], mapper).ok().map(|it| it.flatten().collect()).unwrap_or_default()
+        };
+
+        raw_rows
+            .into_iter()
+            .map(|(kid, nid, nname, ktype, ver, inst_ver, db_status, last_err, cfg_hash, app_hash, enabled, updated)| {
+                let ib_count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM node_inbound WHERE kernel_id = ?1", params![kid], |r| r.get(0))
+                    .unwrap_or(0);
+                let item = json!({
+                    "id": kid,
+                    "nodeId": nid,
+                    "nodeName": nname,
+                    "kernelType": ktype,
+                    "version": ver,
+                    "installedVersion": inst_ver,
+                    "status": db_status,
+                    "lastError": last_err,
+                    "synced": !cfg_hash.is_empty() && cfg_hash == app_hash,
+                    "enabled": enabled,
+                    "inboundCount": ib_count,
+                    "updatedTime": updated,
+                });
+                (item, nid)
+            })
+            .collect()
+    };
+
+    let online_ids = state.ws.online_node_ids().await;
+    let list: Vec<Value> = rows_with_counts
+        .into_iter()
+        .map(|(mut item, nid)| {
+            let online = online_ids.contains(&nid);
+            let db_status = item.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let eff_status = if db_status == "pending" || db_status.is_empty() {
+                db_status
+            } else if !online {
+                "offline".to_string()
+            } else {
+                db_status
+            };
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("nodeOnline".into(), json!(online));
+                obj.insert("status".into(), json!(eff_status));
+            }
+            item
+        })
+        .collect();
+
+    ok(json!(list))
+}
+
+/// Resolve a kernel version and pin its release-archive SHA-256 digests
+/// into the `kernel_sha256_overrides` config, so installing "latest" (or
+/// a concrete version without a built-in pin) does not require the admin
+/// to hand-fill version + hashes. Digests come from the GitHub release
+/// API asset metadata at resolve time and are then pinned in config:
+/// later installs verify against the stored pin, so a re-published or
+/// tampered asset is rejected. An existing pin that disagrees with the
+/// fetched digest is a hard error, never silently overwritten.
+async fn resolve_and_pin_kernel(
+    state: &AppState,
+    kernel_type: &str,
+    version: &str,
+) -> Result<String, String> {
+    let (repo, assets): (&str, Vec<(&str, String)>) = match kernel_type {
+        "xray" => (
+            "XTLS/Xray-core",
+            ["64", "arm64-v8a", "32", "arm32-v7a"]
+                .iter()
+                .map(|a| (*a, format!("Xray-linux-{a}.zip")))
+                .collect(),
+        ),
+        "singbox" => (
+            "SagerNet/sing-box",
+            ["amd64", "arm64", "armv7", "386"]
+                .iter()
+                .map(|a| (*a, format!("sing-box-{{VER}}-linux-{a}-musl.tar.gz")))
+                .collect(),
+        ),
+        "mieru" => (
+            "enfein/mieru",
+            ["amd64", "arm64"]
+                .iter()
+                .map(|a| (*a, format!("mita_{{VER}}_linux_{a}.tar.gz")))
+                .collect(),
+        ),
+        // Snell has built-in pinned hashes; "latest" resolves to the
+        // pinned default so the agent receives a concrete version
+        // (it rejects unresolved "latest" at install time).
+        "snell" if version.trim().is_empty() || version.trim() == "latest" => {
+            return Ok("5.0.1".to_string());
+        }
+        _ => return Ok(version.to_string()),
+    };
+    let want_latest = version.trim().is_empty() || version.trim() == "latest";
+    if !want_latest {
+        // Concrete version already pinned by admin overrides: no need
+        // to consult GitHub (also keeps installs working offline and
+        // respects intentionally pinned hashes).
+        let ver = version.trim().trim_start_matches('v');
+        if let Ok(conn) = state.db.get() {
+            let existing =
+                crate::db::get_config_value(&conn, crate::kernel::KERNEL_SHA256_OVERRIDES_KEY)
+                    .unwrap_or_default();
+            if let Ok(root) = serde_json::from_str::<Value>(&existing) {
+                let covered = assets.iter().all(|(arch, _)| {
+                    root.get(kernel_type)
+                        .and_then(|k| k.get(ver))
+                        .and_then(|v| v.get(arch))
+                        .and_then(|h| h.as_str())
+                        .is_some_and(|h| h.len() == 64)
+                });
+                if covered {
+                    return Ok(ver.to_string());
+                }
+            }
+        }
+    }
+    let url = if want_latest {
+        format!("https://api.github.com/repos/{repo}/releases/latest")
+    } else {
+        format!(
+            "https://api.github.com/repos/{repo}/releases/tags/v{}",
+            version.trim().trim_start_matches('v')
+        )
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("flyx-panel")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("查询 {kernel_type} 官方 Release 失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "查询 {kernel_type} 官方 Release 失败: HTTP {}（版本不存在或 GitHub API 限流）",
+            resp.status()
+        ));
+    }
+    let release: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 {kernel_type} Release 信息失败: {e}"))?;
+    let tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or("Release 信息缺少 tag_name")?;
+    let resolved = tag.trim_start_matches('v').to_string();
+    let release_assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or("Release 信息缺少 assets")?;
+    let mut hashes = serde_json::Map::new();
+    for (arch, pattern) in &assets {
+        let name = pattern.replace("{VER}", &resolved);
+        let digest = release_assets
+            .iter()
+            .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
+            .and_then(|a| a.get("digest").and_then(|v| v.as_str()))
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .ok_or_else(|| format!("官方 Release 缺少 {name} 的 sha256 digest，无法 pin"))?;
+        hashes.insert(arch.to_string(), json!(digest));
+    }
+    // Merge into overrides config; conflicting existing pin = error.
+    let conn = state.db.get().map_err(|_| "数据库错误".to_string())?;
+    let existing = crate::db::get_config_value(&conn, crate::kernel::KERNEL_SHA256_OVERRIDES_KEY)
+        .unwrap_or_default();
+    let mut root: Value = if existing.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&existing)
+            .map_err(|e| format!("现有 kernel_sha256_overrides 不是合法 JSON: {e}"))?
+    };
+    for (arch, hash) in &hashes {
+        if let Some(prev) = root
+            .get(kernel_type)
+            .and_then(|k| k.get(&resolved))
+            .and_then(|v| v.get(arch))
+            .and_then(|h| h.as_str())
+        {
+            if !prev.eq_ignore_ascii_case(hash.as_str().unwrap_or_default()) {
+                return Err(format!(
+                    "{kernel_type} {resolved} {arch} 已 pin 的 sha256 与官方 Release digest 不一致，拒绝覆盖（资产可能已被替换）"
+                ));
+            }
+        }
+    }
+    root[kernel_type][&resolved] = Value::Object(hashes);
+    crate::db::set_config_value(
+        &conn,
+        crate::kernel::KERNEL_SHA256_OVERRIDES_KEY,
+        &root.to_string(),
+    )
+    .map_err(|e| e.to_string())?;
+    tracing::info!(kernel = kernel_type, version = %resolved, "pinned kernel release sha256 digests");
+    Ok(resolved)
+}
+
+pub async fn kernel_install(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId"], 0);
+    let kernel_type = str_field(&req, &["kernelType", "type"]).to_ascii_lowercase();
+    let version = {
+        let v = str_field(&req, &["version"]);
+        if v.is_empty() { "latest".into() } else { v }
+    };
+    if node_id <= 0 || kernel_type.is_empty() {
+        return err_msg("服务器和内核类型不能为空");
+    }
+    // "latest" (or an unpinned concrete version) is resolved against the
+    // official release and pinned; the admin never hand-fills hashes.
+    let version = match resolve_and_pin_kernel(&state, &kernel_type, &version).await {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+
+    let kernel_id = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO node_kernel (node_id, kernel_type, version, status, enabled, created_time, updated_time)
+             VALUES (?1, ?2, ?3, 'pending', 1, ?4, ?4)
+             ON CONFLICT(node_id, kernel_type) DO UPDATE SET version = excluded.version, updated_time = excluded.updated_time",
+            params![node_id, kernel_type, version, now],
+        )
+        .ok();
+        conn.query_row(
+            "SELECT id FROM node_kernel WHERE node_id = ?1 AND kernel_type = ?2",
+            params![node_id, kernel_type],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    };
+
+    if kernel_id <= 0 {
+        return err_code(-2, "保存内核记录失败");
+    }
+    if state.ws.is_node_online(node_id).await {
+        if let Err(e) = sync_node_kernel(&state, kernel_id).await {
+            return err_msg(format!("安装/同步内核失败: {e}"));
+        }
+    }
+    ok(json!({ "id": kernel_id }))
+}
+
+pub async fn kernel_versions(Json(req): Json<Value>) -> ApiResult {
+    let ktype = str_field(&req, &["kernelType", "type"]).to_ascii_lowercase();
+    let versions: Vec<Value> = match ktype.as_str() {
+        "snell" => vec![
+            json!({ "version": "5.0.1", "prerelease": false }),
+            json!({ "version": "6.0.0", "prerelease": false }),
+            json!({ "version": "4.1.1", "prerelease": false }),
+        ],
+        _ => vec![json!({ "version": "latest", "prerelease": false })],
+    };
+    ok(json!(versions))
+}
+
+pub async fn kernel_control(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let action = str_field(&req, &["action"]).to_ascii_lowercase();
+    let (node_id, ktype) = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT node_id, kernel_type FROM node_kernel WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((nid, kt)) = row else {
+            return err_msg("内核记录不存在");
+        };
+        (nid, kt)
+    };
+    let now = Utc::now().timestamp_millis();
+
+    if action == "remove" || action == "uninstall" {
+        if state.ws.is_node_online(node_id).await {
+            let _ = state
+                .ws
+                .send_command(
+                    node_id,
+                    "KernelControl",
+                    json!({ "type": ktype, "action": "remove" }),
+                    Duration::from_secs(15),
+                )
+                .await;
+        }
+        if let Ok(mut conn) = state.db.get() {
+            if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                let ib_ids: Vec<i64> = tx
+                    .prepare("SELECT id FROM node_inbound WHERE kernel_id = ?1")
+                    .ok()
+                    .and_then(|mut s| s.query_map(params![id], |r| r.get(0)).ok().map(|it| it.flatten().collect()))
+                    .unwrap_or_default();
+                for ibid in ib_ids {
+                    let _ = tx.execute("DELETE FROM node_inbound_counter WHERE inbound_id = ?1", params![ibid]);
+                    let _ = tx.execute("DELETE FROM node_inbound_relay WHERE inbound_id = ?1", params![ibid]);
+                }
+                let _ = tx.execute("DELETE FROM node_inbound WHERE kernel_id = ?1", params![id]);
+                let _ = tx.execute("DELETE FROM node_kernel WHERE id = ?1", params![id]);
+                let _ = tx.commit();
+            }
+        }
+        return ok_empty();
+    }
+
+    let resp = state
+        .ws
+        .send_command(
+            node_id,
+            "KernelControl",
+            json!({ "type": ktype, "action": action }),
+            Duration::from_secs(20),
+        )
+        .await;
+    match resp {
+        Ok(r) if r.success => {
+            if let Ok(conn) = state.db.get() {
+                let new_status = match action.as_str() {
+                    "stop" => "stopped",
+                    _ => "running",
+                };
+                let enabled = if action == "stop" { 0 } else { 1 };
+                let _ = conn.execute(
+                    "UPDATE node_kernel SET status = ?1, enabled = ?2, last_error = '', updated_time = ?3 WHERE id = ?4",
+                    params![new_status, enabled, now, id],
+                );
+            }
+            ok(r.data.unwrap_or_else(|| json!({})))
+        }
+        Ok(r) => err_msg(r.message),
+        Err(e) => err_msg(e.to_string()),
+    }
+}
+
+pub async fn kernel_logs(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT node_id, kernel_type FROM node_kernel WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((node_id, ktype)) = row else {
+        return err_msg("内核记录不存在");
+    };
+    drop(conn);
+
+    match state
+        .ws
+        .send_command(
+            node_id,
+            "KernelControl",
+            json!({ "type": ktype, "action": "logs", "lines": 150 }),
+            Duration::from_secs(10),
+        )
+        .await
+    {
+        Ok(r) if r.success => ok(r.data.unwrap_or_else(|| json!({ "logs": [] }))),
+        Ok(r) => err_msg(r.message),
+        Err(e) => err_msg(e.to_string()),
+    }
+}
+
+pub async fn inbound_list(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let Ok(mut stmt) = conn
+        .prepare(
+            "SELECT ib.id, ib.kernel_id, COALESCE(k.kernel_type, 'external'), COALESCE(k.status, ''),
+                    ib.node_id, COALESCE(n.name, ''), COALESCE(n.server_ip, ''), ib.name, ib.protocol,
+                    ib.listen, ib.port, ib.transport, ib.security, ib.settings, ib.extra,
+                    ib.share_address_mode, ib.share_host, ib.share_port, ib.mux_port, ib.remark,
+                    ib.relay_only, ib.accept_proxy_protocol, ib.relay_whitelist, ib.whitelist_extra,
+                    ib.enabled, ib.upload_bytes, ib.download_bytes, ib.created_time, ib.updated_time,
+                    ib.source_id, COALESCE(rs.name, ''), ib.outbound_id, ib.split_rules, ib.default_block,
+                    ib.rate_up_mbps, ib.rate_down_mbps, ib.outbound_ip_strategy, ib.tags,
+                    (SELECT COUNT(*) FROM node_inbound_relay r WHERE r.inbound_id = ib.id)
+             FROM node_inbound ib
+             LEFT JOIN node_kernel k ON k.id = ib.kernel_id
+             LEFT JOIN node n ON n.id = ib.node_id
+             LEFT JOIN remote_source rs ON rs.id = ib.source_id
+             ORDER BY ib.inx ASC, ib.id ASC",
+        )
+    else {
+        return err_code(-2, "数据库错误");
+    };
+
+    let items: Vec<Value> = stmt
+        .query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let source_id: i64 = r.get(29)?;
+            let settings: Value = serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_else(|_| json!({}));
+            let transport: Value = serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_else(|_| json!({}));
+            let security: Value = serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_else(|_| json!({}));
+            let extra_str: String = r.get(14)?;
+            let server_ip: String = r.get(6)?;
+            let share_host: String = r.get(16)?;
+            let eff_addr = if share_host.is_empty() { server_ip.clone() } else { share_host.clone() };
+            Ok(json!({
+                "id": id,
+                "kernelId": r.get::<_, i64>(1)?,
+                "kernelType": r.get::<_, String>(2)?,
+                "kernelStatus": r.get::<_, String>(3)?,
+                "external": source_id > 0 || r.get::<_, i64>(1)? == 0,
+                "nodeId": r.get::<_, i64>(4)?,
+                "nodeName": r.get::<_, String>(5)?,
+                "nodeServerIp": server_ip,
+                "name": r.get::<_, String>(7)?,
+                "protocol": r.get::<_, String>(8)?,
+                "listen": r.get::<_, String>(9)?,
+                "port": r.get::<_, i64>(10)?,
+                "network": "tcp,udp",
+                "settings": settings,
+                "transport": transport,
+                "security": security,
+                "extra": extra_str,
+                "shareAddressMode": r.get::<_, String>(15)?,
+                "shareAddress": eff_addr,
+                "shareHost": share_host,
+                "sharePort": r.get::<_, i64>(17)?,
+                "muxPort": r.get::<_, i64>(18)?,
+                "remark": r.get::<_, String>(19)?,
+                "relayOnly": r.get::<_, i32>(20)? != 0,
+                "relayCount": r.get::<_, i64>(38)?,
+                "acceptProxyProtocol": r.get::<_, i32>(21)? != 0,
+                "relayWhitelist": r.get::<_, i32>(22)? != 0,
+                "whitelistExtra": r.get::<_, String>(23)?,
+                "enabled": r.get::<_, i32>(24)? != 0,
+                "uploadBytes": r.get::<_, i64>(25)?,
+                "downloadBytes": r.get::<_, i64>(26)?,
+                "createdTime": r.get::<_, i64>(27)?,
+                "updatedTime": r.get::<_, i64>(28)?,
+                "sourceId": source_id,
+                "sourceName": r.get::<_, String>(30)?,
+                "outboundId": r.get::<_, i64>(31)?,
+                "splitRules": serde_json::from_str::<Value>(&r.get::<_, String>(32)?).unwrap_or_else(|_| json!([])),
+                "defaultBlock": r.get::<_, i32>(33)? != 0,
+                "rateUpMbps": r.get::<_, i32>(34)?,
+                "rateDownMbps": r.get::<_, i32>(35)?,
+                "outboundIpStrategy": r.get::<_, String>(36)?,
+                "tags": parse_tags_vec(&r.get::<_, String>(37)?),
+            }))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+
+    ok(json!(items))
+}
+
+/// VLESS Encryption: when the UI toggle is on it sends
+/// `decryption: "auto"` (or `vlessEncryption: true`) without a key.
+/// Generate the ML-KEM-768 key pair on the node (its installed Xray
+/// binary, `xray vlessenc`) and store both halves in settings:
+/// `decryption` for the server inbound, `encryption` for clients
+/// (share links / subscriptions / mihomo preview). An existing stored
+/// pair is kept, so edits don't rotate keys silently.
+async fn ensure_vless_encryption(
+    state: &AppState,
+    node_id: i64,
+    protocol: &str,
+    settings: &mut Value,
+    cur_settings: Option<&Value>,
+) -> Result<(), String> {
+    if protocol != "vless" {
+        return Ok(());
+    }
+    let dec = settings.get("decryption").and_then(|v| v.as_str()).unwrap_or("");
+    // Editing an existing Encryption inbound resubmits the stored
+    // `decryption` (not "auto") and no `encryption` half; that must still
+    // count as wanted so the stored pair is restored below instead of
+    // saving settings with the client half dropped.
+    let want = dec == "auto"
+        || dec.starts_with("mlkem768x25519plus.")
+        || settings
+            .get("encryption")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.starts_with("mlkem768x25519plus."))
+        || settings.get("vlessEncryption").and_then(|v| v.as_bool()).unwrap_or(false);
+    if let Some(obj) = settings.as_object_mut() {
+        obj.remove("vlessEncryption");
+    }
+    if !want {
+        return Ok(());
+    }
+    let valid = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .is_some_and(|x| x.starts_with("mlkem768x25519plus."))
+    };
+    if valid(settings, "decryption") && valid(settings, "encryption") {
+        return Ok(());
+    }
+    if let Some(cur) = cur_settings {
+        if valid(cur, "decryption") && valid(cur, "encryption") {
+            settings["decryption"] = cur["decryption"].clone();
+            settings["encryption"] = cur["encryption"].clone();
+            return Ok(());
+        }
+    }
+    if node_id <= 0 {
+        return Err("启用 VLESS Encryption 需要先选择服务器".into());
+    }
+    if !state.ws.is_node_online(node_id).await {
+        return Err("节点离线，无法生成 VLESS Encryption 密钥（需节点在线且已安装 Xray）".into());
+    }
+    let resp = state
+        .ws
+        .send_command(node_id, "GenerateVlessEncryption", json!({}), Duration::from_secs(30))
+        .await
+        .map_err(|e| format!("生成 VLESS Encryption 密钥失败: {e}"))?;
+    if !resp.success {
+        return Err(format!("生成 VLESS Encryption 密钥失败: {}", resp.message));
+    }
+    let data = resp.data.ok_or("生成 VLESS Encryption 密钥失败: 节点无返回")?;
+    let (decryption, encryption) = (
+        data.get("decryption").and_then(|v| v.as_str()).unwrap_or(""),
+        data.get("encryption").and_then(|v| v.as_str()).unwrap_or(""),
+    );
+    if !decryption.starts_with("mlkem768x25519plus.")
+        || !encryption.starts_with("mlkem768x25519plus.")
+    {
+        return Err("生成 VLESS Encryption 密钥失败: 节点返回的密钥串无效".into());
+    }
+    settings["decryption"] = json!(decryption);
+    settings["encryption"] = json!(encryption);
+    Ok(())
+}
+
+pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let mut kernel_id = i64_field(&req, &["kernelId"], 0);
+    let mut node_id = i64_field(&req, &["nodeId"], 0);
+    let kernel_type = str_field(&req, &["kernelType"]).to_ascii_lowercase();
+    let name = str_field(&req, &["name"]);
+    let protocol = str_field(&req, &["protocol"]);
+    let mut port = i64_field(&req, &["port"], 0);
+    if name.is_empty() || protocol.is_empty() || !(0..=65535).contains(&port) {
+        return err_msg("入站名称、协议不能为空，且端口需在 1-65535 之间（留空自动分配）");
+    }
+
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    if kernel_id <= 0 && node_id > 0 && !kernel_type.is_empty() {
+        kernel_id = conn
+            .query_row(
+                "SELECT id FROM node_kernel WHERE node_id = ?1 AND kernel_type = ?2 LIMIT 1",
+                params![node_id, kernel_type],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+    }
+    if kernel_id > 0 && node_id == 0 {
+        node_id = conn
+            .query_row("SELECT node_id FROM node_kernel WHERE id = ?1", params![kernel_id], |r| r.get(0))
+            .unwrap_or(0);
+    }
+
+    // Port left empty in the UI: auto-allocate a free port from the
+    // node's configured range (avoiding forwards/inbounds/mux/reserved).
+    if port == 0 {
+        if node_id <= 0 {
+            return err_msg("端口留空自动分配需要先选择服务器/内核");
+        }
+        let port_spec: String = conn
+            .query_row("SELECT port FROM node WHERE id = ?1", params![node_id], |r| r.get(0))
+            .unwrap_or_else(|_| "1000-65535".into());
+        match allocate_port(&conn, node_id, &port_spec, 0, None) {
+            Ok(p) => port = p as i64,
+            Err(e) => return err_msg(e),
+        }
+    }
+
+    let now = Utc::now().timestamp_millis();
+    let mut settings = req.get("settings").cloned().unwrap_or_else(|| json!({}));
+    let mut security_val = req.get("security").cloned().unwrap_or_else(|| json!({}));
+    ensure_inbound_credentials(&protocol, &mut settings, &mut security_val, None);
+    drop(conn);
+    if let Err(e) = ensure_vless_encryption(&state, node_id, &protocol, &mut settings, None).await {
+        return err_msg(e);
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+
+    let transport = req.get("transport").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+    let security = security_val.to_string();
+    let extra = req.get("extra").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+    let outbound_id = i64_field(&req, &["outboundId"], 0);
+    let split_rules = req
+        .get("splitRules")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "[]".into());
+    let default_block = if bool_field(&req, &["defaultBlock"], false) { 1 } else { 0 };
+    let outbound_ip_strategy = {
+        let s = str_field(&req, &["outboundIpStrategy"]);
+        if s.is_empty() { "auto".into() } else { s }
+    };
+    let listen = {
+        let l = str_field(&req, &["listen"]);
+        if l.is_empty() { "::".into() } else { l }
+    };
+
+    if let Err(e) = conn.execute(
+        "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, created_time, updated_time, rate_up_mbps, rate_down_mbps, tags, outbound_id, split_rules, default_block, outbound_ip_strategy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+        params![
+            kernel_id,
+            node_id,
+            name,
+            protocol,
+            listen,
+            port,
+            transport,
+            security,
+            settings.to_string(),
+            extra,
+            {
+                let m = str_field(&req, &["shareAddressMode"]);
+                if m.is_empty() { "auto".into() } else { m }
+            },
+            str_field(&req, &["shareHost"]),
+            i64_field(&req, &["sharePort"], 0),
+            str_field(&req, &["remark"]),
+            if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 },
+            if bool_field(&req, &["acceptProxyProtocol"], false) { 1 } else { 0 },
+            if bool_field(&req, &["relayWhitelist"], false) { 1 } else { 0 },
+            str_field(&req, &["whitelistExtra"]),
+            if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
+            now,
+            i64_field(&req, &["rateUpMbps"], 0),
+            i64_field(&req, &["rateDownMbps"], 0),
+            encode_tags_field(&req),
+            outbound_id,
+            split_rules,
+            default_block,
+            outbound_ip_strategy,
+        ],
+    ) {
+        return err_code(-2, format!("创建入站失败: {e}"));
+    }
+    let id = conn.last_insert_rowid();
+    drop(conn);
+
+    if kernel_id > 0 && state.ws.is_node_online(node_id).await {
+        let _ = sync_node_kernel(&state, kernel_id).await;
+    }
+    ok(json!({ "id": id }))
+}
+
+pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("入站ID不能为空");
+    }
+    let name = str_field(&req, &["name"]);
+    let mut port = i64_field(&req, &["port"], 0);
+    if name.is_empty() || !(0..=65535).contains(&port) {
+        return err_msg("入站名称不能为空且端口需在 1-65535 之间（留空保留原端口）");
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let row: Option<InboundUpdateRow> = conn
+        .query_row(
+            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port FROM node_inbound WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port)) = row else {
+        return err_msg("入站不存在");
+    };
+    // Port cleared while editing keeps the current port: silently moving
+    // an existing inbound would break every issued share link/subscription.
+    // (Create is the path where an empty port auto-allocates.)
+    if port == 0 {
+        port = cur_port;
+    }
+    let now = Utc::now().timestamp_millis();
+
+    let cur_settings: Value = serde_json::from_str(&cur_settings_s).unwrap_or_else(|_| json!({}));
+    let cur_security: Value = serde_json::from_str(&cur_security_s).unwrap_or_else(|_| json!({}));
+    let mut settings = req.get("settings").cloned().unwrap_or_else(|| cur_settings.clone());
+    if protocol == "shadowsocks" && !settings.get("method").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+        if let Some(m) = cur_settings.get("method").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            settings["method"] = json!(m);
+        }
+    }
+    let mut security_val = req.get("security").cloned().unwrap_or_else(|| cur_security.clone());
+    ensure_inbound_credentials(&protocol, &mut settings, &mut security_val, Some(&cur_security));
+    drop(conn);
+    if let Err(e) =
+        ensure_vless_encryption(&state, node_id, &protocol, &mut settings, Some(&cur_settings)).await
+    {
+        return err_msg(e);
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let outbound_id = if req.get("outboundId").is_some() {
+        i64_field(&req, &["outboundId"], 0)
+    } else {
+        cur_outbound_id
+    };
+    let split_rules = req
+        .get("splitRules")
+        .map(|v| v.to_string())
+        .unwrap_or(cur_split_rules);
+    let default_block = if req.get("defaultBlock").is_some() {
+        if bool_field(&req, &["defaultBlock"], false) { 1 } else { 0 }
+    } else {
+        cur_default_block
+    };
+    let outbound_ip_strategy = if req.get("outboundIpStrategy").is_some() {
+        let s = str_field(&req, &["outboundIpStrategy"]);
+        if s.is_empty() { "auto".into() } else { s }
+    } else if cur_ip_strategy.is_empty() {
+        "auto".into()
+    } else {
+        cur_ip_strategy
+    };
+
+    let _ = conn.execute(
+        "UPDATE node_inbound SET name = ?1, port = ?2, listen = ?3, transport = ?4, security = ?5, settings = ?6, share_host = ?7, share_port = ?8, remark = ?9, relay_only = ?10, accept_proxy_protocol = ?11, relay_whitelist = ?12, whitelist_extra = ?13, enabled = ?14, rate_up_mbps = ?15, rate_down_mbps = ?16, tags = ?17, outbound_id = ?18, split_rules = ?19, default_block = ?20, outbound_ip_strategy = ?21, updated_time = ?22 WHERE id = ?23",
+        params![
+            name,
+            port,
+            {
+                let l = str_field(&req, &["listen"]);
+                if l.is_empty() { "::".into() } else { l }
+            },
+            req.get("transport").map(|v| v.to_string()).unwrap_or_else(|| "{}".into()),
+            security_val.to_string(),
+            settings.to_string(),
+            str_field(&req, &["shareHost"]),
+            i64_field(&req, &["sharePort"], 0),
+            str_field(&req, &["remark"]),
+            if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 },
+            if bool_field(&req, &["acceptProxyProtocol"], false) { 1 } else { 0 },
+            if bool_field(&req, &["relayWhitelist"], false) { 1 } else { 0 },
+            str_field(&req, &["whitelistExtra"]),
+            if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
+            i64_field(&req, &["rateUpMbps"], 0),
+            i64_field(&req, &["rateDownMbps"], 0),
+            encode_tags_field(&req),
+            outbound_id,
+            split_rules,
+            default_block,
+            outbound_ip_strategy,
+            now,
+            id,
+        ],
+    );
+    drop(conn);
+
+    if kernel_id > 0 && state.ws.is_node_online(node_id).await {
+        let _ = sync_node_kernel(&state, kernel_id).await;
+    }
+    ok(json!({ "id": id }))
+}
+
+pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let (row, relay_nodes) = {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let row: Option<(i64, i64)> = tx
+            .query_row("SELECT kernel_id, node_id FROM node_inbound WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()
+            .flatten();
+
+        let relays: Vec<(i64, i64)> = tx
+            .prepare(
+                "SELECT nir.forward_id, COALESCE(fp.node_id, 0)
+                 FROM node_inbound_relay nir
+                 LEFT JOIN forward_port fp ON fp.forward_id = nir.forward_id
+                 WHERE nir.inbound_id = ?1 AND nir.managed = 1",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+
+        let mut r_nodes = HashSet::new();
+        for (fid, nid) in relays {
+            if nid > 0 {
+                r_nodes.insert(nid);
+            }
+            let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![fid]);
+            let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![fid]);
+            let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![fid]);
+            let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![fid]);
+        }
+        let _ = tx.execute("DELETE FROM node_inbound_relay WHERE inbound_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM node_inbound_counter WHERE inbound_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM node_inbound WHERE id = ?1", params![id]);
+        let _ = tx.commit();
+        (row, r_nodes)
+    };
+
+    for nid in relay_nodes {
+        if state.ws.is_node_online(nid).await {
+            let _ = sync_node_nft_forwards(&state, nid).await;
+        }
+    }
+    if let Some((kid, nid)) = row {
+        if kid > 0 && state.ws.is_node_online(nid).await {
+            let _ = sync_node_kernel(&state, kid).await;
+        }
+    }
+    ok_empty()
+}
+
+pub async fn inbound_batch_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let ids = i64_vec_field(&req, "ids");
+    let count = ids.len();
+    for id in ids {
+        let _ = inbound_delete(State(state.clone()), Json(json!({"id": id}))).await;
+    }
+    ok(json!({ "successCount": count, "failCount": 0 }))
+}
+
+pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let enabled = bool_field(&req, &["enabled"], true);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let row: Option<(i64, i64)> = conn
+        .query_row("SELECT kernel_id, node_id FROM node_inbound WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .ok()
+        .flatten();
+    let _ = conn.execute(
+        "UPDATE node_inbound SET enabled = ?1 WHERE id = ?2",
+        params![if enabled { 1 } else { 0 }, id],
+    );
+    drop(conn);
+    if let Some((kid, nid)) = row {
+        if kid > 0 && state.ws.is_node_online(nid).await {
+            let _ = sync_node_kernel(&state, kid).await;
+        }
+    }
+    ok_empty()
+}
+
+pub async fn inbound_batch_toggle(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let ids = i64_vec_field(&req, "ids");
+    let enabled = bool_field(&req, &["enabled"], true);
+    let count = ids.len();
+    for id in ids {
+        let _ = inbound_toggle(State(state.clone()), Json(json!({"id": id, "enabled": enabled}))).await;
+    }
+    ok(json!({ "successCount": count, "failCount": 0 }))
+}
+
+pub async fn inbound_tags(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let ids = i64_vec_field(&req, "ids");
+    let tags = encode_tags_field(&req);
+    if let Ok(conn) = state.db.get() {
+        for id in ids {
+            let _ = conn.execute("UPDATE node_inbound SET tags = ?1 WHERE id = ?2", params![tags, id]);
+        }
+    }
+    ok_empty()
+}
+
+pub async fn inbound_split(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let rules = req
+        .get("splitRules")
+        .or_else(|| req.get("rules"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "[]".into());
+    let default_block = if bool_field(&req, &["defaultBlock"], false) { 1 } else { 0 };
+    let outbound_id = i64_field(&req, &["outboundId"], 0);
+    let outbound_ip_strategy = {
+        let s = str_field(&req, &["outboundIpStrategy"]);
+        if s.is_empty() { "auto".into() } else { s }
+    };
+    let row = if let Ok(conn) = state.db.get() {
+        let row: Option<(i64, i64)> = conn
+            .query_row("SELECT kernel_id, node_id FROM node_inbound WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()
+            .flatten();
+        let _ = conn.execute(
+            "UPDATE node_inbound SET split_rules = ?1, default_block = ?2, outbound_id = ?3, outbound_ip_strategy = ?4, updated_time = ?5 WHERE id = ?6",
+            params![rules, default_block, outbound_id, outbound_ip_strategy, Utc::now().timestamp_millis(), id],
+        );
+        row
+    } else {
+        None
+    };
+    if let Some((kid, nid)) = row {
+        if kid > 0 && state.ws.is_node_online(nid).await {
+            let _ = sync_node_kernel(&state, kid).await;
+        }
+    }
+    ok_empty()
+}
+
+pub async fn inbound_reset_traffic(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute(
+            "UPDATE node_inbound SET upload_bytes = 0, download_bytes = 0 WHERE id = ?1",
+            params![id],
+        );
+    }
+    ok_empty()
+}
+
+pub async fn inbound_regenerate(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let row: Option<(i64, i64, String, String, String)> = conn
+        .query_row(
+            "SELECT kernel_id, node_id, protocol, settings, security FROM node_inbound WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let Some((kid, nid, protocol, settings_s, security_s)) = row {
+        let mut settings: Value = serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
+        let mut security: Value = serde_json::from_str(&security_s).unwrap_or_else(|_| json!({}));
+        if settings.get("uuid").is_some() {
+            settings["uuid"] = json!(Uuid::new_v4().to_string());
+        }
+        if protocol == "shadowsocks" {
+            let method = settings
+                .get("method")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("2022-blake3-aes-128-gcm")
+                .to_string();
+            settings["method"] = json!(&method);
+            settings["password"] = json!(generate_ss2022_password(&method));
+        } else if protocol == "wireguard" {
+            let (sk, pk) = generate_wireguard_keypair();
+            settings["privateKey"] = json!(sk);
+            settings["publicKey"] = json!(pk);
+        } else if settings.get("password").is_some() {
+            settings["password"] = json!(Uuid::new_v4().simple().to_string());
+        }
+        if security
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.eq_ignore_ascii_case("reality"))
+        {
+            let (sk, pk) = generate_reality_keypair();
+            security["realityPrivateKey"] = json!(sk);
+            security["realityPublicKey"] = json!(pk);
+            security["realityShortIds"] = json!([generate_reality_short_id()]);
+        } else if security
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.eq_ignore_ascii_case("shadowtls"))
+        {
+            security["shadowTlsPassword"] = json!(Uuid::new_v4().simple().to_string());
+        }
+        let _ = conn.execute(
+            "UPDATE node_inbound SET settings = ?1, security = ?2, updated_time = ?3 WHERE id = ?4",
+            params![settings.to_string(), security.to_string(), Utc::now().timestamp_millis(), id],
+        );
+        drop(conn);
+        if kid > 0 && state.ws.is_node_online(nid).await {
+            let _ = sync_node_kernel(&state, kid).await;
+        }
+    }
+    ok_empty()
+}
+
+pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let row: Option<InboundShareRow> = conn
+        .query_row(
+            "SELECT ib.name, ib.protocol, COALESCE(NULLIF(ib.share_host, ''), n.server_ip, ''),
+                    CASE WHEN ib.share_port > 0 THEN ib.share_port ELSE ib.port END,
+                    ib.settings, ib.transport, ib.security, ib.extra, ib.remark
+             FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id WHERE ib.id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((name, protocol, server, port, settings_s, transport_s, security_s, extra_s, remark)) = row else {
+        return err_msg("入站不存在");
+    };
+    let sn = ShareNode {
+        id,
+        name: name.clone(),
+        protocol,
+        server: server.clone(),
+        port: port as u16,
+        settings: serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({})),
+        transport: serde_json::from_str(&transport_s).unwrap_or_else(|_| json!({})),
+        security: serde_json::from_str(&security_s).unwrap_or_else(|_| json!({})),
+        extra: serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})),
+        region: String::new(),
+        tags: String::new(),
+        remark,
+    };
+    // Direct-share links use the dedicated admin client credential, which
+    // is rendered into every inbound's client list; the inbound's own
+    // settings credential is no longer a usable client credential.
+    let admin_cred = admin_client_credential(&conn);
+    let uri = build_share_uri(&sn, Some(&admin_cred.uuid), Some(&admin_cred.password), Some("admin"));
+    let mihomo = crate::kernel::subscription::render_mihomo_proxy_yaml(
+        &sn,
+        Some(&admin_cred.uuid),
+        Some(&admin_cred.password),
+        Some("admin"),
+    );
+    ok(json!([{
+        "kind": "direct",
+        "name": name,
+        "host": server,
+        "port": port,
+        "uri": uri,
+        "mihomo": mihomo,
+        "surge": "",
+        "direct": true,
+    }]))
+}
+
+pub async fn inbound_import(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let text = str_field(&req, &["text", "content", "links"]);
+    let parsed = parse_import_text(&text);
+    if parsed.is_empty() {
+        return err_msg("未识别到有效的代理节点");
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let now = Utc::now().timestamp_millis();
+    let mut created = Vec::new();
+    for node in parsed {
+        let extra = json!({ "server": node.server });
+        if conn
+            .execute(
+                "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_host, enabled, created_time, updated_time)
+                 VALUES (0, 0, ?1, ?2, '::', ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",
+                params![
+                    node.name,
+                    node.protocol,
+                    node.port as i64,
+                    node.transport.to_string(),
+                    node.security.to_string(),
+                    node.settings.to_string(),
+                    extra.to_string(),
+                    node.server,
+                    now,
+                ],
+            )
+            .is_ok()
+        {
+            created.push(conn.last_insert_rowid());
+        }
+    }
+    ok(json!({ "created": created, "errors": [] }))
+}
+
+pub async fn inbound_external_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let name = str_field(&req, &["name"]);
+    let host = str_field(&req, &["host", "server", "shareHost"]);
+    let port = i64_field(&req, &["port"], 0);
+    let remark = str_field(&req, &["remark"]);
+    let relay_only = if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 };
+    if let Ok(conn) = state.db.get() {
+        let now = Utc::now().timestamp_millis();
+        let existing_settings: String = conn
+            .query_row("SELECT settings FROM node_inbound WHERE id = ?1", params![id], |r| r.get(0))
+            .unwrap_or_else(|_| "{}".into());
+        let mut settings: Value = serde_json::from_str(&existing_settings).unwrap_or_else(|_| json!({}));
+        let method = str_field(&req, &["method"]);
+        let password = str_field(&req, &["password"]);
+        if !method.is_empty() {
+            settings["method"] = json!(method);
+        }
+        if !password.is_empty() {
+            settings["password"] = json!(password);
+        }
+        let _ = conn.execute(
+            "UPDATE node_inbound SET name = ?1, share_host = ?2, port = ?3, remark = ?4, relay_only = ?5, settings = ?6, updated_time = ?7 WHERE id = ?8",
+            params![name, host, port, remark, relay_only, settings.to_string(), now, id],
+        );
+    }
+    ok_empty()
+}
+
+pub async fn inbound_probe(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let ids = i64_vec_field(&req, "ids");
+    let targets: Vec<(i64, String, u16)> = if let Ok(conn) = state.db.get() {
+        if ids.is_empty() {
+            conn.prepare(
+                "SELECT ib.id, COALESCE(NULLIF(ib.share_host, ''), n.server_ip, ''), ib.port
+                 FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id
+                 WHERE ib.enabled = 1",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+                    .ok()
+                    .map(|it| {
+                        it.flatten()
+                            .filter(|(_, h, p)| !h.trim().is_empty() && *p > 0 && *p <= 65535)
+                            .map(|(id, h, p)| (id, h, p as u16))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default()
+        } else {
+            ids.into_iter()
+                .filter_map(|id| {
+                    conn.query_row(
+                        "SELECT COALESCE(NULLIF(ib.share_host, ''), n.server_ip, ''), ib.port FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id WHERE ib.id = ?1",
+                        params![id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .ok()
+                    .filter(|(h, p)| !h.trim().is_empty() && *p > 0 && *p <= 65535)
+                    .map(|(h, p)| (id, h, p as u16))
+                })
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let checked_at = Utc::now().timestamp_millis();
+    let mut out = serde_json::Map::new();
+    for (id, host, port) in targets {
+        let start = std::time::Instant::now();
+        let ok_conn = match resolve_public_host_port(&host, port).await {
+            Ok(addr) => tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false),
+            Err(_) => false,
+        };
+        let ms = (start.elapsed().as_secs_f64() * 1000.0).round();
+        out.insert(
+            id.to_string(),
+            json!({ "ok": ok_conn, "latencyMs": ms, "checkedAt": checked_at }),
+        );
+    }
+    ok(Value::Object(out))
+}
+
+pub async fn inbound_sub_info(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let reset = bool_field(&req, &["reset"], false);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let mut token = crate::db::get_config_value(&conn, "global_sub_token").unwrap_or_default();
+    if token.is_empty() || reset {
+        token = Uuid::new_v4().simple().to_string();
+        let _ = crate::db::set_config_value(&conn, "global_sub_token", &token);
+    }
+    ok(json!({
+        "token": token,
+        "path": format!("/api/v1/open_api/sub/{token}"),
+    }))
+}
+
+pub async fn inbound_relay_list(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let inbound_id = i64_field(&req, &["inboundId"], 0);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let base_sql = "
+        SELECT r.id, r.inbound_id, r.forward_id, r.name, r.share_host, r.managed, r.created_time,
+               f.id, COALESCE(f.name, ''), COALESCE(f.status, 0), COALESCE(f.tunnel_id, 0),
+               COALESCE(t.name, ''), COALESCE(f.remote_addr, ''),
+               COALESCE(fp.port, 0), COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
+               COALESCE(t.type, 1)
+        FROM node_inbound_relay r
+        LEFT JOIN forward f ON f.id = r.forward_id
+        LEFT JOIN tunnel t ON t.id = f.tunnel_id
+        LEFT JOIN forward_port fp ON fp.forward_id = r.forward_id AND fp.hop_index = 0
+        LEFT JOIN node n ON n.id = fp.node_id";
+    let sql = if inbound_id > 0 {
+        format!("{base_sql} WHERE r.inbound_id = ?1 ORDER BY r.id ASC")
+    } else {
+        format!("{base_sql} ORDER BY r.id ASC")
+    };
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return err_code(-2, "查询中转失败");
+    };
+    let mapper = |r: &rusqlite::Row<'_>| {
+        let share_host: String = r.get(4)?;
+        let fwd_row_id: Option<i64> = r.get(7)?;
+        let port: i64 = r.get(13)?;
+        let server_ip: String = r.get(14)?;
+        let server_ip_v4: String = r.get(15)?;
+        let tunnel_type: i32 = r.get(16)?;
+        let host = if !share_host.trim().is_empty() {
+            share_host.trim().to_string()
+        } else if !server_ip_v4.trim().is_empty() {
+            server_ip_v4.trim().to_string()
+        } else {
+            server_ip.trim().to_string()
+        };
+        let entries = if !host.is_empty() && port > 0 {
+            vec![json!({ "Host": host, "Port": port })]
+        } else {
+            Vec::new()
+        };
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "inboundId": r.get::<_, i64>(1)?,
+            "forwardId": r.get::<_, i64>(2)?,
+            "name": r.get::<_, String>(3)?,
+            "shareHost": share_host,
+            "managed": r.get::<_, i32>(5)? != 0,
+            "mode": if tunnel_type == 2 { "tunnel" } else { "port" },
+            "forwardName": r.get::<_, String>(8)?,
+            "forwardStatus": r.get::<_, i32>(9)?,
+            "forwardExists": fwd_row_id.is_some(),
+            "tunnelId": r.get::<_, i64>(10)?,
+            "tunnelName": r.get::<_, String>(11)?,
+            "remoteAddr": r.get::<_, String>(12)?,
+            "entries": entries,
+            "createdTime": r.get::<_, i64>(6)?,
+        }))
+    };
+    let list: Vec<Value> = if inbound_id > 0 {
+        stmt.query_map(params![inbound_id], mapper)
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    } else {
+        stmt.query_map([], mapper)
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    };
+    ok(json!(list))
+}
+
+pub async fn inbound_relay_create(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let inbound_id = i64_field(&req, &["inboundId"], 0);
+    let mut forward_id = i64_field(&req, &["forwardId"], 0);
+    let tunnel_id = i64_field(&req, &["tunnelId"], 0);
+    let requested_port = i64_field(&req, &["inPort"], 0);
+    let name = str_field(&req, &["name"]);
+    let share_host = str_field(&req, &["shareHost"]);
+    if inbound_id <= 0 {
+        return err_msg("入站ID无效");
+    }
+
+    let (relay_id, sync_nids) = {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let now = Utc::now().timestamp_millis();
+        let mut sync_nids = Vec::new();
+        let managed = if forward_id <= 0 && tunnel_id > 0 {
+            let ib_target: Option<(i64, String, String, i64, String)> = tx
+                .query_row(
+                    "SELECT ib.node_id, COALESCE(ib.listen, ''), COALESCE(NULLIF(ib.share_host, ''), NULLIF(n.server_ip_v4, ''), n.server_ip, ''), ib.port, ib.name
+                     FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id WHERE ib.id = ?1",
+                    params![inbound_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let Some((ib_node_id, ib_listen, ib_host, ib_port, ib_name)) = ib_target.filter(|(_, _, h, p, _)| !h.trim().is_empty() && *p > 0) else {
+                return err_msg("入站缺少可用的落地点地址或端口");
+            };
+            let hops = load_tunnel_hops(&tx, tunnel_id);
+            if hops.is_empty() {
+                return err_msg("隧道缺少入口服务器配置");
+            }
+            let same_exit = hops.last().is_some_and(|h| h.node_id == ib_node_id);
+            let is_loopback = ib_listen == "::1" || ib_listen.starts_with("127.");
+            let target_host = if same_exit && is_loopback {
+                if ib_listen == "::1" { "::1".to_string() } else { "127.0.0.1".to_string() }
+            } else {
+                ib_host
+            };
+            let remote_addr = if target_host.contains(':') && !target_host.starts_with('[') {
+                format!("[{target_host}]:{ib_port}")
+            } else {
+                format!("{target_host}:{ib_port}")
+            };
+            let fwd_name = if name.is_empty() {
+                format!("relay-{ib_name}")
+            } else {
+                name.clone()
+            };
+            let inx: i64 = tx
+                .query_row("SELECT COALESCE(MAX(inx), -1) + 1 FROM forward", [], |r| r.get(0))
+                .unwrap_or(0);
+            if let Err(e) = tx.execute(
+                "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, strategy, created_time, updated_time, status, inx)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'fifo', ?6, ?6, 1, ?7)",
+                params![auth.user_id, auth.username, fwd_name, tunnel_id, remote_addr, now, inx],
+            ) {
+                return err_code(-2, format!("创建中转转发失败: {e}"));
+            }
+            forward_id = tx.last_insert_rowid();
+            let (_, nodes) = match rebuild_forward_ports(&tx, forward_id, tunnel_id, requested_port, "") {
+                Ok(v) => v,
+                Err(e) => return err_msg(e),
+            };
+            sync_nids = nodes;
+            1i32
+        } else {
+            if forward_id <= 0 {
+                return err_msg("请选择转发或隧道");
+            }
+            0i32
+        };
+
+        if let Err(e) = tx.execute(
+            "INSERT INTO node_inbound_relay (inbound_id, forward_id, name, share_host, managed, created_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![inbound_id, forward_id, name, share_host, managed, now],
+        ) {
+            return err_code(-2, format!("创建入站中转失败: {e}"));
+        }
+        let rid = tx.last_insert_rowid();
+        if tx.commit().is_err() {
+            return err_code(-2, "提交入站中转失败");
+        }
+        (rid, sync_nids)
+    };
+
+    for nid in sync_nids {
+        if nid > 0 && state.ws.is_node_online(nid).await {
+            let _ = sync_node_nft_forwards(&state, nid).await;
+        }
+    }
+    ok(json!({ "id": relay_id }))
+}
+
+pub async fn inbound_relay_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let name = str_field(&req, &["name"]);
+    let share_host = str_field(&req, &["shareHost"]);
+    if let Ok(mut conn) = state.db.get() {
+        if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            let now = Utc::now().timestamp_millis();
+            let _ = tx.execute(
+                "UPDATE node_inbound_relay SET name = ?1, share_host = ?2 WHERE id = ?3",
+                params![name, share_host, id],
+            );
+            if !name.is_empty() {
+                let _ = tx.execute(
+                    "UPDATE forward SET name = ?1, updated_time = ?2 WHERE id = (SELECT forward_id FROM node_inbound_relay WHERE id = ?3 AND managed = 1)",
+                    params![name, now, id],
+                );
+            }
+            let _ = tx.commit();
+        }
+    }
+    ok_empty()
+}
+
+pub async fn inbound_relay_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let sync_nids: Vec<i64> = {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let info: Option<(i64, i32)> = tx
+            .query_row(
+                "SELECT forward_id, managed FROM node_inbound_relay WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let _ = tx.execute("DELETE FROM node_inbound_relay WHERE id = ?1", params![id]);
+        let mut nids = Vec::new();
+        if let Some((fid, managed)) = info {
+            if managed != 0 && fid > 0 {
+                if let Ok(mut s) = tx.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1") {
+                    if let Ok(rows) = s.query_map(params![fid], |r| r.get::<_, i64>(0)) {
+                        nids = rows.flatten().filter(|&n| n > 0).collect();
+                    }
+                }
+                let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![fid]);
+                let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![fid]);
+                let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![fid]);
+                let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![fid]);
+            }
+        }
+        let _ = tx.commit();
+        nids
+    };
+    for sync_nid in sync_nids {
+        if sync_nid > 0 && state.ws.is_node_online(sync_nid).await {
+            let _ = sync_node_nft_forwards(&state, sync_nid).await;
+        }
+    }
+    ok_empty()
+}
+
+pub async fn inbound_relay_probe() -> ApiResult {
+    ok(json!({}))
+}
+
+fn load_mux_inbounds(conn: &rusqlite::Connection, node_id: i64, mux_port: i64) -> Vec<Value> {
+    conn.prepare(
+        "SELECT id, name, protocol, port, mux_port, security
+         FROM node_inbound
+         WHERE node_id = ?1 AND enabled = 1 AND (mux_port > 0 OR port = ?2)
+         ORDER BY inx ASC, id ASC",
+    )
+    .ok()
+    .and_then(|mut s| {
+        s.query_map(params![node_id, mux_port], |r| {
+            let sec_s: String = r.get(5)?;
+            let sec: Value = serde_json::from_str(&sec_s).unwrap_or_else(|_| json!({}));
+            let sni = sec
+                .get("sni")
+                .or_else(|| sec.get("serverName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "protocol": r.get::<_, String>(2)?,
+                "port": r.get::<_, i64>(3)?,
+                "muxPort": r.get::<_, i64>(4)?,
+                "sni": sni,
+            }))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+    })
+    .unwrap_or_default()
+}
+
+pub async fn port_mux_get(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId"], 0);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let row: Option<PortMuxDetailRow> = conn
+        .query_row(
+            "SELECT enabled, listen, port, rules, fallback_target, fallback_proxy, status, last_error, config_hash, applied_hash, updated_time FROM node_port_mux WHERE node_id = ?1",
+            params![node_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    match row {
+        Some((en, listen, port, rules, fb_t, fb_p, status, last_err, cfg_hash, app_hash, updated_time)) => {
+            let inbounds = load_mux_inbounds(&conn, node_id, port);
+            ok(json!({
+                "nodeId": node_id,
+                "enabled": en != 0,
+                "listen": listen,
+                "port": port,
+                "rules": serde_json::from_str::<Value>(&rules).unwrap_or_else(|_| json!([])),
+                "fallbackTarget": fb_t,
+                "fallbackProxy": fb_p != 0,
+                "status": status,
+                "lastError": last_err,
+                "synced": !cfg_hash.is_empty() && cfg_hash == app_hash,
+                "updatedTime": updated_time,
+                "inbounds": inbounds,
+            }))
+        }
+        None => ok(json!({
+            "nodeId": node_id,
+            "enabled": false,
+            "listen": "::",
+            "port": 443,
+            "rules": [],
+            "fallbackTarget": "",
+            "fallbackProxy": false,
+            "status": "stopped",
+            "lastError": "",
+            "synced": false,
+            "updatedTime": 0,
+            "inbounds": load_mux_inbounds(&conn, node_id, 443),
+        })),
+    }
+}
+
+pub async fn port_mux_list(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let Ok(mut stmt) = conn
+        .prepare("SELECT node_id, enabled, listen, port, rules, fallback_target, fallback_proxy, status, last_error, config_hash, applied_hash, updated_time FROM node_port_mux")
+    else {
+        return err_code(-2, "数据库错误");
+    };
+    let rows: Vec<PortMuxListRow> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+            ))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    let list: Vec<Value> = rows
+        .into_iter()
+        .map(|(nid, en, listen, port, rules, fb_t, fb_p, status, last_err, cfg_hash, app_hash, updated_time)| {
+            let inbounds = load_mux_inbounds(&conn, nid, port);
+            json!({
+                "nodeId": nid,
+                "enabled": en != 0,
+                "listen": listen,
+                "port": port,
+                "rules": serde_json::from_str::<Value>(&rules).unwrap_or_else(|_| json!([])),
+                "fallbackTarget": fb_t,
+                "fallbackProxy": fb_p != 0,
+                "status": status,
+                "lastError": last_err,
+                "synced": !cfg_hash.is_empty() && cfg_hash == app_hash,
+                "updatedTime": updated_time,
+                "inbounds": inbounds,
+            })
+        })
+        .collect();
+    ok(json!(list))
+}
+
+pub async fn port_mux_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId"], 0);
+    if node_id <= 0 {
+        return err_msg("服务器ID不能为空");
+    }
+    let enabled = if bool_field(&req, &["enabled"], false) { 1 } else { 0 };
+    let listen = {
+        let l = str_field(&req, &["listen"]);
+        if l.is_empty() { "::".into() } else { l }
+    };
+    let port = i64_field(&req, &["port"], 443);
+    if !(1..=65535).contains(&port) {
+        return err_msg("端口需在 1-65535 之间");
+    }
+    let rules = req.get("rules").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+    let fb_target = str_field(&req, &["fallbackTarget"]);
+    let fb_proxy = if bool_field(&req, &["fallbackProxy"], false) { 1 } else { 0 };
+    let now = Utc::now().timestamp_millis();
+
+    {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let _ = conn.execute(
+            "INSERT INTO node_port_mux (node_id, enabled, listen, port, rules, fallback_target, fallback_proxy, created_time, updated_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(node_id) DO UPDATE SET enabled = excluded.enabled, listen = excluded.listen, port = excluded.port, rules = excluded.rules, fallback_target = excluded.fallback_target, fallback_proxy = excluded.fallback_proxy, updated_time = excluded.updated_time",
+            params![node_id, enabled, listen, port, rules, fb_target, fb_proxy, now],
+        );
+    }
+
+    if state.ws.is_node_online(node_id).await {
+        let _ = sync_node_port_mux(&state, node_id).await;
+    }
+    port_mux_get(State(state), Json(json!({ "nodeId": node_id }))).await
+}

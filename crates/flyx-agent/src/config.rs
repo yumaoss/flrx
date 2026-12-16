@@ -1,0 +1,423 @@
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const AGENT_VERSION: &str = "4.0.0-rust";
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/flyx-agent/config.json";
+pub const DEFAULT_DATA_DIR: &str = "/var/lib/flyx-agent";
+
+#[derive(Debug, Parser)]
+#[command(name = "flyx-agent", version = AGENT_VERSION, about = "FLYX Rust Agent (kernel-mode nftables)")]
+pub struct Cli {
+    /// Panel address (host:port or URL)
+    #[arg(short = 'a', long = "addr", env = "FLYX_PANEL_ADDR")]
+    pub addr: Option<String>,
+
+    /// Node secret token
+    #[arg(short = 's', long = "secret", env = "FLYX_SECRET")]
+    pub secret: Option<String>,
+
+    /// WebSocket scheme: ws or wss
+    #[arg(long = "scheme", env = "FLYX_SCHEME")]
+    pub scheme: Option<String>,
+
+    /// Config JSON file path
+    #[arg(short = 'c', long = "config", default_value = DEFAULT_CONFIG_PATH)]
+    pub config: PathBuf,
+
+    /// Persistent agent state & kernel data directory
+    #[arg(short = 'd', long = "data-dir", env = "FLYX_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Allow plaintext ws:// connection to non-loopback panel hosts
+    #[arg(long = "allow-insecure-ws", env = "FLYX_ALLOW_INSECURE_WS", default_value_t = false)]
+    pub allow_insecure_ws: bool,
+
+    /// Local policy: allow forwards/probes to RFC1918/ULA private targets
+    /// when the panel also requests it (M5). Metadata/loopback/link-local
+    /// targets are always rejected regardless of this setting.
+    #[arg(long = "allow-private-targets", env = "FLYX_ALLOW_PRIVATE_TARGETS", default_value_t = false)]
+    pub allow_private_targets: bool,
+}
+
+/// Agent-local private-target policy (M5), set once from config at
+/// startup. Read by probe/nft_forward so a panel request field alone
+/// can never authorize reaching the node's LAN.
+static ALLOW_PRIVATE_TARGETS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn allow_private_targets() -> bool {
+    ALLOW_PRIVATE_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileConfig {
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub http: i32,
+    #[serde(default)]
+    pub tls: i32,
+    #[serde(default)]
+    pub socks: i32,
+    #[serde(default)]
+    pub scheme: String,
+    #[serde(default)]
+    pub data_dir: String,
+    #[serde(default)]
+    pub allow_insecure_ws: bool,
+    #[serde(default)]
+    pub allow_private_targets: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub addr: String,
+    pub secret: String,
+    pub scheme: String,
+    pub config_path: PathBuf,
+    pub data_dir: PathBuf,
+    pub allow_insecure_ws: bool,
+    pub allow_private_targets: bool,
+}
+
+impl AgentConfig {
+    pub fn load(cli: Cli) -> anyhow::Result<Self> {
+        let mut file_cfg = FileConfig::default();
+        if cli.config.exists() {
+            if let Ok(raw) = std::fs::read_to_string(&cli.config) {
+                if let Ok(parsed) = serde_json::from_str::<FileConfig>(&raw) {
+                    file_cfg = parsed;
+                }
+            }
+        }
+
+        let raw_addr = cli
+            .addr
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(file_cfg.addr);
+        let secret = cli
+            .secret
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(file_cfg.secret);
+
+        let (parsed_scheme, normalized_addr) = parse_panel_addr(&raw_addr);
+        let scheme = cli
+            .scheme
+            .filter(|s| !s.trim().is_empty())
+            .or(parsed_scheme)
+            .or_else(|| (!file_cfg.scheme.trim().is_empty()).then_some(file_cfg.scheme))
+            .unwrap_or_else(|| "wss".to_string());
+
+        if normalized_addr.is_empty() {
+            anyhow::bail!("missing panel address (--addr or config.json)");
+        }
+        if secret.is_empty() {
+            anyhow::bail!("missing node secret (--secret or config.json)");
+        }
+        // M24: the WS session keys are derived from the secret with a fast
+        // KDF, so a weak secret is offline-crackable from a captured
+        // key_id/MAC. Refuse to start with one. Panel-generated secrets
+        // are 128-bit hex (32 chars) and pass.
+        validate_node_secret(&secret).map_err(|reason| {
+            anyhow::anyhow!(
+                "node secret 强度不足: {reason}。请在面板重新生成节点 secret（128-bit）后更新 agent 配置"
+            )
+        })?;
+
+        let data_dir = cli
+            .data_dir
+            .or_else(|| {
+                (!file_cfg.data_dir.trim().is_empty()).then(|| PathBuf::from(&file_cfg.data_dir))
+            })
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+
+        std::fs::create_dir_all(&data_dir)?;
+
+        let cfg = Self {
+            addr: normalized_addr,
+            secret,
+            scheme,
+            config_path: cli.config,
+            data_dir,
+            allow_insecure_ws: cli.allow_insecure_ws || file_cfg.allow_insecure_ws,
+            allow_private_targets: cli.allow_private_targets || file_cfg.allow_private_targets,
+        };
+        ALLOW_PRIVATE_TARGETS.store(
+            cfg.allow_private_targets,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if cfg.allow_private_targets {
+            tracing::warn!(
+                "本地策略 allow_private_targets 已开启：面板请求可转发/探测 RFC1918/ULA 私网目标（元数据/loopback/link-local 仍永远拒绝）"
+            );
+        }
+        let url = cfg.ws_url()?;
+        validate_ws_url(&url, cfg.allow_insecure_ws).map_err(|_| {
+            anyhow::anyhow!(
+                "拒绝向非本地面板 ({}) 使用明文 ws:// 连接；请改用 wss://，或显式传入 --allow-insecure-ws / FLYX_ALLOW_INSECURE_WS=1",
+                cfg.addr
+            )
+        })?;
+        Ok(cfg)
+    }
+
+    pub fn ws_url(&self) -> anyhow::Result<String> {
+        let scheme = match self.scheme.trim().to_ascii_lowercase().as_str() {
+            "https" | "wss" => "wss",
+            "http" | "ws" => "ws",
+            other => anyhow::bail!("不支持的协议 scheme '{other}'，仅支持 wss 或 ws"),
+        };
+        Ok(format!("{}://{}/system-info?type=1", scheme, self.addr))
+    }
+
+    pub fn http_base_url(&self) -> anyhow::Result<String> {
+        let scheme = match self.scheme.trim().to_ascii_lowercase().as_str() {
+            "https" | "wss" => "https",
+            "http" | "ws" => "http",
+            other => anyhow::bail!("不支持的协议 scheme '{other}'，仅支持 https 或 http"),
+        };
+        Ok(format!("{scheme}://{}", self.addr))
+    }
+
+    pub fn save_if_writable(&self) {
+        let fc = FileConfig {
+            addr: self.addr.clone(),
+            secret: self.secret.clone(),
+            scheme: self.scheme.clone(),
+            data_dir: self.data_dir.to_string_lossy().to_string(),
+            allow_insecure_ws: self.allow_insecure_ws,
+            allow_private_targets: self.allow_private_targets,
+            ..Default::default()
+        };
+        if let Some(parent) = self.config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&fc) {
+            let _ = write_file_atomic(&self.config_path, json.as_bytes());
+        }
+    }
+}
+
+/// M24: node secret strength gate.
+///
+/// Rules (panel-generated 128-bit hex secrets pass):
+/// - at least 32 characters;
+/// - at least 8 distinct characters (kills `aaaa...`, `ababab...`);
+/// - not all digits (human-chosen numeric strings);
+/// - not a short pattern repeated to length (period <= 16 repeated >= 2x).
+pub fn validate_node_secret(secret: &str) -> Result<(), &'static str> {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() < 32 {
+        return Err("长度至少 32 个字符（面板生成的 secret 为 32 位十六进制）");
+    }
+    let distinct: std::collections::HashSet<char> = chars.iter().copied().collect();
+    if distinct.len() < 8 {
+        return Err("不同字符少于 8 个，熵不足");
+    }
+    if chars.iter().all(|c| c.is_ascii_digit()) {
+        return Err("不能为纯数字");
+    }
+    for period in 1..=16usize {
+        if chars.len() >= period * 2
+            && chars.iter().enumerate().all(|(i, c)| *c == chars[i % period])
+        {
+            return Err("不能为短字符串重复拼接");
+        }
+    }
+    Ok(())
+}
+
+/// M24: plaintext ws:// is only allowed to loopback panel hosts, or when
+/// the operator explicitly opted in (`--allow-insecure-ws` /
+/// `FLYX_ALLOW_INSECURE_WS=1` / config `allow_insecure_ws`). A captured
+/// plaintext handshake can be relayed to impersonate the node, and the
+/// challenge fetch itself leaks over http.
+pub fn validate_ws_url(url: &str, allow_insecure_ws: bool) -> Result<(), &'static str> {
+    if url.starts_with("wss://") {
+        return Ok(());
+    }
+    if !url.starts_with("ws://") {
+        return Err("不支持的 WebSocket scheme，仅支持 wss:// 或 ws://");
+    }
+    if allow_insecure_ws {
+        return Ok(());
+    }
+    let is_loopback = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string())
+        })
+        .map(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if is_loopback {
+        Ok(())
+    } else {
+        Err("明文 ws:// 仅允许连接本地面板")
+    }
+}
+
+pub fn parse_panel_addr(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        return (Some("wss".to_string()), rest.trim_end_matches('/').to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        return (Some("ws".to_string()), rest.trim_end_matches('/').to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("wss://") {
+        return (Some("wss".to_string()), rest.trim_end_matches('/').to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("ws://") {
+        return (Some("ws".to_string()), rest.trim_end_matches('/').to_string());
+    }
+    (None, trimmed.to_string())
+}
+
+pub fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let suffix: u64 = rand::random();
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.{suffix:016x}.tmp",
+        std::process::id()
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(content)?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{validate_node_secret, validate_ws_url, write_file_atomic, AgentConfig, Cli};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn write_file_atomic_sets_0600_permissions() {
+        let dir = std::env::temp_dir().join(format!("flyx-agent-perm-test-{}", std::process::id()));
+        let path = dir.join("config.json");
+        write_file_atomic(&path, b"{\"secret\":\"test\"}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_loopback_plaintext_ws_fails_fast_on_load() {
+        let dir = std::env::temp_dir().join(format!("flyx-agent-cfg-test-{}", std::process::id()));
+        let missing_cfg = dir.join("missing.json");
+
+        let err_cli = Cli {
+            addr: Some("203.0.113.10:6365".into()),
+            secret: Some("9f2ac41bd807e653a1c94f07d25b8e6a".into()),
+            scheme: Some("ws".into()),
+            config: missing_cfg.clone(),
+            data_dir: Some(dir.clone()),
+            allow_insecure_ws: false,
+            allow_private_targets: false,
+        };
+        assert!(AgentConfig::load(err_cli).is_err());
+
+        let loopback_cli = Cli {
+            addr: Some("127.0.0.1:6365".into()),
+            secret: Some("9f2ac41bd807e653a1c94f07d25b8e6a".into()),
+            scheme: Some("ws".into()),
+            config: missing_cfg.clone(),
+            data_dir: Some(dir.clone()),
+            allow_insecure_ws: false,
+            allow_private_targets: false,
+        };
+        assert!(AgentConfig::load(loopback_cli).is_ok());
+
+        let allowed_cli = Cli {
+            addr: Some("203.0.113.10:6365".into()),
+            secret: Some("9f2ac41bd807e653a1c94f07d25b8e6a".into()),
+            scheme: Some("ws".into()),
+            config: missing_cfg,
+            data_dir: Some(dir.clone()),
+            allow_insecure_ws: true,
+            allow_private_targets: false,
+        };
+        assert!(AgentConfig::load(allowed_cli).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_secret_strength_rules() {
+        // Panel-generated 128-bit hex passes.
+        assert!(validate_node_secret("9f2ac41bd807e653a1c94f07d25b8e6a").is_ok());
+        // Too short.
+        assert!(validate_node_secret("sec123").is_err());
+        assert!(validate_node_secret("0123456789abcdef0123456789abcde").is_err());
+        // All same / low distinct.
+        assert!(validate_node_secret(&"a".repeat(64)).is_err());
+        assert!(validate_node_secret(&"ab".repeat(32)).is_err());
+        // All digits, even long.
+        assert!(validate_node_secret("12345678901234567890123456789012").is_err());
+        // Short pattern repeated (distinct >= 8 but periodic).
+        assert!(validate_node_secret(&"a1b2c3d4e5f6g7h8".repeat(4)).is_err());
+        // Long passphrase with enough distinct chars passes.
+        assert!(validate_node_secret("correct horse battery staple 2026!").is_ok());
+    }
+
+    #[test]
+    fn weak_secret_fails_fast_on_load() {
+        let dir = std::env::temp_dir().join(format!("flyx-agent-weak-secret-{}", std::process::id()));
+        let cli = Cli {
+            addr: Some("127.0.0.1:6365".into()),
+            secret: Some("weaksecret".into()),
+            scheme: Some("wss".into()),
+            config: dir.join("missing.json"),
+            data_dir: Some(dir.clone()),
+            allow_insecure_ws: false,
+            allow_private_targets: false,
+        };
+        assert!(AgentConfig::load(cli).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws_scheme_rules() {
+        assert!(validate_ws_url("wss://203.0.113.10:6365/system-info?type=1", false).is_ok());
+        assert!(validate_ws_url("ws://127.0.0.1:6365/system-info?type=1", false).is_ok());
+        assert!(validate_ws_url("ws://[::1]:6365/system-info?type=1", false).is_ok());
+        assert!(validate_ws_url("ws://localhost:6365/system-info?type=1", false).is_ok());
+        assert!(validate_ws_url("ws://203.0.113.10:6365/system-info?type=1", false).is_err());
+        assert!(validate_ws_url("ws://panel.example.com/system-info?type=1", false).is_err());
+        assert!(validate_ws_url("ws://203.0.113.10:6365/system-info?type=1", true).is_ok());
+        assert!(validate_ws_url("http://203.0.113.10:6365/", true).is_err());
+    }
+}

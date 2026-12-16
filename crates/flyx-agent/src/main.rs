@@ -1,0 +1,83 @@
+mod config;
+mod kernel;
+mod metrics;
+mod nft_forward;
+mod probe;
+mod tune;
+mod ws_client;
+
+use clap::Parser;
+use config::{AgentConfig, Cli};
+use kernel::KernelManager;
+use nft_forward::NftForwardManager;
+use std::sync::Arc;
+use tokio::sync::watch;
+use tracing::info;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = AgentConfig::load(cli)?;
+    cfg.save_if_writable();
+
+    let nft = Arc::new(NftForwardManager::new(&cfg.data_dir));
+    nft.restore_on_startup().await;
+
+    let kernel = Arc::new(KernelManager::new(&cfg.data_dir));
+    kernel.restore_on_startup().await;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let mut agent_handle = tokio::spawn({
+        let cfg = cfg.clone();
+        let nft = nft.clone();
+        let kernel = kernel.clone();
+        async move {
+            ws_client::run_agent(cfg, nft, kernel, shutdown_rx).await;
+        }
+    });
+
+    let mut unexpected_exit = false;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            info!("received SIGINT, shutting down flyx-agent");
+        }
+        _ = wait_sigterm() => {
+            info!("received SIGTERM, shutting down flyx-agent");
+        }
+        res = &mut agent_handle => {
+            tracing::error!(?res, "flyx-agent websocket loop exited unexpectedly");
+            unexpected_exit = true;
+        }
+    }
+
+    let _ = shutdown_tx.send(true);
+    if !unexpected_exit {
+        let _ = agent_handle.await;
+    }
+    kernel.stop_all().await;
+    if unexpected_exit {
+        anyhow::bail!("flyx-agent websocket loop exited unexpectedly");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn wait_sigterm() {
+    if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        sig.recv().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_sigterm() {
+    std::future::pending::<()>().await;
+}

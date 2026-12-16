@@ -1,0 +1,918 @@
+use crate::state::{ActiveIdGuard, AppState};
+use anyhow::{anyhow, bail, Result};
+use chrono::Utc;
+use flyx_common::nft::{parse_single_target, plan_hashes, COUNTER_DIR_FROM_TARGET, COUNTER_DIR_TO_TARGET};
+use flyx_common::protocol::{
+    NftBlockRequest, NftForwardCollectResponse, NftForwardPlan, NftForwardRule,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use tokio::time::Duration;
+use tracing::warn;
+
+
+// ─── M2: counter delta sanity ────────────────────────────────────────────
+// A counter delta cannot exceed what a physical link could carry since
+// the previous sample. 10 Gbit/s per counter direction is generous for
+// the VPS-class nodes this panel manages; anything faster is fabricated
+// or corrupted and is discarded (baseline still advances so one bad
+// sample cannot wedge billing forever). First samples / generation
+// resets have no elapsed window, so they get a fixed 1 TiB ceiling
+// (~13 minutes at 10 Gbit/s of accumulated traffic).
+pub(crate) const MAX_COUNTER_BYTES_PER_SEC: i64 = 1_250_000_000; // 10 Gbit/s
+pub(crate) const MAX_FIRST_SAMPLE_DELTA: i64 = 1 << 40; // 1 TiB
+pub(crate) const MAX_TELEMETRY_SAMPLES: usize = 8192;
+
+/// Compute a billing delta from a cumulative counter.
+///
+/// `prev` is `(bytes, generation_or_epoch, collected_ms)`. Returns the
+/// delta to bill; over-cap deltas are discarded (0) with a warning, but
+/// the caller still advances the baseline to `cur`.
+pub(crate) fn capped_counter_delta(
+    cur: i64,
+    prev: Option<(i64, &str, i64)>,
+    _generation: &str,
+    now_ms: i64,
+    context: &str,
+) -> i64 {
+    if cur < 0 {
+        warn!(context, cur, "discarding negative counter sample");
+        return 0;
+    }
+    let (raw_delta, cap) = match prev {
+        None => (cur, MAX_FIRST_SAMPLE_DELTA),
+        Some((prev_bytes, _prev_gen, prev_ms)) => {
+            let elapsed_sec = ((now_ms - prev_ms).max(1000) as i64) / 1000;
+            let window_cap = elapsed_sec
+                .saturating_mul(MAX_COUNTER_BYTES_PER_SEC)
+                .max(MAX_COUNTER_BYTES_PER_SEC);
+            if cur >= prev_bytes {
+                // Monotonic cumulative total (agent settles offsets across
+                // plan generations): bill the difference even when the
+                // generation changed, otherwise every re-apply would
+                // double-bill the whole history.
+                (cur.saturating_sub(prev_bytes), window_cap)
+            } else {
+                // Rollback (counter reset / new epoch / agent restart reusing a
+                // persisted plan): treat current value as post-reset
+                // traffic, bounded by the elapsed window so flip-flopping
+                // values cannot bill faster than the link rate.
+                (cur, window_cap)
+            }
+        }
+    };
+    if raw_delta > cap {
+        warn!(
+            context,
+            raw_delta,
+            cap,
+            "discarding counter delta above physical-rate cap"
+        );
+        return 0;
+    }
+    raw_delta.max(0)
+}
+
+/// Saturating SQL increment fragment: `col = CASE WHEN col > MAX - ?n
+/// THEN MAX ELSE col + ?n END` — plain `col + ?n` raises SQLite integer
+/// overflow (and previously could wrap billing totals negative).
+pub(crate) fn sat_add_sql(col: &str, param: &str) -> String {
+    format!(
+        "{col} = CASE WHEN {col} > {} - {param} THEN {} ELSE {col} + {param} END",
+        i64::MAX / 2,
+        i64::MAX / 2
+    )
+}
+
+// Last nft plan generation dispatched per node (M2). Samples whose
+// generation base does not match are stale or fabricated and ignored.
+// In-memory only: after a panel restart the first sample's generation is
+// adopted as the baseline (the agent may still run a pre-restart plan).
+fn dispatched_generations() -> &'static StdMutex<HashMap<i64, String>> {
+    static MAP: OnceLock<StdMutex<HashMap<i64, String>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn generation_base(generation: &str) -> &str {
+    // Agent appends "-dns<ts>" when it re-resolves target domains.
+    generation.split("-dns").next().unwrap_or(generation)
+}
+
+fn record_dispatched_generation(node_id: i64, generation: &str) {
+    if let Ok(mut map) = dispatched_generations().lock() {
+        map.insert(node_id, generation_base(generation).to_string());
+    }
+}
+
+/// Ok(true) = sample generation matches (or was adopted); Ok(false) =
+/// mismatch, ignore the sample without advancing its baseline.
+fn generation_accepted(node_id: i64, generation: &str) -> bool {
+    if generation.is_empty() || generation.len() > 64 {
+        return false;
+    }
+    let base = generation_base(generation);
+    let Ok(mut map) = dispatched_generations().lock() else {
+        return false;
+    };
+    match map.get(&node_id) {
+        Some(expected) => expected == base,
+        None => {
+            map.insert(node_id, base.to_string());
+            true
+        }
+    }
+}
+
+pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForwardPlan> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, fp.port, COALESCE(fp.in_ip, ''),
+                CASE WHEN COALESCE(fp.target_addr, '') != '' THEN fp.target_addr ELSE f.remote_addr END,
+                f.status, COALESCE(fp.target_addr, ''), COALESCE(u.role_id, 1)
+         FROM forward f
+         JOIN forward_port fp ON fp.forward_id = f.id
+         JOIN tunnel t ON t.id = f.tunnel_id
+         LEFT JOIN \"user\" u ON u.id = f.user_id
+         WHERE fp.node_id = ?1 AND t.status = 1 AND t.type IN (1, 2)
+         ORDER BY fp.port ASC, f.id ASC",
+    )?;
+
+    let rows = stmt.query_map(params![node_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i32>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, i32>(6)?,
+        ))
+    })?;
+
+    let mut rules = Vec::new();
+    for row in rows {
+        let (forward_id, port, in_ip, remote_addr, status, raw_target_addr, role_id) = row?;
+        if port <= 0 || port > 65535 {
+            continue;
+        }
+        let Ok((target_host, target_port)) = parse_single_target(&remote_addr) else {
+            continue;
+        };
+        rules.push(NftForwardRule {
+            forward_id,
+            in_port: port as u16,
+            bind_ip: in_ip.trim().to_string(),
+            target_host,
+            target_port,
+            protocols: vec!["tcp".to_string(), "udp".to_string()],
+            paused: status != 1,
+            allow_private_target: role_id == 0 || !raw_target_addr.trim().is_empty(),
+        });
+    }
+
+    Ok(NftForwardPlan {
+        generation: format!("g{}", Utc::now().timestamp_millis()),
+        node_id,
+        rules,
+    })
+}
+
+pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()> {
+    let lock = state.node_nft_lock(node_id).await;
+    let _lock = lock.lock().await;
+    let plan = {
+        let conn = state.db.get()?;
+        build_node_nft_plan(&conn, node_id)?
+    };
+    let hashes = plan_hashes(&plan);
+    let payload = serde_json::to_value(&plan)?;
+    // M2: bind future counter samples to this generation.
+    record_dispatched_generation(node_id, &plan.generation);
+
+    let resp = state
+        .ws
+        .send_command(node_id, "NftForwardApply", payload, Duration::from_secs(20))
+        .await;
+
+    let now = Utc::now().timestamp_millis();
+    let mut conn = state.db.get()?;
+
+    match resp {
+        Ok(r) if r.success => {
+            // M3: binding writes are one transaction; a DB failure is
+            // reported instead of leaving panel state half-applied while
+            // claiming success. Retrying sync is idempotent.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("UPDATE node SET nft_error = '' WHERE id = ?1", params![node_id])?;
+            let mut active_ids = HashSet::new();
+            for rule in &plan.rules {
+                active_ids.insert(rule.forward_id);
+                let hash = hashes.get(&rule.forward_id).cloned().unwrap_or_default();
+                let target_addr = format!("{}:{}", rule.target_host, rule.target_port);
+                tx.execute(
+                    "INSERT INTO nft_rule_binding (forward_id, node_id, in_port, protocols, target_addr, bind_ip, rule_hash, status, last_error, applied_time, created_time, updated_time)
+                     VALUES (?1, ?2, ?3, 'tcp,udp', ?4, ?5, ?6, 'applied', '', ?7, ?7, ?7)
+                     ON CONFLICT(forward_id, node_id) DO UPDATE SET
+                        in_port = excluded.in_port,
+                        target_addr = excluded.target_addr,
+                        bind_ip = excluded.bind_ip,
+                        rule_hash = excluded.rule_hash,
+                        status = 'applied',
+                        last_error = '',
+                        applied_time = excluded.applied_time,
+                        updated_time = excluded.updated_time",
+                    params![
+                        rule.forward_id,
+                        node_id,
+                        rule.in_port as i64,
+                        target_addr,
+                        rule.bind_ip,
+                        hash,
+                        now
+                    ],
+                )?;
+            }
+            // Remove stale bindings for this node
+            let existing: Vec<i64> = {
+                let mut stmt =
+                    tx.prepare("SELECT forward_id FROM nft_rule_binding WHERE node_id = ?1")?;
+                let rows = stmt.query_map(params![node_id], |r| r.get(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for fid in existing {
+                if !active_ids.contains(&fid) {
+                    tx.execute(
+                        "DELETE FROM nft_rule_binding WHERE node_id = ?1 AND forward_id = ?2",
+                        params![node_id, fid],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        }
+        Ok(r) => {
+            let err_msg = if r.message.is_empty() {
+                "Agent 下发 nftables 规则失败".to_string()
+            } else {
+                r.message
+            };
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+                params![err_msg, node_id],
+            )?;
+            tx.execute(
+                "UPDATE nft_rule_binding SET status = 'error', last_error = ?1, updated_time = ?2 WHERE node_id = ?3",
+                params![err_msg, now, node_id],
+            )?;
+            tx.commit()?;
+            Err(anyhow!("{err_msg}"))
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            if let Err(db_err) = conn.execute(
+                "UPDATE nft_rule_binding SET status = 'error', last_error = ?1, updated_time = ?2 WHERE node_id = ?3",
+                params![err_msg, now, node_id],
+            ) {
+                warn!(node_id, %db_err, "failed to record nft sync error state");
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Block/unblock a single port on a node.
+///
+/// H3: this must serialize with `sync_node_nft_forwards` on the same
+/// per-node lock. Otherwise a block issued while a full apply is in flight
+/// can be flushed away by that apply (which rebuilds the quota table from
+/// a snapshot taken before the block), leaving the port open with no
+/// record that it should be blocked.
+///
+/// Lock-ordering: no caller holds the node lock while calling this
+/// (`node_nft_lock` is only taken inside this module), and neither
+/// `sync_node_nft_forwards` nor `enforce_user_forward_quota` calls this
+/// while holding it, so acquiring it here cannot deadlock. Only one node
+/// lock is ever held at a time.
+pub async fn set_forward_port_blocked(
+    state: &AppState,
+    node_id: i64,
+    port: u16,
+    blocked: bool,
+) -> Result<()> {
+    let lock = state.node_nft_lock(node_id).await;
+    let _lock = lock.lock().await;
+    set_forward_port_blocked_locked(state, node_id, port, blocked).await
+}
+
+/// Inner version for callers that already hold the node nft lock.
+async fn set_forward_port_blocked_locked(
+    state: &AppState,
+    node_id: i64,
+    port: u16,
+    blocked: bool,
+) -> Result<()> {
+    let payload = serde_json::to_value(NftBlockRequest { port, blocked })?;
+    let resp = state
+        .ws
+        .send_command(
+            node_id,
+            "NftForwardSetBlocked",
+            payload,
+            Duration::from_secs(10),
+        )
+        .await?;
+    if !resp.success {
+        bail!("{}", resp.message);
+    }
+    Ok(())
+}
+
+pub async fn test_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
+    let resp = state
+        .ws
+        .send_command(
+            node_id,
+            "NftForwardTest",
+            serde_json::json!({}),
+            Duration::from_secs(10),
+        )
+        .await?;
+    if let Ok(conn) = state.db.get() {
+        let err_val = if resp.success { "" } else { resp.message.as_str() };
+        let _ = conn.execute(
+            "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+            params![err_val, node_id],
+        );
+    }
+    if !resp.success {
+        bail!("{}", resp.message);
+    }
+    Ok(())
+}
+
+pub async fn clear_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
+    // H3: same per-node lock as sync/block so a clear cannot interleave
+    // with an in-flight apply or block (see set_forward_port_blocked).
+    let lock = state.node_nft_lock(node_id).await;
+    let _lock = lock.lock().await;
+    let resp = state
+        .ws
+        .send_command(
+            node_id,
+            "NftForwardClear",
+            serde_json::json!({}),
+            Duration::from_secs(15),
+        )
+        .await?;
+    if !resp.success {
+        bail!("{}", resp.message);
+    }
+    if let Ok(mut conn) = state.db.get() {
+        let cleared = (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM nft_rule_binding WHERE node_id = ?1", params![node_id])?;
+            tx.execute("DELETE FROM nft_counter_state WHERE node_id = ?1", params![node_id])?;
+            tx.commit()
+        })();
+        if let Err(err) = cleared {
+            warn!(node_id, %err, "failed to clear nft bindings after agent clear");
+        }
+    }
+    Ok(())
+}
+
+pub fn ingest_nft_counters(state: &AppState, node_id: i64, resp: &NftForwardCollectResponse) {
+    let Ok(mut conn) = state.db.get() else {
+        return;
+    };
+    let now = Utc::now().timestamp_millis();
+
+    if !resp.available {
+        // Error string is agent-controlled: cap what lands in the DB (M15).
+        let err: String = resp.error.chars().take(512).collect();
+        if let Err(e) = conn.execute(
+            "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+            params![err, node_id],
+        ) {
+            warn!(node_id, %e, "failed to record nft unavailable state");
+        }
+        return;
+    }
+    if resp.samples.len() > MAX_TELEMETRY_SAMPLES {
+        warn!(
+            node_id,
+            samples = resp.samples.len(),
+            "dropping oversized nft counter telemetry"
+        );
+        return;
+    }
+    if let Err(e) = conn.execute("UPDATE node SET nft_error = '' WHERE id = ?1", params![node_id]) {
+        warn!(node_id, %e, "failed to clear nft error state");
+    }
+    if resp.samples.is_empty() {
+        return;
+    }
+
+    // M2: validate + dedupe by (forward, protocol, direction), keeping the
+    // largest cumulative value. Duplicated samples previously billed
+    // multiple times and could overflow i64 into negative totals.
+    let mut deduped: HashMap<(i64, &str, &str), (i64, i64, &str)> = HashMap::new();
+    for sample in &resp.samples {
+        if sample.forward_id <= 0
+            || !matches!(sample.protocol.as_str(), "tcp" | "udp")
+            || !matches!(
+                sample.direction.as_str(),
+                COUNTER_DIR_TO_TARGET | COUNTER_DIR_FROM_TARGET
+            )
+            || sample.bytes > i64::MAX as u64
+            || sample.packets > i64::MAX as u64
+        {
+            warn!(node_id, forward_id = sample.forward_id, "dropping malformed nft counter sample");
+            continue;
+        }
+        if !generation_accepted(node_id, &sample.generation) {
+            warn!(
+                node_id,
+                forward_id = sample.forward_id,
+                generation = %sample.generation,
+                "ignoring nft counter sample with unmatched generation"
+            );
+            continue;
+        }
+        let key = (sample.forward_id, sample.protocol.as_str(), sample.direction.as_str());
+        let cur = (sample.bytes as i64, sample.packets as i64, sample.generation.as_str());
+        match deduped.get(&key) {
+            Some(existing) if existing.0 >= cur.0 => {}
+            _ => {
+                deduped.insert(key, cur);
+            }
+        }
+    }
+    if deduped.is_empty() {
+        return;
+    }
+
+    let hour_label = Utc::now().format("%Y-%m-%d %H:00").to_string();
+    // M3: the whole billing batch is one Immediate transaction. Any DB
+    // error rolls back counter baselines together with billed totals, so
+    // traffic is neither lost (baseline advanced, billing failed) nor
+    // double-counted on retry.
+    let users_to_check = match ingest_nft_counters_tx(&mut conn, node_id, &deduped, now, &hour_label)
+    {
+        Ok(users) => users,
+        Err(err) => {
+            warn!(node_id, %err, "nft counter ingest rolled back");
+            return;
+        }
+    };
+
+    // Enforce user quota & expiry asynchronously (deduped per user_id)
+    if !users_to_check.is_empty() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            for uid in users_to_check {
+                let Some(_quota_guard) =
+                    ActiveIdGuard::try_acquire(st.quota_checking_users.clone(), uid)
+                else {
+                    continue;
+                };
+                enforce_user_forward_quota(&st, uid).await;
+            }
+        });
+    }
+}
+
+fn ingest_nft_counters_tx(
+    conn: &mut Connection,
+    node_id: i64,
+    deduped: &HashMap<(i64, &str, &str), (i64, i64, &str)>,
+    now: i64,
+    hour_label: &str,
+) -> Result<HashSet<i64>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut deltas_by_forward: HashMap<i64, (i64, i64)> = HashMap::new();
+
+    for ((forward_id, protocol, direction), (cur_bytes, packets, generation)) in deduped {
+        let owned_by_node: bool = tx
+            .query_row(
+                "SELECT COUNT(*) FROM forward_port WHERE forward_id = ?1 AND node_id = ?2 AND hop_index = 0",
+                params![forward_id, node_id],
+                |r| r.get::<_, i64>(0),
+            )?
+            > 0;
+        if !owned_by_node {
+            continue;
+        }
+
+        let prev: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT bytes, rule_hash, collected_time FROM nft_counter_state WHERE node_id = ?1 AND forward_id = ?2 AND protocol = ?3 AND direction = ?4",
+                params![node_id, forward_id, protocol, direction],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let delta = capped_counter_delta(
+            *cur_bytes,
+            prev.as_ref().map(|(b, g, t)| (*b, g.as_str(), *t)),
+            generation,
+            now,
+            "nft",
+        );
+
+        tx.execute(
+            "INSERT INTO nft_counter_state (node_id, forward_id, protocol, direction, rule_hash, bytes, packets, collected_time, created_time, updated_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)
+             ON CONFLICT(node_id, forward_id, protocol, direction) DO UPDATE SET
+                rule_hash = excluded.rule_hash,
+                bytes = excluded.bytes,
+                packets = excluded.packets,
+                collected_time = excluded.collected_time,
+                updated_time = excluded.updated_time",
+            params![
+                node_id,
+                forward_id,
+                protocol,
+                direction,
+                generation,
+                cur_bytes,
+                packets,
+                now
+            ],
+        )?;
+
+        if delta > 0 {
+            let entry = deltas_by_forward.entry(*forward_id).or_insert((0, 0));
+            if *direction == COUNTER_DIR_TO_TARGET {
+                entry.0 = entry.0.saturating_add(delta);
+            } else {
+                entry.1 = entry.1.saturating_add(delta);
+            }
+        }
+    }
+
+    let mut users_to_check = HashSet::new();
+    for (forward_id, (raw_in, raw_out)) in deltas_by_forward {
+        let meta: Option<(i64, i64, f64, i32)> = tx
+            .query_row(
+                "SELECT f.user_id, f.tunnel_id, t.traffic_ratio, t.flow
+                 FROM forward f JOIN tunnel t ON t.id = f.tunnel_id
+                 WHERE f.id = ?1",
+                params![forward_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((user_id, tunnel_id, ratio, tunnel_flow)) = meta else {
+            continue;
+        };
+        // Clamp ratio so a corrupt/imported value cannot scale a capped
+        // delta back into overflow territory.
+        let ratio = if !ratio.is_finite() || ratio <= 0.0 {
+            1.0
+        } else {
+            ratio.min(100.0)
+        };
+        let scaled_in = ((raw_in as f64) * ratio).round() as i64;
+        let scaled_out = ((raw_out as f64) * ratio).round() as i64;
+        let (billed_in, billed_out) = if tunnel_flow == 1 {
+            (0, scaled_out)
+        } else {
+            (scaled_in, scaled_out)
+        };
+
+        tx.execute(
+            &format!(
+                "UPDATE forward SET {}, {}, updated_time = ?3 WHERE id = ?4",
+                sat_add_sql("in_flow", "?1"),
+                sat_add_sql("out_flow", "?2")
+            ),
+            params![scaled_in, scaled_out, now, forward_id],
+        )?;
+        tx.execute(
+            &format!(
+                "UPDATE \"user\" SET {}, {}, updated_time = ?3 WHERE id = ?4",
+                sat_add_sql("in_flow", "?1"),
+                sat_add_sql("out_flow", "?2")
+            ),
+            params![billed_in, billed_out, now, user_id],
+        )?;
+        tx.execute(
+            &format!(
+                "UPDATE user_tunnel SET {}, {} WHERE user_id = ?3 AND tunnel_id = ?4",
+                sat_add_sql("in_flow", "?1"),
+                sat_add_sql("out_flow", "?2")
+            ),
+            params![billed_in, billed_out, user_id, tunnel_id],
+        )?;
+
+        let total_delta = billed_in.saturating_add(billed_out);
+        if total_delta > 0 {
+            let existing_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM statistics_flow WHERE user_id = ?1 AND time = ?2",
+                    params![user_id, hour_label],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(sid) = existing_id {
+                tx.execute(
+                    &format!(
+                        "UPDATE statistics_flow SET {}, {} WHERE id = ?2",
+                        sat_add_sql("flow", "?1"),
+                        sat_add_sql("total_flow", "?1")
+                    ),
+                    params![total_delta, sid],
+                )?;
+            } else {
+                let user_total: i64 = tx
+                    .query_row(
+                        "SELECT in_flow + out_flow FROM \"user\" WHERE id = ?1",
+                        params![user_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(total_delta);
+                tx.execute(
+                    "INSERT INTO statistics_flow (user_id, flow, total_flow, time, created_time) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![user_id, total_delta, user_total, hour_label, now],
+                )?;
+            }
+        }
+        users_to_check.insert(user_id);
+    }
+    tx.commit()?;
+    Ok(users_to_check)
+}
+
+pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
+    let Ok(conn) = state.db.get() else {
+        return;
+    };
+    let now = Utc::now().timestamp_millis();
+    let user_row: Option<(i32, i32, i64, i64, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT role_id, status, flow, flow_mib, in_flow, out_flow, exp_time FROM \"user\" WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    let Some((role_id, status, flow_gb, flow_mib, in_flow, out_flow, exp_time)) = user_row else {
+        return;
+    };
+    if role_id == 0 {
+        return;
+    }
+
+    let limit_bytes = crate::routes::helpers::compute_flow_limit_bytes(flow_gb, flow_mib);
+    let global_blocked = (limit_bytes > 0 && (in_flow.saturating_add(out_flow)) >= limit_bytes)
+        || (exp_time > 0 && exp_time <= now)
+        || (status != 1);
+
+    // H3 reconciliation: consider every forward that *should* be blocked,
+    // including ones already status=0. Previously only status=1 rows were
+    // selected, so once enforce flipped status to 0 a failed/flushed block
+    // was never retried. The binding row tells us whether the block is
+    // already confirmed on the agent:
+    //   - 'blocked' (binding.updated_time >= forward.updated_time, same
+    //     port): a previous enforce block command succeeded -> skip
+    //   - 'block_pending': a previous block command failed -> retry
+    //   - anything else ('applied'/'error'/missing): unknown -> (re)send.
+    //     'applied' is deliberately not trusted: a sync that started
+    //     before the pause can finish (and stamp the binding) after it,
+    //     yet its plan snapshot still had the forward unpaused. A sync
+    //     overwriting 'blocked' with 'applied' therefore costs one
+    //     idempotent re-block on the next enforce round.
+    // (forward_id, node_id, port, forward_status)
+    let mut to_pause: Vec<(i64, i64, u16, i32)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT f.id, fp.node_id, fp.port, f.status, f.updated_time,
+                COALESCE(ut.status, 1), COALESCE(ut.flow, 0), COALESCE(ut.flow_mib, 0),
+                COALESCE(ut.in_flow, 0), COALESCE(ut.out_flow, 0), COALESCE(ut.exp_time, 0),
+                COALESCE(b.status, ''), COALESCE(b.updated_time, 0), COALESCE(b.in_port, 0)
+         FROM forward f
+         JOIN forward_port fp ON fp.forward_id = f.id
+         LEFT JOIN user_tunnel ut ON ut.user_id = f.user_id AND ut.tunnel_id = f.tunnel_id
+         LEFT JOIN nft_rule_binding b ON b.forward_id = f.id AND b.node_id = fp.node_id
+         WHERE f.user_id = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![user_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i32>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i32>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, i64>(12)?,
+                r.get::<_, i64>(13)?,
+            ))
+        }) {
+            for (fid, nid, port, f_status, f_updated, ut_status, ut_flow, ut_mib, ut_in, ut_out, ut_exp, b_status, b_updated, b_port)
+                in rows.flatten()
+            {
+                let ut_limit = crate::routes::helpers::compute_flow_limit_bytes(ut_flow, ut_mib);
+                let tunnel_blocked = ut_status != 1
+                    || (ut_exp > 0 && ut_exp <= now)
+                    || (ut_limit > 0 && ut_in.saturating_add(ut_out) >= ut_limit);
+                if !(global_blocked || tunnel_blocked) || port <= 0 || port > 65535 {
+                    continue;
+                }
+                // Already paused and block confirmed on the agent: skip so
+                // periodic enforce does not spam block commands.
+                let block_confirmed = f_status != 1
+                    && b_port == port
+                    && b_updated >= f_updated
+                    && b_status == "blocked";
+                if !block_confirmed {
+                    to_pause.push((fid, nid, port as u16, f_status));
+                }
+            }
+        }
+    }
+    drop(conn);
+    if to_pause.is_empty() {
+        return;
+    }
+
+    for (fid, nid, port, f_status) in to_pause {
+        if f_status == 1 {
+            // Pause in DB first so any sync that acquires the node lock
+            // after us builds a paused plan. Guard on status=1 so a
+            // concurrent resume is not silently clobbered; if it changed,
+            // the next enforce round re-evaluates.
+            match state.db.get() {
+                Ok(c) => match c.execute(
+                    "UPDATE forward SET status = 0, updated_time = ?1 WHERE id = ?2 AND status = 1",
+                    params![now, fid],
+                ) {
+                    Ok(0) => continue,
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(forward_id = fid, %err, "failed to pause forward on quota enforcement");
+                        continue;
+                    }
+                },
+                Err(err) => {
+                    warn!(forward_id = fid, %err, "db unavailable on quota enforcement");
+                    continue;
+                }
+            }
+        } else {
+            // Reconciliation retry for an already-paused forward: if it was
+            // resumed since the snapshot, leave it to the next round.
+            let still_paused = state
+                .db
+                .get()
+                .ok()
+                .and_then(|c| {
+                    c.query_row(
+                        "SELECT status FROM forward WHERE id = ?1",
+                        params![fid],
+                        |r| r.get::<_, i32>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+                .map(|s| s != 1)
+                .unwrap_or(false);
+            if !still_paused {
+                continue;
+            }
+        }
+        // set_forward_port_blocked takes the per-node lock, so this cannot
+        // be flushed by an in-flight full apply: either the apply already
+        // finished (block lands after it) or it starts later and builds
+        // its plan from status=0 (paused -> blocked in quota table).
+        match set_forward_port_blocked(state, nid, port, true).await {
+            Ok(()) => mark_block_state(state, fid, nid, port, "blocked", ""),
+            Err(err) => {
+                warn!(forward_id = fid, %err, "failed to block port on quota enforcement; will retry on next enforce");
+                // Dirty marker: next enforce round (triggered by counter
+                // ingest / quota checks) sees 'block_pending' and retries.
+                mark_block_state(state, fid, nid, port, "block_pending", &err.to_string());
+            }
+        }
+    }
+}
+
+/// Persist block confirmation / dirty state in nft_rule_binding.status.
+/// Values: 'blocked' (confirmed), 'block_pending' (failed, retry on next
+/// enforce). A later successful full sync overwrites this with 'applied';
+/// enforce then re-sends one idempotent block and re-marks 'blocked'
+/// (see enforce_user_forward_quota for why 'applied' is not trusted).
+fn mark_block_state(
+    state: &AppState,
+    forward_id: i64,
+    node_id: i64,
+    port: u16,
+    status: &str,
+    err: &str,
+) {
+    let now = Utc::now().timestamp_millis();
+    let Ok(conn) = state.db.get() else {
+        warn!(forward_id, "db unavailable marking block state {status}");
+        return;
+    };
+    if let Err(e) = conn.execute(
+        "INSERT INTO nft_rule_binding (forward_id, node_id, in_port, protocols, target_addr, bind_ip, rule_hash, status, last_error, applied_time, created_time, updated_time)
+         VALUES (?1, ?2, ?3, 'tcp,udp', '', '', '', ?4, ?5, 0, ?6, ?6)
+         ON CONFLICT(forward_id, node_id) DO UPDATE SET
+            in_port = excluded.in_port,
+            status = excluded.status,
+            last_error = excluded.last_error,
+            updated_time = excluded.updated_time",
+        params![forward_id, node_id, port as i64, status, err, now],
+    ) {
+        warn!(forward_id, %e, "failed to mark block state {status}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_normal_and_rollback() {
+        // 10s window, 5 GB moved: under the 10 Gbit/s cap.
+        assert_eq!(
+            capped_counter_delta(6_000_000_000, Some((1_000_000_000, "g1", 0)), "g1", 10_000, "t"),
+            5_000_000_000
+        );
+        // Rollback within a generation bills the post-reset value, capped.
+        assert_eq!(
+            capped_counter_delta(500, Some((1_000_000, "g1", 0)), "g1", 10_000, "t"),
+            500
+        );
+    }
+
+    #[test]
+    fn delta_over_cap_discarded() {
+        // 9e18-style fabricated sample: discarded, not wrapped negative.
+        assert_eq!(
+            capped_counter_delta(i64::MAX, Some((0, "g1", 0)), "g1", 10_000, "t"),
+            0
+        );
+        // First sample above 1 TiB discarded.
+        assert_eq!(
+            capped_counter_delta(MAX_FIRST_SAMPLE_DELTA + 1, None, "g1", 0, "t"),
+            0
+        );
+        assert_eq!(
+            capped_counter_delta(MAX_FIRST_SAMPLE_DELTA, None, "g1", 0, "t"),
+            MAX_FIRST_SAMPLE_DELTA
+        );
+        // Negative never bills.
+        assert_eq!(capped_counter_delta(-5, None, "g1", 0, "t"), 0);
+    }
+
+    #[test]
+    fn delta_epoch_flip_bounded_by_window() {
+        // Monotonic totals bill only the difference across generations
+        // (agent settles offsets), so epoch flipping cannot re-bill the
+        // whole history; a rollback is bounded by the elapsed window:
+        // 10s at 10 Gbit/s = 12.5 GB.
+        let cap = 10 * MAX_COUNTER_BYTES_PER_SEC;
+        assert_eq!(
+            capped_counter_delta(cap + 1, Some((cap, "epoch-a", 0)), "epoch-b", 10_000, "t"),
+            1
+        );
+        assert_eq!(
+            capped_counter_delta(cap, Some((cap + 1, "epoch-a", 0)), "epoch-b", 10_000, "t"),
+            cap
+        );
+        assert_eq!(
+            capped_counter_delta(cap + 1, Some((cap + 2, "epoch-a", 0)), "epoch-b", 10_000, "t"),
+            0
+        );
+    }
+
+    #[test]
+    fn generation_binding_and_dns_suffix() {
+        record_dispatched_generation(990_001, "g123");
+        assert!(generation_accepted(990_001, "g123"));
+        assert!(generation_accepted(990_001, "g123-dns456"));
+        assert!(!generation_accepted(990_001, "g999"));
+        assert!(!generation_accepted(990_001, ""));
+        // Unknown node adopts its first generation (panel restart).
+        assert!(generation_accepted(990_002, "g777"));
+        assert!(!generation_accepted(990_002, "g778"));
+    }
+
+    #[test]
+    fn sat_add_sql_shape() {
+        let sql = sat_add_sql("in_flow", "?1");
+        assert!(sql.contains("CASE WHEN in_flow >"));
+        assert!(sql.contains("ELSE in_flow + ?1 END"));
+    }
+}

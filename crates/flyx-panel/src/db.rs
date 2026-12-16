@@ -1,0 +1,968 @@
+use anyhow::Result;
+use chrono::Utc;
+use flyx_common::crypto::hash_password;
+use r2d2::Pool;
+use r2d2_sqlite::SqliteConnectionManager;
+use rand::distributions::Alphanumeric;
+use rand::Rng;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+enum AdminSeed {
+    File { db_dir: PathBuf },
+    MemoryTest,
+}
+
+pub type DbPool = Pool<SqliteConnectionManager>;
+pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
+
+#[derive(Debug)]
+struct SqliteCustomizer;
+
+impl r2d2::CustomizeConnection<Connection, rusqlite::Error> for SqliteCustomizer {
+    fn on_acquire(&self, conn: &mut Connection) -> Result<(), rusqlite::Error> {
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        Ok(())
+    }
+}
+
+pub fn init_pool(db_path: &Path, configured_jwt_secret: &str) -> Result<(DbPool, String)> {
+    let db_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if !db_dir.as_os_str().is_empty() && db_dir != Path::new(".") {
+        std::fs::create_dir_all(&db_dir)?;
+    }
+    let manager = SqliteConnectionManager::file(db_path);
+    let pool = Pool::builder()
+        .max_size(16)
+        .connection_customizer(Box::new(SqliteCustomizer))
+        .build(manager)?;
+
+    let conn = pool.get()?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    migrate_schema(&conn)?;
+    let jwt_secret = seed_defaults(&conn, configured_jwt_secret, AdminSeed::File { db_dir })?;
+    Ok((pool, jwt_secret))
+}
+
+pub fn init_memory_pool(configured_jwt_secret: &str) -> Result<(DbPool, String)> {
+    let manager = SqliteConnectionManager::memory();
+    let pool = Pool::builder()
+        .max_size(1)
+        .connection_customizer(Box::new(SqliteCustomizer))
+        .build(manager)?;
+    let conn = pool.get()?;
+    migrate_schema(&conn)?;
+    let jwt_secret = seed_defaults(&conn, configured_jwt_secret, AdminSeed::MemoryTest)?;
+    Ok((pool, jwt_secret))
+}
+
+fn migrate_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS "user" (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user TEXT NOT NULL UNIQUE,
+    pwd TEXT NOT NULL,
+    role_id INTEGER NOT NULL DEFAULT 1,
+    exp_time INTEGER NOT NULL DEFAULT 0,
+    flow INTEGER NOT NULL DEFAULT 0,
+    flow_mib INTEGER NOT NULL DEFAULT 0,
+    in_flow INTEGER NOT NULL DEFAULT 0,
+    out_flow INTEGER NOT NULL DEFAULT 0,
+    flow_reset_time INTEGER NOT NULL DEFAULT 0,
+    flow_reset_at INTEGER NOT NULL DEFAULT 0,
+    num INTEGER NOT NULL DEFAULT 0,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER,
+    status INTEGER NOT NULL DEFAULT 1,
+    password_changed_at INTEGER NOT NULL DEFAULT 0,
+    token_version INTEGER NOT NULL DEFAULT 0,
+    max_conn INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS node (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    remark TEXT,
+    expiry_time INTEGER,
+    renewal_cycle TEXT,
+    secret TEXT NOT NULL UNIQUE,
+    server_ip TEXT NOT NULL,
+    server_ip_v4 TEXT,
+    server_ip_v6 TEXT,
+    extra_ips TEXT,
+    port TEXT NOT NULL DEFAULT '1000-65535',
+    interface_name TEXT,
+    version TEXT,
+    http INTEGER NOT NULL DEFAULT 0,
+    tls INTEGER NOT NULL DEFAULT 0,
+    socks INTEGER NOT NULL DEFAULT 0,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER,
+    status INTEGER NOT NULL DEFAULT 0,
+    tcp_listen_addr TEXT NOT NULL DEFAULT '[::]',
+    udp_listen_addr TEXT NOT NULL DEFAULT '[::]',
+    inx INTEGER NOT NULL DEFAULT 0,
+    is_remote INTEGER NOT NULL DEFAULT 0,
+    forward_mode TEXT NOT NULL DEFAULT 'agent',
+    remote_url TEXT,
+    remote_token TEXT,
+    remote_config TEXT,
+    expiry_reminder_dismissed INTEGER NOT NULL DEFAULT 0,
+    latency_targets TEXT NOT NULL DEFAULT '',
+    notify_events TEXT NOT NULL DEFAULT '',
+    nft_error TEXT NOT NULL DEFAULT '',
+    host_os TEXT NOT NULL DEFAULT '',
+    host_kernel TEXT NOT NULL DEFAULT '',
+    host_arch TEXT NOT NULL DEFAULT '',
+    host_cpu_name TEXT NOT NULL DEFAULT '',
+    host_virtualization TEXT NOT NULL DEFAULT '',
+    region TEXT NOT NULL DEFAULT '',
+    region_detected TEXT NOT NULL DEFAULT '',
+    region_detected_from TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT '',
+    public_note TEXT NOT NULL DEFAULT '',
+    status_visible INTEGER NOT NULL DEFAULT 1,
+    price REAL NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'CNY',
+    traffic_quota_gb INTEGER NOT NULL DEFAULT 0,
+    traffic_calc TEXT NOT NULL DEFAULT '',
+    traffic_reset_day INTEGER NOT NULL DEFAULT 0,
+    traffic_adjust_up INTEGER NOT NULL DEFAULT 0,
+    traffic_adjust_down INTEGER NOT NULL DEFAULT 0,
+    traffic_adjust_period INTEGER NOT NULL DEFAULT 0,
+    key_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS tunnel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    traffic_ratio REAL NOT NULL DEFAULT 1.0,
+    type INTEGER NOT NULL DEFAULT 1,
+    protocol TEXT NOT NULL DEFAULT 'nft',
+    flow INTEGER NOT NULL DEFAULT 1,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL,
+    status INTEGER NOT NULL DEFAULT 1,
+    in_ip TEXT,
+    inx INTEGER NOT NULL DEFAULT 0,
+    ip_preference TEXT NOT NULL DEFAULT '',
+    probe_target_host TEXT NOT NULL DEFAULT '',
+    probe_target_port INTEGER NOT NULL DEFAULT 0,
+    engine TEXT NOT NULL DEFAULT 'nft'
+);
+
+CREATE TABLE IF NOT EXISTS chain_tunnel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tunnel_id INTEGER NOT NULL,
+    chain_type TEXT NOT NULL,
+    node_id INTEGER NOT NULL,
+    port INTEGER,
+    strategy TEXT,
+    inx INTEGER,
+    protocol TEXT,
+    connect_ip TEXT
+);
+
+CREATE TABLE IF NOT EXISTS forward (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    user_name TEXT NOT NULL,
+    name TEXT NOT NULL,
+    tunnel_id INTEGER NOT NULL,
+    remote_addr TEXT NOT NULL,
+    strategy TEXT NOT NULL DEFAULT 'fifo',
+    in_flow INTEGER NOT NULL DEFAULT 0,
+    out_flow INTEGER NOT NULL DEFAULT 0,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL,
+    status INTEGER NOT NULL DEFAULT 1,
+    inx INTEGER NOT NULL DEFAULT 0,
+    speed_id INTEGER,
+    max_conn INTEGER NOT NULL DEFAULT 0,
+    ip_max_conn INTEGER NOT NULL DEFAULT 0,
+    ip_speed_id INTEGER,
+    proxy_protocol INTEGER NOT NULL DEFAULT 0,
+    proxy_protocol_receive INTEGER NOT NULL DEFAULT 0,
+    proxy_protocol_send INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS forward_port (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    forward_id INTEGER NOT NULL,
+    node_id INTEGER NOT NULL,
+    port INTEGER NOT NULL,
+    in_ip TEXT,
+    hop_index INTEGER NOT NULL DEFAULT 0,
+    target_addr TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS nft_rule_binding (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    forward_id INTEGER NOT NULL,
+    node_id INTEGER NOT NULL,
+    in_port INTEGER NOT NULL,
+    protocols TEXT NOT NULL DEFAULT 'tcp,udp',
+    target_addr TEXT NOT NULL,
+    bind_ip TEXT NOT NULL DEFAULT '',
+    rule_hash TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    last_error TEXT NOT NULL DEFAULT '',
+    applied_time INTEGER NOT NULL DEFAULT 0,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL,
+    UNIQUE(forward_id, node_id)
+);
+
+CREATE TABLE IF NOT EXISTS nft_counter_state (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL,
+    forward_id INTEGER NOT NULL,
+    protocol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    rule_hash TEXT NOT NULL DEFAULT '',
+    bytes INTEGER NOT NULL DEFAULT 0,
+    packets INTEGER NOT NULL DEFAULT 0,
+    collected_time INTEGER NOT NULL DEFAULT 0,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL,
+    UNIQUE(node_id, forward_id, protocol, direction)
+);
+
+CREATE TABLE IF NOT EXISTS user_tunnel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    tunnel_id INTEGER NOT NULL,
+    speed_id INTEGER,
+    num INTEGER NOT NULL DEFAULT 0,
+    flow INTEGER NOT NULL DEFAULT 0,
+    flow_mib INTEGER NOT NULL DEFAULT 0,
+    in_flow INTEGER NOT NULL DEFAULT 0,
+    out_flow INTEGER NOT NULL DEFAULT 0,
+    flow_reset_time INTEGER NOT NULL DEFAULT 0,
+    flow_reset_at INTEGER NOT NULL DEFAULT 0,
+    exp_time INTEGER NOT NULL DEFAULT 0,
+    status INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(user_id, tunnel_id)
+);
+
+CREATE TABLE IF NOT EXISTS speed_limit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    speed INTEGER NOT NULL,
+    tunnel_id INTEGER,
+    tunnel_name TEXT,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER,
+    status INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS statistics_flow (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    flow INTEGER NOT NULL,
+    total_flow INTEGER NOT NULL,
+    time TEXT NOT NULL,
+    created_time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tunnel_group (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL,
+    status INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS user_group (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL,
+    status INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS tunnel_group_tunnel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tunnel_group_id INTEGER NOT NULL,
+    tunnel_id INTEGER NOT NULL,
+    created_time INTEGER NOT NULL,
+    UNIQUE(tunnel_group_id, tunnel_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_group_user (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_group_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_time INTEGER NOT NULL,
+    UNIQUE(user_group_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_permission (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_group_id INTEGER NOT NULL,
+    tunnel_group_id INTEGER NOT NULL,
+    created_time INTEGER NOT NULL,
+    UNIQUE(user_group_id, tunnel_group_id)
+);
+
+CREATE TABLE IF NOT EXISTS vite_config (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    value TEXT NOT NULL,
+    time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS announcement (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS node_kernel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL,
+    kernel_type TEXT NOT NULL,
+    version TEXT NOT NULL DEFAULT 'latest',
+    installed_version TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    last_error TEXT NOT NULL DEFAULT '',
+    config_hash TEXT NOT NULL DEFAULT '',
+    applied_hash TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL,
+    UNIQUE(node_id, kernel_type)
+);
+
+CREATE TABLE IF NOT EXISTS node_inbound (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kernel_id INTEGER NOT NULL,
+    node_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    listen TEXT NOT NULL DEFAULT '::',
+    port INTEGER NOT NULL,
+    transport TEXT NOT NULL DEFAULT '',
+    security TEXT NOT NULL DEFAULT '',
+    settings TEXT NOT NULL DEFAULT '',
+    extra TEXT NOT NULL DEFAULT '',
+    share_address_mode TEXT NOT NULL DEFAULT 'auto',
+    share_host TEXT NOT NULL DEFAULT '',
+    share_port INTEGER NOT NULL DEFAULT 0,
+    mux_port INTEGER NOT NULL DEFAULT 0,
+    remark TEXT NOT NULL DEFAULT '',
+    relay_only INTEGER NOT NULL DEFAULT 0,
+    accept_proxy_protocol INTEGER NOT NULL DEFAULT 0,
+    relay_whitelist INTEGER NOT NULL DEFAULT 0,
+    whitelist_extra TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    upload_bytes INTEGER NOT NULL DEFAULT 0,
+    download_bytes INTEGER NOT NULL DEFAULT 0,
+    inx INTEGER NOT NULL DEFAULT 0,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL,
+    source_id INTEGER NOT NULL DEFAULT 0,
+    source_order INTEGER NOT NULL DEFAULT 0,
+    imported_name TEXT NOT NULL DEFAULT '',
+    outbound_id INTEGER NOT NULL DEFAULT 0,
+    split_rules TEXT NOT NULL DEFAULT '',
+    default_block INTEGER NOT NULL DEFAULT 0,
+    rate_up_mbps INTEGER NOT NULL DEFAULT 0,
+    rate_down_mbps INTEGER NOT NULL DEFAULT 0,
+    outbound_ip_strategy TEXT NOT NULL DEFAULT 'auto',
+    tags TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS node_port_mux (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    listen TEXT NOT NULL DEFAULT '::',
+    port INTEGER NOT NULL DEFAULT 443,
+    rules TEXT NOT NULL DEFAULT '',
+    fallback_target TEXT NOT NULL DEFAULT '',
+    fallback_proxy INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'stopped',
+    last_error TEXT NOT NULL DEFAULT '',
+    config_hash TEXT NOT NULL DEFAULT '',
+    applied_hash TEXT NOT NULL DEFAULT '',
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_inbound_counter (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inbound_id INTEGER NOT NULL,
+    protocol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    epoch TEXT NOT NULL DEFAULT '',
+    bytes INTEGER NOT NULL DEFAULT 0,
+    updated_time INTEGER NOT NULL,
+    UNIQUE(inbound_id, protocol, direction)
+);
+
+CREATE TABLE IF NOT EXISTS node_inbound_relay (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inbound_id INTEGER NOT NULL,
+    forward_id INTEGER NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    share_host TEXT NOT NULL DEFAULT '',
+    managed INTEGER NOT NULL DEFAULT 1,
+    created_time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS remote_source (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    interval_hours INTEGER NOT NULL DEFAULT 0,
+    relay_only INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'url',
+    role TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 0,
+    last_fetch INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    node_count INTEGER NOT NULL DEFAULT 0,
+    userinfo TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subscription (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'share',
+    token TEXT NOT NULL UNIQUE,
+    uuid TEXT NOT NULL DEFAULT '',
+    password TEXT NOT NULL DEFAULT '',
+    source_all INTEGER NOT NULL DEFAULT 0,
+    inbound_ids TEXT NOT NULL DEFAULT '',
+    source_ids TEXT NOT NULL DEFAULT '',
+    group_ids TEXT NOT NULL DEFAULT '',
+    options TEXT NOT NULL DEFAULT '',
+    expire_time INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    applied_active INTEGER NOT NULL DEFAULT 0,
+    upload_bytes INTEGER NOT NULL DEFAULT 0,
+    download_bytes INTEGER NOT NULL DEFAULT 0,
+    traffic_limit INTEGER NOT NULL DEFAULT 0,
+    reset_day INTEGER NOT NULL DEFAULT 0,
+    traffic_reset_time INTEGER NOT NULL DEFAULT 0,
+    traffic_since INTEGER NOT NULL DEFAULT 0,
+    max_online_ips INTEGER NOT NULL DEFAULT 0,
+    ip_action TEXT NOT NULL DEFAULT '',
+    ip_suspend_minutes INTEGER NOT NULL DEFAULT 0,
+    ip_suspended_until INTEGER NOT NULL DEFAULT 0,
+    max_pull_ips INTEGER NOT NULL DEFAULT 0,
+    remark TEXT NOT NULL DEFAULT '',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    group_name TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    user_id INTEGER NOT NULL DEFAULT 0,
+    inx INTEGER NOT NULL DEFAULT 0,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subscription_pull_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscription_id INTEGER NOT NULL,
+    ip TEXT NOT NULL,
+    country TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    format TEXT NOT NULL DEFAULT '',
+    blocked INTEGER NOT NULL DEFAULT 0,
+    created_time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_group (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    source_all INTEGER NOT NULL DEFAULT 0,
+    inbound_ids TEXT NOT NULL DEFAULT '',
+    source_ids TEXT NOT NULL DEFAULT '',
+    options TEXT NOT NULL DEFAULT '',
+    inx INTEGER NOT NULL DEFAULT 0,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subscription_counter (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL,
+    subscription_id INTEGER NOT NULL,
+    direction TEXT NOT NULL,
+    epoch TEXT NOT NULL DEFAULT '',
+    bytes INTEGER NOT NULL DEFAULT 0,
+    updated_time INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(node_id, subscription_id, direction)
+);
+
+CREATE TABLE IF NOT EXISTS subscription_traffic (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bucket_minutes INTEGER NOT NULL DEFAULT 15,
+    subscription_id INTEGER NOT NULL,
+    hour INTEGER NOT NULL,
+    upload_bytes INTEGER NOT NULL DEFAULT 0,
+    download_bytes INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(subscription_id, hour)
+);
+
+CREATE TABLE IF NOT EXISTS subscription_template (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    builder_config TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    last_fetch INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_uptime (
+    node_id INTEGER NOT NULL,
+    bucket INTEGER NOT NULL,
+    samples INTEGER NOT NULL DEFAULT 0,
+    up INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(node_id, bucket)
+);
+
+CREATE TABLE IF NOT EXISTS node_traffic_baseline (
+    node_id INTEGER PRIMARY KEY,
+    in_bytes INTEGER NOT NULL DEFAULT 0,
+    out_bytes INTEGER NOT NULL DEFAULT 0,
+    uptime INTEGER NOT NULL DEFAULT 0,
+    timestamp INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS node_traffic_sample (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL,
+    bucket INTEGER NOT NULL,
+    in_bytes INTEGER NOT NULL DEFAULT 0,
+    out_bytes INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(node_id, bucket)
+);
+
+CREATE TABLE IF NOT EXISTS node_metric (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL,
+    timestamp INTEGER NOT NULL,
+    cpu_usage REAL NOT NULL DEFAULT 0,
+    memory_usage REAL NOT NULL DEFAULT 0,
+    disk_usage REAL NOT NULL DEFAULT 0,
+    net_in_bytes INTEGER NOT NULL DEFAULT 0,
+    net_out_bytes INTEGER NOT NULL DEFAULT 0,
+    net_in_speed INTEGER NOT NULL DEFAULT 0,
+    net_out_speed INTEGER NOT NULL DEFAULT 0,
+    load1 REAL NOT NULL DEFAULT 0,
+    load5 REAL NOT NULL DEFAULT 0,
+    load15 REAL NOT NULL DEFAULT 0,
+    tcp_conns INTEGER NOT NULL DEFAULT 0,
+    udp_conns INTEGER NOT NULL DEFAULT 0,
+    uptime INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS node_latency_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL,
+    point_name TEXT NOT NULL,
+    latency_ms REAL NOT NULL DEFAULT 0,
+    loss_pct REAL NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 1,
+    route TEXT NOT NULL DEFAULT '',
+    route_v6 TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_route (
+    node_id INTEGER PRIMARY KEY,
+    data TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS monitor_service (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    target TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 0,
+    interval_sec INTEGER NOT NULL DEFAULT 60,
+    timeout_sec INTEGER NOT NULL DEFAULT 5,
+    node_id INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS monitor_result (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    service_id INTEGER NOT NULL,
+    node_id INTEGER NOT NULL DEFAULT 0,
+    success INTEGER NOT NULL DEFAULT 1,
+    latency_ms REAL NOT NULL DEFAULT 0,
+    error_message TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tunnel_entry_failover (
+    tunnel_id INTEGER PRIMARY KEY,
+    domain TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    api_token TEXT NOT NULL,
+    port INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tunnel_quality (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tunnel_id INTEGER NOT NULL,
+    entry_to_exit_latency REAL NOT NULL DEFAULT 0,
+    exit_to_bing_latency REAL NOT NULL DEFAULT 0,
+    entry_to_exit_loss REAL NOT NULL DEFAULT 0,
+    exit_to_bing_loss REAL NOT NULL DEFAULT 0,
+    probe_target_host TEXT NOT NULL DEFAULT '',
+    probe_target_port INTEGER NOT NULL DEFAULT 443,
+    success INTEGER NOT NULL DEFAULT 1,
+    error_message TEXT NOT NULL DEFAULT '',
+    timestamp INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tunnel_metric (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tunnel_id INTEGER NOT NULL,
+    node_id INTEGER NOT NULL DEFAULT 0,
+    timestamp INTEGER NOT NULL,
+    bytes_in INTEGER NOT NULL DEFAULT 0,
+    bytes_out INTEGER NOT NULL DEFAULT 0,
+    connections INTEGER NOT NULL DEFAULT 0,
+    errors INTEGER NOT NULL DEFAULT 0,
+    avg_latency_ms REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    actor_id INTEGER NOT NULL DEFAULT 0,
+    actor_name TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    ip TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS ws_handshake_replay (
+    node_id INTEGER NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    mac TEXT NOT NULL,
+    seen_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, ts_ms, mac)
+);
+
+CREATE TABLE IF NOT EXISTS ws_message_replay (
+    node_id INTEGER NOT NULL,
+    nonce BLOB NOT NULL,
+    seen_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, nonce)
+);
+
+CREATE INDEX IF NOT EXISTS idx_node_metric_node_ts ON node_metric(node_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_ws_handshake_seen ON ws_handshake_replay(seen_at);
+CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(timestamp);
+CREATE INDEX IF NOT EXISTS idx_ws_message_seen ON ws_message_replay(seen_at);
+CREATE INDEX IF NOT EXISTS idx_node_latency_hist_node_ts ON node_latency_history(node_id, checked_at);
+CREATE INDEX IF NOT EXISTS idx_monitor_result_srv_ts ON monitor_result(service_id, checked_at);
+CREATE INDEX IF NOT EXISTS idx_sub_pull_log_sub_ts ON subscription_pull_log(subscription_id, created_time);
+CREATE INDEX IF NOT EXISTS idx_forward_user ON forward(user_id);
+CREATE INDEX IF NOT EXISTS idx_forward_tunnel ON forward(tunnel_id);
+CREATE INDEX IF NOT EXISTS idx_tunnel_quality_tid_ts ON tunnel_quality(tunnel_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_tunnel_metric_tid_ts ON tunnel_metric(tunnel_id, timestamp);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_forward_port_node_port ON forward_port(node_id, port);
+CREATE INDEX IF NOT EXISTS idx_node_metric_ts ON node_metric(timestamp);
+CREATE INDEX IF NOT EXISTS idx_sub_pull_log_ts ON subscription_pull_log(created_time);
+CREATE INDEX IF NOT EXISTS idx_monitor_result_ts ON monitor_result(checked_at);
+CREATE INDEX IF NOT EXISTS idx_tunnel_quality_ts ON tunnel_quality(timestamp);
+CREATE INDEX IF NOT EXISTS idx_tunnel_metric_ts ON tunnel_metric(timestamp);
+CREATE INDEX IF NOT EXISTS idx_node_latency_hist_ts ON node_latency_history(checked_at);
+CREATE INDEX IF NOT EXISTS idx_node_uptime_bucket ON node_uptime(bucket);
+CREATE INDEX IF NOT EXISTS idx_node_traffic_sample_bucket ON node_traffic_sample(bucket);
+CREATE INDEX IF NOT EXISTS idx_sub_traffic_hour ON subscription_traffic(hour);
+CREATE INDEX IF NOT EXISTS idx_stats_flow_created_ts ON statistics_flow(created_time);
+CREATE INDEX IF NOT EXISTS idx_stats_flow_user_time ON statistics_flow(user_id, time);
+CREATE INDEX IF NOT EXISTS idx_chain_tunnel_tid ON chain_tunnel(tunnel_id);
+CREATE INDEX IF NOT EXISTS idx_node_inbound_kid ON node_inbound(kernel_id);
+CREATE INDEX IF NOT EXISTS idx_node_inbound_nid ON node_inbound(node_id);
+CREATE INDEX IF NOT EXISTS idx_node_inbound_sid ON node_inbound(source_id);
+CREATE INDEX IF NOT EXISTS idx_node_inbound_relay_ib ON node_inbound_relay(inbound_id);
+CREATE INDEX IF NOT EXISTS idx_subscription_uid ON subscription(user_id);
+CREATE INDEX IF NOT EXISTS idx_tunnel_quality_tid_id ON tunnel_quality(tunnel_id, id);
+CREATE INDEX IF NOT EXISTS idx_monitor_result_sid_id ON monitor_result(service_id, id);
+        "#,
+    )?;
+    ensure_forward_port_columns(conn)?;
+    ensure_node_columns(conn)?;
+    ensure_user_columns(conn)?;
+    repair_invalid_ss2022_inbounds(conn)?;
+    Ok(())
+}
+
+fn ensure_user_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(\"user\")")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !cols.iter().any(|c| c == "token_version") {
+        conn.execute(
+            "ALTER TABLE \"user\" ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_node_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !cols.iter().any(|c| c == "key_id") {
+        conn.execute(
+            "ALTER TABLE node ADD COLUMN key_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_node_key_id ON node(key_id)",
+        [],
+    )?;
+    let mut missing = conn.prepare("SELECT id, secret FROM node WHERE key_id = '' AND secret != ''")?;
+    let rows: Vec<(i64, String)> = missing
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .flatten()
+        .collect();
+    for (id, sec) in rows {
+        let kid = flyx_common::crypto::ws_auth_key_id(&sec);
+        conn.execute("UPDATE node SET key_id = ?1 WHERE id = ?2", params![kid, id])?;
+    }
+    Ok(())
+}
+
+fn ensure_forward_port_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(forward_port)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !cols.iter().any(|c| c == "hop_index") {
+        conn.execute(
+            "ALTER TABLE forward_port ADD COLUMN hop_index INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "target_addr") {
+        conn.execute(
+            "ALTER TABLE forward_port ADD COLUMN target_addr TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_forward_port_fwd_hop ON forward_port(forward_id, hop_index)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn repair_invalid_ss2022_inbounds(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id, settings FROM node_inbound WHERE protocol = 'shadowsocks' AND source_id = 0",
+    )?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .flatten()
+        .collect();
+    let now = Utc::now().timestamp_millis();
+    for (id, settings_s) in rows {
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&settings_s).unwrap_or_else(|_| serde_json::json!({}));
+        let method = settings
+            .get("method")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("2022-blake3-aes-128-gcm")
+            .to_string();
+        let pwd = settings
+            .get("password")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if crate::kernel::ss2022_key_len(&method).is_some()
+            && !crate::kernel::is_valid_ss2022_password(&method, pwd)
+        {
+            settings["method"] = serde_json::json!(&method);
+            settings["password"] = serde_json::json!(crate::kernel::generate_ss2022_password(&method));
+            conn.execute(
+                "UPDATE node_inbound SET settings = ?1, updated_time = ?2 WHERE id = ?3",
+                params![settings.to_string(), now, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn seed_defaults(conn: &Connection, configured_jwt_secret: &str, admin_seed: AdminSeed) -> Result<String> {
+    let now = Utc::now().timestamp_millis();
+
+    let user_count: i64 = conn.query_row("SELECT COUNT(*) FROM \"user\"", [], |r| r.get(0))?;
+    if user_count == 0 {
+        let (init_pwd, changed_at, maybe_db_dir) = match admin_seed {
+            AdminSeed::File { db_dir } => {
+                let env_pwd = std::env::var("FLYX_INIT_ADMIN_PASSWORD")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| s.len() >= 12);
+                let pwd = env_pwd.unwrap_or_else(|| {
+                    rand::thread_rng()
+                        .sample_iter(&Alphanumeric)
+                        .take(20)
+                        .map(char::from)
+                        .collect()
+                });
+                (pwd, 0_i64, Some(db_dir))
+            }
+            AdminSeed::MemoryTest => ("admin_user".to_string(), 1_i64, None),
+        };
+        let pwd_hash = hash_password(&init_pwd)?;
+        conn.execute(
+            "INSERT INTO \"user\" (user, pwd, role_id, exp_time, flow, flow_mib, flow_reset_time, num, created_time, updated_time, status, password_changed_at)
+             VALUES (?1, ?2, 0, 0, 0, 0, 0, 0, ?3, ?3, 1, ?4)",
+            params!["admin_user", pwd_hash, now, changed_at],
+        )?;
+        if let Some(db_dir) = maybe_db_dir {
+            let pwd_file = db_dir.join("initial-admin-password");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut f) = opts.open(&pwd_file) {
+                let _ = writeln!(f, "username: admin_user\npassword: {init_pwd}");
+                tracing::warn!(
+                    path = %pwd_file.display(),
+                    "seeded initial admin_user with generated password; read credentials from file and change immediately"
+                );
+            }
+        }
+    }
+
+    let default_configs = [
+        ("app_name", "FLYX"),
+        ("captcha_enabled", "false"),
+        ("captcha_type", "turnstile"),
+        ("status_page_enabled", "false"),
+        ("status_page_title", "FLYX 节点状态"),
+        ("status_theme_selected", "default"),
+    ];
+    for (k, v) in default_configs {
+        conn.execute(
+            "INSERT OR IGNORE INTO vite_config (name, value, time) VALUES (?1, ?2, ?3)",
+            params![k, v, now],
+        )?;
+    }
+
+    // Resolve JWT secret: explicit env > saved in vite_config > new random UUID
+    let jwt_secret = if !configured_jwt_secret.is_empty() {
+        configured_jwt_secret.to_string()
+    } else {
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT value FROM vite_config WHERE name = 'jwt_secret'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing.filter(|s| !s.trim().is_empty()) {
+            Some(s) => s,
+            None => {
+                let gen = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                conn.execute(
+                    "INSERT OR REPLACE INTO vite_config (name, value, time) VALUES ('jwt_secret', ?1, ?2)",
+                    params![gen, now],
+                )?;
+                gen
+            }
+        }
+    };
+
+    Ok(jwt_secret)
+}
+
+/// Appends a security-relevant event to the persistent audit log. Callers
+/// must never pass passwords, node secrets or JWTs in `detail`.
+pub fn record_audit(
+    conn: &Connection,
+    actor_id: i64,
+    actor_name: &str,
+    action: &str,
+    ip: &str,
+    detail: &str,
+) {
+    let now = Utc::now().timestamp_millis();
+    let truncate = |value: &str, max: usize| -> String {
+        value.chars().take(max).collect()
+    };
+    let _ = conn.execute(
+        "INSERT INTO audit_log (timestamp, actor_id, actor_name, action, ip, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            now,
+            actor_id,
+            truncate(actor_name, 128),
+            truncate(action, 64),
+            truncate(ip, 64),
+            truncate(detail, 512),
+        ],
+    );
+    // Keep the log bounded to a 90-day retention window.
+    let _ = conn.execute(
+        "DELETE FROM audit_log WHERE timestamp < ?1",
+        params![now - 90 * 86_400 * 1000],
+    );
+}
+
+pub fn get_config_value(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM vite_config WHERE name = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn set_config_value(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    let now = Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT OR REPLACE INTO vite_config (name, value, time) VALUES (?1, ?2, ?3)",
+        params![key, value, now],
+    )?;
+    Ok(())
+}

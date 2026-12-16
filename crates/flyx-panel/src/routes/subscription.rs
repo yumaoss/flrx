@@ -1,0 +1,1420 @@
+use crate::kernel::share::parse_import_text;
+use crate::kernel::render::{
+    global_client_credential, reconcile_subscription_access, sync_all_kernels,
+};
+use crate::kernel::subscription::{
+    collect_subscription_nodes, detect_client_format, parse_id_list, render_subscription_body,
+};
+use crate::routes::helpers::{
+    bool_field, encode_tags_field, err_code, err_msg, extract_client_ip, fetch_public_http_bytes,
+    i64_field, i64_vec_field, ok, ok_empty, parse_tags_vec, str_field, traffic_range_since_sec,
+    ApiResult,
+};
+use crate::state::AppState;
+use axum::{
+    extract::{ConnectInfo, Extension, Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+/// After any subscription mutation, push credential changes to agents:
+/// reconcile handles deactivation rotation, sync_all covers selector or
+/// credential changes that are not activity transitions.
+fn spawn_access_sync(state: &AppState) {
+    let st = state.clone();
+    tokio::spawn(async move {
+        reconcile_subscription_access(&st).await;
+        sync_all_kernels(&st).await;
+    });
+}
+
+
+/// M19: hard caps for one remote subscription source. Excess nodes are
+/// truncated (not rejected wholesale, so a slightly-too-large legitimate
+/// source keeps working) and the truncation is recorded in last_error.
+pub(crate) const MAX_REMOTE_SOURCE_NODES: usize = 3000;
+const MAX_NODE_NAME_CHARS: usize = 256;
+const MAX_NODE_SERVER_CHARS: usize = 255;
+const MAX_NODE_PROTOCOL_CHARS: usize = 32;
+const MAX_NODE_JSON_BYTES: usize = 8192;
+
+/// Dedupe + field caps for imported nodes. Returns (kept, dropped, truncated).
+pub(crate) fn sanitize_remote_nodes(
+    nodes: Vec<crate::kernel::share::ShareNode>,
+) -> (Vec<crate::kernel::share::ShareNode>, usize, bool) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut kept = Vec::new();
+    let mut dropped = 0usize;
+    let mut truncated = false;
+    for mut n in nodes {
+        if kept.len() >= MAX_REMOTE_SOURCE_NODES {
+            truncated = true;
+            dropped += 1;
+            continue;
+        }
+        if n.server.trim().is_empty()
+            || n.server.chars().count() > MAX_NODE_SERVER_CHARS
+            || n.protocol.chars().count() > MAX_NODE_PROTOCOL_CHARS
+            || n.port == 0
+            || n.settings.to_string().len() > MAX_NODE_JSON_BYTES
+            || n.transport.to_string().len() > MAX_NODE_JSON_BYTES
+            || n.security.to_string().len() > MAX_NODE_JSON_BYTES
+        {
+            dropped += 1;
+            continue;
+        }
+        if n.name.chars().count() > MAX_NODE_NAME_CHARS {
+            n.name = n.name.chars().take(MAX_NODE_NAME_CHARS).collect();
+        }
+        let cred = n
+            .settings
+            .get("uuid")
+            .and_then(|v| v.as_str())
+            .or_else(|| n.settings.get("password").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let key = format!(
+            "{}|{}|{}|{}",
+            n.protocol.to_ascii_lowercase(),
+            n.server.to_ascii_lowercase(),
+            n.port,
+            cred
+        );
+        if !seen.insert(key) {
+            dropped += 1;
+            continue;
+        }
+        kept.push(n);
+    }
+    (kept, dropped, truncated)
+}
+
+pub async fn subscription_list(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let Ok(mut stmt) = conn.prepare("SELECT id FROM subscription ORDER BY pinned DESC, inx ASC, id ASC") else {
+        return err_code(-2, "数据库错误");
+    };
+    let ids: Vec<i64> = stmt
+        .query_map([], |r| r.get(0))
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    // Batch the 24h pull-IP counts in one GROUP BY instead of one query
+    // per subscription, and cache node counts per identical selector so
+    // listing N subscriptions no longer scans all inbounds N times.
+    let since_24h = Utc::now().timestamp_millis() - 86_400_000;
+    let pull_counts: HashMap<i64, i64> = conn
+        .prepare(
+            "SELECT subscription_id, COUNT(DISTINCT ip) FROM subscription_pull_log
+             WHERE created_time >= ?1 AND blocked = 0 GROUP BY subscription_id",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map(params![since_24h], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+    let mut count_cache: HashMap<String, usize> = HashMap::new();
+    let list: Vec<Value> = ids
+        .into_iter()
+        .filter_map(|id| {
+            load_subscription_item_cached(&conn, id, &mut count_cache, Some(&pull_counts))
+        })
+        .collect();
+
+    ok(json!({
+        "items": list,
+        "regions": [],
+        "ruleGroups": [],
+    }))
+}
+
+pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let name = str_field(&req, &["name"]);
+    if name.is_empty() {
+        return err_msg("订阅名称不能为空");
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let now = Utc::now().timestamp_millis();
+    let group_ids = join_id_vec(req.get("groupIds"));
+    let inbound_ids = join_id_vec(req.get("inboundIds"));
+    let source_ids = join_id_vec(req.get("sourceIds"));
+    let options = req
+        .get("options")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "{}".into());
+
+    let saved_id = if id > 0 {
+        let _ = conn.execute(
+            "UPDATE subscription SET name = ?1, source_all = ?2, inbound_ids = ?3, source_ids = ?4, group_ids = ?5, options = ?6, expire_time = ?7, enabled = ?8, traffic_limit = ?9, reset_day = ?10, max_online_ips = ?11, ip_action = ?12, ip_suspend_minutes = ?13, max_pull_ips = ?14, remark = ?15, pinned = ?16, group_name = ?17, tags = ?18, user_id = ?19, updated_time = ?20 WHERE id = ?21",
+            params![
+                name,
+                if bool_field(&req, &["sourceAll"], false) { 1 } else { 0 },
+                inbound_ids,
+                source_ids,
+                group_ids,
+                options,
+                i64_field(&req, &["expireTime"], 0),
+                if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
+                i64_field(&req, &["trafficLimit"], 0),
+                i64_field(&req, &["resetDay"], 0),
+                i64_field(&req, &["maxOnlineIps"], 0),
+                str_field(&req, &["ipAction"]),
+                i64_field(&req, &["ipSuspendMinutes"], 0),
+                i64_field(&req, &["maxPullIps"], 0),
+                str_field(&req, &["remark"]),
+                if bool_field(&req, &["pinned"], false) { 1 } else { 0 },
+                str_field(&req, &["group", "groupName"]),
+                encode_tags_field(&req),
+                i64_field(&req, &["userId"], 0),
+                now,
+                id,
+            ],
+        );
+        id
+    } else {
+        let token = Uuid::new_v4().simple().to_string();
+        let uuid = Uuid::new_v4().to_string();
+        let password = Uuid::new_v4().simple().to_string();
+        let _ = conn.execute(
+            "INSERT INTO subscription (name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, traffic_since, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, created_time, updated_time)
+             VALUES (?1, 'share', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?14, ?14)",
+            params![
+                name,
+                token,
+                uuid,
+                password,
+                if bool_field(&req, &["sourceAll"], false) { 1 } else { 0 },
+                inbound_ids,
+                source_ids,
+                group_ids,
+                options,
+                i64_field(&req, &["expireTime"], 0),
+                if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
+                i64_field(&req, &["trafficLimit"], 0),
+                i64_field(&req, &["resetDay"], 0),
+                now,
+                i64_field(&req, &["maxOnlineIps"], 0),
+                str_field(&req, &["ipAction"]),
+                i64_field(&req, &["ipSuspendMinutes"], 0),
+                i64_field(&req, &["maxPullIps"], 0),
+                str_field(&req, &["remark"]),
+                if bool_field(&req, &["pinned"], false) { 1 } else { 0 },
+                str_field(&req, &["group", "groupName"]),
+                encode_tags_field(&req),
+                i64_field(&req, &["userId"], 0),
+            ],
+        );
+        conn.last_insert_rowid()
+    };
+
+    let item = load_subscription_item(&conn, saved_id)
+        .unwrap_or_else(|| json!({ "id": saved_id, "name": name }));
+    drop(conn);
+    spawn_access_sync(&state);
+    ok(item)
+}
+
+pub async fn subscription_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if let Ok(mut conn) = state.db.get() {
+        if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            let _ = tx.execute("DELETE FROM subscription_pull_log WHERE subscription_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM subscription_traffic WHERE subscription_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM subscription_counter WHERE subscription_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM subscription WHERE id = ?1", params![id]);
+            let _ = tx.commit();
+        }
+    }
+    spawn_access_sync(&state);
+    ok_empty()
+}
+
+pub async fn subscription_order(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let ids = i64_vec_field(&req, "ids");
+    if let Ok(conn) = state.db.get() {
+        for (idx, id) in ids.into_iter().enumerate() {
+            let _ = conn.execute("UPDATE subscription SET inx = ?1 WHERE id = ?2", params![idx as i64, id]);
+        }
+    }
+    ok_empty()
+}
+
+pub async fn subscription_batch(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let ids = i64_vec_field(&req, "ids");
+    let action = str_field(&req, &["action"]);
+    let days = i64_field(&req, &["days"], 0);
+    let group_val = str_field(&req, &["group"]);
+    let mut updated = 0;
+    if let Ok(conn) = state.db.get() {
+        let now = Utc::now().timestamp_millis();
+        for id in ids {
+            match action.as_str() {
+                "enable" => {
+                    let _ = conn.execute("UPDATE subscription SET enabled = 1, updated_time = ?1 WHERE id = ?2", params![now, id]);
+                }
+                "disable" => {
+                    let _ = conn.execute("UPDATE subscription SET enabled = 0, updated_time = ?1 WHERE id = ?2", params![now, id]);
+                }
+                "unsuspend" => {
+                    let _ = conn.execute("UPDATE subscription SET ip_suspended_until = 0, updated_time = ?1 WHERE id = ?2", params![now, id]);
+                }
+                "reset-traffic" | "resetTraffic" => {
+                    let _ = conn.execute("UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_since = ?1, updated_time = ?1 WHERE id = ?2", params![now, id]);
+                }
+                "extend-days" => {
+                    let cur: i64 = conn
+                        .query_row("SELECT expire_time FROM subscription WHERE id = ?1", params![id], |r| r.get(0))
+                        .unwrap_or(0);
+                    let base = if cur > now { cur } else { now };
+                    let next_exp = base.saturating_add(days.saturating_mul(86_400_000));
+                    let _ = conn.execute("UPDATE subscription SET expire_time = ?1, updated_time = ?2 WHERE id = ?3", params![next_exp, now, id]);
+                }
+                "set-group" => {
+                    let _ = conn.execute("UPDATE subscription SET group_name = ?1, updated_time = ?2 WHERE id = ?3", params![group_val, now, id]);
+                }
+                "set-tags" => {
+                    let enc = encode_tags_field(&req);
+                    let _ = conn.execute("UPDATE subscription SET tags = ?1, updated_time = ?2 WHERE id = ?3", params![enc, now, id]);
+                }
+                "add-tag" => {
+                    let existing: String = conn
+                        .query_row("SELECT tags FROM subscription WHERE id = ?1", params![id], |r| r.get(0))
+                        .unwrap_or_default();
+                    let mut list = parse_tags_vec(&existing);
+                    let to_add = parse_tags_vec(&encode_tags_field(&req));
+                    for t in to_add {
+                        if !list.contains(&t) {
+                            list.push(t);
+                        }
+                    }
+                    let enc = if list.is_empty() { String::new() } else { json!(list).to_string() };
+                    let _ = conn.execute("UPDATE subscription SET tags = ?1, updated_time = ?2 WHERE id = ?3", params![enc, now, id]);
+                }
+                "remove-tag" => {
+                    let existing: String = conn
+                        .query_row("SELECT tags FROM subscription WHERE id = ?1", params![id], |r| r.get(0))
+                        .unwrap_or_default();
+                    let to_rm = parse_tags_vec(&encode_tags_field(&req));
+                    let list: Vec<String> = parse_tags_vec(&existing)
+                        .into_iter()
+                        .filter(|t| !to_rm.contains(t))
+                        .collect();
+                    let enc = if list.is_empty() { String::new() } else { json!(list).to_string() };
+                    let _ = conn.execute("UPDATE subscription SET tags = ?1, updated_time = ?2 WHERE id = ?3", params![enc, now, id]);
+                }
+                "pin" => {
+                    let _ = conn.execute("UPDATE subscription SET pinned = 1, updated_time = ?1 WHERE id = ?2", params![now, id]);
+                }
+                "unpin" => {
+                    let _ = conn.execute("UPDATE subscription SET pinned = 0, updated_time = ?1 WHERE id = ?2", params![now, id]);
+                }
+                _ => continue,
+            }
+            updated += 1;
+        }
+    }
+    spawn_access_sync(&state);
+    ok(json!({ "updated": updated }))
+}
+
+pub async fn subscription_reset(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let new_token = Uuid::new_v4().simple().to_string();
+    if let Ok(conn) = state.db.get() {
+        // Rotating uuid/password alongside the token is what revokes
+        // previously distributed client configurations.
+        let _ = conn.execute(
+            "UPDATE subscription SET token = ?1, uuid = ?2, password = ?3 WHERE id = ?4",
+            params![
+                new_token,
+                Uuid::new_v4().to_string(),
+                Uuid::new_v4().simple().to_string(),
+                id
+            ],
+        );
+    }
+    spawn_access_sync(&state);
+    ok(json!({ "id": id, "token": new_token }))
+}
+
+pub async fn subscription_reset_traffic(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let now = Utc::now().timestamp_millis();
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let _ = conn.execute(
+        "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_since = ?1 WHERE id = ?2",
+        params![now, id],
+    );
+    match load_subscription_item(&conn, id) {
+        Some(item) => ok(item),
+        None => err_msg("订阅不存在"),
+    }
+}
+
+pub async fn subscription_traffic(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let range = {
+        let r = str_field(&req, &["range"]);
+        if r.is_empty() { "day".into() } else { r }
+    };
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let (up_tot, down_tot, since): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT upload_bytes, download_bytes, traffic_since FROM subscription WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or((0, 0, 0));
+    let since_sec = traffic_range_since_sec(&range);
+    let Ok(mut stmt) = conn
+        .prepare("SELECT hour, upload_bytes, download_bytes FROM subscription_traffic WHERE subscription_id = ?1 AND hour >= ?2 ORDER BY hour DESC LIMIT 240")
+    else {
+        return err_code(-2, "数据库错误");
+    };
+    let mut points: Vec<Value> = stmt
+        .query_map(params![id, since_sec], |r| {
+            Ok(json!({
+                "time": r.get::<_, i64>(0)?.saturating_mul(1000),
+                "up": r.get::<_, i64>(1)?,
+                "down": r.get::<_, i64>(2)?,
+            }))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    points.reverse();
+    ok(json!({
+        "range": range,
+        "points": points,
+        "up": up_tot,
+        "down": down_tot,
+        "since": since,
+    }))
+}
+
+pub async fn subscription_ip_activity(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let (max_online, ip_action, ip_susp_min, ip_susp_until, max_pull): (i32, String, i32, i64, i32) = conn
+        .query_row(
+            "SELECT max_online_ips, ip_action, ip_suspend_minutes, ip_suspended_until, max_pull_ips FROM subscription WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap_or((0, String::new(), 0, 0, 0));
+    let Ok(mut stmt) = conn
+        .prepare("SELECT id, ip, country, user_agent, format, blocked, created_time FROM subscription_pull_log WHERE subscription_id = ?1 ORDER BY id DESC LIMIT 100")
+    else {
+        return err_code(-2, "数据库错误");
+    };
+    let pull_logs: Vec<Value> = stmt
+        .query_map(params![id], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "ip": r.get::<_, String>(1)?,
+                "country": r.get::<_, String>(2)?,
+                "userAgent": r.get::<_, String>(3)?,
+                "format": r.get::<_, String>(4)?,
+                "blocked": r.get::<_, i32>(5)? != 0,
+                "createdTime": r.get::<_, i64>(6)?,
+            }))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    let day_ago = Utc::now().timestamp_millis() - 86_400_000;
+    let pull_ip_count_24h: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT ip) FROM subscription_pull_log WHERE subscription_id = ?1 AND created_time >= ?2 AND blocked = 0",
+            params![id, day_ago],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    ok(json!({
+        "onlineIps": [],
+        "pullLogs": pull_logs,
+        "pullIpCount24h": pull_ip_count_24h,
+        "maxOnlineIps": max_online,
+        "ipAction": ip_action,
+        "ipSuspendMinutes": ip_susp_min,
+        "ipSuspendedUntil": ip_susp_until,
+        "maxPullIps": max_pull,
+    }))
+}
+
+pub async fn subscription_preview(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let nodes = collect_subscription_nodes(
+        &conn,
+        &join_id_vec(req.get("groupIds")),
+        bool_field(&req, &["sourceAll"], false),
+        &join_id_vec(req.get("inboundIds")),
+        &join_id_vec(req.get("sourceIds")),
+        &req.get("options").map(|v| v.to_string()).unwrap_or_else(|| "{}".into()),
+    );
+    let list: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "name": n.name,
+                "original": n.name,
+                "region": n.region,
+                "protocol": n.protocol,
+                "line": "direct",
+            })
+        })
+        .collect();
+    let total = list.len();
+    ok(json!({ "items": list, "total": total, "dropped": 0, "templates": [] }))
+}
+
+#[derive(Deserialize)]
+pub struct OpenSubQuery {
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub target: String,
+}
+
+pub async fn open_subscription(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(q): Query<OpenSubQuery>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> impl IntoResponse {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ua_short: String = ua.chars().take(256).collect();
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    let clean_token = token.trim();
+    if !state
+        .check_rate_limit_ns("sub_ip", &client_ip, 60, 60)
+        .await
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
+    }
+    if clean_token.is_empty() || clean_token.len() > 128 {
+        return (StatusCode::NOT_FOUND, "subscription not found").into_response();
+    }
+
+    let Ok(mut conn) = state.db.get() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+    };
+    type OpenSubRow = (i64, String, String, i32, String, String, String, String, i64, i32, i64, i64, i64, i32, i64);
+    let row: Option<OpenSubRow> = conn
+        .query_row(
+            "SELECT id, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, upload_bytes, download_bytes, traffic_limit, max_pull_ips, ip_suspended_until
+             FROM subscription WHERE token = ?1",
+            params![clean_token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    let Some((sub_id, sub_uuid, sub_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until)) = row else {
+        let global_tok = crate::db::get_config_value(&conn, "global_sub_token").unwrap_or_default();
+        if !global_tok.trim().is_empty()
+            && flyx_common::crypto::constant_time_eq(
+                global_tok.trim().as_bytes(),
+                clean_token.as_bytes(),
+            )
+        {
+            if !state
+                .check_rate_limit_ns("sub_tok", "global", 120, 60)
+                .await
+            {
+                return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
+            }
+            let explicit = if !q.format.is_empty() { &q.format } else { &q.target };
+            let fmt = detect_client_format(ua, explicit);
+            let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
+            let global_cred = global_client_credential(&conn);
+            let (body, content_type) = render_subscription_body(
+                &nodes,
+                fmt,
+                Some(&global_cred.uuid),
+                Some(&global_cred.password),
+                Some("global"),
+            );
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+            return (StatusCode::OK, resp_headers, body).into_response();
+        }
+        return (StatusCode::NOT_FOUND, "subscription not found").into_response();
+    };
+
+    if !state
+        .check_rate_limit_ns("sub_tok", &sub_id.to_string(), 120, 60)
+        .await
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
+    }
+
+    let now = Utc::now().timestamp_millis();
+    if enabled == 0
+        || (exp_time > 0 && exp_time <= now)
+        || (limit > 0 && up.saturating_add(down) >= limit)
+        || (ip_suspended_until > now)
+    {
+        return (StatusCode::FORBIDDEN, "subscription disabled or expired").into_response();
+    }
+
+    let explicit = if !q.format.is_empty() { &q.format } else { &q.target };
+    let fmt = detect_client_format(ua, explicit);
+
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+    };
+    let has_recent_pull = |blocked_flag: i32| -> bool {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subscription_pull_log WHERE subscription_id = ?1 AND ip = ?2 AND blocked = ?3 AND created_time >= ?4)",
+            params![sub_id, client_ip, blocked_flag, now - 60_000],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            != 0
+    };
+
+    if max_pull_ips > 0 {
+        let day_ago = now - 86_400_000;
+        let mut seen: HashSet<String> = tx
+            .prepare("SELECT DISTINCT ip FROM subscription_pull_log WHERE subscription_id = ?1 AND created_time >= ?2 AND blocked = 0")
+            .ok()
+            .and_then(|mut s| s.query_map(params![sub_id, day_ago], |r| r.get(0)).ok().map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        seen.insert(client_ip.clone());
+        if seen.len() > max_pull_ips as usize {
+            if !has_recent_pull(1) {
+                let _ = tx.execute(
+                    "INSERT INTO subscription_pull_log (subscription_id, ip, user_agent, format, blocked, created_time) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                    params![sub_id, client_ip, ua_short, fmt, now],
+                );
+            }
+            let _ = tx.commit();
+            return (StatusCode::TOO_MANY_REQUESTS, "pull IP limit reached").into_response();
+        }
+    }
+
+    if !has_recent_pull(0) {
+        let _ = tx.execute(
+            "INSERT INTO subscription_pull_log (subscription_id, ip, user_agent, format, blocked, created_time) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![sub_id, client_ip, ua_short, fmt, now],
+        );
+    }
+    if tx.commit().is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+    }
+
+    let nodes = collect_subscription_nodes(&conn, &grp_ids, src_all != 0, &ib_ids, &src_ids, &opts);
+    // Per-subscription credentials: disabling/expiring/resetting this
+    // subscription removes exactly these from kernel client lists.
+    let (body, content_type) = render_subscription_body(
+        &nodes,
+        fmt,
+        Some(&sub_uuid),
+        Some(&sub_password),
+        Some(&format!("sub-{sub_id}")),
+    );
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    let userinfo = format!(
+        "upload={up}; download={down}; total={limit}; expire={}",
+        if exp_time > 0 { exp_time / 1000 } else { 0 }
+    );
+    if let Ok(hv) = userinfo.parse() {
+        resp_headers.insert("Subscription-Userinfo", hv);
+    }
+    (StatusCode::OK, resp_headers, body).into_response()
+}
+
+pub async fn node_group_list(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let mut sub_refs: Vec<(i64, String, Vec<i64>)> = Vec::new();
+    if let Ok(mut sstmt) = conn.prepare("SELECT id, name, group_ids FROM subscription ORDER BY id ASC") {
+        if let Ok(srows) = sstmt.query_map([], |r| {
+            let gid_csv: String = r.get(2)?;
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, parse_id_list(&gid_csv)))
+        }) {
+            sub_refs = srows.flatten().collect();
+        }
+    }
+    let Ok(mut stmt) = conn
+        .prepare("SELECT id, name, source_all, inbound_ids, source_ids, options, inx, created_time FROM node_group ORDER BY inx ASC, id ASC")
+    else {
+        return err_code(-2, "数据库错误");
+    };
+    let group_count_cache = std::cell::RefCell::new(HashMap::<String, usize>::new());
+    let items: Vec<Value> = stmt
+        .query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let src_all = r.get::<_, i32>(2)? != 0;
+            let ibs: String = r.get(3)?;
+            let srcs: String = r.get(4)?;
+            let opts: String = r.get(5)?;
+            let mut options = serde_json::from_str::<Value>(&opts).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = options.as_object_mut() {
+                obj.entry("regions").or_insert_with(|| json!([]));
+                obj.entry("protocols").or_insert_with(|| json!([]));
+                obj.entry("rename").or_insert_with(|| json!(""));
+            } else {
+                options = json!({ "regions": [], "protocols": [], "rename": "" });
+            }
+            let subs: Vec<Value> = sub_refs
+                .iter()
+                .filter(|(_, _, gids)| gids.contains(&id))
+                .map(|(sid, sname, _)| json!({ "id": sid, "name": sname }))
+                .collect();
+            let cache_key = format!("{src_all}|{ibs}|{srcs}|{opts}");
+            let node_count = {
+                let mut cache = group_count_cache.borrow_mut();
+                *cache.entry(cache_key).or_insert_with(|| {
+                    collect_subscription_nodes(&conn, "", src_all, &ibs, &srcs, &opts).len()
+                })
+            };
+            Ok(json!({
+                "id": id,
+                "name": r.get::<_, String>(1)?,
+                "sourceAll": src_all,
+                "inboundIds": parse_id_list(&ibs),
+                "sourceIds": parse_id_list(&srcs),
+                "options": options,
+                "subscriptions": subs,
+                "nodeCount": node_count,
+                "inx": r.get::<_, i64>(6)?,
+                "createdTime": r.get::<_, i64>(7)?,
+            }))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    ok(json!({ "items": items, "regions": [] }))
+}
+
+pub async fn node_group_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let name = str_field(&req, &["name"]);
+    if name.is_empty() {
+        return err_msg("节点组名称不能为空");
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let now = Utc::now().timestamp_millis();
+    let src_all = if bool_field(&req, &["sourceAll"], false) { 1 } else { 0 };
+    let ibs = join_id_vec(req.get("inboundIds"));
+    let srcs = join_id_vec(req.get("sourceIds"));
+    let opts = req.get("options").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+
+    let saved_id = if id > 0 {
+        let _ = conn.execute(
+            "UPDATE node_group SET name = ?1, source_all = ?2, inbound_ids = ?3, source_ids = ?4, options = ?5, updated_time = ?6 WHERE id = ?7",
+            params![name, src_all, ibs, srcs, opts, now, id],
+        );
+        id
+    } else {
+        let _ = conn.execute(
+            "INSERT INTO node_group (name, source_all, inbound_ids, source_ids, options, created_time, updated_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![name, src_all, ibs, srcs, opts, now],
+        );
+        conn.last_insert_rowid()
+    };
+    ok(json!({ "id": saved_id, "name": name }))
+}
+
+pub async fn node_group_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute("DELETE FROM node_group WHERE id = ?1", params![id]);
+    }
+    ok_empty()
+}
+
+pub async fn node_group_order(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let ids = i64_vec_field(&req, "ids");
+    if let Ok(conn) = state.db.get() {
+        for (idx, id) in ids.into_iter().enumerate() {
+            let _ = conn.execute("UPDATE node_group SET inx = ?1 WHERE id = ?2", params![idx as i64, id]);
+        }
+    }
+    ok_empty()
+}
+
+pub async fn node_group_preview(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let nodes = collect_subscription_nodes(
+        &conn,
+        "",
+        bool_field(&req, &["sourceAll"], false),
+        &join_id_vec(req.get("inboundIds")),
+        &join_id_vec(req.get("sourceIds")),
+        &req.get("options").map(|v| v.to_string()).unwrap_or_else(|| "{}".into()),
+    );
+    let items: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "name": n.name,
+                "original": n.name,
+                "region": n.region,
+                "protocol": n.protocol,
+                "line": "direct",
+            })
+        })
+        .collect();
+    let total = items.len();
+    ok(json!({ "items": items, "total": total, "dropped": 0, "scriptError": "" }))
+}
+
+pub async fn remote_source_list(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let Ok(mut stmt) = conn
+        .prepare("SELECT id, name, url, interval_hours, relay_only, kind, role, enabled, last_fetch, last_error, node_count, userinfo, user_agent, created_time FROM remote_source ORDER BY id ASC")
+    else {
+        return err_code(-2, "数据库错误");
+    };
+    let list: Vec<Value> = stmt
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "url": r.get::<_, String>(2)?,
+                "intervalHours": r.get::<_, i32>(3)?,
+                "relayOnly": r.get::<_, i32>(4)? != 0,
+                "kind": r.get::<_, String>(5)?,
+                "role": r.get::<_, String>(6)?,
+                "enabled": r.get::<_, i32>(7)? != 0,
+                "lastFetch": r.get::<_, i64>(8)?,
+                "lastError": r.get::<_, String>(9)?,
+                "nodeCount": r.get::<_, i32>(10)?,
+                "userinfo": r.get::<_, String>(11)?,
+                "userAgent": r.get::<_, String>(12)?,
+                "createdTime": r.get::<_, i64>(13)?,
+            }))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    ok(json!(list))
+}
+
+pub async fn remote_source_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let name = str_field(&req, &["name"]);
+    let url = str_field(&req, &["url"]);
+    let kind = {
+        let k = str_field(&req, &["kind"]);
+        if k == "file" { "file".to_string() } else { "url".to_string() }
+    };
+    let role = str_field(&req, &["role"]);
+    let content = str_field(&req, &["content"]);
+    if name.is_empty() || (kind != "file" && url.is_empty()) {
+        return err_msg("订阅源名称和地址不能为空");
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let now = Utc::now().timestamp_millis();
+    let saved_id = if id > 0 {
+        let _ = conn.execute(
+            "UPDATE remote_source SET name = ?1, url = ?2, interval_hours = ?3, relay_only = ?4, kind = ?5, role = ?6, enabled = ?7, user_agent = ?8, updated_time = ?9 WHERE id = ?10",
+            params![
+                name,
+                url,
+                i64_field(&req, &["intervalHours"], 0),
+                if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 },
+                kind,
+                role,
+                if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
+                str_field(&req, &["userAgent"]),
+                now,
+                id
+            ],
+        );
+        id
+    } else {
+        let _ = conn.execute(
+            "INSERT INTO remote_source (name, url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, updated_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            params![
+                name,
+                url,
+                i64_field(&req, &["intervalHours"], 0),
+                if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 },
+                kind,
+                role,
+                if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
+                str_field(&req, &["userAgent"]),
+                now
+            ],
+        );
+        conn.last_insert_rowid()
+    };
+    drop(conn);
+
+    let sync_res = if kind == "file" {
+        if content.trim().is_empty() {
+            Ok((0, 0))
+        } else {
+            apply_remote_source_body(&state, saved_id, &content, "").await
+        }
+    } else {
+        refresh_remote_source_by_id(&state, saved_id).await.map(|c| (c, 0))
+    };
+    let (added, removed, errs) = match sync_res {
+        Ok((a, r)) => (a, r, Vec::<String>::new()),
+        Err(e) => (0, 0, vec![e]),
+    };
+    let source = load_remote_source_item(&state, saved_id)
+        .unwrap_or_else(|| json!({ "id": saved_id, "name": name }));
+    ok(json!({
+        "source": source,
+        "result": {
+            "added": added,
+            "updated": 0,
+            "removed": removed,
+            "kept": 0,
+            "errors": errs,
+        }
+    }))
+}
+
+pub async fn remote_source_refresh(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    match refresh_remote_source_by_id(&state, id).await {
+        Ok(cnt) => {
+            let source = load_remote_source_item(&state, id).unwrap_or_else(|| json!({ "id": id }));
+            ok(json!({
+                "source": source,
+                "result": {
+                    "added": cnt,
+                    "updated": 0,
+                    "removed": 0,
+                    "kept": 0,
+                    "errors": [],
+                }
+            }))
+        }
+        Err(e) => err_msg(e),
+    }
+}
+
+fn load_remote_source_item(state: &AppState, id: i64) -> Option<Value> {
+    let conn = state.db.get().ok()?;
+    conn.query_row(
+        "SELECT id, name, url, interval_hours, relay_only, kind, role, enabled, last_fetch, last_error, node_count, userinfo, user_agent FROM remote_source WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "url": r.get::<_, String>(2)?,
+                "intervalHours": r.get::<_, i64>(3)?,
+                "relayOnly": r.get::<_, i32>(4)? != 0,
+                "kind": r.get::<_, String>(5)?,
+                "role": r.get::<_, String>(6)?,
+                "enabled": r.get::<_, i32>(7)? != 0,
+                "lastFetch": r.get::<_, i64>(8)?,
+                "lastError": r.get::<_, String>(9)?,
+                "nodeCount": r.get::<_, i32>(10)?,
+                "userinfo": r.get::<_, String>(11)?,
+                "userAgent": r.get::<_, String>(12)?,
+            }))
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub async fn refresh_remote_source_by_id(state: &AppState, id: i64) -> Result<usize, String> {
+    let (url, ua) = {
+        let conn = state.db.get().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT url, user_agent FROM remote_source WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .map_err(|_| "订阅源不存在".to_string())?
+    };
+    let ua_opt = (!ua.trim().is_empty()).then_some(ua.trim());
+    let (bytes, headers) = match fetch_public_http_bytes(&url, ua_opt, 10 * 1024 * 1024).await {
+        Ok(res) => res,
+        Err(err) => {
+            if let Ok(conn) = state.db.get() {
+                let now = Utc::now().timestamp_millis();
+                let _ = conn.execute(
+                    "UPDATE remote_source SET last_error = ?1, updated_time = ?2 WHERE id = ?3",
+                    params![err, now, id],
+                );
+            }
+            return Err(err);
+        }
+    };
+    let userinfo = headers
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = String::from_utf8_lossy(&bytes).to_string();
+    let (added, _) = apply_remote_source_body(state, id, &body, &userinfo).await?;
+    Ok(added)
+}
+
+async fn apply_remote_source_body(
+    state: &AppState,
+    id: i64,
+    body: &str,
+    userinfo: &str,
+) -> Result<(usize, usize), String> {
+    let parsed = parse_import_text(body);
+    let parsed_total = parsed.len();
+    let (nodes, dropped, truncated) = sanitize_remote_nodes(parsed);
+    let limit_note = if dropped > 0 || truncated {
+        format!(
+            "远程源节点已限制: 解析 {parsed_total} 个, 入库 {} 个, 丢弃/截断 {dropped} 个 (单源上限 {MAX_REMOTE_SOURCE_NODES})",
+            nodes.len()
+        )
+    } else {
+        String::new()
+    };
+    let now = Utc::now().timestamp_millis();
+
+    let mut conn = state.db.get().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let removed = tx
+        .execute("DELETE FROM node_inbound WHERE source_id = ?1", params![id])
+        .unwrap_or(0);
+    for (idx, n) in nodes.iter().enumerate() {
+        let extra = json!({ "server": n.server });
+        let _ = tx.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_host, enabled, created_time, updated_time, source_id, source_order, imported_name)
+             VALUES (0, 0, ?1, ?2, '::', ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9, ?10, ?11, ?1)",
+            params![
+                n.name, n.protocol, n.port as i64, n.transport.to_string(), n.security.to_string(),
+                n.settings.to_string(), extra.to_string(), n.server, now, id, idx as i64
+            ],
+        );
+    }
+    let _ = tx.execute(
+        "UPDATE remote_source SET last_fetch = ?1, last_error = ?2, node_count = ?3, userinfo = ?4, updated_time = ?1 WHERE id = ?5",
+        params![now, limit_note, nodes.len() as i32, userinfo, id],
+    );
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((nodes.len(), removed))
+}
+
+pub async fn remote_source_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let keep = bool_field(&req, &["keepNodes"], false);
+    if let Ok(conn) = state.db.get() {
+        if !keep {
+            let _ = conn.execute("DELETE FROM node_inbound WHERE source_id = ?1", params![id]);
+        } else {
+            let _ = conn.execute("UPDATE node_inbound SET source_id = 0 WHERE source_id = ?1", params![id]);
+        }
+        let _ = conn.execute("DELETE FROM remote_source WHERE id = ?1", params![id]);
+    }
+    ok_empty()
+}
+
+pub async fn template_catalog() -> ApiResult {
+    ok(json!([]))
+}
+
+pub async fn template_list(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, kind, content, builder_config, source_url, last_fetch, last_error, created_time, updated_time FROM subscription_template ORDER BY id ASC",
+    ) else {
+        return err_code(-2, "数据库错误");
+    };
+    let list: Vec<Value> = stmt
+        .query_map([], template_row_to_json)
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    ok(json!(list))
+}
+
+fn template_row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let builder_raw: String = r.get(4)?;
+    let builder = serde_json::from_str::<Value>(&builder_raw)
+        .ok()
+        .filter(|v| v.is_object());
+    let mut obj = json!({
+        "id": r.get::<_, i64>(0)?,
+        "name": r.get::<_, String>(1)?,
+        "kind": r.get::<_, String>(2)?,
+        "content": r.get::<_, String>(3)?,
+        "sourceUrl": r.get::<_, String>(5)?,
+        "lastFetch": r.get::<_, i64>(6)?,
+        "lastError": r.get::<_, String>(7)?,
+        "updatedTime": r.get::<_, i64>(9)?,
+        "usedBy": 0,
+        "groups": 0,
+        "autoGroups": 0,
+        "rules": 0,
+    });
+    if let Some(b) = builder {
+        obj["builder"] = b;
+    }
+    Ok(obj)
+}
+
+pub async fn template_check(Json(req): Json<Value>) -> ApiResult {
+    let content = str_field(&req, &["content"]);
+    ok(json!({
+        "serviceGroups": [],
+        "summary": {
+            "groups": [],
+            "rules": 0,
+            "providers": 0,
+            "warnings": [],
+        },
+        "autoGroups": 0,
+        "sample": "",
+        "nodes": 0,
+        "content": content,
+    }))
+}
+
+pub async fn template_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    let name = str_field(&req, &["name"]);
+    let kind = str_field(&req, &["kind"]);
+    let content = str_field(&req, &["content"]);
+    let builder_cfg = req
+        .get("builder")
+        .or_else(|| req.get("builderConfig"))
+        .filter(|v| !v.is_null())
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let source_url = str_field(&req, &["sourceUrl"]);
+    let now = Utc::now().timestamp_millis();
+
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let saved_id = if id > 0 {
+        let _ = conn.execute(
+            "UPDATE subscription_template SET name = ?1, kind = ?2, content = ?3, builder_config = ?4, source_url = ?5, updated_time = ?6 WHERE id = ?7",
+            params![name, kind, content, builder_cfg, source_url, now, id],
+        );
+        id
+    } else {
+        let _ = conn.execute(
+            "INSERT INTO subscription_template (name, kind, content, builder_config, source_url, created_time, updated_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![name, kind, content, builder_cfg, source_url, now],
+        );
+        conn.last_insert_rowid()
+    };
+    let full = conn
+        .query_row(
+            "SELECT id, name, kind, content, builder_config, source_url, last_fetch, last_error, created_time, updated_time FROM subscription_template WHERE id = ?1",
+            params![saved_id],
+            template_row_to_json,
+        )
+        .ok()
+        .unwrap_or_else(|| json!({ "id": saved_id, "name": name, "kind": kind }));
+    ok(full)
+}
+
+pub async fn template_refresh(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("模板 ID 不能为空");
+    }
+    let source_url: String = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        match conn
+            .query_row(
+                "SELECT source_url FROM subscription_template WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        {
+            Some(u) => u,
+            None => return err_msg("模板不存在"),
+        }
+    };
+    if source_url.trim().is_empty() {
+        return err_msg("该模板未配置远程订阅源 URL");
+    }
+
+    let fetched = fetch_public_http_bytes(&source_url, None, 2 * 1024 * 1024).await;
+    let now = Utc::now().timestamp_millis();
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    match fetched {
+        Ok((bytes, _)) => {
+            let content = String::from_utf8_lossy(&bytes).to_string();
+            if let Err(e) = conn.execute(
+                "UPDATE subscription_template SET content = ?1, last_fetch = ?2, last_error = '', updated_time = ?2 WHERE id = ?3",
+                params![content, now, id],
+            ) {
+                return err_code(-2, format!("更新模板失败: {e}"));
+            }
+            let full = conn
+                .query_row(
+                    "SELECT id, name, kind, content, builder_config, source_url, last_fetch, last_error, created_time, updated_time FROM subscription_template WHERE id = ?1",
+                    params![id],
+                    template_row_to_json,
+                )
+                .ok()
+                .unwrap_or_else(|| json!({ "id": id, "content": content }));
+            ok(full)
+        }
+        Err(err) => {
+            let _ = conn.execute(
+                "UPDATE subscription_template SET last_error = ?1, updated_time = ?2 WHERE id = ?3",
+                params![err, now, id],
+            );
+            err_msg(err)
+        }
+    }
+}
+
+pub async fn template_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute("DELETE FROM subscription_template WHERE id = ?1", params![id]);
+    }
+    ok_empty()
+}
+
+pub async fn icon_library_list() -> ApiResult {
+    ok(json!({ "libraries": [], "defaults": {} }))
+}
+pub async fn icon_library_icons() -> ApiResult {
+    ok(json!({ "name": "", "icons": [] }))
+}
+pub async fn icon_library_save() -> ApiResult {
+    ok(json!([]))
+}
+pub async fn icon_library_delete() -> ApiResult {
+    ok(json!([]))
+}
+
+fn join_id_vec(val: Option<&Value>) -> String {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_i64())
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+}
+
+fn load_subscription_item(conn: &rusqlite::Connection, sub_id: i64) -> Option<Value> {
+    load_subscription_item_cached(conn, sub_id, &mut HashMap::new(), None)
+}
+
+fn load_subscription_item_cached(
+    conn: &rusqlite::Connection,
+    sub_id: i64,
+    count_cache_in: &mut HashMap<String, usize>,
+    pull_counts: Option<&HashMap<i64, i64>>,
+) -> Option<Value> {
+    let count_cache = std::cell::RefCell::new(std::mem::take(count_cache_in));
+    let row = conn
+        .query_row(
+            "SELECT s.id, s.name, s.kind, s.token, s.uuid, s.password, s.source_all, s.inbound_ids, s.source_ids, s.group_ids, s.options, s.expire_time, s.enabled, s.upload_bytes, s.download_bytes, s.traffic_limit, s.reset_day, s.traffic_since, s.max_online_ips, s.ip_action, s.ip_suspend_minutes, s.ip_suspended_until, s.max_pull_ips, s.remark, s.pinned, s.group_name, s.tags, s.user_id, COALESCE(u.user, ''), s.inx, s.created_time
+             FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id WHERE s.id = ?1",
+            params![sub_id],
+            |r| {
+                let id: i64 = r.get(0)?;
+                let token: String = r.get(3)?;
+                let source_all = r.get::<_, i32>(6)? != 0;
+                let ib_csv: String = r.get(7)?;
+                let src_csv: String = r.get(8)?;
+                let gid_csv: String = r.get(9)?;
+                let opts: String = r.get(10)?;
+                let expire_time: i64 = r.get(11)?;
+                let enabled = r.get::<_, i32>(12)? != 0;
+                let upload_bytes: i64 = r.get(13)?;
+                let download_bytes: i64 = r.get(14)?;
+                let traffic_limit: i64 = r.get(15)?;
+                let tags_raw: String = r.get(26)?;
+                let user_id: i64 = r.get(27)?;
+                let user_name: String = r.get(28)?;
+                let now = Utc::now().timestamp_millis();
+                let over_quota = traffic_limit > 0 && (upload_bytes.saturating_add(download_bytes)) >= traffic_limit;
+                let not_expired = expire_time == 0 || expire_time > now;
+                let active = enabled && !over_quota && not_expired;
+                let cache_key =
+                    format!("{gid_csv}|{source_all}|{ib_csv}|{src_csv}|{opts}");
+                let node_count = {
+                    let mut cache = count_cache.borrow_mut();
+                    *cache.entry(cache_key).or_insert_with(|| {
+                        collect_subscription_nodes(
+                            conn,
+                            &gid_csv,
+                            source_all,
+                            &ib_csv,
+                            &src_csv,
+                            &opts,
+                        )
+                        .len()
+                    })
+                };
+                let pull_ip_count_24h: i64 = match pull_counts {
+                    Some(counts) => counts.get(&id).copied().unwrap_or(0),
+                    None => {
+                        let since_24h = now - 86_400_000;
+                        conn.query_row(
+                            "SELECT COUNT(DISTINCT ip) FROM subscription_pull_log WHERE subscription_id = ?1 AND created_time >= ?2 AND blocked = 0",
+                            params![id, since_24h],
+                            |cr| cr.get(0),
+                        )
+                        .unwrap_or(0)
+                    }
+                };
+                Ok(json!({
+                    "id": id,
+                    "name": r.get::<_, String>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "token": token,
+                    "path": format!("/api/v1/open_api/sub/{token}"),
+                    "uuid": r.get::<_, String>(4)?,
+                    "password": r.get::<_, String>(5)?,
+                    "sourceAll": source_all,
+                    "inboundIds": parse_id_list(&ib_csv),
+                    "sourceIds": parse_id_list(&src_csv),
+                    "groupIds": parse_id_list(&gid_csv),
+                    "sharedIds": [],
+                    "options": serde_json::from_str::<Value>(&opts).unwrap_or_else(|_| json!({})),
+                    "expireTime": expire_time,
+                    "enabled": enabled,
+                    "active": active,
+                    "overQuota": over_quota,
+                    "nodeCount": node_count,
+                    "uploadBytes": upload_bytes,
+                    "downloadBytes": download_bytes,
+                    "trafficLimit": traffic_limit,
+                    "resetDay": r.get::<_, i32>(16)?,
+                    "trafficSince": r.get::<_, i64>(17)?,
+                    "maxOnlineIps": r.get::<_, i32>(18)?,
+                    "ipAction": r.get::<_, String>(19)?,
+                    "ipSuspendMinutes": r.get::<_, i32>(20)?,
+                    "ipSuspendedUntil": r.get::<_, i64>(21)?,
+                    "maxPullIps": r.get::<_, i32>(22)?,
+                    "onlineIpCount": 0,
+                    "pullIpCount24h": pull_ip_count_24h,
+                    "remark": r.get::<_, String>(23)?,
+                    "pinned": r.get::<_, i32>(24)? != 0,
+                    "group": r.get::<_, String>(25)?,
+                    "tags": parse_tags_vec(&tags_raw),
+                    "userId": user_id,
+                    "userName": user_name,
+                    "inx": r.get::<_, i64>(29)?,
+                    "createdTime": r.get::<_, i64>(30)?,
+                }))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    *count_cache_in = count_cache.into_inner();
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::share::ShareNode;
+
+    fn node(name: &str, server: &str, port: u16, uuid: &str) -> ShareNode {
+        ShareNode {
+            id: 0,
+            name: name.into(),
+            protocol: "vless".into(),
+            server: server.into(),
+            port,
+            settings: json!({ "uuid": uuid }),
+            transport: json!({}),
+            security: json!({}),
+            extra: json!({}),
+            region: String::new(),
+            tags: String::new(),
+            remark: String::new(),
+        }
+    }
+
+    #[test]
+    fn remote_nodes_deduped_and_field_capped() {
+        let long_name = "x".repeat(300);
+        let (kept, dropped, truncated) = sanitize_remote_nodes(vec![
+            node("a", "1.2.3.4", 443, "u1"),
+            node("a-copy", "1.2.3.4", 443, "u1"),
+            node(&long_name, "5.6.7.8", 443, "u2"),
+            node("bad-server", &"y".repeat(300), 443, "u3"),
+            node("empty", "", 443, "u4"),
+        ]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(dropped, 3);
+        assert!(!truncated);
+        assert_eq!(kept[1].name.chars().count(), 256);
+    }
+
+    #[test]
+    fn remote_nodes_truncated_at_cap() {
+        let nodes: Vec<ShareNode> = (0..(MAX_REMOTE_SOURCE_NODES + 5))
+            .map(|i| node(&format!("n{i}"), "1.2.3.4", 443, &format!("u{i}")))
+            .collect();
+        let (kept, dropped, truncated) = sanitize_remote_nodes(nodes);
+        assert_eq!(kept.len(), MAX_REMOTE_SOURCE_NODES);
+        assert_eq!(dropped, 5);
+        assert!(truncated);
+    }
+}

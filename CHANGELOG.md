@@ -1,0 +1,23 @@
+# Changelog
+
+## v4.0.0 (2026-12-16)
+
+基于 kure29/flyx 使用 Rust 完整重构的首个公开版本。
+
+### 安全修复（相对早期内部版本）
+- 按订阅可撤销的入站凭据：禁用/过期/超量订阅的客户端从内核配置中移除，单凭据协议自动轮换密码
+- 遥测归属校验、计数防伪造与速率上限、配额封锁竞态修复
+- nft 白名单/限速/端口跳跃 fail-closed：配置非法或 nft 同步失败时拒绝启动内核
+- 备份导出支持 PBKDF2 + AES-256-GCM 密码加密，敏感字段导入需显式确认
+- 私网转发目标双重策略（面板意图 + agent 本地开关），元数据/环回等地址始终拒绝
+- 内核下载 SHA-256 pin：latest 自动解析官方 release 并固定哈希，后续校验
+- 内核进程权限降级（每内核独立 uid）、agent 最小权限 systemd 沙箱
+- 登录渐进锁定、弱口令策略、节点密钥强度与 wss 校验
+
+### 功能
+- 多内核管理：Xray / sing-box / Snell / Mieru，17 种入站组合经 mihomo 实测连通
+- VLESS Encryption（ML-KEM-768、random、0-RTT、Vision），密钥由节点 Xray 自动生成
+- sing-box ACME 自动证书（agent 侧申请，HTTP-01 / Cloudflare / 阿里云 DNS-01）
+- SS + ShadowTLS（sing-box detour）、入站 mihomo 节点预览（按 mihomo wiki 字段排序）
+- 入站端口留空自动分配、编辑留空保留原端口
+- Reality 默认 minClientVer 1.8.0，兼容 mihomo/sing-box 客户端

@@ -1,0 +1,1039 @@
+use crate::config::{validate_ws_url, AgentConfig, AGENT_VERSION};
+use crate::kernel::KernelManager;
+use crate::metrics::MetricsCollector;
+use crate::nft_forward::NftForwardManager;
+use crate::{probe, tune};
+use chrono::Utc;
+use flyx_common::crypto::{
+    ws_aad, ws_auth_key_id, ws_auth_mac, AesCrypto, ReplayGuard, WS_DIR_AGENT_TO_PANEL,
+    WS_DIR_PANEL_TO_AGENT,
+};
+use flyx_common::protocol::{
+    CommandResponse, EncryptedMessage, KernelApplyRequest, KernelControlRequest, MuxConfig,
+    NftBlockRequest, NftForwardPlan, PingRequest, ServiceCheckRequest, SystemInfo,
+    TracerouteRequest, TuneApplyRequest, WsCommand,
+};
+use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{interval, sleep, sleep_until, timeout, Duration, Instant, MissedTickBehavior};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{
+        client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig, Message,
+    },
+};
+use tracing::{debug, error, info, warn};
+
+async fn collect_metrics_blocking(
+    metrics: Arc<std::sync::Mutex<MetricsCollector>>,
+    include_facts: bool,
+) -> Option<SystemInfo> {
+    tokio::task::spawn_blocking(move || {
+        metrics
+            .lock()
+            .ok()
+            .map(|mut m| m.collect(include_facts, AGENT_VERSION))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn load_replay_guard(path: &Path) -> ReplayGuard {
+    let mut guard = ReplayGuard::new(4096);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return guard;
+    };
+    let nonces: Vec<[u8; 12]> = raw
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.len() != 24 {
+                return None;
+            }
+            let bytes = hex::decode(trimmed).ok()?;
+            if bytes.len() != 12 {
+                return None;
+            }
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&bytes);
+            Some(nonce)
+        })
+        .collect();
+    guard.restore_nonces(nonces);
+    guard
+}
+
+struct ReplayPersister {
+    path: PathBuf,
+    mu: Mutex<()>,
+}
+
+impl ReplayPersister {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            mu: Mutex::new(()),
+        }
+    }
+
+    async fn save(&self, guard: &Mutex<ReplayGuard>) {
+        let _persist_guard = self.mu.lock().await;
+        let nonces = guard.lock().await.export_nonces();
+        let mut out = String::new();
+        for nonce in &nonces {
+            out.push_str(&hex::encode(nonce));
+            out.push('\n');
+        }
+        if let Err(e) = crate::config::write_file_atomic(&self.path, out.as_bytes()) {
+            warn!(%e, "failed to persist agent replay guard");
+        }
+    }
+}
+
+async fn fetch_ws_challenge(cfg: &AgentConfig) -> Option<String> {
+    let base = cfg.http_base_url().ok()?;
+    let url = format!("{base}/api/v1/open_api/agent/challenge");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("flyx-agent/4.0")
+        .build()
+        .ok()?;
+    let resp = timeout(Duration::from_secs(15), client.get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    if body.get("code").and_then(|v| v.as_i64()) != Some(0) {
+        return None;
+    }
+    let challenge = body.get("data")?.get("challenge")?.as_str()?;
+    if challenge.len() != 64 || !challenge.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(challenge.to_ascii_lowercase())
+}
+
+
+/// M17: command classification for pool isolation. Control commands
+/// (state-changing: nft apply/block/clear, kernel apply/control, mux,
+/// tune, uninstall) must never be crowded out by diagnostics. Unknown
+/// commands get the least-privilege probe pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandClass {
+    /// Serial lane for nft forward state (apply/block/clear/uninstall).
+    ControlNft,
+    /// Serial lane for kernel state (apply/control/mux).
+    ControlKernel,
+    /// Serial lane for system tuning changes.
+    ControlTune,
+    /// Diagnostics/reads: independent bounded pool, shed load first.
+    Probe,
+}
+
+fn classify_command(cmd_type: &str) -> CommandClass {
+    match cmd_type {
+        "NftForwardApply" | "NftForwardSetBlocked" | "NftForwardClear" | "UninstallAgent" => {
+            CommandClass::ControlNft
+        }
+        "KernelApply" | "KernelControl" | "KernelMuxApply" => CommandClass::ControlKernel,
+        "TuneApply" | "TuneStart" | "TuneRestore" | "TuneCancel" => CommandClass::ControlTune,
+        _ => CommandClass::Probe,
+    }
+}
+
+/// Per-command execution timeout. KernelApply may download a kernel
+/// binary, hence the generous bound; probes are shed quickly.
+fn command_timeout(cmd_type: &str) -> Duration {
+    match cmd_type {
+        "ping" => Duration::from_secs(5),
+        "KernelApply" => Duration::from_secs(600),
+        "KernelControl" => Duration::from_secs(120),
+        "NftForwardApply" | "KernelMuxApply" => Duration::from_secs(60),
+        "Traceroute" => Duration::from_secs(120),
+        "ServiceMonitorCheck" => Duration::from_secs(60),
+        "TuneApply" | "TuneStart" | "TuneRestore" => Duration::from_secs(60),
+        _ => Duration::from_secs(30),
+    }
+}
+
+fn response_type(cmd_type: &str) -> String {
+    match cmd_type {
+        "ping" => "pong".into(),
+        "info_request" => "info_response".into(),
+        other => format!("{other}Response"),
+    }
+}
+
+const PROBE_POOL_SIZE: usize = 16;
+const CONTROL_QUEUE_SIZE: usize = 64;
+
+struct QueuedCommand {
+    /// Agent-local monotonic receive sequence (M17): lane workers are
+    /// FIFO, so same-resource control commands execute in receive order
+    /// and can never reorder-overwrite each other.
+    seq: u64,
+    cmd: WsCommand,
+}
+
+/// Run a probe future with a timeout; on expiry the future is dropped
+/// (probes are read-only diagnostics, cancellation-safe) and the caller
+/// replies with an error instead of leaving the panel waiting.
+async fn run_probe_with_timeout<F>(fut: F, limit: Duration) -> Option<CommandResponse>
+where
+    F: std::future::Future<Output = CommandResponse>,
+{
+    timeout(limit, fut).await.ok()
+}
+
+/// Run a control future: if it exceeds the limit we report a timeout
+/// error to the panel immediately, but keep awaiting the operation to
+/// completion before the lane proceeds. Cancelling e.g. an nft apply
+/// mid-flight could leave half-applied state while claiming failure;
+/// instead the operation finishes (state converges to the commanded
+/// one), serial order is preserved, and the panel's retry/reconcile
+/// observes the true state. The timeout response therefore says the
+/// outcome is unknown, never that it succeeded.
+async fn run_control_with_timeout<F, T>(
+    fut: F,
+    limit: Duration,
+    on_timeout: T,
+) -> (CommandResponse, bool)
+where
+    F: std::future::Future<Output = CommandResponse>,
+    T: FnOnce(),
+{
+    tokio::pin!(fut);
+    match timeout(limit, &mut fut).await {
+        Ok(resp) => (resp, false),
+        Err(_) => {
+            on_timeout();
+            (fut.await, true)
+        }
+    }
+}
+
+pub async fn run_agent(
+    cfg: AgentConfig,
+    nft: Arc<NftForwardManager>,
+    kernel: Arc<KernelManager>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let crypto = match AesCrypto::new_ws_v2(&cfg.secret) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            error!(%e, "invalid agent secret");
+            return;
+        }
+    };
+
+    let metrics = Arc::new(std::sync::Mutex::new(MetricsCollector::new()));
+
+    // Separate background supervisor and DNS refresh tasks so slow DNS never stalls kernel supervision
+    let sup_handle = {
+        let kernel_bg = kernel.clone();
+        let mut sd = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut sup_tick = interval(Duration::from_secs(5));
+            sup_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = sd.changed() => {
+                        if *sd.borrow() { break; }
+                    }
+                    _ = sup_tick.tick() => {
+                        if *sd.borrow() { break; }
+                        kernel_bg.supervise_tick().await;
+                    }
+                }
+            }
+        })
+    };
+    let dns_handle = {
+        let nft_bg = nft.clone();
+        let mut sd = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut dns_tick = interval(Duration::from_secs(60));
+            dns_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = sd.changed() => {
+                        if *sd.borrow() { break; }
+                    }
+                    _ = dns_tick.tick() => {
+                        if *sd.borrow() { break; }
+                        nft_bg.refresh_dns_if_changed().await;
+                    }
+                }
+            }
+        })
+    };
+
+    let mut backoff_secs = 2u64;
+    let replay_path = cfg.data_dir.join("ws-replay.txt");
+    let replay_guard = Arc::new(Mutex::new(load_replay_guard(&replay_path)));
+    let replay_persister = Arc::new(ReplayPersister::new(replay_path));
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let url = match cfg.ws_url() {
+            Ok(u) => u,
+            Err(e) => {
+                error!(%e, "invalid websocket configuration");
+                break;
+            }
+        };
+        // M24 defense in depth: config load already gates this, re-check
+        // before every (re)connect with the shared rule.
+        if let Err(reason) = validate_ws_url(&url, cfg.allow_insecure_ws) {
+            error!(
+                panel = %cfg.addr,
+                %reason,
+                "refusing plaintext ws:// connection to non-loopback host without --allow-insecure-ws"
+            );
+            break;
+        }
+        if url.starts_with("ws://") {
+            warn!(panel = %cfg.addr, "connecting over plaintext ws://; use wss:// in production");
+        }
+        info!(panel = %cfg.addr, scheme = %cfg.scheme, "connecting to flyx panel");
+
+        let challenge = fetch_ws_challenge(&cfg).await;
+        let req_opt = match challenge {
+            Some(challenge) => match url.into_client_request() {
+                Ok(mut req) => {
+                    let auth_ts = Utc::now().timestamp_millis();
+                    let key_id = ws_auth_key_id(&cfg.secret);
+                    let auth_mac = ws_auth_mac(&cfg.secret, auth_ts, &challenge);
+                    match (
+                        HeaderValue::from_str(&key_id),
+                        HeaderValue::from_str(&auth_ts.to_string()),
+                        HeaderValue::from_str(&auth_mac),
+                        HeaderValue::from_str(&challenge),
+                    ) {
+                        (Ok(kid_hv), Ok(ts_hv), Ok(mac_hv), Ok(challenge_hv)) => {
+                            req.headers_mut().insert("x-ws-kdf", HeaderValue::from_static("v2"));
+                            req.headers_mut().insert("x-node-key-id", kid_hv);
+                            req.headers_mut().insert("x-node-auth-ts", ts_hv);
+                            req.headers_mut().insert("x-node-auth", mac_hv);
+                            req.headers_mut().insert("x-node-challenge", challenge_hv);
+                            Some(req)
+                        }
+                        _ => {
+                            error!("failed to construct websocket auth headers");
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(%e, "invalid websocket request url");
+                    None
+                }
+            },
+            None => {
+                warn!("failed to fetch a one-time websocket challenge from the panel");
+                None
+            }
+        };
+
+        if let Some(req) = req_opt {
+            let ws_cfg = WebSocketConfig {
+                max_message_size: Some(4 << 20),
+                max_frame_size: Some(1 << 20),
+                ..WebSocketConfig::default()
+            };
+            let connect_outcome = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    None
+                }
+                res = timeout(Duration::from_secs(15), connect_async_with_config(req, Some(ws_cfg), false)) => Some(res),
+            };
+
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            if let Some(Ok(Ok((ws_stream, _)))) = connect_outcome {
+                info!("connected to flyx panel");
+                backoff_secs = 2;
+                let (mut write, mut read) = ws_stream.split();
+                let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+
+                // M17: per-connection command routing. Probes use an
+                // independent semaphore pool; control commands go to
+                // bounded FIFO lanes (one serial worker per resource),
+                // so diagnostics can never crowd out block/apply/clear
+                // and same-resource control commands cannot reorder.
+                let probe_sem = Arc::new(Semaphore::new(PROBE_POOL_SIZE));
+                let conn_alive = Arc::new(AtomicBool::new(true));
+                let cmd_seq = Arc::new(AtomicU64::new(0));
+                let (nft_lane_tx, nft_lane_rx) = mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
+                let (kernel_lane_tx, kernel_lane_rx) =
+                    mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
+                let (tune_lane_tx, tune_lane_rx) =
+                    mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
+                for lane_rx in [nft_lane_rx, kernel_lane_rx, tune_lane_rx] {
+                    spawn_control_lane(
+                        lane_rx,
+                        nft.clone(),
+                        kernel.clone(),
+                        metrics.clone(),
+                        crypto.clone(),
+                        out_tx.clone(),
+                        conn_alive.clone(),
+                    );
+                }
+
+                // Send initial metrics + host facts right away
+                if let Some(info_payload) = collect_metrics_blocking(metrics.clone(), true).await {
+                    if let Ok(text) = encrypt_json(&crypto, &info_payload) {
+                        let _ = out_tx.send(Message::Text(text)).await;
+                    }
+                }
+
+                // Writer task with 30s keepalive Ping
+                let write_task = tokio::spawn(async move {
+                    let mut ping_tick = interval(Duration::from_secs(30));
+                    ping_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    ping_tick.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = ping_tick.tick() => {
+                                match timeout(Duration::from_secs(15), write.send(Message::Ping(Vec::new()))).await {
+                                    Ok(Ok(())) => {}
+                                    _ => break,
+                                }
+                            }
+                            opt = out_rx.recv() => {
+                                let Some(msg) = opt else {
+                                    break;
+                                };
+                                let is_close = matches!(msg, Message::Close(_));
+                                match timeout(Duration::from_secs(15), write.send(msg)).await {
+                                    Ok(Ok(())) if !is_close => {}
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Periodic telemetry ticker (skip initial t=0 tick since we just collected above)
+                let mut metrics_tick = interval(Duration::from_secs(2));
+                metrics_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                metrics_tick.tick().await;
+                let mut counter_tick = interval(Duration::from_secs(10));
+                counter_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                counter_tick.tick().await;
+                let counter_inflight = Arc::new(AtomicBool::new(false));
+                let mut idle_deadline = Instant::now() + Duration::from_secs(90);
+
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                let _ = out_tx.try_send(Message::Close(None));
+                                sleep(Duration::from_millis(50)).await;
+                                break;
+                            }
+                        }
+                        _ = sleep_until(idle_deadline) => {
+                            warn!("panel websocket read idle timeout");
+                            break;
+                        }
+                        _ = metrics_tick.tick() => {
+                            if let Some(info_payload) = collect_metrics_blocking(metrics.clone(), false).await {
+                                if let Ok(text) = encrypt_json(&crypto, &info_payload) {
+                                    match out_tx.try_send(Message::Text(text)) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            debug!("dropping metrics telemetry frame because ws send queue is full");
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    }
+                                }
+                            }
+                        }
+                        _ = counter_tick.tick() => {
+                            if counter_inflight.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                                let inflight = counter_inflight.clone();
+                                let nft_c = nft.clone();
+                                let kernel_c = kernel.clone();
+                                let cr = crypto.clone();
+                                let tx = out_tx.clone();
+                                tokio::spawn(async move {
+                                    let nft_counters = nft_c.collect_counters().await;
+                                    let k_status = kernel_c.status().await;
+                                    let report = json!({
+                                        "type": "AgentTelemetry",
+                                        "nftCounters": nft_counters,
+                                        "kernelStatus": k_status,
+                                    });
+                                    if let Ok(text) = encrypt_json(&cr, &report) {
+                                        match tx.try_send(Message::Text(text)) {
+                                            Ok(()) => {}
+                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                                debug!("dropping counter telemetry frame because ws send queue is full");
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => {}
+                                        }
+                                    }
+                                    inflight.store(false, Ordering::SeqCst);
+                                });
+                            }
+                        }
+                        msg_opt = read.next() => {
+                            match msg_opt {
+                                Some(Ok(Message::Text(txt))) => {
+                                    idle_deadline = Instant::now() + Duration::from_secs(90);
+                                    // M17: authenticate/decrypt/replay-check
+                                    // BEFORE occupying any pool permit, so
+                                    // unauthenticated frames cannot exhaust
+                                    // the command pools.
+                                    let Some(cmd) = authenticate_text(
+                                        &txt, &crypto, &replay_guard, &replay_persister,
+                                    ).await else {
+                                        continue;
+                                    };
+                                    let seq = cmd_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                    match classify_command(&cmd.r#type) {
+                                        CommandClass::Probe => {
+                                            match probe_sem.clone().try_acquire_owned() {
+                                                Ok(permit) => {
+                                                    spawn_probe(cmd, permit, nft.clone(), kernel.clone(), metrics.clone(), crypto.clone(), out_tx.clone());
+                                                }
+                                                Err(_) => {
+                                                    // Shed load with an explicit
+                                                    // error, never a silent drop
+                                                    // that leaves the panel waiting.
+                                                    warn!(seq, cmd = %cmd.r#type, "probe pool full, rejecting diagnostic command");
+                                                    send_error_reply(&crypto, &out_tx, &cmd, "agent 诊断命令池已满，请稍后重试");
+                                                }
+                                            }
+                                        }
+                                        class => {
+                                            let lane = match class {
+                                                CommandClass::ControlNft => &nft_lane_tx,
+                                                CommandClass::ControlKernel => &kernel_lane_tx,
+                                                _ => &tune_lane_tx,
+                                            };
+                                            if let Err(e) = lane.try_send(QueuedCommand { seq, cmd }) {
+                                                let cmd = e.into_inner().cmd;
+                                                warn!(seq, cmd = %cmd.r#type, "control queue full, rejecting command");
+                                                send_error_reply(&crypto, &out_tx, &cmd, "agent 控制命令队列已满，请稍后重试");
+                                            }
+                                        }
+                                    }
+                                }
+                                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                                    idle_deadline = Instant::now() + Duration::from_secs(90);
+                                }
+                                Some(Ok(Message::Close(_))) | None => {
+                                    warn!("panel websocket closed");
+                                    break;
+                                }
+                                Some(Err(e)) => {
+                                    warn!(%e, "panel websocket read error");
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                // Queued-but-not-started control commands from this
+                // connection are skipped by lane workers; the panel
+                // resyncs desired state after reconnecting.
+                conn_alive.store(false, Ordering::SeqCst);
+                write_task.abort();
+            } else if let Some(Ok(Err(e))) = connect_outcome {
+                warn!(%e, "websocket connect failed");
+            } else if let Some(Err(_)) = connect_outcome {
+                warn!("websocket connect timed out");
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let jitter: u64 = rand::thread_rng().gen_range(0..=1000);
+        let wait = Duration::from_secs(backoff_secs) + Duration::from_millis(jitter);
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = sleep(wait) => {}
+        }
+        backoff_secs = (backoff_secs * 2).min(30);
+    }
+    if !*shutdown_rx.borrow() {
+        sup_handle.abort();
+        dns_handle.abort();
+    }
+    let _ = tokio::join!(sup_handle, dns_handle);
+}
+
+/// Authenticate one panel frame: envelope, decryption, replay guard,
+/// JSON parse. Runs before any pool permit is taken (M17).
+async fn authenticate_text(
+    raw: &str,
+    crypto: &AesCrypto,
+    replay_guard: &Mutex<ReplayGuard>,
+    replay_persister: &ReplayPersister,
+) -> Option<WsCommand> {
+    let enc = match serde_json::from_str::<EncryptedMessage>(raw) {
+        Ok(e) if e.encrypted => e,
+        _ => {
+            warn!("rejecting unencrypted panel message");
+            return None;
+        }
+    };
+    let aad = ws_aad(WS_DIR_PANEL_TO_AGENT, enc.timestamp);
+    let (plain_bytes, nonce) = match crypto.decrypt_with_aad(&enc.data, &aad) {
+        Ok(res) => res,
+        Err(e) => {
+            warn!(%e, "failed to decrypt command");
+            return None;
+        }
+    };
+    if let Err(e) = replay_guard.lock().await.check_and_record(enc.timestamp, nonce) {
+        warn!(%e, "rejecting replayed or stale panel command");
+        return None;
+    }
+    replay_persister.save(replay_guard).await;
+    let plaintext = String::from_utf8(plain_bytes).ok()?;
+    match serde_json::from_str::<WsCommand>(&plaintext) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            warn!(%e, "invalid ws command json");
+            None
+        }
+    }
+}
+
+fn send_error_reply(
+    crypto: &AesCrypto,
+    out_tx: &mpsc::Sender<Message>,
+    cmd: &WsCommand,
+    message: &str,
+) {
+    let resp = err_resp(
+        response_type(&cmd.r#type),
+        message.to_string(),
+        cmd.request_id.clone(),
+    );
+    if let Ok(text) = encrypt_json(crypto, &resp) {
+        let _ = out_tx.try_send(Message::Text(text));
+    }
+}
+
+async fn reply_response(
+    crypto: &AesCrypto,
+    out_tx: &mpsc::Sender<Message>,
+    mut resp: CommandResponse,
+    req_id: Option<String>,
+) {
+    if resp.request_id.is_none() {
+        resp.request_id = req_id;
+    }
+    if let Ok(text) = encrypt_json(crypto, &resp) {
+        let _ = out_tx.send(Message::Text(text)).await;
+    }
+}
+
+fn spawn_probe(
+    cmd: WsCommand,
+    permit: OwnedSemaphorePermit,
+    nft: Arc<NftForwardManager>,
+    kernel: Arc<KernelManager>,
+    metrics: Arc<std::sync::Mutex<MetricsCollector>>,
+    crypto: Arc<AesCrypto>,
+    out_tx: mpsc::Sender<Message>,
+) {
+    tokio::spawn(async move {
+        let _permit = permit;
+        let req_id = cmd.request_id.clone();
+        let limit = command_timeout(&cmd.r#type);
+        let cmd_type = cmd.r#type.clone();
+        match run_probe_with_timeout(dispatch_command(cmd, &nft, &kernel, &metrics), limit).await {
+            Some(resp) => reply_response(&crypto, &out_tx, resp, req_id).await,
+            None => {
+                warn!(cmd = %cmd_type, "probe command timed out");
+                let resp = err_resp(
+                    response_type(&cmd_type),
+                    format!("命令执行超时（{}s）", limit.as_secs()),
+                    req_id,
+                );
+                reply_response(&crypto, &out_tx, resp, None).await;
+            }
+        }
+    });
+}
+
+/// One serial FIFO worker per control resource lane (M17).
+fn spawn_control_lane(
+    mut rx: mpsc::Receiver<QueuedCommand>,
+    nft: Arc<NftForwardManager>,
+    kernel: Arc<KernelManager>,
+    metrics: Arc<std::sync::Mutex<MetricsCollector>>,
+    crypto: Arc<AesCrypto>,
+    out_tx: mpsc::Sender<Message>,
+    conn_alive: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let mut last_seq = 0u64;
+        while let Some(queued) = rx.recv().await {
+            debug_assert!(queued.seq > last_seq);
+            last_seq = queued.seq;
+            if !conn_alive.load(Ordering::SeqCst) {
+                warn!(
+                    seq = queued.seq,
+                    cmd = %queued.cmd.r#type,
+                    "skipping queued control command from disconnected session"
+                );
+                continue;
+            }
+            let cmd = queued.cmd;
+            let req_id = cmd.request_id.clone();
+            let limit = command_timeout(&cmd.r#type);
+            let cmd_type = cmd.r#type.clone();
+            let timeout_crypto = crypto.clone();
+            let timeout_tx = out_tx.clone();
+            let timeout_req_id = req_id.clone();
+            let timeout_cmd_type = cmd_type.clone();
+            let (resp, timed_out) = run_control_with_timeout(
+                dispatch_command(cmd, &nft, &kernel, &metrics),
+                limit,
+                move || {
+                    warn!(cmd = %timeout_cmd_type, "control command exceeded timeout; operation continues to completion");
+                    let resp = err_resp(
+                        response_type(&timeout_cmd_type),
+                        format!(
+                            "命令执行超时（{}s），结果未知，操作仍在后台完成，请以对账状态为准",
+                            limit.as_secs()
+                        ),
+                        timeout_req_id,
+                    );
+                    if let Ok(text) = encrypt_json(&timeout_crypto, &resp) {
+                        let _ = timeout_tx.try_send(Message::Text(text));
+                    }
+                },
+            )
+            .await;
+            // If the timeout reply already went out, do not send the
+            // late result as a second response for the same request.
+            if !timed_out {
+                reply_response(&crypto, &out_tx, resp, req_id).await;
+            }
+        }
+    });
+}
+
+async fn dispatch_command(
+    cmd: WsCommand,
+    nft: &NftForwardManager,
+    kernel: &KernelManager,
+    metrics: &Arc<std::sync::Mutex<MetricsCollector>>,
+) -> CommandResponse {
+    let cmd_type = cmd.r#type.as_str();
+    match cmd_type {
+        "ping" => CommandResponse {
+            r#type: "pong".into(),
+            success: true,
+            message: "pong".into(),
+            data: None,
+            request_id: cmd.request_id,
+        },
+        "info_request" => {
+            let info = collect_metrics_blocking(metrics.clone(), true).await;
+            CommandResponse {
+                r#type: "info_response".into(),
+                success: info.is_some(),
+                message: "ok".into(),
+                data: info.and_then(|i| serde_json::to_value(i).ok()),
+                request_id: cmd.request_id,
+            }
+        }
+        "NftForwardTest" => match nft.probe().await {
+            Ok(()) => ok_resp("NftForwardTestResponse", "nftables 校验通过", Some(json!({"available": true})), cmd.request_id),
+            Err(e) => err_resp("NftForwardTestResponse", e.to_string(), cmd.request_id),
+        },
+        "NftForwardApply" => match serde_json::from_value::<NftForwardPlan>(cmd.data) {
+            Ok(plan) => match nft.apply_plan(plan).await {
+                Ok(()) => ok_resp("NftForwardApplyResponse", "nftables 规则已应用", None, cmd.request_id),
+                Err(e) => err_resp("NftForwardApplyResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("NftForwardApplyResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "NftForwardSetBlocked" => match serde_json::from_value::<NftBlockRequest>(cmd.data) {
+            Ok(req) => match nft.set_blocked(req.port, req.blocked).await {
+                Ok(()) => ok_resp("NftForwardSetBlockedResponse", "已更新端口阻断状态", None, cmd.request_id),
+                Err(e) => err_resp("NftForwardSetBlockedResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("NftForwardSetBlockedResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "NftForwardClear" => match nft.clear().await {
+            Ok(()) => ok_resp("NftForwardClearResponse", "已清理 nftables 规则", None, cmd.request_id),
+            Err(e) => err_resp("NftForwardClearResponse", e.to_string(), cmd.request_id),
+        },
+        "NftForwardCollect" => {
+            let res = nft.collect_counters().await;
+            ok_resp("NftForwardCollectResponse", "ok", serde_json::to_value(res).ok(), cmd.request_id)
+        }
+        "KernelApply" => match serde_json::from_value::<KernelApplyRequest>(cmd.data) {
+            Ok(req) => match kernel.apply(req).await {
+                Ok(state) => ok_resp("KernelApplyResponse", "内核配置已应用", serde_json::to_value(state).ok(), cmd.request_id),
+                Err(e) => err_resp("KernelApplyResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("KernelApplyResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "KernelControl" => match serde_json::from_value::<KernelControlRequest>(cmd.data) {
+            Ok(req) => match kernel.control(req).await {
+                Ok(state) => ok_resp("KernelControlResponse", "操作完成", serde_json::to_value(state).ok(), cmd.request_id),
+                Err(e) => err_resp("KernelControlResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("KernelControlResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "GenerateVlessEncryption" => match kernel.generate_vless_encryption().await {
+            Ok((decryption, encryption)) => ok_resp(
+                "GenerateVlessEncryptionResponse",
+                "ok",
+                Some(json!({ "decryption": decryption, "encryption": encryption })),
+                cmd.request_id,
+            ),
+            Err(e) => err_resp("GenerateVlessEncryptionResponse", e.to_string(), cmd.request_id),
+        },
+        "KernelStatus" => {
+            let st = kernel.status().await;
+            ok_resp("KernelStatusResponse", "ok", serde_json::to_value(st).ok(), cmd.request_id)
+        }
+        "KernelMuxApply" => match serde_json::from_value::<MuxConfig>(cmd.data) {
+            Ok(cfg) => {
+                let st = kernel.apply_mux(cfg).await;
+                let ok = st.error.is_empty();
+                let msg = if ok { "SNI 复用已应用".into() } else { st.error.clone() };
+                CommandResponse {
+                    r#type: "KernelMuxApplyResponse".into(),
+                    success: ok,
+                    message: msg,
+                    data: serde_json::to_value(st).ok(),
+                    request_id: cmd.request_id,
+                }
+            }
+            Err(e) => err_resp("KernelMuxApplyResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "TcpPing" => match serde_json::from_value::<PingRequest>(cmd.data) {
+            Ok(req) => ok_resp("TcpPingResponse", "ok", Some(probe::tcp_ping(req).await), cmd.request_id),
+            Err(e) => err_resp("TcpPingResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "UdpPing" => match serde_json::from_value::<PingRequest>(cmd.data) {
+            Ok(req) => ok_resp("UdpPingResponse", "ok", Some(probe::udp_ping(req).await), cmd.request_id),
+            Err(e) => err_resp("UdpPingResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "Traceroute" => match serde_json::from_value::<TracerouteRequest>(cmd.data) {
+            Ok(req) => ok_resp("TracerouteResponse", "ok", Some(probe::traceroute(req).await), cmd.request_id),
+            Err(e) => err_resp("TracerouteResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "ServiceMonitorCheck" => match serde_json::from_value::<ServiceCheckRequest>(cmd.data) {
+            Ok(req) => ok_resp("ServiceMonitorCheckResponse", "ok", Some(probe::service_monitor_check(req).await), cmd.request_id),
+            Err(e) => err_resp("ServiceMonitorCheckResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "TuneStatus" => ok_resp("TuneStatusResponse", "ok", Some(tune::get_tune_status()), cmd.request_id),
+        "TuneApply" | "TuneStart" => {
+            let req = serde_json::from_value::<TuneApplyRequest>(cmd.data).unwrap_or_default();
+            match tune::apply_tune(req).await {
+                Ok(v) => ok_resp("TuneApplyResponse", "内核参数已应用", Some(v), cmd.request_id),
+                Err(e) => err_resp("TuneApplyResponse", e, cmd.request_id),
+            }
+        }
+        "TuneRestore" => match tune::restore_tune().await {
+            Ok(v) => ok_resp("TuneRestoreResponse", "已恢复默认内核参数", Some(v), cmd.request_id),
+            Err(e) => err_resp("TuneRestoreResponse", e, cmd.request_id),
+        },
+        "TuneCancel" => ok_resp("TuneCancelResponse", "ok", None, cmd.request_id),
+        "UninstallAgent" => {
+            let _ = nft.clear().await;
+            kernel.clear_nft().await;
+            kernel.stop_all().await;
+            tokio::spawn(async {
+                sleep(Duration::from_millis(500)).await;
+                let _ = tokio::process::Command::new("systemctl")
+                    .args(["disable", "--now", "flyx-agent"])
+                    .output()
+                    .await;
+                std::process::exit(0);
+            });
+            ok_resp("UninstallAgentResponse", "正在卸载 agent", None, cmd.request_id)
+        }
+        other => err_resp(
+            format!("{other}Response"),
+            format!("当前内核态模式不支持命令: {other}"),
+            cmd.request_id,
+        ),
+    }
+}
+
+fn ok_resp(
+    typ: impl Into<String>,
+    msg: impl Into<String>,
+    data: Option<serde_json::Value>,
+    request_id: Option<String>,
+) -> CommandResponse {
+    CommandResponse {
+        r#type: typ.into(),
+        success: true,
+        message: msg.into(),
+        data,
+        request_id,
+    }
+}
+
+fn err_resp(
+    typ: impl Into<String>,
+    msg: impl Into<String>,
+    request_id: Option<String>,
+) -> CommandResponse {
+    CommandResponse {
+        r#type: typ.into(),
+        success: false,
+        message: msg.into(),
+        data: None,
+        request_id,
+    }
+}
+
+fn encrypt_json<T: serde::Serialize>(crypto: &AesCrypto, value: &T) -> anyhow::Result<String> {
+    let raw = serde_json::to_vec(value)?;
+    let timestamp = Utc::now().timestamp_millis();
+    let enc = crypto.encrypt_with_aad(&raw, &ws_aad(WS_DIR_AGENT_TO_PANEL, timestamp))?;
+    let envelope = EncryptedMessage {
+        encrypted: true,
+        data: enc,
+        timestamp,
+    };
+    Ok(serde_json::to_string(&envelope)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn command_classification_isolates_control() {
+        assert_eq!(classify_command("NftForwardSetBlocked"), CommandClass::ControlNft);
+        assert_eq!(classify_command("NftForwardApply"), CommandClass::ControlNft);
+        assert_eq!(classify_command("NftForwardClear"), CommandClass::ControlNft);
+        assert_eq!(classify_command("UninstallAgent"), CommandClass::ControlNft);
+        assert_eq!(classify_command("KernelApply"), CommandClass::ControlKernel);
+        assert_eq!(classify_command("KernelControl"), CommandClass::ControlKernel);
+        assert_eq!(classify_command("KernelMuxApply"), CommandClass::ControlKernel);
+        assert_eq!(classify_command("TuneApply"), CommandClass::ControlTune);
+        for probe in ["TcpPing", "UdpPing", "Traceroute", "ServiceMonitorCheck",
+                      "NftForwardTest", "KernelStatus", "NftForwardCollect",
+                      "info_request", "ping", "SomethingUnknown"] {
+            assert_eq!(classify_command(probe), CommandClass::Probe, "{probe}");
+        }
+        assert!(command_timeout("KernelApply") > command_timeout("TcpPing"));
+        assert_eq!(response_type("TcpPing"), "TcpPingResponse");
+        assert_eq!(response_type("info_request"), "info_response");
+    }
+
+    #[tokio::test]
+    async fn probe_pool_exhaustion_does_not_block_control_lane() {
+        let probe_sem = Arc::new(Semaphore::new(2));
+        let _p1 = probe_sem.clone().try_acquire_owned().unwrap();
+        let _p2 = probe_sem.clone().try_acquire_owned().unwrap();
+        assert!(probe_sem.clone().try_acquire_owned().is_err());
+        // Control lane is a separate bounded queue: still accepts work.
+        let (lane_tx, mut lane_rx) = mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
+        let cmd = WsCommand {
+            r#type: "NftForwardSetBlocked".into(),
+            data: json!({}),
+            request_id: Some("r1".into()),
+        };
+        assert!(lane_tx.try_send(QueuedCommand { seq: 1, cmd }).is_ok());
+        let queued = lane_rx.recv().await.unwrap();
+        assert_eq!(queued.seq, 1);
+        assert_eq!(queued.cmd.r#type, "NftForwardSetBlocked");
+    }
+
+    #[tokio::test]
+    async fn probe_timeout_returns_none_for_error_reply() {
+        let slow = async {
+            sleep(Duration::from_secs(5)).await;
+            ok_resp("TcpPingResponse", "ok", None, None)
+        };
+        assert!(run_probe_with_timeout(slow, Duration::from_millis(20)).await.is_none());
+        let fast = async { ok_resp("TcpPingResponse", "ok", None, None) };
+        assert!(run_probe_with_timeout(fast, Duration::from_secs(1)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn control_timeout_reports_but_waits_for_completion() {
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_c = completed.clone();
+        let reported = Arc::new(AtomicBool::new(false));
+        let reported_c = reported.clone();
+        let fut = async move {
+            sleep(Duration::from_millis(80)).await;
+            completed_c.store(true, Ordering::SeqCst);
+            ok_resp("NftForwardApplyResponse", "ok", None, None)
+        };
+        let (resp, timed_out) = run_control_with_timeout(
+            fut,
+            Duration::from_millis(20),
+            move || reported_c.store(true, Ordering::SeqCst),
+        )
+        .await;
+        assert!(timed_out);
+        assert!(reported.load(Ordering::SeqCst));
+        // Operation was not cancelled: it ran to completion before the
+        // lane would proceed to the next control command.
+        assert!(completed.load(Ordering::SeqCst));
+        assert!(resp.success);
+    }
+
+    #[tokio::test]
+    async fn agent_replay_guard_persists_across_restart() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-agent-replay-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ws-replay.txt");
+        let guard = Arc::new(Mutex::new(ReplayGuard::new(4096)));
+        assert!(guard
+            .lock()
+            .await
+            .check_and_record(Utc::now().timestamp_millis(), [7u8; 12])
+            .is_ok());
+
+        let persister = ReplayPersister::new(path.clone());
+        persister.save(&guard).await;
+        let loaded = load_replay_guard(&path);
+        assert!(loaded.export_nonces().contains(&[7u8; 12]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,347 @@
+use crate::state::AppState;
+use axum::{
+    extract::{Request, State},
+    http::HeaderMap,
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use flyx_common::api::ApiResponse;
+use flyx_common::crypto::{validate_token, JwtClaims, JWT_EXPIRE_DAYS};
+use rusqlite::params;
+
+#[derive(Debug, Clone)]
+pub struct AuthUser {
+    pub user_id: i64,
+    pub username: String,
+    pub role_id: i32,
+}
+
+/// Raw session token extracted by the auth middleware, used by endpoints
+/// (such as the WebSocket ticket issuer) that need to pass the credential on.
+#[derive(Debug, Clone)]
+pub struct SessionToken(pub String);
+
+pub(crate) const SESSION_COOKIE_NAME: &str = "flyx_session";
+
+pub(crate) fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all("cookie") {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let mut kv = part.trim().splitn(2, '=');
+            let name = kv.next().unwrap_or("");
+            let value = kv.next().unwrap_or("");
+            if name == SESSION_COOKIE_NAME && !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Rejects cross-site browser mutations that authenticate with the session
+/// cookie. Non-browser clients using the Authorization header are unaffected.
+pub(crate) fn request_origin_allowed(req: &Request, allowed_origins: &[String]) -> bool {
+    let Some(origin) = req
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().trim_end_matches('/'))
+    else {
+        return false;
+    };
+    allowed_origins
+        .iter()
+        .any(|allowed| allowed.trim().trim_end_matches('/').eq_ignore_ascii_case(origin))
+}
+
+pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
+    let method = req.method();
+    if method == axum::http::Method::GET
+        || method == axum::http::Method::HEAD
+        || method == axum::http::Method::OPTIONS
+    {
+        return false;
+    }
+    let headers = req.headers();
+    let uses_cookie = extract_cookie_token(headers).is_some()
+        && headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+    if !uses_cookie {
+        return false;
+    }
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("cross-site"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let origin = origin.trim().trim_end_matches('/');
+        let host = headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        let forwarded_host = headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+
+        let origin_host = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .unwrap_or(origin);
+        let expected = forwarded_host.unwrap_or(host);
+        if expected.is_empty() || !origin_host.eq_ignore_ascii_case(expected) {
+            return true;
+        }
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        if let Some(proto) = proto {
+            let origin_scheme = if origin.starts_with("https://") {
+                "https"
+            } else if origin.starts_with("http://") {
+                "http"
+            } else {
+                ""
+            };
+            if !origin_scheme.eq_ignore_ascii_case(proto) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn request_is_secure(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("https")
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn build_session_cookie(token: &str, secure: bool) -> String {
+    let max_age = JWT_EXPIRE_DAYS * 86_400;
+    let mut cookie = format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={max_age}"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+pub(crate) fn build_clear_session_cookie(secure: bool) -> String {
+    let mut cookie = format!(
+        "{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+pub async fn jwt_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+
+    if !path.starts_with("/api/") || should_skip(&path) {
+        return next.run(req).await;
+    }
+
+    let header_token = req
+        .headers()
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .map(|s| s.strip_prefix("Bearer ").unwrap_or(s).trim().to_string())
+        .unwrap_or_default();
+    // Authorization takes precedence for explicit API clients; browser clients
+    // use the HttpOnly session cookie.
+    let token = if header_token.is_empty() {
+        extract_cookie_token(req.headers()).unwrap_or_default()
+    } else {
+        header_token
+    };
+
+    // Cross-origin browser requests are rejected (CSRF). WebView clients may
+    // intentionally call a configured panel from another origin; that mode is
+    // opted in by non-empty CORS_ALLOWED_ORIGINS.
+    if !token.is_empty()
+        && !request_origin_allowed(&req, &state.cfg.cors_allowed_origins)
+        && cookie_csrf_rejected(&req)
+    {
+        return Json(ApiResponse::<serde_json::Value>::err(403, "跨站请求被拒绝")).into_response();
+    }
+
+    if token.is_empty() {
+        if allows_optional_auth(&path) {
+            return next.run(req).await;
+        }
+        return Json(ApiResponse::<serde_json::Value>::err(401, "未登录或token已过期"))
+            .into_response();
+    }
+
+    let Some(claims) = validate_token(&token, &state.jwt_secret) else {
+        if allows_optional_auth(&path) {
+            return next.run(req).await;
+        }
+        return Json(ApiResponse::<serde_json::Value>::err(
+            401,
+            "无效的token或token已过期",
+        ))
+        .into_response();
+    };
+
+    let Ok(user_id) = claims.sub.parse::<i64>() else {
+        if allows_optional_auth(&path) {
+            return next.run(req).await;
+        }
+        return Json(ApiResponse::<serde_json::Value>::err(
+            401,
+            "无效的token或token已过期",
+        ))
+        .into_response();
+    };
+
+    let Some(pwd_changed_at) = check_user_auth_state(&state, user_id, &claims) else {
+        if allows_optional_auth(&path) {
+            return next.run(req).await;
+        }
+        return Json(ApiResponse::<serde_json::Value>::err(
+            401,
+            "无效的token或token已过期",
+        ))
+        .into_response();
+    };
+
+    if claims.role_id == 0 && pwd_changed_at == 0 && !allows_unchanged_admin_password(&path) {
+        return Json(ApiResponse::<serde_json::Value>::err(
+            403,
+            "请先修改默认管理员密码",
+        ))
+        .into_response();
+    }
+
+    if claims.role_id != 0 && !allows_non_admin(&path) {
+        return Json(ApiResponse::<serde_json::Value>::err(403, "权限不足")).into_response();
+    }
+
+    req.extensions_mut().insert(AuthUser {
+        user_id,
+        username: claims.user,
+        role_id: claims.role_id,
+    });
+    req.extensions_mut().insert(SessionToken(token));
+
+    next.run(req).await
+}
+
+pub(crate) fn check_user_auth_state(
+    state: &AppState,
+    user_id: i64,
+    claims: &JwtClaims,
+) -> Option<i64> {
+    let conn = state.db.get().ok()?;
+    let row: Option<(i32, i32, i64, i64)> = conn
+        .query_row(
+            "SELECT status, role_id, password_changed_at, token_version FROM \"user\" WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .ok();
+    match row {
+        Some((status, role_id, pwd_changed_at, token_version))
+            if status == 1
+                && role_id == claims.role_id
+                && claims.iat_ms > pwd_changed_at
+                && claims.token_version == token_version =>
+        {
+            Some(pwd_changed_at)
+        }
+        _ => None,
+    }
+}
+
+fn allows_unchanged_admin_password(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/user/updatePassword"
+            | "/api/v1/user/package"
+            | "/api/v1/user/logout"
+            | "/api/v1/config/get"
+    )
+}
+
+fn should_skip(path: &str) -> bool {
+    path.starts_with("/api/v1/open_api/")
+        || path.starts_with("/api/v1/captcha/")
+        || path == "/api/v1/user/login"
+        || path == "/api/v1/user/login/methods"
+        || path == "/api/v1/user/passkey/status"
+        || path == "/api/v1/user/github/status"
+        || path == "/api/v1/public/config/get"
+        || path == "/api/v1/public/status"
+        || path == "/api/v1/public/status/history"
+        || path == "/api/v1/public/status/ping-history"
+        || path == "/api/v1/public/status/theme-config"
+}
+
+fn allows_optional_auth(path: &str) -> bool {
+    path == "/api/v1/config/get"
+}
+
+fn allows_non_admin(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/config/get"
+            | "/api/v1/user/updatePassword"
+            | "/api/v1/user/logout"
+            | "/api/v1/user/package"
+            | "/api/v1/user/subscriptions"
+            | "/api/v1/user/subscription/reset"
+            | "/api/v1/user/subscription/traffic"
+            | "/api/v1/tunnel/user/tunnel"
+            | "/api/v1/forward/list"
+            | "/api/v1/forward/create"
+            | "/api/v1/forward/update"
+            | "/api/v1/forward/delete"
+            | "/api/v1/forward/force-delete"
+            | "/api/v1/forward/pause"
+            | "/api/v1/forward/resume"
+            | "/api/v1/forward/diagnose"
+            | "/api/v1/forward/diagnose/stream"
+            | "/api/v1/forward/update-order"
+            | "/api/v1/forward/batch-delete"
+            | "/api/v1/forward/batch-pause"
+            | "/api/v1/forward/batch-resume"
+            | "/api/v1/forward/batch-redeploy"
+            | "/api/v1/forward/batch-change-tunnel"
+    )
+}

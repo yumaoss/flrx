@@ -1,0 +1,1840 @@
+use crate::middleware::AuthUser;
+use crate::nft_sync::{set_forward_port_blocked, sync_node_nft_forwards};
+use crate::routes::helpers::{
+    compute_flow_limit_bytes, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty,
+    parse_port_ranges, port_in_ranges, resolve_public_host_port, str_field, ApiResult,
+};
+use crate::state::AppState;
+use axum::{
+    extract::{Extension, State},
+    Json,
+};
+use chrono::Utc;
+use flyx_common::nft::parse_single_target;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use tokio::time::Duration;
+
+
+/// Well-known service ports a non-admin user may not claim as a forward
+/// entry port: DNAT on these would hijack the node's own services
+/// (SSH/MySQL/panel/...) for anyone connecting. Admins are exempt (they
+/// own the node), and auto-allocation skips these for everyone. This is
+/// in addition to the admin-configured per-node port range
+/// (`node.port`, default 1000-65535), which is checked separately.
+pub(crate) const RESERVED_ENTRY_PORTS: &[u16] = &[
+    22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 161, 389, 443, 445, 465, 514, 587, 631, 636,
+    993, 995, 1080, 1194, 1433, 1521, 1723, 2049, 2181, 2375, 2376, 3128, 3306, 3389, 4369,
+    5432, 5601, 5672, 5900, 5984, 6000, 6365, 6379, 6443, 8000, 8080, 8081, 8443, 8888, 9000,
+    9090, 9200, 9300, 11211, 15672, 27017, 51820,
+];
+
+pub(crate) fn is_reserved_entry_port(port: u16) -> bool {
+    port < 1024 || RESERVED_ENTRY_PORTS.contains(&port)
+}
+
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+/// Does `candidate` belong to the node's declared address set? Entries may
+/// be plain IPs or CIDRs (extra_ips is free-form admin text split on
+/// commas/semicolons/whitespace/newlines).
+pub(crate) fn ip_in_node_address_set(candidate: &str, declared: &[String]) -> bool {
+    let Ok(want) = candidate.trim().trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let want = normalize_ip(want);
+    for entry in declared {
+        for part in entry.split([',', ';', '\n', ' ', '\t']) {
+            let part = part.trim().trim_start_matches('[').trim_end_matches(']');
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(ip) = part.parse::<std::net::IpAddr>() {
+                if normalize_ip(ip) == want {
+                    return true;
+                }
+            } else if let Some((net, prefix)) = part.split_once('/') {
+                if let (Ok(net_ip), Ok(prefix)) =
+                    (net.trim().parse::<std::net::IpAddr>(), prefix.trim().parse::<u32>())
+                {
+                    if cidr_contains(normalize_ip(net_ip), prefix, want) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn cidr_contains(net: std::net::IpAddr, prefix: u32, ip: std::net::IpAddr) -> bool {
+    match (net, ip) {
+        (std::net::IpAddr::V4(n), std::net::IpAddr::V4(i)) => {
+            if prefix > 32 {
+                return false;
+            }
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            (u32::from(n) & mask) == (u32::from(i) & mask)
+        }
+        (std::net::IpAddr::V6(n), std::net::IpAddr::V6(i)) => {
+            if prefix > 128 {
+                return false;
+            }
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            (u128::from(n) & mask) == (u128::from(i) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Entry-node declared addresses: server_ip / v4 / v6 / extra_ips plus the
+/// tunnel hop's connect_ip.
+fn entry_node_addresses(conn: &rusqlite::Connection, tunnel_id: i64) -> Option<(i64, Vec<String>)> {
+    let hops = load_tunnel_hops(conn, tunnel_id);
+    let entry = hops.first()?;
+    let row: Option<(String, Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT server_ip, server_ip_v4, server_ip_v6, extra_ips FROM node WHERE id = ?1",
+            params![entry.node_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let mut declared = vec![entry.connect_ip.clone()];
+    if let Some((a, b, c, d)) = row {
+        declared.push(a);
+        declared.extend([b, c, d].into_iter().flatten());
+    }
+    Some((entry.node_id, declared))
+}
+
+/// M12 validation for non-admin forward writes. `existing_port`/
+/// `existing_in_ip` grandfather the forward's current values on update so
+/// legacy rules stay editable.
+fn validate_entry_binding(
+    conn: &rusqlite::Connection,
+    tunnel_id: i64,
+    requested_port: i64,
+    in_ip: &str,
+    existing_port: i64,
+    existing_in_ip: &str,
+) -> Result<(), String> {
+    if requested_port > 0
+        && requested_port != existing_port
+        && requested_port <= 65535
+        && is_reserved_entry_port(requested_port as u16)
+    {
+        return Err(format!(
+            "端口 {requested_port} 为系统/服务保留端口，普通用户不可占用，请更换或留空自动分配"
+        ));
+    }
+    let ip = in_ip.trim();
+    if !ip.is_empty() && ip != existing_in_ip.trim() {
+        let Some((_nid, declared)) = entry_node_addresses(conn, tunnel_id) else {
+            return Err("隧道缺少入口服务器配置".into());
+        };
+        if !ip_in_node_address_set(ip, &declared) {
+            return Err("入口 IP 不属于该入口节点，请留空或填写节点已登记的 IP".into());
+        }
+    }
+    Ok(())
+}
+
+/// M16: per-user write rate limit. Admins exempt.
+async fn check_forward_write_rate(state: &AppState, auth: &AuthUser) -> Option<ApiResult> {
+    if auth.role_id == 0 {
+        return None;
+    }
+    if state
+        .check_rate_limit_ns("fwd_write", &auth.user_id.to_string(), 30, 60)
+        .await
+    {
+        None
+    } else {
+        Some(err_code(429, "转发操作过于频繁，请稍后重试"))
+    }
+}
+
+async fn check_forward_batch_rate(state: &AppState, auth: &AuthUser) -> Option<ApiResult> {
+    if auth.role_id == 0 {
+        return None;
+    }
+    if state
+        .check_rate_limit_ns("fwd_batch", &auth.user_id.to_string(), 6, 60)
+        .await
+    {
+        None
+    } else {
+        Some(err_code(429, "批量转发操作过于频繁，请稍后重试"))
+    }
+}
+
+/// M16: debounce per-node nft syncs. Each schedule bumps the node's
+/// generation; only the last schedule inside the window actually syncs,
+/// and because sync rebuilds from DB state the final state is never lost.
+/// Admin writes sync immediately (and surface errors) as before.
+fn schedule_node_sync(state: &AppState, node_id: i64) {
+    use std::sync::Mutex as StdMutex;
+    static GENERATIONS: std::sync::OnceLock<StdMutex<HashMap<i64, u64>>> =
+        std::sync::OnceLock::new();
+    let registry = GENERATIONS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let generation = {
+        let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(node_id).or_insert(0);
+        *entry += 1;
+        *entry
+    };
+    let st = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let is_latest = {
+            let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&node_id) == Some(&generation) {
+                map.remove(&node_id);
+                true
+            } else {
+                false
+            }
+        };
+        if is_latest && st.ws.is_node_online(node_id).await {
+            if let Err(err) = sync_node_nft_forwards(&st, node_id).await {
+                tracing::warn!(node_id, %err, "debounced nft sync failed");
+            }
+        }
+    });
+}
+
+/// Sync affected nodes: immediately for admins (errors returned), debounced
+/// for regular users (errors logged by the background sync).
+async fn sync_nodes_after_write(
+    state: &AppState,
+    auth: &AuthUser,
+    nodes: impl IntoIterator<Item = i64>,
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    for nid in nodes {
+        if nid <= 0 {
+            continue;
+        }
+        if auth.role_id == 0 {
+            if state.ws.is_node_online(nid).await {
+                if let Err(e) = sync_node_nft_forwards(state, nid).await {
+                    errs.push(format!("节点#{nid}: {e}"));
+                }
+            }
+        } else {
+            schedule_node_sync(state, nid);
+        }
+    }
+    errs
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TunnelHop {
+    pub node_id: i64,
+    pub chain_type: i32,
+    pub inx: i64,
+    pub connect_ip: String,
+    pub port_spec: String,
+    pub node_name: String,
+}
+
+pub(crate) fn load_tunnel_hops(conn: &rusqlite::Connection, tunnel_id: i64) -> Vec<TunnelHop> {
+    let mut stmt = match conn.prepare(
+        "SELECT ct.node_id, CAST(ct.chain_type AS INTEGER), COALESCE(ct.inx, 0),
+                COALESCE(NULLIF(ct.connect_ip, ''), NULLIF(n.server_ip_v4, ''), n.server_ip, ''),
+                COALESCE(n.port, '1000-65535'), COALESCE(n.name, '')
+         FROM chain_tunnel ct
+         JOIN node n ON n.id = ct.node_id
+         WHERE ct.tunnel_id = ?1
+         ORDER BY CASE ct.chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 WHEN '3' THEN 3 ELSE 4 END ASC,
+                  COALESCE(ct.inx, 0) ASC, ct.id ASC",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    stmt.query_map(params![tunnel_id], |r| {
+        Ok(TunnelHop {
+            node_id: r.get(0)?,
+            chain_type: r.get(1)?,
+            inx: r.get(2)?,
+            connect_ip: r.get::<_, String>(3)?.trim().to_string(),
+            port_spec: r.get(4)?,
+            node_name: r.get(5)?,
+        })
+    })
+    .ok()
+    .map(|it| it.flatten().collect())
+    .unwrap_or_default()
+}
+
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    let h = host.trim();
+    if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]:{port}")
+    } else {
+        format!("{h}:{port}")
+    }
+}
+
+pub(crate) fn rebuild_forward_ports(
+    tx: &rusqlite::Connection,
+    forward_id: i64,
+    tunnel_id: i64,
+    requested_entry_port: i64,
+    entry_in_ip: &str,
+) -> Result<(u16, Vec<i64>), String> {
+    let hops = load_tunnel_hops(tx, tunnel_id);
+    if hops.is_empty() {
+        return Err("隧道缺少入口服务器配置".into());
+    }
+
+    let mut old_ports: HashMap<i64, i64> = HashMap::new();
+    let mut affected: HashSet<i64> = HashSet::new();
+    if let Ok(mut stmt) =
+        tx.prepare("SELECT node_id, port FROM forward_port WHERE forward_id = ?1")
+    {
+        if let Ok(rows) = stmt.query_map(params![forward_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for (nid, p) in rows.flatten() {
+                if nid > 0 {
+                    affected.insert(nid);
+                    old_ports.insert(nid, p);
+                }
+            }
+        }
+    }
+
+    let mut allocated_ports: Vec<u16> = Vec::with_capacity(hops.len());
+    for (idx, hop) in hops.iter().enumerate() {
+        if idx > 0 && hop.connect_ip.is_empty() {
+            return Err(format!("服务器 {} 缺少连接IP", hop.node_name));
+        }
+        let port = if idx == 0 && requested_entry_port > 0 {
+            allocate_port(
+                tx,
+                hop.node_id,
+                &hop.port_spec,
+                requested_entry_port,
+                Some(forward_id),
+            )?
+        } else if let Some(&prev_port) = old_ports.get(&hop.node_id) {
+            allocate_port(tx, hop.node_id, &hop.port_spec, prev_port, Some(forward_id))
+                .or_else(|_| allocate_port(tx, hop.node_id, &hop.port_spec, 0, Some(forward_id)))?
+        } else {
+            allocate_port(tx, hop.node_id, &hop.port_spec, 0, Some(forward_id))?
+        };
+        allocated_ports.push(port);
+    }
+
+    tx.execute(
+        "DELETE FROM forward_port WHERE forward_id = ?1",
+        params![forward_id],
+    )
+    .map_err(|e| format!("清理转发端口失败: {e}"))?;
+
+    for (idx, hop) in hops.iter().enumerate() {
+        let port = allocated_ports[idx];
+        let in_ip_val = if idx == 0 { entry_in_ip } else { "" };
+        let target_addr = if idx + 1 < hops.len() {
+            format_host_port(&hops[idx + 1].connect_ip, allocated_ports[idx + 1])
+        } else {
+            String::new()
+        };
+        tx.execute(
+            "INSERT INTO forward_port (forward_id, node_id, port, in_ip, hop_index, target_addr)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                forward_id,
+                hop.node_id,
+                port as i64,
+                in_ip_val,
+                idx as i64,
+                target_addr
+            ],
+        )
+        .map_err(|e| format!("分配转发端口失败: {e}"))?;
+        affected.insert(hop.node_id);
+    }
+
+    Ok((allocated_ports[0], affected.into_iter().collect()))
+}
+
+type ForwardListRow = (
+    i64,
+    i64,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<f64>,
+    String,
+    i64,
+    i64,
+    i32,
+    i64,
+    i64,
+    Option<i64>,
+    String,
+    Option<String>,
+    i32,
+);
+
+pub async fn forward_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let sql = if auth.role_id == 0 {
+        "SELECT f.id, f.user_id, f.user_name, f.name, f.tunnel_id, t.name, t.traffic_ratio, f.remote_addr, f.in_flow, f.out_flow, f.status, f.inx, f.updated_time, fp.port, COALESCE(fp.in_ip, ''), n.server_ip, COALESCE(t.type, 1)
+         FROM forward f
+         LEFT JOIN tunnel t ON t.id = f.tunnel_id
+         LEFT JOIN forward_port fp ON fp.forward_id = f.id AND fp.hop_index = 0
+         LEFT JOIN node n ON n.id = fp.node_id
+         ORDER BY f.inx ASC, f.id ASC"
+    } else {
+        "SELECT f.id, f.user_id, f.user_name, f.name, f.tunnel_id, t.name, t.traffic_ratio, f.remote_addr, f.in_flow, f.out_flow, f.status, f.inx, f.updated_time, fp.port, COALESCE(fp.in_ip, ''), n.server_ip, COALESCE(t.type, 1)
+         FROM forward f
+         LEFT JOIN tunnel t ON t.id = f.tunnel_id
+         LEFT JOIN forward_port fp ON fp.forward_id = f.id AND fp.hop_index = 0
+         LEFT JOIN node n ON n.id = fp.node_id
+         WHERE f.user_id = ?1
+         ORDER BY f.inx ASC, f.id ASC"
+    };
+
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return err_code(-2, "数据库错误");
+    };
+    let mut hop_paths_cache: HashMap<i64, Vec<String>> = HashMap::new();
+    let rows_raw: Vec<ForwardListRow> = if auth.role_id == 0 {
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
+                r.get(14)?,
+                r.get(15)?,
+                r.get(16)?,
+            ))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    } else {
+        stmt.query_map(params![auth.user_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
+                r.get(14)?,
+                r.get(15)?,
+                r.get(16)?,
+            ))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    };
+
+    let mut list = Vec::with_capacity(rows_raw.len());
+    for (
+        id,
+        user_id,
+        user_name,
+        name,
+        tunnel_id,
+        tunnel_name,
+        ratio,
+        remote_addr,
+        in_flow,
+        out_flow,
+        status,
+        inx,
+        updated_time,
+        in_port,
+        in_ip,
+        node_ip,
+        tunnel_type,
+    ) in rows_raw
+    {
+        let hop_path = hop_paths_cache
+            .entry(tunnel_id)
+            .or_insert_with(|| {
+                load_tunnel_hops(&conn, tunnel_id)
+                    .into_iter()
+                    .map(|h| h.node_name)
+                    .collect()
+            })
+            .clone();
+        let hop_path: Vec<String> = if auth.role_id == 0 {
+            hop_path
+        } else {
+            let total = hop_path.len();
+            (0..total)
+                .map(|i| {
+                    if total <= 1 {
+                        "入口".to_string()
+                    } else if i == 0 {
+                        "入口".to_string()
+                    } else if i + 1 == total {
+                        "出口".to_string()
+                    } else {
+                        format!("中转#{i}")
+                    }
+                })
+                .collect()
+        };
+        let eff_ip = if in_ip.trim().is_empty() {
+            node_ip.unwrap_or_default()
+        } else {
+            in_ip
+        };
+        let hop_count = hop_path.len().max(1);
+        list.push(json!({
+            "id": id,
+            "userId": user_id,
+            "userName": user_name,
+            "name": name,
+            "tunnelId": tunnel_id,
+            "tunnelName": tunnel_name.unwrap_or_default(),
+            "tunnelType": tunnel_type,
+            "tunnelTrafficRatio": ratio.unwrap_or(1.0),
+            "remoteAddr": remote_addr,
+            "inFlow": in_flow,
+            "outFlow": out_flow,
+            "status": status,
+            "inx": inx,
+            "updatedTime": updated_time,
+            "inPort": in_port.unwrap_or(0),
+            "inIp": eff_ip,
+            "hopCount": hop_count,
+            "hopPath": hop_path,
+            "forwardMode": "agent",
+            "strategy": "fifo",
+        }));
+    }
+    ok(json!(list))
+}
+
+pub async fn forward_create(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(resp) = check_forward_write_rate(&state, &auth).await {
+        return resp;
+    }
+    let name = str_field(&req, &["name"]);
+    let tunnel_id = i64_field(&req, &["tunnelId"], 0);
+    let remote_addr = str_field(&req, &["remoteAddr"]);
+    let requested_port = i64_field(&req, &["inPort"], 0);
+    let in_ip = str_field(&req, &["inIp"]);
+
+    if name.is_empty() || tunnel_id <= 0 || remote_addr.is_empty() {
+        return err_msg("转发名称、隧道和目标地址不能为空");
+    }
+    let (target_host, target_port) = match parse_single_target(&remote_addr) {
+        Ok(t) => t,
+        Err(e) => return err_msg(e.to_string()),
+    };
+    if auth.role_id != 0 {
+        if let Err(e) = resolve_public_host_port(&target_host, target_port).await {
+            return err_msg(format!("目标地址不允许访问内网或保留地址: {e}"));
+        }
+    }
+
+    let affected_nodes: Vec<i64> = {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        if auth.role_id != 0 {
+            if !user_can_use_tunnel(&tx, auth.user_id, tunnel_id) {
+                return err_msg("无权使用该隧道或隧道流量已超限");
+            }
+            if !user_tunnel_forward_count_ok(&tx, auth.user_id, tunnel_id, None) {
+                return err_msg("已达到该隧道转发规则数量上限");
+            }
+            let max_num: i64 = tx
+                .query_row("SELECT num FROM \"user\" WHERE id = ?1", params![auth.user_id], |r| r.get(0))
+                .unwrap_or(0);
+            let cur_num: i64 = tx
+                .query_row("SELECT COUNT(*) FROM forward WHERE user_id = ?1", params![auth.user_id], |r| r.get(0))
+                .unwrap_or(0);
+            if max_num > 0 && cur_num >= max_num {
+                return err_msg("已达到转发规则数量上限");
+            }
+            if let Err(reason) = check_user_quota_and_expiry(&tx, auth.user_id) {
+                return err_msg(reason);
+            }
+        }
+
+        let tunnel_status: Option<i32> = tx
+            .query_row("SELECT status FROM tunnel WHERE id = ?1", params![tunnel_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        match tunnel_status {
+            None => return err_msg("隧道不存在"),
+            Some(s) if s != 1 => return err_msg("隧道已禁用，无法创建转发"),
+            _ => {}
+        }
+        if auth.role_id != 0 {
+            if let Err(e) = validate_entry_binding(&tx, tunnel_id, requested_port, &in_ip, 0, "") {
+                return err_msg(e);
+            }
+        }
+
+        let now = Utc::now().timestamp_millis();
+        let inx: i64 = tx
+            .query_row("SELECT COALESCE(MAX(inx), -1) + 1 FROM forward", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        if let Err(e) = tx.execute(
+            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, strategy, created_time, updated_time, status, inx)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'fifo', ?6, ?6, 1, ?7)",
+            params![auth.user_id, auth.username, name, tunnel_id, remote_addr, now, inx],
+        ) {
+            return err_code(-2, format!("创建转发失败: {e}"));
+        }
+        let fid = tx.last_insert_rowid();
+        let (_, nodes) = match rebuild_forward_ports(&tx, fid, tunnel_id, requested_port, &in_ip) {
+            Ok(v) => v,
+            Err(e) => return err_msg(e),
+        };
+        if tx.commit().is_err() {
+            return err_code(-2, "提交转发创建失败");
+        }
+        nodes
+    };
+
+    let sync_errs = sync_nodes_after_write(&state, &auth, affected_nodes).await;
+    if !sync_errs.is_empty() {
+        return err_msg(format!(
+            "转发已保存，但下发 Agent nftables 规则失败: {}",
+            sync_errs.join("; ")
+        ));
+    }
+
+    ok_empty()
+}
+
+pub async fn forward_update(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(resp) = check_forward_write_rate(&state, &auth).await {
+        return resp;
+    }
+    let id = i64_field(&req, &["id"], 0);
+    let name = str_field(&req, &["name"]);
+    let tunnel_id = i64_field(&req, &["tunnelId"], 0);
+    let remote_addr = str_field(&req, &["remoteAddr"]);
+    let requested_port = i64_field(&req, &["inPort"], 0);
+    let has_in_ip_field = req.get("inIp").is_some();
+    let explicit_in_ip = str_field(&req, &["inIp"]);
+
+    if id <= 0 || name.is_empty() || remote_addr.is_empty() {
+        return err_msg("转发参数不完整");
+    }
+    let (target_host, target_port) = match parse_single_target(&remote_addr) {
+        Ok(t) => t,
+        Err(e) => return err_msg(e.to_string()),
+    };
+    if auth.role_id != 0 {
+        if let Err(e) = resolve_public_host_port(&target_host, target_port).await {
+            return err_msg(format!("目标地址不允许访问内网或保留地址: {e}"));
+        }
+    }
+
+    let affected_nodes: Vec<i64> = {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let row: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT user_id, tunnel_id FROM forward WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((owner_id, cur_tid)) = row else {
+            return err_msg("转发不存在");
+        };
+        if auth.role_id != 0 && owner_id != auth.user_id {
+            return err_code(403, "无权操作此转发");
+        }
+        let target_tid = if tunnel_id > 0 { tunnel_id } else { cur_tid };
+        if auth.role_id != 0 {
+            if !user_can_use_tunnel(&tx, auth.user_id, target_tid) {
+                return err_code(403, "无权使用目标隧道或隧道流量已超限");
+            }
+            if target_tid != cur_tid
+                && !user_tunnel_forward_count_ok(&tx, auth.user_id, target_tid, Some(id))
+            {
+                return err_msg("已达到目标隧道转发规则数量上限");
+            }
+            if let Err(reason) = check_user_quota_and_expiry(&tx, auth.user_id) {
+                return err_msg(reason);
+            }
+        }
+        let tunnel_status: Option<i32> = tx
+            .query_row("SELECT status FROM tunnel WHERE id = ?1", params![target_tid], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        match tunnel_status {
+            None => return err_msg("目标隧道不存在"),
+            Some(s) if s != 1 => return err_msg("目标隧道已禁用"),
+            _ => {}
+        }
+        let now = Utc::now().timestamp_millis();
+        if let Err(e) = tx.execute(
+            "UPDATE forward SET name = ?1, tunnel_id = ?2, remote_addr = ?3, updated_time = ?4 WHERE id = ?5",
+            params![name, target_tid, remote_addr, now, id],
+        ) {
+            return err_code(-2, format!("更新转发失败: {e}"));
+        }
+        let effective_in_ip = if has_in_ip_field {
+            explicit_in_ip.clone()
+        } else {
+            let old_entry: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT node_id, COALESCE(in_ip, '') FROM forward_port WHERE forward_id = ?1 AND hop_index = 0",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let new_entry_nid: Option<i64> = tx
+                .query_row(
+                    "SELECT node_id FROM chain_tunnel WHERE tunnel_id = ?1 ORDER BY CASE chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 ELSE 3 END, inx ASC, id ASC LIMIT 1",
+                    params![target_tid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            match (old_entry, new_entry_nid) {
+                (Some((old_nid, prev_ip)), Some(new_nid)) if old_nid == new_nid => prev_ip,
+                (Some((_, prev_ip)), _) if target_tid == cur_tid => prev_ip,
+                _ => String::new(),
+            }
+        };
+        if auth.role_id != 0 {
+            let (existing_port, existing_ip) = tx
+                .query_row(
+                    "SELECT port, COALESCE(in_ip, '') FROM forward_port WHERE forward_id = ?1 AND hop_index = 0 LIMIT 1",
+                    params![id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or((0, String::new()));
+            if let Err(e) = validate_entry_binding(
+                &tx,
+                target_tid,
+                requested_port,
+                &effective_in_ip,
+                existing_port,
+                &existing_ip,
+            ) {
+                return err_msg(e);
+            }
+        }
+        let (_, nodes) = match rebuild_forward_ports(&tx, id, target_tid, requested_port, &effective_in_ip) {
+            Ok(v) => v,
+            Err(e) => return err_msg(e),
+        };
+        if tx.commit().is_err() {
+            return err_code(-2, "提交转发更新失败");
+        }
+        nodes
+    };
+
+    let sync_errs = sync_nodes_after_write(&state, &auth, affected_nodes).await;
+    if !sync_errs.is_empty() {
+        return err_msg(format!("更新规则成功，但下发 Agent 失败: {}", sync_errs.join("; ")));
+    }
+    ok_empty()
+}
+
+pub async fn forward_delete(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    delete_forward_impl(&state, &auth, i64_field(&req, &["id"], 0)).await
+}
+
+pub async fn forward_force_delete(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    delete_forward_impl(&state, &auth, i64_field(&req, &["id"], 0)).await
+}
+
+async fn delete_forward_impl(state: &AppState, auth: &AuthUser, id: i64) -> ApiResult {
+    if let Some(resp) = check_forward_write_rate(state, auth).await {
+        return resp;
+    }
+    let node_ids: Vec<i64> = {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let owner: Option<i64> = tx
+            .query_row("SELECT user_id FROM forward WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        let Some(owner_id) = owner else {
+            return err_msg("转发不存在");
+        };
+        if auth.role_id != 0 && owner_id != auth.user_id {
+            return err_code(403, "无权操作此转发");
+        }
+        let nids: Vec<i64> = tx
+            .prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![id], |r| r.get(0))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let _ = tx.execute("DELETE FROM node_inbound_relay WHERE forward_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![id]);
+        if tx.commit().is_err() {
+            return err_code(-2, "提交转发删除失败");
+        }
+        nids
+    };
+    let _ = sync_nodes_after_write(state, auth, node_ids).await;
+    ok_empty()
+}
+
+pub async fn forward_pause(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(resp) = check_forward_write_rate(&state, &auth).await {
+        return resp;
+    }
+    toggle_forward_status(&state, &auth, i64_field(&req, &["id"], 0), false).await
+}
+
+pub async fn forward_resume(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(resp) = check_forward_write_rate(&state, &auth).await {
+        return resp;
+    }
+    toggle_forward_status(&state, &auth, i64_field(&req, &["id"], 0), true).await
+}
+
+async fn toggle_forward_status(
+    state: &AppState,
+    auth: &AuthUser,
+    id: i64,
+    active: bool,
+) -> ApiResult {
+    let hop_ports: Vec<(i64, u16)> = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let row: Option<(i64, i64, i32)> = conn
+            .query_row(
+                "SELECT f.user_id, f.tunnel_id, t.status
+                 FROM forward f
+                 JOIN tunnel t ON t.id = f.tunnel_id
+                 WHERE f.id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((owner_id, tunnel_id, tunnel_status)) = row else {
+            return err_msg("转发不存在");
+        };
+        if auth.role_id != 0 && owner_id != auth.user_id {
+            return err_code(403, "无权操作此转发");
+        }
+        if active && tunnel_status != 1 {
+            return err_msg("所属隧道已禁用，无法恢复转发");
+        }
+        if active && auth.role_id != 0 {
+            if !user_can_use_tunnel(&conn, owner_id, tunnel_id) {
+                return err_code(403, "无权使用该隧道或隧道权限已过期");
+            }
+            if let Err(reason) = check_user_quota_and_expiry(&conn, owner_id) {
+                return err_msg(reason);
+            }
+        }
+        let ports: Vec<(i64, u16)> = conn
+            .prepare(
+                "SELECT node_id, port FROM forward_port WHERE forward_id = ?1 ORDER BY hop_index ASC",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                    .ok()
+                    .map(|it| {
+                        it.flatten()
+                            .filter(|(_, p)| *p > 0 && *p <= 65535)
+                            .map(|(nid, p)| (nid, p as u16))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+        if ports.is_empty() {
+            return err_msg("转发端口无效");
+        }
+        let now = Utc::now().timestamp_millis();
+        if let Err(e) = conn.execute(
+            "UPDATE forward SET status = ?1, updated_time = ?2 WHERE id = ?3",
+            params![if active { 1 } else { 0 }, now, id],
+        ) {
+            return err_code(-2, format!("更新转发状态失败: {e}"));
+        }
+        ports
+    };
+    let mut block_errs = Vec::new();
+    for (nid, port) in hop_ports {
+        if state.ws.is_node_online(nid).await {
+            if let Err(e) = set_forward_port_blocked(state, nid, port, !active).await {
+                block_errs.push(format!("节点#{nid}: {e}"));
+            }
+        }
+    }
+    if !block_errs.is_empty() {
+        return err_msg(format!(
+            "状态已保存，但更新 Agent 阻断失败: {}",
+            block_errs.join("; ")
+        ));
+    }
+    ok_empty()
+}
+
+pub async fn forward_reset_flow(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let id = i64_field(&req, &["id"], 0);
+    if let Ok(conn) = state.db.get() {
+        let now = Utc::now().timestamp_millis();
+        let _ = conn.execute(
+            "UPDATE forward SET in_flow = 0, out_flow = 0, updated_time = ?1 WHERE id = ?2",
+            params![now, id],
+        );
+    }
+    ok_empty()
+}
+
+pub async fn forward_diagnose(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if !state
+        .check_rate_limit_ns("diag_user", &auth.user_id.to_string(), 10, 60)
+        .await
+    {
+        return err_code(429, "探测请求过于频繁，请稍后重试");
+    }
+    let id = i64_field(&req, &["forwardId", "id"], 0);
+    let (fname, remote_addr, hops) = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let row: Option<(i64, i64, i32, String, String)> = conn
+            .query_row(
+                "SELECT user_id, tunnel_id, status, name, remote_addr FROM forward WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((owner_id, tunnel_id, f_status, fname, remote_addr)) = row else {
+            return err_msg("转发不存在");
+        };
+        if auth.role_id != 0 {
+            if owner_id != auth.user_id {
+                return err_code(403, "无权操作此转发");
+            }
+            if f_status != 1 {
+                return err_msg("当前转发规则已暂停或停用");
+            }
+            if !user_can_use_tunnel(&conn, auth.user_id, tunnel_id) {
+                return err_code(403, "无权使用该隧道或隧道流量已超限");
+            }
+            if let Err(reason) = check_user_quota_and_expiry(&conn, auth.user_id) {
+                return err_msg(reason);
+            }
+        }
+        let hops: Vec<(i64, i64, String, String)> = conn
+            .prepare(
+                "SELECT fp.hop_index, fp.node_id, COALESCE(n.name, ''), COALESCE(fp.target_addr, '')
+                 FROM forward_port fp
+                 JOIN node n ON n.id = fp.node_id
+                 WHERE fp.forward_id = ?1
+                 ORDER BY fp.hop_index ASC",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        if hops.is_empty() {
+            return err_msg("转发缺少节点配置");
+        }
+        (fname, remote_addr, hops)
+    };
+
+    let non_admin_resolved_ip: Option<String> = if auth.role_id != 0 {
+        let Ok((host, port)) = parse_single_target(&remote_addr) else {
+            return err_msg("目标地址格式无效");
+        };
+        match resolve_public_host_port(&host, port).await {
+            Ok(addr) => Some(addr.ip().to_string()),
+            Err(e) => return err_msg(format!("目标地址不允许探测内网或保留地址: {e}")),
+        }
+    } else {
+        None
+    };
+
+    let hop_count = hops.len();
+    let hop_names: Vec<String> = hops.iter().map(|h| h.2.clone()).collect();
+    let mut results = Vec::new();
+    for (idx, (hop_idx, nid, nname, hop_target)) in hops.into_iter().enumerate() {
+        let eff_target = if hop_target.trim().is_empty() {
+            remote_addr.as_str()
+        } else {
+            hop_target.as_str()
+        };
+        let Ok((host, port)) = parse_single_target(eff_target) else {
+            continue;
+        };
+        let is_last = idx + 1 == hop_count;
+        let (from_chain_type, desc) = if hop_count == 1 {
+            (1, "入口节点 -> 目标地址 TCP 探测".to_string())
+        } else if idx == 0 {
+            (1, "入口节点 -> 下一跳 TCP 探测".to_string())
+        } else if is_last {
+            (3, "出口节点 -> 目标地址 TCP 探测".to_string())
+        } else {
+            (2, format!("第{idx}跳节点 -> 下一跳 TCP 探测"))
+        };
+
+        let (probe_host, allow_private) = if is_last {
+            if let Some(ref resolved_ip) = non_admin_resolved_ip {
+                (resolved_ip.as_str(), false)
+            } else {
+                (host.as_str(), true)
+            }
+        } else {
+            (host.as_str(), true)
+        };
+        let (display_target_ip, display_target_port) = if !is_last && auth.role_id != 0 {
+            let next_name = hop_names
+                .get(idx + 1)
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-")
+                .to_string();
+            (next_name, 0)
+        } else {
+            (host.clone(), port)
+        };
+
+        let redact_msg = !is_last && auth.role_id != 0;
+        let display_node_name = if auth.role_id == 0 {
+            nname.clone()
+        } else if hop_count <= 1 || idx == 0 {
+            "入口".to_string()
+        } else if is_last {
+            "出口".to_string()
+        } else {
+            format!("中转#{idx}")
+        };
+        let display_node_id = if auth.role_id == 0 {
+            nid.to_string()
+        } else {
+            String::new()
+        };
+        match state
+            .ws
+            .send_command(
+                nid,
+                "TcpPing",
+                json!({
+                    "ip": probe_host,
+                    "port": port,
+                    "count": 4,
+                    "timeout": 3000,
+                    "allowPrivate": allow_private
+                }),
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(r) if r.success => {
+                let d = r.data.unwrap_or_else(|| json!({}));
+                let ping_ok = d.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+                let raw_msg = d.get("errorMessage").and_then(|v| v.as_str()).unwrap_or("");
+                let safe_msg = if redact_msg && !ping_ok && !raw_msg.is_empty() {
+                    "中间跳连接探测失败".to_string()
+                } else {
+                    raw_msg.to_string()
+                };
+                results.push(json!({
+                    "success": ping_ok,
+                    "description": desc,
+                    "nodeName": display_node_name,
+                    "nodeId": display_node_id,
+                    "targetIp": display_target_ip,
+                    "targetPort": display_target_port,
+                    "averageTime": d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    "packetLoss": d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    "fromChainType": from_chain_type,
+                    "fromInx": hop_idx,
+                    "inIp": "",
+                    "message": safe_msg,
+                }));
+            }
+            Ok(r) => results.push(json!({
+                "success": false,
+                "description": desc,
+                "nodeName": display_node_name,
+                "nodeId": display_node_id,
+                "targetIp": display_target_ip,
+                "targetPort": display_target_port,
+                "averageTime": 0.0,
+                "packetLoss": 100.0,
+                "fromChainType": from_chain_type,
+                "fromInx": hop_idx,
+                "inIp": "",
+                "message": if redact_msg { "中间跳连接探测失败".to_string() } else { r.message },
+            })),
+            Err(e) => results.push(json!({
+                "success": false,
+                "description": desc,
+                "nodeName": display_node_name,
+                "nodeId": display_node_id,
+                "targetIp": display_target_ip,
+                "targetPort": display_target_port,
+                "averageTime": 0.0,
+                "packetLoss": 100.0,
+                "fromChainType": from_chain_type,
+                "fromInx": hop_idx,
+                "inIp": "",
+                "message": if redact_msg { "中间跳连接探测失败".to_string() } else { e.to_string() },
+            })),
+        }
+    }
+
+    ok(json!({
+        "forwardName": fname,
+        "timestamp": Utc::now().timestamp_millis(),
+        "results": results,
+    }))
+}
+
+pub async fn forward_update_order(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    if let Some(arr) = req.get("forwards").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = i64_field(item, &["id"], 0);
+            let inx = i64_field(item, &["inx"], 0);
+            if id > 0 {
+                if auth.role_id == 0 {
+                    let _ = conn.execute("UPDATE forward SET inx = ?1 WHERE id = ?2", params![inx, id]);
+                } else {
+                    let _ = conn.execute(
+                        "UPDATE forward SET inx = ?1 WHERE id = ?2 AND user_id = ?3",
+                        params![inx, id, auth.user_id],
+                    );
+                }
+            }
+        }
+    }
+    ok_empty()
+}
+
+fn dedupe_batch_ids(ids: Vec<i64>) -> Result<Vec<i64>, ApiResult> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for id in ids {
+        if seen.insert(id) {
+            unique.push(id);
+        }
+    }
+    if unique.len() > 500 {
+        return Err(err_msg("单次批量操作最多 500 条"));
+    }
+    Ok(unique)
+}
+
+pub async fn forward_batch_delete(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(resp) = check_forward_batch_rate(&state, &auth).await {
+        return resp;
+    }
+    let ids = match dedupe_batch_ids(i64_vec_field(&req, "ids")) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut nodes_to_sync = HashSet::new();
+    let mut ok_cnt = 0;
+    let mut fail_cnt = 0;
+    {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        for id in ids {
+            let owner: Option<i64> = tx
+                .query_row("SELECT user_id FROM forward WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten();
+            if owner.is_none() || (auth.role_id != 0 && owner != Some(auth.user_id)) {
+                fail_cnt += 1;
+                continue;
+            }
+            if let Ok(mut s) = tx.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1") {
+                if let Ok(rows) = s.query_map(params![id], |r| r.get::<_, i64>(0)) {
+                    for nid in rows.flatten() {
+                        if nid > 0 {
+                            nodes_to_sync.insert(nid);
+                        }
+                    }
+                }
+            }
+            let _ = tx.execute("DELETE FROM node_inbound_relay WHERE forward_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![id]);
+            ok_cnt += 1;
+        }
+        if tx.commit().is_err() {
+            return err_code(-2, "提交批量删除失败");
+        }
+    }
+    let _ = sync_nodes_after_write(&state, &auth, nodes_to_sync).await;
+    ok(json!({ "successCount": ok_cnt, "failCount": fail_cnt }))
+}
+
+pub async fn forward_batch_pause(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(resp) = check_forward_batch_rate(&state, &auth).await {
+        return resp;
+    }
+    let ids = match dedupe_batch_ids(i64_vec_field(&req, "ids")) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    batch_toggle_forwards(&state, &auth, ids, false).await
+}
+
+pub async fn forward_batch_resume(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(resp) = check_forward_batch_rate(&state, &auth).await {
+        return resp;
+    }
+    let ids = match dedupe_batch_ids(i64_vec_field(&req, "ids")) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    batch_toggle_forwards(&state, &auth, ids, true).await
+}
+
+async fn batch_toggle_forwards(
+    state: &AppState,
+    auth: &AuthUser,
+    ids: Vec<i64>,
+    active: bool,
+) -> ApiResult {
+    // One transaction for all status flips, then a single full sync per
+    // affected node — instead of a per-forward/per-hop block command
+    // (previously up to 500 forwards x hops sequential agent commands).
+    let mut ok_cnt = 0usize;
+    let mut fail_cnt = 0usize;
+    let mut nodes_to_sync: HashSet<i64> = HashSet::new();
+    {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let now = Utc::now().timestamp_millis();
+        // Cache resume-eligibility per (owner, tunnel).
+        let mut eligibility: HashMap<(i64, i64), bool> = HashMap::new();
+        for id in ids {
+            let row: Option<(i64, i64, i32)> = tx
+                .query_row(
+                    "SELECT f.user_id, f.tunnel_id, t.status
+                     FROM forward f JOIN tunnel t ON t.id = f.tunnel_id
+                     WHERE f.id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let Some((owner_id, tunnel_id, tunnel_status)) = row else {
+                fail_cnt += 1;
+                continue;
+            };
+            if auth.role_id != 0 && owner_id != auth.user_id {
+                fail_cnt += 1;
+                continue;
+            }
+            if active {
+                if tunnel_status != 1 {
+                    fail_cnt += 1;
+                    continue;
+                }
+                if auth.role_id != 0 {
+                    let eligible = *eligibility
+                        .entry((owner_id, tunnel_id))
+                        .or_insert_with(|| {
+                            user_can_use_tunnel(&tx, owner_id, tunnel_id)
+                                && check_user_quota_and_expiry(&tx, owner_id).is_ok()
+                        });
+                    if !eligible {
+                        fail_cnt += 1;
+                        continue;
+                    }
+                }
+            }
+            if tx
+                .execute(
+                    "UPDATE forward SET status = ?1, updated_time = ?2 WHERE id = ?3",
+                    params![if active { 1 } else { 0 }, now, id],
+                )
+                .is_err()
+            {
+                fail_cnt += 1;
+                continue;
+            }
+            if let Ok(mut stmt) =
+                tx.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1")
+            {
+                if let Ok(rows) = stmt.query_map(params![id], |r| r.get::<_, i64>(0)) {
+                    for nid in rows.flatten() {
+                        if nid > 0 {
+                            nodes_to_sync.insert(nid);
+                        }
+                    }
+                }
+            }
+            ok_cnt += 1;
+        }
+        if tx.commit().is_err() {
+            return err_code(-2, "提交批量状态更新失败");
+        }
+    }
+    let _ = sync_nodes_after_write(state, auth, nodes_to_sync).await;
+    ok(json!({ "successCount": ok_cnt, "failCount": fail_cnt }))
+}
+pub async fn forward_batch_redeploy(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(resp) = check_forward_batch_rate(&state, &auth).await {
+        return resp;
+    }
+    let ids = match dedupe_batch_ids(i64_vec_field(&req, "ids")) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut nodes = HashSet::new();
+    let mut fwd_nodes: Vec<Vec<i64>> = Vec::new();
+    let mut fail_cnt = 0usize;
+    if let Ok(conn) = state.db.get() {
+        for id in &ids {
+            let owner: Option<i64> = conn
+                .query_row("SELECT user_id FROM forward WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten();
+            if owner.is_none() || (auth.role_id != 0 && owner != Some(auth.user_id)) {
+                fail_cnt += 1;
+                continue;
+            }
+            let mut hop_nids = Vec::new();
+            if let Ok(mut s) = conn.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1") {
+                if let Ok(rows) = s.query_map(params![id], |r| r.get::<_, i64>(0)) {
+                    for nid in rows.flatten() {
+                        if nid > 0 {
+                            nodes.insert(nid);
+                            hop_nids.push(nid);
+                        }
+                    }
+                }
+            }
+            if hop_nids.is_empty() {
+                fail_cnt += 1;
+            } else {
+                fwd_nodes.push(hop_nids);
+            }
+        }
+    }
+    let mut failed_nodes = HashSet::new();
+    for nid in &nodes {
+        if sync_node_nft_forwards(&state, *nid).await.is_err() {
+            failed_nodes.insert(*nid);
+        }
+    }
+    let mut ok_cnt = 0usize;
+    for hop_nids in fwd_nodes {
+        if hop_nids.iter().any(|nid| failed_nodes.contains(nid)) {
+            fail_cnt += 1;
+        } else {
+            ok_cnt += 1;
+        }
+    }
+    ok(json!({ "successCount": ok_cnt, "failCount": fail_cnt }))
+}
+
+pub async fn forward_batch_change_tunnel(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(resp) = check_forward_batch_rate(&state, &auth).await {
+        return resp;
+    }
+    let fids = match dedupe_batch_ids(i64_vec_field(&req, "forwardIds")) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let target_tid = i64_field(&req, &["targetTunnelId"], 0);
+    if target_tid <= 0 {
+        return err_msg("目标隧道无效");
+    }
+    let mut nodes = HashSet::new();
+    let mut ok_cnt = 0usize;
+    let mut fail_cnt = 0usize;
+    {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let mut tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        if auth.role_id != 0 {
+            if !user_can_use_tunnel(&tx, auth.user_id, target_tid) {
+                return err_code(403, "无权使用目标隧道或隧道流量已超限");
+            }
+            if let Err(reason) = check_user_quota_and_expiry(&tx, auth.user_id) {
+                return err_msg(reason);
+            }
+        }
+        let target_status: Option<i32> = tx
+            .query_row("SELECT status FROM tunnel WHERE id = ?1", params![target_tid], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        match target_status {
+            None => return err_msg("目标隧道不存在"),
+            Some(s) if s != 1 => return err_msg("目标隧道已禁用"),
+            _ => {}
+        }
+        if load_tunnel_hops(&tx, target_tid).is_empty() {
+            return err_msg("目标隧道缺少入口服务器配置");
+        }
+        let target_entry_nid: Option<i64> = tx
+            .query_row(
+                "SELECT node_id FROM chain_tunnel WHERE tunnel_id = ?1 ORDER BY CASE chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 ELSE 3 END, inx ASC, id ASC LIMIT 1",
+                params![target_tid],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        for fid in fids {
+            let row: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT user_id, tunnel_id FROM forward WHERE id = ?1",
+                    params![fid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let Some((owner, cur_tid)) = row else {
+                fail_cnt += 1;
+                continue;
+            };
+            if auth.role_id != 0 && owner != auth.user_id {
+                fail_cnt += 1;
+                continue;
+            }
+            if auth.role_id != 0
+                && cur_tid != target_tid
+                && !user_tunnel_forward_count_ok(&tx, auth.user_id, target_tid, Some(fid))
+            {
+                fail_cnt += 1;
+                continue;
+            }
+            let existing_fp: Option<(i64, i64, String)> = tx
+                .query_row(
+                    "SELECT node_id, port, COALESCE(in_ip, '') FROM forward_port WHERE forward_id = ?1 AND hop_index = 0 LIMIT 1",
+                    params![fid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let (cur_port, in_ip) = match existing_fp {
+                Some((old_nid, port, prev_ip)) => {
+                    if target_entry_nid == Some(old_nid) {
+                        (port, prev_ip)
+                    } else if auth.role_id != 0
+                        && port > 0
+                        && port <= 65535
+                        && is_reserved_entry_port(port as u16)
+                    {
+                        // Moving to a new entry node must not carry a
+                        // reserved port onto it; auto-allocate instead.
+                        (0, String::new())
+                    } else {
+                        (port, String::new())
+                    }
+                }
+                None => (0, String::new()),
+            };
+            let Ok(sp) = tx.savepoint() else {
+                fail_cnt += 1;
+                continue;
+            };
+            let now = Utc::now().timestamp_millis();
+            if sp
+                .execute(
+                    "UPDATE forward SET tunnel_id = ?1, updated_time = ?2 WHERE id = ?3",
+                    params![target_tid, now, fid],
+                )
+                .is_err()
+            {
+                fail_cnt += 1;
+                continue;
+            }
+            match rebuild_forward_ports(&sp, fid, target_tid, cur_port, &in_ip)
+                .or_else(|_| rebuild_forward_ports(&sp, fid, target_tid, 0, &in_ip))
+            {
+                Ok((_, changed_nodes)) => {
+                    if sp.commit().is_ok() {
+                        for nid in changed_nodes {
+                            nodes.insert(nid);
+                        }
+                        ok_cnt += 1;
+                    } else {
+                        fail_cnt += 1;
+                    }
+                }
+                Err(_) => {
+                    fail_cnt += 1;
+                }
+            }
+        }
+        if tx.commit().is_err() {
+            return err_code(-2, "提交批量切换隧道失败");
+        }
+    }
+    let _ = sync_nodes_after_write(&state, &auth, nodes).await;
+    ok(json!({ "successCount": ok_cnt, "failCount": fail_cnt }))
+}
+
+fn user_can_use_tunnel(conn: &rusqlite::Connection, user_id: i64, tunnel_id: i64) -> bool {
+    let now = Utc::now().timestamp_millis();
+    let row: Option<(i64, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT flow, flow_mib, in_flow, out_flow
+             FROM user_tunnel
+             WHERE user_id = ?1 AND tunnel_id = ?2 AND status = 1
+               AND (exp_time IS NULL OR exp_time = 0 OR exp_time > ?3)",
+            params![user_id, tunnel_id, now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((flow_gb, flow_mib, in_flow, out_flow)) = row else {
+        return false;
+    };
+    let limit = compute_flow_limit_bytes(flow_gb, flow_mib);
+    limit == 0 || in_flow.saturating_add(out_flow) < limit
+}
+
+fn user_tunnel_forward_count_ok(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    tunnel_id: i64,
+    exclude_forward_id: Option<i64>,
+) -> bool {
+    let max_num: i64 = conn
+        .query_row(
+            "SELECT num FROM user_tunnel WHERE user_id = ?1 AND tunnel_id = ?2",
+            params![user_id, tunnel_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if max_num <= 0 {
+        return true;
+    }
+    let cur_num: i64 = match exclude_forward_id {
+        Some(ex) => conn
+            .query_row(
+                "SELECT COUNT(*) FROM forward WHERE user_id = ?1 AND tunnel_id = ?2 AND id != ?3",
+                params![user_id, tunnel_id, ex],
+                |r| r.get(0),
+            )
+            .unwrap_or(0),
+        None => conn
+            .query_row(
+                "SELECT COUNT(*) FROM forward WHERE user_id = ?1 AND tunnel_id = ?2",
+                params![user_id, tunnel_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0),
+    };
+    cur_num < max_num
+}
+
+fn check_user_quota_and_expiry(conn: &rusqlite::Connection, user_id: i64) -> Result<(), &'static str> {
+    let row: Option<(i32, i64, i64, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT status, exp_time, flow, flow_mib, in_flow, out_flow FROM \"user\" WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((status, exp_time, flow_gb, flow_mib, in_flow, out_flow)) = row else {
+        return Err("用户不存在");
+    };
+    if status != 1 {
+        return Err("账户已被禁用，无法操作转发");
+    }
+    let now = Utc::now().timestamp_millis();
+    if exp_time > 0 && exp_time <= now {
+        return Err("账户已过期，无法启用或创建转发");
+    }
+    let limit = compute_flow_limit_bytes(flow_gb, flow_mib);
+    if limit > 0 && in_flow.saturating_add(out_flow) >= limit {
+        return Err("流量已超限，无法启用或创建转发");
+    }
+    Ok(())
+}
+
+pub(crate) fn allocate_port(
+    conn: &rusqlite::Connection,
+    node_id: i64,
+    port_spec: &str,
+    requested: i64,
+    exclude_forward_id: Option<i64>,
+) -> Result<u16, String> {
+    let used: HashSet<u16> = {
+        let mut s = conn
+            .prepare("SELECT forward_id, port FROM forward_port WHERE node_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut set = HashSet::new();
+        if let Ok(rows) = s.query_map(params![node_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+            for (fid, p) in rows.flatten() {
+                if Some(fid) != exclude_forward_id && p > 0 && p <= 65535 {
+                    set.insert(p as u16);
+                }
+            }
+        }
+        // Also avoid ports occupied by proxy kernel inbounds & enabled SNI mux on this node
+        if let Ok(mut ks) = conn.prepare("SELECT port FROM node_inbound WHERE node_id = ?1") {
+            if let Ok(krows) = ks.query_map(params![node_id], |r| r.get::<_, i64>(0)) {
+                for p in krows.flatten() {
+                    if p > 0 && p <= 65535 {
+                        set.insert(p as u16);
+                    }
+                }
+            }
+        }
+        if let Ok(mut ms) = conn.prepare("SELECT port FROM node_port_mux WHERE node_id = ?1 AND enabled = 1") {
+            if let Ok(mrows) = ms.query_map(params![node_id], |r| r.get::<_, i64>(0)) {
+                for p in mrows.flatten() {
+                    if p > 0 && p <= 65535 {
+                        set.insert(p as u16);
+                    }
+                }
+            }
+        }
+        set
+    };
+
+    if requested > 0 {
+        if requested > 65535 {
+            return Err("端口必须在 1-65535 之间".into());
+        }
+        let p = requested as u16;
+        if !port_in_ranges(p, port_spec) {
+            return Err(format!("端口 {p} 不在服务器允许范围 ({port_spec}) 内"));
+        }
+        if used.contains(&p) {
+            return Err(format!("端口 {p} 已被占用"));
+        }
+        return Ok(p);
+    }
+
+    for (start, end) in parse_port_ranges(port_spec) {
+        for p in start..=end {
+            // Auto-allocation never hands out reserved service ports, even
+            // when the admin-configured range includes them. Explicitly
+            // requested ports (admin, or grandfathered existing rules)
+            // are handled above.
+            if !used.contains(&p) && !is_reserved_entry_port(p) {
+                return Ok(p);
+            }
+        }
+    }
+    Err("服务器没有可用的空闲端口".into())
+}
+
+pub async fn flow_test() -> &'static str {
+    "ok"
+}
+
+pub async fn flow_config() -> Json<Value> {
+    Json(json!({ "code": 0, "msg": "ok" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_entry_ports_cover_system_services() {
+        for p in [22u16, 80, 443, 3306, 5432, 6379, 6365, 8080, 8443, 1023] {
+            assert!(is_reserved_entry_port(p), "{p} should be reserved");
+        }
+        for p in [1024u16, 10001, 20000, 40000, 65535] {
+            assert!(!is_reserved_entry_port(p), "{p} should be usable");
+        }
+    }
+
+    #[test]
+    fn allocate_port_skips_used_inbound_and_forward_ports() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER);
+             CREATE TABLE node_inbound (id INTEGER, node_id INTEGER, port INTEGER);
+             CREATE TABLE node_port_mux (node_id INTEGER, port INTEGER, enabled INTEGER);
+             INSERT INTO node_inbound VALUES (7, 1, 31000), (8, 1, 31001);",
+        )
+        .unwrap();
+        // Both in-range ports are taken by existing inbounds.
+        assert!(allocate_port(&conn, 1, "31000-31001", 0, None).is_err());
+        assert_eq!(
+            allocate_port(&conn, 1, "31000-31002", 0, None).unwrap(),
+            31002
+        );
+    }
+
+    #[test]
+    fn in_ip_must_belong_to_node_address_set() {
+        let declared = vec![
+            "203.0.113.10".to_string(),
+            "2001:db8::1".to_string(),
+            "198.51.100.0/28, 192.0.2.5;10.0.0.0/8".to_string(),
+        ];
+        assert!(ip_in_node_address_set("203.0.113.10", &declared));
+        assert!(ip_in_node_address_set("[2001:db8::1]", &declared));
+        assert!(ip_in_node_address_set("198.51.100.9", &declared));
+        assert!(ip_in_node_address_set("10.20.30.40", &declared));
+        assert!(!ip_in_node_address_set("203.0.113.11", &declared));
+        assert!(!ip_in_node_address_set("198.51.100.16", &declared));
+        assert!(!ip_in_node_address_set("127.0.0.1", &declared));
+        assert!(!ip_in_node_address_set("not-an-ip", &declared));
+        assert!(!ip_in_node_address_set("", &declared));
+    }
+}

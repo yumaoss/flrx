@@ -1,0 +1,867 @@
+use crate::db::get_config_value;
+use crate::kernel::render::{
+    reconcile_subscription_access, sync_node_kernel, sync_node_port_mux,
+};
+use crate::nft_sync::{
+    capped_counter_delta, ingest_nft_counters, sat_add_sql, sync_node_nft_forwards,
+    MAX_TELEMETRY_SAMPLES,
+};
+use crate::routes::monitor::run_service_check;
+use crate::routes::subscription::refresh_remote_source_by_id;
+use crate::state::{ActiveIdGuard, AppState};
+use chrono::{Datelike, NaiveDate, Utc};
+use flyx_common::protocol::{KernelStatus, NftForwardCollectResponse};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::Arc;
+use tokio::sync::{watch, Mutex, Semaphore};
+use tokio::time::{interval, Duration};
+use tracing::warn;
+
+pub fn register_ws_hooks(state: AppState) {
+    let online_state = state.clone();
+    let on_online = Arc::new(move |node_id: i64| {
+        let st = online_state.clone();
+        tokio::spawn(async move {
+            let Some(_sync_guard) = ActiveIdGuard::try_acquire(st.syncing_nodes.clone(), node_id)
+            else {
+                return;
+            };
+            if let Err(err) = sync_node_nft_forwards(&st, node_id).await {
+                warn!(node_id, %err, "auto-sync nft forwards on node online failed");
+            }
+            let kernel_ids: Vec<i64> = st
+                .db
+                .get()
+                .ok()
+                .and_then(|c| {
+                    c.prepare("SELECT id FROM node_kernel WHERE node_id = ?1")
+                        .ok()
+                        .and_then(|mut s| {
+                            s.query_map(params![node_id], |r| r.get(0))
+                                .ok()
+                                .map(|it| it.flatten().collect())
+                        })
+                })
+                .unwrap_or_default();
+            for kid in kernel_ids {
+                if let Err(err) = sync_node_kernel(&st, kid).await {
+                    warn!(node_id, kernel_id = kid, %err, "auto-sync kernel on online failed");
+                }
+            }
+            if let Err(err) = sync_node_port_mux(&st, node_id).await {
+                warn!(node_id, %err, "auto-sync port mux on online failed");
+            }
+        });
+    });
+
+    let tele_state = state.clone();
+    let on_telemetry = Arc::new(
+        move |node_id: i64,
+              nft_opt: Option<NftForwardCollectResponse>,
+              kernel_opt: Option<KernelStatus>| {
+            if let Some(nft) = nft_opt {
+                ingest_nft_counters(&tele_state, node_id, &nft);
+            }
+            if let Some(ks) = kernel_opt {
+                ingest_kernel_status(&tele_state, node_id, &ks);
+            }
+        },
+    );
+
+    state.ws.set_hooks(on_online, on_telemetry);
+}
+
+fn parse_id_list(csv: &str) -> Vec<i64> {
+    csv.split(',')
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+        .collect()
+}
+
+/// One subscription/node-group selector, mirroring `collect_subscription_nodes`:
+/// an inbound is selected when `source_all` is set, its id is listed in
+/// `inbound_ids`, or its (non-zero) `source_id` is listed in `source_ids`.
+struct InboundSelector {
+    source_all: bool,
+    inbound_ids: HashSet<i64>,
+    source_ids: HashSet<i64>,
+}
+
+impl InboundSelector {
+    fn new(source_all: bool, inbound_ids_csv: &str, source_ids_csv: &str) -> Self {
+        Self {
+            source_all,
+            inbound_ids: parse_id_list(inbound_ids_csv).into_iter().collect(),
+            source_ids: parse_id_list(source_ids_csv).into_iter().collect(),
+        }
+    }
+
+    /// `node_inbounds` holds `(inbound_id, source_id)` for the reporting
+    /// node's enabled inbounds.
+    fn matches_node(&self, node_inbounds: &[(i64, i64)]) -> bool {
+        if self.source_all {
+            return !node_inbounds.is_empty();
+        }
+        node_inbounds.iter().any(|(inbound_id, source_id)| {
+            self.inbound_ids.contains(inbound_id)
+                || (*source_id != 0 && self.source_ids.contains(source_id))
+        })
+    }
+}
+
+/// Whether `subscription_id` can legitimately be served by `node_id`, i.e.
+/// the subscription's selector (its node groups when `group_ids` is set,
+/// otherwise its own selector — same precedence as subscription rendering)
+/// selects at least one enabled inbound on that node. A node must only be
+/// able to report user traffic / online IPs for subscriptions it serves;
+/// anything else is cross-tenant tampering and is ignored by the caller.
+/// Note the subscription `options` filters (region/protocol/…) are not
+/// applied here, so this is selector-level attribution.
+fn subscription_served_by_node(
+    conn: &Connection,
+    subscription_id: i64,
+    node_inbounds: &[(i64, i64)],
+) -> bool {
+    if node_inbounds.is_empty() {
+        return false;
+    }
+    let row: Option<(i32, String, String, String)> = conn
+        .query_row(
+            "SELECT source_all, inbound_ids, source_ids, group_ids FROM subscription WHERE id = ?1",
+            params![subscription_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((source_all, inbound_ids, source_ids, group_ids)) = row else {
+        return false;
+    };
+
+    let group_ids = parse_id_list(&group_ids);
+    if group_ids.is_empty() {
+        return InboundSelector::new(source_all != 0, &inbound_ids, &source_ids)
+            .matches_node(node_inbounds);
+    }
+    group_ids.iter().any(|gid| {
+        let group: Option<(i32, String, String)> = conn
+            .query_row(
+                "SELECT source_all, inbound_ids, source_ids FROM node_group WHERE id = ?1",
+                params![gid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        match group {
+            Some((g_all, g_ibs, g_srcs)) => {
+                InboundSelector::new(g_all != 0, &g_ibs, &g_srcs).matches_node(node_inbounds)
+            }
+            None => false,
+        }
+    })
+}
+
+fn normalize_reported_ip(raw: &str) -> Option<String> {
+    raw.trim().parse::<IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) {
+    // M15: bound array sizes before touching the DB. A 4 MiB frame could
+    // otherwise carry tens of thousands of samples / arbitrary keys.
+    if ks.kernels.len() > 64
+        || ks.counters.len() > MAX_TELEMETRY_SAMPLES
+        || ks.users.len() > MAX_TELEMETRY_SAMPLES
+        || ks.user_ips.len() > MAX_TELEMETRY_SAMPLES
+        || ks.epoch.len() > 64
+    {
+        warn!(
+            node_id,
+            kernels = ks.kernels.len(),
+            counters = ks.counters.len(),
+            users = ks.users.len(),
+            user_ips = ks.user_ips.len(),
+            "dropping oversized kernel status telemetry"
+        );
+        return;
+    }
+    let Ok(mut conn) = state.db.get() else {
+        return;
+    };
+    // M3: one Immediate transaction for the whole ingest. Previously each
+    // statement autocommitted, so concurrent telemetry frames could read
+    // the same baseline and double-bill, and a mid-way failure advanced
+    // baselines without billing.
+    match ingest_kernel_status_tx(&mut conn, node_id, ks) {
+        Ok(()) => {}
+        Err(err) => warn!(node_id, %err, "kernel status ingest rolled back"),
+    }
+}
+
+fn ingest_kernel_status_tx(
+    conn: &mut Connection,
+    node_id: i64,
+    ks: &KernelStatus,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now = Utc::now().timestamp_millis();
+
+    for k in &ks.kernels {
+        // Whitelist kernel types and cap agent-controlled strings (M15):
+        // arbitrary type/version/error values must not land in the DB.
+        if !matches!(k.r#type.as_str(), "xray" | "singbox" | "snell" | "mieru")
+            || k.version.len() > 64
+            || k.config_hash.len() > 128
+        {
+            continue;
+        }
+        let error: String = k.error.chars().take(512).collect();
+        let status = if !k.enabled {
+            "stopped"
+        } else if k.running {
+            "running"
+        } else if !error.is_empty() {
+            "error"
+        } else {
+            "stopped"
+        };
+        tx.execute(
+            "UPDATE node_kernel SET status = ?1, installed_version = CASE WHEN ?2 != '' THEN ?2 ELSE installed_version END, applied_hash = CASE WHEN ?3 != '' THEN ?3 ELSE applied_hash END, last_error = ?4, updated_time = ?5 WHERE node_id = ?6 AND kernel_type = ?7",
+            params![status, k.version, k.config_hash, error, now, node_id, k.r#type],
+        )?;
+    }
+
+    if let Some(mux) = &ks.mux {
+        let error: String = mux.error.chars().take(512).collect();
+        let st = if !mux.enabled {
+            "stopped"
+        } else if mux.running {
+            "running"
+        } else if !error.is_empty() {
+            "error"
+        } else {
+            "stopped"
+        };
+        tx.execute(
+            "UPDATE node_port_mux SET status = ?1, last_error = ?2, updated_time = ?3 WHERE node_id = ?4",
+            params![st, error, now, node_id],
+        )?;
+    }
+
+    // M2: dedupe counters by (inbound, proto, dir), keeping the maximum.
+    let mut counters: HashMap<(i64, &str, &str), i64> = HashMap::new();
+    for c in &ks.counters {
+        if c.inbound_id <= 0
+            || c.bytes < 0
+            || !matches!(c.proto.as_str(), "tcp" | "udp")
+            || !matches!(c.dir.as_str(), "in" | "out")
+        {
+            continue;
+        }
+        let key = (c.inbound_id, c.proto.as_str(), c.dir.as_str());
+        let entry = counters.entry(key).or_insert(c.bytes);
+        *entry = (*entry).max(c.bytes);
+    }
+    for ((inbound_id, proto, dir), bytes) in counters {
+        // Only accept samples for inbounds this node owns; otherwise a
+        // node could poison another node's counter baseline (H2).
+        let owned_by_node: bool = tx
+            .query_row(
+                "SELECT COUNT(*) FROM node_inbound WHERE id = ?1 AND node_id = ?2",
+                params![inbound_id, node_id],
+                |r| r.get::<_, i64>(0),
+            )?
+            > 0;
+        if !owned_by_node {
+            continue;
+        }
+        let prev: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT bytes, epoch, updated_time FROM node_inbound_counter WHERE inbound_id = ?1 AND protocol = ?2 AND direction = ?3",
+                params![inbound_id, proto, dir],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let delta = capped_counter_delta(
+            bytes,
+            prev.as_ref().map(|(b, e, t)| (*b, e.as_str(), *t)),
+            &ks.epoch,
+            now,
+            "kernel-counter",
+        );
+
+        tx.execute(
+            "INSERT INTO node_inbound_counter (inbound_id, protocol, direction, epoch, bytes, updated_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(inbound_id, protocol, direction) DO UPDATE SET epoch = excluded.epoch, bytes = excluded.bytes, updated_time = excluded.updated_time",
+            params![inbound_id, proto, dir, ks.epoch, bytes, now],
+        )?;
+
+        if delta > 0 {
+            let col = if dir == "in" { "upload_bytes" } else { "download_bytes" };
+            tx.execute(
+                &format!(
+                    "UPDATE node_inbound SET {} WHERE id = ?2 AND node_id = ?3",
+                    sat_add_sql(col, "?1")
+                ),
+                params![delta, inbound_id, node_id],
+            )?;
+        }
+    }
+
+    // Enabled inbounds on the reporting node, used to attribute user
+    // counters / online IPs to subscriptions this node actually serves.
+    let node_inbounds: Vec<(i64, i64)> = if ks.users.is_empty() && ks.user_ips.is_empty() {
+        Vec::new()
+    } else {
+        let mut stmt = tx.prepare(
+            "SELECT id, source_id FROM node_inbound WHERE node_id = ?1 AND enabled = 1",
+        )?;
+        let rows = stmt.query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut served_cache: HashMap<i64, bool> = HashMap::new();
+    let mut subscription_served = |conn: &Connection, subscription_id: i64| -> bool {
+        *served_cache
+            .entry(subscription_id)
+            .or_insert_with(|| subscription_served_by_node(conn, subscription_id, &node_inbounds))
+    };
+
+    // M2: dedupe user counters by (subscription, dir), keeping maximum.
+    let mut users: HashMap<(i64, &str), i64> = HashMap::new();
+    for u in &ks.users {
+        if u.id <= 0 || u.bytes < 0 || !matches!(u.dir.as_str(), "up" | "down") {
+            continue;
+        }
+        let entry = users.entry((u.id, u.dir.as_str())).or_insert(u.bytes);
+        *entry = (*entry).max(u.bytes);
+    }
+
+    let now_sec = Utc::now().timestamp();
+    let traffic_bucket = (now_sec / 900) * 900;
+    for ((sub_id, dir), bytes) in users {
+        if !subscription_served(&tx, sub_id) {
+            continue;
+        }
+        let prev: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT bytes, epoch, updated_time FROM subscription_counter WHERE node_id = ?1 AND subscription_id = ?2 AND direction = ?3",
+                params![node_id, sub_id, dir],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let delta = capped_counter_delta(
+            bytes,
+            prev.as_ref().map(|(b, e, t)| (*b, e.as_str(), *t)),
+            &ks.epoch,
+            now,
+            "subscription-counter",
+        );
+        tx.execute(
+            "INSERT INTO subscription_counter (node_id, subscription_id, direction, epoch, bytes, updated_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(node_id, subscription_id, direction) DO UPDATE SET epoch = excluded.epoch, bytes = excluded.bytes, updated_time = excluded.updated_time",
+            params![node_id, sub_id, dir, ks.epoch, bytes, now],
+        )?;
+        if delta > 0 {
+            let (up_delta, down_delta) = if dir == "up" { (delta, 0) } else { (0, delta) };
+            tx.execute(
+                &format!(
+                    "UPDATE subscription SET {}, {}, updated_time = ?3 WHERE id = ?4",
+                    sat_add_sql("upload_bytes", "?1"),
+                    sat_add_sql("download_bytes", "?2")
+                ),
+                params![up_delta, down_delta, now, sub_id],
+            )?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO subscription_traffic (bucket_minutes, subscription_id, hour, upload_bytes, download_bytes)
+                     VALUES (15, ?1, ?2, ?3, ?4)
+                     ON CONFLICT(subscription_id, hour) DO UPDATE SET
+                        {},
+                        {}",
+                    sat_add_sql("upload_bytes", "excluded.upload_bytes"),
+                    sat_add_sql("download_bytes", "excluded.download_bytes")
+                ),
+                params![sub_id, traffic_bucket, up_delta, down_delta],
+            )?;
+        }
+    }
+
+    if !ks.user_ips.is_empty() {
+        let mut ips_by_sub: HashMap<i64, HashSet<String>> = HashMap::new();
+        for item in &ks.user_ips {
+            if item.id <= 0 || item.ip.len() > 64 {
+                continue;
+            }
+            // Only real IPs count toward the online-IP limit, and only for
+            // subscriptions served by this node — otherwise any node could
+            // suspend arbitrary subscriptions with fabricated strings.
+            let Some(ip) = normalize_reported_ip(&item.ip) else {
+                continue;
+            };
+            if !subscription_served(&tx, item.id) {
+                continue;
+            }
+            ips_by_sub.entry(item.id).or_default().insert(ip);
+        }
+        for (sub_id, ips) in ips_by_sub {
+            let sub_policy: Option<(i32, String, i32)> = tx
+                .query_row(
+                    "SELECT max_online_ips, ip_action, ip_suspend_minutes FROM subscription WHERE id = ?1",
+                    params![sub_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((max_ips, action, suspend_min)) = sub_policy {
+                if max_ips > 0 && ips.len() > max_ips as usize && action == "suspend" {
+                    let until = now
+                        .saturating_add((suspend_min.max(1) as i64).saturating_mul(60_000));
+                    tx.execute(
+                        "UPDATE subscription SET ip_suspended_until = MAX(ip_suspended_until, ?1), updated_time = ?2 WHERE id = ?3",
+                        params![until, now, sub_id],
+                    )?;
+                }
+            }
+        }
+    }
+    tx.commit()
+}
+
+pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        let mut tick_15s = interval(Duration::from_secs(15));
+        let mut tick_30s = interval(Duration::from_secs(30));
+        let mut tick_60s = interval(Duration::from_secs(60));
+        let mut tick_1h = interval(Duration::from_secs(3600));
+
+        // Skip initial immediate ticks so startup stays clean
+        tick_15s.tick().await;
+        tick_30s.tick().await;
+        tick_60s.tick().await;
+        tick_1h.tick().await;
+
+        let quality_sem = Arc::new(Semaphore::new(1));
+        let monitor_sem = Arc::new(Semaphore::new(1));
+        let remote_sem = Arc::new(Semaphore::new(1));
+        let monitor_last_checked: Arc<Mutex<HashMap<i64, i64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        {
+            let init_state = state.clone();
+            let q_sem = quality_sem.clone();
+            let m_sem = monitor_sem.clone();
+            let m_last = monitor_last_checked.clone();
+            let mut init_sd = shutdown_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = init_sd.changed() => {
+                        if *init_sd.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                if *init_sd.borrow() {
+                    return;
+                }
+                if let Ok(_p) = q_sem.try_acquire_owned() {
+                    sample_tunnel_quality_and_metrics(&init_state).await;
+                }
+                if let Ok(_p) = m_sem.try_acquire_owned() {
+                    run_due_monitor_services(&init_state, &m_last).await;
+                }
+            });
+        }
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tick_15s.tick() => {
+                    if let Ok(permit) = monitor_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        let last_map = monitor_last_checked.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            run_due_monitor_services(&st, &last_map).await;
+                        });
+                    }
+                }
+                _ = tick_30s.tick() => {
+                    if let Ok(permit) = quality_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            sample_tunnel_quality_and_metrics(&st).await;
+                        });
+                    }
+                }
+                _ = tick_60s.tick() => {
+                    sample_uptime_and_resets(&state).await;
+                    // Expiry/quota/IP-suspension transitions revoke kernel
+                    // client credentials within a minute.
+                    reconcile_subscription_access(&state).await;
+                }
+                _ = tick_1h.tick() => {
+                    if let Ok(permit) = remote_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            refresh_due_remote_sources(&st).await;
+                        });
+                    }
+                    let st_prune = state.clone();
+                    tokio::task::spawn_blocking(move || prune_old_history(&st_prune));
+                }
+            }
+        }
+    });
+}
+
+async fn sample_uptime_and_resets(state: &AppState) {
+    let online_ids = state.ws.online_node_ids().await;
+    let Ok(conn) = state.db.get() else {
+        return;
+    };
+    let now_sec = Utc::now().timestamp();
+    let bucket = (now_sec / 600) * 600;
+    let node_ids: Vec<i64> = conn
+        .prepare("SELECT id FROM node")
+        .ok()
+        .and_then(|mut s| s.query_map([], |r| r.get(0)).ok().map(|it| it.flatten().collect()))
+        .unwrap_or_default();
+
+    for nid in node_ids {
+        let up = if online_ids.contains(&nid) { 1 } else { 0 };
+        let _ = conn.execute(
+            "INSERT INTO node_uptime (node_id, bucket, samples, up) VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(node_id, bucket) DO UPDATE SET samples = samples + 1, up = up + ?3",
+            params![nid, bucket, up],
+        );
+    }
+
+    // Monthly flow reset check for users, user_tunnels & subscriptions
+    let today = Utc::now().date_naive();
+    let day = today.day() as i64;
+    let (ny, nm) = if today.month() == 12 {
+        (today.year() + 1, 1)
+    } else {
+        (today.year(), today.month() + 1)
+    };
+    let last_day_of_month = NaiveDate::from_ymd_opt(ny, nm, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day() as i64)
+        .unwrap_or(28);
+    let is_last_day = if day == last_day_of_month { 1 } else { 0 };
+    let now_ms = Utc::now().timestamp_millis();
+    let day_ago = now_ms - 86_400_000;
+    let _ = conn.execute(
+        "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE flow_reset_time > 0 AND (flow_reset_time = ?2 OR (?3 = 1 AND flow_reset_time > ?2)) AND flow_reset_at < ?4",
+        params![now_ms, day, is_last_day, day_ago],
+    );
+    let _ = conn.execute(
+        "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE flow_reset_time > 0 AND (flow_reset_time = ?2 OR (?3 = 1 AND flow_reset_time > ?2)) AND flow_reset_at < ?4",
+        params![now_ms, day, is_last_day, day_ago],
+    );
+    let _ = conn.execute(
+        "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_reset_time = ?1, traffic_since = ?1 WHERE reset_day > 0 AND (reset_day = ?2 OR (?3 = 1 AND reset_day > ?2)) AND traffic_reset_time < ?4",
+        params![now_ms, day, is_last_day, day_ago],
+    );
+}
+
+type DueMonitorService = (i64, String, String, i64, i64, i64, i64, i64);
+
+async fn run_due_monitor_services(
+    state: &AppState,
+    last_checked: &Mutex<HashMap<i64, i64>>,
+) {
+    let services: Vec<DueMonitorService> = state
+        .db
+        .get()
+        .ok()
+        .and_then(|c| {
+            c.prepare(
+                "SELECT ms.id, ms.type, ms.target, ms.port, ms.timeout_sec, ms.node_id, ms.interval_sec,
+                        COALESCE((SELECT MAX(checked_at) FROM monitor_result mr WHERE mr.service_id = ms.id), 0)
+                 FROM monitor_service ms WHERE ms.enabled = 1",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+        })
+        .unwrap_or_default();
+
+    let active_ids: HashSet<i64> = services.iter().map(|s| s.0).collect();
+    let now = Utc::now().timestamp_millis();
+    let mut due = Vec::new();
+    {
+        let mut map = last_checked.lock().await;
+        map.retain(|id, _| active_ids.contains(id));
+        for (id, typ, target, port, timeout_sec, node_id, interval_sec, db_last) in services {
+            let interval_ms = interval_sec.clamp(10, 86_400) * 1000;
+            let prev = *map.entry(id).or_insert(db_last);
+            if now - prev >= interval_ms {
+                map.insert(id, now);
+                due.push((id, typ, target, port, timeout_sec, node_id));
+            }
+        }
+    }
+
+    for (id, typ, target, port, timeout_sec, node_id) in due {
+        let _ = run_service_check(
+            state,
+            id,
+            &typ,
+            &target,
+            port.clamp(0, 65535) as u16,
+            timeout_sec.clamp(1, 60) as u64,
+            node_id,
+        )
+        .await;
+    }
+}
+
+async fn sample_tunnel_quality_and_metrics(state: &AppState) {
+    let (quality_enabled, tunnels) = {
+        let Ok(conn) = state.db.get() else {
+            return;
+        };
+        let enabled = get_config_value(&conn, "monitor_tunnel_quality_enabled")
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let rows: Vec<(i64, String, i64, i64, i64, i64)> = conn
+            .prepare(
+                "SELECT t.id, COALESCE(t.probe_target_host, ''), COALESCE(t.probe_target_port, 0),
+                        COALESCE((SELECT ct.node_id FROM chain_tunnel ct WHERE ct.tunnel_id = t.id LIMIT 1), 0),
+                        COALESCE((SELECT SUM(in_flow) FROM forward WHERE tunnel_id = t.id), 0),
+                        COALESCE((SELECT SUM(out_flow) FROM forward WHERE tunnel_id = t.id), 0)
+                 FROM tunnel t WHERE t.status = 1",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        (enabled, rows)
+    };
+
+    let now = Utc::now().timestamp_millis();
+    for (tid, host, port, entry_nid, bin, bout) in tunnels {
+        let mut avg_ms = 0.0;
+        if quality_enabled && entry_nid > 0 && state.ws.is_node_online(entry_nid).await {
+            let probe_host = if host.trim().is_empty() {
+                "www.bing.com".to_string()
+            } else {
+                host.trim().to_string()
+            };
+            let probe_port = if port > 0 && port <= 65535 { port as u16 } else { 443 };
+            let (ok_flag, ms, loss, err_msg) = match state
+                .ws
+                .send_command(
+                    entry_nid,
+                    "TcpPing",
+                    json!({ "ip": probe_host, "port": probe_port, "count": 3, "timeout": 3000, "allowPrivate": true }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(r) if r.success => {
+                    let d = r.data.unwrap_or_else(|| json!({}));
+                    (
+                        d.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
+                        d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(100.0),
+                        d.get("errorMessage").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    )
+                }
+                Ok(r) => (false, 0.0, 100.0, r.message),
+                Err(e) => (false, 0.0, 100.0, e.to_string()),
+            };
+            avg_ms = ms;
+            if let Ok(conn) = state.db.get() {
+                let _ = conn.execute(
+                    "INSERT INTO tunnel_quality (tunnel_id, entry_to_exit_latency, exit_to_bing_latency, entry_to_exit_loss, exit_to_bing_loss, probe_target_host, probe_target_port, success, error_message, timestamp)
+                     VALUES (?1, 0.0, ?2, 0.0, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![tid, ms, loss, probe_host, probe_port as i64, if ok_flag { 1 } else { 0 }, err_msg, now],
+                );
+            }
+        }
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "INSERT INTO tunnel_metric (tunnel_id, node_id, timestamp, bytes_in, bytes_out, connections, errors, avg_latency_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6)",
+                params![tid, entry_nid, now, bin, bout, avg_ms],
+            );
+        }
+    }
+}
+
+async fn refresh_due_remote_sources(state: &AppState) {
+    let due: Vec<i64> = state
+        .db
+        .get()
+        .ok()
+        .and_then(|c| {
+            let now = Utc::now().timestamp_millis();
+            c.prepare("SELECT id, interval_hours, last_fetch FROM remote_source WHERE enabled = 1 AND interval_hours > 0")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+                        .ok()
+                        .map(|it| {
+                            it.flatten()
+                                .filter(|(_, hrs, last)| now - *last >= (*hrs * 3_600_000))
+                                .map(|(id, _, _)| id)
+                                .collect()
+                        })
+                })
+        })
+        .unwrap_or_default();
+
+    for id in due {
+        let _ = refresh_remote_source_by_id(state, id).await;
+    }
+}
+
+fn prune_table_chunked(conn: &rusqlite::Connection, table: &str, col: &str, cutoff: i64) {
+    let sql = format!(
+        "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {col} < ?1 LIMIT 5000)"
+    );
+    loop {
+        match conn.execute(&sql, params![cutoff]) {
+            Ok(deleted) if deleted > 0 => {}
+            _ => break,
+        }
+    }
+}
+
+fn prune_old_history(state: &AppState) {
+    if let Ok(conn) = state.db.get() {
+        let now = Utc::now().timestamp_millis();
+        let now_sec = Utc::now().timestamp();
+        prune_table_chunked(&conn, "node_metric", "timestamp", now - 7 * 86_400_000);
+        prune_table_chunked(&conn, "subscription_pull_log", "created_time", now - 30 * 86_400_000);
+        prune_table_chunked(&conn, "monitor_result", "checked_at", now - 7 * 86_400_000);
+        prune_table_chunked(&conn, "tunnel_quality", "timestamp", now - 7 * 86_400_000);
+        prune_table_chunked(&conn, "tunnel_metric", "timestamp", now - 7 * 86_400_000);
+        prune_table_chunked(&conn, "node_latency_history", "checked_at", now - 7 * 86_400_000);
+        prune_table_chunked(&conn, "node_uptime", "bucket", now_sec - 35 * 86_400);
+        prune_table_chunked(&conn, "node_traffic_sample", "bucket", now_sec - 180 * 86_400);
+        prune_table_chunked(&conn, "subscription_traffic", "hour", now_sec - 180 * 86_400);
+        prune_table_chunked(&conn, "statistics_flow", "created_time", now - 180 * 86_400_000);
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE subscription (
+                id INTEGER PRIMARY KEY,
+                source_all INTEGER NOT NULL DEFAULT 0,
+                inbound_ids TEXT NOT NULL DEFAULT '',
+                source_ids TEXT NOT NULL DEFAULT '',
+                group_ids TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE node_group (
+                id INTEGER PRIMARY KEY,
+                source_all INTEGER NOT NULL DEFAULT 0,
+                inbound_ids TEXT NOT NULL DEFAULT '',
+                source_ids TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn selector_matches_by_inbound_source_and_all() {
+        // Node has inbound 10 (local) and inbound 11 from remote source 7.
+        let node_inbounds = vec![(10, 0), (11, 7)];
+        assert!(InboundSelector::new(false, "10", "").matches_node(&node_inbounds));
+        assert!(InboundSelector::new(false, "", "7").matches_node(&node_inbounds));
+        assert!(InboundSelector::new(true, "", "").matches_node(&node_inbounds));
+        assert!(!InboundSelector::new(false, "99", "8").matches_node(&node_inbounds));
+        // source_id 0 must not match an explicit "0" in source_ids.
+        assert!(!InboundSelector::new(false, "", "0").matches_node(&[(10, 0)]));
+        assert!(!InboundSelector::new(true, "", "").matches_node(&[]));
+    }
+
+    #[test]
+    fn subscription_served_uses_own_selector_without_groups() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO subscription (id, source_all, inbound_ids) VALUES (1, 0, '10'), (2, 0, '99')",
+            [],
+        )
+        .unwrap();
+        let node_inbounds = vec![(10, 0)];
+        assert!(subscription_served_by_node(&conn, 1, &node_inbounds));
+        assert!(!subscription_served_by_node(&conn, 2, &node_inbounds));
+        // Unknown subscription is never served.
+        assert!(!subscription_served_by_node(&conn, 404, &node_inbounds));
+    }
+
+    #[test]
+    fn subscription_served_prefers_groups_over_own_selector() {
+        let conn = test_conn();
+        // Own selector matches the node, but group_ids is set and its group
+        // does not select this node: rendering uses the group, so must we.
+        conn.execute(
+            "INSERT INTO subscription (id, source_all, inbound_ids, group_ids) VALUES (1, 1, '10', '5')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO node_group (id, source_all, inbound_ids) VALUES (5, 0, '99')",
+            [],
+        )
+        .unwrap();
+        let node_inbounds = vec![(10, 0)];
+        assert!(!subscription_served_by_node(&conn, 1, &node_inbounds));
+
+        conn.execute("UPDATE node_group SET inbound_ids = '10' WHERE id = 5", [])
+            .unwrap();
+        assert!(subscription_served_by_node(&conn, 1, &node_inbounds));
+    }
+
+    #[test]
+    fn reported_ip_must_parse_and_is_normalized() {
+        assert_eq!(normalize_reported_ip(" 192.0.2.1 "), Some("192.0.2.1".into()));
+        assert_eq!(
+            normalize_reported_ip("2001:0DB8:0000::1"),
+            Some("2001:db8::1".into())
+        );
+        assert_eq!(normalize_reported_ip("not-an-ip"), None);
+        assert_eq!(normalize_reported_ip(""), None);
+        assert_eq!(normalize_reported_ip("192.0.2.1/32"), None);
+    }
+}

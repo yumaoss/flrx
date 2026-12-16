@@ -1,0 +1,33 @@
+#![recursion_limit = "256"]
+
+pub mod config;
+pub mod db;
+pub mod jobs;
+pub mod kernel;
+pub mod middleware;
+pub mod nft_sync;
+pub mod routes;
+pub mod state;
+pub mod ws_hub;
+
+use axum::Router;
+use config::PanelConfig;
+use state::AppState;
+use tokio::sync::watch;
+
+pub fn build_app_with_pool(
+    cfg: PanelConfig,
+    pool: db::DbPool,
+    jwt_secret: String,
+    shutdown_rx: watch::Receiver<bool>,
+) -> (Router, AppState) {
+    routes::helpers::set_trusted_proxies(cfg.trusted_proxies.clone());
+    let state = AppState::new(cfg, pool, jwt_secret);
+    if let Ok(conn) = state.db.get() {
+        let _ = conn.execute("UPDATE node SET status = 0 WHERE status != 0", []);
+    }
+    jobs::register_ws_hooks(state.clone());
+    jobs::spawn_background_jobs(state.clone(), shutdown_rx);
+    let router = routes::build_router(state.clone());
+    (router, state)
+}

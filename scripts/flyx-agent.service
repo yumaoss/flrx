@@ -1,0 +1,85 @@
+[Unit]
+Description=FLYX Kernel-Mode nftables Agent (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# M7: run as a dedicated system user, not root. install-agent.sh creates
+# flyx-agent (and flyx-kernel for the proxy kernels) and migrates ownership
+# of /etc/flyx-agent and /var/lib/flyx-agent from root. Manual migration
+# for an existing root deployment:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin --user-group flyx-agent
+#   chown -R flyx-agent:flyx-agent /etc/flyx-agent /var/lib/flyx-agent
+#   systemctl daemon-reload && systemctl restart flyx-agent
+# Kernel config files are re-chowned for the kernel identity on every
+# kernel start (prepare_permissions), so the recursive chown is safe.
+User=flyx-agent
+Group=flyx-agent
+# Lets the agent traverse kernel directories owned group flyx-kernel.
+SupplementaryGroups=flyx-kernel
+ExecStart=/usr/local/bin/flyx-agent --config /etc/flyx-agent/config.json
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+
+# Capability minimal set (ambient so the non-root agent and its helper
+# children actually hold them; bounding set caps everything else):
+#   CAP_NET_ADMIN        nftables rules, conntrack cleanup, /proc/sys/net
+#                        writes (ip_forward, tune sysctls)
+#   CAP_NET_RAW          ping/traceroute probes (ambient is inherited by
+#                        the external probe binaries)
+#   CAP_NET_BIND_SERVICE agent mux + kernels binding <1024 ports; also
+#                        raised as ambient in the kernel child after drop
+#   CAP_SETUID/CAP_SETGID drop each proxy kernel to its own unprivileged
+#                        uid/gid (M6). A non-root agent can only setuid()
+#                        to other uids because it holds CAP_SETUID; this
+#                        is the main residual privilege and the reason a
+#                        privileged helper split remains future work.
+#   CAP_CHOWN            chown kernel dirs/configs to the kernel identity
+#   CAP_KILL             stop kernel process groups owned by kernel uids
+# Deliberately NOT granted: CAP_DAC_OVERRIDE (kernel dirs must stay
+# agent-owned + kernel-group readable instead), CAP_SYS_ADMIN, CAP_SYS_PTRACE.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL
+
+# NoNewPrivileges does not strip ambient capabilities (systemd raises them
+# explicitly and they survive execve, including into nft/ping children and
+# the dropped kernel child); it only blocks setuid/file-cap escalation.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# /etc/sysctl.d is narrowed to the single tune file (install creates it);
+# /proc/sys/net must stay writable for ip_forward + tune, which is also
+# why ProtectKernelTunables is NOT set (it would remount /proc/sys ro and
+# break tune). ProtectKernelModules/Logs/ControlGroups cover the rest.
+ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d/99-flyx-tune.conf /proc/sys/net
+ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+# nft/conntrack need AF_NETLINK; kernels enumerate interfaces via netlink.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# Conservative syscall set. NOTE: the filter is inherited by nft/sysctl/
+# conntrack/ping children AND by the third-party proxy kernels, so it is
+# kept broad (@system-service) with the privilege-drop calls added back.
+# SystemCallErrorNumber=EPERM returns errors instead of killing the
+# process, so an exotic kernel syscall degrades instead of crashing.
+# If a kernel still misbehaves, this is the first knob to relax.
+SystemCallFilter=@system-service setuid setgid setgroups capset prctl
+SystemCallErrorNumber=EPERM
+# MemoryDenyWriteExecute intentionally not set: third-party kernel
+# binaries (Go runtimes) are not audited for W+X mappings here.
+UMask=0077
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

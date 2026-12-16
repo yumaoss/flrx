@@ -1,0 +1,1596 @@
+use crate::db::{get_config_value, record_audit, set_config_value};
+use crate::middleware::AuthUser;
+use crate::routes::helpers::{err_code, err_msg, i64_field, ok, ok_empty, str_field, ApiResult};
+use crate::routes::node::is_valid_node_secret;
+use crate::state::AppState;
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+    Extension, Json,
+};
+use chrono::Utc;
+use flyx_common::crypto::{decrypt_backup, encrypt_backup, BackupEnvelope, BACKUP_ENVELOPE_FORMAT};
+use flyx_common::netsec::is_forbidden_ssrf_ip;
+use flyx_common::nft::parse_single_target;
+use rusqlite::{params, TransactionBehavior};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+const PUBLIC_CONFIG_KEYS: &[&str] = &[
+    "app_name",
+    "app_logo",
+    "app_favicon",
+    "app_bg_image",
+    "app_bg_image_light",
+    "app_bg_image_dark",
+    "captcha_enabled",
+    "captcha_type",
+    "cloudflare_site_key",
+    "hide_footer_brand",
+    "status_page_enabled",
+];
+
+
+// ---------------------------------------------------------------------------
+// Backup trust boundary (H6/M23)
+//
+// A backup file is untrusted input even though import is admin-only: it may
+// come from another operator or have been tampered with. Sensitive fields
+// (credentials that grant access) are therefore skipped on import unless
+// the admin explicitly passes confirmSensitive=true after reviewing the
+// skippedSensitive list returned by a first, unconfirmed import. Exports
+// can be password-encrypted; plaintext exports are labelled with the
+// secret categories they contain.
+// ---------------------------------------------------------------------------
+
+/// Config keys whose values are access-granting secrets.
+fn is_sensitive_config_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "jwt_secret"
+            | "global_sub_token"
+            | "kernel_sha256_overrides"
+            | "admin_client_uuid"
+            | "admin_client_password"
+            | "global_client_uuid"
+            | "global_client_password"
+    ) || k.contains("secret")
+        || k.contains("token")
+        || k.contains("password")
+        || k.contains("private_key")
+        || k.contains("privatekey")
+}
+
+/// Node secrets must carry real entropy: panel-generated secrets are
+/// 32 hex chars (128-bit). Anything shorter is rejected on import even
+/// with confirmSensitive, because a 1-char secret lets anyone impersonate
+/// the node.
+fn node_secret_strong_enough(secret: &str) -> bool {
+    secret.len() >= 32
+        && is_valid_node_secret(secret)
+        && secret.chars().collect::<HashSet<_>>().len() >= 8
+}
+
+/// M10 certificate-path allowlist, mirrored at import time so a backup
+/// cannot plant arbitrary paths that kernels would later read.
+fn cert_path_allowed(path: &str) -> bool {
+    let path = path.trim();
+    ["/etc/ssl/", "/etc/letsencrypt/", "/var/lib/flyx", "/opt/flyx/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        && !path.split('/').any(|seg| seg == "..")
+}
+
+/// Strip disallowed certificate paths from an inbound `security` JSON
+/// string. Returns (cleaned_json, stripped_paths).
+fn strip_disallowed_cert_paths(security: &str) -> (String, Vec<String>) {
+    let Ok(mut value) = serde_json::from_str::<Value>(security) else {
+        return (security.to_string(), Vec::new());
+    };
+    let mut stripped = Vec::new();
+    fn clean_obj(obj: &mut serde_json::Map<String, Value>, stripped: &mut Vec<String>) {
+        for key in ["certFile", "certPath", "keyFile", "keyPath", "certificateFile", "key_file", "cert_file"] {
+            if let Some(path) = obj.get(key).and_then(|v| v.as_str()) {
+                if !path.trim().is_empty() && !cert_path_allowed(path) {
+                    stripped.push(path.to_string());
+                    obj.remove(key);
+                }
+            }
+        }
+        for v in obj.values_mut() {
+            if let Value::Object(inner) = v {
+                clean_obj(inner, stripped);
+            }
+        }
+    }
+    if let Value::Object(ref mut obj) = value {
+        clean_obj(obj, &mut stripped);
+    }
+    if stripped.is_empty() {
+        (security.to_string(), stripped)
+    } else {
+        (value.to_string(), stripped)
+    }
+}
+
+/// True when a forward target is an IP literal in private/loopback/
+/// link-local/metadata space. Hostnames cannot be judged statically and
+/// remain subject to agent-side checks.
+fn target_is_private(addr: &str) -> bool {
+    let Ok((host, _port)) = parse_single_target(addr) else {
+        return false;
+    };
+    host.parse::<std::net::IpAddr>()
+        .map(is_forbidden_ssrf_ip)
+        .unwrap_or(false)
+}
+
+fn skipped_entry(category: &str, identifier: &str, reason: &str) -> Value {
+    json!({
+        "category": category,
+        "identifier": identifier,
+        "reason": reason,
+    })
+}
+
+fn audit_backup(
+    state: &AppState,
+    auth: &Option<Extension<AuthUser>>,
+    action: &str,
+    detail: &str,
+) {
+    let (actor_id, actor_name) = match auth {
+        Some(Extension(u)) => (u.user_id, u.username.clone()),
+        None => (0, "admin".to_string()),
+    };
+    tracing::info!(actor_id, actor_name = %actor_name, action, detail, "backup operation");
+    if let Ok(conn) = state.db.get() {
+        record_audit(&conn, actor_id, &actor_name, action, "", detail);
+    }
+}
+
+pub async fn config_list(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let Ok(mut stmt) = conn
+        .prepare("SELECT name, value FROM vite_config WHERE name != 'jwt_secret'")
+    else {
+        return err_code(-2, "数据库错误");
+    };
+    let mut map = HashMap::new();
+    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        for (k, v) in rows.flatten() {
+            map.insert(k, v);
+        }
+    }
+    ok(json!(map))
+}
+
+pub async fn config_get(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let name = str_field(&req, &["name"]);
+    if name.is_empty() || name == "jwt_secret" {
+        return err_msg("配置名称无效");
+    }
+    let is_admin = matches!(auth, Some(Extension(ref u)) if u.role_id == 0);
+    if !is_admin && !PUBLIC_CONFIG_KEYS.contains(&name.as_str()) {
+        return err_code(403, "无权访问该配置");
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let Some(val) = get_config_value(&conn, &name) else {
+        return err_code(-1, "配置不存在");
+    };
+    ok(json!({ "name": name, "value": val }))
+}
+
+pub async fn public_config_get(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let name = str_field(&req, &["name"]);
+    if !PUBLIC_CONFIG_KEYS.contains(&name.as_str()) {
+        return ok(json!({ "name": name, "value": "" }));
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let Some(val) = get_config_value(&conn, &name) else {
+        return err_code(-1, "配置不存在");
+    };
+    ok(json!({ "name": name, "value": val }))
+}
+
+pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let Some(obj) = req.as_object() else {
+        return err_msg("请求参数错误");
+    };
+    {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        for (k, v) in obj {
+            let key = k.trim();
+            if key.is_empty() || key == "jwt_secret" {
+                continue;
+            }
+            let val_str = if let Some(s) = v.as_str() {
+                s.to_string()
+            } else {
+                v.to_string()
+            };
+            if let Err(e) = set_config_value(&tx, key, &val_str) {
+                return err_code(-2, e.to_string());
+            }
+        }
+        if let Err(e) = tx.commit() {
+            return err_code(-2, e.to_string());
+        }
+    }
+    state.invalidate_public_status_cache().await;
+    ok_empty()
+}
+
+pub async fn config_update_single(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let name = str_field(&req, &["name"]);
+    if name.is_empty() || name == "jwt_secret" {
+        return err_msg("配置名称无效");
+    }
+    let val = req
+        .get("value")
+        .map(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| v.to_string())
+        })
+        .unwrap_or_default();
+
+    {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        if let Err(e) = set_config_value(&conn, &name, &val) {
+            return err_code(-2, e.to_string());
+        }
+    }
+    state.invalidate_public_status_cache().await;
+    ok_empty()
+}
+
+pub async fn storage_summary(State(state): State<AppState>) -> ApiResult {
+    let db_bytes = std::fs::metadata(&state.cfg.db_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let text = if db_bytes >= 1024 * 1024 {
+        format!("{:.1} MB", db_bytes as f64 / (1024.0 * 1024.0))
+    } else if db_bytes >= 1024 {
+        format!("{:.1} KB", db_bytes as f64 / 1024.0)
+    } else {
+        format!("{db_bytes} B")
+    };
+    ok(json!({
+        "dbType": "sqlite",
+        "databaseSizeBytes": db_bytes,
+        "databaseSizeText": text,
+    }))
+}
+
+pub async fn audit_list(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let limit = i64_field(&req, &["limit"], 200).clamp(1, 500);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, timestamp, actor_id, actor_name, action, ip, detail FROM audit_log ORDER BY id DESC LIMIT ?1",
+    ) else {
+        return err_code(-2, "数据库错误");
+    };
+    let rows: Vec<Value> = stmt
+        .query_map(params![limit], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "timestamp": r.get::<_, i64>(1)?,
+                "actorId": r.get::<_, i64>(2)?,
+                "actorName": r.get::<_, String>(3)?,
+                "action": r.get::<_, String>(4)?,
+                "ip": r.get::<_, String>(5)?,
+                "detail": r.get::<_, String>(6)?,
+            }))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    ok(json!(rows))
+}
+
+pub async fn system_version(State(state): State<AppState>) -> ApiResult {
+    ok(json!({
+        "currentVersion": state.cfg.version,
+        "latestVersion": state.cfg.version,
+        "hasUpdate": false,
+        "channel": "stable",
+        "reason": "原生 Rust 版本，请使用 systemd 手动升级二进制",
+        "capability": {
+            "capable": false,
+            "reasons": ["当前为原生 Rust 无 Docker 部署，暂不支持面板内在线自升级"],
+            "deployDir": "/opt/flyx-panel",
+            "backendContainer": "",
+        }
+    }))
+}
+
+pub async fn system_check_updates(State(state): State<AppState>) -> ApiResult {
+    ok(json!({
+        "currentVersion": state.cfg.version,
+        "latestVersion": state.cfg.version,
+        "hasUpdate": false,
+        "channel": "stable",
+        "reason": "原生 Rust 版本，请使用 systemd 手动升级二进制",
+        "capability": {
+            "capable": false,
+            "reasons": ["当前为原生 Rust 无 Docker 部署，暂不支持面板内在线自升级"],
+            "deployDir": "/opt/flyx-panel",
+            "backendContainer": "",
+        },
+        "releases": []
+    }))
+}
+
+pub async fn backup_export(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> impl IntoResponse {
+    let types: Vec<String> = req
+        .get("types")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let export_all = types.is_empty();
+    let has = |name: &str| export_all || types.iter().any(|t| t == name);
+
+    let Ok(conn) = state.db.get() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": -2, "msg": "数据库错误"})),
+        )
+            .into_response();
+    };
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("version".into(), json!(state.cfg.version));
+    payload.insert("exportedAt".into(), json!(Utc::now().timestamp_millis()));
+
+    if has("configs") {
+        let mut cfgs = serde_json::Map::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT name, value FROM vite_config WHERE name != 'jwt_secret'") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (k, v) in rows.flatten() {
+                    cfgs.insert(k, json!(v));
+                }
+            }
+        }
+        payload.insert("configs".into(), Value::Object(cfgs));
+    }
+
+    if has("users") {
+        payload.insert("users".into(), dump_table(&conn, "SELECT id, user, pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time FROM \"user\"", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "user": r.get::<_, String>(1)?,
+                "pwd": r.get::<_, String>(2)?,
+                "roleId": r.get::<_, i32>(3)?,
+                "expTime": r.get::<_, i64>(4)?,
+                "flow": r.get::<_, i64>(5)?,
+                "flowMiB": r.get::<_, i64>(6)?,
+                "inFlow": r.get::<_, i64>(7)?,
+                "outFlow": r.get::<_, i64>(8)?,
+                "flowResetTime": r.get::<_, i64>(9)?,
+                "num": r.get::<_, i64>(10)?,
+                "status": r.get::<_, i32>(11)?,
+                "createdTime": r.get::<_, i64>(12)?,
+            }))
+        }));
+    }
+
+    if has("nodes") {
+        payload.insert("nodes".into(), dump_table(&conn, "SELECT id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time FROM node", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "secret": r.get::<_, String>(2)?,
+                "serverIp": r.get::<_, String>(3)?,
+                "serverIpV4": r.get::<_, Option<String>>(4)?,
+                "serverIpV6": r.get::<_, Option<String>>(5)?,
+                "extraIPs": r.get::<_, Option<String>>(6)?,
+                "port": r.get::<_, String>(7)?,
+                "interfaceName": r.get::<_, Option<String>>(8)?,
+                "remark": r.get::<_, Option<String>>(9)?,
+                "expiryTime": r.get::<_, Option<i64>>(10)?,
+                "renewalCycle": r.get::<_, Option<String>>(11)?,
+                "tcpListenAddr": r.get::<_, String>(12)?,
+                "udpListenAddr": r.get::<_, String>(13)?,
+                "inx": r.get::<_, i64>(14)?,
+                "region": r.get::<_, String>(15)?,
+                "group": r.get::<_, String>(16)?,
+                "publicNote": r.get::<_, String>(17)?,
+                "price": r.get::<_, f64>(18)?,
+                "currency": r.get::<_, String>(19)?,
+                "trafficQuotaGb": r.get::<_, i64>(20)?,
+                "trafficCalc": r.get::<_, String>(21)?,
+                "trafficResetDay": r.get::<_, i64>(22)?,
+                "createdTime": r.get::<_, i64>(23)?,
+                "forwardMode": "agent",
+            }))
+        }));
+    }
+
+    if has("tunnels") {
+        payload.insert("tunnels".into(), dump_table(&conn, "SELECT id, name, traffic_ratio, type, protocol, flow, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, created_time FROM tunnel", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "trafficRatio": r.get::<_, f64>(2)?,
+                "type": r.get::<_, i32>(3)?,
+                "protocol": r.get::<_, String>(4)?,
+                "flow": r.get::<_, i64>(5)?,
+                "status": r.get::<_, i32>(6)?,
+                "inIp": r.get::<_, Option<String>>(7)?,
+                "inx": r.get::<_, i64>(8)?,
+                "ipPreference": r.get::<_, String>(9)?,
+                "probeTargetHost": r.get::<_, String>(10)?,
+                "probeTargetPort": r.get::<_, i64>(11)?,
+                "createdTime": r.get::<_, i64>(12)?,
+            }))
+        }));
+    }
+
+    if has("tunnels") || has("chainTunnels") {
+        payload.insert("chainTunnels".into(), dump_table(&conn, "SELECT id, tunnel_id, chain_type, node_id, port, strategy, inx, protocol, connect_ip FROM chain_tunnel", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "tunnelId": r.get::<_, i64>(1)?,
+                "chainType": r.get::<_, String>(2)?,
+                "nodeId": r.get::<_, i64>(3)?,
+                "port": r.get::<_, Option<i64>>(4)?,
+                "strategy": r.get::<_, Option<String>>(5)?,
+                "inx": r.get::<_, Option<i64>>(6)?,
+                "protocol": r.get::<_, Option<String>>(7)?,
+                "connectIp": r.get::<_, Option<String>>(8)?,
+            }))
+        }));
+    }
+
+    if has("forwards") {
+        payload.insert("forwards".into(), dump_table(&conn, "SELECT id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, status, inx, created_time FROM forward", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "userId": r.get::<_, i64>(1)?,
+                "userName": r.get::<_, String>(2)?,
+                "name": r.get::<_, String>(3)?,
+                "tunnelId": r.get::<_, i64>(4)?,
+                "remoteAddr": r.get::<_, String>(5)?,
+                "inFlow": r.get::<_, i64>(6)?,
+                "outFlow": r.get::<_, i64>(7)?,
+                "status": r.get::<_, i32>(8)?,
+                "inx": r.get::<_, i64>(9)?,
+                "createdTime": r.get::<_, i64>(10)?,
+            }))
+        }));
+    }
+
+    if has("forwards") || has("forwardPorts") {
+        payload.insert("forwardPorts".into(), dump_table(&conn, "SELECT id, forward_id, node_id, port, in_ip, hop_index, target_addr FROM forward_port", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "forwardId": r.get::<_, i64>(1)?,
+                "nodeId": r.get::<_, i64>(2)?,
+                "port": r.get::<_, i64>(3)?,
+                "inIp": r.get::<_, Option<String>>(4)?,
+                "hopIndex": r.get::<_, i64>(5)?,
+                "targetAddr": r.get::<_, String>(6)?,
+            }))
+        }));
+    }
+
+    if has("users") || has("tunnels") || has("userTunnels") {
+        payload.insert("userTunnels".into(), dump_table(&conn, "SELECT id, user_id, tunnel_id, speed_id, num, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, exp_time, status FROM user_tunnel", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "userId": r.get::<_, i64>(1)?,
+                "tunnelId": r.get::<_, i64>(2)?,
+                "speedId": r.get::<_, Option<i64>>(3)?,
+                "num": r.get::<_, i64>(4)?,
+                "flow": r.get::<_, i64>(5)?,
+                "flowMiB": r.get::<_, i64>(6)?,
+                "inFlow": r.get::<_, i64>(7)?,
+                "outFlow": r.get::<_, i64>(8)?,
+                "flowResetTime": r.get::<_, i64>(9)?,
+                "flowResetAt": r.get::<_, i64>(10)?,
+                "expTime": r.get::<_, i64>(11)?,
+                "status": r.get::<_, i32>(12)?,
+            }))
+        }));
+    }
+
+    if has("nodes") || has("kernels") || has("nodeKernels") {
+        payload.insert("nodeKernels".into(), dump_table(&conn, "SELECT id, node_id, kernel_type, version, enabled, created_time, updated_time FROM node_kernel", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "nodeId": r.get::<_, i64>(1)?,
+                "kernelType": r.get::<_, String>(2)?,
+                "version": r.get::<_, String>(3)?,
+                "enabled": r.get::<_, i32>(4)?,
+                "createdTime": r.get::<_, i64>(5)?,
+                "updatedTime": r.get::<_, i64>(6)?,
+            }))
+        }));
+    }
+
+    if has("nodes") || has("kernels") || has("nodeInbounds") {
+        payload.insert("nodeInbounds".into(), dump_table(&conn, "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags FROM node_inbound", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "kernelId": r.get::<_, i64>(1)?,
+                "nodeId": r.get::<_, i64>(2)?,
+                "name": r.get::<_, String>(3)?,
+                "protocol": r.get::<_, String>(4)?,
+                "listen": r.get::<_, String>(5)?,
+                "port": r.get::<_, i64>(6)?,
+                "transport": r.get::<_, String>(7)?,
+                "security": r.get::<_, String>(8)?,
+                "settings": r.get::<_, String>(9)?,
+                "extra": r.get::<_, String>(10)?,
+                "shareAddressMode": r.get::<_, String>(11)?,
+                "shareHost": r.get::<_, String>(12)?,
+                "sharePort": r.get::<_, i64>(13)?,
+                "muxPort": r.get::<_, i64>(14)?,
+                "remark": r.get::<_, String>(15)?,
+                "relayOnly": r.get::<_, i32>(16)?,
+                "acceptProxyProtocol": r.get::<_, i32>(17)?,
+                "relayWhitelist": r.get::<_, i32>(18)?,
+                "whitelistExtra": r.get::<_, String>(19)?,
+                "enabled": r.get::<_, i32>(20)?,
+                "inx": r.get::<_, i64>(21)?,
+                "createdTime": r.get::<_, i64>(22)?,
+                "updatedTime": r.get::<_, i64>(23)?,
+                "outboundId": r.get::<_, i64>(24)?,
+                "splitRules": r.get::<_, String>(25)?,
+                "defaultBlock": r.get::<_, i32>(26)?,
+                "rateUpMbps": r.get::<_, i64>(27)?,
+                "rateDownMbps": r.get::<_, i64>(28)?,
+                "outboundIpStrategy": r.get::<_, String>(29)?,
+                "tags": r.get::<_, String>(30)?,
+            }))
+        }));
+    }
+
+    // M23: label exactly what this export contains. `includedTypes` is the
+    // actual scope after dependency expansion, so selecting e.g. "tunnels"
+    // cannot silently surprise the admin with chainTunnels/userTunnels.
+    let included_types: Vec<String> = payload
+        .keys()
+        .filter(|k| k.as_str() != "version" && k.as_str() != "exportedAt")
+        .cloned()
+        .collect();
+    let mut sensitive_categories: Vec<&str> = Vec::new();
+    if let Some(cfgs) = payload.get("configs").and_then(|v| v.as_object()) {
+        if cfgs.keys().any(|k| is_sensitive_config_key(k)) {
+            sensitive_categories.push("config_secrets");
+        }
+    }
+    let non_empty = |key: &str| {
+        payload
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+    };
+    if non_empty("users") {
+        sensitive_categories.push("user_password_hashes");
+    }
+    if non_empty("nodes") {
+        sensitive_categories.push("node_secrets");
+    }
+    if non_empty("nodeInbounds") {
+        sensitive_categories.push("inbound_credentials_and_private_keys");
+    }
+    let contains_secrets = !sensitive_categories.is_empty();
+    payload.insert("requestedTypes".into(), json!(types));
+    payload.insert("includedTypes".into(), json!(included_types.clone()));
+    payload.insert("containsSecrets".into(), json!(contains_secrets));
+    payload.insert(
+        "sensitiveCategories".into(),
+        json!(sensitive_categories.clone()),
+    );
+
+    let password = str_field(&req, &["password", "backupPassword"]);
+    let plain_body = serde_json::to_vec_pretty(&Value::Object(payload)).unwrap_or_default();
+    let (body, encrypted) = if password.is_empty() {
+        (plain_body, false)
+    } else {
+        match encrypt_backup(&plain_body, &password) {
+            Ok(envelope) => {
+                let mut outer = serde_json::to_value(&envelope).unwrap_or_else(|_| json!({}));
+                if let Value::Object(ref mut obj) = outer {
+                    obj.insert("encrypted".into(), json!(true));
+                    obj.insert("containsSecrets".into(), json!(contains_secrets));
+                    obj.insert(
+                        "sensitiveCategories".into(),
+                        json!(sensitive_categories.clone()),
+                    );
+                    obj.insert("exportedAt".into(), json!(Utc::now().timestamp_millis()));
+                }
+                (serde_json::to_vec_pretty(&outer).unwrap_or_default(), true)
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"code": -1, "msg": format!("备份加密失败: {e}（口令至少 8 位）")})),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    audit_backup(
+        &state,
+        &auth,
+        "backup.export",
+        &format!(
+            "encrypted={encrypted} containsSecrets={contains_secrets} categories={} includedTypes={}",
+            sensitive_categories.join(","),
+            included_types.join(",")
+        ),
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        "attachment; filename=\"flyx-backup.json\"".parse().unwrap(),
+    );
+    headers.insert(
+        "x-flyx-contains-secrets",
+        if contains_secrets { "true" } else { "false" }
+            .parse()
+            .unwrap(),
+    );
+    headers.insert(
+        "x-flyx-backup-encrypted",
+        if encrypted { "true" } else { "false" }.parse().unwrap(),
+    );
+    (StatusCode::OK, headers, body).into_response()
+}
+
+pub async fn backup_import(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    // Encrypted envelope: decrypt first; control fields (types /
+    // confirmSensitive) may ride on the outer object.
+    let req = if req.get("format").and_then(|v| v.as_str()) == Some(BACKUP_ENVELOPE_FORMAT)
+        || req.get("encrypted").and_then(|v| v.as_bool()) == Some(true)
+    {
+        let password = str_field(&req, &["password", "backupPassword"]);
+        if password.is_empty() {
+            return err_msg("这是加密备份，导入时必须提供 password");
+        }
+        let envelope: BackupEnvelope = match serde_json::from_value(req.clone()) {
+            Ok(e) => e,
+            Err(e) => return err_msg(format!("加密备份格式无效: {e}")),
+        };
+        let plain = match decrypt_backup(&envelope, &password) {
+            Ok(p) => p,
+            Err(e) => return err_msg(format!("备份解密失败（口令错误或文件损坏）: {e}")),
+        };
+        let mut inner: Value = match serde_json::from_slice(&plain) {
+            Ok(v) => v,
+            Err(e) => return err_msg(format!("解密后的备份不是有效 JSON: {e}")),
+        };
+        if let Value::Object(ref mut obj) = inner {
+            for key in ["types", "confirmSensitive", "confirm_sensitive"] {
+                if let Some(v) = req.get(key) {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        inner
+    } else {
+        req
+    };
+    // H6: sensitive fields land only on explicit confirmation. A first
+    // unconfirmed import acts as the preview: everything non-sensitive is
+    // imported and skippedSensitive lists what confirmation would add.
+    let confirm_sensitive = req
+        .get("confirmSensitive")
+        .or_else(|| req.get("confirm_sensitive"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut skipped_sensitive: Vec<Value> = Vec::new();
+    let types: Vec<String> = req
+        .get("types")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let import_all = types.is_empty();
+    let has = |name: &str| import_all || types.iter().any(|t| t == name);
+
+    let now = Utc::now().timestamp_millis();
+    let mut configs_imported = 0i64;
+    let mut users_imported = 0i64;
+    let mut nodes_imported = 0i64;
+    let mut tunnels_imported = 0i64;
+    let mut chain_tunnels_imported = 0i64;
+    let mut forwards_imported = 0i64;
+    let mut forward_ports_imported = 0i64;
+    let mut user_tunnels_imported = 0i64;
+    let mut node_kernels_imported = 0i64;
+    let mut node_inbounds_imported = 0i64;
+
+    {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return err_code(-2, "开启导入事务失败");
+        };
+
+        if has("configs") {
+            if let Some(cfgs) = req.get("configs").and_then(|v| v.as_object()) {
+                for (k, v) in cfgs {
+                    if k == "jwt_secret" {
+                        // Never importable, even confirmed: a known JWT
+                        // secret is instant admin forgery.
+                        skipped_sensitive.push(skipped_entry(
+                            "config_secret",
+                            k,
+                            "jwt_secret 永不从备份导入",
+                        ));
+                        continue;
+                    }
+                    if is_sensitive_config_key(k) && !confirm_sensitive {
+                        skipped_sensitive.push(skipped_entry(
+                            "config_secret",
+                            k,
+                            "敏感配置需 confirmSensitive=true 才导入",
+                        ));
+                        continue;
+                    }
+                    if let Some(s) = v.as_str() {
+                        if tx
+                            .execute(
+                                "INSERT INTO vite_config (name, value, time) VALUES (?1, ?2, ?3)
+                                 ON CONFLICT(name) DO UPDATE SET value = excluded.value, time = excluded.time",
+                                params![k, s, now],
+                            )
+                            .is_ok()
+                        {
+                            configs_imported += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if has("users") {
+            if let Some(users) = req.get("users").and_then(|v| v.as_array()) {
+                for u in users {
+                    let id = u.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let uname = u.get("user").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let pwd = u.get("pwd").and_then(|v| v.as_str()).unwrap_or("");
+                    let role_id = u.get("roleId").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    if role_id == 0 || uname.is_empty() || pwd.is_empty() {
+                        continue;
+                    }
+                    let exp_time = u.get("expTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let flow = u.get("flow").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let flow_mib = u.get("flowMiB").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let in_flow = u.get("inFlow").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let out_flow = u.get("outFlow").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let flow_reset_time = u.get("flowResetTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let num = u.get("num").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let status = u.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let created_time = u.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+
+                    // Password hashes are sensitive: unconfirmed import
+                    // keeps the existing hash (and does not invalidate
+                    // sessions); a brand-new user is skipped entirely
+                    // rather than created with a backup-supplied password.
+                    let existing: Option<(String, i64)> = if id > 0 {
+                        tx.query_row(
+                            "SELECT pwd, password_changed_at FROM \"user\" WHERE id = ?1 AND role_id != 0",
+                            params![id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .ok()
+                    } else {
+                        tx.query_row(
+                            "SELECT pwd, password_changed_at FROM \"user\" WHERE user = ?1 AND role_id != 0",
+                            params![uname],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .ok()
+                    };
+                    let (effective_pwd, pwd_changed_at, token_bump): (String, i64, i64) =
+                        if confirm_sensitive {
+                            (pwd.to_string(), now, 1)
+                        } else {
+                            match existing {
+                                Some((old_pwd, old_changed)) => {
+                                    skipped_sensitive.push(skipped_entry(
+                                        "user_password_hash",
+                                        uname,
+                                        "未确认：保留现有密码哈希",
+                                    ));
+                                    (old_pwd, old_changed, 0)
+                                }
+                                None => {
+                                    skipped_sensitive.push(skipped_entry(
+                                        "user_password_hash",
+                                        uname,
+                                        "未确认：新用户不以备份密码创建，整条跳过",
+                                    ));
+                                    continue;
+                                }
+                            }
+                        };
+
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO \"user\" (id, user, pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time, updated_time, password_changed_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                             ON CONFLICT(id) DO UPDATE SET
+                                user = excluded.user,
+                                pwd = excluded.pwd,
+                                exp_time = excluded.exp_time,
+                                flow = excluded.flow,
+                                flow_mib = excluded.flow_mib,
+                                in_flow = excluded.in_flow,
+                                out_flow = excluded.out_flow,
+                                flow_reset_time = excluded.flow_reset_time,
+                                num = excluded.num,
+                                status = excluded.status,
+                                updated_time = excluded.updated_time,
+                                password_changed_at = ?15,
+                                token_version = token_version + ?16
+                             WHERE \"user\".role_id != 0",
+                            params![id, uname, effective_pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time, now, pwd_changed_at, token_bump],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO \"user\" (user, pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time, updated_time, password_changed_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                             ON CONFLICT(user) DO UPDATE SET
+                                pwd = excluded.pwd,
+                                exp_time = excluded.exp_time,
+                                flow = excluded.flow,
+                                flow_mib = excluded.flow_mib,
+                                in_flow = excluded.in_flow,
+                                out_flow = excluded.out_flow,
+                                flow_reset_time = excluded.flow_reset_time,
+                                num = excluded.num,
+                                status = excluded.status,
+                                updated_time = excluded.updated_time,
+                                password_changed_at = ?14
+                             WHERE \"user\".role_id != 0",
+                            params![uname, effective_pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time, now, pwd_changed_at],
+                        )
+                    };
+                    if let Ok(changed) = res {
+                        if changed > 0 {
+                            users_imported += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if has("nodes") {
+            if let Some(nodes) = req.get("nodes").and_then(|v| v.as_array()) {
+                for n in nodes {
+                    let id = n.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let secret = n.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let server_ip = n.get("serverIp").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let port = n.get("port").and_then(|v| v.as_str()).unwrap_or("1000-65535");
+                    if name.is_empty() || server_ip.is_empty() || !is_valid_node_secret(secret) {
+                        continue;
+                    }
+                    if !node_secret_strong_enough(secret) {
+                        // Rejected even when confirmed: a weak secret lets
+                        // anyone impersonate the node.
+                        skipped_sensitive.push(skipped_entry(
+                            "node_secret",
+                            name,
+                            "节点 secret 弱于 32 字符/熵不足，整条拒绝",
+                        ));
+                        continue;
+                    }
+                    // Unconfirmed: keep the existing node's secret; a new
+                    // node is skipped rather than created with a
+                    // backup-supplied secret.
+                    let existing_secret: Option<String> = if id > 0 {
+                        tx.query_row(
+                            "SELECT secret FROM node WHERE id = ?1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    let effective_secret: String = if confirm_sensitive {
+                        secret.to_string()
+                    } else {
+                        match existing_secret {
+                            Some(old) => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "node_secret",
+                                    name,
+                                    "未确认：保留现有节点 secret",
+                                ));
+                                old
+                            }
+                            None => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "node_secret",
+                                    name,
+                                    "未确认：新节点不以备份 secret 创建，整条跳过",
+                                ));
+                                continue;
+                            }
+                        }
+                    };
+                    let secret = effective_secret.as_str();
+                    let server_ip_v4 = n.get("serverIpV4").and_then(|v| v.as_str());
+                    let server_ip_v6 = n.get("serverIpV6").and_then(|v| v.as_str());
+                    let extra_ips = n.get("extraIPs").and_then(|v| v.as_str());
+                    let interface_name = n.get("interfaceName").and_then(|v| v.as_str());
+                    let remark = n.get("remark").and_then(|v| v.as_str());
+                    let expiry_time = n.get("expiryTime").and_then(|v| v.as_i64());
+                    let renewal_cycle = n.get("renewalCycle").and_then(|v| v.as_str());
+                    let tcp_listen_addr = n.get("tcpListenAddr").and_then(|v| v.as_str()).unwrap_or("[::]");
+                    let udp_listen_addr = n.get("udpListenAddr").and_then(|v| v.as_str()).unwrap_or("[::]");
+                    let inx = n.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let region = n.get("region").and_then(|v| v.as_str()).unwrap_or("");
+                    let group_name = n.get("group").and_then(|v| v.as_str()).unwrap_or("");
+                    let public_note = n.get("publicNote").and_then(|v| v.as_str()).unwrap_or("");
+                    let price = n.get("price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let currency = n.get("currency").and_then(|v| v.as_str()).unwrap_or("CNY");
+                    let traffic_quota_gb = n.get("trafficQuotaGb").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let traffic_calc = n.get("trafficCalc").and_then(|v| v.as_str()).unwrap_or("");
+                    let traffic_reset_day = n.get("trafficResetDay").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let created_time = n.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+
+                    let key_id = flyx_common::crypto::ws_auth_key_id(secret);
+
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO node (id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 0, 'agent')
+                             ON CONFLICT(id) DO UPDATE SET
+                                name = excluded.name,
+                                secret = excluded.secret,
+                                key_id = excluded.key_id,
+                                server_ip = excluded.server_ip,
+                                server_ip_v4 = excluded.server_ip_v4,
+                                server_ip_v6 = excluded.server_ip_v6,
+                                extra_ips = excluded.extra_ips,
+                                port = excluded.port,
+                                interface_name = excluded.interface_name,
+                                remark = excluded.remark,
+                                expiry_time = excluded.expiry_time,
+                                renewal_cycle = excluded.renewal_cycle,
+                                tcp_listen_addr = excluded.tcp_listen_addr,
+                                udp_listen_addr = excluded.udp_listen_addr,
+                                inx = excluded.inx,
+                                region = excluded.region,
+                                group_name = excluded.group_name,
+                                public_note = excluded.public_note,
+                                price = excluded.price,
+                                currency = excluded.currency,
+                                traffic_quota_gb = excluded.traffic_quota_gb,
+                                traffic_calc = excluded.traffic_calc,
+                                traffic_reset_day = excluded.traffic_reset_day,
+                                updated_time = excluded.updated_time",
+                            params![
+                                id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips,
+                                port, interface_name, remark, expiry_time, renewal_cycle,
+                                tcp_listen_addr, udp_listen_addr, inx, region, group_name,
+                                public_note, price, currency, traffic_quota_gb, traffic_calc,
+                                traffic_reset_day, created_time, now
+                            ],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO node (name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0, 'agent')
+                             ON CONFLICT(secret) DO UPDATE SET
+                                name = excluded.name,
+                                key_id = excluded.key_id,
+                                server_ip = excluded.server_ip,
+                                port = excluded.port,
+                                updated_time = excluded.updated_time",
+                            params![
+                                name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips,
+                                port, interface_name, remark, expiry_time, renewal_cycle,
+                                tcp_listen_addr, udp_listen_addr, inx, region, group_name,
+                                public_note, price, currency, traffic_quota_gb, traffic_calc,
+                                traffic_reset_day, created_time, now
+                            ],
+                        )
+                    };
+                    if res.is_ok() {
+                        nodes_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("tunnels") {
+            if let Some(tunnels) = req.get("tunnels").and_then(|v| v.as_array()) {
+                for t in tunnels {
+                    let id = t.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let ratio = t.get("trafficRatio").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                    let typ = if t.get("type").and_then(|v| v.as_i64()).unwrap_or(1) == 2 { 2 } else { 1 };
+                    let flow = t.get("flow").and_then(|v| v.as_i64()).unwrap_or(1);
+                    let status = t.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let in_ip = t.get("inIp").and_then(|v| v.as_str());
+                    let inx = t.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ip_preference = t.get("ipPreference").and_then(|v| v.as_str()).unwrap_or("");
+                    let probe_target_host = t.get("probeTargetHost").and_then(|v| v.as_str()).unwrap_or("");
+                    let probe_target_port = t.get("probeTargetPort").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let created_time = t.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO tunnel (id, name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine)
+                             VALUES (?1, ?2, ?3, ?4, 'nft', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'nft')
+                             ON CONFLICT(id) DO UPDATE SET
+                                name = excluded.name,
+                                type = excluded.type,
+                                traffic_ratio = excluded.traffic_ratio,
+                                flow = excluded.flow,
+                                updated_time = excluded.updated_time,
+                                status = excluded.status,
+                                in_ip = excluded.in_ip,
+                                inx = excluded.inx,
+                                ip_preference = excluded.ip_preference,
+                                probe_target_host = excluded.probe_target_host,
+                                probe_target_port = excluded.probe_target_port",
+                            params![id, name, ratio, typ, flow, created_time, now, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO tunnel (name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine)
+                             VALUES (?1, ?2, ?3, 'nft', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'nft')",
+                            params![name, ratio, typ, flow, created_time, now, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port],
+                        )
+                    };
+                    if res.is_ok() {
+                        tunnels_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("tunnels") || has("chainTunnels") {
+            if let Some(chains) = req.get("chainTunnels").and_then(|v| v.as_array()) {
+                let mut cleared_tunnels = HashSet::new();
+                for ct in chains {
+                    let id = ct.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let tunnel_id = ct.get("tunnelId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let node_id = ct.get("nodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let chain_type = ct.get("chainType").and_then(|v| v.as_str()).unwrap_or("1");
+                    if tunnel_id <= 0 || node_id <= 0 {
+                        continue;
+                    }
+                    if cleared_tunnels.insert(tunnel_id) {
+                        let _ = tx.execute("DELETE FROM chain_tunnel WHERE tunnel_id = ?1", params![tunnel_id]);
+                    }
+                    let port = ct.get("port").and_then(|v| v.as_i64());
+                    let strategy = ct.get("strategy").and_then(|v| v.as_str());
+                    let inx = ct.get("inx").and_then(|v| v.as_i64());
+                    let protocol = ct.get("protocol").and_then(|v| v.as_str());
+                    let connect_ip = ct.get("connectIp").and_then(|v| v.as_str());
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO chain_tunnel (id, tunnel_id, chain_type, node_id, port, strategy, inx, protocol, connect_ip)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                             ON CONFLICT(id) DO UPDATE SET
+                                tunnel_id = excluded.tunnel_id,
+                                chain_type = excluded.chain_type,
+                                node_id = excluded.node_id,
+                                port = excluded.port,
+                                strategy = excluded.strategy,
+                                inx = excluded.inx,
+                                protocol = excluded.protocol,
+                                connect_ip = excluded.connect_ip",
+                            params![id, tunnel_id, chain_type, node_id, port, strategy, inx, protocol, connect_ip],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO chain_tunnel (tunnel_id, chain_type, node_id, port, strategy, inx, protocol, connect_ip)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![tunnel_id, chain_type, node_id, port, strategy, inx, protocol, connect_ip],
+                        )
+                    };
+                    if res.is_ok() {
+                        chain_tunnels_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("forwards") {
+            if let Some(forwards) = req.get("forwards").and_then(|v| v.as_array()) {
+                for f in forwards {
+                    let id = f.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let user_id = f.get("userId").and_then(|v| v.as_i64()).unwrap_or(1);
+                    let user_name = f.get("userName").and_then(|v| v.as_str()).unwrap_or("admin_user");
+                    let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let tunnel_id = f.get("tunnelId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let remote_addr = f.get("remoteAddr").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() || tunnel_id <= 0 || parse_single_target(remote_addr).is_err() {
+                        continue;
+                    }
+                    if !confirm_sensitive && target_is_private(remote_addr) {
+                        skipped_sensitive.push(skipped_entry(
+                            "private_target_forward",
+                            &format!("{name} -> {remote_addr}"),
+                            "私网/回环/元数据目标需 confirmSensitive=true 才导入",
+                        ));
+                        continue;
+                    }
+                    let in_flow = f.get("inFlow").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let out_flow = f.get("outFlow").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let status = f.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let inx = f.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let created_time = f.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, updated_time, status, inx)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                             ON CONFLICT(id) DO UPDATE SET
+                                user_id = excluded.user_id,
+                                user_name = excluded.user_name,
+                                name = excluded.name,
+                                tunnel_id = excluded.tunnel_id,
+                                remote_addr = excluded.remote_addr,
+                                in_flow = excluded.in_flow,
+                                out_flow = excluded.out_flow,
+                                updated_time = excluded.updated_time,
+                                status = excluded.status,
+                                inx = excluded.inx",
+                            params![id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, now, status, inx],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, updated_time, status, inx)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                            params![user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, now, status, inx],
+                        )
+                    };
+                    if res.is_ok() {
+                        forwards_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("forwards") || has("forwardPorts") {
+            if let Some(fps) = req.get("forwardPorts").and_then(|v| v.as_array()) {
+                let mut cleared_forwards = HashSet::new();
+                for fp in fps {
+                    let id = fp.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let forward_id = fp.get("forwardId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let node_id = fp.get("nodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let port = fp.get("port").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let in_ip = fp.get("inIp").and_then(|v| v.as_str());
+                    let hop_index = fp.get("hopIndex").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let target_addr = fp.get("targetAddr").and_then(|v| v.as_str()).unwrap_or("");
+                    if forward_id <= 0 || node_id <= 0 || !(1..=65535).contains(&port) {
+                        continue;
+                    }
+                    if !confirm_sensitive
+                        && !target_addr.trim().is_empty()
+                        && target_is_private(target_addr)
+                    {
+                        skipped_sensitive.push(skipped_entry(
+                            "private_target_forward_port",
+                            &format!("forward {forward_id} -> {target_addr}"),
+                            "私网/回环/元数据目标需 confirmSensitive=true 才导入",
+                        ));
+                        continue;
+                    }
+                    if cleared_forwards.insert(forward_id) {
+                        let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![forward_id]);
+                    }
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO forward_port (id, forward_id, node_id, port, in_ip, hop_index, target_addr)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                             ON CONFLICT(id) DO UPDATE SET
+                                forward_id = excluded.forward_id,
+                                node_id = excluded.node_id,
+                                port = excluded.port,
+                                in_ip = excluded.in_ip,
+                                hop_index = excluded.hop_index,
+                                target_addr = excluded.target_addr",
+                            params![id, forward_id, node_id, port, in_ip, hop_index, target_addr],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO forward_port (forward_id, node_id, port, in_ip, hop_index, target_addr)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![forward_id, node_id, port, in_ip, hop_index, target_addr],
+                        )
+                    };
+                    if res.is_ok() {
+                        forward_ports_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("users") || has("tunnels") || has("userTunnels") {
+            if let Some(uts) = req.get("userTunnels").and_then(|v| v.as_array()) {
+                for ut in uts {
+                    let user_id = ut.get("userId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let tunnel_id = ut.get("tunnelId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if user_id <= 0 || tunnel_id <= 0 {
+                        continue;
+                    }
+                    let speed_id = ut.get("speedId").and_then(|v| v.as_i64());
+                    let num = ut.get("num").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let flow = ut.get("flow").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let flow_mib = ut.get("flowMiB").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let in_flow = ut.get("inFlow").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let out_flow = ut.get("outFlow").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let flow_reset_time = ut.get("flowResetTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let flow_reset_at = ut.get("flowResetAt").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let exp_time = ut.get("expTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let status = ut.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+
+                    if tx
+                        .execute(
+                            "INSERT INTO user_tunnel (user_id, tunnel_id, speed_id, num, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, exp_time, status)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                             ON CONFLICT(user_id, tunnel_id) DO UPDATE SET
+                                speed_id = excluded.speed_id,
+                                num = excluded.num,
+                                flow = excluded.flow,
+                                flow_mib = excluded.flow_mib,
+                                in_flow = excluded.in_flow,
+                                out_flow = excluded.out_flow,
+                                flow_reset_time = excluded.flow_reset_time,
+                                flow_reset_at = excluded.flow_reset_at,
+                                exp_time = excluded.exp_time,
+                                status = excluded.status",
+                            params![user_id, tunnel_id, speed_id, num, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, exp_time, status],
+                        )
+                        .is_ok()
+                    {
+                        user_tunnels_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("nodes") || has("kernels") || has("nodeKernels") {
+            if let Some(nks) = req.get("nodeKernels").and_then(|v| v.as_array()) {
+                for nk in nks {
+                    let id = nk.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let node_id = nk.get("nodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let kernel_type = nk.get("kernelType").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if node_id <= 0 || kernel_type.is_empty() {
+                        continue;
+                    }
+                    let version = nk.get("version").and_then(|v| v.as_str()).unwrap_or("latest");
+                    let enabled = nk.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let created_time = nk.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO node_kernel (id, node_id, kernel_type, version, enabled, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                             ON CONFLICT(node_id, kernel_type) DO UPDATE SET
+                                version = excluded.version,
+                                enabled = excluded.enabled,
+                                updated_time = excluded.updated_time",
+                            params![id, node_id, kernel_type, version, enabled, created_time, now],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO node_kernel (node_id, kernel_type, version, enabled, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT(node_id, kernel_type) DO UPDATE SET
+                                version = excluded.version,
+                                enabled = excluded.enabled,
+                                updated_time = excluded.updated_time",
+                            params![node_id, kernel_type, version, enabled, created_time, now],
+                        )
+                    };
+                    if res.is_ok() {
+                        node_kernels_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("nodes") || has("kernels") || has("nodeInbounds") {
+            if let Some(nis) = req.get("nodeInbounds").and_then(|v| v.as_array()) {
+                for ni in nis {
+                    let id = ni.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let kernel_id = ni.get("kernelId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let node_id = ni.get("nodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = ni.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let protocol = ni.get("protocol").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let port = ni.get("port").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if kernel_id <= 0 || node_id <= 0 || name.is_empty() || protocol.is_empty() || !(1..=65535).contains(&port) {
+                        continue;
+                    }
+                    let listen = ni.get("listen").and_then(|v| v.as_str()).unwrap_or("::");
+                    let transport = ni.get("transport").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut security = ni.get("security").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let mut settings = ni.get("settings").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let extra = ni.get("extra").and_then(|v| v.as_str()).unwrap_or("");
+                    let share_address_mode = ni.get("shareAddressMode").and_then(|v| v.as_str()).unwrap_or("auto");
+                    let share_host = ni.get("shareHost").and_then(|v| v.as_str()).unwrap_or("");
+                    let share_port = ni.get("sharePort").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let mux_port = ni.get("muxPort").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let remark = ni.get("remark").and_then(|v| v.as_str()).unwrap_or("");
+                    let relay_only = ni.get("relayOnly").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let accept_pp = ni.get("acceptProxyProtocol").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let relay_wl = ni.get("relayWhitelist").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let wl_extra = ni.get("whitelistExtra").and_then(|v| v.as_str()).unwrap_or("");
+                    let enabled = ni.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let inx = ni.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let created_time = ni.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    let outbound_id = ni.get("outboundId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let split_rules = ni.get("splitRules").and_then(|v| v.as_str()).unwrap_or("");
+                    let default_block = ni.get("defaultBlock").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let rate_up_mbps = ni.get("rateUpMbps").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let rate_down_mbps = ni.get("rateDownMbps").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let outbound_ip_strategy = ni.get("outboundIpStrategy").and_then(|v| v.as_str()).unwrap_or("auto");
+                    let tags = ni.get("tags").and_then(|v| v.as_str()).unwrap_or("");
+
+                    // Certificate paths outside the M10 allowlist are
+                    // stripped even when confirmed; kernels would reject
+                    // them at render time anyway.
+                    let (cleaned_security, stripped_paths) = strip_disallowed_cert_paths(&security);
+                    if !stripped_paths.is_empty() {
+                        security = cleaned_security;
+                        for path in &stripped_paths {
+                            skipped_sensitive.push(skipped_entry(
+                                "inbound_cert_path",
+                                &format!("{name}: {path}"),
+                                "证书路径不在允许目录内，已剥离",
+                            ));
+                        }
+                    }
+                    // Inbound settings/security carry credentials and
+                    // private keys (Reality/WireGuard/PSK). Unconfirmed:
+                    // keep the existing inbound's, skip brand-new ones.
+                    if !confirm_sensitive {
+                        let existing: Option<(String, String)> = if id > 0 {
+                            tx.query_row(
+                                "SELECT settings, security FROM node_inbound WHERE id = ?1",
+                                params![id],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        match existing {
+                            Some((old_settings, old_security)) => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "inbound_credentials",
+                                    name,
+                                    "未确认：保留现有入站 settings/security",
+                                ));
+                                settings = old_settings;
+                                security = old_security;
+                            }
+                            None => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "inbound_credentials",
+                                    name,
+                                    "未确认：新入站不以备份凭据创建，整条跳过",
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO node_inbound (id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
+                             ON CONFLICT(id) DO UPDATE SET
+                                kernel_id = excluded.kernel_id,
+                                node_id = excluded.node_id,
+                                name = excluded.name,
+                                protocol = excluded.protocol,
+                                listen = excluded.listen,
+                                port = excluded.port,
+                                transport = excluded.transport,
+                                security = excluded.security,
+                                settings = excluded.settings,
+                                extra = excluded.extra,
+                                share_address_mode = excluded.share_address_mode,
+                                share_host = excluded.share_host,
+                                share_port = excluded.share_port,
+                                mux_port = excluded.mux_port,
+                                remark = excluded.remark,
+                                relay_only = excluded.relay_only,
+                                accept_proxy_protocol = excluded.accept_proxy_protocol,
+                                relay_whitelist = excluded.relay_whitelist,
+                                whitelist_extra = excluded.whitelist_extra,
+                                enabled = excluded.enabled,
+                                inx = excluded.inx,
+                                updated_time = excluded.updated_time,
+                                outbound_id = excluded.outbound_id,
+                                split_rules = excluded.split_rules,
+                                default_block = excluded.default_block,
+                                rate_up_mbps = excluded.rate_up_mbps,
+                                rate_down_mbps = excluded.rate_down_mbps,
+                                outbound_ip_strategy = excluded.outbound_ip_strategy,
+                                tags = excluded.tags",
+                            params![
+                                id, kernel_id, node_id, name, protocol, listen, port, transport,
+                                security, settings, extra, share_address_mode, share_host, share_port,
+                                mux_port, remark, relay_only, accept_pp, relay_wl, wl_extra, enabled,
+                                inx, created_time, now, outbound_id, split_rules, default_block,
+                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags
+                            ],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
+                            params![
+                                kernel_id, node_id, name, protocol, listen, port, transport,
+                                security, settings, extra, share_address_mode, share_host, share_port,
+                                mux_port, remark, relay_only, accept_pp, relay_wl, wl_extra, enabled,
+                                inx, created_time, now, outbound_id, split_rules, default_block,
+                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags
+                            ],
+                        )
+                    };
+                    if res.is_ok() {
+                        node_inbounds_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if let Err(e) = tx.commit() {
+            return err_code(-2, format!("提交导入事务失败: {e}"));
+        }
+    }
+
+    state.invalidate_public_status_cache().await;
+
+    // H6: no automatic nft/kernel sync after import. Restored rules only
+    // take effect when an admin reviews and manually re-syncs nodes, so a
+    // tampered backup cannot silently go live on connected agents.
+    audit_backup(
+        &state,
+        &auth,
+        "backup.import",
+        &format!(
+            "confirmSensitive={confirm_sensitive} skippedSensitive={} configs={configs_imported} users={users_imported} nodes={nodes_imported} forwards={forwards_imported} inbounds={node_inbounds_imported}",
+            skipped_sensitive.len()
+        ),
+    );
+
+    ok(json!({
+        "confirmSensitive": confirm_sensitive,
+        "skippedSensitive": skipped_sensitive,
+        "autoSync": false,
+        "notice": "导入完成，未自动同步 nft/内核；请检查 skippedSensitive 后手动重新下发/同步节点配置",
+        "configsImported": configs_imported,
+        "usersImported": users_imported,
+        "nodesImported": nodes_imported,
+        "tunnelsImported": tunnels_imported,
+        "chainTunnelsImported": chain_tunnels_imported,
+        "forwardsImported": forwards_imported,
+        "forwardPortsImported": forward_ports_imported,
+        "userTunnelsImported": user_tunnels_imported,
+        "nodeKernelsImported": node_kernels_imported,
+        "nodeInboundsImported": node_inbounds_imported,
+    }))
+}
+
+fn dump_table<F>(conn: &rusqlite::Connection, sql: &str, f: F) -> Value
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+{
+    let rows: Vec<Value> = conn
+        .prepare(sql)
+        .ok()
+        .and_then(|mut s| s.query_map([], f).ok().map(|it| it.flatten().collect()))
+        .unwrap_or_default();
+    Value::Array(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_config_key_classification() {
+        for key in [
+            "jwt_secret",
+            "global_sub_token",
+            "admin_client_uuid",
+            "admin_client_password",
+            "global_client_password",
+            "turnstile_secret_key",
+            "api_token",
+        ] {
+            assert!(is_sensitive_config_key(key), "{key}");
+        }
+        for key in ["site_name", "app_name", "status_page_enabled", "captcha_enabled"] {
+            assert!(!is_sensitive_config_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn weak_node_secret_rejected() {
+        assert!(!node_secret_strong_enough("x"));
+        assert!(!node_secret_strong_enough("short-secret-123"));
+        assert!(!node_secret_strong_enough(&"a".repeat(32)));
+        assert!(node_secret_strong_enough("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn cert_paths_stripped_outside_allowlist() {
+        let security = r#"{"type":"tls","certFile":"/root/.ssh/id_rsa","keyFile":"/etc/ssl/key.pem","tls":{"certificateFile":"/etc/passwd"}}"#;
+        let (cleaned, stripped) = strip_disallowed_cert_paths(security);
+        assert_eq!(stripped.len(), 2);
+        assert!(!cleaned.contains("id_rsa"));
+        assert!(!cleaned.contains("/etc/passwd"));
+        assert!(cleaned.contains("/etc/ssl/key.pem"));
+        assert!(cert_path_allowed("/etc/letsencrypt/live/x/fullchain.pem"));
+        assert!(!cert_path_allowed("/etc/ssl/../shadow"));
+    }
+
+    #[test]
+    fn private_forward_targets_detected() {
+        assert!(target_is_private("127.0.0.1:8080"));
+        assert!(target_is_private("10.0.0.5:443"));
+        assert!(target_is_private("169.254.169.254:80"));
+        assert!(target_is_private("[::1]:443"));
+        assert!(!target_is_private("1.1.1.1:443"));
+        assert!(!target_is_private("example.com:443"));
+    }
+}

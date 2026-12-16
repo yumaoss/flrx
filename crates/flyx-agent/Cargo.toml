@@ -1,0 +1,27 @@
+[package]
+name = "flyx-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flyx-common = { path = "../flyx-common" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+flate2.workspace = true
+hex.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+zip.workspace = true

@@ -1,0 +1,95 @@
+# FLYX-Rust
+
+基于 [kure29/flyx](https://github.com/kure29/flyx) 使用 **Rust** 完整重构的流量转发与多内核代理节点管理面板。
+
+## 核心架构变更
+
+- **纯 Rust 后端与 Agent**：
+  - `crates/flyx-common`：共享 API 响应信封、AES-256-GCM 加密、HmacSHA256 JWT（裸 Token，无 `Bearer` 前缀）、bcrypt/MD5 密码校验、`nftables` 规则渲染与 JSON 计数解析。
+  - `crates/flyx-panel`：基于 `axum` + `tokio` + 内嵌 `SQLite`（`rusqlite` bundled WAL 模式）的面板服务，单端口同时提供 REST API、加密 WebSocket 枢纽、前端静态资源托管与 `/status/` 公开状态页。
+  - `crates/flyx-agent`：原生 Linux Agent，通过加密 WebSocket 连接面板。
+- **仅保留 Agent 内核态（`nftables`）转发模式**：
+  - 移除 GOST 用户态隧道、realm、SSH-nftables、Docker 容器部署及跨面板联邦共享。
+  - 转发规则由 Agent 本地调用内核态 `nft`（`table inet flyx` 执行 DNAT + masquerade + `forward` 双向字节计数；`table inet flyx_quota` 的 `blocked_ports` 实现不断计数即时暂停/恢复）。
+  - 支持目标域名定期自动重解析、断点续载及主机 IP 转发自动开启。
+- **零 Docker 原生部署**：
+  - 使用 `systemd` 原生运行 `flyx-panel` 与 `flyx-agent`，内嵌 SQLite 零外部数据库依赖。
+- **完整核心功能保留**：
+  - 多用户与流量/规则配额管理
+  - 多内核代理管理（`Xray`、`sing-box`、`Snell`、`Mieru`）、入站、分享链接、外部节点导入、Agent 原生 443 TCP SNI 复用及 `flyx_kernel` 内核态限速/白名单/端口跳跃/流量统计
+  - Sub-Store 风格订阅分发（Clash/Mihomo、sing-box、Surge、Base64）、节点组筛选/改名/排序、拉取 IP 审计
+  - 延迟探测、回程路由探测、服务可用性监控、公开状态页、Telegram / Webhook 通知与 JSON 备份导入导出
+
+## 构建指南
+
+### 1. 构建前端与状态页静态资产
+
+```bash
+cd vite-frontend
+pnpm install
+pnpm run build
+pnpm run build:status-theme
+```
+
+### 2. 构建 Rust Workspace
+
+```bash
+cargo build --release --workspace
+```
+
+产出二进制：
+- `target/release/flyx-panel`
+- `target/release/flyx-agent`
+
+### 3. 运行测试
+
+```bash
+cargo test --workspace
+```
+
+## 原生部署（systemd，无 Docker）
+
+### 安装面板端
+
+```bash
+chmod +x scripts/install-panel.sh scripts/install-agent.sh
+sudo ./scripts/install-panel.sh
+```
+
+默认监听 `127.0.0.1:6365`（避免直接明文暴露公网），首次启动会自动生成随机管理员初始密码并写入 `/var/lib/flyx-panel/initial-admin-password`（或通过 `FLYX_INIT_ADMIN_PASSWORD` 指定），首次登录必须修改默认密码后方可使用管理接口。
+
+#### 公网 HTTPS 反向代理示例（Caddy）
+
+```caddyfile
+panel.example.com {
+    reverse_proxy 127.0.0.1:6365
+}
+```
+
+### 环境变量
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `SERVER_ADDR` | `127.0.0.1:6365` | 面板监听地址（公网暴露需显式设置或前置 HTTPS 反向代理） |
+| `PANEL_BIND` | `127.0.0.1` | `install-panel.sh` 首次安装绑定的主机地址 |
+| `FLYX_INIT_ADMIN_PASSWORD` | 随机生成 20 位 | 首次初始化管理员密码（至少 12 位） |
+| `TRUSTED_PROXIES` | `127.0.0.1,::1` | 信任 `X-Forwarded-For` 的反向代理 IP（逗号分隔） |
+| `CORS_ALLOWED_ORIGINS` | 空（仅同源） | 允许的跨域 Origin 列表（本地联调可设 `http://localhost:5173`） |
+| `DB_PATH` | `./data/flyx.db` | SQLite 数据库路径 |
+| `JWT_SECRET` | 自动生成并持久化 | JWT 签名密钥 |
+| `FRONTEND_DIR` | `./vite-frontend/dist` | 前端静态资源目录 |
+| `BUILTIN_STATUS_THEME_DIR` | `./vite-frontend/dist-status-theme` | 内置状态页主题目录 |
+| `AGENT_BIN_DIR` | `./data/agent-bin` | 供节点一键脚本下载的 `flyx-agent` 二进制目录 |
+
+## 已知限制
+
+- WireGuard 入站为单 peer 共享配置，不支持按订阅单独撤销；禁用/过期订阅不会切断已分发的 WireGuard 客户端。
+- 备份导出支持密码加密（API 传 `password`），但前端暂无备份密码与敏感项确认的 UI，需通过 API 操作。
+- Geodata 文件暂不支持下发（协议缺少 sha256 字段，配置了会明确报错而非无校验下载）。
+- NaïveProxy 无法生成 mihomo 节点（mihomo 不支持该协议），预览会明确提示。
+- ACME 自动证书仅 sing-box 内核支持，在 agent 所在机器上由 sing-box 申请（HTTP-01 需域名解析到该机器且 80 端口可达，或使用 Cloudflare/阿里云 DNS-01）。
+- VLESS Encryption 客户端需 Xray 25.9+ / 新版 Mihomo / Surge 6+。
+
+## 许可证
+
+本项目基于 [kure29/flyx](https://github.com/kure29/flyx)（GPL-3.0）重构，以 **GPL-3.0** 协议发布，见 [LICENSE](LICENSE)。
