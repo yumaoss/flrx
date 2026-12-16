@@ -1,3 +1,4 @@
+pub mod alt_auth;
 pub mod auth;
 pub mod config;
 pub mod forward;
@@ -28,11 +29,21 @@ pub fn build_router(state: AppState) -> Router {
         // Auth & Users
         .route("/api/v1/user/login", post(auth::login))
         .route("/api/v1/user/logout", post(auth::logout))
-        .route("/api/v1/user/login/methods", post(auth::login_methods))
-        .route("/api/v1/user/passkey/status", post(auth::passkey_status))
-        .route("/api/v1/user/passkey/list", post(|| async { helpers::ok(serde_json::json!([])) }))
-        .route("/api/v1/user/github/status", post(auth::github_status))
-        .route("/api/v1/user/github/info", post(|| async { helpers::ok(serde_json::json!({ "enabled": false, "bound": false })) }))
+        .route("/api/v1/user/login/methods", post(alt_auth::login_methods))
+        .route("/api/v1/user/passkey/status", post(alt_auth::passkey_status))
+        .route("/api/v1/user/passkey/login/begin", post(alt_auth::passkey_login_begin))
+        .route("/api/v1/user/passkey/login/finish", post(alt_auth::passkey_login_finish))
+        .route("/api/v1/user/passkey/register/begin", post(alt_auth::passkey_register_begin))
+        .route("/api/v1/user/passkey/register/finish", post(alt_auth::passkey_register_finish))
+        .route("/api/v1/user/passkey/list", post(alt_auth::passkey_list))
+        .route("/api/v1/user/passkey/delete", post(alt_auth::passkey_delete))
+        .route("/api/v1/user/github/status", post(alt_auth::github_status))
+        .route("/api/v1/user/github/login/begin", post(alt_auth::github_login_begin))
+        .route("/api/v1/user/github/login/finish", post(alt_auth::github_login_finish))
+        .route("/api/v1/user/github/info", post(alt_auth::github_info))
+        .route("/api/v1/user/github/bind/begin", post(alt_auth::github_bind_begin))
+        .route("/api/v1/user/github/bind/finish", post(alt_auth::github_bind_finish))
+        .route("/api/v1/user/github/unbind", post(alt_auth::github_unbind))
         .route("/api/v1/captcha/check", post(auth::check_captcha))
         .route("/api/v1/captcha/verify", post(auth::verify_captcha))
         .route("/api/v1/user/updatePassword", post(auth::update_password))
@@ -59,7 +70,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/backup/export", post(config::backup_export))
         .route("/api/v1/backup/import", post(config::backup_import))
         .route("/api/v1/backup/restore", post(config::backup_import))
-        .route("/api/v1/backup/gist/status", post(|| async { helpers::ok(serde_json::json!({ "configured": false, "tokenHint": "", "encrypted": false, "intervalHours": 0, "gistUrl": "", "lastAt": 0, "lastUpload": 0, "lastError": "" })) }))
+        .route("/api/v1/backup/gist/status", post(crate::gist_backup::gist_status))
+        .route("/api/v1/backup/gist/save", post(crate::gist_backup::gist_save))
+        .route("/api/v1/backup/gist/upload", post(crate::gist_backup::gist_upload))
+        .route("/api/v1/backup/gist/versions", post(crate::gist_backup::gist_versions))
+        .route("/api/v1/backup/gist/restore", post(crate::gist_backup::gist_restore))
         // Nodes & Agent Install & Nftables
         .route("/api/v1/node/list", post(node::node_list))
         .route("/api/v1/node/create", post(node::node_create))
@@ -215,9 +230,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/status-theme/list", post(status::status_theme_list))
         .route("/api/v1/status-theme/select", post(status::status_theme_select))
         .route("/api/v1/status-theme/delete", post(status::status_theme_delete))
-        .route("/api/v1/status-theme/upload", post(status::status_theme_stub))
-        .route("/api/v1/status-theme/install", post(status::status_theme_stub))
-        .route("/api/v1/status-theme/update", post(status::status_theme_stub))
+        .route("/api/v1/status-theme/upload", post(status::status_theme_upload).layer(axum::extract::DefaultBodyLimit::max(33 * 1024 * 1024)))
+        .route("/api/v1/status-theme/install", post(status::status_theme_install))
+        .route("/api/v1/status-theme/update", post(status::status_theme_update))
+        .route("/api/v1/status-theme/preview", get(status::status_theme_preview))
         .route("/api/v1/status-theme/config/get", post(status::status_theme_config_get))
         .route("/api/v1/status-theme/config/save", post(status::status_theme_config_save))
         // Federation read-only stubs to avoid 405 noise on node/forward pages
@@ -233,6 +249,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/status", get(status::serve_status_root))
         .route("/status/", get(status::serve_status_root))
         .route("/status/{*path}", get(status::serve_status_path))
+        .route("/status-preview/{short}", get(status::serve_status_preview_root))
+        .route("/status-preview/{short}/", get(status::serve_status_preview_root))
+        .route("/status-preview/{short}/{*path}", get(status::serve_status_preview_path))
         .route("/", get(serve_frontend_root))
         .fallback(api_or_frontend_fallback)
         .layer(middleware::from_fn_with_state(

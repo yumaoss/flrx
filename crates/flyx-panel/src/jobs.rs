@@ -617,6 +617,14 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                             crate::routes::kernel::probe_inbounds_periodic(&st).await;
                         });
                     }
+                    {
+                        // Gist auto-backup due check (interval and
+                        // attempt time respected inside).
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            crate::gist_backup::evaluate_auto_backup(&st).await;
+                        });
+                    }
                     sample_uptime_and_resets(&state).await;
                     // Expiry/quota/IP-suspension transitions revoke kernel
                     // client credentials within a minute.

@@ -156,6 +156,38 @@ fn audit_backup(
     }
 }
 
+/// Values as stored: the GitHub OAuth secret is AES-GCM-encrypted at
+/// rest; the masked placeholder round-trips as "keep existing".
+fn prepare_config_value(
+    state: &AppState,
+    conn: &rusqlite::Connection,
+    key: &str,
+    val: &str,
+) -> Result<String, String> {
+    if key != "github_oauth_secret" {
+        return Ok(val.to_string());
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed == SECRET_MASK {
+        return Ok(get_config_value(conn, key).unwrap_or_default());
+    }
+    if trimmed.starts_with("enc:") {
+        return Ok(trimmed.to_string());
+    }
+    crate::routes::alt_auth::encrypt_github_secret(&state.jwt_secret, trimmed)
+        .ok_or_else(|| "GitHub Client Secret 加密失败".to_string())
+}
+
+const SECRET_MASK: &str = "********";
+
+fn mask_config_value(key: &str, val: &str) -> String {
+    if key == "github_oauth_secret" && !val.trim().is_empty() {
+        SECRET_MASK.to_string()
+    } else {
+        val.to_string()
+    }
+}
+
 pub async fn config_list(State(state): State<AppState>) -> ApiResult {
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
@@ -168,7 +200,8 @@ pub async fn config_list(State(state): State<AppState>) -> ApiResult {
     let mut map = HashMap::new();
     if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
         for (k, v) in rows.flatten() {
-            map.insert(k, v);
+            let masked = mask_config_value(&k, &v);
+            map.insert(k, masked);
         }
     }
     ok(json!(map))
@@ -193,6 +226,7 @@ pub async fn config_get(
     let Some(val) = get_config_value(&conn, &name) else {
         return err_code(-1, "配置不存在");
     };
+    let val = if is_admin { mask_config_value(&name, &val) } else { val };
     ok(json!({ "name": name, "value": val }))
 }
 
@@ -215,20 +249,26 @@ fn config_truthy(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
 }
 
-/// GitHub/passkey login are not implemented (auth::login_methods always
-/// reports them unavailable), so enabling
-/// `admin_password_login_disabled` would lock the admin out with no
-/// alternative way in. Refuse to turn it on until an alternative login
-/// actually exists; turning it off is always allowed, and re-saving an
-/// already-enabled value is allowed so other settings stay editable
-/// (login-side defense + FLYX_ALLOW_PASSWORD_LOGIN=1 cover recovery).
-fn password_login_disable_rejected(key: &str, new_val: &str, current_val: Option<&str>) -> bool {
+/// Enabling `admin_password_login_disabled` without a working
+/// alternative (bound GitHub account or registered passkey) would lock
+/// the admin out. Refuse to turn it on until one exists; turning it
+/// off is always allowed, and re-saving an already-enabled value is
+/// allowed so other settings stay editable (login-side defense +
+/// FLYX_ALLOW_PASSWORD_LOGIN=1 cover recovery).
+fn password_login_disable_rejected(
+    key: &str,
+    new_val: &str,
+    current_val: Option<&str>,
+    alternative_available: bool,
+) -> bool {
     key == "admin_password_login_disabled"
         && config_truthy(new_val)
         && !current_val.is_some_and(config_truthy)
+        && !alternative_available
 }
 
-const PASSWORD_LOGIN_DISABLE_ERR: &str = "GitHub/通行证登录尚未实现，禁止密码登录会锁死管理员账号，已拒绝保存";
+const PASSWORD_LOGIN_DISABLE_ERR: &str =
+    "尚未绑定 GitHub 账号或注册通行证密钥，禁止密码登录会锁死管理员账号，已拒绝保存";
 
 pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let Some(obj) = req.as_object() else {
@@ -256,10 +296,31 @@ pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>
                 key,
                 &val_str,
                 get_config_value(&tx, key).as_deref(),
+                crate::routes::alt_auth::alternative_login_available(&tx),
             ) {
                 return err_msg(PASSWORD_LOGIN_DISABLE_ERR);
             }
-            if let Err(e) = set_config_value(&tx, key, &val_str) {
+            // Disabling GitHub login while password login is disabled
+            // and no passkey exists would lock the admin out.
+            if key == "github_login_enabled"
+                && !config_truthy(&val_str)
+                && config_truthy(
+                    get_config_value(&tx, "admin_password_login_disabled")
+                        .as_deref()
+                        .unwrap_or(""),
+                )
+                && tx
+                    .query_row("SELECT COUNT(*) FROM user_passkey", [], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    == 0
+            {
+                return err_msg("密码登录已禁用且未注册通行证密钥，不能关闭 GitHub 登录");
+            }
+            let stored_val = match prepare_config_value(&state, &tx, key, &val_str) {
+                Ok(v) => v,
+                Err(e) => return err_msg(e),
+            };
+            if let Err(e) = set_config_value(&tx, key, &stored_val) {
                 return err_code(-2, e.to_string());
             }
         }
@@ -292,11 +353,19 @@ pub async fn config_update_single(
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        if password_login_disable_rejected(&name, &val, get_config_value(&conn, &name).as_deref())
-        {
+        if password_login_disable_rejected(
+            &name,
+            &val,
+            get_config_value(&conn, &name).as_deref(),
+            crate::routes::alt_auth::alternative_login_available(&conn),
+        ) {
             return err_msg(PASSWORD_LOGIN_DISABLE_ERR);
         }
-        if let Err(e) = set_config_value(&conn, &name, &val) {
+        let stored_val = match prepare_config_value(&state, &conn, &name, &val) {
+            Ok(v) => v,
+            Err(e) => return err_msg(e),
+        };
+        if let Err(e) = set_config_value(&conn, &name, &stored_val) {
             return err_code(-2, e.to_string());
         }
     }
@@ -2344,14 +2413,16 @@ mod tests {
     #[test]
     fn password_login_disable_rejected_without_alternative() {
         let key = "admin_password_login_disabled";
-        // Turning it on from off/unset is refused (no GitHub/passkey yet).
-        assert!(password_login_disable_rejected(key, "true", None));
-        assert!(password_login_disable_rejected(key, "1", Some("false")));
+        // Turning it on is refused without an alternative login,
+        // allowed once a GitHub binding or passkey exists.
+        assert!(password_login_disable_rejected(key, "true", None, false));
+        assert!(password_login_disable_rejected(key, "1", Some("false"), false));
+        assert!(!password_login_disable_rejected(key, "true", None, true));
         // Turning off, and re-saving an already-on value, stay allowed.
-        assert!(!password_login_disable_rejected(key, "false", Some("true")));
-        assert!(!password_login_disable_rejected(key, "true", Some("true")));
+        assert!(!password_login_disable_rejected(key, "false", Some("true"), false));
+        assert!(!password_login_disable_rejected(key, "true", Some("true"), false));
         // Other keys unaffected.
-        assert!(!password_login_disable_rejected("captcha_enabled", "true", None));
+        assert!(!password_login_disable_rejected("captcha_enabled", "true", None, false));
     }
 
     #[test]

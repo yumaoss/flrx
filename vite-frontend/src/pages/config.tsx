@@ -245,7 +245,7 @@ const CONFIG_ITEMS: ConfigItem[] = [
     key: "admin_password_login_disabled",
     label: "禁止密码登录",
     description:
-      "登录页不再显示账号密码，只能用 GitHub 或通行证密钥登录，密码泄露也进不来。需先在个人资料页绑定 GitHub。被锁在外面时，在面板服务器执行 docker compose exec backend /app/paneld enable-password-login 重新开启",
+      "登录页不再显示账号密码，只能用 GitHub 或通行证密钥登录，密码泄露也进不来。需先在个人资料页绑定 GitHub 或注册通行证密钥。被锁在外面时，在面板服务环境变量设置 FLYX_ALLOW_PASSWORD_LOGIN=1 后重启面板恢复",
     type: "switch",
     dependsOn: "github_login_enabled",
     dependsValue: "true",

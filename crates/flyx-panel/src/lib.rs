@@ -3,6 +3,7 @@
 pub mod config;
 pub mod db;
 pub mod failover;
+pub mod gist_backup;
 pub mod jobs;
 pub mod kernel;
 pub mod middleware;

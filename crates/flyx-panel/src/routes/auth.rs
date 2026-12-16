@@ -234,9 +234,9 @@ async fn verify_turnstile_token(
 
 
 /// Whether admin password login is blocked by
-/// `admin_password_login_disabled`. GitHub/passkey login are not
-/// implemented yet (see `login_methods`), so config save refuses to
-/// enable this (see config.rs); this check is defense-in-depth for a
+/// `admin_password_login_disabled`. Config save only allows enabling
+/// this when an alternative login exists (see config.rs); this check
+/// is defense-in-depth for a
 /// value already in the DB (e.g. saved before the guard, or edited by
 /// hand). Recovery: restart the panel with `FLYX_ALLOW_PASSWORD_LOGIN=1`
 /// in its environment, or set the `admin_password_login_disabled` row
@@ -473,22 +473,6 @@ pub async fn logout(
     resp
 }
 
-pub async fn login_methods() -> ApiResult {
-    ok(json!({
-        "password": true,
-        "userPassword": true,
-        "github": false,
-        "passkey": false
-    }))
-}
-
-pub async fn passkey_status() -> ApiResult {
-    ok(json!({ "enabled": false }))
-}
-
-pub async fn github_status() -> ApiResult {
-    ok(json!({ "enabled": false }))
-}
 
 pub async fn check_captcha(State(state): State<AppState>) -> ApiResult {
     let enabled = state

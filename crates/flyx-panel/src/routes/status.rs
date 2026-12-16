@@ -982,6 +982,516 @@ pub async fn public_status_ping_history(
     }))
 }
 
+// ---- Status page themes -------------------------------------------------
+//
+// A theme package is a .tar.gz (what the panel UI uploads / GitHub
+// releases ship) or .zip containing theme.json + index.html at the root
+// (or under a single top-level folder) plus static assets. Installed
+// themes live in cfg.status_themes_dir/<short>/; the selected theme is
+// served at /status/, falling back to the builtin theme whenever the
+// selected one is missing or invalid. The data APIs under
+// /api/v1/public/status* are theme-independent and unchanged.
+
+const THEME_PACKAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const THEME_EXTRACTED_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const THEME_FILE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const THEME_MAX_ENTRIES: usize = 2000;
+const THEME_API_VERSION: i64 = 1;
+
+#[derive(Debug, Clone)]
+struct ThemeManifest {
+    name: String,
+    short: String,
+    description: String,
+    version: String,
+    author: String,
+    url: String,
+    flyx_api: i64,
+    config: Value,
+    preview: Option<String>,
+}
+
+fn manifest_str(v: &Value, key: &str, max: usize) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// Parse and validate theme.json. `short` is the install directory name,
+/// so it must be a plain identifier and may not shadow the builtin.
+fn parse_theme_manifest(bytes: &[u8]) -> Result<ThemeManifest, String> {
+    if bytes.len() > 256 * 1024 {
+        return Err("theme.json 过大".into());
+    }
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("theme.json 解析失败: {e}"))?;
+    if !v.is_object() {
+        return Err("theme.json 必须是 JSON 对象".into());
+    }
+    let short = manifest_str(&v, "short", 64);
+    if !is_valid_theme_short(&short) || short == "default" {
+        return Err("theme.json 的 short 无效（字母/数字/-/_，且不能为 default）".into());
+    }
+    let name = manifest_str(&v, "name", 100);
+    if name.is_empty() {
+        return Err("theme.json 缺少 name".into());
+    }
+    let flyx_api = v.get("flyxApi").and_then(|x| x.as_i64()).unwrap_or(1);
+    if flyx_api > THEME_API_VERSION {
+        return Err(format!(
+            "主题需要 flyxApi {flyx_api}，当前面板只支持 {THEME_API_VERSION}"
+        ));
+    }
+    let config = v.get("config").cloned().unwrap_or_else(|| json!([]));
+    if !config.is_array() {
+        return Err("theme.json 的 config 必须是数组".into());
+    }
+    let preview = v
+        .get("preview")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(p) = &preview {
+        validate_theme_entry_path(p)?;
+    }
+    Ok(ThemeManifest {
+        name,
+        short,
+        description: manifest_str(&v, "description", 500),
+        version: manifest_str(&v, "version", 64),
+        author: manifest_str(&v, "author", 100),
+        url: manifest_str(&v, "url", 500),
+        flyx_api,
+        config,
+        preview,
+    })
+}
+
+/// Validate one package entry path; returns the normalized relative path,
+/// or None for a directory entry. Rejects absolute paths, `..`, backslash
+/// tricks, dotfiles and non-whitelisted extensions.
+fn validate_theme_entry_path(raw: &str) -> Result<Option<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
+        return Err(format!("主题包内路径无效: {raw:?}"));
+    }
+    if raw.starts_with('/') || raw.chars().nth(1) == Some(':') {
+        return Err(format!("主题包内不允许绝对路径: {raw}"));
+    }
+    let is_dir = raw.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return Err(format!("主题包内路径穿越: {raw}")),
+            p if p.starts_with('.') => {
+                return Err(format!("主题包内不允许隐藏文件: {raw}"));
+            }
+            p => parts.push(p),
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    if is_dir {
+        return Ok(None);
+    }
+    let joined = parts.join("/");
+    let ext = joined
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const ALLOWED: &[&str] = &[
+        "html", "htm", "js", "mjs", "css", "json", "webmanifest", "svg", "png", "jpg", "jpeg",
+        "webp", "gif", "ico", "avif", "woff", "woff2", "ttf", "otf", "txt", "md", "map", "wasm",
+        "mp4", "webm",
+    ];
+    if !joined.contains('.') || !ALLOWED.contains(&ext.as_str()) {
+        return Err(format!("主题包内文件类型不允许: {joined}"));
+    }
+    Ok(Some(joined))
+}
+
+/// Read a whole package into memory with hard caps. Supports tar.gz and
+/// zip (by magic bytes, not by name). Links and special files are refused.
+fn read_theme_package(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    use std::io::Read as _;
+    if bytes.len() > THEME_PACKAGE_MAX_BYTES {
+        return Err("主题包超过 32MB 上限".into());
+    }
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total: u64 = 0;
+    let mut push = |path: String, data: Vec<u8>, total: &mut u64| -> Result<(), String> {
+        *total = total.saturating_add(data.len() as u64);
+        if *total > THEME_EXTRACTED_MAX_BYTES {
+            return Err("主题包解压后超过 64MB 上限".into());
+        }
+        if files.iter().any(|(p, _)| *p == path) {
+            return Err(format!("主题包内路径重复: {path}"));
+        }
+        files.push((path, data));
+        Ok(())
+    };
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+        let mut tar = tar::Archive::new(gz);
+        let entries = tar.entries().map_err(|e| format!("主题包读取失败: {e}"))?;
+        let mut seen = 0usize;
+        for entry in entries {
+            let mut entry = entry.map_err(|e| format!("主题包读取失败: {e}"))?;
+            seen += 1;
+            if seen > THEME_MAX_ENTRIES {
+                return Err("主题包条目过多".into());
+            }
+            let etype = entry.header().entry_type();
+            if etype.is_symlink() || etype.is_hard_link() {
+                return Err("主题包内不允许符号链接/硬链接".into());
+            }
+            let raw_path = entry
+                .path()
+                .map_err(|e| format!("主题包路径无效: {e}"))?
+                .to_string_lossy()
+                .to_string();
+            if etype.is_dir() {
+                validate_theme_entry_path(&format!("{raw_path}/"))?;
+                continue;
+            }
+            if !etype.is_file() {
+                return Err(format!("主题包内不允许特殊文件: {raw_path}"));
+            }
+            let Some(path) = validate_theme_entry_path(&raw_path)? else {
+                continue;
+            };
+            let size = entry.header().size().unwrap_or(0);
+            if size > THEME_FILE_MAX_BYTES {
+                return Err(format!("主题包内文件过大: {path}"));
+            }
+            let mut data = Vec::new();
+            entry
+                .by_ref()
+                .take(THEME_FILE_MAX_BYTES + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| format!("主题包读取失败: {e}"))?;
+            if data.len() as u64 > THEME_FILE_MAX_BYTES {
+                return Err(format!("主题包内文件过大: {path}"));
+            }
+            push(path, data, &mut total)?;
+        }
+    } else if bytes.starts_with(b"PK\x03\x04") {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|e| format!("主题包读取失败: {e}"))?;
+        if zip.len() > THEME_MAX_ENTRIES {
+            return Err("主题包条目过多".into());
+        }
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).map_err(|e| format!("主题包读取失败: {e}"))?;
+            // Unix symlink entries carry the link type in the mode bits.
+            if let Some(mode) = entry.unix_mode() {
+                if mode & 0o170000 == 0o120000 {
+                    return Err("主题包内不允许符号链接".into());
+                }
+            }
+            let raw_path = entry
+                .name()
+                .map_err(|e| format!("主题包路径无效: {e}"))?
+                .to_string();
+            if entry.is_dir() {
+                validate_theme_entry_path(&raw_path)?;
+                continue;
+            }
+            if !entry.is_file() {
+                continue;
+            }
+            let Some(path) = validate_theme_entry_path(&raw_path)? else {
+                continue;
+            };
+            if entry.size() > THEME_FILE_MAX_BYTES {
+                return Err(format!("主题包内文件过大: {path}"));
+            }
+            let mut data = Vec::new();
+            entry
+                .by_ref()
+                .take(THEME_FILE_MAX_BYTES + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| format!("主题包读取失败: {e}"))?;
+            if data.len() as u64 > THEME_FILE_MAX_BYTES {
+                return Err(format!("主题包内文件过大: {path}"));
+            }
+            push(path, data, &mut total)?;
+        }
+    } else {
+        return Err("主题包格式不支持（需要 theme.tar.gz 或 .zip）".into());
+    }
+    // Allow one wrapping top-level folder: <folder>/theme.json.
+    if !files.iter().any(|(p, _)| p == "theme.json") {
+        let tops: HashSet<&str> = files
+            .iter()
+            .filter_map(|(p, _)| p.split('/').next())
+            .collect();
+        if tops.len() == 1 {
+            let top = tops.into_iter().next().unwrap().to_string();
+            let prefix = format!("{top}/");
+            if files.iter().any(|(p, _)| *p == format!("{prefix}theme.json")) {
+                files = files
+                    .into_iter()
+                    .filter_map(|(p, d)| p.strip_prefix(&prefix).map(|s| (s.to_string(), d)))
+                    .collect();
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Validate package contents and return its manifest.
+fn validate_theme_files(files: &[(String, Vec<u8>)]) -> Result<ThemeManifest, String> {
+    let manifest_bytes = files
+        .iter()
+        .find(|(p, _)| p == "theme.json")
+        .map(|(_, d)| d)
+        .ok_or("主题包缺少 theme.json")?;
+    if !files.iter().any(|(p, _)| p == "index.html") {
+        return Err("主题包缺少入口文件 index.html".into());
+    }
+    parse_theme_manifest(manifest_bytes)
+}
+
+fn theme_preview_file(dir: &std::path::Path, manifest: &ThemeManifest) -> Option<PathBuf> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(p) = &manifest.preview {
+        candidates.push(p.clone());
+    }
+    for name in ["preview.png", "preview.jpg", "preview.jpeg", "preview.webp"] {
+        candidates.push(name.to_string());
+    }
+    for rel in candidates {
+        if validate_theme_entry_path(&rel).ok().flatten().is_none() {
+            continue;
+        }
+        let path = dir.join(&rel);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn read_installed_manifest(dir: &std::path::Path) -> Option<ThemeManifest> {
+    let bytes = std::fs::read(dir.join("theme.json")).ok()?;
+    let manifest = parse_theme_manifest(&bytes).ok()?;
+    // The directory name is authoritative; a renamed folder whose
+    // manifest disagrees is not a theme we installed.
+    if dir.file_name().and_then(|n| n.to_str()) != Some(manifest.short.as_str()) {
+        return None;
+    }
+    if !dir.join("index.html").is_file() {
+        return None;
+    }
+    Some(manifest)
+}
+
+fn scan_installed_themes(state: &AppState) -> Vec<(ThemeManifest, PathBuf)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&state.cfg.status_themes_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(manifest) = read_installed_manifest(&path) {
+                out.push((manifest, path));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.short.cmp(&b.0.short));
+    out
+}
+
+fn theme_source_url(state: &AppState, short: &str, manifest: &ThemeManifest) -> String {
+    state
+        .db
+        .get()
+        .ok()
+        .and_then(|c| get_config_value(&c, &format!("status_theme_src_{short}")))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| manifest.url.clone())
+}
+
+fn theme_list_entry(
+    state: &AppState,
+    manifest: &ThemeManifest,
+    dir: &std::path::Path,
+    selected: &str,
+) -> Value {
+    json!({
+        "name": manifest.name,
+        "short": manifest.short,
+        "description": manifest.description,
+        "version": manifest.version,
+        "author": manifest.author,
+        "url": theme_source_url(state, &manifest.short, manifest),
+        "flyxApi": manifest.flyx_api,
+        "config": manifest.config,
+        "selected": selected == manifest.short,
+        "builtin": false,
+        "preview": theme_preview_file(dir, manifest).is_some(),
+    })
+}
+
+/// Install (or overwrite) a theme from package bytes, atomically: extract
+/// to a temp dir inside the themes dir, then rename into place, keeping
+/// the old copy until the new one is in.
+fn install_theme_package(
+    state: &AppState,
+    bytes: &[u8],
+    source_url: Option<&str>,
+) -> Result<Value, String> {
+    let files = read_theme_package(bytes)?;
+    let manifest = validate_theme_files(&files)?;
+    let base = &state.cfg.status_themes_dir;
+    std::fs::create_dir_all(base).map_err(|e| format!("主题目录创建失败: {e}"))?;
+    let stamp = Utc::now().timestamp_millis();
+    let tmp = base.join(format!(".tmp-{}-{stamp}", manifest.short));
+    let old = base.join(format!(".old-{}-{stamp}", manifest.short));
+    let dest = base.join(&manifest.short);
+    let cleanup = |p: &std::path::Path| {
+        let _ = std::fs::remove_dir_all(p);
+    };
+    cleanup(&tmp);
+    let write_all = |tmp: &std::path::Path| -> Result<(), String> {
+        for (rel, data) in &files {
+            let target = tmp.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("主题写入失败: {e}"))?;
+            }
+            std::fs::write(&target, data).map_err(|e| format!("主题写入失败: {e}"))?;
+        }
+        Ok(())
+    };
+    if let Err(e) = write_all(&tmp) {
+        cleanup(&tmp);
+        return Err(e);
+    }
+    cleanup(&old);
+    let had_old = dest.exists();
+    if had_old && std::fs::rename(&dest, &old).is_err() {
+        cleanup(&tmp);
+        return Err("旧主题移走失败，未做更改".into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        if had_old {
+            let _ = std::fs::rename(&old, &dest);
+        }
+        cleanup(&tmp);
+        return Err(format!("主题安装失败: {e}"));
+    }
+    cleanup(&old);
+    if let Some(src) = source_url.filter(|s| !s.trim().is_empty()) {
+        if let Ok(conn) = state.db.get() {
+            let _ = set_config_value(
+                &conn,
+                &format!("status_theme_src_{}", manifest.short),
+                src.trim(),
+            );
+        }
+    }
+    let selected = selected_theme_short(state);
+    Ok(theme_list_entry(state, &manifest, &dest, &selected))
+}
+
+fn selected_theme_short(state: &AppState) -> String {
+    state
+        .db
+        .get()
+        .ok()
+        .and_then(|c| get_config_value(&c, "status_theme_selected"))
+        .filter(|s| is_valid_theme_short(s))
+        .unwrap_or_else(|| "default".into())
+}
+
+/// Directory actually served at /status/: the selected installed theme,
+/// or the builtin when default is selected / the theme vanished.
+fn active_theme_dir(state: &AppState) -> PathBuf {
+    let selected = selected_theme_short(state);
+    if selected != "default" {
+        let dir = state.cfg.status_themes_dir.join(&selected);
+        if read_installed_manifest(&dir).is_some() {
+            return dir;
+        }
+    }
+    state.cfg.builtin_status_theme_dir.clone()
+}
+
+/// Parse https://github.com/<owner>/<repo> (optional .git / trailing path).
+fn parse_github_repo(raw: &str) -> Option<(String, String)> {
+    let rest = raw.trim().strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim().trim_end_matches(".git");
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !s.starts_with('.')
+    };
+    if valid(owner) && valid(repo) {
+        Some((owner.to_string(), repo.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Latest GitHub release's theme package asset: (tag, download_url).
+async fn github_theme_asset(owner: &str, repo: &str) -> Result<(String, String), String> {
+    let api = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    let (body, _) = crate::routes::helpers::fetch_public_http_bytes(
+        &api,
+        Some("flyx-panel"),
+        2 * 1024 * 1024,
+    )
+    .await
+    .map_err(|e| format!("查询 GitHub release 失败: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(&body).map_err(|_| "GitHub release 响应解析失败".to_string())?;
+    let tag = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let assets = v.get("assets").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    for want in ["theme.tar.gz", "theme.tgz", "theme.zip"] {
+        for asset in &assets {
+            if asset.get("name").and_then(|x| x.as_str()) == Some(want) {
+                if let Some(url) = asset.get("browser_download_url").and_then(|x| x.as_str()) {
+                    if url.starts_with("https://github.com/") {
+                        return Ok((tag, url.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    Err("该仓库最新 release 里没有 theme.tar.gz".into())
+}
+
+async fn install_theme_from_github(state: &AppState, repo_url: &str) -> Result<Value, String> {
+    let (owner, repo) =
+        parse_github_repo(repo_url).ok_or("请填写 https://github.com/作者/仓库 形式的地址")?;
+    let (_tag, asset_url) = github_theme_asset(&owner, &repo).await?;
+    let (bytes, _) = crate::routes::helpers::fetch_public_http_bytes(
+        &asset_url,
+        Some("flyx-panel"),
+        THEME_PACKAGE_MAX_BYTES,
+    )
+    .await
+    .map_err(|e| format!("下载主题包失败: {e}"))?;
+    let canonical = format!("https://github.com/{owner}/{repo}");
+    install_theme_package(state, &bytes, Some(&canonical))
+}
+
 pub async fn public_status_theme_config(State(state): State<AppState>) -> ApiResult {
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
@@ -992,41 +1502,47 @@ pub async fn public_status_theme_config(State(state): State<AppState>) -> ApiRes
     if !enabled {
         return err_code(404, "状态页未启用");
     }
-    let selected = get_config_value(&conn, "status_theme_selected").unwrap_or_else(|| "default".into());
-    if !is_valid_theme_short(&selected) {
-        return ok(json!({ "theme": "default", "values": {} }));
-    }
-    let key = format!("status_theme_cfg_{selected}");
-    let values: Value = get_config_value(&conn, &key)
+    let selected = selected_theme_short(&state);
+    // A selected theme that was deleted out from under us serves the
+    // builtin page, so its config must not leak into that page either.
+    let manifest = if selected == "default" {
+        None
+    } else {
+        read_installed_manifest(&state.cfg.status_themes_dir.join(&selected))
+    };
+    let (theme, config) = match &manifest {
+        Some(m) => (selected.clone(), m.config.clone()),
+        None => ("default".to_string(), json!([])),
+    };
+    let values: Value = get_config_value(&conn, &format!("status_theme_cfg_{theme}"))
         .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &Value| v.is_object())
         .unwrap_or_else(|| json!({}));
-    ok(json!({ "theme": selected, "values": values }))
+    ok(json!({ "theme": theme, "values": values, "config": config }))
 }
 
 pub async fn status_theme_list(State(state): State<AppState>) -> ApiResult {
-    let selected = state
-        .db
-        .get()
-        .ok()
-        .and_then(|c| get_config_value(&c, "status_theme_selected"))
-        .unwrap_or_else(|| "default".into());
+    let selected = selected_theme_short(&state);
+    let mut themes = vec![json!({
+        "name": "FLYX 默认主题",
+        "short": "default",
+        "description": "内置现代状态页主题",
+        "version": state.cfg.version,
+        "author": "FLYX",
+        "url": "",
+        "flyxApi": THEME_API_VERSION,
+        "config": [],
+        "selected": selected == "default",
+        "builtin": true,
+        "preview": false,
+    })];
+    for (manifest, dir) in scan_installed_themes(&state) {
+        themes.push(theme_list_entry(&state, &manifest, &dir, &selected));
+    }
     ok(json!({
-        "apiVersion": 1,
+        "apiVersion": THEME_API_VERSION,
         "selected": selected,
-        "themes": [
-            {
-                "name": "FLYX 默认主题",
-                "short": "default",
-                "description": "内置现代状态页主题",
-                "version": state.cfg.version,
-                "author": "FLYX",
-                "url": "",
-                "flyxApi": 1,
-                "selected": selected == "default",
-                "builtin": true,
-                "preview": false,
-            }
-        ]
+        "themes": themes,
     }))
 }
 
@@ -1038,14 +1554,190 @@ pub async fn status_theme_select(State(state): State<AppState>, Json(req): Json<
     if !is_valid_theme_short(&short) {
         return err_msg("主题标识格式无效");
     }
+    if short != "default"
+        && read_installed_manifest(&state.cfg.status_themes_dir.join(&short)).is_none()
+    {
+        return err_msg("主题未安装");
+    }
     if let Ok(conn) = state.db.get() {
         let _ = set_config_value(&conn, "status_theme_selected", &short);
     }
     ok_empty()
 }
 
-pub async fn status_theme_delete() -> ApiResult {
+pub async fn status_theme_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let short = str_field(&req, &["short"]);
+    if !is_valid_theme_short(&short) {
+        return err_msg("主题标识格式无效");
+    }
+    if short == "default" {
+        return err_msg("内置主题不能删除");
+    }
+    let dir = state.cfg.status_themes_dir.join(&short);
+    if read_installed_manifest(&dir).is_none() && !dir.exists() {
+        return err_msg("主题未安装");
+    }
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        return err_msg(format!("删除主题失败: {e}"));
+    }
+    if let Ok(conn) = state.db.get() {
+        if selected_theme_short(&state) == short {
+            let _ = set_config_value(&conn, "status_theme_selected", "default");
+        }
+        let _ = conn.execute(
+            "DELETE FROM vite_config WHERE name = ?1",
+            params![format!("status_theme_src_{short}")],
+        );
+    }
     ok_empty()
+}
+
+pub async fn status_theme_upload(
+    State(state): State<AppState>,
+    mut multipart: axum::extract::Multipart,
+) -> ApiResult {
+    let mut package: Option<Vec<u8>> = None;
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                if field.name() == Some("file") {
+                    match field.bytes().await {
+                        Ok(bytes) => package = Some(bytes.to_vec()),
+                        Err(e) => return err_msg(format!("主题包读取失败: {e}")),
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return err_msg(format!("上传解析失败: {e}")),
+        }
+    }
+    let Some(bytes) = package.filter(|b| !b.is_empty()) else {
+        return err_msg("未收到主题包文件");
+    };
+    match install_theme_package(&state, &bytes, None) {
+        Ok(theme) => ok(theme),
+        Err(e) => err_msg(e),
+    }
+}
+
+pub async fn status_theme_install(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let url = str_field(&req, &["url"]);
+    match install_theme_from_github(&state, &url).await {
+        Ok(theme) => ok(theme),
+        Err(e) => err_msg(e),
+    }
+}
+
+pub async fn status_theme_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let short = str_field(&req, &["short"]);
+    if !is_valid_theme_short(&short) || short == "default" {
+        return err_msg("内置主题无需更新");
+    }
+    let dir = state.cfg.status_themes_dir.join(&short);
+    let Some(manifest) = read_installed_manifest(&dir) else {
+        return err_msg("主题未安装");
+    };
+    let source = theme_source_url(&state, &short, &manifest);
+    let Some((owner, repo)) = parse_github_repo(&source) else {
+        return err_msg("该主题不是从 GitHub 安装的，请重新上传新版主题包覆盖");
+    };
+    let (tag, asset_url) = match github_theme_asset(&owner, &repo).await {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    let latest = tag.trim().trim_start_matches('v').to_string();
+    if !latest.is_empty() && latest == manifest.version.trim().trim_start_matches('v') {
+        let selected = selected_theme_short(&state);
+        return ok(json!({
+            "updated": false,
+            "version": manifest.version,
+            "theme": theme_list_entry(&state, &manifest, &dir, &selected),
+        }));
+    }
+    let (bytes, _) = match crate::routes::helpers::fetch_public_http_bytes(
+        &asset_url,
+        Some("flyx-panel"),
+        THEME_PACKAGE_MAX_BYTES,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return err_msg(format!("下载主题包失败: {e}")),
+    };
+    // An update must be the same theme; refuse a package that would
+    // silently install a different short under the update button.
+    match read_theme_package(&bytes).and_then(|f| validate_theme_files(&f)) {
+        Ok(new_manifest) if new_manifest.short == short => {}
+        Ok(new_manifest) => {
+            return err_msg(format!(
+                "更新包是另一个主题（{}），已拒绝",
+                new_manifest.short
+            ));
+        }
+        Err(e) => return err_msg(e),
+    }
+    let canonical = format!("https://github.com/{owner}/{repo}");
+    match install_theme_package(&state, &bytes, Some(&canonical)) {
+        Ok(theme) => {
+            let version = theme
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&latest)
+                .to_string();
+            ok(json!({ "updated": true, "version": version, "theme": theme }))
+        }
+        Err(e) => err_msg(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ThemePreviewQuery {
+    pub short: Option<String>,
+}
+
+/// Theme thumbnail for the admin manager (jwt middleware already
+/// restricts /api/v1/status-theme/* to admins).
+pub async fn status_theme_preview(
+    State(state): State<AppState>,
+    Query(q): Query<ThemePreviewQuery>,
+) -> impl IntoResponse {
+    let short = q.short.unwrap_or_default();
+    if !is_valid_theme_short(&short) || short == "default" {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let dir = state.cfg.status_themes_dir.join(&short);
+    let Some(manifest) = read_installed_manifest(&dir) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let Some(file) = theme_preview_file(&dir, &manifest) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    // Canonical containment, same as static serving: a preview path from
+    // the manifest must not escape the theme directory.
+    let (Ok(canon_dir), Ok(canon_file)) = (
+        std::fs::canonicalize(&dir),
+        std::fs::canonicalize(&file),
+    ) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    match tokio::fs::read(&canon_file).await {
+        Ok(bytes) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                guess_mime(&canon_file).parse().unwrap(),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, max-age=300"),
+            );
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
 }
 
 pub async fn status_theme_config_get(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1062,6 +1754,7 @@ pub async fn status_theme_config_get(State(state): State<AppState>, Json(req): J
         .ok()
         .and_then(|c| get_config_value(&c, &format!("status_theme_cfg_{short}")))
         .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &Value| v.is_object())
         .unwrap_or_else(|| json!({}));
     ok(json!({ "theme": short, "values": values }))
 }
@@ -1074,19 +1767,44 @@ pub async fn status_theme_config_save(State(state): State<AppState>, Json(req): 
     if !is_valid_theme_short(&short) {
         return err_msg("主题标识格式无效");
     }
-    let values = req.get("values").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+    if short != "default"
+        && read_installed_manifest(&state.cfg.status_themes_dir.join(&short)).is_none()
+    {
+        return err_msg("主题未安装");
+    }
+    let Some(values) = req.get("values").filter(|v| v.is_object()) else {
+        return err_msg("主题设置必须是 JSON 对象");
+    };
+    let values = values.to_string();
+    if values.len() > 64 * 1024 {
+        return err_msg("主题设置过大");
+    }
     if let Ok(conn) = state.db.get() {
         let _ = set_config_value(&conn, &format!("status_theme_cfg_{short}"), &values);
     }
     ok_empty()
 }
 
-pub async fn status_theme_stub() -> ApiResult {
-    err_msg("当前仅内置默认状态页主题")
+#[derive(Debug, Deserialize)]
+pub struct StatusServeQuery {
+    pub preview: Option<String>,
 }
 
-pub async fn serve_status_root(State(state): State<AppState>) -> impl IntoResponse {
-    serve_status_asset(&state, "index.html").await
+pub async fn serve_status_root(
+    State(state): State<AppState>,
+    Query(q): Query<StatusServeQuery>,
+) -> impl IntoResponse {
+    if let Some(short) = q.preview.filter(|s| !s.trim().is_empty()) {
+        // /status/?preview=<short> is the shareable spelling; the actual
+        // preview lives under a path prefix so relative assets resolve
+        // inside the previewed theme, and it requires an admin session.
+        return axum::response::Redirect::temporary(&format!(
+            "/status-preview/{}/",
+            short.trim()
+        ))
+        .into_response();
+    }
+    serve_status_asset(&state, &active_theme_dir(&state), "index.html").await
 }
 
 pub async fn serve_status_path(
@@ -1095,15 +1813,92 @@ pub async fn serve_status_path(
 ) -> impl IntoResponse {
     let clean = path.trim_start_matches('/');
     let rel = if clean.is_empty() { "index.html" } else { clean };
-    serve_status_asset(&state, rel).await
+    serve_status_asset(&state, &active_theme_dir(&state), rel).await
 }
 
-async fn serve_status_asset(state: &AppState, rel_path: &str) -> impl IntoResponse {
-    let base_dir: PathBuf = state.cfg.builtin_status_theme_dir.clone();
+fn request_is_admin(state: &AppState, headers: &HeaderMap) -> bool {
+    let header_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().strip_prefix("Bearer ").unwrap_or(s.trim()).to_string())
+        .unwrap_or_default();
+    let token = if header_token.is_empty() {
+        crate::middleware::extract_cookie_token(headers).unwrap_or_default()
+    } else {
+        header_token
+    };
+    if token.is_empty() {
+        return false;
+    }
+    let Some(claims) = flyx_common::crypto::validate_token(&token, &state.jwt_secret) else {
+        return false;
+    };
+    claims.role_id == 0
+        && claims
+            .sub
+            .parse::<i64>()
+            .ok()
+            .is_some_and(|uid| crate::middleware::check_user_auth_state(state, uid, &claims).is_some())
+}
+
+/// Admin-only full-page preview of an installed (or builtin) theme at
+/// /status-preview/<short>/..., regardless of the current selection.
+pub async fn serve_status_preview_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(short): Path<String>,
+) -> impl IntoResponse {
+    serve_status_preview(&state, &headers, &short, "index.html").await
+}
+
+pub async fn serve_status_preview_path(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((short, path)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let clean = path.trim_start_matches('/');
+    let rel = if clean.is_empty() { "index.html" } else { clean };
+    serve_status_preview(&state, &headers, &short, rel).await
+}
+
+async fn serve_status_preview(
+    state: &AppState,
+    headers: &HeaderMap,
+    short: &str,
+    rel: &str,
+) -> axum::response::Response {
+    if !request_is_admin(state, headers) {
+        return (StatusCode::UNAUTHORIZED, "需要管理员登录").into_response();
+    }
+    if !is_valid_theme_short(short) {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let dir = if short == "default" {
+        state.cfg.builtin_status_theme_dir.clone()
+    } else {
+        let dir = state.cfg.status_themes_dir.join(short);
+        if read_installed_manifest(&dir).is_none() {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
+        dir
+    };
+    serve_status_asset(state, &dir, rel).await
+}
+
+async fn serve_status_asset(
+    _state: &AppState,
+    base_dir: &std::path::Path,
+    rel_path: &str,
+) -> axum::response::Response {
     if rel_path.contains("..") || rel_path.contains('\\') || rel_path.contains('\0') {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
-    let Ok(canon_base) = tokio::fs::canonicalize(&base_dir).await else {
+    // theme.json is metadata for the panel; the page gets its config via
+    // /api/v1/public/status/theme-config instead.
+    if rel_path == "theme.json" {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let Ok(canon_base) = tokio::fs::canonicalize(base_dir).await else {
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -1128,7 +1923,7 @@ async fn serve_status_asset(state: &AppState, rel_path: &str) -> impl IntoRespon
     match tokio::fs::read(&target).await {
         Ok(bytes) => {
             let mime = guess_mime(&target);
-            let mut headers = axum::http::HeaderMap::new();
+            let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
             if let Some(cc) = asset_cache_control(&canon_base, &target) {
                 headers.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static(cc));
@@ -1387,5 +2182,83 @@ mod tests {
         // Aggregate (node=0) still excludes invisible and hidden nodes.
         let all = load_ping_history(&conn, 0, &hidden, 0, 60_000);
         assert_eq!(all[0]["samples"][0]["ms"], json!(15.0));
+    }
+
+    #[test]
+    fn theme_entry_path_validation() {
+        assert_eq!(validate_theme_entry_path("index.html").unwrap(), Some("index.html".into()));
+        assert_eq!(validate_theme_entry_path("assets/app.js").unwrap(), Some("assets/app.js".into()));
+        assert_eq!(validate_theme_entry_path("./assets//app.css").unwrap(), Some("assets/app.css".into()));
+        assert_eq!(validate_theme_entry_path("assets/").unwrap(), None);
+        for bad in ["../evil.js", "a/../../evil.js", "/etc/passwd", "a\\b.js", ".hidden.js", "x/.env", "run.sh", "noext", "C:/x.js"] {
+            assert!(validate_theme_entry_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn theme_manifest_validation() {
+        let ok = parse_theme_manifest(br#"{"name":"T","short":"my-theme","version":"1.0","flyxApi":1,"config":[]}"#).unwrap();
+        assert_eq!(ok.short, "my-theme");
+        assert!(parse_theme_manifest(br#"{"name":"T","short":"default"}"#).is_err());
+        assert!(parse_theme_manifest(br#"{"name":"T","short":"../x"}"#).is_err());
+        assert!(parse_theme_manifest(br#"{"short":"x"}"#).is_err());
+        assert!(parse_theme_manifest(br#"{"name":"T","short":"x","flyxApi":99}"#).is_err());
+        assert!(parse_theme_manifest(br#"{"name":"T","short":"x","config":{}}"#).is_err());
+        assert!(parse_theme_manifest(b"not json").is_err());
+    }
+
+    #[test]
+    fn theme_package_tar_gz_and_zip() {
+        use std::io::Write as _;
+        let manifest = br#"{"name":"T","short":"demo","version":"1.2.3"}"#;
+        // tar.gz with a wrapping folder
+        let mut tar_bytes = Vec::new();
+        {
+            let enc = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            for (path, data) in [("demo/theme.json", &manifest[..]), ("demo/index.html", b"<html/>" as &[u8])] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                builder.append_data(&mut hdr, path, data).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let files = read_theme_package(&tar_bytes).unwrap();
+        assert_eq!(validate_theme_files(&files).unwrap().short, "demo");
+        // zip at root
+        let mut zip_bytes = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("theme.json", opts).unwrap();
+            w.write_all(manifest).unwrap();
+            w.start_file("index.html", opts).unwrap();
+            w.write_all(b"<html/>").unwrap();
+            w.finish().unwrap();
+        }
+        let files = read_theme_package(&zip_bytes).unwrap();
+        assert_eq!(validate_theme_files(&files).unwrap().version, "1.2.3");
+        // traversal entry rejected
+        let mut evil = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut evil));
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("../evil.js", opts).unwrap();
+            w.write_all(b"x").unwrap();
+            w.finish().unwrap();
+        }
+        assert!(read_theme_package(&evil).is_err());
+        assert!(read_theme_package(b"plain text").is_err());
+    }
+
+    #[test]
+    fn github_repo_parse() {
+        assert_eq!(parse_github_repo("https://github.com/a/b"), Some(("a".into(), "b".into())));
+        assert_eq!(parse_github_repo("https://github.com/a/b.git"), Some(("a".into(), "b".into())));
+        assert_eq!(parse_github_repo("https://github.com/a/b/releases"), Some(("a".into(), "b".into())));
+        assert_eq!(parse_github_repo("https://evil.com/a/b"), None);
+        assert_eq!(parse_github_repo("https://github.com/a"), None);
+        assert_eq!(parse_github_repo("https://github.com/../b"), None);
     }
 }

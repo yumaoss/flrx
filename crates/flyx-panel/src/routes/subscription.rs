@@ -3,10 +3,51 @@ use crate::kernel::render::{
     global_client_credential, reconcile_subscription_access, sync_all_kernels,
 };
 use crate::kernel::subscription::{
-    apply_template, builder_to_content, collect_subscription_nodes, detect_client_format,
-    parse_id_list, qure_icon, render_subscription_body, summarize_template,
-    template_catalog_json, template_service_groups,
+    apply_template, apply_template_pipeline, builder_to_content, chain_role, collect_subscription_nodes,
+    collect_subscription_nodes_ex, detect_client_format, node_meta_i64, node_meta_str,
+    node_order_key, parse_id_list, qure_icon, region_display, render_subscription_body,
+    render_subscription_body_pipeline, summarize_template, template_catalog_json,
+    template_service_groups, SubInfo, TEMPLATE_CATEGORIES,
 };
+
+fn preview_items(nodes: &[crate::kernel::share::ShareNode]) -> Vec<Value> {
+    nodes.iter().map(|n| {
+        let original = node_meta_str(n, "_original");
+        let mut item = json!({
+            "id": n.id,
+            "name": n.name,
+            "original": if original.is_empty() { n.name.clone() } else { original.to_string() },
+            "region": region_display(&n.region, &n.name),
+            "protocol": n.protocol,
+            "line": if node_meta_str(n, "_line") == "relay" { "relay" } else { "direct" },
+            "orderKey": node_order_key(n),
+            "sourceId": node_meta_i64(n, "_sourceId"),
+            "own": node_meta_i64(n, "_sourceId") == 0,
+        });
+        let role = chain_role(n);
+        if !role.is_empty() { item["chain"] = json!(role); }
+        item
+    }).collect()
+}
+
+fn available_regions(conn: &rusqlite::Connection) -> Vec<String> {
+    let nodes = collect_subscription_nodes(conn, "", true, "", "", "{}");
+    let mut seen = HashSet::new();
+    let mut regions: Vec<String> = Vec::new();
+    for n in &nodes {
+        let display = region_display(&n.region, &n.name);
+        if seen.insert(display.clone()) { regions.push(display); }
+    }
+    regions.sort();
+    regions
+}
+
+fn rule_group_list() -> Vec<Value> {
+    TEMPLATE_CATEGORIES.iter()
+        .filter(|c| c.key != "noncn")
+        .map(|c| json!({"key": c.key, "name": c.name}))
+        .collect()
+}
 use crate::routes::helpers::{
     bool_field, encode_tags_field, err_code, err_msg, extract_client_ip, fetch_http_bytes,
     i64_field, i64_vec_field, ok, ok_empty, parse_tags_vec, str_field, traffic_range_since_sec,
@@ -150,8 +191,8 @@ pub async fn subscription_list(State(state): State<AppState>) -> ApiResult {
 
     ok(json!({
         "items": list,
-        "regions": [],
-        "ruleGroups": [],
+        "regions": available_regions(&conn),
+        "ruleGroups": rule_group_list(),
     }))
 }
 
@@ -488,27 +529,17 @@ pub async fn subscription_preview(State(state): State<AppState>, Json(req): Json
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let nodes = collect_subscription_nodes(
+    let opts = req.get("options").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+    let collected = collect_subscription_nodes_ex(
         &conn,
         &join_id_vec(req.get("groupIds")),
         bool_field(&req, &["sourceAll"], false),
         &join_id_vec(req.get("inboundIds")),
         &join_id_vec(req.get("sourceIds")),
-        &req.get("options").map(|v| v.to_string()).unwrap_or_else(|| "{}".into()),
+        &opts,
     );
-    let list: Vec<Value> = nodes
-        .iter()
-        .map(|n| {
-            json!({
-                "id": n.id,
-                "name": n.name,
-                "original": n.name,
-                "region": n.region,
-                "protocol": n.protocol,
-                "line": "direct",
-            })
-        })
-        .collect();
+    let nodes = &collected.nodes;
+    let list = preview_items(nodes);
     let total = list.len();
     let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
     let mut templates = serde_json::Map::new();
@@ -534,7 +565,35 @@ pub async fn subscription_preview(State(state): State<AppState>, Json(req): Json
             templates.insert(slot.clone(), entry);
         }
     }
-    ok(json!({ "items": list, "total": total, "dropped": 0, "templates": templates }))
+    // Inactive relays of picked inbounds (forward paused/deleted).
+    let picked_ibs: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
+    let mut inactive_relays: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT r.inbound_id, COALESCE(NULLIF(r.name, ''), f.name, ''), f.status
+         FROM node_inbound_relay r JOIN forward f ON f.id = r.forward_id
+         WHERE f.status != 1",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i32>(2)?))
+        }) {
+            for (ib, name, _status) in rows.flatten() {
+                if picked_ibs.contains(&ib) {
+                    inactive_relays.push(json!({"name": name, "reason": "中转转发已暂停或删除"}));
+                }
+            }
+        }
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    if nodes.iter().any(|n| chain_role(n) == "landing") && nodes.iter().any(|n| chain_role(n) == "relay") {
+        warnings.push("链式代理在 Loon / Quantumult X / Stash / Base64 中无法表达，这些格式将下发普通节点".into());
+    }
+    ok(json!({
+        "items": list, "total": total, "dropped": collected.dropped,
+        "scriptError": collected.script_error,
+        "inactiveRelays": inactive_relays,
+        "warnings": warnings,
+        "templates": templates,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -572,19 +631,19 @@ pub async fn open_subscription(
     let Ok(mut conn) = state.db.get() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
     };
-    type OpenSubRow = (i64, String, String, i32, String, String, String, String, i64, i32, i64, i64, i64, i32, i64);
+    type OpenSubRow = (i64, String, String, i32, String, String, String, String, i64, i32, i64, i64, i64, i32, i64, String);
     let row: Option<OpenSubRow> = conn
         .query_row(
-            "SELECT id, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, upload_bytes, download_bytes, traffic_limit, max_pull_ips, ip_suspended_until
+            "SELECT id, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, upload_bytes, download_bytes, traffic_limit, max_pull_ips, ip_suspended_until, name
              FROM subscription WHERE token = ?1",
             params![clean_token],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?)),
         )
         .optional()
         .ok()
         .flatten();
 
-    let Some((sub_id, sub_uuid, sub_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until)) = row else {
+    let Some((sub_id, sub_uuid, sub_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until, sub_name)) = row else {
         let global_tok = crate::db::get_config_value(&conn, "global_sub_token").unwrap_or_default();
         if !global_tok.trim().is_empty()
             && flyx_common::crypto::constant_time_eq(
@@ -624,13 +683,27 @@ pub async fn open_subscription(
     }
 
     let now = Utc::now().timestamp_millis();
-    if enabled == 0
-        || (exp_time > 0 && exp_time <= now)
-        || (limit > 0 && up.saturating_add(down) >= limit)
-        || (ip_suspended_until > now)
-    {
-        return (StatusCode::FORBIDDEN, "subscription disabled or expired").into_response();
+    if ip_suspended_until > now {
+        return (StatusCode::FORBIDDEN, "subscription suspended").into_response();
     }
+    // Disabled/expired/exhausted: one placeholder info node explaining
+    // why (frontend copy), regardless of the infoNodes switch.
+    let reason = if enabled == 0 {
+        "订阅已停用"
+    } else if exp_time > 0 && exp_time <= now {
+        "订阅已到期"
+    } else if limit > 0 && up.saturating_add(down) >= limit {
+        "流量已用尽"
+    } else {
+        ""
+    };
+    let info = SubInfo {
+        name: sub_name.clone(),
+        expire_ms: exp_time,
+        used_bytes: up.saturating_add(down),
+        limit_bytes: limit,
+        reason: reason.to_string(),
+    };
 
     let explicit = if !q.format.is_empty() { &q.format } else { &q.target };
     let fmt = detect_client_format(ua, explicit);
@@ -684,7 +757,7 @@ pub async fn open_subscription(
     let username = format!("sub-{sub_id}");
     let (body, content_type) = render_with_template(
         &conn, &opts, ua, explicit, fmt, &nodes,
-        Some(&sub_uuid), Some(&sub_password), Some(&username),
+        Some(&sub_uuid), Some(&sub_password), Some(&username), Some(&info),
     );
 
     let mut resp_headers = HeaderMap::new();
@@ -761,7 +834,7 @@ pub async fn node_group_list(State(state): State<AppState>) -> ApiResult {
         .ok()
         .map(|it| it.flatten().collect())
         .unwrap_or_default();
-    ok(json!({ "items": items, "regions": [] }))
+    ok(json!({ "items": items, "regions": available_regions(&conn) }))
 }
 
 pub async fn node_group_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -817,7 +890,7 @@ pub async fn node_group_preview(State(state): State<AppState>, Json(req): Json<V
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let nodes = collect_subscription_nodes(
+    let collected = collect_subscription_nodes_ex(
         &conn,
         "",
         bool_field(&req, &["sourceAll"], false),
@@ -825,21 +898,12 @@ pub async fn node_group_preview(State(state): State<AppState>, Json(req): Json<V
         &join_id_vec(req.get("sourceIds")),
         &req.get("options").map(|v| v.to_string()).unwrap_or_else(|| "{}".into()),
     );
-    let items: Vec<Value> = nodes
-        .iter()
-        .map(|n| {
-            json!({
-                "id": n.id,
-                "name": n.name,
-                "original": n.name,
-                "region": n.region,
-                "protocol": n.protocol,
-                "line": "direct",
-            })
-        })
-        .collect();
+    let items = preview_items(&collected.nodes);
     let total = items.len();
-    ok(json!({ "items": items, "total": total, "dropped": 0, "scriptError": "" }))
+    ok(json!({
+        "items": items, "total": total, "dropped": collected.dropped,
+        "scriptError": collected.script_error,
+    }))
 }
 
 pub async fn remote_source_list(State(state): State<AppState>) -> ApiResult {
@@ -1135,6 +1199,7 @@ fn render_with_template(
     uuid: Option<&str>,
     pwd: Option<&str>,
     username: Option<&str>,
+    info: Option<&SubInfo>,
 ) -> (String, &'static str) {
     let slot = {
         let e = explicit.trim().to_ascii_lowercase();
@@ -1156,7 +1221,7 @@ fn render_with_template(
             if let Some((tkind, content, builder_raw)) = row {
                 if tkind == kind {
                     let content = effective_template_content(&kind, &content, &builder_raw);
-                    if let Ok(body) = apply_template(kind, &content, nodes, uuid, pwd, username) {
+                    if let Ok(body) = apply_template_pipeline(kind, &content, nodes, uuid, pwd, username, opts, info) {
                         let ct = match kind {
                             "clash" => "text/yaml; charset=utf-8",
                             "singbox" => "application/json; charset=utf-8",
@@ -1168,7 +1233,7 @@ fn render_with_template(
             }
         }
     }
-    render_subscription_body(nodes, fmt, uuid, pwd, username)
+    render_subscription_body_pipeline(nodes, fmt, uuid, pwd, username, opts, info)
 }
 
 pub async fn template_catalog() -> ApiResult {

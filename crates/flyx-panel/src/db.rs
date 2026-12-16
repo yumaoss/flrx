@@ -324,6 +324,21 @@ CREATE TABLE IF NOT EXISTS vite_config (
     time INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS gist_backup_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    token_enc TEXT NOT NULL DEFAULT '',
+    password_enc TEXT NOT NULL DEFAULT '',
+    gist_id TEXT NOT NULL DEFAULT '',
+    gist_url TEXT NOT NULL DEFAULT '',
+    interval_hours INTEGER NOT NULL DEFAULT 0,
+    secret_version INTEGER NOT NULL DEFAULT 0,
+    last_at INTEGER NOT NULL DEFAULT 0,
+    last_upload INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_content_hash TEXT NOT NULL DEFAULT '',
+    updated_time INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS announcement (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     content TEXT NOT NULL,
@@ -679,6 +694,24 @@ CREATE TABLE IF NOT EXISTS tunnel_metric (
     connections INTEGER NOT NULL DEFAULT 0,
     errors INTEGER NOT NULL DEFAULT 0,
     avg_latency_ms REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS user_github (
+    user_id INTEGER PRIMARY KEY,
+    github_id INTEGER NOT NULL UNIQUE,
+    login TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_passkey (
+    credential_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    public_key BLOB NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    transports TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (

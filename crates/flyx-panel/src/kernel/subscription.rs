@@ -48,6 +48,12 @@ pub fn detect_client_format(user_agent: &str, explicit_format: &str) -> &'static
     }
 }
 
+pub struct CollectedNodes {
+    pub nodes: Vec<ShareNode>,
+    pub dropped: usize,
+    pub script_error: String,
+}
+
 pub fn collect_subscription_nodes(
     conn: &Connection,
     group_ids_csv: &str,
@@ -56,7 +62,20 @@ pub fn collect_subscription_nodes(
     source_ids_csv: &str,
     options_json: &str,
 ) -> Vec<ShareNode> {
+    collect_subscription_nodes_ex(conn, group_ids_csv, source_all, inbound_ids_csv, source_ids_csv, options_json).nodes
+}
+
+pub fn collect_subscription_nodes_ex(
+    conn: &Connection,
+    group_ids_csv: &str,
+    source_all: bool,
+    inbound_ids_csv: &str,
+    source_ids_csv: &str,
+    options_json: &str,
+) -> CollectedNodes {
     let mut all_nodes = Vec::new();
+    let mut raw_total = 0usize;
+    let mut script_error = String::new();
     let group_ids: Vec<i64> = parse_id_list(group_ids_csv);
 
     if !group_ids.is_empty() {
@@ -74,21 +93,30 @@ pub fn collect_subscription_nodes(
                 },
             ) {
                 let mut gnodes = fetch_nodes_by_selector(conn, g_all, &g_ibs, &g_srcs);
-                apply_node_options(&mut gnodes, &g_opts);
+                raw_total += gnodes.len();
+                if let Err(e) = apply_node_options(&mut gnodes, &g_opts) {
+                    if script_error.is_empty() { script_error = e; }
+                }
                 all_nodes.extend(gnodes);
             }
         }
     } else {
         all_nodes = fetch_nodes_by_selector(conn, source_all, inbound_ids_csv, source_ids_csv);
+        raw_total = all_nodes.len();
     }
 
-    apply_node_options(&mut all_nodes, options_json);
-    all_nodes
+    if let Err(e) = apply_node_options(&mut all_nodes, options_json) {
+        if script_error.is_empty() { script_error = e; }
+    }
+    assign_chain_roles(&mut all_nodes, options_json);
+    let dropped = raw_total.saturating_sub(all_nodes.len());
+    CollectedNodes { nodes: all_nodes, dropped, script_error }
 }
 
 /// One relay entry for an inbound: the forward's entry host/port that
 /// clients connect to instead of the inbound's own address.
 struct RelayEntry {
+    id: i64,
     name: String,
     host: String,
     port: i64,
@@ -102,7 +130,7 @@ struct RelayEntry {
 fn load_relay_entries(conn: &Connection) -> HashMap<i64, Vec<RelayEntry>> {
     let mut map: HashMap<i64, Vec<RelayEntry>> = HashMap::new();
     let Ok(mut stmt) = conn.prepare(
-        "SELECT r.inbound_id, r.name, r.share_host, COALESCE(f.name, ''),
+        "SELECT r.id, r.inbound_id, r.name, r.share_host, COALESCE(f.name, ''),
                 COALESCE(fp.port, 0), COALESCE(n.server_ip, ''),
                 COALESCE(n.server_ip_v4, ''), COALESCE(n.region, '')
          FROM node_inbound_relay r
@@ -116,16 +144,17 @@ fn load_relay_entries(conn: &Connection) -> HashMap<i64, Vec<RelayEntry>> {
     if let Ok(rows) = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
+            r.get::<_, i64>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, String>(5)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
             r.get::<_, String>(6)?,
             r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
         ))
     }) {
-        for (inbound_id, name, share_host, fwd_name, port, server_ip, server_ip_v4, region) in
+        for (relay_id, inbound_id, name, share_host, fwd_name, port, server_ip, server_ip_v4, region) in
             rows.flatten()
         {
             let host = [share_host, server_ip_v4, server_ip]
@@ -142,6 +171,7 @@ fn load_relay_entries(conn: &Connection) -> HashMap<i64, Vec<RelayEntry>> {
                 fwd_name.trim().to_string()
             };
             map.entry(inbound_id).or_default().push(RelayEntry {
+                id: relay_id,
                 name,
                 host,
                 port,
@@ -150,6 +180,26 @@ fn load_relay_entries(conn: &Connection) -> HashMap<i64, Vec<RelayEntry>> {
         }
     }
     map
+}
+
+fn set_node_meta(node: &mut ShareNode, original: &str, source_id: i64, line: &str, relay_id: i64) {
+    if !node.extra.is_object() { node.extra = json!({}); }
+    if let Some(obj) = node.extra.as_object_mut() {
+        obj.entry("_original").or_insert_with(|| json!(original));
+        obj.insert("_sourceId".into(), json!(source_id));
+        obj.insert("_own".into(), json!(source_id == 0));
+        obj.insert("_line".into(), json!(line));
+        obj.insert("_relayId".into(), json!(relay_id));
+    }
+}
+pub fn node_meta_str<'a>(node: &'a ShareNode, key: &str) -> &'a str {
+    node.extra.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+pub fn node_meta_i64(node: &ShareNode, key: &str) -> i64 {
+    node.extra.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
+}
+pub fn node_order_key(node: &ShareNode) -> String {
+    format!("{}|{}|{}|{}|{}|{}", node.id, node_meta_i64(node, "_relayId"), node_meta_str(node, "_line"), node.server, node.port, node_meta_str(node, "_original"))
 }
 
 fn fetch_nodes_by_selector(
@@ -231,16 +281,18 @@ fn fetch_nodes_by_selector(
                         .to_string()
                 };
                 if !eff_server.is_empty() && port > 0 && port <= 65535 {
-                    out.push(ShareNode {
+                    let mut direct = ShareNode {
                         server: eff_server,
                         port: port as u16,
                         ..base.clone()
-                    });
+                    };
+                    set_node_meta(&mut direct, &name, src_id, "direct", 0);
+                    out.push(direct);
                 }
             }
             if let Some(entries) = relays.get(&id) {
                 for entry in entries {
-                    out.push(ShareNode {
+                    let mut relay_node = ShareNode {
                         name: if entry.name.is_empty() {
                             name.clone()
                         } else {
@@ -254,7 +306,9 @@ fn fetch_nodes_by_selector(
                             entry.region.clone()
                         },
                         ..base.clone()
-                    });
+                    };
+                    set_node_meta(&mut relay_node, &name, src_id, "relay", entry.id);
+                    out.push(relay_node);
                 }
             }
         }
@@ -266,10 +320,267 @@ fn compile_bounded_regex(pat: &str) -> Option<Regex> {
     RegexBuilder::new(pat).size_limit(256 * 1024).build().ok()
 }
 
-fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
-    let Ok(opts) = serde_json::from_str::<Value>(options_json) else {
+// ---------- subscription pipeline (node processing) ----------
+
+/// (code, flag, display, name keywords) for region recognition.
+const REGION_TABLE: &[(&str, &str, &str, &[&str])] = &[
+    ("HK", "🇭🇰", "香港", &["香港", "hong kong", "hongkong"]),
+    ("TW", "🇹🇼", "台湾", &["台湾", "台灣", "taiwan", "taipei", "台北"]),
+    ("JP", "🇯🇵", "日本", &["日本", "japan", "tokyo", "osaka", "东京", "大阪"]),
+    ("SG", "🇸🇬", "新加坡", &["新加坡", "singapore", "狮城"]),
+    ("US", "🇺🇸", "美国", &["美国", "united states", "usa", "america", "los angeles", "san jose", "seattle", "dallas", "chicago", "new york", "洛杉矶", "圣何塞", "西雅图"]),
+    ("KR", "🇰🇷", "韩国", &["韩国", "korea", "seoul", "首尔"]),
+    ("GB", "🇬🇧", "英国", &["英国", "united kingdom", "london", "伦敦"]),
+    ("DE", "🇩🇪", "德国", &["德国", "germany", "frankfurt", "法兰克福"]),
+    ("FR", "🇫🇷", "法国", &["法国", "france", "paris", "巴黎"]),
+    ("NL", "🇳🇱", "荷兰", &["荷兰", "netherlands", "amsterdam", "阿姆斯特丹"]),
+    ("CA", "🇨🇦", "加拿大", &["加拿大", "canada", "toronto", "vancouver"]),
+    ("AU", "🇦🇺", "澳大利亚", &["澳大利亚", "澳洲", "australia", "sydney", "悉尼"]),
+    ("IN", "🇮🇳", "印度", &["印度", "india", "mumbai", "孟买"]),
+    ("TH", "🇹🇭", "泰国", &["泰国", "thailand", "bangkok", "曼谷"]),
+    ("VN", "🇻🇳", "越南", &["越南", "vietnam"]),
+    ("MY", "🇲🇾", "马来西亚", &["马来西亚", "malaysia", "kuala lumpur"]),
+    ("ID", "🇮🇩", "印度尼西亚", &["印度尼西亚", "印尼", "indonesia", "jakarta"]),
+    ("PH", "🇵🇭", "菲律宾", &["菲律宾", "philippines", "manila"]),
+    ("TR", "🇹🇷", "土耳其", &["土耳其", "turkey", "istanbul"]),
+    ("RU", "🇷🇺", "俄罗斯", &["俄罗斯", "russia", "moscow", "莫斯科"]),
+    ("BR", "🇧🇷", "巴西", &["巴西", "brazil"]),
+    ("AR", "🇦🇷", "阿根廷", &["阿根廷", "argentina"]),
+    ("MX", "🇲🇽", "墨西哥", &["墨西哥", "mexico"]),
+    ("ES", "🇪🇸", "西班牙", &["西班牙", "spain", "madrid"]),
+    ("IT", "🇮🇹", "意大利", &["意大利", "italy", "milan"]),
+    ("SE", "🇸🇪", "瑞典", &["瑞典", "sweden", "stockholm"]),
+    ("CH", "🇨🇭", "瑞士", &["瑞士", "switzerland", "zurich"]),
+    ("PL", "🇵🇱", "波兰", &["波兰", "poland", "warsaw"]),
+    ("UA", "🇺🇦", "乌克兰", &["乌克兰", "ukraine"]),
+    ("AE", "🇦🇪", "阿联酋", &["阿联酋", "迪拜", "dubai", "uae"]),
+    ("ZA", "🇿🇦", "南非", &["南非", "south africa"]),
+    ("NZ", "🇳🇿", "新西兰", &["新西兰", "new zealand"]),
+    ("CN", "🇨🇳", "中国", &["中国", "china", "上海", "北京", "广州", "深圳"]),
+    ("MO", "🇲🇴", "澳门", &["澳门", "macau", "macao"]),
+];
+
+pub fn region_info(region: &str, name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let r = region.trim();
+    // Strip a leading flag emoji / separators, then match code or name.
+    let stripped: String = r.chars().skip_while(|c| !c.is_alphanumeric()).collect();
+    let upper = stripped.trim().to_ascii_uppercase();
+    for (code, flag, display, kws) in REGION_TABLE {
+        if upper == *code || stripped.trim() == *display {
+            return Some((code, flag, display));
+        }
+        if kws.iter().any(|k| stripped.to_ascii_lowercase().contains(&k.to_ascii_lowercase())) {
+            return Some((code, flag, display));
+        }
+    }
+    // Fall back to recognizing the region from the node name.
+    let lower = name.to_ascii_lowercase();
+    for (code, flag, display, kws) in REGION_TABLE {
+        if kws.iter().any(|k| lower.contains(&k.to_ascii_lowercase())) {
+            return Some((code, flag, display));
+        }
+        // Standalone code token in the name, e.g. "HK-01".
+        if name.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t.eq_ignore_ascii_case(code)) {
+            return Some((code, flag, display));
+        }
+    }
+    None
+}
+
+pub fn region_display(region: &str, name: &str) -> String {
+    match region_info(region, name) {
+        Some((_, flag, display)) => format!("{flag} {display}"),
+        None => {
+            let r = region.trim();
+            if r.is_empty() { "其他".into() } else { r.to_string() }
+        }
+    }
+}
+
+/// Name matcher used by include/exclude and chain keywords: `/regex/`
+/// is a regex, otherwise `a|b` keywords (substring, case-insensitive).
+fn name_matcher(pattern: &str) -> Option<Box<dyn Fn(&str) -> bool>> {
+    let p = pattern.trim();
+    if p.is_empty() { return None; }
+    if p.len() > 2 && p.starts_with('/') && p.ends_with('/') {
+        let re = compile_bounded_regex(&p[1..p.len() - 1])?;
+        return Some(Box::new(move |s: &str| re.is_match(s)));
+    }
+    // A pattern that is a valid regex with metachars keeps regex
+    // semantics (legacy include/exclude), plain keywords match literally.
+    if p.chars().any(|c| "\\^$.[]()*+?{}".contains(c)) {
+        if let Some(re) = compile_bounded_regex(p) {
+            return Some(Box::new(move |s: &str| re.is_match(s)));
+        }
+    }
+    let keywords: Vec<String> = p.split('|').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect();
+    if keywords.is_empty() { return None; }
+    Some(Box::new(move |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        keywords.iter().any(|k| lower.contains(k))
+    }))
+}
+
+fn opts_str_list(opts: &Value, key: &str) -> Vec<String> {
+    opts.get(key).and_then(|v| v.as_array()).map(|a| {
+        a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+    }).unwrap_or_default()
+}
+fn opts_i64_list(opts: &Value, key: &str) -> Vec<i64> {
+    opts.get(key).and_then(|v| v.as_array()).map(|a| {
+        a.iter().filter_map(|v| v.as_i64()).collect()
+    }).unwrap_or_default()
+}
+fn opts_bool(opts: &Value, key: &str) -> bool {
+    opts.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Declarative subset of the frontend `operator(nodes)` script: we do
+/// not execute user JavaScript. Supported patterns (the documented
+/// example shape): `.filter((n) => !/re/.test(n.name))`,
+/// `.filter((n) => /re/.test(n.name))`, `.map` with
+/// `n.name = n.name.replace("a", "b")` / `.replace(/re/g, "b")`,
+/// `.sort((a, b) => a.region.localeCompare(b.region))` and the name
+/// variant. Anything else is an error and nodes pass through unscripted.
+fn apply_declarative_script(nodes: &mut Vec<ShareNode>, script: &str) -> Result<(), String> {
+    let s = script;
+    let mut work = nodes.clone();
+    let mut applied = false;
+    // filter
+    for cap in Regex::new(r"\.filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*(!?)\s*/((?:[^/\\]|\\.)+)/[a-z]*\.test\(\s*\w+\.name\s*\)\s*\)")
+        .unwrap().captures_iter(s) {
+        let neg = &cap[1] == "!";
+        let re = compile_bounded_regex(&cap[2]).ok_or("脚本筛选正则无效")?;
+        work.retain(|n| re.is_match(&n.name) != neg);
+        applied = true;
+    }
+    // map replace literal
+    for cap in Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*"([^"]*)"\s*,\s*"([^"]*)"\s*\)"#)
+        .unwrap().captures_iter(s) {
+        let (from, to) = (cap[1].to_string(), cap[2].to_string());
+        if !from.is_empty() {
+            for n in work.iter_mut() { n.name = n.name.replace(&from, &to); }
+        }
+        applied = true;
+    }
+    for cap in Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*/((?:[^/\\]|\\.)+)/[a-z]*\s*,\s*"([^"]*)"\s*\)"#)
+        .unwrap().captures_iter(s) {
+        let re = compile_bounded_regex(&cap[1]).ok_or("脚本改名正则无效")?;
+        let to = cap[2].to_string();
+        for n in work.iter_mut() { n.name = re.replace_all(&n.name, to.as_str()).to_string(); }
+        applied = true;
+    }
+    // sort
+    if s.contains(".sort(") {
+        if s.contains("a.region.localeCompare(b.region)") {
+            work.sort_by(|a, b| region_display(&a.region, &a.name).cmp(&region_display(&b.region, &b.name)));
+            applied = true;
+        } else if s.contains("a.name.localeCompare(b.name)") {
+            work.sort_by(|a, b| a.name.cmp(&b.name));
+            applied = true;
+        } else if s.contains("b.name.localeCompare(a.name)") {
+            work.sort_by(|a, b| b.name.cmp(&a.name));
+            applied = true;
+        }
+    }
+    if !applied {
+        return Err("脚本不受支持：仅支持声明式 filter/map 改名/sort（不执行 JavaScript）".into());
+    }
+    *nodes = work;
+    Ok(())
+}
+
+/// Assign chain roles from subscription options (landing/relay), using
+/// original names, source selection and legacy keywords. Sets
+/// `_chainRole` metadata; drops unused source nodes when configured.
+fn assign_chain_roles(nodes: &mut Vec<ShareNode>, options_json: &str) {
+    let Ok(opts) = serde_json::from_str::<Value>(options_json) else { return };
+    let landing_names: HashSet<String> = opts_str_list(&opts, "chainLandingNames").into_iter().collect();
+    let relay_names: HashSet<String> = opts_str_list(&opts, "chainRelayNames").into_iter().collect();
+    let none_names: HashSet<String> = opts_str_list(&opts, "chainNoneNames").into_iter().collect();
+    let landing_srcs: HashSet<i64> = opts_i64_list(&opts, "chainLandingSources").into_iter().collect();
+    let relay_srcs: HashSet<i64> = opts_i64_list(&opts, "chainRelaySources").into_iter().collect();
+    let landing_own = opts_bool(&opts, "chainLandingOwn");
+    let legacy_landing = opts.get("chainLanding").and_then(|v| v.as_str()).unwrap_or("");
+    let legacy_relay = opts.get("chainRelay").and_then(|v| v.as_str()).unwrap_or("");
+    let picked = !landing_names.is_empty() || !relay_names.is_empty()
+        || !landing_srcs.is_empty() || !relay_srcs.is_empty() || landing_own;
+    if !picked && (legacy_landing.is_empty() || legacy_relay.is_empty()) {
         return;
+    }
+    let filters = opts.get("chainSourceFilters").cloned().unwrap_or(json!({}));
+    let landing_match = name_matcher(legacy_landing);
+    let relay_match = name_matcher(legacy_relay);
+    for n in nodes.iter_mut() {
+        let original = {
+            let o = node_meta_str(n, "_original");
+            if o.is_empty() { n.name.clone() } else { o.to_string() }
+        };
+        let source_id = node_meta_i64(n, "_sourceId");
+        let role = if landing_names.contains(&original) {
+            "landing"
+        } else if relay_names.contains(&original) {
+            "relay"
+        } else if none_names.contains(&original) {
+            ""
+        } else if source_id > 0 && (landing_srcs.contains(&source_id) || relay_srcs.contains(&source_id)) {
+            let filter = filters.get(source_id.to_string()).and_then(|v| v.as_str()).unwrap_or("");
+            let matched = name_matcher(filter).map(|m| m(&original)).unwrap_or(true);
+            if !matched { "" }
+            else if landing_srcs.contains(&source_id) { "landing" } else { "relay" }
+        } else if source_id == 0 && landing_own {
+            "landing"
+        } else if !picked {
+            if landing_match.as_ref().map(|m| m(&original)).unwrap_or(false) { "landing" }
+            else if relay_match.as_ref().map(|m| m(&original)).unwrap_or(false) { "relay" }
+            else { "" }
+        } else { "" };
+        if !n.extra.is_object() { n.extra = json!({}); }
+        if let Some(obj) = n.extra.as_object_mut() {
+            obj.insert("_chainRole".into(), json!(role));
+        }
+    }
+    if opts_bool(&opts, "chainDropUnused") {
+        let chain_srcs: HashSet<i64> = landing_srcs.union(&relay_srcs).copied().collect();
+        nodes.retain(|n| {
+            let sid = node_meta_i64(n, "_sourceId");
+            !(sid > 0 && chain_srcs.contains(&sid) && node_meta_str(n, "_chainRole").is_empty())
+        });
+    }
+}
+
+pub fn chain_role(node: &ShareNode) -> &str {
+    node_meta_str(node, "_chainRole")
+}
+
+fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<(), String> {
+    let Ok(opts) = serde_json::from_str::<Value>(options_json) else {
+        return Ok(());
     };
+    // Explicit direct/relay selection (node groups).
+    if opts_bool(&opts, "explicitLines") {
+        let direct_ids: HashSet<i64> = opts_i64_list(&opts, "directIds").into_iter().collect();
+        let relay_ids: HashSet<i64> = opts_i64_list(&opts, "relayIds").into_iter().collect();
+        nodes.retain(|n| {
+            if node_meta_str(n, "_line") == "relay" {
+                relay_ids.contains(&node_meta_i64(n, "_relayId"))
+            } else {
+                direct_ids.contains(&n.id)
+            }
+        });
+    }
+    // Lines strategy.
+    match opts.get("lines").and_then(|v| v.as_str()).unwrap_or("") {
+        "direct" => nodes.retain(|n| node_meta_str(n, "_line") != "relay"),
+        "relay" => nodes.retain(|n| node_meta_str(n, "_line") == "relay"),
+        "prefer_relay" => {
+            let with_relay: HashSet<i64> = nodes.iter()
+                .filter(|n| node_meta_str(n, "_line") == "relay")
+                .map(|n| n.id).collect();
+            nodes.retain(|n| node_meta_str(n, "_line") == "relay" || !with_relay.contains(&n.id));
+        }
+        _ => {}
+    }
     if let Some(regions) = opts.get("regions").and_then(|v| v.as_array()) {
         let wanted: HashSet<String> = regions
             .iter()
@@ -278,7 +589,13 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
             .filter(|s| !s.is_empty())
             .collect();
         if !wanted.is_empty() {
-            nodes.retain(|n| wanted.contains(&n.region.trim().to_ascii_lowercase()));
+            nodes.retain(|n| {
+                wanted.contains(&n.region.trim().to_ascii_lowercase())
+                    || wanted.contains(&region_display(&n.region, &n.name).to_ascii_lowercase())
+                    || region_info(&n.region, &n.name)
+                        .map(|(code, _, display)| wanted.contains(&code.to_ascii_lowercase()) || wanted.contains(display))
+                        .unwrap_or(false)
+            });
         }
     }
     if let Some(protos) = opts.get("protocols").and_then(|v| v.as_array()) {
@@ -293,24 +610,13 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
         }
     }
     if let Some(inc) = opts.get("include").and_then(|v| v.as_str()) {
-        if !inc.trim().is_empty() {
-            if let Some(re) = compile_bounded_regex(inc) {
-                nodes.retain(|n| re.is_match(&n.name));
-            }
+        if let Some(m) = name_matcher(inc) {
+            nodes.retain(|n| m(&n.name));
         }
     }
     if let Some(exc) = opts.get("exclude").and_then(|v| v.as_str()) {
-        if !exc.trim().is_empty() {
-            if let Some(re) = compile_bounded_regex(exc) {
-                nodes.retain(|n| !re.is_match(&n.name));
-            }
-        }
-    }
-    if let Some(prefix) = opts.get("prefix").and_then(|v| v.as_str()) {
-        if !prefix.is_empty() {
-            for n in nodes.iter_mut() {
-                n.name = format!("{prefix}{}", n.name);
-            }
+        if let Some(m) = name_matcher(exc) {
+            nodes.retain(|n| !m(&n.name));
         }
     }
     if let Some(renames) = opts.get("rename").and_then(|v| v.as_array()) {
@@ -348,6 +654,22 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
             }
         }
     }
+    if opts_bool(&opts, "addFlag") {
+        for n in nodes.iter_mut() {
+            if let Some((_, flag, _)) = region_info(&n.region, &n.name) {
+                if !n.name.starts_with(flag) {
+                    n.name = format!("{flag} {}", n.name);
+                }
+            }
+        }
+    }
+    if let Some(prefix) = opts.get("prefix").and_then(|v| v.as_str()) {
+        if !prefix.is_empty() {
+            for n in nodes.iter_mut() {
+                n.name = format!("{prefix}{}", n.name);
+            }
+        }
+    }
     let dedupe = opts
         .get("dedupe")
         .or_else(|| opts.get("dedup"))
@@ -364,6 +686,17 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
             _ => {}
         }
     }
+    let order = opts_str_list(&opts, "nodeOrder");
+    if !order.is_empty() {
+        let rank: HashMap<String, usize> = order.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
+        nodes.sort_by_key(|n| rank.get(&node_order_key(n)).copied().unwrap_or(usize::MAX));
+    }
+    if let Some(script) = opts.get("script").and_then(|v| v.as_str()) {
+        if !script.trim().is_empty() {
+            apply_declarative_script(nodes, script)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn render_subscription_body(
@@ -373,45 +706,214 @@ pub fn render_subscription_body(
     pwd_override: Option<&str>,
     username_override: Option<&str>,
 ) -> (String, &'static str) {
+    render_with_ctx(nodes, format, uuid_override, pwd_override, username_override, &PipelineCtx::default())
+}
+
+// ---------- pipeline rendering (groups / rules / chain / info) ----------
+
+#[derive(Clone, Default)]
+pub struct SubInfo {
+    pub name: String,
+    pub expire_ms: i64,
+    pub used_bytes: i64,
+    pub limit_bytes: i64,
+    /// Non-empty when the subscription is disabled/expired/exhausted:
+    /// only a placeholder node with this reason is emitted.
+    pub reason: String,
+}
+
+#[derive(Clone, Default)]
+struct PipelineCtx {
+    region_groups: bool,
+    rules: bool,
+    rule_groups: Vec<String>,
+    chain_hide_relays: bool,
+    chain_relay_auto: bool,
+    info_names: Vec<String>,
+}
+
+fn fmt_bytes(b: i64) -> String {
+    let b = b.max(0) as f64;
+    if b >= 1_099_511_627_776.0 { format!("{:.2} TB", b / 1_099_511_627_776.0) }
+    else if b >= 1_073_741_824.0 { format!("{:.2} GB", b / 1_073_741_824.0) }
+    else if b >= 1_048_576.0 { format!("{:.1} MB", b / 1_048_576.0) }
+    else { format!("{:.0} KB", b / 1024.0) }
+}
+
+fn fmt_date_ms(ms: i64) -> String {
+    // UTC+8 civil date from epoch ms (Howard Hinnant algorithm).
+    let days = (ms + 8 * 3600 * 1000).div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn pipeline_ctx(options_json: &str, info: Option<&SubInfo>) -> PipelineCtx {
+    let opts: Value = serde_json::from_str(options_json).unwrap_or(json!({}));
+    let mut ctx = PipelineCtx {
+        region_groups: opts_bool(&opts, "regionGroups"),
+        rules: opts_bool(&opts, "rules"),
+        rule_groups: opts_str_list(&opts, "ruleGroups"),
+        chain_hide_relays: opts_bool(&opts, "chainHideRelays"),
+        chain_relay_auto: opts_bool(&opts, "chainRelayAuto"),
+        info_names: Vec::new(),
+    };
+    if let Some(info) = info {
+        if !info.reason.is_empty() {
+            ctx.info_names.push(info.reason.clone());
+        } else if opts_bool(&opts, "infoNodes") {
+            let traffic = if info.limit_bytes > 0 {
+                format!("剩余流量：{} / {}", fmt_bytes(info.limit_bytes - info.used_bytes), fmt_bytes(info.limit_bytes))
+            } else {
+                format!("已用流量：{}", fmt_bytes(info.used_bytes))
+            };
+            let expiry = if info.expire_ms > 0 {
+                format!("到期：{}", fmt_date_ms(info.expire_ms))
+            } else {
+                "到期：永不过期".to_string()
+            };
+            ctx.info_names = vec![traffic, expiry];
+        }
+    }
+    ctx
+}
+
+fn chain_active(nodes: &[ShareNode]) -> bool {
+    nodes.iter().any(|n| chain_role(n) == "landing")
+        && nodes.iter().any(|n| chain_role(n) == "relay")
+}
+
+/// Region groups: display name -> node names (unique-name aligned).
+fn region_group_map(nodes: &[ShareNode], names: &[String], ctx: &PipelineCtx) -> Vec<(String, Vec<String>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for (n, name) in nodes.iter().zip(names.iter()) {
+        if ctx.chain_hide_relays && chain_role(n) == "relay" { continue; }
+        let display = region_display(&n.region, &n.name);
+        if !map.contains_key(&display) { order.push(display.clone()); }
+        map.entry(display).or_default().push(name.clone());
+    }
+    order.into_iter().map(|k| {
+        let v = map.remove(&k).unwrap_or_default();
+        (k, v)
+    }).collect()
+}
+
+fn visible_names(nodes: &[ShareNode], names: &[String], ctx: &PipelineCtx) -> Vec<String> {
+    nodes.iter().zip(names.iter())
+        .filter(|(n, _)| !(ctx.chain_hide_relays && chain_role(n) == "relay"))
+        .map(|(_, name)| name.clone()).collect()
+}
+
+fn role_names(nodes: &[ShareNode], names: &[String], role: &str) -> Vec<String> {
+    nodes.iter().zip(names.iter())
+        .filter(|(n, _)| chain_role(n) == role)
+        .map(|(_, name)| name.clone()).collect()
+}
+
+/// Selected rule categories expanded (service-group dest names).
+fn pipeline_rules(ctx: &PipelineCtx) -> Vec<ExpandedRule> {
+    if !ctx.rules { return Vec::new(); }
+    let builder = json!({
+        "serviceGroups": true,
+        "final": MAIN_GROUP,
+        "rules": ctx.rule_groups.iter().map(|k| json!({"type": "category", "value": k})).collect::<Vec<_>>(),
+    });
+    expand_builder_rules(&builder)
+}
+
+fn pipeline_service_groups(ctx: &PipelineCtx, region_groups: &[(String, Vec<String>)]) -> Vec<Value> {
+    if !ctx.rules { return Vec::new(); }
+    let builder = json!({
+        "serviceGroups": true,
+        "final": MAIN_GROUP,
+        "rules": ctx.rule_groups.iter().map(|k| json!({"type": "category", "value": k})).collect::<Vec<_>>(),
+    });
+    let mut groups = template_service_groups(&builder);
+    // AI defaults to the US region group when present (frontend copy).
+    let us = region_groups.iter().find(|(name, _)| name.contains("美国")).map(|(n, _)| n.clone());
+    if let Some(us) = us {
+        for g in groups.iter_mut() {
+            if g["key"] == "ai" {
+                if let Some(members) = g["members"].as_array_mut() {
+                    members.retain(|m| m.as_str() != Some(us.as_str()));
+                    members.insert(0, json!(us));
+                }
+            }
+        }
+    }
+    groups
+}
+
+pub fn render_subscription_body_pipeline(
+    nodes: &[ShareNode],
+    format: &str,
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    options_json: &str,
+    info: Option<&SubInfo>,
+) -> (String, &'static str) {
+    let ctx = pipeline_ctx(options_json, info);
+    // Disabled/expired: only the placeholder info node.
+    if info.map(|i| !i.reason.is_empty()).unwrap_or(false) {
+        return render_with_ctx(&[], format, uuid_override, pwd_override, username_override, &ctx);
+    }
+    render_with_ctx(nodes, format, uuid_override, pwd_override, username_override, &ctx)
+}
+
+fn render_with_ctx(
+    nodes: &[ShareNode],
+    format: &str,
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    ctx: &PipelineCtx,
+) -> (String, &'static str) {
     match format {
-        // Stash consumes Clash/mihomo YAML natively.
-        "clash" | "stash" => (
-            render_clash_yaml(nodes, uuid_override, pwd_override, username_override),
-            "text/yaml; charset=utf-8",
-        ),
-        "singbox" => (
-            render_singbox_json(nodes, uuid_override, pwd_override, username_override),
-            "application/json; charset=utf-8",
-        ),
-        "surge" => (
-            render_surge(nodes, uuid_override, pwd_override, username_override),
-            "text/plain; charset=utf-8",
-        ),
-        "loon" => (
-            render_loon(nodes, uuid_override, pwd_override, username_override),
-            "text/plain; charset=utf-8",
-        ),
-        "qx" => (
-            render_qx(nodes, uuid_override, pwd_override, username_override),
-            "text/plain; charset=utf-8",
-        ),
-        // Shadowrocket: one share link per line, unencoded.
+        "clash" => (render_clash_yaml_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/yaml; charset=utf-8"),
+        // Stash: nodes only (frontend copy), no builtin rules/chain.
+        "stash" => {
+            let mut plain = ctx.clone();
+            plain.rules = false; plain.region_groups = false;
+            (render_clash_yaml_ctx(nodes, uuid_override, pwd_override, username_override, &plain), "text/yaml; charset=utf-8")
+        }
+        "singbox" => (render_singbox_json_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "application/json; charset=utf-8"),
+        "surge" => (render_surge_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/plain; charset=utf-8"),
+        "loon" => (render_loon_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/plain; charset=utf-8"),
+        "qx" => (render_qx_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/plain; charset=utf-8"),
+        "shadowrocket" if ctx.rules || ctx.region_groups || chain_active(nodes) => {
+            // Shadowrocket takes a full Clash-style profile for rules.
+            (render_clash_yaml_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/yaml; charset=utf-8")
+        }
         "shadowrocket" => {
-            let lines: Vec<String> = nodes
-                .iter()
-                .map(|n| build_share_uri(n, uuid_override, pwd_override, username_override))
-                .collect();
+            let mut lines: Vec<String> = ctx.info_names.iter().map(|n| info_share_uri(n)).collect();
+            lines.extend(nodes.iter().map(|n| build_share_uri(n, uuid_override, pwd_override, username_override)));
             (lines.join("\n"), "text/plain; charset=utf-8")
         }
         _ => {
-            let lines: Vec<String> = nodes
-                .iter()
-                .map(|n| build_share_uri(n, uuid_override, pwd_override, username_override))
-                .collect();
-            let encoded = general_purpose::STANDARD.encode(lines.join("\n"));
-            (encoded, "text/plain; charset=utf-8")
+            let mut lines: Vec<String> = ctx.info_names.iter().map(|n| info_share_uri(n)).collect();
+            lines.extend(nodes.iter().map(|n| build_share_uri(n, uuid_override, pwd_override, username_override)));
+            (general_purpose::STANDARD.encode(lines.join("\n")), "text/plain; charset=utf-8")
         }
     }
+}
+
+fn info_share_uri(name: &str) -> String {
+    // Placeholder that cannot connect (frontend copy says so).
+    let encoded: String = name.bytes().map(|b| {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() }
+        else { format!("%{b:02X}") }
+    }).collect();
+    format!("ss://YWVzLTI1Ni1nY206aW5mbw@127.0.0.1:1#{encoded}")
 }
 
 fn resolve_clash_sni(node: &ShareNode) -> &str {
@@ -484,15 +986,18 @@ fn ordered_yaml(value: &Value) -> serde_yaml::Value {
     }
 }
 
-fn render_clash_yaml(
+fn render_clash_yaml_ctx(
     nodes: &[ShareNode],
     uuid_override: Option<&str>,
     pwd_override: Option<&str>,
     username_override: Option<&str>,
+    ctx: &PipelineCtx,
 ) -> String {
     let mut proxies = Vec::new();
     let mut names = Vec::new();
-    let mut used_names = HashSet::new();
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    let mut used_names: HashSet<String> = ctx.info_names.iter().cloned().collect();
+    let chain = chain_active(nodes);
     for n in nodes {
         let uuid = uuid_override
             .filter(|s| !s.is_empty())
@@ -869,31 +1374,88 @@ fn render_clash_yaml(
             // mihomo reject the whole config / preview snippet.
             _ => continue,
         }
+        if chain && chain_role(n) == "landing" {
+            p.insert("dialer-proxy".into(), json!("中转节点"));
+        }
         names.push(unique_name);
+        emitted_nodes.push(n.clone());
         proxies.push(Value::Object(p));
     }
+    // Info placeholder proxies first, never in any group.
+    let mut all_proxies: Vec<Value> = ctx.info_names.iter().map(|name| json!({
+        "name": name, "type": "ss", "server": "127.0.0.1", "port": 1,
+        "cipher": "aes-256-gcm", "password": "info", "udp": true,
+    })).collect();
+    all_proxies.extend(proxies);
 
-    let mut group_names = names.clone();
-    if group_names.is_empty() {
-        group_names.push("DIRECT".into());
+    let regions = region_group_map(&emitted_nodes, &names, ctx);
+    let visible = visible_names(&emitted_nodes, &names, ctx);
+    let mut groups: Vec<Value> = Vec::new();
+    let mut rule_strs: Vec<Value> = Vec::new();
+    if ctx.rules || ctx.region_groups || chain {
+        let mut main_members: Vec<Value> = Vec::new();
+        if chain {
+            main_members.push(json!("落地节点"));
+        }
+        main_members.push(json!("自动选择"));
+        for (region, _) in &regions {
+            if ctx.rules || ctx.region_groups { main_members.push(json!(region)); }
+        }
+        main_members.extend(visible.iter().map(|n| json!(n)));
+        main_members.push(json!("DIRECT"));
+        groups.push(json!({"name": MAIN_GROUP, "type": "select", "proxies": main_members}));
+        let auto_members = if visible.is_empty() { vec!["DIRECT".to_string()] } else { visible.clone() };
+        groups.push(json!({"name": "自动选择", "type": "url-test",
+            "url": "https://www.gstatic.com/generate_204", "interval": 300, "proxies": auto_members}));
+        if chain {
+            let landing = role_names(&emitted_nodes, &names, "landing");
+            groups.push(json!({"name": "落地节点", "type": "select",
+                "proxies": if landing.is_empty() { vec!["DIRECT".to_string()] } else { landing }}));
+            let relay = role_names(&emitted_nodes, &names, "relay");
+            let mut relay_group = json!({"name": "中转节点",
+                "type": if ctx.chain_relay_auto { "url-test" } else { "select" },
+                "proxies": if relay.is_empty() { vec!["DIRECT".to_string()] } else { relay }});
+            if ctx.chain_relay_auto {
+                relay_group["url"] = json!("https://www.gstatic.com/generate_204");
+                relay_group["interval"] = json!(300);
+            }
+            groups.push(relay_group);
+        }
+        if ctx.rules || ctx.region_groups {
+            for (region, members) in &regions {
+                groups.push(json!({"name": region, "type": "url-test",
+                    "url": "https://www.gstatic.com/generate_204", "interval": 300,
+                    "proxies": members}));
+            }
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            groups.push(json!({"name": sg["name"], "type": "select", "proxies": sg["members"]}));
+        }
+        for r in pipeline_rules(ctx) {
+            rule_strs.push(json!(if r.kind == "GEOIP" && r.value == "LAN" {
+                format!("GEOIP,LAN,{},no-resolve", r.target)
+            } else {
+                format!("{},{},{}", r.kind, r.value, r.target)
+            }));
+        }
+        if !ctx.rules {
+            rule_strs.push(json!("GEOIP,CN,DIRECT"));
+        }
+        rule_strs.push(json!(format!("MATCH,{}", if ctx.rules { FINAL_GROUP } else { MAIN_GROUP })));
+    } else {
+        let mut group_names = names.clone();
+        if group_names.is_empty() { group_names.push("DIRECT".into()); }
+        groups.push(json!({"name": "Proxy", "type": "select", "proxies": group_names}));
+        rule_strs = vec![json!("GEOIP,CN,DIRECT"), json!("MATCH,Proxy")];
     }
     let doc = json!({
         "mixed-port": 7890,
         "allow-lan": false,
         "mode": "rule",
         "log-level": "info",
-        "proxies": proxies,
-        "proxy-groups": [
-            {
-                "name": "Proxy",
-                "type": "select",
-                "proxies": group_names
-            }
-        ],
-        "rules": [
-            "GEOIP,CN,DIRECT",
-            "MATCH,Proxy"
-        ]
+        "proxies": all_proxies,
+        "proxy-groups": groups,
+        "rules": rule_strs,
     });
     serde_yaml::to_string(&ordered_yaml(&doc)).unwrap_or_default()
 }
@@ -906,11 +1468,12 @@ pub fn render_mihomo_proxy_yaml(
     pwd_override: Option<&str>,
     username_override: Option<&str>,
 ) -> String {
-    let full = render_clash_yaml(
+    let full = render_clash_yaml_ctx(
         std::slice::from_ref(node),
         uuid_override,
         pwd_override,
         username_override,
+        &PipelineCtx::default(),
     );
     let doc: serde_yaml::Value =
         serde_yaml::from_str(&full).unwrap_or(serde_yaml::Value::Null);
@@ -1043,15 +1606,18 @@ fn singbox_transport(n: &ShareNode) -> Option<Value> {
     }
 }
 
-fn render_singbox_json(
+fn render_singbox_json_ctx(
     nodes: &[ShareNode],
     uuid_override: Option<&str>,
     pwd_override: Option<&str>,
     username_override: Option<&str>,
+    ctx: &PipelineCtx,
 ) -> String {
     let names = unique_names(nodes);
     let mut outbounds = Vec::new();
     let mut tags = Vec::new();
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    let chain = chain_active(nodes);
     for (n, name) in nodes.iter().zip(names.iter()) {
         let uuid = uuid_override
             .filter(|s| !s.is_empty())
@@ -1264,20 +1830,91 @@ fn render_singbox_json(
             // invalid type that breaks the whole profile.
             _ => continue,
         }
+        if chain && chain_role(n) == "landing" && !o.contains_key("detour") {
+            o.insert("detour".into(), json!("中转节点"));
+        }
         tags.push(name.clone());
+        emitted_nodes.push(n.clone());
         outbounds.push(Value::Object(o));
     }
-    let mut all_outbounds = vec![json!({
-        "type": "selector",
-        "tag": "Proxy",
-        "outbounds": if tags.is_empty() { vec!["direct".to_string()] } else { tags },
-    })];
+    let regions = region_group_map(&emitted_nodes, &tags, ctx);
+    let visible = visible_names(&emitted_nodes, &tags, ctx);
+    let mut all_outbounds: Vec<Value> = Vec::new();
+    let mut route_rules: Vec<Value> = Vec::new();
+    let mut final_dest = "Proxy".to_string();
+    if ctx.rules || ctx.region_groups || chain {
+        let mut main_members: Vec<Value> = Vec::new();
+        if chain { main_members.push(json!("落地节点")); }
+        main_members.push(json!("自动选择"));
+        if ctx.rules || ctx.region_groups {
+            for (region, _) in &regions { main_members.push(json!(region)); }
+        }
+        main_members.extend(visible.iter().map(|n| json!(n)));
+        main_members.push(json!("direct"));
+        all_outbounds.push(json!({"type": "selector", "tag": MAIN_GROUP, "outbounds": main_members}));
+        all_outbounds.push(json!({"type": "urltest", "tag": "自动选择",
+            "url": "https://www.gstatic.com/generate_204", "interval": "5m",
+            "outbounds": if visible.is_empty() { vec!["direct".to_string()] } else { visible.clone() }}));
+        if chain {
+            let landing = role_names(&emitted_nodes, &tags, "landing");
+            all_outbounds.push(json!({"type": "selector", "tag": "落地节点",
+                "outbounds": if landing.is_empty() { vec!["direct".to_string()] } else { landing }}));
+            let relay = role_names(&emitted_nodes, &tags, "relay");
+            let mut relay_group = json!({"type": if ctx.chain_relay_auto { "urltest" } else { "selector" },
+                "tag": "中转节点",
+                "outbounds": if relay.is_empty() { vec!["direct".to_string()] } else { relay }});
+            if ctx.chain_relay_auto {
+                relay_group["url"] = json!("https://www.gstatic.com/generate_204");
+                relay_group["interval"] = json!("5m");
+            }
+            all_outbounds.push(relay_group);
+        }
+        if ctx.rules || ctx.region_groups {
+            for (region, members) in &regions {
+                all_outbounds.push(json!({"type": "urltest", "tag": region,
+                    "url": "https://www.gstatic.com/generate_204", "interval": "5m",
+                    "outbounds": members}));
+            }
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            let members: Vec<Value> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                .map(|m| json!(singbox_target(m.as_str().unwrap_or("")))).collect();
+            all_outbounds.push(json!({"type": "selector", "tag": sg["name"], "outbounds": members}));
+        }
+        route_rules.push(json!({"action": "sniff"}));
+        route_rules.push(json!({"ip_is_private": true, "outbound": "direct"}));
+        for r in pipeline_rules(ctx) {
+            let dest = singbox_target(&r.target);
+            let rule = match r.kind {
+                "DOMAIN" => json!({"domain": [r.value], "outbound": dest}),
+                "DOMAIN-SUFFIX" => json!({"domain_suffix": [r.value], "outbound": dest}),
+                "DOMAIN-KEYWORD" => json!({"domain_keyword": [r.value], "outbound": dest}),
+                "IP-CIDR" | "IP-CIDR6" => json!({"ip_cidr": [r.value], "outbound": dest}),
+                "GEOIP" if r.value == "LAN" => json!({"ip_is_private": true, "outbound": dest}),
+                "GEOIP" => json!({"geoip": [r.value.to_ascii_lowercase()], "outbound": dest}),
+                _ => continue,
+            };
+            route_rules.push(rule);
+        }
+        final_dest = if ctx.rules { FINAL_GROUP.into() } else { MAIN_GROUP.into() };
+    } else {
+        all_outbounds.push(json!({
+            "type": "selector",
+            "tag": "Proxy",
+            "outbounds": if tags.is_empty() { vec!["direct".to_string()] } else { tags.clone() },
+        }));
+    }
+    for name in &ctx.info_names {
+        all_outbounds.push(json!({"type": "socks", "tag": name, "server": "127.0.0.1", "server_port": 1, "version": "5"}));
+    }
     all_outbounds.extend(outbounds);
     all_outbounds.push(json!({ "type": "direct", "tag": "direct" }));
-    serde_json::to_string_pretty(&json!({
-        "outbounds": all_outbounds
-    }))
-    .unwrap_or_default()
+    all_outbounds.push(json!({ "type": "block", "tag": "block" }));
+    let mut doc = json!({ "outbounds": all_outbounds });
+    if ctx.rules || ctx.region_groups || chain {
+        doc["route"] = json!({"rules": route_rules, "final": final_dest, "auto_detect_interface": true});
+    }
+    serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
 fn sanitize_surge_token(s: &str) -> String {
@@ -1366,15 +2003,21 @@ fn push_kv(parts: &mut Vec<String>, k: &str, v: &str) {
     }
 }
 
-fn render_surge(
+fn render_surge_ctx(
     nodes: &[ShareNode],
     uuid_override: Option<&str>,
     pwd_override: Option<&str>,
     username_override: Option<&str>,
+    ctx: &PipelineCtx,
 ) -> String {
     let names = unique_names(nodes);
     let mut lines = vec!["[Proxy]".to_string()];
+    for info in &ctx.info_names {
+        lines.push(format!("{} = ss, 127.0.0.1, 1, encrypt-method=aes-256-gcm, password=info", sanitize_surge_token(info)));
+    }
     let mut emitted = Vec::new();
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    let chain = chain_active(nodes);
     for (n, name) in nodes.iter().zip(names.iter()) {
         let Some(f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
@@ -1523,35 +2166,90 @@ fn render_surge(
             }
             _ => continue,
         };
+        if chain && chain_role(n) == "landing" {
+            parts.push("underlying-proxy=中转节点".into());
+        }
         if parts.is_empty() {
             lines.push(head);
         } else {
             lines.push(format!("{head}, {}", parts.join(", ")));
         }
         emitted.push(f.name);
+        emitted_nodes.push(n.clone());
     }
     lines.push(String::new());
     lines.push("[Proxy Group]".into());
-    lines.push(format!(
-        "Proxy = select, {}",
-        if emitted.is_empty() {
-            "DIRECT".to_string()
-        } else {
-            emitted.join(", ")
+    if ctx.rules || ctx.region_groups || chain {
+        let regions = region_group_map(&emitted_nodes, &emitted, ctx);
+        let visible = visible_names(&emitted_nodes, &emitted, ctx);
+        let mut main_members: Vec<String> = Vec::new();
+        if chain { main_members.push("落地节点".into()); }
+        main_members.push("自动选择".into());
+        if ctx.rules || ctx.region_groups {
+            for (region, _) in &regions { main_members.push(region.clone()); }
         }
-    ));
+        main_members.extend(visible.iter().cloned());
+        main_members.push("DIRECT".into());
+        lines.push(format!("{MAIN_GROUP} = select, {}", main_members.join(", ")));
+        lines.push(format!("自动选择 = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300",
+            if visible.is_empty() { "DIRECT".into() } else { visible.join(", ") }));
+        if chain {
+            let landing = role_names(&emitted_nodes, &emitted, "landing");
+            lines.push(format!("落地节点 = select, {}", if landing.is_empty() { "DIRECT".into() } else { landing.join(", ") }));
+            let relay = role_names(&emitted_nodes, &emitted, "relay");
+            if ctx.chain_relay_auto {
+                lines.push(format!("中转节点 = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300",
+                    if relay.is_empty() { "DIRECT".into() } else { relay.join(", ") }));
+            } else {
+                lines.push(format!("中转节点 = select, {}", if relay.is_empty() { "DIRECT".into() } else { relay.join(", ") }));
+            }
+        }
+        if ctx.rules || ctx.region_groups {
+            for (region, members) in &regions {
+                lines.push(format!("{region} = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300", members.join(", ")));
+            }
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            let members: Vec<String> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                .filter_map(|m| m.as_str().map(|x| x.to_string())).collect();
+            lines.push(format!("{} = select, {}", sg["name"].as_str().unwrap_or(""), members.join(", ")));
+        }
+        lines.push(String::new());
+        lines.push("[Rule]".into());
+        for r in pipeline_rules(ctx) {
+            lines.push(format!("{},{},{}", r.kind, r.value, r.target));
+        }
+        if !ctx.rules {
+            lines.push("GEOIP,CN,DIRECT".into());
+        }
+        lines.push(format!("FINAL,{}", if ctx.rules { FINAL_GROUP } else { MAIN_GROUP }));
+    } else {
+        lines.push(format!(
+            "Proxy = select, {}",
+            if emitted.is_empty() { "DIRECT".to_string() } else { emitted.join(", ") }
+        ));
+    }
     lines.join("\n")
 }
 
 /// Loon node list: `Name = protocol, server, port, ..., key=value`.
-fn render_loon(
+fn render_loon_ctx(
     nodes: &[ShareNode],
     uuid_override: Option<&str>,
     pwd_override: Option<&str>,
     username_override: Option<&str>,
+    ctx: &PipelineCtx,
 ) -> String {
     let names = unique_names(nodes);
     let mut lines = Vec::new();
+    let mut emitted: Vec<String> = Vec::new();
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    if ctx.rules || ctx.region_groups {
+        lines.push("[Proxy]".into());
+    }
+    for info in &ctx.info_names {
+        lines.push(format!("{} = Shadowsocks, 127.0.0.1, 1, aes-256-gcm, \"info\"", sanitize_surge_token(info)));
+    }
     for (n, name) in nodes.iter().zip(names.iter()) {
         let Some(f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
@@ -1754,20 +2452,62 @@ fn render_loon(
         } else {
             lines.push(format!("{head}, {}", parts.join(", ")));
         }
+        emitted.push(f.name.clone());
+        emitted_nodes.push(n.clone());
+    }
+    if ctx.rules || ctx.region_groups {
+        // Loon cannot express client-side chain dialer; nodes stay plain.
+        let regions = region_group_map(&emitted_nodes, &emitted, ctx);
+        let visible = visible_names(&emitted_nodes, &emitted, ctx);
+        lines.push(String::new());
+        lines.push("[Proxy Group]".into());
+        let mut main_members = vec!["自动选择".to_string()];
+        for (region, _) in &regions { main_members.push(region.clone()); }
+        main_members.extend(visible.iter().cloned());
+        main_members.push("DIRECT".into());
+        lines.push(format!("{MAIN_GROUP} = select, {}", main_members.join(",")));
+        lines.push(format!("自动选择 = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300",
+            if visible.is_empty() { "DIRECT".into() } else { visible.join(",") }));
+        for (region, members) in &regions {
+            lines.push(format!("{region} = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300", members.join(",")));
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            let members: Vec<String> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                .filter_map(|m| m.as_str().map(|x| x.to_string())).collect();
+            lines.push(format!("{} = select, {}", sg["name"].as_str().unwrap_or(""), members.join(",")));
+        }
+        lines.push(String::new());
+        lines.push("[Rule]".into());
+        for r in pipeline_rules(ctx) {
+            lines.push(format!("{},{},{}", r.kind, r.value, r.target));
+        }
+        if !ctx.rules {
+            lines.push("GEOIP,CN,DIRECT".into());
+        }
+        lines.push(format!("FINAL,{}", if ctx.rules { FINAL_GROUP } else { MAIN_GROUP }));
     }
     lines.join("\n")
 }
 
 /// Quantumult X server list:
 /// `protocol=server:port, key=value, ..., tag=Name`.
-fn render_qx(
+fn render_qx_ctx(
     nodes: &[ShareNode],
     uuid_override: Option<&str>,
     pwd_override: Option<&str>,
     username_override: Option<&str>,
+    ctx: &PipelineCtx,
 ) -> String {
     let names = unique_names(nodes);
     let mut lines = Vec::new();
+    let mut emitted: Vec<String> = Vec::new();
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    if ctx.rules || ctx.region_groups {
+        lines.push("[server_local]".into());
+    }
+    for info in &ctx.info_names {
+        lines.push(format!("shadowsocks=127.0.0.1:1, method=aes-256-gcm, password=info, tag={}", sanitize_surge_token(info)));
+    }
     for (n, name) in nodes.iter().zip(names.iter()) {
         let Some(f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
@@ -1941,6 +2681,49 @@ fn render_qx(
         };
         parts.push(format!("tag={}", f.name));
         lines.push(format!("{head}, {}", parts.join(", ")));
+        emitted.push(f.name.clone());
+        emitted_nodes.push(n.clone());
+    }
+    if ctx.rules || ctx.region_groups {
+        // QX cannot express client-side chain dialer; nodes stay plain.
+        let regions = region_group_map(&emitted_nodes, &emitted, ctx);
+        let visible = visible_names(&emitted_nodes, &emitted, ctx);
+        lines.push(String::new());
+        lines.push("[policy]".into());
+        let mut main_members = vec!["自动选择".to_string()];
+        for (region, _) in &regions { main_members.push(region.clone()); }
+        main_members.extend(visible.iter().cloned());
+        main_members.push("direct".into());
+        lines.push(format!("static={MAIN_GROUP}, {}", main_members.join(", ")));
+        lines.push(format!("url-latency-benchmark=自动选择, {}, check-interval=300, tolerance=50",
+            if visible.is_empty() { "direct".into() } else { visible.join(", ") }));
+        for (region, members) in &regions {
+            lines.push(format!("url-latency-benchmark={region}, {}, check-interval=300, tolerance=50", members.join(", ")));
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            let members: Vec<String> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                .filter_map(|m| m.as_str().map(|x| match x { "DIRECT" => "direct".to_string(), "REJECT" => "reject".to_string(), other => other.to_string() })).collect();
+            lines.push(format!("static={}, {}", sg["name"].as_str().unwrap_or(""), members.join(", ")));
+        }
+        lines.push(String::new());
+        lines.push("[filter_local]".into());
+        for r in pipeline_rules(ctx) {
+            let target = match r.target.as_str() { "DIRECT" => "direct", "REJECT" => "reject", other => other };
+            let kind = match r.kind {
+                "DOMAIN" => "host",
+                "DOMAIN-SUFFIX" => "host-suffix",
+                "DOMAIN-KEYWORD" => "host-keyword",
+                "IP-CIDR" => "ip-cidr",
+                "IP-CIDR6" => "ip6-cidr",
+                "GEOIP" => "geoip",
+                _ => continue,
+            };
+            lines.push(format!("{kind}, {}, {target}", r.value.to_ascii_lowercase()));
+        }
+        if !ctx.rules {
+            lines.push("geoip, cn, direct".into());
+        }
+        lines.push(format!("final, {}", if ctx.rules { FINAL_GROUP } else { MAIN_GROUP }));
     }
     lines.join("\n")
 }
@@ -1989,7 +2772,7 @@ mod tests {
             "sort": "name"
         })
         .to_string();
-        apply_node_options(&mut nodes, &opts);
+        apply_node_options(&mut nodes, &opts).unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].name, "HK");
         assert_eq!(nodes[1].name, "Tokyo");
@@ -2512,11 +3295,30 @@ pub fn apply_template(
     pwd_override: Option<&str>,
     username_override: Option<&str>,
 ) -> Result<String, String> {
+    apply_template_pipeline(kind, content, nodes, uuid_override, pwd_override, username_override, "{}", None)
+}
+
+pub fn apply_template_pipeline(
+    kind: &str,
+    content: &str,
+    nodes: &[ShareNode],
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    options_json: &str,
+    info: Option<&SubInfo>,
+) -> Result<String, String> {
+    // Template owns groups/rules; pipeline still contributes chain
+    // dialer/detour and info placeholder proxies.
+    let mut ctx = pipeline_ctx(options_json, info);
+    ctx.rules = false;
+    ctx.region_groups = false;
+    ctx.rule_groups.clear();
     match kind {
         "clash" => {
             let mut doc: Value = serde_yaml::from_str(content).map_err(|e| format!("模板 YAML 解析失败: {e}"))?;
             if !doc.is_object() { return Err("模板 YAML 顶层必须是映射".into()); }
-            let rendered = render_clash_yaml(nodes, uuid_override, pwd_override, username_override);
+            let rendered = render_clash_yaml_ctx(nodes, uuid_override, pwd_override, username_override, &ctx);
             let rendered_doc: Value = serde_yaml::from_str(&rendered).unwrap_or(json!({}));
             let proxies = rendered_doc.get("proxies").cloned().unwrap_or(json!([]));
             doc["proxies"] = proxies;
@@ -2533,10 +3335,10 @@ pub fn apply_template(
         }
         "singbox" => {
             let mut doc: Value = serde_json::from_str(content).map_err(|e| format!("模板 JSON 解析失败: {e}"))?;
-            let rendered = render_singbox_json(nodes, uuid_override, pwd_override, username_override);
+            let rendered = render_singbox_json_ctx(nodes, uuid_override, pwd_override, username_override, &ctx);
             let rendered_doc: Value = serde_json::from_str(&rendered).unwrap_or(json!({}));
             let node_outbounds: Vec<Value> = rendered_doc.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default()
-                .into_iter().filter(|o| !matches!(o.get("type").and_then(|v| v.as_str()), Some("selector") | Some("direct")))
+                .into_iter().filter(|o| !matches!(o.get("type").and_then(|v| v.as_str()), Some("selector") | Some("urltest") | Some("direct") | Some("block")))
                 .collect();
             let tags: Vec<String> = node_outbounds.iter()
                 .filter_map(|o| o.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
@@ -2568,7 +3370,7 @@ pub fn apply_template(
             serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
         }
         "surge" => {
-            let rendered = render_surge(nodes, uuid_override, pwd_override, username_override);
+            let rendered = render_surge_ctx(nodes, uuid_override, pwd_override, username_override, &ctx);
             let proxy_lines: Vec<&str> = rendered.lines().skip(1)
                 .take_while(|l| !l.starts_with("[Proxy Group]"))
                 .filter(|l| !l.trim().is_empty()).collect();
@@ -2771,5 +3573,88 @@ mod template_tests {
         assert!(summarize_template("clash", "proxies: [", &[]).is_err());
         assert!(summarize_template("singbox", "{bad", &[]).is_err());
         assert!(apply_template("clash", "proxies: [", &[], None, None, None).is_err());
+    }
+
+    fn pipe_node(id: i64, name: &str, region: &str, line: &str, relay_id: i64) -> ShareNode {
+        let mut n = ShareNode {
+            id, name: name.into(), protocol: "shadowsocks".into(),
+            server: format!("10.0.0.{id}"), port: 8388,
+            settings: json!({"method": "aes-256-gcm", "password": "pw"}),
+            transport: json!({}), security: json!({}), extra: json!({}),
+            region: region.into(), tags: String::new(), remark: String::new(),
+        };
+        set_node_meta(&mut n, name, 0, line, relay_id);
+        n
+    }
+
+    #[test]
+    fn pipeline_lines_flag_order_script() {
+        let mut nodes = vec![
+            pipe_node(1, "HK IEPL 01", "HK", "direct", 0),
+            pipe_node(1, "HK IEPL 01 中转", "HK", "relay", 9),
+            pipe_node(2, "过期提醒", "JP", "direct", 0),
+            pipe_node(3, "US 01", "US", "direct", 0),
+        ];
+        apply_node_options(&mut nodes, &json!({"lines": "prefer_relay"}).to_string()).unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!(nodes.iter().any(|n| node_meta_str(n, "_line") == "relay"));
+        apply_node_options(&mut nodes, &json!({
+            "addFlag": true,
+            "script": "function operator(nodes) { return nodes.filter((n) => !/过期|剩余/.test(n.name)).map((n) => { n.name = n.name.replace(\"IEPL\", \"专线\"); return n; }).sort((a, b) => a.region.localeCompare(b.region)); }",
+        }).to_string()).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes.iter().any(|n| n.name.contains("🇭🇰") && n.name.contains("专线")));
+        // Unsupported script errors and does not mutate.
+        let before: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        assert!(apply_node_options(&mut nodes, &json!({"script": "while(true){}"}).to_string()).is_err());
+        assert_eq!(nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>(), before);
+        // nodeOrder by orderKey.
+        let keys: Vec<String> = nodes.iter().rev().map(|n| node_order_key(n)).collect();
+        apply_node_options(&mut nodes, &json!({"nodeOrder": keys}).to_string()).unwrap();
+        assert_eq!(node_order_key(&nodes[0]), keys[0]);
+    }
+
+    #[test]
+    fn pipeline_chain_groups_rules_info() {
+        let mut nodes = vec![
+            pipe_node(1, "香港落地", "HK", "direct", 0),
+            pipe_node(2, "美国中转", "US", "relay", 9),
+            pipe_node(3, "日本直连", "JP", "direct", 0),
+        ];
+        apply_node_options(&mut nodes, &json!({"addFlag": true}).to_string()).unwrap();
+        assign_chain_roles(&mut nodes, &json!({
+            "chainLandingNames": ["香港落地"], "chainRelayNames": ["美国中转"],
+            "chainHideRelays": true, "chainRelayAuto": true,
+        }).to_string());
+        assert_eq!(chain_role(&nodes[0]), "landing");
+        assert_eq!(chain_role(&nodes[1]), "relay");
+        let info = SubInfo {
+            name: "测试订阅".into(), expire_ms: 1_800_000_000_000,
+            used_bytes: 1_073_741_824, limit_bytes: 10_737_418_240, reason: String::new(),
+        };
+        let opts = r#"{"regionGroups":true,"rules":true,"ruleGroups":["ai","ads","cn"],"chainHideRelays":true,"chainRelayAuto":true,"infoNodes":true}"#;
+        let (clash, _) = render_subscription_body_pipeline(&nodes, "clash", None, None, None, opts, Some(&info));
+        assert!(clash.contains("dialer-proxy"), "{clash}");
+        assert!(clash.contains("中转节点") && clash.contains("落地节点"));
+        assert!(clash.contains("🇭🇰 香港") && clash.contains("🇯🇵 日本"));
+        assert!(clash.contains("剩余流量") && clash.contains("到期："));
+        assert!(clash.contains("DOMAIN-SUFFIX") || clash.contains("GEOIP"));
+        // Hidden relay absent from region groups but present as proxy.
+        assert!(!clash.contains("name: 🇺🇸 美国\n") && !clash.contains("- 🇺🇸 美国\n"));
+        let (singbox, _) = render_subscription_body_pipeline(&nodes, "singbox", None, None, None, opts, Some(&info));
+        assert!(singbox.contains("\"detour\": \"中转节点\""), "{singbox}");
+        assert!(singbox.contains("\"route\""));
+        let (surge, _) = render_subscription_body_pipeline(&nodes, "surge", None, None, None, opts, Some(&info));
+        assert!(surge.contains("underlying-proxy=中转节点"));
+        assert!(surge.contains("[Rule]"));
+        let (loon, _) = render_subscription_body_pipeline(&nodes, "loon", None, None, None, opts, Some(&info));
+        assert!(loon.contains("[Proxy Group]") && loon.contains("[Rule]"));
+        let (qx, _) = render_subscription_body_pipeline(&nodes, "qx", None, None, None, opts, Some(&info));
+        assert!(qx.contains("[policy]") && qx.contains("[filter_local]"));
+        // Disabled subscription: only placeholder.
+        let dead = SubInfo { reason: "订阅已到期".into(), ..info.clone() };
+        let (body, _) = render_subscription_body_pipeline(&nodes, "clash", None, None, None, opts, Some(&dead));
+        assert!(body.contains("订阅已到期"));
+        assert!(!body.contains("香港落地"));
     }
 }

@@ -10,12 +10,10 @@
 //! subscription quota/expiry, daily report) persist markers in
 //! vite_config so a panel restart does not re-send them.
 //!
-//! `route_change` and `backup_failed` have no evaluator: there is
-//! no periodic return-route classification (only a manual
-//! traceroute endpoint with no CN2/163 labelling) and no Gist
-//! backup implementation (only a stub status endpoint) to observe.
-//! Inventing either would fabricate alerts, so the frontend should
-//! drop those two events until the underlying features exist.
+//! `route_change` has no evaluator: there is no periodic
+//! return-route classification (only a manual traceroute endpoint
+//! with no CN2/163 labelling) to observe. `backup_failed` is fired
+//! by the Gist auto-backup job in gist_backup.rs.
 
 use crate::db::{get_config_value, set_config_value};
 use crate::notify::{event_enabled, send_notify};
