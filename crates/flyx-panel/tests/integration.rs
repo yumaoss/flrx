@@ -265,7 +265,13 @@ async fn api_post(
     if let Some(t) = token {
         req = req.header("Authorization", t);
     }
-    req.send().await.unwrap().json::<Value>().await.unwrap()
+    tokio::time::timeout(std::time::Duration::from_secs(300), req.send())
+        .await
+        .unwrap_or_else(|_| panic!("api_post {path} timed out after 300s"))
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1517,7 +1523,7 @@ async fn backup_export_import_roundtrip() {
             &host_a,
             "/api/v1/config/update-single",
             Some(&tok_a),
-            json!({"name": "site_name", "value": "FlyxBackupTest"}),
+            json!({"name": "app_name", "value": "FlyxBackupTest"}),
         )
         .await["code"],
         0
@@ -1575,8 +1581,10 @@ async fn backup_export_import_roundtrip() {
         .unwrap();
     assert!(!exported["chainTunnels"].as_array().unwrap().is_empty());
     assert!(!exported["forwardPorts"].as_array().unwrap().is_empty());
-    // M23: plaintext export is labelled with the secrets it contains.
-    assert_eq!(exported["containsSecrets"], true);
+    // Plaintext export masks every secret: containsSecrets describes
+    // the file as written (false), secretsMasked says what was removed.
+    assert_eq!(exported["containsSecrets"], false);
+    assert_eq!(exported["secretsMasked"], true);
     assert!(exported["sensitiveCategories"]
         .as_array()
         .unwrap()
@@ -1611,6 +1619,7 @@ async fn backup_export_import_roundtrip() {
     )
     .await;
     assert_eq!(imp_default["code"], 0);
+    assert_eq!(imp_default["data"]["preview"], true);
     assert_eq!(imp_default["data"]["autoSync"], false);
     let skipped = imp_default["data"]["skippedSensitive"].as_array().unwrap();
     assert!(
@@ -1621,14 +1630,17 @@ async fn backup_export_import_roundtrip() {
         skipped.iter().any(|x| x["category"] == "user_password_hash"),
         "user password hash must be skipped unconfirmed: {imp_default}"
     );
-    let mut exported = exported;
-    exported["confirmSensitive"] = json!(true);
+    // Full restore (node secrets, password hashes) requires the
+    // encrypted export; the masked plaintext file cannot restore them.
+    let mut encrypted = encrypted;
+    encrypted["password"] = json!("backup-pass-123");
+    encrypted["confirmSensitive"] = json!(true);
     let imp = api_post(
         &client_b,
         &host_b,
         "/api/v1/backup/import",
         Some(&tok_b),
-        exported,
+        encrypted,
     )
     .await;
     assert_eq!(imp["code"], 0);
@@ -1640,7 +1652,7 @@ async fn backup_export_import_roundtrip() {
         &host_b,
         "/api/v1/config/get",
         Some(&tok_b),
-        json!({"name": "site_name"}),
+        json!({"name": "app_name"}),
     )
     .await;
     assert_eq!(cfg["data"]["value"], "FlyxBackupTest");
@@ -2079,9 +2091,21 @@ async fn multihop_tunnel_and_forward_lifecycle() {
 
     let (host_b, client_b, sd_b) = spawn_test_server().await;
     let tok_b = login_token(&client_b, &host_b, "admin_user", "admin_user").await;
+    // Plaintext export masks node secrets and masked nodes are not
+    // imported, so a full multi-hop restore uses the encrypted export.
     // Multi-hop forwardPorts target private hop addresses: sensitive,
     // requires explicit confirmation.
-    let mut exported = exported;
+    let mut exported: Value = client
+        .post(format!("http://{host}/api/v1/backup/export"))
+        .header("Authorization", &token)
+        .json(&json!({"password": "backup-pass-123"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    exported["password"] = json!("backup-pass-123");
     exported["confirmSensitive"] = json!(true);
     let imp_res = api_post(
         &client_b,
@@ -3168,7 +3192,7 @@ async fn batch4_consistency_and_hardening() {
                 "users": [{
                     "id": bob_id,
                     "user": "b4_bob",
-                    "pwd": "BobNewPassword!99",
+                    "pwd": "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW",
                     "roleId": 1,
                     "flow": 100,
                     "num": 10,
@@ -3257,9 +3281,9 @@ async fn security_hardening_login_ticket_and_install() {
     .await;
     assert_ne!(weak_update["code"], 0);
 
-    // Login attempts are reserved atomically before bcrypt; after ten failed
-    // attempts for one exact username the next attempt must be throttled.
-    for _ in 0..10 {
+    // Login attempts are reserved atomically before bcrypt; after five
+    // failed attempts for one exact username the next must be throttled.
+    for _ in 0..5 {
         let failed = api_post(
             &client,
             &host,

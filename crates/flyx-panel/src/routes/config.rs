@@ -1988,6 +1988,10 @@ async fn backup_export_inner(
         }
     };
 
+    // Release the pooled connection before auditing: audit_backup
+    // acquires its own, and holding this one across it self-deadlocks
+    // a size-1 pool (and needlessly pins a connection in production).
+    drop(conn);
     audit_backup(
         &state,
         &auth,
@@ -2323,9 +2327,10 @@ pub async fn backup_import(
                                 num = excluded.num,
                                 status = excluded.status,
                                 updated_time = excluded.updated_time,
-                                password_changed_at = ?14
+                                password_changed_at = ?14,
+                                token_version = token_version + ?15
                              WHERE \"user\".role_id != 0",
-                            params![uname, effective_pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time, now, pwd_changed_at],
+                            params![uname, effective_pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time, now, pwd_changed_at, token_bump],
                         )
                     };
                     if let Ok(changed) = res {

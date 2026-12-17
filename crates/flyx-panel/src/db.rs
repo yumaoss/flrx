@@ -82,6 +82,9 @@ pub fn init_pool(db_path: &Path, configured_jwt_secret: &str) -> Result<(DbPool,
     let manager = SqliteConnectionManager::file(db_path);
     let pool = Pool::builder()
         .max_size(16)
+        // db.get() blocks the calling async worker; fail fast instead
+        // of pinning workers for r2d2's 30s default under contention.
+        .connection_timeout(std::time::Duration::from_secs(5))
         .connection_customizer(Box::new(SqliteCustomizer))
         .build(manager)?;
 
@@ -94,9 +97,23 @@ pub fn init_pool(db_path: &Path, configured_jwt_secret: &str) -> Result<(DbPool,
 }
 
 pub fn init_memory_pool(configured_jwt_secret: &str) -> Result<(DbPool, String)> {
-    let manager = SqliteConnectionManager::memory();
+    // Shared-cache in-memory DB so the test pool can hold several
+    // connections like production (16). A size-1 pool self-deadlocks
+    // whenever a handler/job legitimately needs a second connection
+    // while holding one, which production never sees.
+    let uri = format!(
+        "file:flyx-test-{}?mode=memory&cache=shared",
+        Uuid::new_v4().simple()
+    );
+    let manager = SqliteConnectionManager::file(uri).with_flags(
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+    );
     let pool = Pool::builder()
-        .max_size(1)
+        .max_size(4)
+        .connection_timeout(std::time::Duration::from_secs(5))
         .connection_customizer(Box::new(SqliteCustomizer))
         .build(manager)?;
     let conn = pool.get()?;
