@@ -3935,7 +3935,7 @@ mod tests {
         assert!(validate_download_url("https://dl.nssurge.com/snell/x.zip").is_ok());
         // Arbitrary / mirror hosts refused without agent-local config.
         assert!(validate_download_url("https://evil.example.com/x.zip").is_err());
-        assert!(validate_download_url("https://mirror.example.com/https://github.com/a/b").is_err());
+        assert!(validate_download_url("https://unconfigured-mirror.example.org/https://github.com/a/b").is_err());
         assert!(validate_download_url("https://github.com.evil.example.com/x").is_err());
         // Non-default port / userinfo / http on official host refused.
         assert!(validate_download_url("https://github.com:8443/x").is_err());
