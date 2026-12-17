@@ -1410,7 +1410,7 @@ mod tests {
             .lock()
             .await
             .last_applied_ips
-            .insert(1, "198.51.100.250".into());
+            .insert(1, vec!["198.51.100.250".into()]);
 
         let before = mock.calls.lock().unwrap().len();
         mgr.refresh_dns_if_changed().await;
@@ -1587,24 +1587,24 @@ mod tests {
 
         // Panel intent alone (no local policy): rejected.
         let (resolved, warnings) =
-            resolve_rule_targets(rule.clone(), &[], deadline, false).await;
+            resolve_rule_targets(rule.clone(), Vec::new(), deadline, false).await;
         assert!(resolved.is_none());
         assert!(warnings.iter().any(|w| w.contains("allow_private_targets")));
 
         // Intent + local policy: allowed.
-        let (resolved, _) = resolve_rule_targets(rule.clone(), &[], deadline, true).await;
+        let (resolved, _) = resolve_rule_targets(rule.clone(), Vec::new(), deadline, true).await;
         assert_eq!(resolved.unwrap().target_host, "192.168.1.10");
 
         // Local policy without panel intent: rejected.
         rule.allow_private_target = false;
-        let (resolved, _) = resolve_rule_targets(rule.clone(), &[], deadline, true).await;
+        let (resolved, _) = resolve_rule_targets(rule.clone(), Vec::new(), deadline, true).await;
         assert!(resolved.is_none());
 
         // Metadata / loopback: rejected even with both flags.
         rule.allow_private_target = true;
         for host in ["169.254.169.254", "127.0.0.1", "fd00:ec2::254"] {
             rule.target_host = host.into();
-            let (resolved, _) = resolve_rule_targets(rule.clone(), &[], deadline, true).await;
+            let (resolved, _) = resolve_rule_targets(rule.clone(), Vec::new(), deadline, true).await;
             assert!(resolved.is_none(), "{host} must always be rejected");
         }
     }
@@ -1658,14 +1658,14 @@ mod tests {
 
         // Loopback is always rejected as a target, so probe the picker
         // directly and use public-IP literals for the resolve path.
-        let picked = pick_fifo_target(&[
+        let picked = pick_fifo_target(vec![
             ("127.0.0.1".parse().unwrap(), dead_port),
             ("127.0.0.1".parse().unwrap(), healthy_port),
         ])
         .await;
         assert_eq!(picked, Some(1));
         assert_eq!(
-            pick_fifo_target(&[("127.0.0.1".parse().unwrap(), dead_port)]).await,
+            pick_fifo_target(vec![("127.0.0.1".parse().unwrap(), dead_port)]).await,
             None
         );
 
@@ -1677,14 +1677,14 @@ mod tests {
             NftTarget { host: "198.51.100.2".into(), port: 443 },
             NftTarget { host: "198.51.100.3".into(), port: 8443 },
         ];
-        let (resolved, _) = resolve_rule_targets(rule.clone(), &[], deadline, true).await;
+        let (resolved, _) = resolve_rule_targets(rule.clone(), Vec::new(), deadline, true).await;
         let resolved = resolved.unwrap();
         assert_eq!(resolved.effective_targets().len(), 2);
         assert_eq!(resolved.target_host, "198.51.100.2");
 
         // 主备 with both targets unreachable collapses to the first.
         rule.strategy = "fifo".into();
-        let (resolved, warnings) = resolve_rule_targets(rule, &[], deadline, true).await;
+        let (resolved, warnings) = resolve_rule_targets(rule, Vec::new(), deadline, true).await;
         let resolved = resolved.unwrap();
         assert_eq!(resolved.effective_targets().len(), 1);
         assert_eq!(resolved.target_host, "198.51.100.2");

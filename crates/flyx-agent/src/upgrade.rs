@@ -314,7 +314,19 @@ fn create_unique_file(dir: &Path, prefix: &str, mode: u32) -> Result<(TempFileGu
             opts.mode(mode);
         }
         match opts.open(&path) {
-            Ok(file) => return Ok((TempFileGuard(path), file)),
+            Ok(file) => {
+                // OpenOptions mode is masked by umask; a hardened
+                // service umask (e.g. 0027) would leave the upgraded
+                // binary 0o750 and non-executable by the service user.
+                // Pin the exact mode the caller asked for.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(mode))
+                        .with_context(|| format!("设置临时文件权限失败: {}", path.display()))?;
+                }
+                return Ok((TempFileGuard(path), file));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(e).with_context(|| format!("创建临时文件失败: {}", path.display()))
@@ -1096,7 +1108,7 @@ mod tests {
             header.set_size(data.len() as u64);
             header.set_mode(0o755);
             header.set_cksum();
-            builder.append_data(&mut header, path, data).unwrap();
+            builder.append_data(&mut header, path, *data).unwrap();
         }
         builder.into_inner().unwrap().finish().unwrap();
         bundle_path
