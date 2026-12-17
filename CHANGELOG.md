@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (feat/topology)
+## v4.1.0-rc (2026-12-17, prerelease)
 
 - 拓扑监控（嵌入 linkscope 原版前端 + 后端适配）、通知事件补齐、节点升级、入口 DNS failover、订阅模板/图标库、Gist 备份、GitHub OAuth + Passkey 登录、状态页主题
 - 安全审查 Critical+High 修复：订阅计费接通（stats API）、内核出口 SSRF 守卫、吊销边界、agent caps 清理与下载 allowlist、备份导入真预览
