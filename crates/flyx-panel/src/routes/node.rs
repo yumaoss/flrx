@@ -735,7 +735,7 @@ pub async fn node_install(
     // plain http allowed: their network blocks 80/443 egress to the
     // public https address); other nodes keep the public-url flow.
     let base_url = if download_via_panel {
-        crate::agent_cache::panel_relay_base(&conn)
+        crate::agent_cache::panel_download_base(&conn)
     } else {
         resolve_panel_public_url(&conn)
     };
@@ -1014,7 +1014,7 @@ pub async fn agent_install_script(
         // (panel_direct_url, http allowed); others keep the public
         // https address flow unchanged.
         let url = if via_panel {
-            crate::agent_cache::panel_relay_base(&conn)
+            crate::agent_cache::panel_download_base(&conn)
         } else {
             resolve_panel_public_url(&conn)
         };

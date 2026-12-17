@@ -251,27 +251,11 @@ const CONFIG_ITEMS: ConfigItem[] = [
     dependsValue: "true",
   },
   {
-    key: "github_proxy_enabled",
-    label: "开启 GitHub 加速",
-    description: "服务器安装、升级和内核下载经代理，适合 GitHub 访问受限的地区",
-    type: "switch",
-  },
-  {
-    key: "github_proxy_url",
-    label: "加速地址",
-    placeholder: "https://gcode.hostcentral.cc",
-    description:
-      "GitHub 下载加速代理地址。服务器在国内、面板在海外时选「面板中转」：服务器经面板下载，面板会缓存文件",
-    type: "input",
-    dependsOn: "github_proxy_enabled",
-    dependsValue: "true",
-  },
-  {
     key: "panel_direct_url",
     label: "面板直连地址",
     placeholder: "http://面板IP:6365",
     description:
-      "开启「下载走面板通道」的国内 agent 经此地址从面板下载升级包和内核，不用连 GitHub 的 443；填面板的直连 IP:端口（不要套 CDN），防火墙只放行 agent 的 IP",
+      "开启「下载走面板通道」的节点（多为封 443 的国内机器）经此地址从面板拉取 agent 升级/安装包、内核与 geodata，不用直连 GitHub；面板会先从 GitHub 下载、校验后缓存再直供。填面板的直连 IP:端口（不要套 CDN），防火墙只放行 agent 的 IP",
     type: "input",
   },
   {
@@ -315,8 +299,6 @@ const getInitialConfigs = (): Record<string, string> => {
     "app_bg_image",
     "app_bg_image_light",
     "app_bg_image_dark",
-    "github_proxy_enabled",
-    "github_proxy_url",
     "panel_direct_url",
     "fetch_allow_local",
     "hide_footer_brand",
@@ -433,8 +415,6 @@ const SECTION_CONFIG_KEYS: Partial<Record<SectionKey, string[]>> = {
     "monitor_tunnel_quality_enabled",
     TUNNEL_QUALITY_INTERVAL_CONFIG_KEY,
     "monitor_retention_days",
-    "github_proxy_enabled",
-    "github_proxy_url",
     "panel_direct_url",
   ],
 };
@@ -446,28 +426,6 @@ const describeBackground = (value?: string) => {
 
   return `纯色 ${value}`;
 };
-
-const DEFAULT_GITHUB_PROXY = "https://gcode.hostcentral.cc";
-
-/**
- * The panel's GitHub mirror as nodes reach it: 面板后端地址 (what nodes connect
- * to) plus /api/v1/open_api/gh. Without a scheme, port 443 or a page opened
- * over HTTPS on the same address means https.
- */
-function panelMirrorURL(ip: string): string {
-  const raw = ip.trim().replace(/\/+$/, "");
-
-  if (!raw) return "";
-  if (/^https?:\/\//i.test(raw)) return `${raw}/api/v1/open_api/gh`;
-  const port = raw.match(/:(\d+)$/)?.[1];
-  const pageHTTPS = window.location.protocol === "https:";
-  const https =
-    port === "443" ||
-    (port !== "80" && pageHTTPS && raw === window.location.host) ||
-    (!port && pageHTTPS);
-
-  return `${https ? "https" : "http"}://${raw}/api/v1/open_api/gh`;
-}
 
 export default function ConfigPage() {
   const { t: tr } = useI18n();
@@ -1325,49 +1283,7 @@ export default function ConfigPage() {
         label={tr(item.label)}
       >
         {renderConfigItem(item)}
-        {item.key === "github_proxy_url" && renderGithubProxyPresets()}
       </Field>
-    );
-  };
-
-  // Quick picks for 加速地址: the panel's own mirror (built from 面板后端地址)
-  // or the public proxy.
-  const renderGithubProxyPresets = () => {
-    const mirror = panelMirrorURL(configs.ip || "");
-    const current = (configs.github_proxy_url || "").replace(/\/+$/, "");
-
-    return (
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        <Button
-          color={current === mirror && mirror ? "primary" : "default"}
-          size="sm"
-          variant={current === mirror && mirror ? "solid" : "bordered"}
-          onPress={() => {
-            if (!mirror) {
-              toast.error("请先填写面板后端地址");
-
-              return;
-            }
-            handleConfigChange("github_proxy_url", mirror);
-          }}
-        >
-          面板中转
-        </Button>
-        <Button
-          size="sm"
-          variant="bordered"
-          onPress={() =>
-            handleConfigChange("github_proxy_url", DEFAULT_GITHUB_PROXY)
-          }
-        >
-          公共加速站
-        </Button>
-        {mirror && (
-          <span className="break-all text-xs text-default-500">
-            面板中转地址：{mirror}
-          </span>
-        )}
-      </div>
     );
   };
 
@@ -1655,7 +1571,7 @@ export default function ConfigPage() {
     )} · ${tr("拉取订阅可访问内网地址")} ${onOff("fetch_allow_local", tr("允许"), tr("禁止"))}`,
     network: `${tunnelQualitySummary} · ${tr("监控数据保留天数")} ${
       configs.monitor_retention_days || 7
-    } · ${tr("开启 GitHub 加速")} ${onOff("github_proxy_enabled")}`,
+    }`,
     latency: latencySummary(configs),
     notify: notifySummary(configs),
     statuspage: statusPageSummary(configs),
@@ -1833,9 +1749,7 @@ export default function ConfigPage() {
             {renderItem(TUNNEL_QUALITY_INTERVAL_CONFIG_KEY)}
             {renderItem("monitor_retention_days")}
           </ConfigCard>
-          <ConfigCard title={tr("下载与更新加速")}>
-            {renderItem("github_proxy_enabled")}
-            {renderItem("github_proxy_url")}
+          <ConfigCard title={tr("面板下载通道")}>
             {renderItem("panel_direct_url")}
           </ConfigCard>
         </ConfigCardGrid>

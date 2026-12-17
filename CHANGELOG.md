@@ -5,6 +5,7 @@
 - 拓扑监控（嵌入 linkscope 原版前端 + 后端适配）、通知事件补齐、节点升级、入口 DNS failover、订阅模板/图标库、Gist 备份、GitHub OAuth + Passkey 登录、状态页主题
 - 安全审查 Critical+High 修复：订阅计费接通（stats API）、内核出口 SSRF 守卫、吊销边界、agent caps 清理与下载 allowlist、备份导入真预览
 - Medium/Low 清扫：无入站 snell/mieru 停止而非崩溃循环、协议/security 大小写归一化、在线 IP 诚实标注、错误提示脱敏
+- 下载通道改造：删除面板 GitHub 代理中转（`github_proxy_enabled` / `github_proxy_url` 设置与预设）；节点默认直连 GitHub，开启 `download_via_panel`（下载走面板通道）的节点 agent 包、内核与 geodata 均经面板缓存直供（面板先从 GitHub 下载、校验后缓存），适用于封 443 的国内机器，需填面板直连地址
 
 ## v4.0.1 (2026-12-16)
 

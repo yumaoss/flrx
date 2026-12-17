@@ -51,6 +51,8 @@ const MAX_FILES_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXTRAS: usize = 8;
 const MAX_EXTRA_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GEO_FILES: usize = 16;
+/// Panel file-cache tokens per download spec (one per mapped arch).
+const MAX_PANEL_TOKENS: usize = 16;
 /// Cumulative download budget for one apply (main + extras + geodata).
 const MAX_APPLY_DOWNLOAD_BYTES: usize = 320 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
@@ -794,6 +796,19 @@ impl StatsSettlement {
 pub struct KernelManager {
     base_dir: PathBuf,
     http: reqwest::Client,
+    /// Agent's own configured panel HTTP origin
+    /// (`AgentConfig::http_base_url`), the only base the panel
+    /// file-cache channel is ever built from — never a
+    /// panel-supplied URL. `None` when the scheme config is
+    /// invalid; a panel-token download then fails explicitly
+    /// instead of falling back to GitHub.
+    panel_http_base: Option<String>,
+    /// Dedicated panel-cache client: no proxy, no redirects (the
+    /// panel must serve the file itself, never bounce the agent
+    /// to an external host), and no SSRF DNS guard — the panel is
+    /// the origin the agent already trusts for commands and may
+    /// legitimately be loopback/private.
+    panel_http: reqwest::Client,
     nft: Arc<KernelNftManager>,
     mux: Arc<SniMuxManager>,
     kernels: Arc<RwLock<HashMap<String, Arc<Mutex<SupervisedKernel>>>>>,
@@ -834,7 +849,7 @@ fn parse_vlessenc_output(output: &str) -> anyhow::Result<(String, String)> {
 }
 
 impl KernelManager {
-    pub fn new(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path, panel_http_base: Option<String>) -> Self {
         let base_dir = data_dir.join("kernels");
         let _ = std::fs::create_dir_all(&base_dir);
         let http = reqwest::Client::builder()
@@ -849,9 +864,8 @@ impl KernelManager {
                     return attempt.error(anyhow::anyhow!("下载重定向次数过多"));
                 }
                 // An https download must never be redirected down
-                // to http (the panel-relay shape is the one http
-                // form validate_http_url accepts; it is only
-                // legitimate when the original URL already was it).
+                // to http; every hop is re-validated against the
+                // download allowlist below.
                 if redirect_is_downgrade(attempt.previous(), attempt.url()) {
                     return attempt.error(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -868,6 +882,15 @@ impl KernelManager {
             }))
             .build()
             .expect("failed to build kernel download HTTP client");
+        let panel_http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
+            .user_agent("flyx-agent/4.0")
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("failed to build panel file-cache HTTP client");
         let stats_settlement = StatsSettlement::load(&base_dir);
 
         Self {
@@ -875,6 +898,8 @@ impl KernelManager {
             mux: Arc::new(SniMuxManager::with_state_path(base_dir.join("mux.json"))),
             base_dir,
             http,
+            panel_http_base,
+            panel_http,
             kernels: Arc::new(RwLock::new(HashMap::new())),
             ports_by_kernel: Arc::new(Mutex::new(HashMap::new())),
             stats_ports_by_kernel: Arc::new(Mutex::new(HashMap::new())),
@@ -1396,7 +1421,10 @@ impl KernelManager {
                     }
                 }
             }
-            if geo.url.trim().is_empty() {
+            // A panel token selects the panel file-cache channel
+            // (url may be empty — cache direct supply); without one,
+            // an empty url can only reuse an existing pinned file.
+            if geo.url.trim().is_empty() && geo.panel_token.is_empty() {
                 // The panel pin is authoritative even without a URL:
                 // a recorded hash alone never authorizes the file.
                 if !is_valid_sha256_hex(&pinned) {
@@ -1427,9 +1455,17 @@ impl KernelManager {
             if download_budget == 0 {
                 bail!("本次 apply 下载配额已耗尽，拒绝继续下载 geodata {}", geo.name);
             }
-            let parsed = validate_http_url(geo.url.trim())?;
-            info!(url = %redact_url_for_log(geo.url.trim()), "downloading geodata");
-            let resp = self.http.get(parsed).send().await?.error_for_status()?;
+            let resp = if !geo.panel_token.is_empty() {
+                // Panel cache channel; failure is explicit and
+                // never falls back to the official URL.
+                self.fetch_panel_file(&pinned, &geo.panel_token)
+                    .await
+                    .with_context(|| format!("从面板文件缓存下载 geodata {} 失败", geo.name))?
+            } else {
+                let parsed = validate_http_url(geo.url.trim())?;
+                info!(url = %redact_url_for_log(geo.url.trim()), "downloading geodata");
+                self.http.get(parsed).send().await?.error_for_status()?
+            };
             let mut tmp = TempFileGuard::new(unique_tmp_path(&dest));
             let cap = MAX_EXTRA_DOWNLOAD_BYTES.min(download_budget);
             let (actual, used) =
@@ -1958,6 +1994,44 @@ impl KernelManager {
         }
     }
 
+    /// Fetch one file from the panel file cache:
+    /// `GET {panel_http_base}/api/v1/open_api/kernel/file/{sha256}?token=...`.
+    /// The base comes only from the agent's own config; the panel
+    /// supplies just the token and the pinned hash (which is also
+    /// the cache key — the caller still verifies the streamed
+    /// content against it). No panel base or a malformed token is
+    /// an explicit error: this channel never falls back to a
+    /// direct GitHub/official download. The token-bearing URL is
+    /// never logged or embedded in errors (reqwest errors are
+    /// stripped of their URL).
+    async fn fetch_panel_file(&self, sha256: &str, token: &str) -> Result<reqwest::Response> {
+        validate_panel_file_token(token)?;
+        let Some(base) = self.panel_http_base.as_deref() else {
+            bail!(
+                "面板下发了 panelToken，但 agent 未配置可用的面板 HTTP 地址（scheme 配置无效），拒绝回退 GitHub/官方源直连"
+            );
+        };
+        let url = panel_kernel_file_url(base, sha256, token)?;
+        let label = panel_kernel_file_label(base, sha256);
+        info!(url = %label, "downloading from panel file cache");
+        let resp = self
+            .panel_http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("从面板文件缓存下载失败: {label}"))?;
+        if !resp.status().is_success() {
+            // Redirects land here too (Policy::none): the panel
+            // must serve the file itself.
+            bail!(
+                "面板文件缓存返回 HTTP {} ({label})，拒绝回退 GitHub/官方源直连；请检查面板缓存是否就绪、下载令牌是否过期",
+                resp.status()
+            );
+        }
+        Ok(resp)
+    }
+
     async fn install_binary(
         &self,
         dl: &KernelDownload,
@@ -1983,119 +2057,122 @@ impl KernelManager {
         // Fail before any network traffic when it is absent/invalid.
         let expected_sha = required_expected_sha(dl, &mapped_arch)?;
 
-        // Resolve via GitHub releases API only to find the latest tag /
-        // asset URL; its digest field is same-origin and not trusted.
-        if let Some(gh) = &dl.github {
-            if !validate_github_repo(&gh.repo) {
-                bail!("非法的 GitHub 仓库名: {}", gh.repo);
+        // Panel file-cache channel: a token for this host's mapped
+        // arch means the panel has the pinned archive cached and
+        // the version is already concrete. Fetch from the panel
+        // origin only — no GitHub API latest resolution first, and
+        // no fallback to direct download on any failure.
+        let resp = if let Some(token) = dl.panel_tokens.get(&mapped_arch) {
+            validate_panel_file_token(token)?;
+            if resolved_version == "latest" || resolved_version.is_empty() {
+                bail!(
+                    "面板文件缓存通道要求具体版本号（panelTokens 已下发但版本为 latest/空），拒绝先走 GitHub API 解析 latest；请在面板指定具体版本"
+                );
             }
-            if !gh.proxy.trim().is_empty() {
-                validate_mirror_base(&gh.proxy)?;
-            }
-            if resolved_version == "latest" {
-                let api_url = if resolved_version == "latest" {
-                    format!("https://api.github.com/repos/{}/releases/latest", gh.repo)
-                } else {
-                    let tag = if gh.tag.trim().is_empty() {
-                        format!("v{resolved_version}")
+            self.fetch_panel_file(&expected_sha, token).await?
+        } else {
+            // Resolve via GitHub releases API only to find the latest tag /
+            // asset URL; its digest field is same-origin and not trusted.
+            if let Some(gh) = &dl.github {
+                if !validate_github_repo(&gh.repo) {
+                    bail!("非法的 GitHub 仓库名: {}", gh.repo);
+                }
+                if resolved_version == "latest" {
+                    let api_url = if resolved_version == "latest" {
+                        format!("https://api.github.com/repos/{}/releases/latest", gh.repo)
                     } else {
-                        gh.tag.trim().to_string()
+                        let tag = if gh.tag.trim().is_empty() {
+                            format!("v{resolved_version}")
+                        } else {
+                            gh.tag.trim().to_string()
+                        };
+                        if !validate_github_tag(&tag) {
+                            bail!("非法的 GitHub release tag: {tag}");
+                        }
+                        format!(
+                            "https://api.github.com/repos/{}/releases/tags/{tag}",
+                            gh.repo
+                        )
                     };
-                    if !validate_github_tag(&tag) {
-                        bail!("非法的 GitHub release tag: {tag}");
-                    }
-                    format!(
-                        "https://api.github.com/repos/{}/releases/tags/{tag}",
-                        gh.repo
-                    )
-                };
-                let gh_json: Option<serde_json::Value> = match self.http.get(&api_url).send().await {
-                    Ok(resp) if resp.status().is_success() => match read_json_capped(resp, 4 * 1024 * 1024).await {
-                        Ok(j) => Some(j),
-                        Err(e) => {
-                            if resolved_version == "latest" {
-                                return Err(e).context("解析 GitHub Release API 响应失败");
+                    let gh_json: Option<serde_json::Value> = match self.http.get(&api_url).send().await {
+                        Ok(resp) if resp.status().is_success() => match read_json_capped(resp, 4 * 1024 * 1024).await {
+                            Ok(j) => Some(j),
+                            Err(e) => {
+                                if resolved_version == "latest" {
+                                    return Err(e).context("解析 GitHub Release API 响应失败");
+                                }
+                                warn!(url = %api_url, %e, "failed to parse GitHub Release API response, continuing with fallback checksum if available");
+                                None
                             }
-                            warn!(url = %api_url, %e, "failed to parse GitHub Release API response, continuing with fallback checksum if available");
+                        },
+                        Ok(resp) => {
+                            if resolved_version == "latest" {
+                                bail!(
+                                    "GitHub Release API 返回错误状态 {} ({})",
+                                    resp.status(),
+                                    api_url
+                                );
+                            }
+                            warn!(url = %api_url, status = %resp.status(), "GitHub Release API returned non-success, continuing with fallback checksum if available");
                             None
                         }
-                    },
-                    Ok(resp) => {
+                        Err(e) => {
+                            if resolved_version == "latest" {
+                                return Err(e)
+                                    .with_context(|| format!("请求 GitHub Release API 失败 ({api_url})"));
+                            }
+                            warn!(url = %api_url, %e, "GitHub Release API request failed, continuing with fallback checksum if available");
+                            None
+                        }
+                    };
+                    if let Some(json) = gh_json {
                         if resolved_version == "latest" {
-                            bail!(
-                                "GitHub Release API 返回错误状态 {} ({})",
-                                resp.status(),
-                                api_url
-                            );
+                            if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
+                                resolved_version = tag.trim_start_matches('v').to_string();
+                                validate_version_str(&resolved_version)?;
+                            }
                         }
-                        warn!(url = %api_url, status = %resp.status(), "GitHub Release API returned non-success, continuing with fallback checksum if available");
-                        None
-                    }
-                    Err(e) => {
-                        if resolved_version == "latest" {
-                            return Err(e)
-                                .with_context(|| format!("请求 GitHub Release API 失败 ({api_url})"));
+                        if resolved_version == "latest" || resolved_version.is_empty() {
+                            bail!("无法从 GitHub API 解析最新版本（可能受限流或网络限制），请指定具体版本号");
                         }
-                        warn!(url = %api_url, %e, "GitHub Release API request failed, continuing with fallback checksum if available");
-                        None
-                    }
-                };
-                if let Some(json) = gh_json {
-                    if resolved_version == "latest" {
-                        if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
-                            resolved_version = tag.trim_start_matches('v').to_string();
-                            validate_version_str(&resolved_version)?;
-                        }
-                    }
-                    if resolved_version == "latest" || resolved_version.is_empty() {
-                        bail!("无法从 GitHub API 解析最新版本（可能受限流或网络限制），请指定具体版本号");
-                    }
-                    let wanted_asset = gh
-                        .asset
-                        .replace("{VERSION}", &resolved_version)
-                        .replace("{ARCH}", &mapped_arch);
-                    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
-                        for asset in assets {
-                            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            if name == wanted_asset {
-                                if let Some(u) = asset
-                                    .get("browser_download_url")
-                                    .and_then(|v| v.as_str())
-                                {
-                                    download_url = if gh.proxy.trim().is_empty() {
-                                        u.to_string()
-                                    } else {
-                                        format!(
-                                            "{}/{}",
-                                            gh.proxy.trim().trim_end_matches('/'),
-                                            u.trim_start_matches('/')
-                                        )
-                                    };
+                        let wanted_asset = gh
+                            .asset
+                            .replace("{VERSION}", &resolved_version)
+                            .replace("{ARCH}", &mapped_arch);
+                        if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+                            for asset in assets {
+                                let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if name == wanted_asset {
+                                    if let Some(u) = asset
+                                        .get("browser_download_url")
+                                        .and_then(|v| v.as_str())
+                                    {
+                                        download_url = u.to_string();
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
                 }
             }
-        }
 
-        if resolved_version == "latest" || resolved_version.is_empty() {
-            bail!("无法确定内核下载版本号，请指定具体版本");
-        }
+            if resolved_version == "latest" || resolved_version.is_empty() {
+                bail!("无法确定内核下载版本号，请指定具体版本");
+            }
 
-        download_url = download_url
-            .replace("{VERSION}", &resolved_version)
-            .replace("{ARCH}", &mapped_arch);
-        let parsed_dl_url = validate_http_url(&download_url)?;
+            download_url = download_url
+                .replace("{VERSION}", &resolved_version)
+                .replace("{ARCH}", &mapped_arch);
+            let parsed_dl_url = validate_http_url(&download_url)?;
 
-        info!(url = %redact_url_for_log(&download_url), "downloading kernel binary");
-        let resp = self
-            .http
-            .get(parsed_dl_url)
-            .send()
-            .await?
-            .error_for_status()?;
+            info!(url = %redact_url_for_log(&download_url), "downloading kernel binary");
+            self.http
+                .get(parsed_dl_url)
+                .send()
+                .await?
+                .error_for_status()?
+        };
         if let Some(parent) = dest_bin.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -2550,12 +2627,16 @@ fn redact_url_for_log(raw: &str) -> String {
 }
 
 /// Official kernel/geodata download hosts. Panel-supplied download
-/// URLs (kernel, extras, geodata, checksum, mirror) must land on one
-/// of these, on an agent-locally configured mirror host
+/// URLs (kernel, extras, geodata, checksum) must land on one of
+/// these or on an agent-locally configured mirror host
 /// (`--download-hosts` / FLYX_DOWNLOAD_HOSTS / config
-/// `download_hosts`), or on the panel's own signed relay path shape.
-/// The archive hash pin still applies on top; the allowlist stops a
-/// compromised panel from pointing the agent at arbitrary hosts.
+/// `download_hosts`), over https. There is no panel-relay URL
+/// shape anymore: restricted-network downloads use the panel file
+/// cache, whose endpoint the agent builds from its own panel
+/// config (see `panel_kernel_file_url`), never from a
+/// panel-supplied URL. The archive hash pin still applies on top;
+/// the allowlist stops a compromised panel from pointing the
+/// agent at arbitrary hosts.
 const OFFICIAL_DOWNLOAD_HOSTS: [&str; 7] = [
     "github.com",
     "api.github.com",
@@ -2581,28 +2662,6 @@ fn download_host_allowed(host: &str, port: Option<u16>) -> bool {
     })
 }
 
-/// Panel relay mirror shape:
-/// `{origin}/api/v1/open_api/gh/[t/<exp>.<sig>/]https://github.com/...`
-/// The embedded target must itself be an official host; the relay
-/// host is the panel the agent already trusts for commands, and the
-/// archive hash pin is still enforced.
-fn is_panel_relay_url(url: &url::Url) -> bool {
-    let path = url.path();
-    let Some(rest) = path.strip_prefix("/api/v1/open_api/gh/") else {
-        return false;
-    };
-    let embedded = match rest.strip_prefix("t/") {
-        Some(after) => after.split_once('/').map(|(_, tail)| tail).unwrap_or(""),
-        None => rest,
-    };
-    url::Url::parse(embedded).is_ok_and(|inner| {
-        inner.scheme() == "https"
-            && inner
-                .host_str()
-                .is_some_and(|h| OFFICIAL_DOWNLOAD_HOSTS.contains(&h.to_ascii_lowercase().as_str()))
-    })
-}
-
 fn validate_download_url(raw: &str) -> Result<url::Url> {
     let url = url::Url::parse(raw.trim()).map_err(|e| anyhow::anyhow!("非法 URL: {e}"))?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -2620,14 +2679,6 @@ fn validate_download_url(raw: &str) -> Result<url::Url> {
             bail!("禁止下载内网或保留 IP 地址");
         }
     }
-    if is_panel_relay_url(&url) {
-        // http allowed only for the panel relay preset on an http
-        // panel; the signed token + archive pin still apply.
-        if matches!(url.scheme(), "https" | "http") {
-            return Ok(url);
-        }
-        bail!("仅支持 https 下载地址");
-    }
     if url.scheme() != "https" {
         bail!("仅支持 https 下载地址");
     }
@@ -2639,34 +2690,90 @@ fn validate_download_url(raw: &str) -> Result<url::Url> {
     Ok(url)
 }
 
-/// Back-compat name: every download URL now goes through the
-/// allowlist check.
+/// Back-compat name: every panel-supplied download URL goes
+/// through the allowlist check.
 fn validate_http_url(raw: &str) -> Result<url::Url> {
     validate_download_url(raw)
 }
 
-/// Mirror base URL (gh.proxy): no embedded target yet, so validate
-/// the host against the same allowlist, or the panel relay base
-/// path shape. The final download URL is re-validated in full.
-fn validate_mirror_base(raw: &str) -> Result<url::Url> {
-    let url = url::Url::parse(raw.trim()).map_err(|e| anyhow::anyhow!("非法 URL: {e}"))?;
-    if !url.username().is_empty() || url.password().is_some() {
-        bail!("镜像 URL 不允许携带 userinfo");
+/// Validate a panel file-cache download token's charset/length.
+/// Tokens are expected to be URL-safe already; whitespace,
+/// control and non-ASCII bytes are rejected, and anything
+/// outside the RFC 3986 unreserved set is percent-encoded when
+/// the URL is built, so a token can never break out of its
+/// query parameter. The error never echoes the token.
+fn validate_panel_file_token(token: &str) -> Result<()> {
+    if token.is_empty() || token.len() > 1024 {
+        bail!("面板下发的 panelToken 为空或过长，拒绝下载（不回退 GitHub/官方源直连）");
     }
-    if url.path().trim_end_matches('/').ends_with("/api/v1/open_api/gh") {
-        if matches!(url.scheme(), "https" | "http") {
-            return Ok(url);
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("面板下发的 panelToken 含非法字符，拒绝下载（不回退 GitHub/官方源直连）");
+    }
+    Ok(())
+}
+
+fn percent_encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
         }
-        bail!("仅支持 https 下载地址");
     }
-    if url.scheme() != "https" {
-        bail!("仅支持 https 下载地址");
+    out
+}
+
+/// Validate the panel base URL (agent's own config): http(s)
+/// origin — a path prefix is allowed — with no
+/// query/fragment/userinfo, returned without trailing `/`.
+fn normalize_panel_http_base(raw: &str) -> Result<String> {
+    let base = raw.trim().trim_end_matches('/');
+    let rest = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("agent 配置的面板地址不是 http(s) URL，无法走面板文件缓存通道")
+        })?;
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty()
+        || rest.bytes().any(|b| !b.is_ascii_graphic())
+        || rest.contains(['?', '#', '@'])
+    {
+        bail!("agent 配置的面板地址格式无效，无法走面板文件缓存通道");
     }
-    let host = url.host_str().unwrap_or_default();
-    if !download_host_allowed(host, url.port()) {
-        bail!("镜像主机 {host} 不在 allowlist（官方发布主机或 agent 本地配置的 download_hosts），拒绝");
+    Ok(base.to_string())
+}
+
+/// Panel file-cache endpoint for one pinned file:
+/// `{base}/api/v1/open_api/kernel/file/{sha256}?token={token}`.
+/// `sha256` must be the panel-pinned 64-hex hash (normalized to
+/// lowercase); it is both the cache key and the hash the caller
+/// verifies the streamed content against. The returned URL
+/// contains the token — never log it; use
+/// [`panel_kernel_file_label`] for messages.
+fn panel_kernel_file_url(base: &str, sha256: &str, token: &str) -> Result<String> {
+    validate_panel_file_token(token)?;
+    if !is_valid_sha256_hex(sha256) {
+        bail!("面板文件缓存通道的 SHA-256 格式非法（须为 64 位十六进制），拒绝下载");
     }
-    Ok(url)
+    let base = normalize_panel_http_base(base)?;
+    Ok(format!(
+        "{base}/api/v1/open_api/kernel/file/{}?token={}",
+        sha256.trim().to_ascii_lowercase(),
+        percent_encode_query_value(token)
+    ))
+}
+
+/// Token-free form of the panel file-cache endpoint, safe for
+/// logs/errors.
+fn panel_kernel_file_label(base: &str, sha256: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    format!(
+        "{base}/api/v1/open_api/kernel/file/{}?token=<redacted>",
+        sha256.trim().to_ascii_lowercase()
+    )
 }
 
 /// Kernel/extra version strings are spliced into download URLs and
@@ -2746,15 +2853,25 @@ fn validate_download_spec(dl: &KernelDownload) -> Result<()> {
             bail!("下载规格 SHA-256 格式非法 (arch={arch})，拒绝安装");
         }
     }
+    // Panel file-cache tokens: keyed by mapped arch, each token
+    // charset/length-checked up front so a malformed spec fails
+    // before any download (and never silently downgrades to the
+    // direct channel). Errors name the arch, never the token.
+    if dl.panel_tokens.len() > MAX_PANEL_TOKENS {
+        bail!("panelTokens 条目过多: {} > {MAX_PANEL_TOKENS}", dl.panel_tokens.len());
+    }
+    for (arch, token) in &dl.panel_tokens {
+        validate_arch_str(arch)
+            .map_err(|_| anyhow::anyhow!("panelTokens 的 arch 名非法: {arch}，拒绝安装"))?;
+        validate_panel_file_token(token)
+            .map_err(|_| anyhow::anyhow!("panelTokens[{arch}] 令牌格式非法，拒绝安装"))?;
+    }
     if let Some(gh) = &dl.github {
         if !validate_github_repo(&gh.repo) {
             bail!("非法的 GitHub 仓库: {}", gh.repo);
         }
         if !gh.tag.trim().is_empty() && !validate_github_tag(&gh.tag) {
             bail!("非法的 GitHub release tag: {}", gh.tag);
-        }
-        if !gh.proxy.trim().is_empty() {
-            validate_mirror_base(&gh.proxy)?;
         }
     }
     Ok(())
@@ -2806,8 +2923,8 @@ fn sweep_stale_download_tmps(dir: &Path) {
 }
 
 /// True when a redirect chain that started on https would hop to
-/// http. The panel-relay http shape stays usable only as the
-/// original URL, never as a downgrade target.
+/// http. Downloads are https-only, so this is a downgrade that
+/// must never be followed.
 fn redirect_is_downgrade(previous: &[url::Url], next: &url::Url) -> bool {
     next.scheme() == "http" && previous.iter().any(|u| u.scheme() == "https")
 }
@@ -3101,7 +3218,18 @@ fn validate_apply_request(req: &KernelApplyRequest) -> Result<()> {
         {
             bail!("geodata 文件名不能覆盖元数据或可执行文件: {}", geo.name);
         }
-        if !geo.url.trim().is_empty() && !is_valid_sha256_hex(&geo.sha256) {
+        if !geo.panel_token.is_empty() {
+            validate_panel_file_token(&geo.panel_token).map_err(|_| {
+                anyhow::anyhow!("geodata {} 的 panelToken 格式非法，拒绝下载", geo.name)
+            })?;
+        }
+        // Either download channel (official URL or panel cache
+        // token, the latter with a possibly empty URL) requires
+        // the pinned hash: it is the cache key and the
+        // verification hash on the panel channel.
+        if (!geo.url.trim().is_empty() || !geo.panel_token.is_empty())
+            && !is_valid_sha256_hex(&geo.sha256)
+        {
             bail!("geodata {} 未提供 pinned SHA-256，拒绝下载未经校验的数据文件", geo.name);
         }
     }
@@ -3330,7 +3458,9 @@ async fn stream_response_to_file_and_sha256(
         .await?;
     let mut hasher = Sha256::new();
     let mut total = 0usize;
-    while let Some(chunk) = resp.chunk().await? {
+    // without_url: on the panel-cache channel the response URL
+    // carries the download token, which must never reach an error.
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
         total = total.saturating_add(chunk.len());
         if total > max_bytes {
             bail!("下载内容超出上限 {max_bytes} 字节");
@@ -3792,7 +3922,7 @@ mod tests {
         assert!(validate_apply_request(&req).is_err());
         req.extras = vec![];
         req.geo_data = (0..=MAX_GEO_FILES)
-            .map(|i| GeoFile { name: format!("g{i}.dat"), url: "https://example.com/x".into(), sha256: String::new() })
+            .map(|i| GeoFile { name: format!("g{i}.dat"), url: "https://example.com/x".into(), sha256: String::new(), panel_token: String::new() })
             .collect();
         assert!(validate_apply_request(&req).is_err());
         req.geo_data = vec![];
@@ -3849,6 +3979,7 @@ mod tests {
             name: "geoip.dat".to_string(),
             url: String::new(),
             sha256: String::new(),
+            panel_token: String::new(),
         });
         assert!(validate_apply_request(&req).is_ok());
 
@@ -3889,6 +4020,7 @@ mod tests {
             arch_map: HashMap::new(),
             sha256: HashMap::new(),
             github: None,
+            panel_tokens: HashMap::new(),
         };
         // No pinned hash: same-origin checksum_url does not substitute.
         assert!(required_expected_sha(&dl, "amd64").is_err());
@@ -3941,20 +4073,163 @@ mod tests {
         assert!(validate_download_url("https://github.com:8443/x").is_err());
         assert!(validate_download_url("https://user@github.com/x").is_err());
         assert!(validate_download_url("http://github.com/x").is_err());
-        // Panel relay shape passes (https and http preset), embedded
-        // non-official target does not.
+        // The old panel-relay mirror shape is gone: relay URLs are
+        // just non-allowlisted hosts now, signed or not, https or
+        // http. Panel-cache downloads are built by the agent from
+        // its own panel config, never accepted as a supplied URL —
+        // so even the kernel/file endpoint shape is refused here.
         assert!(validate_download_url(
             "https://panel.example.com/api/v1/open_api/gh/t/123.abc/https://github.com/a/b/releases/x.zip"
         )
-        .is_ok());
+        .is_err());
         assert!(validate_download_url(
             "http://panel.example.com:6365/api/v1/open_api/gh/https://github.com/a/b/x.zip"
         )
-        .is_ok());
+        .is_err());
         assert!(validate_download_url(
             "https://panel.example.com/api/v1/open_api/gh/https://evil.example.com/x.zip"
         )
         .is_err());
+        assert!(validate_download_url(
+            "https://panel.example.com/api/v1/open_api/kernel/file/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?token=x"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn panel_kernel_file_url_building() {
+        let sha = "a".repeat(64);
+        // Base trailing slash trimmed; sha is the path segment,
+        // token the only query parameter.
+        assert_eq!(
+            panel_kernel_file_url("https://panel.example.com/", &sha, "tok123").unwrap(),
+            format!(
+                "https://panel.example.com/api/v1/open_api/kernel/file/{sha}?token=tok123"
+            )
+        );
+        // http panel + port + path prefix (agent's own config).
+        assert_eq!(
+            panel_kernel_file_url("http://127.0.0.1:6365", &sha, "tok123").unwrap(),
+            format!("http://127.0.0.1:6365/api/v1/open_api/kernel/file/{sha}?token=tok123")
+        );
+        // Uppercase pinned hash normalized to lowercase cache key.
+        let upper = "A".repeat(64);
+        assert!(panel_kernel_file_url("https://panel.example.com", &upper, "t")
+            .unwrap()
+            .contains(&format!("/file/{sha}?")));
+        // Token characters outside the unreserved set are
+        // percent-encoded: a token cannot break out of its query
+        // parameter or smuggle a second one.
+        assert_eq!(
+            panel_kernel_file_url("https://panel.example.com", &sha, "a+b/c=&d?e#f").unwrap(),
+            format!(
+                "https://panel.example.com/api/v1/open_api/kernel/file/{sha}?token=a%2Bb%2Fc%3D%26d%3Fe%23f"
+            )
+        );
+        // Label is token-free.
+        let label = panel_kernel_file_label("https://panel.example.com/", &sha);
+        assert_eq!(
+            label,
+            format!(
+                "https://panel.example.com/api/v1/open_api/kernel/file/{sha}?token=<redacted>"
+            )
+        );
+        // Invalid sha / token / base rejected; errors never echo
+        // the token.
+        for (base, hash, token) in [
+            ("https://panel.example.com", "not-a-hash", "tok-secret"),
+            ("https://panel.example.com", sha.as_str(), ""),
+            ("https://panel.example.com", sha.as_str(), "has space-secret"),
+            ("ftp://panel.example.com", sha.as_str(), "tok-secret"),
+            ("https://user@panel.example.com", sha.as_str(), "tok-secret"),
+            ("https://panel.example.com?x=1", sha.as_str(), "tok-secret"),
+            ("https://panel.example.com#frag", sha.as_str(), "tok-secret"),
+            ("https://", sha.as_str(), "tok-secret"),
+            ("", sha.as_str(), "tok-secret"),
+        ] {
+            let err = panel_kernel_file_url(base, hash, token).unwrap_err();
+            assert!(
+                !format!("{err:#}").contains("secret"),
+                "error leaked token: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_file_token_validation() {
+        assert!(validate_panel_file_token("abc123").is_ok());
+        assert!(validate_panel_file_token("exp.sig-_~+/=").is_ok());
+        assert!(validate_panel_file_token(&"a".repeat(1024)).is_ok());
+        assert!(validate_panel_file_token("").is_err());
+        assert!(validate_panel_file_token(&"a".repeat(1025)).is_err());
+        assert!(validate_panel_file_token("has space").is_err());
+        assert!(validate_panel_file_token("line\nbreak").is_err());
+        assert!(validate_panel_file_token("tab\ttoken").is_err());
+        assert!(validate_panel_file_token("令牌").is_err());
+    }
+
+    #[test]
+    fn validate_download_spec_panel_tokens() {
+        let mut dl = KernelDownload {
+            url: String::new(),
+            checksum_url: String::new(),
+            archive: "zip".into(),
+            bin_name: "xray".into(),
+            arch_map: HashMap::new(),
+            sha256: HashMap::from([("amd64".to_string(), "a".repeat(64))]),
+            github: None,
+            panel_tokens: HashMap::from([("amd64".to_string(), "tok123".to_string())]),
+        };
+        assert!(validate_download_spec(&dl).is_ok());
+        // Bad arch key rejected.
+        dl.panel_tokens = HashMap::from([("../amd64".to_string(), "tok123".to_string())]);
+        assert!(validate_download_spec(&dl).is_err());
+        // Empty / malformed token rejected (never silently
+        // downgraded to the direct channel), without leaking it.
+        dl.panel_tokens = HashMap::from([("amd64".to_string(), String::new())]);
+        assert!(validate_download_spec(&dl).is_err());
+        dl.panel_tokens =
+            HashMap::from([("amd64".to_string(), "bad token-secret".to_string())]);
+        let err = validate_download_spec(&dl).unwrap_err();
+        assert!(!format!("{err:#}").contains("secret"), "{err:#}");
+        dl.panel_tokens = HashMap::from([("amd64".to_string(), "a".repeat(1025))]);
+        assert!(validate_download_spec(&dl).is_err());
+        // Entry-count cap.
+        dl.panel_tokens = (0..=MAX_PANEL_TOKENS)
+            .map(|i| (format!("arch{i}"), "tok123".to_string()))
+            .collect();
+        assert!(validate_download_spec(&dl).is_err());
+    }
+
+    #[test]
+    fn validate_apply_request_geodata_panel_token() {
+        use flyx_common::protocol::GeoFile;
+        let mut req = KernelApplyRequest {
+            r#type: "xray".to_string(),
+            ..Default::default()
+        };
+        // Panel cache direct supply: empty url + token + pin passes.
+        req.geo_data.push(GeoFile {
+            name: "geoip.dat".to_string(),
+            url: String::new(),
+            sha256: "b".repeat(64),
+            panel_token: "tok123".to_string(),
+        });
+        assert!(validate_apply_request(&req).is_ok());
+        // Token without pinned hash rejected (pin is cache key +
+        // verification hash).
+        req.geo_data[0].sha256 = String::new();
+        assert!(validate_apply_request(&req).is_err());
+        req.geo_data[0].sha256 = "b".repeat(64);
+        // Malformed token rejected without leaking it.
+        req.geo_data[0].panel_token = "bad token-secret".to_string();
+        let err = validate_apply_request(&req).unwrap_err();
+        assert!(!format!("{err:#}").contains("secret"), "{err:#}");
+        // Token alongside an official URL also passes (panel
+        // channel wins at download time).
+        req.geo_data[0].panel_token = "tok123".to_string();
+        req.geo_data[0].url = "https://github.com/a/b/geoip.dat".to_string();
+        assert!(validate_apply_request(&req).is_ok());
     }
 
     #[test]
@@ -4037,7 +4312,7 @@ mod tests {
     #[test]
     fn redirect_downgrade_detection() {
         let https = url::Url::parse("https://github.com/a/b").unwrap();
-        let http = url::Url::parse("http://panel.example.com/api/v1/open_api/gh/https://github.com/a/b").unwrap();
+        let http = url::Url::parse("http://objects.githubusercontent.com/a/b").unwrap();
         assert!(redirect_is_downgrade(std::slice::from_ref(&https), &http));
         assert!(!redirect_is_downgrade(std::slice::from_ref(&http), &http));
         assert!(!redirect_is_downgrade(std::slice::from_ref(&https), &https));

@@ -1,14 +1,13 @@
 use crate::db::{get_config_value, record_audit, set_config_value};
 use crate::middleware::AuthUser;
 use crate::routes::helpers::{
-    err_code, err_msg, extract_client_ip, fetch_public_http_bytes, i64_field, ok, ok_empty,
-    str_field, ApiResult,
+    err_code, err_msg, extract_client_ip, i64_field, ok, ok_empty, str_field, ApiResult,
 };
 use crate::routes::node::is_valid_node_secret;
 use crate::state::AppState;
 use axum::{
-    extract::{ConnectInfo, Path, State},
-    http::{header, HeaderMap, StatusCode, Uri},
+    extract::{ConnectInfo, State},
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Extension, Json,
 };
@@ -84,8 +83,8 @@ fn is_sensitive_config_key(key: &str) -> bool {
 /// Config keys that are not secrets themselves but change the panel's
 /// trust posture when a backup plants them: lockout switches, outbound
 /// endpoints that receive stored tokens, fetch/SSRF relaxation, the
-/// panel address baked into install commands, download mirrors,
-/// geodata sources, captcha/status-page exposure, theme update
+/// panel address baked into install commands, geodata sources,
+/// captcha/status-page exposure, theme update
 /// sources. Importing them requires confirmSensitive and they are
 /// applied through the same guarded path as a settings save.
 fn is_dangerous_config_key(key: &str) -> bool {
@@ -97,8 +96,6 @@ fn is_dangerous_config_key(key: &str) -> bool {
             | "github_oauth_client_id"
             | "notify_telegram_api_base"
             | "fetch_allow_local"
-            | "github_proxy_enabled"
-            | "github_proxy_url"
             | "panel_direct_url"
             | "ip"
             | "panel_domain"
@@ -146,6 +143,20 @@ fn is_importable_config_key(key: &str) -> bool {
             | "notify_enabled" | "notify_events" | "notify_daily_hour" | "notify_timezone"
             | "notify_latency_loss_pct" | "notify_latency_ms" | "notify_route_change_target"
             | "notify_telegram_chat_id" | "notify_tg_chat_id"
+    )
+}
+
+/// Retired config keys from the removed GitHub download proxy.
+/// Old backups and old settings forms may still carry them: they are
+/// silently ignored everywhere (backup import drops them without a
+/// skippedSensitive entry, a settings save succeeds and deletes any
+/// stored row) instead of erroring or landing back in vite_config.
+/// Kernel/geodata downloads for panel-channel nodes now go through
+/// the content-addressed panel cache (see crate::kernel_cache).
+fn is_legacy_ignored_config_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "github_proxy_enabled" | "github_proxy_url"
     )
 }
 
@@ -671,6 +682,16 @@ fn apply_guarded_config(
     key: &str,
     val_str: &str,
 ) -> Result<(), String> {
+    if is_legacy_ignored_config_key(key) {
+        // Retired proxy keys: saving them (old form / old backup via
+        // the guarded path) is a no-op success that also cleans any
+        // stored row, never an error and never re-stored.
+        let _ = tx.execute(
+            "DELETE FROM vite_config WHERE lower(name) = lower(?1)",
+            params![key.trim()],
+        );
+        return Ok(());
+    }
     let relevant = lockout_relevant_key(key);
     let (pwd_disabled_before, alternative_before) = if relevant {
         (
@@ -1173,197 +1194,6 @@ pub async fn system_check_updates(
     }))
 }
 
-
-// ---------------------------------------------------------------------------
-// GitHub download proxy (面板中转 preset: {panel}/api/v1/open_api/gh)
-//
-// Kernel downloads are rewritten to `{mirror}/{original github url}`.
-// When the mirror is this panel, agents cannot present an admin JWT, so
-// the panel signs the download URL it hands to the agent with a
-// short-lived token (see sign_github_proxy_url). Direct use requires an
-// admin session and `github_proxy_enabled`; a valid panel signature is
-// enough on its own (the panel only signs for download_via_panel nodes
-// and panel-mirror kernel downloads, which must work even when the
-// global acceleration switch is off). Either way the proxy only serves
-// allow-listed GitHub hosts and caps the body.
-// ---------------------------------------------------------------------------
-
-const GITHUB_PROXY_MAX_BYTES: usize = 256 * 1024 * 1024;
-const GITHUB_PROXY_TOKEN_TTL_SECS: i64 = 3600;
-
-/// Signature bound to the exact normalized upstream URL: a token
-/// issued for one kernel archive cannot be replayed against another
-/// GitHub path (previously any signed token proxied any allow-listed
-/// URL for its whole TTL).
-fn github_proxy_signature(secret: &str, exp: i64, upstream: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest =
-        Sha256::digest(format!("flyx-gh-proxy-v2:{exp}:{upstream}:{secret}").as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Insert a signed, expiring token into a panel-mirror download URL of
-/// the form `{origin}/api/v1/open_api/gh/https://github.com/...`.
-/// Non-panel mirrors are returned unchanged.
-pub(crate) fn sign_github_proxy_url(url: &str, secret: &str, now_secs: i64) -> String {
-    let Some(idx) = url.find("/api/v1/open_api/gh/") else {
-        return url.to_string();
-    };
-    let tail = &url[idx + "/api/v1/open_api/gh/".len()..];
-    let upstream = github_proxy_upstream_url(tail, None).unwrap_or_else(|| tail.to_string());
-    let exp = now_secs + GITHUB_PROXY_TOKEN_TTL_SECS;
-    let sig = github_proxy_signature(secret, exp, &upstream);
-    format!(
-        "{}/api/v1/open_api/gh/t/{exp}.{sig}/{}",
-        &url[..idx],
-        tail
-    )
-}
-
-fn github_proxy_token_valid(secret: &str, token: &str, now_secs: i64, upstream: &str) -> bool {
-    let Some((exp_raw, sig)) = token.split_once('.') else {
-        return false;
-    };
-    let Ok(exp) = exp_raw.parse::<i64>() else {
-        return false;
-    };
-    if exp < now_secs || exp > now_secs + GITHUB_PROXY_TOKEN_TTL_SECS + 300 {
-        return false;
-    }
-    let expected = github_proxy_signature(secret, exp, upstream);
-    // Constant-time compare over equal-length hex strings.
-    sig.len() == expected.len()
-        && sig
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
-}
-
-/// Normalize the wildcard tail into an upstream GitHub URL, accepting
-/// `https://github.com/...`, the slash-collapsed `https:/github.com/...`
-/// some proxies produce, and bare `github.com/...`. Only allow-listed
-/// GitHub hosts over https pass.
-fn github_proxy_upstream_url(tail: &str, query: Option<&str>) -> Option<String> {
-    let tail = tail.trim_start_matches('/');
-    let candidate = if let Some(rest) = tail.strip_prefix("https://") {
-        format!("https://{rest}")
-    } else if let Some(rest) = tail.strip_prefix("https:/") {
-        format!("https://{rest}")
-    } else {
-        format!("https://{tail}")
-    };
-    let url = reqwest::Url::parse(&candidate).ok()?;
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return None;
-    }
-    match url.host_str() {
-        Some(
-            "github.com"
-            | "api.github.com"
-            | "raw.githubusercontent.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "codeload.github.com",
-        ) => {}
-        _ => return None,
-    }
-    let mut out = url.to_string();
-    if let Some(q) = query.filter(|q| !q.is_empty()) {
-        out.push('?');
-        out.push_str(q);
-    }
-    Some(out)
-}
-
-fn github_proxy_admin_authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    let header_token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().strip_prefix("Bearer ").unwrap_or(s.trim()).to_string())
-        .unwrap_or_default();
-    let token = if header_token.is_empty() {
-        crate::middleware::extract_cookie_token(headers).unwrap_or_default()
-    } else {
-        header_token
-    };
-    if token.is_empty() {
-        return false;
-    }
-    let Some(claims) = flyx_common::crypto::validate_token(&token, &state.jwt_secret) else {
-        return false;
-    };
-    if claims.role_id != 0 {
-        return false;
-    }
-    let Ok(user_id) = claims.sub.parse::<i64>() else {
-        return false;
-    };
-    crate::middleware::check_user_auth_state(state, user_id, &claims).is_some()
-}
-
-pub async fn github_proxy(
-    State(state): State<AppState>,
-    Path(tail): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
-) -> impl IntoResponse {
-    // Bandwidth-amplification guard: even signed/admin callers are
-    // capped per client IP (kernel downloads are a handful per node).
-    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
-    if !state.check_rate_limit_ns("gh_proxy_ip", &client_ip, 60, 60).await {
-        return (StatusCode::TOO_MANY_REQUESTS, "请求过于频繁，请稍后再试").into_response();
-    }
-    let enabled = state
-        .db
-        .get()
-        .ok()
-        .and_then(|conn| get_config_value(&conn, "github_proxy_enabled"))
-        .is_some_and(|v| config_truthy(&v));
-    // Optional signed-token segment issued to agents by the panel.
-    // The signature covers the normalized upstream URL (path+query),
-    // so it is verified only after normalization.
-    let (tail, token) = match tail.strip_prefix("t/") {
-        Some(rest) => match rest.split_once('/') {
-            Some((token, upstream)) => (upstream.to_string(), Some(token.to_string())),
-            None => (tail.clone(), None),
-        },
-        None => (tail.clone(), None),
-    };
-    let Some(upstream) = github_proxy_upstream_url(&tail, uri.query()) else {
-        return (StatusCode::BAD_REQUEST, "仅代理 GitHub 域名").into_response();
-    };
-    let signed_ok = token.as_deref().is_some_and(|t| {
-        github_proxy_token_valid(&state.jwt_secret, t, Utc::now().timestamp(), &upstream)
-    });
-    if !signed_ok {
-        // Unsigned use is admin-only and still gated by the global
-        // acceleration switch; signed agent downloads are not.
-        if !enabled {
-            return (StatusCode::FORBIDDEN, "GitHub 加速未开启").into_response();
-        }
-        if !github_proxy_admin_authorized(&state, &headers) {
-            return (StatusCode::UNAUTHORIZED, "需要管理员登录或有效的面板签名").into_response();
-        }
-    }
-    match fetch_public_http_bytes(&upstream, Some("flyx-panel"), GITHUB_PROXY_MAX_BYTES).await {
-        Ok((body, upstream_headers)) => {
-            let mut resp_headers = HeaderMap::new();
-            if let Some(ct) = upstream_headers.get(header::CONTENT_TYPE) {
-                resp_headers.insert(header::CONTENT_TYPE, ct.clone());
-            }
-            if let Some(cd) = upstream_headers.get(header::CONTENT_DISPOSITION) {
-                resp_headers.insert(header::CONTENT_DISPOSITION, cd.clone());
-            }
-            (StatusCode::OK, resp_headers, body).into_response()
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "github proxy download failed");
-            (StatusCode::BAD_GATEWAY, "GitHub 代理下载失败").into_response()
-        }
-    }
-}
 
 /// Backup type selection. The settings UI offers six legacy types;
 /// selecting all six (or sending no types) is a full backup and also
@@ -2144,6 +1974,11 @@ pub async fn backup_import(
                             k,
                             "jwt_secret 永不从备份导入",
                         ));
+                        continue;
+                    }
+                    if is_legacy_ignored_config_key(k) {
+                        // Retired proxy keys in an old backup: drop
+                        // silently, do not store, do not report.
                         continue;
                     }
                     if !is_importable_config_key(k) {
@@ -3490,7 +3325,7 @@ mod tests {
     fn dangerous_and_importable_config_keys() {
         for key in [
             "admin_password_login_disabled", "notify_telegram_api_base",
-            "fetch_allow_local", "github_proxy_url", "panel_direct_url", "ip", "geodata_files",
+            "fetch_allow_local", "panel_direct_url", "ip", "geodata_files",
             "captcha_enabled", "status_page_enabled", "status_page_title",
             "status_theme_src_default", "status_theme_selected",
         ] {
@@ -3506,6 +3341,15 @@ mod tests {
                     "notify_sent_node_expiry", "gist_backup_token"] {
             assert!(!is_importable_config_key(key), "{key}");
         }
+        // Retired GitHub-proxy keys: not dangerous, not importable,
+        // explicitly ignored so old backups/forms neither error nor
+        // re-store them.
+        for key in ["github_proxy_enabled", "github_proxy_url", " GitHub_Proxy_URL "] {
+            assert!(is_legacy_ignored_config_key(key), "{key}");
+            assert!(!is_dangerous_config_key(key), "{key}");
+            assert!(!is_importable_config_key(key), "{key}");
+        }
+        assert!(!is_legacy_ignored_config_key("panel_direct_url"));
     }
 
     #[test]
@@ -3719,53 +3563,6 @@ mod tests {
         assert!(!version_is_newer("4.0.1", "not-a-version"));
         assert_eq!(current_panel_version("4.0.0-rust"), env!("CARGO_PKG_VERSION"));
         assert_eq!(current_panel_version(" 9.9.9 "), "9.9.9");
-    }
-
-    #[test]
-    fn github_proxy_url_allowlist_and_signing() {
-        assert_eq!(
-            github_proxy_upstream_url("https://github.com/a/b/releases/download/v1/x.zip", None)
-                .as_deref(),
-            Some("https://github.com/a/b/releases/download/v1/x.zip")
-        );
-        assert!(github_proxy_upstream_url("https:/raw.githubusercontent.com/a/b/main/x", None).is_some());
-        assert!(github_proxy_upstream_url("github.com/a/b", Some("x=1")).unwrap().ends_with("?x=1"));
-        assert!(github_proxy_upstream_url("https://evil.example/a", None).is_none());
-        assert!(github_proxy_upstream_url("https://github.com.evil.example/a", None).is_none());
-        assert!(github_proxy_upstream_url("https://user@github.com/a", None).is_none());
-
-        let signed = sign_github_proxy_url(
-            "http://panel.example:6365/api/v1/open_api/gh/https://github.com/a/b/x.zip",
-            "secret",
-            1_000,
-        );
-        let token = signed
-            .split("/gh/t/")
-            .nth(1)
-            .and_then(|rest| rest.split('/').next())
-            .unwrap();
-        let upstream = "https://github.com/a/b/x.zip";
-        assert!(github_proxy_token_valid("secret", token, 1_500, upstream));
-        assert!(!github_proxy_token_valid("secret", token, 1_000 + 3601, upstream));
-        assert!(!github_proxy_token_valid("other", token, 1_500, upstream));
-        // Bound to the URL: replay against another path/query fails.
-        assert!(!github_proxy_token_valid(
-            "secret",
-            token,
-            1_500,
-            "https://github.com/a/b/other.zip"
-        ));
-        assert!(!github_proxy_token_valid(
-            "secret",
-            token,
-            1_500,
-            "https://github.com/a/b/x.zip?x=1"
-        ));
-        // Public mirrors are not panel-signed.
-        assert_eq!(
-            sign_github_proxy_url("https://mirror.example/https://github.com/a", "secret", 1),
-            "https://mirror.example/https://github.com/a"
-        );
     }
 
     #[test]

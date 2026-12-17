@@ -292,7 +292,7 @@ const NodeCardBody = memo(function NodeCardBody({
               <Chip
                 color="primary"
                 size="sm"
-                title={t("agent 升级和内核下载经面板拉取")}
+                title={t("agent 升级/安装、内核与 geodata 经面板缓存拉取")}
                 variant="flat"
               >
                 {t("面板通道")}

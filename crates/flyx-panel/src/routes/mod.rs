@@ -99,13 +99,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/node/nftables/test", post(node::node_nftables_test))
         .route("/api/v1/node/nftables/reconcile", post(node::node_nftables_reconcile))
         .route("/api/v1/node/nftables/clear", post(node::node_nftables_clear))
-        .route("/api/v1/open_api/gh/{*tail}", get(config::github_proxy))
         .route("/api/v1/open_api/agent/challenge", get(node::agent_challenge))
         .route("/api/v1/open_api/agent/install.sh", get(node::agent_install_script))
         .route("/api/v1/open_api/agent/binary", get(node::agent_binary_download))
         .route(
             "/api/v1/open_api/agent/release/{version}/{file}",
             get(crate::agent_cache::agent_release_download),
+        )
+        .route(
+            "/api/v1/open_api/kernel/file/{sha256}",
+            get(crate::kernel_cache::kernel_file_download),
         )
         // Tunnels
         .route("/api/v1/tunnel/list", post(tunnel::tunnel_list))

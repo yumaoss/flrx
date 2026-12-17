@@ -221,7 +221,7 @@ export function NodeFormModal({
                   }
                 />
                 <SwitchTile
-                  help="国内机器封 443 时，agent 升级和内核下载改经面板拉取；需先在系统设置填「面板直连地址」，并在升级弹窗缓存发布包"
+                  help="开启后 agent 升级/安装、内核与 geodata 下载均经面板缓存拉取（面板先从 GitHub 下载、校验后缓存），节点不用直连 GitHub；适用于封 443 的国内机器。需先在系统设置填「面板直连地址」，agent 发布包仍需先在升级弹窗缓存到面板"
                   isSelected={form.downloadViaPanel}
                   label="下载走面板通道"
                   onChange={(v) => set("downloadViaPanel", v)}

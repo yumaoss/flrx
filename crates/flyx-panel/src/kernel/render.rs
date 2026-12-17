@@ -2487,45 +2487,11 @@ pub fn build_kernel_apply_request(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let (node_id, kernel_type, version, enabled) = krow;
-    // The acceleration switch gates the mirror: off means direct
-    // GitHub downloads even if a proxy URL is still configured.
-    // Exception: download_via_panel nodes cannot reach GitHub at
-    // all, so their kernel downloads always relay through the panel
-    // (direct address first), regardless of the global switch; the
-    // signed URL is accepted by the proxy endpoint on signature
-    // alone (see routes::config::github_proxy).
-    let download_via_panel = conn
-        .query_row(
-            "SELECT COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
-            params![node_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .is_some_and(|v| v != 0);
-    let proxy_enabled = get_config_value(conn, "github_proxy_enabled")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
-    let mirror = if download_via_panel {
-        match crate::agent_cache::panel_relay_base(conn) {
-            Some(base) => format!("{base}/api/v1/open_api/gh"),
-            None => {
-                tracing::warn!(
-                    node_id,
-                    "download_via_panel node has no panel_direct_url/ip configured; kernel download falls back to global mirror setting"
-                );
-                if proxy_enabled {
-                    get_config_value(conn, "github_proxy_url").unwrap_or_default()
-                } else {
-                    String::new()
-                }
-            }
-        }
-    } else if proxy_enabled {
-        get_config_value(conn, "github_proxy_url").unwrap_or_default()
-    } else {
-        String::new()
-    };
+    // Download URLs are always the official direct ones; there is no
+    // mirror/proxy rewriting. download_via_panel nodes instead get
+    // panel-cache tokens filled in at sync time (sync_node_kernel),
+    // which needs async panel-side downloads and so cannot happen in
+    // this synchronous render.
     let sha_overrides = get_config_value(conn, KERNEL_SHA256_OVERRIDES_KEY).unwrap_or_default();
     let geodata_config = get_config_value(conn, GEODATA_FILES_KEY).unwrap_or_default();
     // M20: an enabled kernel must have a pinned-hash download spec for
@@ -2534,7 +2500,7 @@ pub fn build_kernel_apply_request(
     // A disabled kernel only needs the stop path, so it is exempt.
     let download = if enabled != 0 {
         Some(
-            kernel_download_spec(&kernel_type, &version, &mirror, &sha_overrides)
+            kernel_download_spec(&kernel_type, &version, &sha_overrides)
                 .map_err(|e| anyhow!(e))?,
         )
     } else {
@@ -3852,6 +3818,95 @@ fn render_mieru(
     Ok((files, vec!["run".into()], processes))
 }
 
+/// Expand a kernel download URL template for one arch: `{VERSION}`
+/// is the request version without a leading `v` (Snell `latest`
+/// templates already carry the pinned 5.0.1 and have no placeholder),
+/// `{ARCH}` is the mapped arch name keying `download.sha256`.
+fn expand_kernel_download_url(template: &str, version: &str, arch: &str) -> String {
+    let version = version.trim();
+    let version = version.strip_prefix('v').unwrap_or(version);
+    template
+        .replace("{VERSION}", version)
+        .replace("{ARCH}", arch)
+}
+
+/// For an enabled kernel on a `download_via_panel` node, ensure every
+/// file the agent will need (each arch of the kernel archive, each
+/// geodata file) is in the panel kernel cache and fill in the
+/// per-node download tokens. Other nodes are left untouched: empty
+/// tokens mean the agent downloads from the official URL directly.
+/// Tokens are deliberately not part of `req.hash` (computed at render
+/// time), so a re-sync with unchanged config is not churned by fresh
+/// token nonces.
+async fn fill_panel_download_tokens(
+    state: &AppState,
+    req: &mut KernelApplyRequest,
+    node_id: i64,
+) -> Result<()> {
+    if !req.enabled {
+        return Ok(());
+    }
+    let download_via_panel = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .is_some_and(|v| v != 0);
+    if !download_via_panel {
+        return Ok(());
+    }
+    let now = Utc::now().timestamp();
+    let version = req.version.clone();
+    if let Some(download) = req.download.as_mut() {
+        let template = download.url.clone();
+        // Sorted for a deterministic first failure across archs.
+        let mut archs: Vec<(String, String)> = download
+            .sha256
+            .iter()
+            .map(|(arch, sha)| (arch.clone(), sha.clone()))
+            .collect();
+        archs.sort();
+        for (arch, sha256) in archs {
+            let url = expand_kernel_download_url(&template, &version, &arch);
+            crate::kernel_cache::ensure_kernel_file_cached(state, &url, &sha256)
+                .await
+                .map_err(|e| {
+                    anyhow!("面板缓存内核文件失败（架构 {arch}），未下发指令: {e}")
+                })?;
+            let token = crate::kernel_cache::issue_kernel_file_token(
+                &state.jwt_secret,
+                node_id,
+                &sha256,
+                now,
+            );
+            download.panel_tokens.insert(arch, token);
+        }
+    }
+    for geo in req.geo_data.iter_mut() {
+        crate::kernel_cache::ensure_kernel_file_cached(state, &geo.url, &geo.sha256)
+            .await
+            .map_err(|e| {
+                anyhow!("面板缓存 geodata 文件 {} 失败，未下发指令: {e}", geo.name)
+            })?;
+        geo.panel_token = crate::kernel_cache::issue_kernel_file_token(
+            &state.jwt_secret,
+            node_id,
+            &geo.sha256,
+            now,
+        );
+    }
+    Ok(())
+}
+
 pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
     let (node_id, req) = {
         let conn = state.db.get()?;
@@ -3886,16 +3941,22 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
         }
         build_kernel_apply_request(&conn, kernel_id)?
     };
-    // Panel-relay mirror URLs get a short-lived signature so the agent
-    // can download without an admin session; the endpoint rejects
-    // unsigned non-admin requests.
+    // download_via_panel nodes cannot reach the official download
+    // hosts: cache every kernel archive / geodata file on the panel
+    // first and hand the agent per-file panel tokens. Any cache
+    // failure is explicit, records last_error like a dispatch
+    // failure, and no command is sent (a token for a file the panel
+    // does not hold would strand the agent mid-apply).
     let mut req = req;
-    if let Some(download) = req.download.as_mut() {
-        download.url = crate::routes::config::sign_github_proxy_url(
-            &download.url,
-            &state.jwt_secret,
-            Utc::now().timestamp(),
-        );
+    if let Err(e) = fill_panel_download_tokens(state, &mut req, node_id).await {
+        let message = e.to_string();
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "UPDATE node_kernel SET status = 'error', last_error = ?1, updated_time = ?2 WHERE id = ?3",
+                params![message, Utc::now().timestamp_millis(), kernel_id],
+            );
+        }
+        return Err(e);
     }
     let hash = req.hash.clone();
     let payload = serde_json::to_value(&req)?;
@@ -5439,5 +5500,35 @@ mod tests {
         // Per-user SS keeps its server PSK; ShadowTLS wrapper rotates.
         assert!(get(3, "settings").contains("old-ss"));
         assert!(!get(3, "security").contains("old-st"));
+    }
+
+    #[test]
+    fn kernel_download_url_expansion() {
+        assert_eq!(
+            expand_kernel_download_url(
+                "https://github.com/XTLS/Xray-core/releases/download/v{VERSION}/Xray-linux-{ARCH}.zip",
+                "v25.1.1",
+                "64"
+            ),
+            "https://github.com/XTLS/Xray-core/releases/download/v25.1.1/Xray-linux-64.zip"
+        );
+        assert_eq!(
+            expand_kernel_download_url(
+                "https://github.com/SagerNet/sing-box/releases/download/v{VERSION}/sing-box-{VERSION}-linux-{ARCH}-musl.tar.gz",
+                "1.14.9",
+                "arm64"
+            ),
+            "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-arm64-musl.tar.gz"
+        );
+        // Snell latest: the template already carries the pinned
+        // version, only {ARCH} expands.
+        assert_eq!(
+            expand_kernel_download_url(
+                "https://dl.nssurge.com/snell/snell-server-v5.0.1-linux-{ARCH}.zip",
+                "latest",
+                "aarch64"
+            ),
+            "https://dl.nssurge.com/snell/snell-server-v5.0.1-linux-aarch64.zip"
+        );
     }
 }

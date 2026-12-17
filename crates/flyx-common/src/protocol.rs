@@ -247,11 +247,13 @@ pub struct GitHubReleaseSpec {
     #[serde(default)]
     pub tag: String,
     pub asset: String,
-    #[serde(default)]
-    pub proxy: String,
+    // The old `proxy` mirror/relay field is gone: restricted-network
+    // downloads go through the panel file cache instead (see
+    // `KernelDownload::panel_tokens`). An old panel still sending
+    // `proxy` is tolerated — serde ignores unknown fields.
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct KernelDownload {
     pub url: String,
     #[serde(rename = "checksumUrl", default)]
@@ -265,6 +267,41 @@ pub struct KernelDownload {
     pub sha256: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GitHubReleaseSpec>,
+    /// Panel file-cache download tokens, keyed by the *mapped* arch
+    /// name (the `arch_map` value for this host, same key space as
+    /// `sha256`). When an entry exists for the host's mapped arch,
+    /// the agent fetches the archive from its own configured panel
+    /// origin — `GET {panel}/api/v1/open_api/kernel/file/{sha256}
+    /// ?token=...` — instead of the GitHub/official URL, and never
+    /// falls back to direct download on failure. The pinned
+    /// `sha256` for that arch is both the cache key and the
+    /// verification hash. Tokens are short-lived credentials.
+    /// Absent on old panels (agent downloads directly).
+    #[serde(rename = "panelTokens", default, skip_serializing_if = "HashMap::is_empty")]
+    pub panel_tokens: HashMap<String, String>,
+}
+
+// Manual Debug: panel tokens are credentials and must never reach a
+// log. Arch keys are shown (they identify which entries exist);
+// values are redacted.
+impl std::fmt::Debug for KernelDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut panel_arches: Vec<&String> = self.panel_tokens.keys().collect();
+        panel_arches.sort();
+        f.debug_struct("KernelDownload")
+            .field("url", &self.url)
+            .field("checksum_url", &self.checksum_url)
+            .field("archive", &self.archive)
+            .field("bin_name", &self.bin_name)
+            .field("arch_map", &self.arch_map)
+            .field("sha256", &self.sha256)
+            .field("github", &self.github)
+            .field(
+                "panel_tokens",
+                &format!("{{arches: {panel_arches:?}, tokens: <redacted>}}"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -292,7 +329,7 @@ pub struct KernelFile {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct GeoFile {
     pub name: String,
     pub url: String,
@@ -300,6 +337,34 @@ pub struct GeoFile {
     /// without a valid hash. Default keeps old panels compatible.
     #[serde(default)]
     pub sha256: String,
+    /// Panel file-cache download token. When non-empty the agent
+    /// fetches the file from its own configured panel origin —
+    /// `GET {panel}/api/v1/open_api/kernel/file/{sha256}?token=...`
+    /// — instead of `url` (which may then be empty: panel cache
+    /// direct supply), and never falls back to the URL on failure.
+    /// Short-lived credential. Absent on old panels.
+    #[serde(rename = "panelToken", default, skip_serializing_if = "String::is_empty")]
+    pub panel_token: String,
+}
+
+// Manual Debug: the panel token is a credential and must never
+// reach a log.
+impl std::fmt::Debug for GeoFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeoFile")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("sha256", &self.sha256)
+            .field(
+                "panel_token",
+                &if self.panel_token.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -620,5 +685,61 @@ mod tests {
         })
         .unwrap();
         assert!(!wire.contains("panelDownload"), "{wire}");
+    }
+
+    #[test]
+    fn kernel_download_panel_tokens_compat() {
+        // Old panel: no panelTokens, and the removed github.proxy
+        // mirror field is still sent — both must parse (unknown
+        // fields are ignored), with no panel channel selected.
+        let dl: KernelDownload = serde_json::from_str(
+            r#"{"url":"https://github.com/a/b/releases/download/v1/x.zip","archive":"zip","binName":"xray","sha256":{"amd64":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"github":{"repo":"a/b","tag":"v1","asset":"x.zip","proxy":"https://panel.example.com/api/v1/open_api/gh/"}}"#,
+        )
+        .unwrap();
+        assert!(dl.panel_tokens.is_empty());
+        assert_eq!(dl.github.as_ref().unwrap().repo, "a/b");
+        // Re-serializing drops the dead proxy field and omits the
+        // empty panelTokens, so the wire shape stays minimal.
+        let wire = serde_json::to_string(&dl).unwrap();
+        assert!(!wire.contains("proxy"), "{wire}");
+        assert!(!wire.contains("panelTokens"), "{wire}");
+
+        // New panel: panelTokens keyed by mapped arch.
+        let dl: KernelDownload = serde_json::from_str(
+            r#"{"url":"","archive":"zip","binName":"xray","archMap":{"amd64":"64"},"sha256":{"64":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"panelTokens":{"64":"tok-secret-1","arm64-v8a":"tok-secret-2"}}"#,
+        )
+        .unwrap();
+        assert_eq!(dl.panel_tokens.get("64").map(String::as_str), Some("tok-secret-1"));
+        assert_eq!(dl.panel_tokens.len(), 2);
+        let wire = serde_json::to_string(&dl).unwrap();
+        assert!(wire.contains("\"panelTokens\""), "{wire}");
+        // Debug never leaks token values, only arch keys.
+        let dbg = format!("{dl:?}");
+        assert!(!dbg.contains("tok-secret"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+    }
+
+    #[test]
+    fn geo_file_panel_token_compat() {
+        // Old panel: no panelToken field.
+        let geo: GeoFile = serde_json::from_str(
+            r#"{"name":"geoip.dat","url":"https://github.com/a/b/geoip.dat","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+        )
+        .unwrap();
+        assert!(geo.panel_token.is_empty());
+        let wire = serde_json::to_string(&geo).unwrap();
+        assert!(!wire.contains("panelToken"), "{wire}");
+
+        // New panel: cache-direct supply, url may be empty.
+        let geo: GeoFile = serde_json::from_str(
+            r#"{"name":"geoip.dat","url":"","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","panelToken":"geo-tok-secret"}"#,
+        )
+        .unwrap();
+        assert_eq!(geo.panel_token, "geo-tok-secret");
+        let wire = serde_json::to_string(&geo).unwrap();
+        assert!(wire.contains("\"panelToken\":\"geo-tok-secret\""), "{wire}");
+        let dbg = format!("{geo:?}");
+        assert!(!dbg.contains("geo-tok-secret"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
     }
 }

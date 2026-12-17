@@ -134,7 +134,7 @@ pub fn panel_public_base(conn: &Connection) -> Option<String> {
 
 /// Base URL a `download_via_panel` node should use to reach the
 /// panel: the direct address when configured, else the public one.
-pub fn panel_relay_base(conn: &Connection) -> Option<String> {
+pub fn panel_download_base(conn: &Connection) -> Option<String> {
     panel_direct_base(conn).or_else(|| panel_public_base(conn))
 }
 
@@ -178,7 +178,7 @@ fn version_dir(dir: &FsPath, version: &str) -> PathBuf {
     dir.join(format!("v{version}"))
 }
 
-fn set_perms(path: &FsPath, mode: u32) {
+pub(crate) fn set_perms(path: &FsPath, mode: u32) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -190,7 +190,7 @@ fn set_perms(path: &FsPath, mode: u32) {
     }
 }
 
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     use rand::RngCore;
     let mut buf = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut buf);
@@ -363,7 +363,7 @@ fn prune_cache(dir: &FsPath, keep_version: &str) {
     }
 }
 
-async fn sha256_file(path: &FsPath) -> Option<String> {
+pub(crate) async fn sha256_file(path: &FsPath) -> Option<String> {
     let mut file = tokio::fs::File::open(path).await.ok()?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 65_536];

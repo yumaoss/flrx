@@ -32,7 +32,10 @@ async fn main() -> anyhow::Result<()> {
     let nft = Arc::new(NftForwardManager::new(&cfg.data_dir));
     nft.restore_on_startup().await;
 
-    let kernel = Arc::new(KernelManager::new(&cfg.data_dir));
+    // Panel file-cache downloads are built from the agent's own
+    // configured panel origin; an invalid scheme yields None and
+    // such downloads fail explicitly (no GitHub fallback).
+    let kernel = Arc::new(KernelManager::new(&cfg.data_dir, cfg.http_base_url().ok()));
     kernel.restore_on_startup().await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 

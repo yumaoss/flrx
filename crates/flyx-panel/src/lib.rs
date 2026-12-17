@@ -7,6 +7,7 @@ pub mod failover;
 pub mod gist_backup;
 pub mod jobs;
 pub mod kernel;
+pub mod kernel_cache;
 pub mod master_key;
 pub mod middleware;
 pub mod nft_sync;
