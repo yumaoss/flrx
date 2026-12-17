@@ -192,12 +192,13 @@ fn load_relay_entries(conn: &Connection) -> HashMap<i64, Vec<RelayEntry>> {
     map
 }
 
-fn set_node_meta(node: &mut ShareNode, original: &str, source_id: i64, line: &str, relay_id: i64) {
+fn set_node_meta(node: &mut ShareNode, original: &str, source_id: i64, external: bool, line: &str, relay_id: i64) {
     if !node.extra.is_object() { node.extra = json!({}); }
     if let Some(obj) = node.extra.as_object_mut() {
         obj.entry("_original").or_insert_with(|| json!(original));
         obj.insert("_sourceId".into(), json!(source_id));
-        obj.insert("_own".into(), json!(source_id == 0));
+        obj.insert("_external".into(), json!(external || source_id > 0));
+        obj.insert("_own".into(), json!(!external && source_id == 0));
         obj.insert("_line".into(), json!(line));
         obj.insert("_relayId".into(), json!(relay_id));
     }
@@ -227,9 +228,12 @@ fn fetch_nodes_by_selector(
                 CASE WHEN ib.share_port > 0 THEN ib.share_port ELSE ib.port END,
                 ib.settings, ib.transport, ib.security, ib.extra, n.region, ib.tags, ib.remark, ib.source_id,
                 ib.relay_only, ib.accept_proxy_protocol, COALESCE(ib.share_address_mode, 'auto'),
-                COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, '')
+                COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, ''),
+                COALESCE(ib.external, 0), COALESCE(rs.relay_only, 0),
+                CASE WHEN ib.source_id > 0 THEN COALESCE(rs.enabled, 0) ELSE 1 END
          FROM node_inbound ib
          LEFT JOIN node n ON n.id = ib.node_id
+         LEFT JOIN remote_source rs ON rs.id = ib.source_id
          WHERE ib.enabled = 1
          ORDER BY ib.inx ASC, ib.id ASC",
     ) {
@@ -259,12 +263,21 @@ fn fetch_nodes_by_selector(
             r.get::<_, String>(16)?,
             r.get::<_, String>(17)?,
             r.get::<_, String>(18)?,
+            r.get::<_, i32>(19)? != 0,
+            r.get::<_, i32>(20)? != 0,
+            r.get::<_, i32>(21)? != 0,
         ))
     }) {
-        for (id, name, protocol, share_host, port, settings_s, transport_s, security_s, extra_s, region, tags, remark, src_id, relay_only, accept_proxy_protocol, share_mode, server_ip, server_ip_v4, server_ip_v6) in rows.flatten() {
+        for (id, name, protocol, share_host, port, settings_s, transport_s, security_s, extra_s, region, tags, remark, src_id, relay_only, accept_proxy_protocol, share_mode, server_ip, server_ip_v4, server_ip_v6, external, source_relay_only, source_enabled) in rows.flatten() {
             if !source_all && !wanted_ibs.contains(&id) && (src_id == 0 || !wanted_srcs.contains(&src_id)) {
                 continue;
             }
+            // A disabled (or deleted) remote source delivers nothing,
+            // even when its nodes were explicitly selected.
+            if src_id > 0 && !source_enabled {
+                continue;
+            }
+            let external = external || src_id > 0;
             let extra: Value = crate::kernel::render::normalize_extra(
                 &serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})),
             );
@@ -286,7 +299,7 @@ fn fetch_nodes_by_selector(
             // into relay-only): the direct address must never appear in
             // a subscription. Only relay entries are emitted; with no
             // usable relay the inbound contributes nothing.
-            let relay_only = relay_only || accept_proxy_protocol;
+            let relay_only = relay_only || accept_proxy_protocol || (src_id > 0 && source_relay_only);
             if !relay_only {
                 // shareAddressMode picks the dial address; imported
                 // nodes (no node row) keep their stored server.
@@ -312,7 +325,7 @@ fn fetch_nodes_by_selector(
                         port: port as u16,
                         ..base.clone()
                     };
-                    set_node_meta(&mut direct, &name, src_id, "direct", 0);
+                    set_node_meta(&mut direct, &name, src_id, external, "direct", 0);
                     out.push(direct);
                 }
             }
@@ -342,7 +355,7 @@ fn fetch_nodes_by_selector(
                         },
                         ..relay_base
                     };
-                    set_node_meta(&mut relay_node, &name, src_id, "relay", entry.id);
+                    set_node_meta(&mut relay_node, &name, src_id, external, "relay", entry.id);
                     out.push(relay_node);
                 }
             }
@@ -3240,17 +3253,18 @@ mod tests {
                share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
                security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
                relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
-               share_address_mode TEXT);
+               share_address_mode TEXT, external INTEGER DEFAULT 0);
+             CREATE TABLE remote_source (id INTEGER PRIMARY KEY, relay_only INTEGER, enabled INTEGER);
              CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
              CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
              CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
                name TEXT, share_host TEXT);
              INSERT INTO node VALUES (1, '10.0.0.1', '', '', 'HK'), (2, '10.0.0.2', '203.0.113.9', '', 'JP');
              INSERT INTO node_inbound VALUES
-               (1, 1, 'direct', 'vless', '', 0, 443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 0, 'auto'),
-               (2, 1, 'relayonly', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 1, 'auto'),
-               (3, 1, 'relayonly-norelay', 'vless', '', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 2, 'auto'),
-               (4, 1, 'proxyproto', 'vless', '', 0, 10443, '{}', '{}', '{}', '{}', '', '', 0, 0, 1, 1, 3, 'auto');
+               (1, 1, 'direct', 'vless', '', 0, 443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 0, 'auto', 0),
+               (2, 1, 'relayonly', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 1, 'auto', 0),
+               (3, 1, 'relayonly-norelay', 'vless', '', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 2, 'auto', 0),
+               (4, 1, 'proxyproto', 'vless', '', 0, 10443, '{}', '{}', '{}', '{}', '', '', 0, 0, 1, 1, 3, 'auto', 0);
              INSERT INTO forward VALUES (10, 'fwd-a', 1), (11, 'fwd-off', 0);
              INSERT INTO forward_port VALUES (10, 2, 31000, 0), (11, 2, 31001, 0);
              INSERT INTO node_inbound_relay VALUES
@@ -3280,6 +3294,59 @@ mod tests {
     }
 
     #[test]
+    fn external_and_remote_source_gates_in_collect() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, server_ip_v6 TEXT, region TEXT);
+             CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, node_id INTEGER, name TEXT, protocol TEXT,
+               share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
+               security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
+               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
+               share_address_mode TEXT, external INTEGER DEFAULT 0);
+             CREATE TABLE remote_source (id INTEGER PRIMARY KEY, relay_only INTEGER, enabled INTEGER);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
+               name TEXT, share_host TEXT);
+             INSERT INTO node VALUES (1, '10.0.0.1', '', '', 'HK');
+             INSERT INTO remote_source VALUES (7, 1, 1), (8, 0, 0);
+             INSERT INTO node_inbound VALUES
+               (1, 0, 'manual-import', 'vless', 'up.example.com', 0, 443,
+                '{\"uuid\":\"upstream-uuid\"}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 0, 'auto', 1),
+               (2, 0, 'src-relayonly', 'vless', 'up2.example.com', 0, 443,
+                '{\"uuid\":\"u2\"}', '{}', '{}', '{}', '', '', 7, 0, 0, 1, 1, 'auto', 1),
+               (3, 0, 'src-disabled', 'vless', 'up3.example.com', 0, 443,
+                '{\"uuid\":\"u3\"}', '{}', '{}', '{}', '', '', 8, 0, 0, 1, 2, 'auto', 1),
+               (4, 0, 'src-deleted', 'vless', 'up4.example.com', 0, 443,
+                '{\"uuid\":\"u4\"}', '{}', '{}', '{}', '', '', 99, 0, 0, 1, 3, 'auto', 1);",
+        )
+        .unwrap();
+        let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
+        let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        // Source relayOnly with no relay emits nothing; disabled and
+        // deleted sources emit nothing even under source_all.
+        assert_eq!(names, vec!["manual-import"]);
+        assert_eq!(
+            nodes[0].extra.get("_external").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            nodes[0].extra.get("_own").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        // Subscription credential must not override the upstream one.
+        let (body, _) = render_subscription_body(
+            &nodes,
+            "clash",
+            Some("sub-uuid"),
+            Some("sub-password"),
+            Some("sub-1"),
+        );
+        assert!(body.contains("upstream-uuid"), "{body}");
+        assert!(!body.contains("sub-uuid"), "{body}");
+    }
+
+    #[test]
     fn share_address_mode_and_relay_strips_port_hopping() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -3288,7 +3355,8 @@ mod tests {
                share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
                security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
                relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
-               share_address_mode TEXT);
+               share_address_mode TEXT, external INTEGER DEFAULT 0);
+             CREATE TABLE remote_source (id INTEGER PRIMARY KEY, relay_only INTEGER, enabled INTEGER);
              CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
              CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
              CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
@@ -3298,9 +3366,9 @@ mod tests {
              INSERT INTO node_inbound VALUES
                (1, 1, 'v6', 'hysteria2', '', 0, 443,
                 '{\"password\":\"p\",\"portHopping\":\"20000-30000\"}', '{}',
-                '{\"type\":\"tls\",\"sni\":\"cdn.example.com\"}', '{}', '', '', 0, 0, 0, 1, 0, 'ipv6'),
-               (2, 1, 'v4', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 1, 'ipv4'),
-               (3, 1, 'custom', 'vless', 'share.example.com', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 2, 'custom');
+                '{\"type\":\"tls\",\"sni\":\"cdn.example.com\"}', '{}', '', '', 0, 0, 0, 1, 0, 'ipv6', 0),
+               (2, 1, 'v4', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 1, 'ipv4', 0),
+               (3, 1, 'custom', 'vless', 'share.example.com', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 2, 'custom', 0);
              INSERT INTO forward VALUES (10, 'fwd-a', 1);
              INSERT INTO forward_port VALUES (10, 2, 31000, 0);
              INSERT INTO node_inbound_relay VALUES (1, 1, 10, 'hy2 via jp', '');",
@@ -4175,7 +4243,7 @@ mod template_tests {
             transport: json!({}), security: json!({}), extra: json!({}),
             region: region.into(), tags: String::new(), remark: String::new(),
         };
-        set_node_meta(&mut n, name, 0, line, relay_id);
+        set_node_meta(&mut n, name, 0, false, line, relay_id);
         n
     }
 
@@ -4273,11 +4341,11 @@ mod template_tests {
         let mut remote = node("远程节点");
         remote.protocol = "trojan".into();
         remote.settings = json!({"uuid": "upstream-uuid", "password": "upstream-pwd", "username": "upstream-user"});
-        set_node_meta(&mut remote, "远程节点", 7, "direct", 0);
+        set_node_meta(&mut remote, "远程节点", 7, false, "direct", 0);
         let mut own = node("自有节点");
         own.protocol = "trojan".into();
         own.settings = json!({"uuid": "own-uuid", "password": "own-pwd", "username": "own-user"});
-        set_node_meta(&mut own, "自有节点", 0, "direct", 0);
+        set_node_meta(&mut own, "自有节点", 0, false, "direct", 0);
         let nodes = vec![remote, own];
         for fmt in ["clash", "singbox", "surge", "loon", "qx", "base64", "shadowrocket"] {
             let (body, _) = render_subscription_body(
@@ -4298,11 +4366,11 @@ mod template_tests {
         let mut remote_socks = node("远程SOCKS");
         remote_socks.protocol = "socks".into();
         remote_socks.settings = json!({"password": "upstream-pwd", "username": "upstream-user"});
-        set_node_meta(&mut remote_socks, "远程SOCKS", 7, "direct", 0);
+        set_node_meta(&mut remote_socks, "远程SOCKS", 7, false, "direct", 0);
         let mut own_socks = node("自有SOCKS");
         own_socks.protocol = "socks".into();
         own_socks.settings = json!({"password": "own-pwd", "username": "own-user"});
-        set_node_meta(&mut own_socks, "自有SOCKS", 0, "direct", 0);
+        set_node_meta(&mut own_socks, "自有SOCKS", 0, false, "direct", 0);
         let (body, _) = render_subscription_body(
             &[remote_socks, own_socks], "clash",
             Some("sub-uuid"), Some("sub-pwd"), Some("sub-1"),
@@ -4312,7 +4380,7 @@ mod template_tests {
         assert_eq!(body.matches("sub-pwd").count(), 1, "{body}");
         // UUID override likewise own-only.
         let mut remote_vless = node("远程VLESS");
-        set_node_meta(&mut remote_vless, "远程VLESS", 7, "direct", 0);
+        set_node_meta(&mut remote_vless, "远程VLESS", 7, false, "direct", 0);
         let (body, _) = render_subscription_body(
             &[remote_vless], "clash", Some("sub-uuid"), None, None,
         );
@@ -4396,7 +4464,7 @@ mod template_tests {
         }
         // Chain source filter invalid: error instead of match-all.
         let mut nodes = base();
-        set_node_meta(&mut nodes[0], "HK 01", 7, "direct", 0);
+        set_node_meta(&mut nodes[0], "HK 01", 7, false, "direct", 0);
         assert!(assign_chain_roles(&mut nodes, &json!({
             "chainLandingSources": [7],
             "chainSourceFilters": {"7": "/[/"},

@@ -1,6 +1,8 @@
 use crate::kernel::share::parse_import_text;
 use crate::kernel::render::{
-    global_client_credential, reconcile_subscription_access, sync_all_kernels,
+    global_client_credential, reconcile_subscription_access, rotate_single_credential_inbound_ids,
+    rotate_single_credential_inbounds, selector_inbound_ids, subscription_is_active,
+    subscription_owner_active, sync_all_kernels,
 };
 use crate::kernel::subscription::{
     apply_template, apply_template_pipeline, builder_to_content, chain_role, collect_subscription_nodes,
@@ -23,7 +25,7 @@ fn preview_items(nodes: &[crate::kernel::share::ShareNode]) -> Vec<Value> {
             "line": if node_meta_str(n, "_line") == "relay" { "relay" } else { "direct" },
             "orderKey": node_order_key(n),
             "sourceId": node_meta_i64(n, "_sourceId"),
-            "own": node_meta_i64(n, "_sourceId") == 0,
+            "own": node_meta_i64(n, "_sourceId") == 0 && !n.extra.get("_external").and_then(|v| v.as_bool()).unwrap_or(false),
         });
         let role = chain_role(n);
         if !role.is_empty() { item["chain"] = json!(role); }
@@ -223,6 +225,47 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
         }
     }
 
+    // Selector narrowing / disable-in-the-same-edit revocation: capture
+    // what this subscription could reach before the edit so removed
+    // single-credential inbounds get rotated below (reconcile only
+    // sees the new selector).
+    let old_reach: Option<(bool, std::collections::HashSet<i64>)> = if id > 0 {
+        conn.query_row(
+            "SELECT group_ids, source_all, inbound_ids, source_ids, options,
+                    enabled, expire_time, upload_bytes, download_bytes, traffic_limit,
+                    ip_suspended_until, user_id
+             FROM subscription WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?, r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i32>(5)?,
+                    r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?, r.get::<_, i64>(10)?, r.get::<_, i64>(11)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|(g, all, ibs, srcs, opts, en, exp, up, down, limit, susp, uid)| {
+            let owner_ok = if uid <= 0 {
+                true
+            } else {
+                conn.query_row(
+                    "SELECT status, exp_time FROM \"user\" WHERE id = ?1",
+                    params![uid],
+                    |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .map(|(st, uexp)| subscription_owner_active(uid, true, st, uexp, now))
+                .unwrap_or(false)
+            };
+            let was_active = subscription_is_active(en, exp, up, down, limit, susp, now) && owner_ok;
+            (was_active, selector_inbound_ids(&conn, &g, all != 0, &ibs, &srcs, &opts))
+        })
+    } else {
+        None
+    };
+
     let saved_id = if id > 0 {
         let _ = conn.execute(
             "UPDATE subscription SET name = ?1, source_all = ?2, inbound_ids = ?3, source_ids = ?4, group_ids = ?5, options = ?6, expire_time = ?7, enabled = ?8, traffic_limit = ?9, reset_day = ?10, max_online_ips = ?11, ip_action = ?12, ip_suspend_minutes = ?13, max_pull_ips = ?14, remark = ?15, pinned = ?16, group_name = ?17, tags = ?18, user_id = ?19, updated_time = ?20 WHERE id = ?21",
@@ -250,6 +293,21 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 id,
             ],
         );
+        if let Some((was_active, old_ids)) = &old_reach {
+            if *was_active {
+                let new_ids = selector_inbound_ids(
+                    &conn,
+                    &group_ids,
+                    bool_field(&req, &["sourceAll"], false),
+                    &inbound_ids,
+                    &source_ids,
+                    &options,
+                );
+                let removed: std::collections::HashSet<i64> =
+                    old_ids.difference(&new_ids).copied().collect();
+                rotate_single_credential_inbound_ids(&conn, &removed);
+            }
+        }
         id
     } else {
         let token = Uuid::new_v4().simple().to_string();
@@ -297,6 +355,9 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
 pub async fn subscription_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     if let Ok(mut conn) = state.db.get() {
+        // Rotate shared credentials while the selector still exists;
+        // after the row is gone reconcile cannot know what to revoke.
+        rotate_single_credential_inbounds(&conn, id);
         if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
             let _ = tx.execute("DELETE FROM subscription_pull_log WHERE subscription_id = ?1", params![id]);
             let _ = tx.execute("DELETE FROM subscription_traffic WHERE subscription_id = ?1", params![id]);
@@ -401,6 +462,7 @@ pub async fn subscription_reset(State(state): State<AppState>, Json(req): Json<V
     let id = i64_field(&req, &["id"], 0);
     let new_token = Uuid::new_v4().simple().to_string();
     if let Ok(conn) = state.db.get() {
+        rotate_single_credential_inbounds(&conn, id);
         // Rotating uuid/password alongside the token is what revokes
         // previously distributed client configurations.
         let _ = conn.execute(
@@ -640,19 +702,20 @@ pub async fn open_subscription(
     let Ok(mut conn) = state.db.get() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
     };
-    type OpenSubRow = (i64, String, String, i32, String, String, String, String, i64, i32, i64, i64, i64, i32, i64, String);
+    type OpenSubRow = (i64, String, String, i32, String, String, String, String, i64, i32, i64, i64, i64, i32, i64, String, i64, i32, i64, i32);
     let row: Option<OpenSubRow> = conn
         .query_row(
-            "SELECT id, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, upload_bytes, download_bytes, traffic_limit, max_pull_ips, ip_suspended_until, name
-             FROM subscription WHERE token = ?1",
+            "SELECT s.id, s.uuid, s.password, s.source_all, s.inbound_ids, s.source_ids, s.group_ids, s.options, s.expire_time, s.enabled, s.upload_bytes, s.download_bytes, s.traffic_limit, s.max_pull_ips, s.ip_suspended_until, s.name,
+                    s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
+             FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id WHERE s.token = ?1",
             params![clean_token],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?)),
         )
         .optional()
         .ok()
         .flatten();
 
-    let Some((sub_id, sub_uuid, sub_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until, sub_name)) = row else {
+    let Some((sub_id, sub_uuid, sub_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until, sub_name, owner_id, owner_status, owner_exp, owner_exists)) = row else {
         let global_tok = crate::db::get_config_value(&conn, "global_sub_token").unwrap_or_default();
         if !global_tok.trim().is_empty()
             && flyx_common::crypto::constant_time_eq(
@@ -697,7 +760,9 @@ pub async fn open_subscription(
     }
     // Disabled/expired/exhausted: one placeholder info node explaining
     // why (frontend copy), regardless of the infoNodes switch.
-    let reason = if enabled == 0 {
+    let reason = if !subscription_owner_active(owner_id, owner_exists != 0, owner_status, owner_exp, now) {
+        "订阅所属用户已停用或到期"
+    } else if enabled == 0 {
         "订阅已停用"
     } else if exp_time > 0 && exp_time <= now {
         "订阅已到期"
@@ -846,6 +911,63 @@ pub async fn node_group_list(State(state): State<AppState>) -> ApiResult {
     ok(json!({ "items": items, "regions": available_regions(&conn) }))
 }
 
+/// Reachable inbound ids per active subscription that references a
+/// node group, for revocation diffing around group edits/deletes.
+fn group_reach_snapshot(
+    conn: &rusqlite::Connection,
+    group_id: i64,
+) -> Vec<(i64, std::collections::HashSet<i64>)> {
+    let now = Utc::now().timestamp_millis();
+    let rows: Vec<(i64, String, i32, String, String, String, i32, i64, i64, i64, i64, i64, i64, i32, i64, i32)> =
+        conn.prepare(
+            "SELECT s.id, s.group_ids, s.source_all, s.inbound_ids, s.source_ids, s.options,
+                    s.enabled, s.expire_time, s.upload_bytes, s.download_bytes, s.traffic_limit,
+                    s.ip_suspended_until, s.user_id, COALESCE(u.status, 0),
+                    COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
+             FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                    r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                    r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter(|(_, gids, ..)| parse_id_list(gids).contains(&group_id))
+        .filter(|(_, _, _, _, _, _, en, exp, up, down, limit, susp, uid, ust, uexp, uexists)| {
+            subscription_is_active(*en, *exp, *up, *down, *limit, *susp, now)
+                && subscription_owner_active(*uid, *uexists != 0, *ust, *uexp, now)
+        })
+        .map(|(sid, gids, all, ibs, srcs, opts, ..)| {
+            (sid, selector_inbound_ids(conn, &gids, all != 0, &ibs, &srcs, &opts))
+        })
+        .collect()
+}
+
+/// Rotate single-credential inbounds that active subscriptions lost
+/// access to between two group snapshots.
+fn rotate_group_removed(
+    conn: &rusqlite::Connection,
+    before: &[(i64, std::collections::HashSet<i64>)],
+    after: &[(i64, std::collections::HashSet<i64>)],
+) {
+    let after_map: std::collections::HashMap<i64, &std::collections::HashSet<i64>> =
+        after.iter().map(|(id, set)| (*id, set)).collect();
+    let mut removed = std::collections::HashSet::new();
+    for (sid, old_ids) in before {
+        match after_map.get(sid) {
+            Some(new_ids) => removed.extend(old_ids.difference(new_ids).copied()),
+            None => removed.extend(old_ids.iter().copied()),
+        }
+    }
+    rotate_single_credential_inbound_ids(conn, &removed);
+}
+
 pub async fn node_group_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let name = str_field(&req, &["name"]);
@@ -869,11 +991,14 @@ pub async fn node_group_save(State(state): State<AppState>, Json(req): Json<Valu
         }
     }
 
+    let before = if id > 0 { group_reach_snapshot(&conn, id) } else { Vec::new() };
     let saved_id = if id > 0 {
         let _ = conn.execute(
             "UPDATE node_group SET name = ?1, source_all = ?2, inbound_ids = ?3, source_ids = ?4, options = ?5, updated_time = ?6 WHERE id = ?7",
             params![name, src_all, ibs, srcs, opts, now, id],
         );
+        let after = group_reach_snapshot(&conn, id);
+        rotate_group_removed(&conn, &before, &after);
         id
     } else {
         let _ = conn.execute(
@@ -882,14 +1007,20 @@ pub async fn node_group_save(State(state): State<AppState>, Json(req): Json<Valu
         );
         conn.last_insert_rowid()
     };
+    drop(conn);
+    spawn_access_sync(&state);
     ok(json!({ "id": saved_id, "name": name }))
 }
 
 pub async fn node_group_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     if let Ok(conn) = state.db.get() {
+        let before = group_reach_snapshot(&conn, id);
         let _ = conn.execute("DELETE FROM node_group WHERE id = ?1", params![id]);
+        let after = group_reach_snapshot(&conn, id);
+        rotate_group_removed(&conn, &before, &after);
     }
+    spawn_access_sync(&state);
     ok_empty()
 }
 
@@ -1023,6 +1154,9 @@ pub async fn remote_source_save(State(state): State<AppState>, Json(req): Json<V
         Ok((a, r)) => (a, r, Vec::<String>::new()),
         Err(e) => (0, 0, vec![e]),
     };
+    // enabled/relayOnly changes take effect in collect immediately;
+    // sync so chain referencers re-render even if refresh failed.
+    spawn_access_sync(&state);
     let source = load_remote_source_item(&state, saved_id)
         .unwrap_or_else(|| json!({ "id": saved_id, "name": name }));
     ok(json!({
@@ -1139,18 +1273,42 @@ async fn apply_remote_source_body(
     let now = Utc::now().timestamp_millis();
 
     let mut conn = state.db.get().map_err(|e| e.to_string())?;
+    // Per-node operator settings survive a refresh: relayOnly, tags
+    // and enabled are keyed by stable node identity so re-fetching a
+    // source does not silently clear them.
+    let preserved: std::collections::HashMap<(String, String, i64, String), (i32, String, i32)> = conn
+        .prepare(
+            "SELECT imported_name, share_host, port, protocol, relay_only, tags, enabled
+             FROM node_inbound WHERE source_id = ?1",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map(params![id], |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?),
+                    (r.get::<_, i32>(4)?, r.get::<_, String>(5)?, r.get::<_, i32>(6)?),
+                ))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let removed = tx
         .execute("DELETE FROM node_inbound WHERE source_id = ?1", params![id])
         .unwrap_or(0);
     for (idx, n) in nodes.iter().enumerate() {
         let extra = json!({ "server": n.server });
+        let (relay_only, tags, enabled) = preserved
+            .get(&(n.name.clone(), n.server.clone(), n.port as i64, n.protocol.clone()))
+            .cloned()
+            .unwrap_or((0, String::new(), 1));
         let _ = tx.execute(
-            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_host, enabled, created_time, updated_time, source_id, source_order, imported_name)
-             VALUES (0, 0, ?1, ?2, '::', ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9, ?10, ?11, ?1)",
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_host, enabled, external, relay_only, tags, created_time, updated_time, source_id, source_order, imported_name)
+             VALUES (0, 0, ?1, ?2, '::', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?12, ?13, ?14, ?1)",
             params![
                 n.name, n.protocol, n.port as i64, n.transport.to_string(), n.security.to_string(),
-                n.settings.to_string(), extra.to_string(), n.server, now, id, idx as i64
+                n.settings.to_string(), extra.to_string(), n.server, enabled, relay_only, tags, now, id, idx as i64
             ],
         );
     }
@@ -1159,6 +1317,11 @@ async fn apply_remote_source_body(
         params![now, limit_note, nodes.len() as i32, userinfo, id],
     );
     tx.commit().map_err(|e| e.to_string())?;
+    // Refresh replaces imported inbound rows (new ids): kernels whose
+    // chain outbound referenced a replaced/deleted target must
+    // re-render (now block, fail-closed) instead of keeping the stale
+    // outbound dialing the old endpoint with target credentials.
+    spawn_access_sync(state);
     Ok((nodes.len(), removed))
 }
 
@@ -1169,10 +1332,12 @@ pub async fn remote_source_delete(State(state): State<AppState>, Json(req): Json
         if !keep {
             let _ = conn.execute("DELETE FROM node_inbound WHERE source_id = ?1", params![id]);
         } else {
-            let _ = conn.execute("UPDATE node_inbound SET source_id = 0 WHERE source_id = ?1", params![id]);
+            let _ = conn.execute("UPDATE node_inbound SET source_id = 0, external = 1 WHERE source_id = ?1", params![id]);
         }
         let _ = conn.execute("DELETE FROM remote_source WHERE id = ?1", params![id]);
     }
+    // Chain referencers of removed/kept nodes re-render fail-closed.
+    spawn_access_sync(&state);
     ok_empty()
 }
 

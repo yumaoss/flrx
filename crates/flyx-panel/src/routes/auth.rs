@@ -2,6 +2,9 @@ use crate::db::{get_config_value, record_audit};
 use crate::middleware::{
     build_clear_session_cookie, build_session_cookie, request_is_secure, AuthUser, SessionToken,
 };
+use crate::kernel::render::{
+    reconcile_subscription_access, rotate_single_credential_inbounds, sync_all_kernels,
+};
 use crate::nft_sync::{enforce_user_forward_quota, set_forward_port_blocked, sync_node_nft_forwards};
 use crate::routes::helpers::{
     compute_flow_limit_bytes, err_code, err_msg, extract_client_ip, i64_field, i64_vec_field, ok,
@@ -820,6 +823,16 @@ pub async fn user_create(
 type UserExistingRow = (String, i32, i32, i64, i64, i64, i64, i64);
 type UserPackageRow = (String, i32, i32, i64, i64, i64, i64, i64, i64, i64);
 
+/// Push subscription access changes to kernels (reconcile rotates
+/// single-credential inbounds and retries until sync succeeds).
+fn spawn_access_sync(state: &AppState) {
+    let st = state.clone();
+    tokio::spawn(async move {
+        reconcile_subscription_access(&st).await;
+        sync_all_kernels(&st).await;
+    });
+}
+
 pub async fn user_update(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
@@ -1031,11 +1044,21 @@ pub async fn user_update(
             }
         }
 
+        // Disabling/expiring a user stops their subscriptions too;
+        // re-enabling the user does not silently re-enable them.
+        if role_id != 0 && (new_status != 1 || (new_exp > 0 && new_exp <= now)) {
+            let _ = tx.execute(
+                "UPDATE subscription SET enabled = 0, updated_time = ?1 WHERE user_id = ?2 AND enabled != 0",
+                params![now, id],
+            );
+        }
+
         if tx.commit().is_err() {
             return err_code(-2, "提交用户更新失败");
         }
     }
     enforce_user_forward_quota(&state, id).await;
+    spawn_access_sync(&state);
     if let Ok(conn) = state.db.get() {
         record_audit(
             &conn,
@@ -1105,7 +1128,9 @@ pub async fn user_delete(
         let _ = tx.execute("DELETE FROM user_group_user WHERE user_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM forward WHERE user_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM user_tunnel WHERE user_id = ?1", params![id]);
-        let _ = tx.execute("UPDATE subscription SET user_id = 0 WHERE user_id = ?1", params![id]);
+        let _ = tx.execute("UPDATE subscription SET enabled = 0, user_id = 0, updated_time = ?2 WHERE user_id = ?1",
+            params![id, Utc::now().timestamp_millis()],
+        );
         let _ = tx.execute("DELETE FROM \"user\" WHERE id = ?1", params![id]);
         if tx.commit().is_err() {
             return err_code(-2, "提交用户删除失败");
@@ -1117,6 +1142,7 @@ pub async fn user_delete(
             let _ = sync_node_nft_forwards(&state, nid).await;
         }
     }
+    spawn_access_sync(&state);
     if let Ok(conn) = state.db.get() {
         record_audit(
             &conn,

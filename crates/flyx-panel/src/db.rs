@@ -391,6 +391,7 @@ CREATE TABLE IF NOT EXISTS node_inbound (
     created_time INTEGER NOT NULL,
     updated_time INTEGER NOT NULL,
     source_id INTEGER NOT NULL DEFAULT 0,
+    external INTEGER NOT NULL DEFAULT 0,
     source_order INTEGER NOT NULL DEFAULT 0,
     imported_name TEXT NOT NULL DEFAULT '',
     outbound_id INTEGER NOT NULL DEFAULT 0,
@@ -780,6 +781,7 @@ CREATE INDEX IF NOT EXISTS idx_monitor_result_sid_id ON monitor_result(service_i
     ensure_node_columns(conn)?;
     stamp_legacy_traffic_adjust(conn)?;
     ensure_user_columns(conn)?;
+    ensure_inbound_external_column(conn)?;
     repair_invalid_ss2022_inbounds(conn)?;
     Ok(())
 }
@@ -970,9 +972,37 @@ fn ensure_forward_port_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// External (imported / remote-source) inbounds must never be treated
+/// as panel-owned: per-subscription/admin credentials must not be
+/// presented to their upstream operator, and revocation rotation must
+/// not rewrite their stored credential. Historically manual imports
+/// landed with source_id = 0 (indistinguishable from local inbounds);
+/// they are exactly the kernel_id = 0 AND node_id = 0 rows. Remote
+/// rows (source_id > 0) are external by definition, including after
+/// a keepNodes source deletion zeroes source_id (the flag persists).
+fn ensure_inbound_external_column(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_inbound)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !cols.iter().any(|c| c == "external") {
+        conn.execute(
+            "ALTER TABLE node_inbound ADD COLUMN external INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    conn.execute(
+        "UPDATE node_inbound SET external = 1
+         WHERE external = 0 AND (source_id > 0 OR (kernel_id = 0 AND node_id = 0))",
+        [],
+    )?;
+    Ok(())
+}
+
 fn repair_invalid_ss2022_inbounds(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare(
-        "SELECT id, settings FROM node_inbound WHERE protocol = 'shadowsocks' AND source_id = 0",
+        "SELECT id, settings FROM node_inbound WHERE protocol = 'shadowsocks' AND source_id = 0 AND external = 0",
     )?;
     let rows: Vec<(i64, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?

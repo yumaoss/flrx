@@ -539,12 +539,78 @@ fn stage_copy(src: &Path, dir: &Path, prefix: &str, cap: u64) -> Result<TempFile
 /// missing libs, corrupt) is rejected while the old agent is still
 /// intact. When `expected` is known the reported version must match.
 fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
-    let mut child = std::process::Command::new(path)
-        .arg("--version")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?;
+    // The candidate is untrusted until installed: run it dropped to
+    // nobody with all capabilities cleared, NO_NEW_PRIVS, cleared
+    // environment and rlimits, so a malicious/poisoned binary cannot
+    // inherit the agent's ambient caps (CAP_SETUID -> root) or read
+    // the agent config. If nobody cannot traverse to the staged file
+    // (spawn permission error before any candidate code runs), retry
+    // as the agent uid but still with every capability cleared.
+    let spawn = |mode: crate::privs::ChildPrivs| {
+        let mut cmd = std::process::Command::new(path);
+        cmd.arg("--version")
+            .current_dir("/")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        crate::privs::clean_env_std(&mut cmd);
+        crate::privs::harden_std(&mut cmd, mode);
+        cmd.spawn()
+    };
+    let mut child = match spawn(crate::privs::ChildPrivs::Nobody) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            warn!(%e, "smoke test as nobody could not exec staged binary; retrying with caps cleared");
+            spawn(crate::privs::ChildPrivs::ClearCaps)
+                .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))
+        }
+    };
+    // Drain both pipes concurrently with a cap so a chatty candidate
+    // cannot deadlock on a full pipe buffer or exhaust memory.
+    let drain = |pipe: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < 64 * 1024 {
+                                let take = n.min(64 * 1024 - buf.len());
+                                buf.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
+            }
+            buf
+        })
+    };
+    let out_thread = drain(child.stdout.take());
+    let err_pipe = child.stderr.take();
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = err_pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < 64 * 1024 {
+                            let take = n.min(64 * 1024 - buf.len());
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+        }
+        buf
+    });
     let deadline = std::time::Instant::now() + SMOKE_TIMEOUT;
     let status = loop {
         match child.try_wait().context("新版 agent 冒烟测试等待失败")? {
@@ -562,13 +628,12 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
             }
         }
     };
-    let output = child
-        .wait_with_output()
-        .context("新版 agent 冒烟测试输出读取失败")?;
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
     let text = format!(
         "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
     );
     if !status.success() {
         bail!(
@@ -587,7 +652,6 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-
 /// systemd unit this process runs under, if any (from cgroup).
 fn systemd_unit() -> Option<String> {
     if !Path::new("/run/systemd/system").exists() {
@@ -691,12 +755,15 @@ fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
 
     if mode != "exec" {
         let unit_name = format!("flyx-upgrade-watchdog-{}", unique_suffix());
-        let spawned = std::process::Command::new("systemd-run")
-            .args(["--collect", "--quiet", &format!("--unit={unit_name}"), "/bin/sh", "-c", WATCHDOG_SCRIPT])
-            .args(&script_args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        let spawned = crate::privs::helper_std("systemd-run")
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "systemd-run not in trusted dirs"))
+            .and_then(|mut c| {
+                c.args(["--collect", "--quiet", &format!("--unit={unit_name}"), "/bin/sh", "-c", WATCHDOG_SCRIPT])
+                    .args(&script_args)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+            });
         match spawned {
             Ok(_) => {
                 info!("upgrade watchdog started via systemd-run ({mode})");
@@ -706,6 +773,8 @@ fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
         }
     }
     let mut cmd = std::process::Command::new("/bin/sh");
+    crate::privs::clean_env_std(&mut cmd);
+    crate::privs::harden_std(&mut cmd, crate::privs::ChildPrivs::Helper);
     cmd.arg("-c")
         .arg(WATCHDOG_SCRIPT)
         .args(&script_args)
@@ -749,10 +818,10 @@ fn schedule_restart(exec_path: PathBuf, in_place: bool, bak: PathBuf) {
         if in_place {
             if let Some(unit) = unit {
                 info!(%unit, "restarting agent via systemd after upgrade");
-                let out = tokio::process::Command::new("systemctl")
-                    .args(["restart", &unit])
-                    .output()
-                    .await;
+                let out = match crate::privs::helper_tokio("systemctl") {
+                    Ok(mut c) => c.args(["restart", &unit]).output().await,
+                    Err(e) => Err(std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string())),
+                };
                 match out {
                     Ok(o) if o.status.success() => return,
                     Ok(o) => warn!(
@@ -805,8 +874,33 @@ pub async fn upgrade_agent_with_options(
     let arch = release_arch()?;
     let asset = asset_name(arch);
     let client = reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(15))
         .timeout(AGENT_UPGRADE_BUDGET)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error(anyhow!("下载重定向次数过多"));
+            }
+            let url = attempt.url();
+            let host_ok = url.scheme() == "https"
+                && url.host_str().is_some_and(|h| {
+                    matches!(
+                        h.to_ascii_lowercase().as_str(),
+                        "github.com"
+                            | "objects.githubusercontent.com"
+                            | "release-assets.githubusercontent.com"
+                    )
+                })
+                && url.username().is_empty()
+                && url.password().is_none();
+            if !host_ok {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "升级下载重定向到非官方主机，拒绝",
+                ));
+            }
+            attempt.follow()
+        }))
         .build()
         .context("创建下载客户端失败")?;
 

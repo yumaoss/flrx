@@ -613,6 +613,26 @@ pub fn geo_data_specs(config_json: &str) -> Result<Vec<GeoFile>, String> {
                 "配置 {GEODATA_FILES_KEY} 中存在缺少 name/url 的条目，拒绝下发 geodata"
             ));
         }
+        // Defense in depth at dispatch time (import also validates):
+        // bare file names only, https URL with host, no userinfo.
+        let name_t = name.trim();
+        if name_t.contains('/')
+            || name_t.contains('\\')
+            || name_t.starts_with('.')
+            || name_t.eq_ignore_ascii_case("config.json")
+            || name_t.eq_ignore_ascii_case("acme")
+            || !name_t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(format!("geodata 文件名不合法: {name_t}，拒绝下发"));
+        }
+        match url::Url::parse(url.trim()) {
+            Ok(parsed)
+                if parsed.scheme() == "https"
+                    && parsed.host_str().is_some_and(|h| !h.is_empty())
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none() => {}
+            _ => return Err(format!("geodata URL 必须为 https 且带主机名、无 userinfo: {url}")),
+        }
         if normalize_sha256(hash).is_none() {
             tracing::warn!(file = %name, "geodata entry without valid sha256, not dispatching");
             return Err(format!(

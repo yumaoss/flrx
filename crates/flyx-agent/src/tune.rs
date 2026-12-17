@@ -2,7 +2,6 @@ use flyx_common::protocol::TuneApplyRequest;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
-use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
 const SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-flyx-tune.conf";
@@ -114,9 +113,11 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     crate::config::write_file_atomic(std::path::Path::new(SYSCTL_CONF_PATH), content.as_bytes())
         .map_err(|e| format!("写入 {SYSCTL_CONF_PATH} 失败: {e}"))?;
 
+    let mut sysctl_cmd = crate::privs::helper_tokio("sysctl")
+        .map_err(|e| format!("执行 sysctl -p 失败: {e}"))?;
     match timeout(
         Duration::from_secs(15),
-        Command::new("sysctl")
+        sysctl_cmd
             .args(["-p", SYSCTL_CONF_PATH])
             .kill_on_drop(true)
             .output(),
@@ -143,14 +144,16 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
     if p.exists() {
         fs::remove_file(p).map_err(|e| format!("删除 {SYSCTL_CONF_PATH} 失败: {e}"))?;
     }
-    let _ = timeout(
-        Duration::from_secs(15),
-        Command::new("sysctl")
-            .args(["--system"])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
+    if let Ok(mut sysctl_cmd) = crate::privs::helper_tokio("sysctl") {
+        let _ = timeout(
+            Duration::from_secs(15),
+            sysctl_cmd
+                .args(["--system"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+    }
     Ok(get_tune_status())
 }
 

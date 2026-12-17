@@ -2,7 +2,8 @@ use crate::config::write_file_atomic;
 use crate::nft_forward::{NftCommandExecutor, SystemNftExecutor};
 use anyhow::{bail, Result};
 use flyx_common::crypto::sha256_hex;
-use flyx_common::protocol::{KernelCounter, KernelPort, UserCounter};
+use flyx_common::netsec::{ALWAYS_FORBIDDEN_CIDRS, PRIVATE_CIDRS};
+use flyx_common::protocol::{user_mark, KernelCounter, KernelPort, UserCounter, USER_MARK_MAX_ID};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,8 +13,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const KERNEL_NFT_TABLE: &str = "flyx_kernel";
-const USER_MARK_BASE: u32 = 0x4656_0000;
-pub const USER_MARK_MAX: i64 = 0xffff;
+pub const USER_MARK_MAX: i64 = USER_MARK_MAX_ID;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CounterRule {
@@ -38,6 +38,20 @@ struct AllowGuard {
 struct RateLimit {
     up: i32,
     down: i32,
+}
+
+/// Kernel egress SSRF guard: packets originated by a dedicated
+/// per-kernel uid may not reach always-forbidden destinations
+/// (metadata/loopback/link-local/CGNAT/reserved), nor RFC1918/ULA
+/// unless the agent-local allow_private_targets policy is on. This
+/// is the dial-time backstop for every kernel (incl. snell/mieru
+/// with no routing layer) and for DNS rebinding: whatever address
+/// the kernel resolved, the packet is dropped here. Loopback to
+/// local inbound ports (same-node chain) and DNS (53) is excepted.
+#[derive(Debug, Clone, Default)]
+pub struct EgressGuard {
+    pub uids: Vec<u32>,
+    pub allow_private: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -80,9 +94,19 @@ impl KernelNftManager {
     }
 
     pub async fn sync(&self, ports: &[KernelPort], users: &[i64]) -> Result<()> {
+        self.sync_with_egress(ports, users, &EgressGuard::default())
+            .await
+    }
+
+    pub async fn sync_with_egress(
+        &self,
+        ports: &[KernelPort],
+        users: &[i64],
+        egress: &EgressGuard,
+    ) -> Result<()> {
         // Fail-closed: validate/render before touching nftables so an invalid
         // allow-list / network / hop can never silently degrade to "no guard".
-        let script = match render_kernel_nft_script(ports, users) {
+        let script = match render_kernel_nft_script_with_egress(ports, users, egress) {
             Ok(script) => script,
             Err(err) => {
                 *self.last_error.lock().await = err.to_string();
@@ -102,7 +126,7 @@ impl KernelNftManager {
             .run(None, &["list", "table", "inet", KERNEL_NFT_TABLE])
             .await
             .is_ok();
-        let has_rules = !ports.is_empty() || !users.is_empty();
+        let has_rules = !ports.is_empty() || !users.is_empty() || !egress.uids.is_empty();
 
         if guard.signature == sig && (!has_rules || table_exists) {
             *self.last_error.lock().await = String::new();
@@ -359,6 +383,14 @@ pub fn validate_kernel_ports(ports: &[KernelPort]) -> Result<()> {
 const MAX_HOP_SPAN: u32 = 16_384;
 
 pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<String> {
+    render_kernel_nft_script_with_egress(ports, users, &EgressGuard::default())
+}
+
+pub fn render_kernel_nft_script_with_egress(
+    ports: &[KernelPort],
+    users: &[i64],
+    egress: &EgressGuard,
+) -> Result<String> {
     validate_kernel_ports(ports)?;
 
     let mut rules_set = BTreeSet::new();
@@ -426,7 +458,7 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
     let mut b = String::new();
     b.push_str(&format!("table inet {KERNEL_NFT_TABLE} {{}}\n"));
     b.push_str(&format!("delete table inet {KERNEL_NFT_TABLE}\n"));
-    if rules.is_empty() && sorted_users.is_empty() {
+    if rules.is_empty() && sorted_users.is_empty() && egress.uids.is_empty() {
         return Ok(b);
     }
 
@@ -456,6 +488,28 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
     for ((id, port), g) in &guards {
         write_set(&mut b, &format!("allow4_{id}_{port}"), "ipv4_addr", &g.v4);
         write_set(&mut b, &format!("allow6_{id}_{port}"), "ipv6_addr", &g.v6);
+    }
+    if !egress.uids.is_empty() {
+        let split = |cidrs: &[&str]| -> (Vec<String>, Vec<String>) {
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
+            for c in cidrs {
+                if c.contains(':') {
+                    v6.push(c.to_string());
+                } else {
+                    v4.push(c.to_string());
+                }
+            }
+            (v4, v6)
+        };
+        let (always4, always6) = split(ALWAYS_FORBIDDEN_CIDRS);
+        write_set(&mut b, "egress_always4", "ipv4_addr", &always4);
+        write_set(&mut b, "egress_always6", "ipv6_addr", &always6);
+        if !egress.allow_private {
+            let (priv4, priv6) = split(PRIVATE_CIDRS);
+            write_set(&mut b, "egress_private4", "ipv4_addr", &priv4);
+            write_set(&mut b, "egress_private6", "ipv6_addr", &priv6);
+        }
     }
 
     b.push_str("\tchain input {\n\t\ttype filter hook input priority -150; policy accept;\n");
@@ -492,7 +546,7 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
         ));
     }
     for id in &sorted_users {
-        let mark = USER_MARK_BASE | (*id as u32);
+        let mark = user_mark(*id).unwrap_or(0);
         b.push_str(&format!(
             "\t\tct mark 0x{mark:08x} counter name udown_{id}\n"
         ));
@@ -500,6 +554,48 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
     b.push_str("\t}\n");
 
     b.push_str("\tchain output {\n\t\ttype filter hook output priority -150; policy accept;\n");
+    if !egress.uids.is_empty() {
+        // Loopback exceptions first: same-node chain dials local
+        // inbound ports, and kernels may use a stub resolver on
+        // loopback:53. Everything else forbidden/private is dropped
+        // at dial time regardless of kernel routing config.
+        let mut local_ports: Vec<u16> = rules.iter().map(|r| r.port).collect();
+        local_ports.push(53);
+        local_ports.sort_unstable();
+        local_ports.dedup();
+        let port_set = local_ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut uids = egress.uids.clone();
+        uids.sort_unstable();
+        uids.dedup();
+        for uid in &uids {
+            for proto in ["tcp", "udp"] {
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} dport {{ {port_set} }} accept\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} dport {{ {port_set} }} accept\n"
+                ));
+            }
+            b.push_str(&format!(
+                "\t\tmeta skuid {uid} ip daddr @egress_always4 drop\n"
+            ));
+            b.push_str(&format!(
+                "\t\tmeta skuid {uid} ip6 daddr @egress_always6 drop\n"
+            ));
+            if !egress.allow_private {
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr @egress_private4 drop\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr @egress_private6 drop\n"
+                ));
+            }
+        }
+    }
     for r in &rules {
         if limits
             .get(&(r.inbound_id, r.port))
@@ -521,7 +617,7 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
         ));
     }
     for id in &sorted_users {
-        let mark = USER_MARK_BASE | (*id as u32);
+        let mark = user_mark(*id).unwrap_or(0);
         b.push_str(&format!(
             "\t\tmeta mark 0x{mark:08x} ct mark set meta mark counter name uup_{id}\n"
         ));
@@ -669,6 +765,12 @@ mod tests {
         assert!(script.contains("counter in_7_tcp {}"));
         assert!(script.contains("counter out_7_udp {}"));
         assert!(script.contains("counter uup_5 {}"));
+        assert!(script.contains("meta mark 0x46000005 ct mark set meta mark counter name uup_5"));
+        assert!(script.contains("ct mark 0x46000005 counter name udown_5"));
+        // Ids above the old 65535 cap meter exactly via the 24-bit layout.
+        let script = render_kernel_nft_script(&ports, &[70000]).unwrap();
+        assert!(script.contains("counter uup_70000 {}"));
+        assert!(script.contains("meta mark 0x46011170 ct mark set meta mark counter name uup_70000"));
         assert!(script.contains("limit rl_up_7"));
         assert!(script.contains("udp dport 20000-30000 redirect to :8443"));
 
@@ -877,6 +979,24 @@ mod tests {
         > {
             Box::pin(async { bail!("nft: simulated failure") })
         }
+    }
+
+    #[test]
+    fn egress_guard_script() {
+        let guard = EgressGuard { uids: vec![61100], allow_private: false };
+        let script = render_kernel_nft_script_with_egress(&[], &[], &guard).unwrap();
+        assert!(script.contains("169.254.0.0/16"));
+        assert!(script.contains("100.64.0.0/10"));
+        assert!(script.contains("meta skuid 61100 ip daddr @egress_always4 drop"));
+        assert!(script.contains("meta skuid 61100 ip6 daddr @egress_always6 drop"));
+        assert!(script.contains("@egress_private4"));
+        assert!(script.find("127.0.0.0/8").unwrap() < script.find("@egress_always4 drop").unwrap());
+        let open = EgressGuard { uids: vec![61100], allow_private: true };
+        let script = render_kernel_nft_script_with_egress(&[], &[], &open).unwrap();
+        assert!(!script.contains("egress_private"));
+        assert!(script.contains("@egress_always4 drop"));
+        let script = render_kernel_nft_script(&[], &[]).unwrap();
+        assert!(!script.contains("egress_"));
     }
 
     #[tokio::test]

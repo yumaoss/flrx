@@ -1,5 +1,5 @@
 use crate::middleware::AuthUser;
-use crate::nft_sync::{set_forward_port_blocked, sync_node_nft_forwards};
+use crate::nft_sync::{collect_node_nft_counters, set_forward_port_blocked, sync_node_nft_forwards};
 use crate::routes::helpers::{
     compute_flow_limit_bytes, diagnosis_stream_error, err_code, err_msg, i64_field, i64_vec_field,
     ndjson_response, ok, ok_empty, parse_port_ranges, port_in_ranges, resolve_public_host_port,
@@ -930,6 +930,36 @@ async fn delete_forward_impl(state: &AppState, auth: &AuthUser, id: i64) -> ApiR
     if let Some(resp) = check_forward_write_rate(state, auth).await {
         return resp;
     }
+    // H8: bill tail traffic before the rows disappear. Ownership is
+    // checked first so a non-owner cannot trigger collects.
+    {
+        let pre: Option<(i64, Vec<i64>)> = state.db.get().ok().and_then(|conn| {
+            let owner: i64 = conn
+                .query_row("SELECT user_id FROM forward WHERE id = ?1", params![id], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .ok()
+                .flatten()?;
+            let nids: Vec<i64> = conn
+                .prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1")
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![id], |r| r.get(0))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+            Some((owner, nids))
+        });
+        if let Some((owner_id, nids)) = pre {
+            if auth.role_id == 0 || owner_id == auth.user_id {
+                for nid in nids {
+                    collect_node_nft_counters(state, nid).await;
+                }
+            }
+        }
+    }
     let node_ids: Vec<i64> = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
@@ -1483,6 +1513,38 @@ pub async fn forward_batch_delete(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    // H8: bill tail traffic on affected nodes before deleting rows.
+    {
+        let mut pre_nodes: HashSet<i64> = HashSet::new();
+        if let Ok(conn) = state.db.get() {
+            for id in &ids {
+                let owner: Option<i64> = conn
+                    .query_row("SELECT user_id FROM forward WHERE id = ?1", params![id], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .ok()
+                    .flatten();
+                if owner.is_none() || (auth.role_id != 0 && owner != Some(auth.user_id)) {
+                    continue;
+                }
+                if let Ok(mut stmt) =
+                    conn.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1")
+                {
+                    if let Ok(rows) = stmt.query_map(params![id], |r| r.get::<_, i64>(0)) {
+                        for nid in rows.flatten() {
+                            if nid > 0 {
+                                pre_nodes.insert(nid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for nid in pre_nodes {
+            collect_node_nft_counters(&state, nid).await;
+        }
+    }
     let mut nodes_to_sync = HashSet::new();
     let mut ok_cnt = 0;
     let mut fail_cnt = 0;

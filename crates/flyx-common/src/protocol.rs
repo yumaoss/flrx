@@ -320,6 +320,23 @@ pub struct KernelPort {
     pub limit_down_mbps: i32,
 }
 
+/// Per-subscription traffic metering mark (SO_MARK / routing_mark).
+/// Layout: 0x46 in the top byte identifies flyx user marks, the low
+/// 24 bits carry the subscription id, so ids up to 16,777,215 are
+/// metered exactly (the previous 0x4656_0000|id layout silently
+/// dropped ids above 65535). Ids beyond the range return None and
+/// callers must fail loudly instead of silently not metering.
+pub const USER_MARK_BASE: u32 = 0x4600_0000;
+pub const USER_MARK_MAX_ID: i64 = 0x00ff_ffff;
+
+pub fn user_mark(subscription_id: i64) -> Option<u32> {
+    if subscription_id > 0 && subscription_id <= USER_MARK_MAX_ID {
+        Some(USER_MARK_BASE | subscription_id as u32)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct KernelApplyRequest {
     #[serde(rename = "type")]

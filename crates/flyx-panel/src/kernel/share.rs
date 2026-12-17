@@ -39,7 +39,10 @@ pub fn derive_ss2022_user_psk(inbound_id: i64, client_password: &str, key_len: u
 /// and authentication there would fail anyway. Nodes without the
 /// metadata (admin preview, tests) are own nodes.
 pub(crate) fn node_is_remote(node: &ShareNode) -> bool {
-    node.extra.get("_sourceId").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+    // `_external` covers manual imports and keepNodes survivors whose
+    // source_id was zeroed; `_sourceId > 0` covers remote-source rows.
+    node.extra.get("_external").and_then(|v| v.as_bool()).unwrap_or(false)
+        || node.extra.get("_sourceId").and_then(|v| v.as_i64()).unwrap_or(0) > 0
 }
 
 /// UUID a client should present: per-subscription override for own

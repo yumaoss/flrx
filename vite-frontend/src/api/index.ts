@@ -665,6 +665,8 @@ export interface GistRestorePreview {
   containsSecrets: boolean;
   sensitiveCategories: string[];
   requiresPlaintextConfirm: boolean;
+  requiresSensitiveConfirm?: boolean;
+  staleWarning?: string | null;
   downgradeBlocked: boolean;
 }
 export const restoreGistBackup = (data: {
@@ -672,6 +674,8 @@ export const restoreGistBackup = (data: {
   password: string;
   /** Explicit confirmation for restoring an unencrypted backup. */
   confirmPlaintext?: boolean;
+  confirmSensitive?: boolean;
+  confirmStale?: boolean;
   previewOnly?: boolean;
 }) =>
   Network.post<GistRestorePreview>("/backup/gist/restore", data, {
@@ -1537,6 +1541,11 @@ export const getInboundShare = (id: number) =>
   Network.post<InboundShareEntry[]>("/inbound/share", { id });
 export const getSubInfo = (reset = false) =>
   Network.post<SubInfoApiData>("/inbound/sub/info", { reset });
+export const rotateClientCredential = (target: "admin" | "global") =>
+  Network.post<{ target: string; rotated: boolean }>(
+    "/inbound/credential/rotate",
+    { target },
+  );
 export const getInboundRelays = (inboundId: number) =>
   Network.post<InboundRelayApiItem[]>("/inbound/relay/list", { inboundId });
 /** Measures relay lines (all when ids is empty) and their entry nodes now. */

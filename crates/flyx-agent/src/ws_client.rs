@@ -101,18 +101,35 @@ async fn fetch_ws_challenge(cfg: &AgentConfig) -> Option<String> {
     let base = cfg.http_base_url().ok()?;
     let url = format!("{base}/api/v1/open_api/agent/challenge");
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .user_agent("flyx-agent/4.0")
         .build()
         .ok()?;
-    let resp = timeout(Duration::from_secs(15), client.get(&url).send())
+    let mut resp = timeout(Duration::from_secs(15), client.get(&url).send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    // Capped streamed read: the challenge body is tiny; anything
+    // larger is not our panel.
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > 16 * 1024 {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    let body: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     if body.get("code").and_then(|v| v.as_i64()) != Some(0) {
         return None;
     }
@@ -897,10 +914,12 @@ async fn dispatch_command(
             kernel.stop_all().await;
             tokio::spawn(async {
                 sleep(Duration::from_millis(500)).await;
-                let _ = tokio::process::Command::new("systemctl")
-                    .args(["disable", "--now", "flyx-agent"])
-                    .output()
-                    .await;
+                if let Ok(mut c) = crate::privs::helper_tokio("systemctl") {
+                    let _ = c
+                        .args(["disable", "--now", "flyx-agent"])
+                        .output()
+                        .await;
+                }
                 std::process::exit(0);
             });
             ok_resp("UninstallAgentResponse", "正在卸载 agent", None, cmd.request_id)

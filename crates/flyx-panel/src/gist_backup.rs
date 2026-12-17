@@ -306,6 +306,24 @@ fn restore_gate(
     Ok(())
 }
 
+
+/// Freshness warning for restoring an old backup: an explicit
+/// version, or an export older than the last successful upload /
+/// 30 days, may resurrect revoked credentials. Returns a warning
+/// the admin must explicitly confirm (confirmStale=true).
+fn stale_restore_warning(exported_at: i64, last_upload: i64, explicit_version: bool, now: i64) -> Option<String> {
+    if explicit_version {
+        return Some("正在恢复指定的旧版本，可能复活已吊销的凭据/配置".into());
+    }
+    if exported_at > 0 && last_upload > 0 && exported_at < last_upload - 60_000 {
+        return Some("该备份导出时间早于最近一次成功上传，可能复活已吊销的凭据/配置".into());
+    }
+    if exported_at > 0 && now - exported_at > 30 * 24 * 3600 * 1000 {
+        return Some("该备份导出已超过 30 天，可能复活已吊销的凭据/配置".into());
+    }
+    None
+}
+
 fn gist_is_private(gist: &Value) -> bool {
     gist.get("public").and_then(|v| v.as_bool()) == Some(false)
 }
@@ -1142,12 +1160,38 @@ pub async fn gist_restore(
             "containsSecrets": payload.get("containsSecrets").cloned().unwrap_or(json!(false)),
             "sensitiveCategories": payload.get("sensitiveCategories").cloned().unwrap_or(json!([])),
             "requiresPlaintextConfirm": !envelope,
+            "requiresSensitiveConfirm": !envelope,
+            "staleWarning": stale_restore_warning(
+                payload.get("exportedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+                cfg.last_upload,
+                !version.is_empty(),
+                chrono::Utc::now().timestamp_millis(),
+            ),
             "downgradeBlocked": !envelope && stored_password.is_some(),
         }));
     }
     let confirm_plaintext = bool_field(&req, &["confirmPlaintext", "confirm_plaintext"], false);
     if let Err(e) = restore_gate(stored_password.is_some(), envelope, confirm_plaintext) {
         return err_msg(e);
+    }
+    // Plaintext confirmation and sensitive confirmation are separate
+    // decisions: confirming "yes, restore plaintext" must not by
+    // itself authorise planting the credentials inside it.
+    let confirm_sensitive = bool_field(&req, &["confirmSensitive", "confirm_sensitive"], false);
+    if !envelope && !confirm_sensitive {
+        return err_msg(
+            "明文备份恢复还需单独确认敏感项（confirmSensitive=true）：其中的凭据/危险配置将被写入",
+        );
+    }
+    if let Some(warning) = stale_restore_warning(
+        payload.get("exportedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+        cfg.last_upload,
+        !version.is_empty(),
+        chrono::Utc::now().timestamp_millis(),
+    ) {
+        if !bool_field(&req, &["confirmStale", "confirm_stale"], false) {
+            return err_msg(format!("{warning}；确认恢复请传 confirmStale=true"));
+        }
     }
     // Gist settings live outside the backup; never let a restored
     // config blob resurrect stale Gist keys.
@@ -1166,9 +1210,10 @@ pub async fn gist_restore(
         if !effective_password.is_empty() {
             obj.insert("password".into(), json!(effective_password));
         }
-        // Sensitive fields are confirmed only past the gate above:
-        // verified envelope, or explicit plaintext confirmation.
-        // The import still refuses jwt_secret and admin accounts.
+        // Sensitive fields are confirmed only past the gates above:
+        // verified envelope (AEAD integrity), or plaintext with BOTH
+        // confirmPlaintext and confirmSensitive. The import still
+        // refuses jwt_secret and admin accounts.
         obj.insert("confirmSensitive".into(), json!(true));
     }
     let Json(resp) = backup_import(State(state.clone()), auth.clone(), Json(payload)).await;
@@ -1279,6 +1324,16 @@ mod tests {
         );
         assert!(!err.contains("ghp_secret"));
         assert!(err.contains("[redacted]"));
+    }
+
+    #[test]
+    fn stale_restore_warning_cases() {
+        let now = 1_800_000_000_000i64;
+        assert!(stale_restore_warning(now, now, false, now).is_none());
+        assert!(stale_restore_warning(now, now, true, now).is_some());
+        assert!(stale_restore_warning(now - 3_600_000, now, false, now).is_some());
+        assert!(stale_restore_warning(now - 31 * 24 * 3600 * 1000, 0, false, now).is_some());
+        assert!(stale_restore_warning(0, 0, false, now).is_none());
     }
 
     #[test]

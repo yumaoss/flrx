@@ -1,10 +1,12 @@
 use crate::kernel::{capabilities_json, generate_ss2022_password};
 use crate::kernel::render::{
-    admin_client_credential, ensure_inbound_credentials, normalize_extra, sync_node_kernel,
-    sync_node_port_mux, validate_advanced_extra, validate_inbound_settings,
+    admin_client_credential, ensure_inbound_credentials, normalize_extra,
+    rotate_client_credential, sync_all_kernels, sync_node_kernel, sync_node_port_mux,
+    validate_advanced_extra, validate_inbound_settings,
 };
 use crate::kernel::share::{
-    build_share_uri, parse_import_text, resolve_share_address, ShareNode,
+    build_share_uri, parse_import_text, resolve_share_address, ss_subscription_users_enabled,
+    ShareNode,
 };
 use crate::kernel::subscription::render_surge_proxy_line;
 use crate::middleware::AuthUser;
@@ -858,6 +860,7 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     if kernel_id > 0 && state.ws.is_node_online(node_id).await {
         let _ = sync_node_kernel(&state, kernel_id).await;
     }
+    sync_chain_referencers(&state, id).await;
     ok(json!({ "id": id }))
 }
 
@@ -904,6 +907,22 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     }
     let mut security_val = req.get("security").cloned().unwrap_or_else(|| cur_security.clone());
     ensure_inbound_credentials(&protocol, &mut settings, &mut security_val, Some(&cur_security));
+    // Toggling per-subscription SS users changes who knows the server
+    // PSK: in shared mode every subscriber held it, in per-user mode
+    // it must not remain valid for them (and vice versa). Rotate the
+    // server password unless the operator already changed it.
+    if protocol == "shadowsocks" {
+        let cur_method = cur_settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let new_method = settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let was = ss_subscription_users_enabled(&cur_settings, cur_method);
+        let now_on = ss_subscription_users_enabled(&settings, new_method);
+        let cur_pw = cur_settings.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        let new_pw = settings.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        if was != now_on && !cur_pw.is_empty() && cur_pw == new_pw {
+            let m = if new_method.is_empty() { "aes-256-gcm" } else { new_method };
+            settings["password"] = json!(generate_ss2022_password(m));
+        }
+    }
     drop(conn);
     if let Err(e) =
         ensure_vless_encryption(&state, node_id, &protocol, &mut settings, Some(&cur_settings)).await
@@ -1011,6 +1030,53 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     ok(json!({ "id": id }))
 }
 
+/// Re-sync kernels whose inbounds chain to `target_id` (default
+/// outbound or a proxy split rule). Target edit/disable/delete must
+/// re-render referencers — otherwise their running config keeps the
+/// stale chain outbound (old endpoint/credentials) indefinitely.
+/// A deleted/disabled/SSRF-rejected target renders as block.
+async fn sync_chain_referencers(state: &AppState, target_id: i64) {
+    let kernels: Vec<(i64, i64)> = {
+        let Ok(conn) = state.db.get() else { return };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT kernel_id, node_id, outbound_id, split_rules FROM node_inbound WHERE kernel_id > 0 AND id != ?1",
+        ) else {
+            return;
+        };
+        let rows: Vec<(i64, i64, i64, String)> = match stmt.query_map(params![target_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        }) {
+            Ok(it) => it.flatten().collect(),
+            Err(_) => return,
+        };
+        let mut seen = std::collections::HashSet::new();
+        rows.into_iter()
+            .filter(|(_, _, outbound_id, split_rules)| {
+                *outbound_id == target_id
+                    || serde_json::from_str::<Value>(split_rules)
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                        .is_some_and(|rules| {
+                            rules.iter().any(|r| {
+                                r.get("action").and_then(|a| a.as_str()) == Some("proxy")
+                                    && r.get("outboundId").and_then(|a| a.as_i64())
+                                        == Some(target_id)
+                            })
+                        })
+            })
+            .map(|(kid, nid, _, _)| (kid, nid))
+            .filter(|pair| seen.insert(*pair))
+            .collect()
+    };
+    for (kid, nid) in kernels {
+        if state.ws.is_node_online(nid).await {
+            if let Err(e) = sync_node_kernel(state, kid).await {
+                tracing::warn!(kernel_id = kid, target = target_id, error = %e, "sync chain referencer failed");
+            }
+        }
+    }
+}
+
 pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let (row, relay_nodes) = {
@@ -1078,6 +1144,7 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
             let _ = sync_node_kernel(&state, kid).await;
         }
     }
+    sync_chain_referencers(&state, id).await;
     ok_empty()
 }
 
@@ -1128,6 +1195,7 @@ pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value
             let _ = sync_node_kernel(&state, kid).await;
         }
     }
+    sync_chain_referencers(&state, id).await;
     ok_empty()
 }
 
@@ -1195,6 +1263,7 @@ pub async fn inbound_split(State(state): State<AppState>, Json(req): Json<Value>
             let _ = sync_node_kernel(&state, kid).await;
         }
     }
+    sync_chain_referencers(&state, id).await;
     ok_empty()
 }
 
@@ -1286,7 +1355,7 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
                     ib.relay_only, ib.accept_proxy_protocol,
                     COALESCE(ib.share_address_mode, 'auto'),
                     COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
-                    COALESCE(n.server_ip_v6, '')
+                    COALESCE(n.server_ip_v6, ''), ib.source_id, COALESCE(ib.external, 0)
              FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id WHERE ib.id = ?1",
             params![id],
             |r| {
@@ -1306,6 +1375,8 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
                     r.get::<_, String>(12)?,
                     r.get::<_, String>(13)?,
                     r.get::<_, String>(14)?,
+                    r.get::<_, i64>(15)?,
+                    r.get::<_, i32>(16)? != 0,
                 ))
             },
         )
@@ -1315,6 +1386,7 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
     let Some((
         name, protocol, share_host, port, settings_s, transport_s, security_s, extra_s, remark,
         relay_only_flag, accept_proxy_protocol, share_mode, server_ip, server_ip_v4, server_ip_v6,
+        source_id, external_flag,
     )) = row
     else {
         return err_msg("入站不存在");
@@ -1325,7 +1397,17 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
     // relay is meant to hide.
     let relay_only = relay_only_flag || accept_proxy_protocol;
     let settings: Value = serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
-    let extra = normalize_extra(&serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})));
+    let mut extra = normalize_extra(&serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})));
+    // Imported/external nodes keep their upstream credential; the
+    // admin client must never be presented to them.
+    let is_external = external_flag || source_id > 0;
+    if is_external {
+        if !extra.is_object() {
+            extra = json!({});
+        }
+        extra["_external"] = json!(true);
+        extra["_sourceId"] = json!(source_id);
+    }
     let base = ShareNode {
         id,
         name: name.clone(),
@@ -1344,6 +1426,12 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
     // is rendered into every inbound's client list; the inbound's own
     // settings credential is no longer a usable client credential.
     let admin_cred = admin_client_credential(&conn);
+    let (cred_uuid, cred_password, cred_username): (Option<&str>, Option<&str>, Option<&str>) =
+        if is_external {
+            (None, None, None)
+        } else {
+            (Some(&admin_cred.uuid), Some(&admin_cred.password), Some("admin"))
+        };
 
     let make_entry = |node: &ShareNode, kind: &str, fell_back: bool| -> Value {
         // Snell has no common link format (Surge line only) and
@@ -1352,20 +1440,12 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
         let uri = if matches!(node.protocol.as_str(), "snell" | "wireguard") {
             String::new()
         } else {
-            build_share_uri(node, Some(&admin_cred.uuid), Some(&admin_cred.password), Some("admin"))
+            build_share_uri(node, cred_uuid, cred_password, cred_username)
         };
         let mihomo = crate::kernel::subscription::render_mihomo_proxy_yaml(
-            node,
-            Some(&admin_cred.uuid),
-            Some(&admin_cred.password),
-            Some("admin"),
+            node, cred_uuid, cred_password, cred_username,
         );
-        let surge = render_surge_proxy_line(
-            node,
-            Some(&admin_cred.uuid),
-            Some(&admin_cred.password),
-            Some("admin"),
-        );
+        let surge = render_surge_proxy_line(node, cred_uuid, cred_password, cred_username);
         let conf = if node.protocol == "wireguard" {
             wireguard_client_conf(node)
         } else {
@@ -1528,13 +1608,26 @@ pub async fn inbound_import(State(state): State<AppState>, Json(req): Json<Value
         return err_code(-2, "数据库错误");
     };
     let now = Utc::now().timestamp_millis();
+    let relay_only = if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 };
+    let tags = req
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str())
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_else(|| str_field(&req, &["tags"]));
     let mut created = Vec::new();
     for node in parsed {
         let extra = json!({ "server": node.server });
         if conn
             .execute(
-                "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_host, enabled, created_time, updated_time)
-                 VALUES (0, 0, ?1, ?2, '::', ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",
+                "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_host, enabled, external, relay_only, tags, created_time, updated_time)
+                 VALUES (0, 0, ?1, ?2, '::', ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?10, ?11, ?11)",
                 params![
                     node.name,
                     node.protocol,
@@ -1544,6 +1637,8 @@ pub async fn inbound_import(State(state): State<AppState>, Json(req): Json<Value
                     node.settings.to_string(),
                     extra.to_string(),
                     node.server,
+                    relay_only,
+                    tags,
                     now,
                 ],
             )
@@ -1562,10 +1657,26 @@ pub async fn inbound_external_update(State(state): State<AppState>, Json(req): J
     let port = i64_field(&req, &["port"], 0);
     let remark = str_field(&req, &["remark"]);
     let relay_only = if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 };
+    let tags = req
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str())
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_else(|| str_field(&req, &["tags"]));
     if let Ok(conn) = state.db.get() {
         let now = Utc::now().timestamp_millis();
         let existing_settings: String = conn
-            .query_row("SELECT settings FROM node_inbound WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row(
+                "SELECT settings FROM node_inbound WHERE id = ?1 AND (COALESCE(external, 0) = 1 OR source_id > 0)",
+                params![id],
+                |r| r.get(0),
+            )
             .unwrap_or_else(|_| "{}".into());
         let mut settings: Value = serde_json::from_str(&existing_settings).unwrap_or_else(|_| json!({}));
         let method = str_field(&req, &["method"]);
@@ -1577,8 +1688,9 @@ pub async fn inbound_external_update(State(state): State<AppState>, Json(req): J
             settings["password"] = json!(password);
         }
         let _ = conn.execute(
-            "UPDATE node_inbound SET name = ?1, share_host = ?2, port = ?3, remark = ?4, relay_only = ?5, settings = ?6, updated_time = ?7 WHERE id = ?8",
-            params![name, host, port, remark, relay_only, settings.to_string(), now, id],
+            "UPDATE node_inbound SET name = ?1, share_host = ?2, port = ?3, remark = ?4, relay_only = ?5, settings = ?6, tags = CASE WHEN ?7 != '' THEN ?7 ELSE tags END, updated_time = ?8
+             WHERE id = ?9 AND (COALESCE(external, 0) = 1 OR source_id > 0)",
+            params![name, host, port, remark, relay_only, settings.to_string(), tags, now, id],
         );
     }
     ok_empty()
@@ -1761,7 +1873,27 @@ pub async fn inbound_sub_info(State(state): State<AppState>, Json(req): Json<Val
         return err_code(-2, "数据库错误");
     };
     let mut token = crate::db::get_config_value(&conn, "global_sub_token").unwrap_or_default();
-    if token.is_empty() || reset {
+    if reset {
+        // Resetting only the token left previously distributed global
+        // client configurations working; rotate the credential too
+        // and push it to kernels.
+        rotate_client_credential(&conn, "global");
+        drop(conn);
+        let st = state.clone();
+        tokio::spawn(async move {
+            sync_all_kernels(&st).await;
+        });
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        token = Uuid::new_v4().simple().to_string();
+        let _ = crate::db::set_config_value(&conn, "global_sub_token", &token);
+        return ok(json!({
+            "token": token,
+            "path": format!("/api/v1/open_api/sub/{token}"),
+        }));
+    }
+    if token.is_empty() {
         token = Uuid::new_v4().simple().to_string();
         let _ = crate::db::set_config_value(&conn, "global_sub_token", &token);
     }
@@ -1771,6 +1903,28 @@ pub async fn inbound_sub_info(State(state): State<AppState>, Json(req): Json<Val
     }))
 }
 
+
+/// Rotate the admin or global client credential (uuid+password)
+/// rendered into every local inbound, then sync kernels. This is the
+/// revocation path for previously distributed admin/global configs.
+pub async fn credential_rotate(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let target = str_field(&req, &["target"]);
+    let prefix = match target.as_str() {
+        "admin" => "admin",
+        "global" => "global",
+        _ => return err_msg("target 必须是 admin 或 global"),
+    };
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    rotate_client_credential(&conn, prefix);
+    drop(conn);
+    let st = state.clone();
+    tokio::spawn(async move {
+        sync_all_kernels(&st).await;
+    });
+    ok(json!({ "target": prefix, "rotated": true }))
+}
 
 /// Relay-line latency from real measurements: every leg is a
 /// topology segment sample (link_measurement, 10s cadence) from the
@@ -2395,6 +2549,51 @@ pub async fn port_mux_list(State(state): State<AppState>) -> ApiResult {
     ok(json!(list))
 }
 
+/// SNI mux route/fallback targets must be loopback: the mux fronts
+/// local kernel inbounds and its fallback receives unauthenticated
+/// traffic, so a non-loopback target would be an open TCP relay /
+/// SSRF jump host. Mirrors the agent-side validation; `localhost`
+/// is normalized to 127.0.0.1. Returns the normalized target.
+fn validate_mux_loopback_target(raw: &str) -> Result<String, String> {
+    let val = raw.trim();
+    let (host, port_str) = if let Some(rest) = val.strip_prefix('[') {
+        let (h, p) = rest
+            .split_once("]:")
+            .ok_or_else(|| format!("非法目标地址: {raw}"))?;
+        (h, p)
+    } else {
+        val.rsplit_once(':')
+            .ok_or_else(|| format!("非法目标地址: {raw}"))?
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("非法目标端口: {raw}"))?;
+    if port == 0 || host.trim().is_empty() {
+        return Err(format!("非法目标地址: {raw}"));
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(format!("127.0.0.1:{port}"));
+    }
+    let ip: std::net::IpAddr = host
+        .trim()
+        .parse()
+        .map_err(|_| format!("SNI mux 目标必须是 loopback IP: {raw}"))?;
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
+    };
+    if !ip.is_loopback() {
+        return Err(format!("SNI mux 目标必须是 loopback 地址: {raw}"));
+    }
+    Ok(match ip {
+        std::net::IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+        std::net::IpAddr::V4(v4) => format!("{v4}:{port}"),
+    })
+}
+
 pub async fn port_mux_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let node_id = i64_field(&req, &["nodeId"], 0);
     if node_id <= 0 {
@@ -2409,8 +2608,31 @@ pub async fn port_mux_save(State(state): State<AppState>, Json(req): Json<Value>
     if !(1..=65535).contains(&port) {
         return err_msg("端口需在 1-65535 之间");
     }
-    let rules = req.get("rules").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
-    let fb_target = str_field(&req, &["fallbackTarget"]);
+    // Validate + normalize mux targets before persisting: routes and
+    // fallback alike must be loopback (agent enforces the same).
+    let mut rules_val = req.get("rules").cloned().unwrap_or_else(|| json!([]));
+    if let Some(arr) = rules_val.as_array_mut() {
+        for rule in arr.iter_mut() {
+            if let Some(target) = rule.get("target").and_then(|v| v.as_str()) {
+                if !target.trim().is_empty() {
+                    match validate_mux_loopback_target(target) {
+                        Ok(normalized) => rule["target"] = json!(normalized),
+                        Err(e) => return err_msg(e),
+                    }
+                }
+            }
+        }
+    }
+    let rules = rules_val.to_string();
+    let fb_raw = str_field(&req, &["fallbackTarget"]);
+    let fb_target = if fb_raw.trim().is_empty() {
+        String::new()
+    } else {
+        match validate_mux_loopback_target(&fb_raw) {
+            Ok(normalized) => normalized,
+            Err(e) => return err_msg(format!("fallback {e}")),
+        }
+    };
     let fb_proxy = if bool_field(&req, &["fallbackProxy"], false) { 1 } else { 0 };
     let now = Utc::now().timestamp_millis();
 

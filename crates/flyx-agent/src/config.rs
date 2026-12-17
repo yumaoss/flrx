@@ -38,6 +38,13 @@ pub struct Cli {
     /// targets are always rejected regardless of this setting.
     #[arg(long = "allow-private-targets", env = "FLYX_ALLOW_PRIVATE_TARGETS", default_value_t = false)]
     pub allow_private_targets: bool,
+
+    /// Extra kernel/geodata download hosts (comma-separated host or
+    /// host:port) explicitly allowed in addition to the official
+    /// release hosts. Needed for admin-configured download mirrors;
+    /// panel-supplied URLs to any other host are refused.
+    #[arg(long = "download-hosts", env = "FLYX_DOWNLOAD_HOSTS")]
+    pub download_hosts: Option<String>,
 }
 
 /// Agent-local private-target policy (M5), set once from config at
@@ -45,6 +52,43 @@ pub struct Cli {
 /// can never authorize reaching the node's LAN.
 static ALLOW_PRIVATE_TARGETS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Agent-local download host allowlist additions (mirror hosts),
+/// set once from config at startup. A panel request alone can never
+/// widen where kernel binaries are fetched from.
+static DOWNLOAD_HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+pub fn download_hosts() -> &'static [String] {
+    DOWNLOAD_HOSTS.get_or_init(Vec::new)
+}
+
+/// Parse a comma/space separated host list into normalized
+/// `host` / `host:port` entries. Invalid entries are dropped with
+/// the valid ones kept (a typo must not widen or break the list).
+pub fn parse_download_hosts(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let e = entry.trim().trim_end_matches('/').to_ascii_lowercase();
+        if e.is_empty() {
+            continue;
+        }
+        let (host, port_ok) = match e.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => {
+                (h.to_string(), p.parse::<u16>().is_ok_and(|v| v != 0))
+            }
+            _ => (e.clone(), true),
+        };
+        let host_ok = !host.is_empty()
+            && host.len() <= 253
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'));
+        if host_ok && port_ok && !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
 
 pub fn allow_private_targets() -> bool {
     ALLOW_PRIVATE_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
@@ -70,6 +114,8 @@ pub struct FileConfig {
     pub allow_insecure_ws: bool,
     #[serde(default)]
     pub allow_private_targets: bool,
+    #[serde(default)]
+    pub download_hosts: String,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +127,7 @@ pub struct AgentConfig {
     pub data_dir: PathBuf,
     pub allow_insecure_ws: bool,
     pub allow_private_targets: bool,
+    pub download_hosts: Vec<String>,
 }
 
 impl AgentConfig {
@@ -144,7 +191,20 @@ impl AgentConfig {
             data_dir,
             allow_insecure_ws: cli.allow_insecure_ws || file_cfg.allow_insecure_ws,
             allow_private_targets: cli.allow_private_targets || file_cfg.allow_private_targets,
+            download_hosts: parse_download_hosts(
+                cli.download_hosts
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&file_cfg.download_hosts),
+            ),
         };
+        let _ = DOWNLOAD_HOSTS.set(cfg.download_hosts.clone());
+        if !cfg.download_hosts.is_empty() {
+            tracing::warn!(
+                hosts = ?cfg.download_hosts,
+                "本地配置 download_hosts 已开启：内核/geodata 下载额外放行这些镜像主机（哈希 pin 仍强制）"
+            );
+        }
         ALLOW_PRIVATE_TARGETS.store(
             cfg.allow_private_targets,
             std::sync::atomic::Ordering::Relaxed,
@@ -190,6 +250,7 @@ impl AgentConfig {
             data_dir: self.data_dir.to_string_lossy().to_string(),
             allow_insecure_ws: self.allow_insecure_ws,
             allow_private_targets: self.allow_private_targets,
+            download_hosts: self.download_hosts.join(","),
             ..Default::default()
         };
         if let Some(parent) = self.config_path.parent() {
@@ -321,8 +382,17 @@ pub fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{validate_node_secret, validate_ws_url, write_file_atomic, AgentConfig, Cli};
+    use super::{parse_download_hosts, validate_node_secret, validate_ws_url, write_file_atomic, AgentConfig, Cli};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn parse_download_hosts_normalizes_and_drops_invalid() {
+        assert_eq!(
+            parse_download_hosts("Mirror.Example.com, mirror.example.com:8443  bad/host ../x a:b:c"),
+            vec!["mirror.example.com".to_string(), "mirror.example.com:8443".to_string()]
+        );
+        assert!(parse_download_hosts("").is_empty());
+    }
 
     #[test]
     fn write_file_atomic_sets_0600_permissions() {

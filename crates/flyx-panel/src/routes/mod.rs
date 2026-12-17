@@ -163,6 +163,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/inbound/import", post(kernel::inbound_import))
         .route("/api/v1/inbound/external/update", post(kernel::inbound_external_update))
         .route("/api/v1/inbound/sub/info", post(kernel::inbound_sub_info))
+        .route("/api/v1/inbound/credential/rotate", post(kernel::credential_rotate))
         .route("/api/v1/inbound/relay/list", post(kernel::inbound_relay_list))
         .route("/api/v1/inbound/relay/create", post(kernel::inbound_relay_create))
         .route("/api/v1/inbound/relay/update", post(kernel::inbound_relay_update))

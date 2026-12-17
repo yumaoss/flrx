@@ -61,6 +61,7 @@ import {
   previewSubscription,
   resetSubscription,
   resetSubscriptionTraffic,
+  rotateClientCredential,
   saveSubscription,
 } from "@/api";
 import { AnimatedPage } from "@/components/animated-page";
@@ -734,7 +735,7 @@ function Editor({
                 </div>
                 <p className="text-xs text-default-500">
                   上传 +
-                  下载合计，用完自动断开；在服务器上按用户统计，仅支持多用户协议
+                  下载合计，用完自动断开。仅统计多用户协议（VLESS/VMess/Trojan/Hysteria2/TUIC/AnyTLS/Naive/SOCKS/HTTP 及开启订阅用户的 Shadowsocks）的直连流量；WireGuard、Snell、Mieru、共享密码 Shadowsocks 与链式中转流量不计入限额
                 </p>
               </div>
             </Section>
@@ -2368,6 +2369,42 @@ export default function SubscriptionPage() {
         search={query}
         onSearch={setQuery}
       >
+        <ToolbarButton
+          onPress={() => {
+            if (
+              window.confirm(
+                tr(
+                  "轮换管理员凭据？已分发的管理员节点配置将立即失效，需重新复制分享链接。",
+                ),
+              )
+            ) {
+              void rotateClientCredential("admin").then((res) => {
+                if (res.code !== 0) toast.error(res.msg || tr("操作失败"));
+                else toast.success(tr("管理员凭据已轮换"));
+              });
+            }
+          }}
+        >
+          {tr("轮换管理员凭据")}
+        </ToolbarButton>
+        <ToolbarButton
+          onPress={() => {
+            if (
+              window.confirm(
+                tr(
+                  "轮换全局凭据？已分发的全局订阅节点配置将立即失效，需重新拉取订阅。",
+                ),
+              )
+            ) {
+              void rotateClientCredential("global").then((res) => {
+                if (res.code !== 0) toast.error(res.msg || tr("操作失败"));
+                else toast.success(tr("全局凭据已轮换"));
+              });
+            }
+          }}
+        >
+          {tr("轮换全局凭据")}
+        </ToolbarButton>
         <ToolbarButton onPress={() => setTemplatesOpen(true)}>
           <LayoutTemplate className="h-3.5 w-3.5" />
           {tr("模板")}

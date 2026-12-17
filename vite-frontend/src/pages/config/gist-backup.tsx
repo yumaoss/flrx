@@ -337,6 +337,8 @@ function GistRestoreModal({
         return;
       }
       let confirmPlaintext = false;
+      let confirmSensitive = false;
+      let confirmStale = false;
 
       if (preview.data?.requiresPlaintextConfirm) {
         if (preview.data.downgradeBlocked) {
@@ -350,11 +352,23 @@ function GistRestoreModal({
           "Gist 中是未加密的明文备份，可能已被他人篡改。\n\n确定要恢复这份明文备份吗？",
         );
         if (!confirmPlaintext) return;
+        confirmSensitive = window.confirm(
+          "明文备份中的凭据与危险配置（节点 secret、订阅凭据、通知/镜像等设置）将被写入面板。\n\n确定同时确认导入这些敏感项吗？",
+        );
+        if (!confirmSensitive) return;
+      }
+      if (preview.data?.staleWarning) {
+        confirmStale = window.confirm(
+          `${preview.data.staleWarning}。\n\n确定恢复这份旧备份吗？`,
+        );
+        if (!confirmStale) return;
       }
       const res = await restoreGistBackup({
         version,
         password,
         confirmPlaintext,
+        confirmSensitive,
+        confirmStale,
       });
 
       if (res.code !== 0) {

@@ -2,6 +2,7 @@ mod config;
 mod kernel;
 mod metrics;
 mod nft_forward;
+mod privs;
 mod probe;
 mod tune;
 mod upgrade;

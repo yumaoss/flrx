@@ -566,6 +566,7 @@ export default function ConfigPage() {
   const [skippedSensitive, setSkippedSensitive] = useState<
     Array<{ category?: string; identifier?: string; reason?: string }>
   >([]);
+  const [importPreview, setImportPreview] = useState(false);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
 
   const logoFileInputRef = useRef<HTMLInputElement>(null);
@@ -1409,10 +1410,12 @@ export default function ConfigPage() {
       });
       if (response.code === 0) {
         const skipped = response.data?.skippedSensitive ?? [];
-        if (skipped.length > 0 && !confirmSensitive) {
+        if (!confirmSensitive && response.data?.preview) {
+          // True preview: nothing was written yet.
           setPendingImport(data);
           setSkippedSensitive(skipped);
-          toast("部分敏感项未导入，请确认后继续", { icon: "⚠️" });
+          setImportPreview(true);
+          toast("预览完成，未写入任何数据，请确认后导入", { icon: "⚠️" });
           return;
         }
         const summary = BACKUP_TYPE_OPTIONS.filter((option) =>
@@ -1460,6 +1463,7 @@ export default function ConfigPage() {
         setImportFileName("");
         setPendingImport(null);
         setSkippedSensitive([]);
+        setImportPreview(false);
         setImportPassword("");
       } else {
         toast.error("导入失败: " + response.msg);
@@ -2277,6 +2281,7 @@ export default function ConfigPage() {
           if (!open) {
             setPendingImport(null);
             setSkippedSensitive([]);
+            setImportPreview(false);
           }
         }}
       >
@@ -2284,15 +2289,15 @@ export default function ConfigPage() {
           {(onClose) => (
             <>
               <ModalHeader>
-                {skippedSensitive.length > 0
-                  ? tr("确认导入敏感项")
+                {importPreview
+                  ? tr("确认导入")
                   : tr("输入备份密码")}
               </ModalHeader>
               <ModalBody>
-                {skippedSensitive.length > 0 ? (
+                {importPreview ? (
                   <div className="space-y-2 text-sm">
                     <p>
-                      {tr("以下敏感项尚未导入，确认后将写入面板（覆盖现有凭据）：")}
+                      {tr("预览未写入任何数据。确认后将导入并覆盖现有实体与凭据；以下敏感/危险项将一并处理：")}
                     </p>
                     <ul className="max-h-48 list-disc space-y-1 overflow-auto pl-5 text-xs">
                       {skippedSensitive.map((item, i) => (
@@ -2323,14 +2328,10 @@ export default function ConfigPage() {
                   isLoading={importing}
                   onPress={() =>
                     pendingImport &&
-                    runImport(
-                      pendingImport,
-                      importPassword,
-                      skippedSensitive.length > 0,
-                    )
+                    runImport(pendingImport, importPassword, importPreview)
                   }
                 >
-                  {skippedSensitive.length > 0 ? tr("确认导入") : tr("解密导入")}
+                  {importPreview ? tr("确认导入") : tr("解密导入")}
                 </Button>
               </ModalFooter>
             </>

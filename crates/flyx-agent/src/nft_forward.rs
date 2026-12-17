@@ -19,7 +19,6 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -40,7 +39,8 @@ impl NftCommandExecutor for SystemNftExecutor {
         args: &'a [&'a str],
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
-            let mut cmd = Command::new("nft");
+            let mut cmd = crate::privs::helper_tokio("nft")
+                .map_err(|e| anyhow!("无法执行 nft 命令（请确认已安装 nftables）: {e}"))?;
             cmd.args(args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -776,9 +776,16 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
     }
     for (proto, port) in targets {
         let port_s = port.to_string();
+        let mut conntrack_cmd = match crate::privs::helper_tokio("conntrack") {
+            Ok(c) => c,
+            Err(_) => {
+                warn!("conntrack tool not found in trusted dirs; established flows for removed/changed forwards may persist until timeout");
+                return;
+            }
+        };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            Command::new("conntrack")
+            conntrack_cmd
                 .args(["-D", "-p", &proto, "--orig-port-dst", &port_s])
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -888,7 +895,7 @@ async fn resolve_interface_ip(name: String) -> Result<IpAddr> {
     for family in ["-4", "-6"] {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            Command::new("ip")
+            crate::privs::helper_tokio("ip")?
                 .args(["-j", family, "addr", "show", "dev", name])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())

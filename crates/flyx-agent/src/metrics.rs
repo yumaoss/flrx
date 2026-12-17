@@ -412,12 +412,14 @@ fn read_cpu_model_name() -> String {
 }
 
 fn detect_virtualization() -> String {
-    if let Ok(out) = std::process::Command::new("systemd-detect-virt").output() {
+    if let Some(mut c) = crate::privs::helper_std("systemd-detect-virt") {
+        if let Ok(out) = c.output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !s.is_empty() && s != "none" {
                 return s;
             }
+        }
         }
     }
     if fs::metadata("/proc/vz").is_ok() {

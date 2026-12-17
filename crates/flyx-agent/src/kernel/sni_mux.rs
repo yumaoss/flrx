@@ -128,7 +128,14 @@ impl MuxTable {
             .wildcards
             .sort_by_key(|a| std::cmp::Reverse(a.suffix.len()));
         if !cfg.fallback_target.trim().is_empty() {
-            table.fallback_target = validate_target(&cfg.fallback_target)?;
+            // Fallback receives unauthenticated NonTls/NoSni/unknown
+            // SNI traffic: it must be a local camouflage/inbound
+            // service, never an arbitrary host. A non-loopback
+            // fallback would turn the mux into an open TCP relay /
+            // SSRF jump host into the node LAN (hostname fallbacks
+            // could also rebind). Same loopback rule as SNI routes.
+            table.fallback_target = validate_loopback_target(&cfg.fallback_target)
+                .map_err(|e| anyhow!("SNI mux fallback 目标必须是 loopback 地址: {e}"))?;
             table.fallback_proxy = cfg.fallback_proxy;
         }
         Ok(table)
@@ -885,9 +892,9 @@ fn validate_loopback_target(raw: &str) -> Result<String> {
     }
     let ip: IpAddr = host
         .parse()
-        .map_err(|_| anyhow!("SNI 路由目标必须是 loopback IP: {raw}"))?;
+        .map_err(|_| anyhow!("目标必须是 loopback IP: {raw}"))?;
     if !normalize_ip(ip).is_loopback() {
-        bail!("SNI 路由目标必须是 loopback 地址: {raw}");
+        bail!("目标必须是 loopback 地址: {raw}");
     }
     Ok(target)
 }
@@ -1257,6 +1264,27 @@ mod tests {
         assert_eq!(validate_loopback_target("localhost:8443").unwrap(), "127.0.0.1:8443");
         assert!(validate_loopback_target("203.0.113.5:8443").is_err());
         assert!(validate_loopback_target("example.com:8443").is_err());
+    }
+
+    #[test]
+    fn fallback_target_must_be_loopback() {
+        let cfg = |fb: &str| MuxConfig {
+            enabled: true,
+            listen: "::".into(),
+            port: 443,
+            routes: vec![],
+            fallback_target: fb.into(),
+            fallback_proxy: false,
+            hash: String::new(),
+        };
+        assert!(MuxTable::from_config(&cfg("127.0.0.1:8080")).is_ok());
+        assert_eq!(
+            MuxTable::from_config(&cfg("localhost:8080")).unwrap().fallback_target,
+            "127.0.0.1:8080"
+        );
+        for bad in ["169.254.169.254:80", "10.0.0.1:6379", "example.com:443", "203.0.113.5:443"] {
+            assert!(MuxTable::from_config(&cfg(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

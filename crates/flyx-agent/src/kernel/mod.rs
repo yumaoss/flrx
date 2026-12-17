@@ -8,7 +8,7 @@ use flyx_common::protocol::{
     KernelApplyRequest, KernelControlRequest, KernelDownload, KernelPort, KernelState,
     KernelStatus, MuxConfig, MuxState, ProcessSpec, UserOnlineIp,
 };
-use nft_kernel::{ports_require_protection, validate_kernel_ports, KernelNftManager};
+use nft_kernel::{ports_require_protection, validate_kernel_ports, EgressGuard, KernelNftManager};
 use serde::{Deserialize, Serialize};
 use sni_mux::SniMuxManager;
 use std::collections::{HashMap, VecDeque};
@@ -66,6 +66,7 @@ mod kernel_privs {
     const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
     const PR_CAP_AMBIENT: libc::c_int = 47;
     const PR_CAP_AMBIENT_RAISE: libc::c_ulong = 2;
+    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
     const CAP_NET_BIND_SERVICE: u32 = 10;
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
 
@@ -331,6 +332,16 @@ mod kernel_privs {
     }
 
     pub fn configure_child(cmd: &mut Command, ids: Option<(u32, u32)>) {
+        // Decided in the parent: the child may keep at most
+        // CAP_NET_BIND_SERVICE (low-port binds), and only when it is
+        // already in the permitted set (or we are root). Every other
+        // capability — in particular the unit's ambient
+        // CAP_SETUID/SETGID/CHOWN/KILL/NET_ADMIN — is cleared in
+        // pre_exec on BOTH paths: Drop (per-kernel uid) and AsAgent
+        // (uid collision / caps incomplete / operator opt-in), so a
+        // compromised kernel can never setuid(0) with inherited caps.
+        let keep_bind = unsafe { libc::geteuid() } == 0
+            || crate::privs::permitted_caps() & (1u64 << CAP_NET_BIND_SERVICE) != 0;
         unsafe {
             cmd.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
@@ -346,14 +357,23 @@ mod kernel_privs {
                 {
                     return Err(std::io::Error::last_os_error());
                 }
-                // Resource bounds for the third-party kernel (M6). Values
-                // are generous for proxy workloads (many connections /
-                // threads) while bounding fd/process/file exhaustion.
+                // Resource bounds for the third-party kernel (M6).
                 set_rlimit(libc::RLIMIT_NOFILE, 65_536)?;
                 set_rlimit(libc::RLIMIT_NPROC, 4_096)?;
                 set_rlimit(libc::RLIMIT_FSIZE, 512 * 1024 * 1024)?;
                 set_rlimit(libc::RLIMIT_CORE, 0)?;
-                let euid = libc::geteuid();
+                // Clear inherited ambient caps first; permitted is
+                // untouched, so the identity drop below still works.
+                if libc::prctl(
+                    PR_CAP_AMBIENT,
+                    PR_CAP_AMBIENT_CLEAR_ALL,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if let Some((uid, gid)) = ids {
                     if libc::prctl(
                         PR_SET_KEEPCAPS,
@@ -375,39 +395,43 @@ mod kernel_privs {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
-                if euid == 0 {
-                    // Root start (dropped above, or explicit operator
-                    // opt-in): keep only CAP_NET_BIND_SERVICE so kernels
-                    // can still bind low ports, drop everything else.
-                    let header = CapUserHeader {
-                        version: LINUX_CAPABILITY_VERSION_3,
-                        pid: 0,
-                    };
-                    let mut data = [
-                        CapUserData {
-                            effective: 1u32 << CAP_NET_BIND_SERVICE,
-                            permitted: 1u32 << CAP_NET_BIND_SERVICE,
-                            inheritable: 1u32 << CAP_NET_BIND_SERVICE,
-                        },
-                        CapUserData {
-                            effective: 0,
-                            permitted: 0,
-                            inheritable: 0,
-                        },
-                    ];
-                    if libc::syscall(libc::SYS_capset, &header, data.as_mut_ptr()) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::prctl(
+                // Converge permitted/effective/inheritable to at most
+                // CAP_NET_BIND_SERVICE, then re-raise it as ambient so
+                // it (alone) survives execve.
+                let mask: u32 = if keep_bind {
+                    1u32 << CAP_NET_BIND_SERVICE
+                } else {
+                    0
+                };
+                let header = CapUserHeader {
+                    version: LINUX_CAPABILITY_VERSION_3,
+                    pid: 0,
+                };
+                let mut data = [
+                    CapUserData {
+                        effective: mask,
+                        permitted: mask,
+                        inheritable: mask,
+                    },
+                    CapUserData {
+                        effective: 0,
+                        permitted: 0,
+                        inheritable: 0,
+                    },
+                ];
+                if libc::syscall(libc::SYS_capset, &header, data.as_mut_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if keep_bind
+                    && libc::prctl(
                         PR_CAP_AMBIENT,
                         PR_CAP_AMBIENT_RAISE,
                         CAP_NET_BIND_SERVICE as libc::c_ulong,
                         0 as libc::c_ulong,
                         0 as libc::c_ulong,
                     ) != 0
-                    {
-                        return Err(std::io::Error::last_os_error());
-                    }
+                {
+                    return Err(std::io::Error::last_os_error());
                 }
                 // No privilege gain across execve (setuid/file-cap files
                 // in the kernel dir cannot escalate the child).
@@ -488,6 +512,23 @@ mod kernel_privs_tests {
             "kernel config was not readable by the kernel user: {stdout}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn as_agent_child_caps_converged_to_bind_only() {
+        // AsAgent path (ids=None): ambient/permitted must converge to
+        // at most CAP_NET_BIND_SERVICE, never inherit SETUID etc.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "grep -E '^Cap(Amb|Prm|Eff):' /proc/self/status"]);
+        configure_child(&mut cmd, None);
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let hex = line.split(':').nth(1).unwrap_or("").trim();
+            let caps = u64::from_str_radix(hex, 16).unwrap_or(u64::MAX);
+            assert_eq!(caps & !(1u64 << 10), 0, "dangerous caps retained: {text}");
+        }
     }
 
     #[test]
@@ -578,6 +619,14 @@ struct PersistedKernelMeta {
     /// meta written before this field existed.
     #[serde(default)]
     installed_sha256: String,
+    /// Panel-pinned SHA-256 of the archive the installed binary came
+    /// from. Compared against the panel spec on every apply: a pin
+    /// change for the same version forces reinstall, so the meta
+    /// self-record alone never authorizes the installed file.
+    #[serde(default)]
+    archive_sha256: String,
+    #[serde(default)]
+    extra_archive_sha256: HashMap<String, String>,
     #[serde(default)]
     extra_sha256: HashMap<String, String>,
     #[serde(default)]
@@ -710,6 +759,7 @@ impl KernelManager {
         let base_dir = data_dir.join("kernels");
         let _ = std::fs::create_dir_all(&base_dir);
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(120))
             .user_agent("flyx-agent/4.0")
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
@@ -746,25 +796,84 @@ impl KernelManager {
     /// + 0-RTT (same fixed profile as common one-click scripts).
     /// Returns (decryption, encryption).
     pub async fn generate_vless_encryption(&self) -> anyhow::Result<(String, String)> {
-        let bin = self.base_dir.join("xray").join("xray");
+        let kdir = self.base_dir.join("xray");
+        let bin = kdir.join("xray");
         if !bin.exists() {
             anyhow::bail!("该节点尚未安装 Xray 内核，请先安装 Xray 再启用 VLESS Encryption");
         }
-        let out = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio::process::Command::new(&bin).arg("vlessenc").output(),
-        )
+        // Re-verify the installed binary against the recorded hash
+        // before executing it, and run it with the same privilege
+        // shaping as the kernel itself (per-kernel uid drop when
+        // available, caps converged to bind-only otherwise,
+        // NO_NEW_PRIVS, cleared environment): a swapped/poisoned
+        // binary must not inherit the agent's ambient capabilities.
+        let meta = read_meta(&kdir).unwrap_or_default();
+        verify_recorded_hash(&bin, &meta.installed_sha256, "内核 xray")?;
+        let kernel_ids = kernel_privs::process_ids("xray")?;
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.arg("vlessenc")
+            .current_dir(&kdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        crate::privs::clean_env_tokio(&mut cmd);
+        kernel_privs::configure_child(&mut cmd, kernel_ids);
+        let mut child = cmd.spawn().context("启动 xray vlessenc 失败")?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let read_capped = |pipe: Option<tokio::process::ChildStdout>| async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match p.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() + n > 64 * 1024 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            buf
+        };
+        let read_capped_err = |pipe: Option<tokio::process::ChildStderr>| async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match p.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() + n > 64 * 1024 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            buf
+        };
+        let (status, out, err) = tokio::time::timeout(Duration::from_secs(15), async {
+            let (o, e) = tokio::join!(read_capped(stdout), read_capped_err(stderr));
+            let st = child.wait().await;
+            (st, o, e)
+        })
         .await
-        .map_err(|_| anyhow::anyhow!("xray vlessenc 超时"))??;
-        if !out.status.success() {
+        .map_err(|_| anyhow::anyhow!("xray vlessenc 超时"))?;
+        let status = status.context("xray vlessenc 等待失败")?;
+        if !status.success() {
             anyhow::bail!(
                 "xray vlessenc 失败（Xray 版本可能不支持 VLESS Encryption）: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&err).trim()
             );
         }
-        parse_vlessenc_output(&String::from_utf8_lossy(&out.stdout))
+        parse_vlessenc_output(&String::from_utf8_lossy(&out))
     }
-
     async fn kernel_apply_lock(&self, ktype: &str) -> Arc<Mutex<()>> {
         let mut map = self.apply_locks.lock().await;
         map.entry(ktype.to_string())
@@ -913,13 +1022,38 @@ impl KernelManager {
         }
         let all_ports: Vec<KernelPort> = ports_map.values().flatten().cloned().collect();
         let all_marks: Vec<i64> = marks_map.values().flatten().copied().collect();
+        // Egress SSRF guard for every enabled kernel running under a
+        // dedicated uid. AsAgent kernels share the agent uid, so an
+        // skuid rule would also block the agent itself (panel ws may
+        // be loopback/private); those rely on panel routing guards.
+        let euid = unsafe { libc::geteuid() };
+        let mut egress_uids: Vec<u32> = Vec::new();
+        for enabled_type in ports_map.keys() {
+            if let Ok(Some((uid, _))) = kernel_privs::process_ids(enabled_type) {
+                if uid != euid && !egress_uids.contains(&uid) {
+                    egress_uids.push(uid);
+                }
+            }
+        }
         drop(ports_map);
         drop(marks_map);
-        match self.nft.sync(&all_ports, &all_marks).await {
+        let this_egress_guarded = enabled
+            && matches!(kernel_privs::process_ids(ktype), Ok(Some((uid, _))) if uid != euid);
+        let egress = EgressGuard {
+            uids: egress_uids,
+            allow_private: crate::config::allow_private_targets(),
+        };
+        match self
+            .nft
+            .sync_with_egress(&all_ports, &all_marks, &egress)
+            .await
+        {
             Ok(()) => Ok(()),
-            Err(err) if this_requires_protection => Err(err).with_context(|| {
-                format!("内核 {ktype} 需要 nftables 防护（白名单/限速/端口跳跃）但同步失败，拒绝无防护启动")
-            }),
+            Err(err) if this_requires_protection || this_egress_guarded => {
+                Err(err).with_context(|| {
+                    format!("内核 {ktype} 需要 nftables 防护（白名单/限速/端口跳跃/出口 SSRF 守卫）但同步失败，拒绝无防护启动")
+                })
+            }
             Err(err) => {
                 warn!(
                     kernel = %ktype,
@@ -987,6 +1121,8 @@ impl KernelManager {
         let old_meta = read_meta(&kdir).unwrap_or_default();
         let mut installed_version = old_meta.installed_version.clone();
         let mut installed_sha256 = old_meta.installed_sha256.clone();
+        let mut archive_sha256 = old_meta.archive_sha256.clone();
+        let mut extra_archive_sha256 = old_meta.extra_archive_sha256.clone();
         let mut extra_sha256 = old_meta.extra_sha256.clone();
         let mut extra_versions = old_meta.extra_versions.clone();
         let mut geo_sha256 = old_meta.geo_sha256.clone();
@@ -1013,6 +1149,21 @@ impl KernelManager {
         // without a spec it is refused rather than trusted.
         let mut needs_install = !bin_path.exists()
             || (target_version != "latest" && installed_version != target_version);
+        // Panel archive pin is authoritative on every apply: if the
+        // spec's pinned archive hash differs from the one recorded at
+        // install time (pin corrected / TOFU replaced / legacy meta
+        // without a recorded pin), reinstall even at the same
+        // version. The meta self-record alone never authorizes the
+        // installed binary.
+        if !needs_install {
+            if let Some(dl) = &req.download {
+                let expected_archive = expected_archive_sha(dl)?;
+                if !archive_sha256.eq_ignore_ascii_case(&expected_archive) {
+                    warn!(kernel = %ktype, "panel archive pin changed or unrecorded, reinstalling same version");
+                    needs_install = true;
+                }
+            }
+        }
         if !needs_install {
             match verify_recorded_hash(&bin_path, &installed_sha256, &format!("内核 {ktype}")) {
                 Ok(actual) => installed_sha256 = actual,
@@ -1029,13 +1180,14 @@ impl KernelManager {
         if needs_install {
             if let Some(dl) = &req.download {
                 let cap = MAX_DOWNLOAD_BYTES.min(download_budget);
-                let (resolved_ver, used, bin_sha) = self
+                let (resolved_ver, used, bin_sha, archive_sha) = self
                     .install_binary(dl, &target_version, &bin_path, cap)
                     .await
                     .with_context(|| format!("安装内核 {ktype} 失败"))?;
                 download_budget = download_budget.saturating_sub(used);
                 installed_version = resolved_ver;
                 installed_sha256 = bin_sha;
+                archive_sha256 = archive_sha;
             } else if !bin_path.exists() {
                 bail!("内核 {ktype} 未安装且未提供下载地址");
             } else {
@@ -1063,6 +1215,19 @@ impl KernelManager {
                     && !recorded_ver.is_empty()
                     && recorded_ver != extra.version.trim());
             if !extra_needs_install {
+                if let Some(dl) = &extra.download {
+                    let expected_archive = expected_archive_sha(dl)?;
+                    let recorded_archive = extra_archive_sha256
+                        .get(&extra.name)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !recorded_archive.eq_ignore_ascii_case(&expected_archive) {
+                        warn!(extra = %extra.name, "panel archive pin changed or unrecorded, reinstalling extra");
+                        extra_needs_install = true;
+                    }
+                }
+            }
+            if !extra_needs_install {
                 let recorded = extra_sha256.get(&extra.name).cloned().unwrap_or_default();
                 match verify_recorded_hash(
                     &extra_bin,
@@ -1088,12 +1253,13 @@ impl KernelManager {
                         bail!("本次 apply 下载配额已耗尽，拒绝继续下载附加程序 {}", extra.name);
                     }
                     let cap = MAX_EXTRA_DOWNLOAD_BYTES.min(download_budget);
-                    let (resolved_ver, used, bin_sha) = self
+                    let (resolved_ver, used, bin_sha, archive_sha) = self
                         .install_binary(dl, &extra.version, &extra_bin, cap)
                         .await
                         .with_context(|| format!("安装附加程序 {} 失败", extra.name))?;
                     download_budget = download_budget.saturating_sub(used);
                     extra_sha256.insert(extra.name.clone(), bin_sha);
+                    extra_archive_sha256.insert(extra.name.clone(), archive_sha);
                     extra_versions.insert(extra.name.clone(), resolved_ver);
                 } else if !extra_bin.exists() {
                     bail!("附加程序 {} 未安装且未提供下载规格", extra.name);
@@ -1125,10 +1291,22 @@ impl KernelManager {
                 }
             }
             if geo.url.trim().is_empty() {
+                // The panel pin is authoritative even without a URL:
+                // a recorded hash alone never authorizes the file.
+                if !is_valid_sha256_hex(&pinned) {
+                    bail!(
+                        "geodata {} 未提供 pinned SHA-256，拒绝沿用已记录哈希授权现有文件",
+                        geo.name
+                    );
+                }
                 if dest.exists() {
-                    let recorded = geo_sha256.get(&geo.name).cloned().unwrap_or_default();
-                    let actual =
-                        verify_recorded_hash(&dest, &recorded, &format!("geodata {}", geo.name))?;
+                    let actual = hash_file_sha256(&dest)?;
+                    if actual != pinned {
+                        bail!(
+                            "geodata {} 现有文件与 panel pinned SHA-256 不符且未提供下载 URL，拒绝沿用",
+                            geo.name
+                        );
+                    }
                     geo_sha256.insert(geo.name.clone(), actual);
                     continue;
                 }
@@ -1192,6 +1370,8 @@ impl KernelManager {
             ports: req.ports.clone(),
             user_marks: req.user_marks.clone(),
             installed_sha256,
+            archive_sha256,
+            extra_archive_sha256,
             extra_sha256,
             extra_versions,
             geo_sha256,
@@ -1539,13 +1719,15 @@ impl KernelManager {
         version: &str,
         dest_bin: &Path,
         max_bytes: usize,
-    ) -> Result<(String, usize, String)> {
+    ) -> Result<(String, usize, String, String)> {
+        validate_version_str(version)?;
         let go_arch = go_arch_name();
         let mapped_arch = dl
             .arch_map
             .get(go_arch)
             .cloned()
             .unwrap_or_else(|| go_arch.to_string());
+        validate_arch_str(&mapped_arch)?;
 
         let mut resolved_version = version.trim().trim_start_matches('v').to_string();
         let mut download_url = dl
@@ -1563,7 +1745,7 @@ impl KernelManager {
                 bail!("非法的 GitHub 仓库名: {}", gh.repo);
             }
             if !gh.proxy.trim().is_empty() {
-                validate_http_url(&gh.proxy)?;
+                validate_mirror_base(&gh.proxy)?;
             }
             if resolved_version == "latest" {
                 let api_url = if resolved_version == "latest" {
@@ -1583,7 +1765,7 @@ impl KernelManager {
                     )
                 };
                 let gh_json: Option<serde_json::Value> = match self.http.get(&api_url).send().await {
-                    Ok(resp) if resp.status().is_success() => match resp.json().await {
+                    Ok(resp) if resp.status().is_success() => match read_json_capped(resp, 4 * 1024 * 1024).await {
                         Ok(j) => Some(j),
                         Err(e) => {
                             if resolved_version == "latest" {
@@ -1617,6 +1799,7 @@ impl KernelManager {
                     if resolved_version == "latest" {
                         if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
                             resolved_version = tag.trim_start_matches('v').to_string();
+                            validate_version_str(&resolved_version)?;
                         }
                     }
                     if resolved_version == "latest" || resolved_version.is_empty() {
@@ -1704,7 +1887,7 @@ impl KernelManager {
         let bin_sha256 = hash_file_sha256(bin_tmp.path())?;
         tokio::fs::rename(bin_tmp.path(), dest_bin).await?;
         bin_tmp.disarm();
-        Ok((resolved_version, downloaded, bin_sha256))
+        Ok((resolved_version, downloaded, bin_sha256, actual))
     }
 
 }
@@ -1963,10 +2146,64 @@ fn redact_url_for_log(raw: &str) -> String {
     }
 }
 
-fn validate_http_url(raw: &str) -> Result<url::Url> {
+/// Official kernel/geodata download hosts. Panel-supplied download
+/// URLs (kernel, extras, geodata, checksum, mirror) must land on one
+/// of these, on an agent-locally configured mirror host
+/// (`--download-hosts` / FLYX_DOWNLOAD_HOSTS / config
+/// `download_hosts`), or on the panel's own signed relay path shape.
+/// The archive hash pin still applies on top; the allowlist stops a
+/// compromised panel from pointing the agent at arbitrary hosts.
+const OFFICIAL_DOWNLOAD_HOSTS: [&str; 7] = [
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "codeload.github.com",
+    "dl.nssurge.com",
+];
+
+fn download_host_allowed(host: &str, port: Option<u16>) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if OFFICIAL_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+        return port.is_none() || port == Some(443);
+    }
+    crate::config::download_hosts().iter().any(|entry| {
+        match entry.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => {
+                h == host && p.parse::<u16>().ok() == port.or(Some(443))
+            }
+            _ => entry == &host,
+        }
+    })
+}
+
+/// Panel relay mirror shape:
+/// `{origin}/api/v1/open_api/gh/[t/<exp>.<sig>/]https://github.com/...`
+/// The embedded target must itself be an official host; the relay
+/// host is the panel the agent already trusts for commands, and the
+/// archive hash pin is still enforced.
+fn is_panel_relay_url(url: &url::Url) -> bool {
+    let path = url.path();
+    let Some(rest) = path.strip_prefix("/api/v1/open_api/gh/") else {
+        return false;
+    };
+    let embedded = match rest.strip_prefix("t/") {
+        Some(after) => after.split_once('/').map(|(_, tail)| tail).unwrap_or(""),
+        None => rest,
+    };
+    url::Url::parse(embedded).is_ok_and(|inner| {
+        inner.scheme() == "https"
+            && inner
+                .host_str()
+                .is_some_and(|h| OFFICIAL_DOWNLOAD_HOSTS.contains(&h.to_ascii_lowercase().as_str()))
+    })
+}
+
+fn validate_download_url(raw: &str) -> Result<url::Url> {
     let url = url::Url::parse(raw.trim()).map_err(|e| anyhow::anyhow!("非法 URL: {e}"))?;
-    if url.scheme() != "https" {
-        bail!("仅支持 https 下载地址");
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("下载 URL 不允许携带 userinfo");
     }
     let Some(host) = url.host_str().map(str::trim).filter(|s| !s.is_empty()) else {
         bail!("URL 缺少主机名");
@@ -1980,9 +2217,89 @@ fn validate_http_url(raw: &str) -> Result<url::Url> {
             bail!("禁止下载内网或保留 IP 地址");
         }
     }
+    if is_panel_relay_url(&url) {
+        // http allowed only for the panel relay preset on an http
+        // panel; the signed token + archive pin still apply.
+        if matches!(url.scheme(), "https" | "http") {
+            return Ok(url);
+        }
+        bail!("仅支持 https 下载地址");
+    }
+    if url.scheme() != "https" {
+        bail!("仅支持 https 下载地址");
+    }
+    if !download_host_allowed(host, url.port()) {
+        bail!(
+            "下载主机 {host} 不在 allowlist（官方发布主机或 agent 本地配置的 download_hosts 镜像），拒绝下载"
+        );
+    }
     Ok(url)
 }
 
+/// Back-compat name: every download URL now goes through the
+/// allowlist check.
+fn validate_http_url(raw: &str) -> Result<url::Url> {
+    validate_download_url(raw)
+}
+
+/// Mirror base URL (gh.proxy): no embedded target yet, so validate
+/// the host against the same allowlist, or the panel relay base
+/// path shape. The final download URL is re-validated in full.
+fn validate_mirror_base(raw: &str) -> Result<url::Url> {
+    let url = url::Url::parse(raw.trim()).map_err(|e| anyhow::anyhow!("非法 URL: {e}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("镜像 URL 不允许携带 userinfo");
+    }
+    if url.path().trim_end_matches('/').ends_with("/api/v1/open_api/gh") {
+        if matches!(url.scheme(), "https" | "http") {
+            return Ok(url);
+        }
+        bail!("仅支持 https 下载地址");
+    }
+    if url.scheme() != "https" {
+        bail!("仅支持 https 下载地址");
+    }
+    let host = url.host_str().unwrap_or_default();
+    if !download_host_allowed(host, url.port()) {
+        bail!("镜像主机 {host} 不在 allowlist（官方发布主机或 agent 本地配置的 download_hosts），拒绝");
+    }
+    Ok(url)
+}
+
+/// Kernel/extra version strings are spliced into download URLs and
+/// GitHub API paths; restrict the charset so `../` etc. can never
+/// traverse to another repo/path. `latest` and empty are allowed
+/// here (resolved/pinned rules apply elsewhere).
+fn validate_version_str(version: &str) -> Result<()> {
+    let v = version.trim();
+    if v.is_empty() || v == "latest" {
+        return Ok(());
+    }
+    let v = v.trim_start_matches('v');
+    if v.is_empty()
+        || v.len() > 64
+        || v.contains("..")
+        || !v
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        || !v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        bail!("非法版本号: {version}");
+    }
+    Ok(())
+}
+
+fn validate_arch_str(arch: &str) -> Result<()> {
+    if arch.is_empty()
+        || arch.len() > 32
+        || !arch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        bail!("非法架构名: {arch}");
+    }
+    Ok(())
+}
 fn validate_github_repo(repo: &str) -> bool {
     let Some((owner, name)) = repo.trim().split_once('/') else {
         return false;
@@ -2018,6 +2335,9 @@ fn validate_download_spec(dl: &KernelDownload) -> Result<()> {
         // expected-hash source (M20 same-origin checksum).
         validate_http_url(&dl.checksum_url)?;
     }
+    for arch in dl.arch_map.values() {
+        validate_arch_str(arch)?;
+    }
     for (arch, hash) in &dl.sha256 {
         if !is_valid_sha256_hex(hash) {
             bail!("下载规格 SHA-256 格式非法 (arch={arch})，拒绝安装");
@@ -2031,7 +2351,7 @@ fn validate_download_spec(dl: &KernelDownload) -> Result<()> {
             bail!("非法的 GitHub release tag: {}", gh.tag);
         }
         if !gh.proxy.trim().is_empty() {
-            validate_http_url(&gh.proxy)?;
+            validate_mirror_base(&gh.proxy)?;
         }
     }
     Ok(())
@@ -2183,11 +2503,13 @@ fn validate_apply_request(req: &KernelApplyRequest) -> Result<()> {
     if req.version.len() > 128 || req.hash.len() > 256 {
         bail!("version/hash 字段过长");
     }
+    validate_version_str(&req.version)?;
     validate_kernel_args(&ktype, &req.args)?;
     if let Some(dl) = &req.download {
         validate_download_spec(dl)?;
     }
     for e in &req.extras {
+        validate_version_str(&e.version)?;
         if !is_safe_rel_path(&e.name) {
             bail!("非法附加组件路径: {}", e.name);
         }
@@ -2296,6 +2618,18 @@ fn required_expected_sha(dl: &KernelDownload, mapped_arch: &str) -> Result<Strin
     }
 }
 
+/// Panel-pinned archive hash for this host's arch (same selection
+/// as install). Used to detect pin changes at the same version.
+fn expected_archive_sha(dl: &KernelDownload) -> Result<String> {
+    let go_arch = go_arch_name();
+    let mapped_arch = dl
+        .arch_map
+        .get(go_arch)
+        .cloned()
+        .unwrap_or_else(|| go_arch.to_string());
+    required_expected_sha(dl, &mapped_arch)
+}
+
 fn hash_file_sha256(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut file = std::fs::File::open(path)
@@ -2392,6 +2726,24 @@ impl Drop for TempFileGuard {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Read a JSON response body with a hard byte cap (streamed, so an
+/// oversized body is rejected without buffering it whole).
+async fn read_json_capped(mut resp: reqwest::Response, cap: usize) -> Result<serde_json::Value> {
+    if let Some(len) = resp.content_length() {
+        if len > cap as u64 {
+            bail!("响应体过大（{len} 字节，上限 {cap}）");
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("读取响应失败")? {
+        if buf.len() + chunk.len() > cap {
+            bail!("响应体超过大小上限 {cap} 字节");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).context("解析 JSON 响应失败")
 }
 
 async fn stream_response_to_file_and_sha256(
@@ -2962,6 +3314,50 @@ mod tests {
         // Legacy meta without recorded hash refused.
         assert!(verify_recorded_hash(&bin, "", "xray").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_url_allowlist() {
+        // Official hosts pass.
+        assert!(validate_download_url("https://github.com/XTLS/Xray-core/releases/download/v1/x.zip").is_ok());
+        assert!(validate_download_url("https://objects.githubusercontent.com/x").is_ok());
+        assert!(validate_download_url("https://dl.nssurge.com/snell/x.zip").is_ok());
+        // Arbitrary / mirror hosts refused without agent-local config.
+        assert!(validate_download_url("https://evil.example.com/x.zip").is_err());
+        assert!(validate_download_url("https://mirror.example.com/https://github.com/a/b").is_err());
+        assert!(validate_download_url("https://github.com.evil.example.com/x").is_err());
+        // Non-default port / userinfo / http on official host refused.
+        assert!(validate_download_url("https://github.com:8443/x").is_err());
+        assert!(validate_download_url("https://user@github.com/x").is_err());
+        assert!(validate_download_url("http://github.com/x").is_err());
+        // Panel relay shape passes (https and http preset), embedded
+        // non-official target does not.
+        assert!(validate_download_url(
+            "https://panel.example.com/api/v1/open_api/gh/t/123.abc/https://github.com/a/b/releases/x.zip"
+        )
+        .is_ok());
+        assert!(validate_download_url(
+            "http://panel.example.com:6365/api/v1/open_api/gh/https://github.com/a/b/x.zip"
+        )
+        .is_ok());
+        assert!(validate_download_url(
+            "https://panel.example.com/api/v1/open_api/gh/https://evil.example.com/x.zip"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn version_and_arch_charset() {
+        assert!(validate_version_str("26.11.9").is_ok());
+        assert!(validate_version_str("v1.14.9").is_ok());
+        assert!(validate_version_str("latest").is_ok());
+        assert!(validate_version_str("").is_ok());
+        assert!(validate_version_str("../../etc").is_err());
+        assert!(validate_version_str("1.0/../x").is_err());
+        assert!(validate_version_str("1.0;rm").is_err());
+        assert!(validate_version_str("-1.0").is_err());
+        assert!(validate_arch_str("arm64-v8a").is_ok());
+        assert!(validate_arch_str("../x").is_err());
     }
 
     #[test]
