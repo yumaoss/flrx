@@ -1,3 +1,6 @@
+！！！！！！全程AI！！！！！！！
+不能部署使用！！！！！！！！！！！！
+
 # FLYX-Rust
 
 基于 [kure29/flyx](https://github.com/kure29/flyx) 使用 **Rust** 完整重构的流量转发与多内核代理节点管理面板。
