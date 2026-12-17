@@ -1,12 +1,14 @@
 pub mod nft_kernel;
 pub mod sni_mux;
+pub mod stats_grpc;
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use flyx_common::netsec::is_forbidden_ssrf_ip;
 use flyx_common::protocol::{
     KernelApplyRequest, KernelControlRequest, KernelDownload, KernelPort, KernelState,
-    KernelStatus, MuxConfig, MuxState, ProcessSpec, UserOnlineIp,
+    KernelStatus, MuxConfig, MuxState, ProcessSpec, UserCounter, UserOnlineIp,
+    STATS_PORT_RANGE_END, STATS_PORT_RANGE_START,
 };
 use nft_kernel::{ports_require_protection, validate_kernel_ports, EgressGuard, KernelNftManager};
 use serde::{Deserialize, Serialize};
@@ -612,8 +614,13 @@ struct PersistedKernelMeta {
     bin_name: String,
     #[serde(default)]
     ports: Vec<KernelPort>,
+    /// Loopback stats API port + metered subscription ids from the
+    /// last apply (per-user traffic metering). Legacy meta with
+    /// user_marks simply deserializes with these empty.
     #[serde(default)]
-    user_marks: Vec<i64>,
+    stats_port: u16,
+    #[serde(default)]
+    stats_users: Vec<i64>,
     /// SHA-256 of the installed main binary file, recorded at install
     /// time and re-verified on every apply/start (M20). Empty in legacy
     /// meta written before this field existed.
@@ -653,6 +660,11 @@ struct SupervisedKernel {
     processes: Vec<ProcessSpec>,
     bin_path: PathBuf,
     dir: PathBuf,
+    stats_port: u16,
+    stats_users: Vec<i64>,
+    /// Metering degradation note (e.g. sing-box binary without
+    /// with_v2ray_api), surfaced in KernelStatus.stats_error.
+    stats_error: String,
 }
 
 impl SupervisedKernel {
@@ -713,6 +725,72 @@ impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
     }
 }
 
+
+/// Monotonic settlement for kernel stats counters. Raw counters
+/// reset on every kernel restart; the panel bills cumulative totals
+/// per (node, subscription, direction), so the agent folds each
+/// kernel's raw counter into a persisted offset: when raw drops
+/// below the last seen value, the last value is added to the offset
+/// (traffic between the final collect and the restart is lost,
+/// bounded by the telemetry interval — same口径 as the panel's
+/// rollback handling). Totals reported to the panel are the sum
+/// over kernels and never decrease while this state file survives;
+/// losing it degrades to the panel's bounded rollback path.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StatsSettlement {
+    /// key: "{kernel}:{subscription_id}:{up|down}"
+    entries: HashMap<String, SettledCounter>,
+    #[serde(skip)]
+    path: PathBuf,
+    #[serde(skip)]
+    dirty: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct SettledCounter {
+    offset: i64,
+    last_raw: i64,
+}
+
+impl StatsSettlement {
+    fn load(base_dir: &Path) -> Self {
+        let path = base_dir.join("stats-state.json");
+        let mut state: StatsSettlement = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        state.path = path;
+        state
+    }
+
+    fn settle(&mut self, kernel: &str, sub_id: i64, dir: &str, raw: i64) -> i64 {
+        let raw = raw.max(0);
+        let entry = self
+            .entries
+            .entry(format!("{kernel}:{sub_id}:{dir}"))
+            .or_default();
+        if raw < entry.last_raw {
+            entry.offset = entry.offset.saturating_add(entry.last_raw);
+        }
+        if entry.last_raw != raw {
+            entry.last_raw = raw;
+            self.dirty = true;
+        }
+        entry.offset.saturating_add(raw)
+    }
+
+    fn persist(&mut self) {
+        if !self.dirty || self.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_vec(&*self) {
+            if crate::config::write_file_atomic(&self.path, &json).is_ok() {
+                self.dirty = false;
+            }
+        }
+    }
+}
+
 pub struct KernelManager {
     base_dir: PathBuf,
     http: reqwest::Client,
@@ -720,7 +798,8 @@ pub struct KernelManager {
     mux: Arc<SniMuxManager>,
     kernels: Arc<RwLock<HashMap<String, Arc<Mutex<SupervisedKernel>>>>>,
     ports_by_kernel: Arc<Mutex<HashMap<String, Vec<KernelPort>>>>,
-    user_marks_by_kernel: Arc<Mutex<HashMap<String, Vec<i64>>>>,
+    stats_ports_by_kernel: Arc<Mutex<HashMap<String, u16>>>,
+    stats_settlement: Arc<Mutex<StatsSettlement>>,
     nft_sync_mu: Arc<Mutex<()>>,
     apply_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
@@ -777,6 +856,7 @@ impl KernelManager {
             }))
             .build()
             .expect("failed to build kernel download HTTP client");
+        let stats_settlement = StatsSettlement::load(&base_dir);
 
         Self {
             nft: Arc::new(KernelNftManager::new(&base_dir)),
@@ -785,7 +865,8 @@ impl KernelManager {
             http,
             kernels: Arc::new(RwLock::new(HashMap::new())),
             ports_by_kernel: Arc::new(Mutex::new(HashMap::new())),
-            user_marks_by_kernel: Arc::new(Mutex::new(HashMap::new())),
+            stats_ports_by_kernel: Arc::new(Mutex::new(HashMap::new())),
+            stats_settlement: Arc::new(Mutex::new(stats_settlement)),
             nft_sync_mu: Arc::new(Mutex::new(())),
             apply_locks: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -929,7 +1010,7 @@ impl KernelManager {
             // register the kernel in an error state but do not start it.
             // supervise_tick retries the sync before any restart attempt.
             let nft_result = self
-                .update_kernel_nft(&ktype, true, meta.ports.clone(), meta.user_marks.clone())
+                .update_kernel_nft(&ktype, true, meta.ports.clone(), meta.stats_port)
                 .await;
             let entry = {
                 let mut map = self.kernels.write().await;
@@ -953,6 +1034,9 @@ impl KernelManager {
                             processes: meta.processes.clone(),
                             bin_path: bin_path.clone(),
                             dir: kdir.clone(),
+                            stats_port: meta.stats_port,
+                            stats_users: meta.stats_users.clone(),
+                            stats_error: String::new(),
                         }))
                     })
                     .clone()
@@ -990,7 +1074,7 @@ impl KernelManager {
     }
 
     /// Sync the aggregate nftables table after recording this kernel's
-    /// desired ports/marks.
+    /// desired ports/stats port.
     ///
     /// Fail-closed: if this kernel is being enabled with ports that need
     /// protection (allow-list / rate limit / port hopping), a sync failure
@@ -1004,7 +1088,7 @@ impl KernelManager {
         ktype: &str,
         enabled: bool,
         ports: Vec<KernelPort>,
-        marks: Vec<i64>,
+        stats_port: u16,
     ) -> Result<()> {
         let this_requires_protection = enabled && ports_require_protection(&ports);
         let _sync_guard = self.nft_sync_mu.lock().await;
@@ -1014,14 +1098,14 @@ impl KernelManager {
         } else {
             ports_map.remove(ktype);
         }
-        let mut marks_map = self.user_marks_by_kernel.lock().await;
-        if enabled {
-            marks_map.insert(ktype.to_string(), marks);
+        let mut stats_map = self.stats_ports_by_kernel.lock().await;
+        if enabled && stats_port > 0 {
+            stats_map.insert(ktype.to_string(), stats_port);
         } else {
-            marks_map.remove(ktype);
+            stats_map.remove(ktype);
         }
         let all_ports: Vec<KernelPort> = ports_map.values().flatten().cloned().collect();
-        let all_marks: Vec<i64> = marks_map.values().flatten().copied().collect();
+        let all_stats_ports: Vec<u16> = stats_map.values().copied().collect();
         // Egress SSRF guard for every enabled kernel running under a
         // dedicated uid. AsAgent kernels share the agent uid, so an
         // skuid rule would also block the agent itself (panel ws may
@@ -1036,18 +1120,15 @@ impl KernelManager {
             }
         }
         drop(ports_map);
-        drop(marks_map);
+        drop(stats_map);
         let this_egress_guarded = enabled
             && matches!(kernel_privs::process_ids(ktype), Ok(Some((uid, _))) if uid != euid);
         let egress = EgressGuard {
             uids: egress_uids,
             allow_private: crate::config::allow_private_targets(),
+            stats_ports: all_stats_ports,
         };
-        match self
-            .nft
-            .sync_with_egress(&all_ports, &all_marks, &egress)
-            .await
-        {
+        match self.nft.sync_with_egress(&all_ports, &egress).await {
             Ok(()) => Ok(()),
             Err(err) if this_requires_protection || this_egress_guarded => {
                 Err(err).with_context(|| {
@@ -1078,14 +1159,14 @@ impl KernelManager {
             &dir.join("meta.json"),
             &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
         );
-        self.update_kernel_nft(ktype, true, meta.ports, meta.user_marks)
+        self.update_kernel_nft(ktype, true, meta.ports, meta.stats_port)
             .await
     }
 
     pub async fn clear_nft(&self) {
         let _sync_guard = self.nft_sync_mu.lock().await;
         self.ports_by_kernel.lock().await.clear();
-        self.user_marks_by_kernel.lock().await.clear();
+        self.stats_ports_by_kernel.lock().await.clear();
         if let Err(err) = self.nft.remove().await {
             warn!(%err, "failed to clear kernel nftables table");
         }
@@ -1346,12 +1427,12 @@ impl KernelManager {
             crate::config::write_file_atomic(&path, f.content.as_bytes())?;
         }
 
-        // Update nftables rules for kernel ports & user marks. Meta is still
+        // Update nftables rules for kernel ports & stats port. Meta is still
         // persisted on failure so a later restart/supervise retry can sync
         // protection once nftables is fixed; the kernel is not started
         // below if protection was required but could not be applied.
         let nft_result = self
-            .update_kernel_nft(&ktype, req.enabled, req.ports.clone(), req.user_marks.clone())
+            .update_kernel_nft(&ktype, req.enabled, req.ports.clone(), req.stats_port)
             .await;
 
         // Save metadata
@@ -1368,7 +1449,8 @@ impl KernelManager {
             processes: req.processes.clone(),
             bin_name: bin_name.clone(),
             ports: req.ports.clone(),
-            user_marks: req.user_marks.clone(),
+            stats_port: req.stats_port,
+            stats_users: req.stats_users.clone(),
             installed_sha256,
             archive_sha256,
             extra_archive_sha256,
@@ -1404,14 +1486,34 @@ impl KernelManager {
                         processes: req.processes.clone(),
                         bin_path: bin_path.clone(),
                         dir: kdir.clone(),
+                        stats_port: req.stats_port,
+                        stats_users: req.stats_users.clone(),
+                        stats_error: String::new(),
                     }))
                 })
                 .clone()
         };
 
+        // Settle the outgoing kernel's stats counters before it is
+        // stopped: its in-memory counters die with the process, and
+        // the tail since the last telemetry round would be lost.
+        {
+            let (old_port, old_users, was_running) = {
+                let g = entry.lock().await;
+                (g.stats_port, g.stats_users.clone(), g.running)
+            };
+            if was_running && old_port > 0 && !old_users.is_empty() {
+                if let Err(err) = self.collect_kernel_stats(&ktype, old_port, &old_users).await {
+                    warn!(kernel = %ktype, %err, "stats collect before apply failed; tail traffic may be lost");
+                }
+            }
+        }
         let mut guard = entry.lock().await;
         guard.pid = 0;
         stop_children(&mut guard.children).await;
+        guard.stats_port = req.stats_port;
+        guard.stats_users = req.stats_users;
+        guard.stats_error.clear();
         guard.version = meta.installed_version;
         guard.config_hash = req.hash;
         guard.enabled = req.enabled;
@@ -1465,6 +1567,19 @@ impl KernelManager {
             bail!("内核 {ktype} 尚未配置");
         };
 
+        // Settle stats counters before any action that stops the
+        // process (its in-memory counters die with it).
+        if matches!(action.as_str(), "stop" | "start" | "restart" | "remove") {
+            let (port, users, was_running) = {
+                let g = entry.lock().await;
+                (g.stats_port, g.stats_users.clone(), g.running)
+            };
+            if was_running && port > 0 && !users.is_empty() {
+                if let Err(err) = self.collect_kernel_stats(&ktype, port, &users).await {
+                    warn!(kernel = %ktype, %err, "stats collect before control failed; tail traffic may be lost");
+                }
+            }
+        }
         let mut guard = entry.lock().await;
         match action.as_str() {
             "stop" => {
@@ -1482,7 +1597,7 @@ impl KernelManager {
                         &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
                     );
                 }
-                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), Vec::new()).await;
+                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), 0).await;
             }
             "start" => {
                 stop_children(&mut guard.children).await;
@@ -1537,7 +1652,7 @@ impl KernelManager {
                 let dir = guard.dir.clone();
                 drop(guard);
                 self.kernels.write().await.remove(&ktype);
-                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), Vec::new()).await;
+                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), 0).await;
                 let _ = tokio::fs::remove_dir_all(dir).await;
                 return Ok(KernelState {
                     r#type: ktype,
@@ -1567,11 +1682,36 @@ impl KernelManager {
         self.mux.apply(cfg).await
     }
 
+    /// Query one kernel's stats API and settle its raw counters
+    /// into monotonic per-subscription totals. Returns
+    /// (subscription_id, dir, total_bytes) for every metered user,
+    /// including zero-traffic users (absent counter = raw 0, which
+    /// is also how a restart reset is detected).
+    async fn collect_kernel_stats(
+        &self,
+        ktype: &str,
+        port: u16,
+        users: &[i64],
+    ) -> Result<Vec<(i64, &'static str, i64)>> {
+        let raw = stats_grpc::query_user_stats(port).await?;
+        let mut settlement = self.stats_settlement.lock().await;
+        let mut out = Vec::with_capacity(users.len() * 2);
+        for &sub_id in users {
+            let traffic = raw.get(&sub_id).copied().unwrap_or_default();
+            out.push((sub_id, "up", settlement.settle(ktype, sub_id, "up", traffic.up)));
+            out.push((sub_id, "down", settlement.settle(ktype, sub_id, "down", traffic.down)));
+        }
+        settlement.persist();
+        Ok(out)
+    }
+
     pub async fn status(&self) -> KernelStatus {
         let entries: Vec<Arc<Mutex<SupervisedKernel>>> = {
             self.kernels.read().await.values().cloned().collect()
         };
         let mut states = Vec::with_capacity(entries.len());
+        let mut stats_targets: Vec<(String, u16, Vec<i64>)> = Vec::new();
+        let mut stats_errors: Vec<String> = Vec::new();
         for entry in entries {
             let mut guard = entry.lock().await;
             // Reap dead children if any
@@ -1590,16 +1730,61 @@ impl KernelManager {
                 guard.running = false;
                 guard.pid = 0;
             }
+            if guard.running
+                && guard.stats_port > 0
+                && !guard.stats_users.is_empty()
+                && guard.stats_error.is_empty()
+            {
+                stats_targets.push((
+                    guard.kernel_type.clone(),
+                    guard.stats_port,
+                    guard.stats_users.clone(),
+                ));
+            }
+            if !guard.stats_error.is_empty() {
+                stats_errors.push(format!("{}: {}", guard.kernel_type, guard.stats_error));
+            }
             states.push(guard.to_state(false, Vec::new()));
         }
 
-        let (counters, users, epoch, nft_available, nft_error) = self.nft.read_counters().await;
+        // Per-user metering from the kernel stats APIs, summed over
+        // kernels into the UserCounter shape the panel already
+        // ingests. A failed query reports no samples for that kernel
+        // (panel baselines stay put; the delta cap window grows)
+        // and surfaces in stats_error instead of billing zero.
+        let mut totals: HashMap<(i64, &'static str), i64> = HashMap::new();
+        for (ktype, port, users) in stats_targets {
+            match self.collect_kernel_stats(&ktype, port, &users).await {
+                Ok(samples) => {
+                    for (sub_id, dir, bytes) in samples {
+                        let slot = totals.entry((sub_id, dir)).or_insert(0);
+                        *slot = slot.saturating_add(bytes);
+                    }
+                }
+                Err(err) => {
+                    stats_errors.push(format!("{ktype} stats API 查询失败: {err}"));
+                }
+            }
+        }
+        let mut users: Vec<UserCounter> = totals
+            .into_iter()
+            .map(|((id, dir), bytes)| UserCounter {
+                id,
+                dir: dir.to_string(),
+                bytes,
+            })
+            .collect();
+        users.sort_by_key(|u| (u.id, u.dir.clone()));
+        let stats_error: String = stats_errors.join("; ").chars().take(512).collect();
+
+        let (counters, epoch, nft_available, nft_error) = self.nft.read_counters().await;
         let mux = Some(self.mux.state().await);
 
         KernelStatus {
             kernels: states,
             counters,
             users,
+            stats_error,
             user_ips: Vec::<UserOnlineIp>::new(),
             epoch,
             nft_available,
@@ -1892,6 +2077,89 @@ impl KernelManager {
 
 }
 
+
+/// Returns a degradation note when the sing-box binary lacks
+/// with_v2ray_api (block stripped from config.json), empty when
+/// metering is intact. The binary hash was already re-verified by
+/// the caller; `version` runs with the same privilege shaping as
+/// the kernel itself.
+async fn strip_singbox_v2ray_api_if_unsupported(
+    k: &SupervisedKernel,
+    kernel_ids: Option<(u32, u32)>,
+) -> String {
+    let config_path = k.dir.join("config.json");
+    let Ok(raw) = std::fs::read_to_string(&config_path) else {
+        return String::new();
+    };
+    let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return String::new();
+    };
+    if cfg
+        .get("experimental")
+        .and_then(|e| e.get("v2ray_api"))
+        .is_none()
+    {
+        // Already stripped (or panel rendered none): metering is
+        // degraded only if we were asked to meter.
+        return if k.stats_users.is_empty() {
+            String::new()
+        } else {
+            "sing-box 二进制不含 with_v2ray_api，per-user 计量不可用（官方构建限制）".into()
+        };
+    }
+    if singbox_has_v2ray_api(&k.bin_path, &k.dir, kernel_ids).await {
+        return String::new();
+    }
+    if let Some(exp) = cfg.get_mut("experimental").and_then(|e| e.as_object_mut()) {
+        exp.remove("v2ray_api");
+        if exp.is_empty() {
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.remove("experimental");
+            }
+        }
+    }
+    match serde_json::to_string_pretty(&cfg) {
+        Ok(text) => {
+            if let Err(err) = crate::config::write_file_atomic(&config_path, text.as_bytes()) {
+                warn!(%err, "failed to strip v2ray_api from sing-box config");
+            }
+        }
+        Err(err) => warn!(%err, "failed to serialize stripped sing-box config"),
+    }
+    "sing-box 二进制不含 with_v2ray_api，per-user 计量不可用（官方构建限制）".into()
+}
+
+async fn singbox_has_v2ray_api(
+    bin: &Path,
+    dir: &Path,
+    kernel_ids: Option<(u32, u32)>,
+) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.arg("version")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    crate::privs::clean_env_tokio(&mut cmd);
+    kernel_privs::configure_child(&mut cmd, kernel_ids);
+    let output = timeout(Duration::from_secs(5), cmd.output()).await;
+    match output {
+        Ok(Ok(out)) => parse_singbox_version_tags(&String::from_utf8_lossy(&out.stdout)),
+        _ => false,
+    }
+}
+
+/// `sing-box version` prints a `Tags: with_quic,with_utls,...` line.
+fn parse_singbox_version_tags(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.trim()
+            .strip_prefix("Tags:")
+            .map(|tags| tags.split(',').any(|t| t.trim() == "with_v2ray_api"))
+            .unwrap_or(false)
+    })
+}
+
 async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
     k.pid = 0;
     // M20: re-verify installed files against meta-recorded hashes on
@@ -1920,6 +2188,14 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
     // M6 fail-closed: a root agent that cannot drop to the per-kernel
     // identity refuses to start instead of running the kernel as root.
     let kernel_ids = kernel_privs::process_ids(&k.kernel_type)?;
+    if k.kernel_type == "singbox" && k.stats_port > 0 {
+        // Official sing-box builds lack with_v2ray_api and refuse
+        // the rendered experimental.v2ray_api block at startup.
+        // Strip it for such binaries (metering degraded, reported
+        // via stats_error) instead of taking the kernel down;
+        // custom builds with the tag keep per-user metering.
+        k.stats_error = strip_singbox_v2ray_api_if_unsupported(k, kernel_ids).await;
+    }
     kernel_privs::prepare_permissions(&k.dir, kernel_ids)?;
     if k.kernel_type == "singbox" {
         // sing-box ACME stores account/certs in ./acme under the kernel
@@ -2489,6 +2765,20 @@ fn validate_apply_request(req: &KernelApplyRequest) -> Result<()> {
 
     if req.extras.len() > MAX_EXTRAS {
         bail!("附加组件过多: {} > {MAX_EXTRAS}", req.extras.len());
+    }
+    if req.stats_users.len() > 8192 || req.stats_users.iter().any(|id| *id <= 0) {
+        bail!("statsUsers 非法");
+    }
+    if req.stats_port != 0
+        && !(STATS_PORT_RANGE_START..STATS_PORT_RANGE_END).contains(&req.stats_port)
+    {
+        bail!(
+            "statsPort {} 不在保留段 {STATS_PORT_RANGE_START}-{STATS_PORT_RANGE_END}",
+            req.stats_port
+        );
+    }
+    if req.stats_port > 0 && req.ports.iter().any(|p| p.port == req.stats_port) {
+        bail!("statsPort {} 与入站端口冲突", req.stats_port);
     }
     if req.geo_data.len() > MAX_GEO_FILES {
         bail!("geodata 文件过多: {} > {MAX_GEO_FILES}", req.geo_data.len());
@@ -3271,8 +3561,8 @@ mod tests {
     #[test]
     fn m20_pinned_hash_required_and_validated() {
         let mut dl = KernelDownload {
-            url: "https://example.com/x.zip".into(),
-            checksum_url: "https://example.com/x.zip.dgst".into(),
+            url: "https://github.com/XTLS/Xray-core/releases/download/v1/x.zip".into(),
+            checksum_url: "https://github.com/XTLS/Xray-core/releases/download/v1/x.zip.dgst".into(),
             archive: "zip".into(),
             bin_name: "xray".into(),
             arch_map: HashMap::new(),
@@ -3367,5 +3657,33 @@ mod tests {
         assert!(check_version_change("xray", "1.0", "1.0", false).is_ok());
         assert!(check_version_change("xray", "1.0", "latest", false).is_ok());
         assert!(check_version_change("xray", "", "2.0", false).is_ok());
+    }
+
+    #[test]
+    fn stats_settlement_monotonic_across_restarts() {
+        let mut st = StatsSettlement::default();
+        assert_eq!(st.settle("xray", 7, "up", 100), 100);
+        assert_eq!(st.settle("xray", 7, "up", 250), 250);
+        // Kernel restart: raw resets, offset folds the old total.
+        assert_eq!(st.settle("xray", 7, "up", 30), 280);
+        assert_eq!(st.settle("xray", 7, "up", 30), 280);
+        // Second restart with no traffic in between (absent = 0).
+        assert_eq!(st.settle("xray", 7, "up", 0), 280);
+        assert_eq!(st.settle("xray", 7, "up", 10), 290);
+        // Directions and kernels settle independently; panel sums.
+        assert_eq!(st.settle("xray", 7, "down", 500), 500);
+        assert_eq!(st.settle("singbox", 7, "up", 50), 50);
+        assert_eq!(st.settle("xray", 8, "up", 5), 5);
+    }
+
+    #[test]
+    fn singbox_version_tags_parse() {
+        assert!(parse_singbox_version_tags(
+            "sing-box version 1.14.9\nTags: with_quic,with_v2ray_api,with_acme\n"
+        ));
+        assert!(!parse_singbox_version_tags(
+            "sing-box version 1.14.9\nTags: with_quic,with_clash_api,with_acme\n"
+        ));
+        assert!(!parse_singbox_version_tags("sing-box version 1.14.9\n"));
     }
 }

@@ -194,6 +194,12 @@ fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) {
         );
         return;
     }
+    if !ks.stats_error.is_empty() {
+        // Metering degradation (e.g. official sing-box without
+        // with_v2ray_api, stats API unreachable): traffic limits
+        // will not advance for this node until it clears.
+        warn!(node_id, stats_error = %ks.stats_error.chars().take(256).collect::<String>(), "kernel stats collection degraded");
+    }
     let Ok(mut conn) = state.db.get() else {
         return;
     };

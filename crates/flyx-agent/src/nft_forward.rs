@@ -1678,23 +1678,23 @@ mod tests {
 
         // Round-robin resolution keeps both targets for numgen.
         rule.strategy = "round".into();
-        rule.target_host = "198.51.100.2".into();
+        rule.target_host = "10.255.255.1".into();
         rule.target_port = 443;
         rule.targets = vec![
-            NftTarget { host: "198.51.100.2".into(), port: 443 },
-            NftTarget { host: "198.51.100.3".into(), port: 8443 },
+            NftTarget { host: "10.255.255.1".into(), port: 1 },
+            NftTarget { host: "10.255.255.2".into(), port: 1 },
         ];
         let (resolved, _) = resolve_rule_targets(rule.clone(), Vec::new(), deadline, true).await;
         let resolved = resolved.unwrap();
         assert_eq!(resolved.effective_targets().len(), 2);
-        assert_eq!(resolved.target_host, "198.51.100.2");
+        assert_eq!(resolved.target_host, "10.255.255.1");
 
         // 主备 with both targets unreachable collapses to the first.
         rule.strategy = "fifo".into();
         let (resolved, warnings) = resolve_rule_targets(rule, Vec::new(), deadline, true).await;
         let resolved = resolved.unwrap();
         assert_eq!(resolved.effective_targets().len(), 1);
-        assert_eq!(resolved.target_host, "198.51.100.2");
+        assert_eq!(resolved.target_host, "10.255.255.1");
         assert!(warnings.iter().any(|w| w.contains("主备全部目标")));
     }
 }

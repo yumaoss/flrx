@@ -20,8 +20,8 @@ use flyx_common::netsec::{
     PRIVATE_CIDRS as EGRESS_PRIVATE_CIDRS,
 };
 use flyx_common::protocol::{
-    user_mark, KernelApplyRequest, KernelFile, KernelPort, MuxConfig, MuxRoute, ProcessSpec,
-    USER_MARK_MAX_ID,
+    KernelApplyRequest, KernelFile, KernelPort, MuxConfig, MuxRoute, ProcessSpec,
+    STATS_PORT_RANGE_END, STATS_PORT_RANGE_START,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -446,19 +446,24 @@ fn clients_for<'a>(
 }
 
 /// Whether traffic through this inbound can be attributed to a single
-/// subscription and counted toward its traffic limit. Metering works
-/// by routing each subscription's direct egress through a dedicated
-/// outbound carrying SO_MARK=user_mark(sub_id); the agent nft table
-/// counts marked egress (upload) and conntrack-marked replies
-/// (download) per subscription.
+/// subscription and counted toward its traffic limit. Metering runs
+/// over the kernel stats API: xray policy statsUserUplink/Downlink
+/// (client email `sub-{id}`) and sing-box v2ray_api stats users
+/// (user name `sub-{id}`); the agent queries the loopback API and
+/// reports cumulative counters. Stats count every routed byte for
+/// the user, direct and chain egress alike. (The previous
+/// SO_MARK/nft scheme silently counted zero: SO_MARK needs
+/// CAP_NET_ADMIN, which the per-kernel uid deliberately lacks.)
 ///
-/// Not metered (shared credential or no per-user routing identity):
-/// WireGuard (single peer), Snell/Mieru (no routing layer), Shadowsocks
-/// with ssSubscriptionUsers off (shared password), sing-box legacy SS
-/// (no per-user users rendered), ShadowTLS (shared password detour).
-/// Chain (proxy) split/default egress is also not metered: the chain
-/// outbound is shared and the target kernel sees the admin credential.
+/// Not metered (shared credential or no per-user identity):
+/// WireGuard (single peer), Snell/Mieru (no stats API), Shadowsocks
+/// with ssSubscriptionUsers off (shared password), sing-box legacy
+/// SS (no per-user users rendered), ShadowTLS (shared password).
 /// Admin (0) and global (-1) clients are never metered.
+/// Note: official sing-box builds lack `with_v2ray_api`; the agent
+/// strips the v2ray_api block for such binaries and reports the
+/// degradation instead of failing kernel startup, so sing-box
+/// metering needs a custom build.
 fn inbound_metered(kernel_type: &str, ib: &InboundRow) -> bool {
     if ib.security.get("type").and_then(|v| v.as_str()) == Some("shadowtls") {
         return false;
@@ -483,14 +488,13 @@ fn inbound_metered(kernel_type: &str, ib: &InboundRow) -> bool {
 }
 
 /// Subscription ids entitled to at least one metered inbound of this
-/// kernel, sorted and deduped. An id beyond the mark range is an
-/// explicit render error: silently skipping it would re-create the
-/// "limit never triggers" bug for that subscription.
+/// kernel, sorted and deduped. No id range limit: stats counters are
+/// keyed by the `sub-{id}` label, not a fixed-width mark.
 fn metered_user_ids(
     kernel_type: &str,
     inbounds: &[&InboundRow],
     clients: &HashMap<i64, Vec<ClientCred>>,
-) -> Result<Vec<i64>> {
+) -> Vec<i64> {
     let mut ids: Vec<i64> = Vec::new();
     for ib in inbounds {
         if !inbound_metered(kernel_type, ib) {
@@ -503,33 +507,61 @@ fn metered_user_ids(
         }
     }
     ids.sort_unstable();
-    if let Some(&id) = ids.iter().find(|&&id| id > USER_MARK_MAX_ID) {
-        return Err(anyhow!(
-            "订阅 {id} 超出流量计量 mark 范围（上限 {USER_MARK_MAX_ID}），无法计量，拒绝下发以免限额失效"
-        ));
-    }
-    Ok(ids)
-}
-
-/// Metered subscription ids entitled to one inbound.
-fn metered_ids_for(
-    kernel_type: &str,
-    ib: &InboundRow,
-    clients: &HashMap<i64, Vec<ClientCred>>,
-) -> Vec<i64> {
-    if !inbound_metered(kernel_type, ib) {
-        return Vec::new();
-    }
-    let mut ids: Vec<i64> = clients_for(clients, ib)
-        .iter()
-        .map(|c| c.subscription_id)
-        .filter(|&id| id > 0)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
     ids
 }
 
+/// Pick the loopback stats API port for one kernel on a node: first
+/// free port in the reserved range with the kernel's parity (xray
+/// even, sing-box odd) so the two kernels never collide, skipping
+/// every inbound/mux/forward port and port-hopping range on the
+/// node. Deterministic for a given node layout, so re-applies keep
+/// the same port (and apply hash) unless the layout changes.
+fn allocate_stats_port(conn: &Connection, node_id: i64, kernel_type: &str) -> Result<u16> {
+    let mut used: HashSet<i64> = HashSet::new();
+    let mut hop_ranges: Vec<(i64, i64)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT port, mux_port, settings FROM node_inbound WHERE node_id = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![node_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        }) {
+            for (port, mux_port, settings) in rows.flatten() {
+                used.insert(port);
+                if mux_port > 0 {
+                    used.insert(mux_port);
+                }
+                let settings: Value = serde_json::from_str(&settings).unwrap_or_else(|_| json!({}));
+                if let Ok(Some((from, to))) = settings_port_hopping(&settings) {
+                    hop_ranges.push((from as i64, to as i64));
+                }
+            }
+        }
+    }
+    for query in [
+        "SELECT port FROM forward_port WHERE node_id = ?1",
+        "SELECT port FROM node_port_mux WHERE node_id = ?1",
+    ] {
+        if let Ok(mut stmt) = conn.prepare(query) {
+            if let Ok(rows) = stmt.query_map(params![node_id], |r| r.get::<_, i64>(0)) {
+                for port in rows.flatten() {
+                    used.insert(port);
+                }
+            }
+        }
+    }
+    let parity = if kernel_type == "singbox" { 1 } else { 0 };
+    let mut port = STATS_PORT_RANGE_START + parity;
+    while port < STATS_PORT_RANGE_END {
+        let p = port as i64;
+        if !used.contains(&p) && !hop_ranges.iter().any(|(from, to)| p >= *from && p <= *to) {
+            return Ok(port);
+        }
+        port += 2;
+    }
+    Err(anyhow!(
+        "节点 {node_id} 的 stats API 端口段 {STATS_PORT_RANGE_START}-{STATS_PORT_RANGE_END} 已被入站/转发端口占满，无法计量，拒绝下发以免限额失效"
+    ))
+}
 
 // ---------- chained proxy: 入站分流 outbound ----------
 //
@@ -2380,17 +2412,23 @@ pub fn build_kernel_apply_request(
     }
 
     let clients = clients_by_inbound(conn);
-    // Per-subscription metering marks for the agent nft counters.
-    // Only xray/singbox render per-user marked direct outbounds.
-    let user_marks = if matches!(kernel_type.as_str(), "xray" | "singbox") {
-        metered_user_ids(&kernel_type, &active_inbounds, &clients)?
+    // Per-subscription metering over the kernel stats API. Only
+    // xray/singbox expose per-user counters; the stats port is
+    // allocated against every other port on the node.
+    let stats_users = if matches!(kernel_type.as_str(), "xray" | "singbox") {
+        metered_user_ids(&kernel_type, &active_inbounds, &clients)
     } else {
         Vec::new()
     };
+    let stats_port = if stats_users.is_empty() {
+        0
+    } else {
+        allocate_stats_port(conn, node_id, &kernel_type)?
+    };
     let chain = ChainCtx::load(conn);
     let (files, args, processes) = match kernel_type.as_str() {
-        "xray" => render_xray(&active_inbounds, &clients, &chain)?,
-        "singbox" => render_singbox(&active_inbounds, &clients, &chain)?,
+        "xray" => render_xray(&active_inbounds, &clients, &chain, stats_port)?,
+        "singbox" => render_singbox(&active_inbounds, &clients, &chain, stats_port)?,
         "snell" => render_snell(&active_inbounds)?,
         "mieru" => render_mieru(&active_inbounds, &clients)?,
         other => (
@@ -2410,7 +2448,8 @@ pub fn build_kernel_apply_request(
         &args,
         &processes,
         &ports,
-        &user_marks,
+        &stats_port,
+        &stats_users,
         enabled,
         &version,
         &download.as_ref().map(|d| &d.sha256),
@@ -2428,7 +2467,8 @@ pub fn build_kernel_apply_request(
         enabled: enabled != 0
             && (!active_inbounds.is_empty() || matches!(kernel_type.as_str(), "xray" | "singbox")),
         ports,
-        user_marks,
+        stats_port,
+        stats_users,
         geo_data,
     };
     Ok((node_id, req))
@@ -2587,6 +2627,7 @@ fn render_xray(
     inbounds: &[&InboundRow],
     clients: &HashMap<i64, Vec<ClientCred>>,
     chain: &ChainCtx,
+    stats_port: u16,
 ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
     let (chain_tags, chain_outbounds) = collect_chain_outbounds("xray", inbounds, chain)?;
     // Parse + expand split rules up front so category/matcher errors
@@ -2602,11 +2643,8 @@ fn render_xray(
     }
     let mut strategy_outbounds: Vec<String> = Vec::new();
     let mut routing_rules: Vec<Value> = Vec::new();
-    // Per-subscription marked direct outbounds (traffic metering).
-    let mut user_outbound_tags: HashSet<String> = HashSet::new();
-    let mut user_outbounds: Vec<Value> = Vec::new();
 
-    let xray_inbounds: Vec<Value> = inbounds
+    let mut xray_inbounds: Vec<Value> = inbounds
         .iter()
         .enumerate()
         .map(|(idx, ib)| -> Result<Value> {
@@ -2836,42 +2874,6 @@ fn render_xray(
                         .unwrap_or("direct"),
                     _ => direct_tag.as_str(),
                 };
-                // Metering: direct-action split traffic from a
-                // subscription goes through its marked outbound.
-                // Chain/block egress stays shared and unmetered.
-                if rule.action == "direct" {
-                    for sub_id in metered_ids_for("xray", ib, clients) {
-                        let tag = if direct_tag == "direct" {
-                            format!("direct-u{sub_id}")
-                        } else {
-                            format!("direct-u{sub_id}-{strat}")
-                        };
-                        if user_outbound_tags.insert(tag.clone()) {
-                            let mut sockopt = json!({ "mark": user_mark(sub_id).unwrap_or(0) });
-                            if let Some(ds) = xray_domain_strategy(strat) {
-                                sockopt["domainStrategy"] = json!(ds);
-                            }
-                            user_outbounds.push(json!({
-                                "tag": tag,
-                                "protocol": "freedom",
-                                "streamSettings": { "sockopt": sockopt },
-                            }));
-                        }
-                        let mut user_rule = json!({
-                            "type": "field",
-                            "inboundTag": [&in_tag],
-                            "user": [format!("sub-{sub_id}")],
-                            "outboundTag": tag,
-                        });
-                        if !matchers.domains.is_empty() {
-                            user_rule["domain"] = json!(matchers.domains);
-                        }
-                        if !matchers.ips.is_empty() {
-                            user_rule["ip"] = json!(matchers.ips);
-                        }
-                        routing_rules.push(user_rule);
-                    }
-                }
                 let mut routing_rule = json!({
                     "type": "field",
                     "inboundTag": [&in_tag],
@@ -2916,30 +2918,6 @@ fn render_xray(
                     }));
                 }
             } else {
-                for sub_id in metered_ids_for("xray", ib, clients) {
-                    let tag = if direct_tag == "direct" {
-                        format!("direct-u{sub_id}")
-                    } else {
-                        format!("direct-u{sub_id}-{strat}")
-                    };
-                    if user_outbound_tags.insert(tag.clone()) {
-                        let mut sockopt = json!({ "mark": user_mark(sub_id).unwrap_or(0) });
-                        if let Some(ds) = xray_domain_strategy(strat) {
-                            sockopt["domainStrategy"] = json!(ds);
-                        }
-                        user_outbounds.push(json!({
-                            "tag": tag,
-                            "protocol": "freedom",
-                            "streamSettings": { "sockopt": sockopt },
-                        }));
-                    }
-                    routing_rules.push(json!({
-                        "type": "field",
-                        "inboundTag": [&in_tag],
-                        "user": [format!("sub-{sub_id}")],
-                        "outboundTag": tag,
-                    }));
-                }
                 if direct_tag != "direct" {
                     routing_rules.push(json!({
                         "type": "field",
@@ -2998,7 +2976,6 @@ fn render_xray(
         json!({ "tag": "block", "protocol": "blackhole" }),
     ];
     outbounds.extend(chain_outbounds);
-    outbounds.extend(user_outbounds);
     for strat in strategy_outbounds {
         if let Some(ds) = xray_domain_strategy(&strat) {
             outbounds.push(json!({
@@ -3013,11 +2990,40 @@ fn render_xray(
         }
     }
 
+    // Per-user stats API (traffic metering): dokodemo-door inbound on
+    // loopback only, routed to the api outbound tag. The api routing
+    // rule must precede the always-forbidden egress guard below —
+    // the api destination is 127.0.0.1, which the guard would block.
+    // Only StatsService is exposed (no HandlerService: the agent
+    // must not be able to add users/inbounds through this port, and
+    // neither must any other local process that reaches it).
+    let mut all_rules: Vec<Value> = Vec::new();
+    if stats_port > 0 {
+        xray_inbounds.push(json!({
+            "tag": "api",
+            "listen": "127.0.0.1",
+            "port": stats_port,
+            "protocol": "dokodemo-door",
+            "settings": { "address": "127.0.0.1" },
+        }));
+        all_rules.push(json!({
+            "type": "field",
+            "inboundTag": ["api"],
+            "outboundTag": "api",
+        }));
+    }
     let mut cfg = json!({
         "log": { "loglevel": "warning" },
         "inbounds": xray_inbounds,
         "outbounds": outbounds,
     });
+    if stats_port > 0 {
+        cfg["api"] = json!({ "tag": "api", "services": ["StatsService"] });
+        cfg["stats"] = json!({});
+        cfg["policy"] = json!({
+            "levels": { "0": { "statsUserUplink": true, "statsUserDownlink": true } }
+        });
+    }
     // Egress SSRF guard (always-forbidden tier) ahead of every admin
     // rule: metadata/loopback/link-local/CGNAT/reserved destinations
     // are blocked no matter what split rules say. IPOnDemand resolves
@@ -3025,11 +3031,11 @@ fn render_xray(
     // rebinding to a forbidden address matches the guard; the IP
     // guard also matches the original destination IP when sniffing
     // (routeOnly) supplies a spoofed SNI/Host domain.
-    let mut all_rules = vec![json!({
+    all_rules.push(json!({
         "type": "field",
         "ip": xray_cidrs(ALWAYS_FORBIDDEN_CIDRS),
         "outboundTag": "block",
-    })];
+    }));
     all_rules.extend(routing_rules);
     cfg["routing"] = json!({
         "domainStrategy": "IPOnDemand",
@@ -3050,6 +3056,7 @@ fn render_singbox(
     inbounds: &[&InboundRow],
     clients: &HashMap<i64, Vec<ClientCred>>,
     chain: &ChainCtx,
+    stats_port: u16,
 ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
     let (chain_tags, chain_outbounds) = collect_chain_outbounds("singbox", inbounds, chain)?;
     let mut per_ib_rules: Vec<Vec<(SplitRule, Matchers)>> = Vec::new();
@@ -3062,9 +3069,6 @@ fn render_singbox(
         per_ib_rules.push(expanded);
     }
     let mut route_rules: Vec<Value> = Vec::new();
-    // Per-subscription marked direct outbounds (traffic metering).
-    let mut user_outbound_tags: HashSet<String> = HashSet::new();
-    let mut user_outbounds: Vec<Value> = Vec::new();
 
     let sb_inbounds: Vec<Value> = inbounds
         .iter()
@@ -3362,24 +3366,6 @@ fn render_singbox(
                 if !matchers.ips.is_empty() {
                     route_rule["ip_cidr"] = json!(matchers.ips);
                 }
-                // Metering: direct-action split traffic from a
-                // subscription goes through its marked outbound.
-                if rule.action == "direct" {
-                    for sub_id in metered_ids_for("singbox", ib, clients) {
-                        let tag = format!("direct-u{sub_id}");
-                        if user_outbound_tags.insert(tag.clone()) {
-                            user_outbounds.push(json!({
-                                "type": "direct",
-                                "tag": tag,
-                                "routing_mark": user_mark(sub_id).unwrap_or(0),
-                            }));
-                        }
-                        let mut user_rule = route_rule.clone();
-                        user_rule["auth_user"] = json!([format!("sub-{sub_id}")]);
-                        user_rule["outbound"] = json!(tag);
-                        route_rules.push(user_rule);
-                    }
-                }
                 route_rules.push(route_rule);
             }
 
@@ -3407,24 +3393,8 @@ fn render_singbox(
                         "outbound": tag,
                     }));
                 }
-            } else {
-                for sub_id in metered_ids_for("singbox", ib, clients) {
-                    let tag = format!("direct-u{sub_id}");
-                    if user_outbound_tags.insert(tag.clone()) {
-                        user_outbounds.push(json!({
-                            "type": "direct",
-                            "tag": tag,
-                            "routing_mark": user_mark(sub_id).unwrap_or(0),
-                        }));
-                    }
-                    route_rules.push(json!({
-                        "inbound": [&in_tag],
-                        "auth_user": [format!("sub-{sub_id}")],
-                        "action": "route",
-                        "outbound": tag,
-                    }));
-                }
             }
+            // else: unmatched traffic falls to route.final = direct.
 
             // Advanced config deep-merge into the main inbound
             // (the ShadowTLS wrapper below is panel-managed).
@@ -3472,12 +3442,31 @@ fn render_singbox(
 
     let mut sb_outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
     sb_outbounds.extend(chain_outbounds);
-    sb_outbounds.extend(user_outbounds);
     let mut cfg = json!({
         "log": { "level": "warn" },
         "inbounds": sb_inbounds,
         "outbounds": sb_outbounds
     });
+    if stats_port > 0 {
+        // Per-user stats API (traffic metering), loopback only.
+        // Official sing-box builds are compiled without
+        // with_v2ray_api and refuse this block at startup; the agent
+        // checks the binary's build tags before every start and
+        // strips the block (reporting the degradation) when the tag
+        // is absent, so official binaries keep serving traffic and
+        // only metering is lost. Clash API cannot substitute: its
+        // /connections metadata carries no user identity.
+        let users: Vec<String> = metered_user_ids("singbox", inbounds, clients)
+            .iter()
+            .map(|id| format!("sub-{id}"))
+            .collect();
+        cfg["experimental"] = json!({
+            "v2ray_api": {
+                "listen": format!("127.0.0.1:{stats_port}"),
+                "stats": { "enabled": true, "users": users },
+            }
+        });
+    }
     // Egress SSRF guard (always-forbidden tier) ahead of sniff/admin
     // rules: reject forbidden destination IPs outright, resolve
     // domain destinations, then reject again so a domain rebinding
@@ -4044,6 +4033,24 @@ mod tests {
     use super::*;
     use crate::kernel::{generate_ss2022_password, is_valid_ss2022_password};
 
+    // Default test renders carry no stats API; metering tests call
+    // the super:: fns with an explicit port.
+    fn render_xray(
+        inbounds: &[&InboundRow],
+        clients: &HashMap<i64, Vec<ClientCred>>,
+        chain: &ChainCtx,
+    ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+        super::render_xray(inbounds, clients, chain, 0)
+    }
+
+    fn render_singbox(
+        inbounds: &[&InboundRow],
+        clients: &HashMap<i64, Vec<ClientCred>>,
+        chain: &ChainCtx,
+    ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+        super::render_singbox(inbounds, clients, chain, 0)
+    }
+
     fn sample_inbound(id: i64, protocol: &str) -> InboundRow {
         InboundRow {
             id,
@@ -4231,9 +4238,9 @@ mod tests {
     }
 
     #[test]
-    fn metering_marks_and_per_user_direct_outbounds() {
-        // Sub 70000 (> old 65535 cap) entitled to a vless inbound;
-        // admin/global must not be metered.
+    fn metering_stats_api_render() {
+        // Sub 70000 entitled to a vless inbound; admin/global must
+        // not be metered. No mark range limit anymore.
         let ib = sample_inbound(7, "vless");
         let mut clients = HashMap::new();
         clients.insert(7, vec![
@@ -4241,29 +4248,43 @@ mod tests {
             ClientCred { subscription_id: -1, uuid: "global-uuid".into(), password: "global-pw".into() },
             ClientCred { subscription_id: 70000, uuid: "sub-uuid".into(), password: "sub-pw".into() },
         ]);
-        assert_eq!(metered_user_ids("xray", &[&ib], &clients).unwrap(), vec![70000]);
-        assert_eq!(user_mark(70000), Some(0x4601_1170));
-        assert_eq!(user_mark(USER_MARK_MAX_ID + 1), None);
+        assert_eq!(metered_user_ids("xray", &[&ib], &clients), vec![70000]);
 
-        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        // xray: StatsService-only api on loopback, policy per-user
+        // stats, api routing rule ahead of the egress guard, and no
+        // marked direct-u outbounds anywhere.
+        let (files, _, _) = super::render_xray(&[&ib], &clients, &empty_chain(), 29100).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
-        let outbounds = cfg["outbounds"].as_array().unwrap();
-        let user_out = outbounds.iter().find(|o| o["tag"] == "direct-u70000").unwrap();
-        assert_eq!(user_out["streamSettings"]["sockopt"]["mark"], json!(0x4601_1170u32));
+        assert_eq!(cfg["api"]["services"], json!(["StatsService"]));
+        assert_eq!(cfg["policy"]["levels"]["0"]["statsUserUplink"], true);
+        assert_eq!(cfg["policy"]["levels"]["0"]["statsUserDownlink"], true);
+        let api_in = cfg["inbounds"].as_array().unwrap().iter()
+            .find(|i| i["tag"] == "api").unwrap();
+        assert_eq!(api_in["listen"], "127.0.0.1");
+        assert_eq!(api_in["port"], 29100);
+        assert_eq!(api_in["protocol"], "dokodemo-door");
         let rules = cfg["routing"]["rules"].as_array().unwrap();
-        assert!(rules.iter().any(|r| r["user"][0] == "sub-70000"
-            && r["outboundTag"] == "direct-u70000"));
-        assert!(!files[0].content.contains("direct-u0"));
-        assert!(!files[0].content.contains("sub--1"));
+        assert_eq!(rules[0]["inboundTag"], json!(["api"]));
+        assert_eq!(rules[0]["outboundTag"], "api");
+        assert_eq!(rules[1]["outboundTag"], "block");
+        assert!(!files[0].content.contains("direct-u"));
+        assert!(!files[0].content.contains("\"mark\""));
 
-        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+        // No stats port -> no api surface at all.
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        assert!(!files[0].content.contains("StatsService"));
+
+        // sing-box: v2ray_api on loopback with only metered users.
+        let (files, _, _) = super::render_singbox(&[&ib], &clients, &empty_chain(), 29101).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
-        let outbounds = cfg["outbounds"].as_array().unwrap();
-        let user_out = outbounds.iter().find(|o| o["tag"] == "direct-u70000").unwrap();
-        assert_eq!(user_out["routing_mark"], json!(0x4601_1170u32));
-        let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert!(rules.iter().any(|r| r["auth_user"][0] == "sub-70000"
-            && r["outbound"] == "direct-u70000"));
+        assert_eq!(cfg["experimental"]["v2ray_api"]["listen"], "127.0.0.1:29101");
+        assert_eq!(cfg["experimental"]["v2ray_api"]["stats"]["enabled"], true);
+        assert_eq!(
+            cfg["experimental"]["v2ray_api"]["stats"]["users"],
+            json!(["sub-70000"])
+        );
+        assert!(!files[0].content.contains("direct-u"));
+        assert!(!files[0].content.contains("routing_mark"));
 
         // Shared-credential protocols are not metered.
         let wg = sample_inbound(8, "wireguard");
@@ -4274,6 +4295,26 @@ mod tests {
         ss.settings = json!({ "method": "aes-256-gcm", "password": "pw", "ssSubscriptionUsers": true });
         assert!(inbound_metered("xray", &ss));
         assert!(!inbound_metered("singbox", &ss));
+    }
+
+    #[test]
+    fn allocate_stats_port_avoids_node_ports() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_inbound (node_id INTEGER, port INTEGER, mux_port INTEGER, settings TEXT);
+             CREATE TABLE forward_port (node_id INTEGER, port INTEGER);
+             CREATE TABLE node_port_mux (node_id INTEGER, port INTEGER);
+             INSERT INTO node_inbound VALUES (1, 29100, 0, '{}'), (1, 443, 29102, '{\"portHopping\":\"29104-29106\"}');
+             INSERT INTO forward_port VALUES (1, 29101);
+             INSERT INTO node_port_mux VALUES (1, 8443);",
+        )
+        .unwrap();
+        // xray parity even: 29100 inbound, 29102 mux, 29104-29106 hop.
+        assert_eq!(allocate_stats_port(&conn, 1, "xray").unwrap(), 29108);
+        // singbox parity odd: 29101 forward, 29105 hop range.
+        assert_eq!(allocate_stats_port(&conn, 1, "singbox").unwrap(), 29103);
+        // Other node unaffected.
+        assert_eq!(allocate_stats_port(&conn, 2, "xray").unwrap(), 29100);
     }
 
     #[test]

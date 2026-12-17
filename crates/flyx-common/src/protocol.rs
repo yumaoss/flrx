@@ -320,21 +320,22 @@ pub struct KernelPort {
     pub limit_down_mbps: i32,
 }
 
-/// Per-subscription traffic metering mark (SO_MARK / routing_mark).
-/// Layout: 0x46 in the top byte identifies flyx user marks, the low
-/// 24 bits carry the subscription id, so ids up to 16,777,215 are
-/// metered exactly (the previous 0x4656_0000|id layout silently
-/// dropped ids above 65535). Ids beyond the range return None and
-/// callers must fail loudly instead of silently not metering.
-pub const USER_MARK_BASE: u32 = 0x4600_0000;
-pub const USER_MARK_MAX_ID: i64 = 0x00ff_ffff;
+/// Per-subscription traffic metering runs over each kernel's own
+/// stats API (xray StatsService / sing-box v2ray_api), queried by the
+/// agent on loopback. The previous SO_MARK/routing_mark + nft counter
+/// scheme never counted: kernels run under a dedicated uid with only
+/// CAP_NET_BIND_SERVICE, and SO_MARK requires CAP_NET_ADMIN, which a
+/// kernel must never hold (it could rewrite the nft guard itself).
+/// The panel picks a loopback stats port per kernel (avoiding every
+/// inbound/forward/mux port on the node) and lists the subscription
+/// ids to meter; the agent queries `user>>>sub-{id}>>>traffic>>>*`
+/// counters, settles kernel-restart resets into monotonic totals,
+/// and reports them as UserCounter samples.
+pub const STATS_PORT_RANGE_START: u16 = 29100;
+pub const STATS_PORT_RANGE_END: u16 = 29200;
 
-pub fn user_mark(subscription_id: i64) -> Option<u32> {
-    if subscription_id > 0 && subscription_id <= USER_MARK_MAX_ID {
-        Some(USER_MARK_BASE | subscription_id as u32)
-    } else {
-        None
-    }
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -357,8 +358,14 @@ pub struct KernelApplyRequest {
     pub enabled: bool,
     #[serde(default)]
     pub ports: Vec<KernelPort>,
-    #[serde(rename = "userMarks", default, skip_serializing_if = "Vec::is_empty")]
-    pub user_marks: Vec<i64>,
+    /// Loopback stats API port rendered into the kernel config
+    /// (0 = no stats API, e.g. snell/mieru or no metered users).
+    #[serde(rename = "statsPort", default, skip_serializing_if = "is_zero_u16")]
+    pub stats_port: u16,
+    /// Subscription ids whose per-user stats counters the agent
+    /// collects from this kernel.
+    #[serde(rename = "statsUsers", default, skip_serializing_if = "Vec::is_empty")]
+    pub stats_users: Vec<i64>,
     #[serde(rename = "geoData", default, skip_serializing_if = "Vec::is_empty")]
     pub geo_data: Vec<GeoFile>,
 }
@@ -463,6 +470,11 @@ pub struct KernelStatus {
     pub counters: Vec<KernelCounter>,
     #[serde(default)]
     pub users: Vec<UserCounter>,
+    /// Why per-user stats collection failed/degraded this round
+    /// (empty = healthy or nothing to meter). Surfaced so a broken
+    /// metering chain is visible instead of silently billing zero.
+    #[serde(rename = "statsError", default, skip_serializing_if = "String::is_empty")]
+    pub stats_error: String,
     #[serde(rename = "userIps", default)]
     pub user_ips: Vec<UserOnlineIp>,
     #[serde(default)]

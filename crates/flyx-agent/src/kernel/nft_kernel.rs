@@ -3,7 +3,7 @@ use crate::nft_forward::{NftCommandExecutor, SystemNftExecutor};
 use anyhow::{bail, Result};
 use flyx_common::crypto::sha256_hex;
 use flyx_common::netsec::{ALWAYS_FORBIDDEN_CIDRS, PRIVATE_CIDRS};
-use flyx_common::protocol::{user_mark, KernelCounter, KernelPort, UserCounter, USER_MARK_MAX_ID};
+use flyx_common::protocol::{KernelCounter, KernelPort};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +13,6 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const KERNEL_NFT_TABLE: &str = "flyx_kernel";
-pub const USER_MARK_MAX: i64 = USER_MARK_MAX_ID;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CounterRule {
@@ -52,6 +51,13 @@ struct RateLimit {
 pub struct EgressGuard {
     pub uids: Vec<u32>,
     pub allow_private: bool,
+    /// Loopback stats API ports (xray/sing-box metering). Input from
+    /// non-loopback sources to these ports is dropped as defense in
+    /// depth (kernels bind 127.0.0.1 only), and kernel replies from
+    /// these ports to loopback are excepted from the egress drop —
+    /// without the sport exception the guard would eat the agent's
+    /// own stats replies (dport is the agent's ephemeral port).
+    pub stats_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,20 +99,18 @@ impl KernelNftManager {
         }
     }
 
-    pub async fn sync(&self, ports: &[KernelPort], users: &[i64]) -> Result<()> {
-        self.sync_with_egress(ports, users, &EgressGuard::default())
-            .await
+    pub async fn sync(&self, ports: &[KernelPort]) -> Result<()> {
+        self.sync_with_egress(ports, &EgressGuard::default()).await
     }
 
     pub async fn sync_with_egress(
         &self,
         ports: &[KernelPort],
-        users: &[i64],
         egress: &EgressGuard,
     ) -> Result<()> {
         // Fail-closed: validate/render before touching nftables so an invalid
         // allow-list / network / hop can never silently degrade to "no guard".
-        let script = match render_kernel_nft_script_with_egress(ports, users, egress) {
+        let script = match render_kernel_nft_script_with_egress(ports, egress) {
             Ok(script) => script,
             Err(err) => {
                 *self.last_error.lock().await = err.to_string();
@@ -126,7 +130,7 @@ impl KernelNftManager {
             .run(None, &["list", "table", "inet", KERNEL_NFT_TABLE])
             .await
             .is_ok();
-        let has_rules = !ports.is_empty() || !users.is_empty() || !egress.uids.is_empty();
+        let has_rules = !ports.is_empty() || !egress.uids.is_empty() || !egress.stats_ports.is_empty();
 
         if guard.signature == sig && (!has_rules || table_exists) {
             *self.last_error.lock().await = String::new();
@@ -166,7 +170,7 @@ impl KernelNftManager {
         Ok(())
     }
 
-    pub async fn read_counters(&self) -> (Vec<KernelCounter>, Vec<UserCounter>, String, bool, String) {
+    pub async fn read_counters(&self) -> (Vec<KernelCounter>, String, bool, String) {
         let epoch = self.mu.lock().await.epoch.clone();
         let last_err = self.last_error.lock().await.clone();
         match self
@@ -175,17 +179,17 @@ impl KernelNftManager {
             .await
         {
             Ok(raw) => {
-                let (counters, users) = parse_kernel_counter_listing(&raw);
-                (counters, users, epoch, true, String::new())
+                let counters = parse_kernel_counter_listing(&raw);
+                (counters, epoch, true, String::new())
             }
             Err(err) => {
                 let msg = err.to_string();
                 if msg.starts_with("nft:")
                     && (msg.contains("No such file") || msg.contains("does not exist"))
                 {
-                    (Vec::new(), Vec::new(), epoch, true, last_err)
+                    (Vec::new(), epoch, true, last_err)
                 } else {
-                    (Vec::new(), Vec::new(), epoch, false, msg)
+                    (Vec::new(), epoch, false, msg)
                 }
             }
         }
@@ -382,13 +386,12 @@ pub fn validate_kernel_ports(ports: &[KernelPort]) -> Result<()> {
 /// whole ephemeral space.
 const MAX_HOP_SPAN: u32 = 16_384;
 
-pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<String> {
-    render_kernel_nft_script_with_egress(ports, users, &EgressGuard::default())
+pub fn render_kernel_nft_script(ports: &[KernelPort]) -> Result<String> {
+    render_kernel_nft_script_with_egress(ports, &EgressGuard::default())
 }
 
 pub fn render_kernel_nft_script_with_egress(
     ports: &[KernelPort],
-    users: &[i64],
     egress: &EgressGuard,
 ) -> Result<String> {
     validate_kernel_ports(ports)?;
@@ -441,13 +444,14 @@ pub fn render_kernel_nft_script_with_egress(
     }
     hops.sort_by_key(|h| h.from);
 
-    let mut sorted_users: Vec<i64> = users
+    let mut stats_ports: Vec<u16> = egress
+        .stats_ports
         .iter()
         .copied()
-        .filter(|&id| id > 0 && id <= USER_MARK_MAX)
+        .filter(|&p| p > 0)
         .collect();
-    sorted_users.sort_unstable();
-    sorted_users.dedup();
+    stats_ports.sort_unstable();
+    stats_ports.dedup();
 
     let rules: Vec<CounterRule> = rules_set.into_iter().collect();
     let mut counter_decls: BTreeSet<(i64, String)> = BTreeSet::new();
@@ -458,7 +462,7 @@ pub fn render_kernel_nft_script_with_egress(
     let mut b = String::new();
     b.push_str(&format!("table inet {KERNEL_NFT_TABLE} {{}}\n"));
     b.push_str(&format!("delete table inet {KERNEL_NFT_TABLE}\n"));
-    if rules.is_empty() && sorted_users.is_empty() && egress.uids.is_empty() {
+    if rules.is_empty() && stats_ports.is_empty() && egress.uids.is_empty() {
         return Ok(b);
     }
 
@@ -466,10 +470,6 @@ pub fn render_kernel_nft_script_with_egress(
     for (inbound_id, proto) in &counter_decls {
         b.push_str(&format!("\tcounter in_{inbound_id}_{proto} {{}}\n"));
         b.push_str(&format!("\tcounter out_{inbound_id}_{proto} {{}}\n"));
-    }
-    for id in &sorted_users {
-        b.push_str(&format!("\tcounter uup_{id} {{}}\n"));
-        b.push_str(&format!("\tcounter udown_{id} {{}}\n"));
     }
     for ((id, port), lim) in &limits {
         if lim.up > 0 {
@@ -513,6 +513,16 @@ pub fn render_kernel_nft_script_with_egress(
     }
 
     b.push_str("\tchain input {\n\t\ttype filter hook input priority -150; policy accept;\n");
+    // Stats API ports are loopback-only by bind; drop anything else
+    // reaching them in case a kernel config ever binds wider.
+    for port in &stats_ports {
+        b.push_str(&format!(
+            "\t\tmeta nfproto ipv4 tcp dport {port} ip saddr != 127.0.0.0/8 drop\n"
+        ));
+        b.push_str(&format!(
+            "\t\tmeta nfproto ipv6 tcp dport {port} ip6 saddr != ::1 drop\n"
+        ));
+    }
     for r in &rules {
         if guards.contains_key(&(r.inbound_id, r.port)) {
             b.push_str(&format!(
@@ -545,12 +555,6 @@ pub fn render_kernel_nft_script_with_egress(
             r.name("in")
         ));
     }
-    for id in &sorted_users {
-        let mark = user_mark(*id).unwrap_or(0);
-        b.push_str(&format!(
-            "\t\tct mark 0x{mark:08x} counter name udown_{id}\n"
-        ));
-    }
     b.push_str("\t}\n");
 
     b.push_str("\tchain output {\n\t\ttype filter hook output priority -150; policy accept;\n");
@@ -560,6 +564,7 @@ pub fn render_kernel_nft_script_with_egress(
         // loopback:53. Everything else forbidden/private is dropped
         // at dial time regardless of kernel routing config.
         let mut local_ports: Vec<u16> = rules.iter().map(|r| r.port).collect();
+        local_ports.extend(stats_ports.iter().copied());
         local_ports.push(53);
         local_ports.sort_unstable();
         local_ports.dedup();
@@ -578,6 +583,15 @@ pub fn render_kernel_nft_script_with_egress(
                 ));
                 b.push_str(&format!(
                     "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} dport {{ {port_set} }} accept\n"
+                ));
+                // Replies from a listening local port (inbound/stats)
+                // to a loopback client: dport is the client's
+                // ephemeral port, so match on sport instead.
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} sport {{ {port_set} }} accept\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} sport {{ {port_set} }} accept\n"
                 ));
             }
             b.push_str(&format!(
@@ -614,12 +628,6 @@ pub fn render_kernel_nft_script_with_egress(
             r.proto,
             r.port,
             r.name("out")
-        ));
-    }
-    for id in &sorted_users {
-        let mark = user_mark(*id).unwrap_or(0);
-        b.push_str(&format!(
-            "\t\tmeta mark 0x{mark:08x} ct mark set meta mark counter name uup_{id}\n"
         ));
     }
     b.push_str("\t}\n");
@@ -689,9 +697,8 @@ fn normalize_cidr(raw: &str) -> Option<(IpAddr, u8)> {
     }
 }
 
-pub fn parse_kernel_counter_listing(raw: &str) -> (Vec<KernelCounter>, Vec<UserCounter>) {
+pub fn parse_kernel_counter_listing(raw: &str) -> Vec<KernelCounter> {
     let mut counters = Vec::new();
-    let mut users = Vec::new();
     let mut cur_counter = String::new();
 
     for line in raw.lines() {
@@ -708,15 +715,7 @@ pub fn parse_kernel_counter_listing(raw: &str) -> (Vec<KernelCounter>, Vec<UserC
                     let val_str = fields[i + 1].trim_end_matches('}');
                     if let Ok(bytes) = val_str.parse::<i64>() {
                         let parts: Vec<&str> = cur_counter.split('_').collect();
-                        if parts.len() == 2 && (parts[0] == "uup" || parts[0] == "udown") {
-                            if let Ok(id) = parts[1].parse::<i64>() {
-                                users.push(UserCounter {
-                                    id,
-                                    dir: parts[0][1..].to_string(),
-                                    bytes,
-                                });
-                            }
-                        } else if parts.len() == 3 && (parts[0] == "in" || parts[0] == "out") {
+                        if parts.len() == 3 && (parts[0] == "in" || parts[0] == "out") {
                             if let Ok(inbound_id) = parts[1].parse::<i64>() {
                                 counters.push(KernelCounter {
                                     inbound_id,
@@ -736,7 +735,7 @@ pub fn parse_kernel_counter_listing(raw: &str) -> (Vec<KernelCounter>, Vec<UserC
             cur_counter.clear();
         }
     }
-    (counters, users)
+    counters
 }
 
 fn random_epoch() -> String {
@@ -761,28 +760,21 @@ mod tests {
             limit_up_mbps: 100,
             limit_down_mbps: 200,
         }];
-        let script = render_kernel_nft_script(&ports, &[5]).unwrap();
+        let script = render_kernel_nft_script(&ports).unwrap();
         assert!(script.contains("counter in_7_tcp {}"));
         assert!(script.contains("counter out_7_udp {}"));
-        assert!(script.contains("counter uup_5 {}"));
-        assert!(script.contains("meta mark 0x46000005 ct mark set meta mark counter name uup_5"));
-        assert!(script.contains("ct mark 0x46000005 counter name udown_5"));
-        // Ids above the old 65535 cap meter exactly via the 24-bit layout.
-        let script = render_kernel_nft_script(&ports, &[70000]).unwrap();
-        assert!(script.contains("counter uup_70000 {}"));
-        assert!(script.contains("meta mark 0x46011170 ct mark set meta mark counter name uup_70000"));
+        // Per-user metering moved to the kernel stats API; the old
+        // SO_MARK counters must be gone.
+        assert!(!script.contains("uup_"));
+        assert!(!script.contains("ct mark"));
         assert!(script.contains("limit rl_up_7"));
         assert!(script.contains("udp dport 20000-30000 redirect to :8443"));
 
-        let listing = "table inet flyx_kernel {\n\tcounter in_7_tcp {\n\t\tpackets 3 bytes 1200\n\t}\n\tcounter uup_5 {\n\t\tpackets 1 bytes 500\n\t}\n}\n";
-        let (c, u) = parse_kernel_counter_listing(listing);
+        let listing = "table inet flyx_kernel {\n\tcounter in_7_tcp {\n\t\tpackets 3 bytes 1200\n\t}\n}\n";
+        let c = parse_kernel_counter_listing(listing);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].inbound_id, 7);
         assert_eq!(c[0].bytes, 1200);
-        assert_eq!(u.len(), 1);
-        assert_eq!(u[0].id, 5);
-        assert_eq!(u[0].dir, "up");
-        assert_eq!(u[0].bytes, 500);
     }
 
     fn base_port() -> KernelPort {
@@ -808,14 +800,14 @@ mod tests {
         third.inbound_id = 10;
         third.port = 9443;
         let ports = vec![first, second, third];
-        let script = render_kernel_nft_script(&ports, &[]).unwrap();
+        let script = render_kernel_nft_script(&ports).unwrap();
         assert_eq!(script.matches("counter in_9_tcp {}").count(), 1);
         assert!(script.contains("192.168.1.0/24"));
         assert!(!script.contains("allow4_10"));
         assert!(!script.contains("ip saddr != @allow4_10 drop"));
 
         let single_line = "table inet flyx_kernel {\n\tcounter in_9_tcp { packets 2 bytes 4096 }\n}\n";
-        let (c, _) = parse_kernel_counter_listing(single_line);
+        let c = parse_kernel_counter_listing(single_line);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].inbound_id, 9);
         assert_eq!(c[0].bytes, 4096);
@@ -826,17 +818,17 @@ mod tests {
         // Empty allow-list must not degrade to "no guard".
         let mut p = base_port();
         p.allow = Some(vec![]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         // All entries unparsable.
         let mut p = base_port();
         p.allow = Some(vec!["not-an-ip".into(), "999.1.1.1/32".into()]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         // One bad entry among valid ones rejects the whole sync.
         let mut p = base_port();
         p.allow = Some(vec!["1.2.3.4/32".into(), "bogus".into()]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         // Empty allow on a sibling entry rejects even if another entry of the
         // same inbound has a valid allow-list.
@@ -845,7 +837,7 @@ mod tests {
         let mut bad = base_port();
         bad.port = 8444;
         bad.allow = Some(vec![]);
-        assert!(render_kernel_nft_script(&[good, bad], &[]).is_err());
+        assert!(render_kernel_nft_script(&[good, bad]).is_err());
     }
 
     #[test]
@@ -854,14 +846,14 @@ mod tests {
             let mut p = base_port();
             p.allow = Some(vec![cidr.into()]);
             assert!(
-                render_kernel_nft_script(&[p], &[]).is_err(),
+                render_kernel_nft_script(&[p]).is_err(),
                 "expected {cidr} to be rejected"
             );
         }
         // Narrow prefixes still render.
         let mut p = base_port();
         p.allow = Some(vec!["0.0.0.0/1".into(), "::1/128".into()]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_ok());
+        assert!(render_kernel_nft_script(&[p]).is_ok());
     }
 
     #[test]
@@ -870,13 +862,13 @@ mod tests {
             let mut p = base_port();
             p.network = network.into();
             assert!(
-                render_kernel_nft_script(&[p], &[]).is_err(),
+                render_kernel_nft_script(&[p]).is_err(),
                 "expected network {network:?} to be rejected"
             );
         }
         let mut p = base_port();
         p.network = "TCP, udp".into();
-        let script = render_kernel_nft_script(&[p], &[]).unwrap();
+        let script = render_kernel_nft_script(&[p]).unwrap();
         assert!(script.contains("counter in_9_tcp {}"));
         assert!(script.contains("counter in_9_udp {}"));
     }
@@ -886,23 +878,23 @@ mod tests {
         let mut p = base_port();
         p.inbound_id = 0;
         p.allow = Some(vec!["1.2.3.4/32".into()]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         let mut p = base_port();
         p.port = 0;
         p.limit_up_mbps = 100;
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         let mut p = base_port();
         p.inbound_id = -1;
         p.hop_from = 20000;
         p.hop_to = 30000;
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         // Unprotected entry with invalid identity is still just skipped.
         let mut p = base_port();
         p.inbound_id = 0;
-        let script = render_kernel_nft_script(&[p], &[]).unwrap();
+        let script = render_kernel_nft_script(&[p]).unwrap();
         assert!(!script.contains("counter in_0_tcp"));
     }
 
@@ -929,7 +921,7 @@ mod tests {
         dup.inbound_id = 1;
         dup.port = 8443;
         dup.allow = Some(vec!["203.0.113.0/24".into()]);
-        let script = render_kernel_nft_script(&[p, dup], &[]).unwrap();
+        let script = render_kernel_nft_script(&[p, dup]).unwrap();
         assert!(script.contains("allow4_1_8443"));
         assert!(!script.contains("allow4_1_443"));
     }
@@ -941,13 +933,13 @@ mod tests {
             p.hop_from = from;
             p.hop_to = to;
             assert!(
-                render_kernel_nft_script(&[p], &[]).is_err(),
+                render_kernel_nft_script(&[p]).is_err(),
                 "expected hop {from}-{to} to be rejected"
             );
         }
         let mut p = base_port();
         p.limit_down_mbps = -1;
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
     }
 
     #[test]
@@ -983,19 +975,23 @@ mod tests {
 
     #[test]
     fn egress_guard_script() {
-        let guard = EgressGuard { uids: vec![61100], allow_private: false };
-        let script = render_kernel_nft_script_with_egress(&[], &[], &guard).unwrap();
+        let guard = EgressGuard { uids: vec![61100], allow_private: false, stats_ports: vec![29100] };
+        let script = render_kernel_nft_script_with_egress(&[], &guard).unwrap();
         assert!(script.contains("169.254.0.0/16"));
         assert!(script.contains("100.64.0.0/10"));
         assert!(script.contains("meta skuid 61100 ip daddr @egress_always4 drop"));
         assert!(script.contains("meta skuid 61100 ip6 daddr @egress_always6 drop"));
         assert!(script.contains("@egress_private4"));
         assert!(script.find("127.0.0.0/8").unwrap() < script.find("@egress_always4 drop").unwrap());
-        let open = EgressGuard { uids: vec![61100], allow_private: true };
-        let script = render_kernel_nft_script_with_egress(&[], &[], &open).unwrap();
+        // Stats port: non-loopback input dropped, kernel replies
+        // from the stats port excepted from the egress drop.
+        assert!(script.contains("tcp dport 29100 ip saddr != 127.0.0.0/8 drop"));
+        assert!(script.contains("tcp sport { 53, 29100 } accept"));
+        let open = EgressGuard { uids: vec![61100], allow_private: true, stats_ports: vec![] };
+        let script = render_kernel_nft_script_with_egress(&[], &open).unwrap();
         assert!(!script.contains("egress_private"));
         assert!(script.contains("@egress_always4 drop"));
-        let script = render_kernel_nft_script(&[], &[]).unwrap();
+        let script = render_kernel_nft_script(&[]).unwrap();
         assert!(!script.contains("egress_"));
     }
 
@@ -1013,13 +1009,13 @@ mod tests {
 
         let mut p = base_port();
         p.allow = Some(vec![]);
-        let err = mgr.sync(&[p], &[]).await.unwrap_err();
+        let err = mgr.sync(&[p]).await.unwrap_err();
         assert!(err.to_string().contains("白名单"), "unexpected error: {err}");
 
         // Valid input reaches the executor and surfaces its failure.
         let mut p = base_port();
         p.allow = Some(vec!["1.2.3.4/32".into()]);
-        let err = mgr.sync(&[p], &[]).await.unwrap_err();
+        let err = mgr.sync(&[p]).await.unwrap_err();
         assert!(err.to_string().contains("nftables 不可用"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);

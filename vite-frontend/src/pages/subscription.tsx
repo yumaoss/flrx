@@ -735,7 +735,7 @@ function Editor({
                 </div>
                 <p className="text-xs text-default-500">
                   上传 +
-                  下载合计，用完自动断开。仅统计多用户协议（VLESS/VMess/Trojan/Hysteria2/TUIC/AnyTLS/Naive/SOCKS/HTTP 及开启订阅用户的 Shadowsocks）的直连流量；WireGuard、Snell、Mieru、共享密码 Shadowsocks 与链式中转流量不计入限额
+                  下载合计，用完自动断开。仅统计多用户协议（VLESS/VMess/Trojan/Hysteria2/TUIC/AnyTLS/Naive/SOCKS/HTTP 及开启订阅用户的 Shadowsocks）的流量（含链式中转）；WireGuard、Snell、Mieru、共享密码 Shadowsocks 不计入限额。sing-box 内核需 with_v2ray_api 自定义构建才计量，官方构建不计入
                 </p>
               </div>
             </Section>

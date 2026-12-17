@@ -79,6 +79,7 @@ pub fn parse_download_hosts(raw: &str) -> Vec<String> {
             _ => (e.clone(), true),
         };
         let host_ok = !host.is_empty()
+            && (!host.contains(':') || (host.starts_with('[') && host.ends_with(']')))
             && host.len() <= 253
             && host
                 .chars()
@@ -417,6 +418,7 @@ mod tests {
             data_dir: Some(dir.clone()),
             allow_insecure_ws: false,
             allow_private_targets: false,
+            download_hosts: None,
         };
         assert!(AgentConfig::load(err_cli).is_err());
 
@@ -428,6 +430,7 @@ mod tests {
             data_dir: Some(dir.clone()),
             allow_insecure_ws: false,
             allow_private_targets: false,
+            download_hosts: None,
         };
         assert!(AgentConfig::load(loopback_cli).is_ok());
 
@@ -439,6 +442,7 @@ mod tests {
             data_dir: Some(dir.clone()),
             allow_insecure_ws: true,
             allow_private_targets: false,
+            download_hosts: None,
         };
         assert!(AgentConfig::load(allowed_cli).is_ok());
 
@@ -474,6 +478,7 @@ mod tests {
             data_dir: Some(dir.clone()),
             allow_insecure_ws: false,
             allow_private_targets: false,
+            download_hosts: None,
         };
         assert!(AgentConfig::load(cli).is_err());
         let _ = std::fs::remove_dir_all(&dir);
