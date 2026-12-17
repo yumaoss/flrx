@@ -24,6 +24,11 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE_COPY_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_CONCURRENT_CONNS: usize = 4096;
 const MAX_CONNS_PER_IP: usize = 128;
+/// Hard cap on one mux connection's total lifetime. Idle timeout
+/// alone lets a trickle (1 byte per idle window) pin a semaphore
+/// permit + per-IP slot forever; 24h is far above legitimate
+/// TLS/WebSocket sessions through the mux, and clients reconnect.
+const MAX_CONN_DURATION: Duration = Duration::from_secs(24 * 3600);
 
 struct IpConnGuard {
     counts: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
@@ -83,7 +88,7 @@ impl MuxTable {
         for route in &cfg.routes {
             let sni = normalize_sni(&route.sni);
             if sni.is_empty() {
-                continue;
+                bail!("SNI 路由的 sni 为空（目标 {}），拒绝静默丢弃该路由", route.target);
             }
             // SNI routes front local kernel inbounds; requiring a
             // loopback target prevents the mux being turned into an
@@ -104,6 +109,9 @@ impl MuxTable {
                 if !suffix.starts_with('.') || suffix.len() < 3 {
                     bail!("非法通配符 SNI: {}", route.sni);
                 }
+                if table.wildcards.iter().any(|w| w.suffix == suffix) {
+                    bail!("通配符 SNI 重复: {}", route.sni);
+                }
                 table.wildcards.push(CompiledRoute {
                     wildcard: true,
                     suffix: suffix.to_string(),
@@ -112,6 +120,9 @@ impl MuxTable {
                     allow,
                 });
             } else {
+                if table.exact.contains_key(&sni) {
+                    bail!("SNI 路由重复: {}", route.sni);
+                }
                 table.exact.insert(
                     sni,
                     CompiledRoute {
@@ -174,6 +185,7 @@ pub struct SniMuxManager {
     state: Arc<RwLock<MuxState>>,
     state_path: Option<PathBuf>,
     idle_timeout: Duration,
+    max_conn_duration: Duration,
     apply_mu: tokio::sync::Mutex<()>,
     stop_tx: MutexStopHandle,
     task_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -188,6 +200,7 @@ impl SniMuxManager {
             state: Arc::new(RwLock::new(MuxState::default())),
             state_path: None,
             idle_timeout: DEFAULT_IDLE_COPY_TIMEOUT,
+            max_conn_duration: MAX_CONN_DURATION,
             apply_mu: tokio::sync::Mutex::new(()),
             stop_tx: tokio::sync::Mutex::new(None),
             task_handle: tokio::sync::Mutex::new(None),
@@ -203,6 +216,12 @@ impl SniMuxManager {
     #[cfg(test)]
     fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_max_conn_duration(mut self, timeout: Duration) -> Self {
+        self.max_conn_duration = timeout;
         self
     }
 
@@ -262,10 +281,28 @@ impl SniMuxManager {
             }
         };
 
-        let listen_ip = if cfg.listen.trim().is_empty() {
-            "::".to_string()
-        } else {
-            cfg.listen.trim().to_string()
+        // Validate listen before touching the running table/listener:
+        // a hostname would make TcpListener::bind do DNS resolution
+        // (rebinding surface), and multicast/reserved can never be a
+        // local bind. A specific unicast that is not assigned locally
+        // fails explicitly at bind time below (floating IPs must be
+        // assigned before the mux can listen on them).
+        let listen_ip = match validate_listen_addr(&cfg.listen) {
+            Ok(ip) => ip,
+            Err(err) => {
+                let cur = self.state.read().await.clone();
+                let st = MuxState {
+                    enabled: true,
+                    running: cur.running,
+                    listen: if cur.running { cur.listen } else { cfg.listen.clone() },
+                    port: if cur.running { cur.port } else { cfg.port },
+                    config_hash: if cur.running { cur.config_hash } else { cfg.hash.clone() },
+                    error: err.to_string(),
+                    route_count: if cur.running { cur.route_count } else { cfg.routes.len() },
+                };
+                *self.state.write().await = st.clone();
+                return st;
+            }
         };
         let port = if cfg.port == 0 { 443 } else { cfg.port };
         let cur_state = self.state.read().await.clone();
@@ -334,6 +371,7 @@ impl SniMuxManager {
         let ip_counts: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let idle_timeout = self.idle_timeout;
+        let max_conn_duration = self.max_conn_duration;
 
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
         let handle = tokio::spawn(async move {
@@ -361,7 +399,7 @@ impl SniMuxManager {
                                 tokio::spawn(async move {
                                     let _permit = permit;
                                     let _ip_guard = ip_guard;
-                                    if let Err(err) = handle_mux_conn(stream, peer, tbl, stop_rx, idle_timeout).await {
+                                    if let Err(err) = handle_mux_conn(stream, peer, tbl, stop_rx, idle_timeout, max_conn_duration).await {
                                         debug!(%err, "sni mux connection closed");
                                     }
                                 });
@@ -574,7 +612,11 @@ async fn handle_mux_conn(
     table: Arc<RwLock<MuxTable>>,
     mut stop_rx: watch::Receiver<bool>,
     idle_timeout: Duration,
+    max_conn_duration: Duration,
 ) -> Result<()> {
+    // Total-lifetime deadline covers the ClientHello phase too; the
+    // peek timeout (5s) is the tighter bound there.
+    let conn_deadline = Instant::now() + max_conn_duration;
     let local_addr = client.local_addr()?;
     // Parse failure / truncation / over-limit errors propagate and drop
     // the connection fail-closed; only NoSni/NonTls may use fallback.
@@ -656,6 +698,11 @@ async fn handle_mux_conn(
         _ = copy_fut => {}
         _ = cancel_fut => {}
         _ = idle_fut => {}
+        // Total lifetime cap: closes only this connection; existing
+        // connections and the listener are unaffected.
+        _ = sleep_until(conn_deadline) => {
+            debug!(peer = %peer, "sni mux: connection hit max duration, closing");
+        }
     }
     Ok(())
 }
@@ -962,6 +1009,33 @@ fn ip_in_allow(ip: IpAddr, allow: &[(IpAddr, u8)]) -> bool {
         }
         _ => false,
     })
+}
+
+/// Normalize + validate a mux listen address. Empty means wildcard
+/// `::`; `0.0.0.0`/`::` are legal wildcards; loopback/private/public
+/// unicast pass (bind itself proves locality). Hostnames, multicast,
+/// broadcast and reserved addresses are explicit errors.
+fn validate_listen_addr(raw: &str) -> Result<String> {
+    let v = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if v.is_empty() {
+        return Ok("::".to_string());
+    }
+    let ip: IpAddr = v
+        .parse()
+        .map_err(|_| anyhow!("SNI 复用监听地址不合法: {raw}（应为 IP 或 [::] / 0.0.0.0 通配，不接受域名）"))?;
+    let bad = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_multicast()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 0 && !v4.is_unspecified())
+                || v4.octets()[0] >= 240
+        }
+        IpAddr::V6(v6) => v6.is_multicast(),
+    };
+    if bad {
+        bail!("SNI 复用监听地址 {ip} 不是可绑定的本地地址（组播/广播/保留地址）");
+    }
+    Ok(ip.to_string())
 }
 
 fn format_bind_addr(listen: &str, port: u16) -> String {
@@ -1383,4 +1457,130 @@ mod tests {
         mux.stop().await;
         let _ = up_task.await;
     }
+    #[test]
+    fn listen_addr_validation() {
+        assert_eq!(validate_listen_addr("").unwrap(), "::");
+        assert_eq!(validate_listen_addr("[::]").unwrap(), "::");
+        assert_eq!(validate_listen_addr("0.0.0.0").unwrap(), "0.0.0.0");
+        assert_eq!(validate_listen_addr("127.0.0.1").unwrap(), "127.0.0.1");
+        assert_eq!(validate_listen_addr("192.168.1.5").unwrap(), "192.168.1.5");
+        for bad in [
+            "example.com", "localhost", "224.0.0.1", "255.255.255.255",
+            "240.0.0.1", "0.1.2.3", "ff02::1", "999.1.1.1",
+        ] {
+            assert!(validate_listen_addr(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn empty_and_duplicate_sni_routes_rejected() {
+        let cfg = |routes: Vec<flyx_common::protocol::MuxRoute>| MuxConfig {
+            enabled: true,
+            listen: "::".into(),
+            port: 443,
+            routes,
+            fallback_target: String::new(),
+            fallback_proxy: false,
+            hash: "h".into(),
+        };
+        let route = |sni: &str| flyx_common::protocol::MuxRoute {
+            sni: sni.into(),
+            target: "127.0.0.1:8443".into(),
+            proxy_protocol: false,
+            allow: None,
+        };
+        assert!(MuxTable::from_config(&cfg(vec![route("")])).is_err());
+        assert!(MuxTable::from_config(&cfg(vec![route("  ")])).is_err());
+        assert!(MuxTable::from_config(&cfg(vec![
+            route("a.example.com"),
+            route("A.Example.COM"),
+        ]))
+        .is_err());
+        assert!(MuxTable::from_config(&cfg(vec![
+            route("*.example.com"),
+            route("*.example.com"),
+        ]))
+        .is_err());
+        assert!(MuxTable::from_config(&cfg(vec![
+            route("a.example.com"),
+            route("*.example.com"),
+        ]))
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn max_conn_duration_closes_active_connection_only() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mux_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        // Idle timeout is long; only the total-duration cap can close.
+        let mux = SniMuxManager::new()
+            .with_idle_timeout(Duration::from_secs(30))
+            .with_max_conn_duration(Duration::from_millis(250));
+        let cfg = MuxConfig {
+            enabled: true,
+            listen: "127.0.0.1".into(),
+            port: mux_port,
+            routes: vec![],
+            fallback_target: up_addr.to_string(),
+            fallback_proxy: false,
+            hash: "maxdur-test".into(),
+        };
+        let st = mux.apply(cfg).await;
+        assert!(st.running, "mux failed to bind: {}", st.error);
+
+        let mut client = TcpStream::connect(("127.0.0.1", mux_port)).await.unwrap();
+        client.write_all(b"PING").await.unwrap();
+        let mut echo = [0u8; 4];
+        timeout(Duration::from_secs(1), client.read_exact(&mut echo))
+            .await
+            .expect("read timeout")
+            .expect("echo before cap");
+        assert_eq!(&echo, b"PING");
+        // Stay active past the cap: connection must still close.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut buf = [0u8; 8];
+        let n = timeout(Duration::from_secs(1), client.read(&mut buf))
+            .await
+            .expect("mux should close at max duration")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+
+        // Listener unaffected: a fresh connection still routes.
+        let mut client2 = TcpStream::connect(("127.0.0.1", mux_port)).await.unwrap();
+        client2.write_all(b"PONG").await.unwrap();
+        let mut echo2 = [0u8; 4];
+        timeout(Duration::from_secs(1), client2.read_exact(&mut echo2))
+            .await
+            .expect("read timeout")
+            .expect("new connection after cap close");
+        assert_eq!(&echo2, b"PONG");
+
+        mux.stop().await;
+        up_task.abort();
+    }
+
 }

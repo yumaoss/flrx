@@ -46,7 +46,7 @@ async fn collect_metrics_blocking(
 }
 
 fn load_replay_guard(path: &Path) -> ReplayGuard {
-    let mut guard = ReplayGuard::new(4096);
+    let mut guard = ReplayGuard::new(REPLAY_GUARD_CAPACITY);
     let Ok(raw) = std::fs::read_to_string(path) else {
         return guard;
     };
@@ -70,29 +70,106 @@ fn load_replay_guard(path: &Path) -> ReplayGuard {
     guard
 }
 
+/// Append-only replay journal. The previous implementation rewrote
+/// the whole nonce set (up to 4096 lines, ~100 KiB) with fsync on
+/// every panel message — pure write amplification on the data-dir
+/// filesystem. Now each accepted nonce is one 25-byte append +
+/// sync_data (same durability: a crash cannot resurrect a replay
+/// window), and the file is compacted back to the live set only
+/// once it grows past twice the guard capacity.
 struct ReplayPersister {
     path: PathBuf,
-    mu: Mutex<()>,
+    mu: Mutex<ReplayJournalState>,
 }
+
+struct ReplayJournalState {
+    /// Lines currently in the journal file (approx; counted at open
+    /// and incremented per append).
+    lines: usize,
+    /// Nonces already journaled, in order, so save() can append
+    /// only the delta since the last call.
+    journaled: std::collections::VecDeque<[u8; 12]>,
+}
+
+const REPLAY_GUARD_CAPACITY: usize = 4096;
+const REPLAY_COMPACT_LINES: usize = REPLAY_GUARD_CAPACITY * 2;
 
 impl ReplayPersister {
     fn new(path: PathBuf) -> Self {
+        let lines = std::fs::read_to_string(&path)
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0);
         Self {
             path,
-            mu: Mutex::new(()),
+            mu: Mutex::new(ReplayJournalState {
+                lines,
+                journaled: std::collections::VecDeque::new(),
+            }),
         }
     }
 
     async fn save(&self, guard: &Mutex<ReplayGuard>) {
-        let _persist_guard = self.mu.lock().await;
+        let mut state = self.mu.lock().await;
         let nonces = guard.lock().await.export_nonces();
+        // Delta = nonces after the last journaled one. The guard is
+        // a FIFO capped at REPLAY_GUARD_CAPACITY, so the journaled
+        // tail is a prefix of `nonces` unless eviction raced ahead;
+        // in that case fall back to appending everything not seen.
+        let delta: Vec<[u8; 12]> = match state.journaled.back() {
+            Some(last) => match nonces.iter().rposition(|n| n == last) {
+                Some(pos) => nonces[pos + 1..].to_vec(),
+                None => nonces
+                    .iter()
+                    .copied()
+                    .filter(|n| !state.journaled.contains(n))
+                    .collect(),
+            },
+            None => nonces.clone(),
+        };
+        if delta.is_empty() && state.lines < REPLAY_COMPACT_LINES {
+            return;
+        }
+        if state.lines + delta.len() >= REPLAY_COMPACT_LINES {
+            // Compact: rewrite with exactly the live set.
+            let mut out = String::new();
+            for nonce in &nonces {
+                out.push_str(&hex::encode(nonce));
+                out.push('\n');
+            }
+            match crate::config::write_file_atomic(&self.path, out.as_bytes()) {
+                Ok(()) => {
+                    state.lines = nonces.len();
+                    state.journaled = nonces.into_iter().collect();
+                }
+                Err(e) => warn!(%e, "failed to compact agent replay journal"),
+            }
+            return;
+        }
+        use std::io::Write;
         let mut out = String::new();
-        for nonce in &nonces {
+        for nonce in &delta {
             out.push_str(&hex::encode(nonce));
             out.push('\n');
         }
-        if let Err(e) = crate::config::write_file_atomic(&self.path, out.as_bytes()) {
-            warn!(%e, "failed to persist agent replay guard");
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut f| {
+                f.write_all(out.as_bytes())?;
+                f.sync_data()
+            });
+        match appended {
+            Ok(()) => {
+                state.lines += delta.len();
+                for nonce in delta {
+                    state.journaled.push_back(nonce);
+                    while state.journaled.len() > REPLAY_GUARD_CAPACITY {
+                        state.journaled.pop_front();
+                    }
+                }
+            }
+            Err(e) => warn!(%e, "failed to persist agent replay guard"),
         }
     }
 }
@@ -1077,6 +1154,21 @@ mod tests {
         persister.save(&guard).await;
         let loaded = load_replay_guard(&path);
         assert!(loaded.export_nonces().contains(&[7u8; 12]));
+
+        // Append-only: a second save with one new nonce adds exactly
+        // one line, and a no-op save adds none.
+        assert!(guard
+            .lock()
+            .await
+            .check_and_record(Utc::now().timestamp_millis(), [8u8; 12])
+            .is_ok());
+        persister.save(&guard).await;
+        persister.save(&guard).await;
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), 2, "journal must append deltas only: {raw}");
+        let loaded = load_replay_guard(&path);
+        assert!(loaded.export_nonces().contains(&[7u8; 12]));
+        assert!(loaded.export_nonces().contains(&[8u8; 12]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -173,9 +173,9 @@ pub async fn send_notify(state: &AppState, event_key: &str, text: &str) {
         if !event_enabled(&conn, event_key) {
             return;
         }
-        let token = get_config_value(&conn, "notify_telegram_bot_token")
-            .or_else(|| get_config_value(&conn, "notify_telegram_token"))
-            .or_else(|| get_config_value(&conn, "notify_tg_bot_token"))
+        let token = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_telegram_bot_token")
+            .or_else(|| crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_telegram_token"))
+            .or_else(|| crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_tg_bot_token"))
             .unwrap_or_default();
         let chat_id = get_config_value(&conn, "notify_telegram_chat_id")
             .or_else(|| get_config_value(&conn, "notify_tg_chat_id"))
@@ -183,7 +183,7 @@ pub async fn send_notify(state: &AppState, event_key: &str, text: &str) {
         let api_base = get_config_value(&conn, "notify_telegram_api_base")
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "https://api.telegram.org".into());
-        let webhook = get_config_value(&conn, "notify_webhook_url").unwrap_or_default();
+        let webhook = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_webhook_url").unwrap_or_default();
         let app = get_config_value(&conn, "app_name")
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "FLYX".into());

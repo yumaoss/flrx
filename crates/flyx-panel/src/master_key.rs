@@ -1,5 +1,7 @@
 //! Master key for at-rest credential encryption (Gist token/password,
-//! Cloudflare failover token, GitHub OAuth client secret).
+//! Cloudflare failover token, GitHub OAuth client secret, and the
+//! vite_config secrets in ENCRYPTED_CONFIG_KEYS: Turnstile secret,
+//! Telegram bot token, webhook URL, global subscription token).
 //!
 //! Previously each of those derived its AES-256-GCM key from the JWT
 //! secret with a single SHA-256, and the JWT secret itself may live in
@@ -255,6 +257,70 @@ impl MasterKey {
         }
         Ok(None)
     }
+
+    /// Encrypt a vite_config secret value (purpose "config-secret",
+    /// AAD = key name, so ciphertexts cannot be swapped between keys).
+    pub fn encrypt_config_value(&self, key: &str, plain: &str) -> Result<String, String> {
+        self.encrypt("config-secret", key.as_bytes(), plain)
+    }
+
+    /// Decrypt a stored vite_config secret. `Ok(Some)` = usable value
+    /// (decrypted, or legacy plaintext written before encryption /
+    /// hand-edited — accepted so a missed write path cannot strand a
+    /// working config, and re-encrypted by the startup migration);
+    /// `Ok(None)` = empty; `Err` = ciphertext undecryptable.
+    pub fn decrypt_config_value(
+        &self,
+        jwt_secret: &str,
+        key: &str,
+        stored: &str,
+    ) -> Result<Option<String>, String> {
+        match self.decrypt(jwt_secret, "config-secret", key.as_bytes(), stored)? {
+            Some(plain) => Ok(Some(plain)),
+            None if stored.trim().is_empty() => Ok(None),
+            None => {
+                warn!(key, "config secret stored as plaintext; it will be encrypted at next startup");
+                Ok(Some(stored.trim().to_string()))
+            }
+        }
+    }
+}
+
+/// vite_config keys stored encrypted under the master key. Read them
+/// only through `get_secret_config`; write them only through
+/// config::prepare_config_value (settings save / backup import) or
+/// `encrypt_config_value` (programmatic rotation).
+pub const ENCRYPTED_CONFIG_KEYS: &[&str] = &[
+    "cloudflare_secret_key",
+    "turnstile_secret_key",
+    "notify_telegram_bot_token",
+    "notify_telegram_token",
+    "notify_tg_bot_token",
+    "notify_webhook_url",
+    "global_sub_token",
+];
+
+pub fn is_encrypted_config_key(key: &str) -> bool {
+    ENCRYPTED_CONFIG_KEYS.contains(&key.trim())
+}
+
+/// Read + decrypt a vite_config secret; None when unset/empty or
+/// undecryptable (logged, never returns ciphertext to a caller that
+/// would send it to an external service as if it were the secret).
+pub fn get_secret_config(
+    master: &MasterKey,
+    jwt_secret: &str,
+    conn: &rusqlite::Connection,
+    key: &str,
+) -> Option<String> {
+    let stored = crate::db::get_config_value(conn, key)?;
+    match master.decrypt_config_value(jwt_secret, key, &stored) {
+        Ok(v) => v.filter(|s| !s.trim().is_empty()),
+        Err(e) => {
+            warn!(key, "config secret undecryptable: {e}");
+            None
+        }
+    }
 }
 
 /// Re-encrypt stored credentials to the current master-key format.
@@ -268,11 +334,9 @@ impl MasterKey {
 /// and legacy plaintext rows alike. After this migration the read
 /// paths refuse plaintext (gist_backup and alt_auth already do;
 /// failover::decrypt_token still accepts it and is the remaining
-/// gap). Other vite_config secrets (Turnstile secret, Telegram bot
-/// token, webhook URL, global subscription token) are still stored
-/// and read as plaintext by their owners (auth/notify/monitor/
-/// subscription) and cannot be encrypted here without changing those
-/// read paths.
+/// gap). The vite_config secrets in ENCRYPTED_CONFIG_KEYS are
+/// migrated the same way; their read paths go through
+/// get_secret_config.
 pub fn migrate_stored_secrets(state: &crate::state::AppState) {
     let Ok(conn) = state.db.get() else { return };
     migrate_stored_secrets_conn(&state.master_key, &state.jwt_secret, &conn);
@@ -378,6 +442,39 @@ fn migrate_stored_secrets_conn(master: &MasterKey, jwt: &str, conn: &rusqlite::C
                 }
                 None => warn!("github oauth secret undecryptable under current master key; left as-is, re-enter it in settings"),
             }
+        }
+    }
+
+    // vite_config secrets (Turnstile / Telegram / webhook / global
+    // subscription token): encrypt legacy plaintext rows.
+    for key in ENCRYPTED_CONFIG_KEYS {
+        let Ok(stored) = conn.query_row(
+            "SELECT value FROM vite_config WHERE name = ?1",
+            rusqlite::params![key],
+            |r| r.get::<_, String>(0),
+        ) else {
+            continue;
+        };
+        let stored = stored.trim().to_string();
+        if stored.is_empty() || stored == "********" || MasterKey::is_current(&stored) {
+            continue;
+        }
+        let plain = match master.decrypt(jwt, "config-secret", key.as_bytes(), &stored) {
+            Ok(Some(plain)) => Some(plain),
+            Ok(None) => Some(stored.clone()), // legacy plaintext
+            Err(_) => None,
+        };
+        match plain {
+            Some(plain) => {
+                if let Ok(enc) = master.encrypt_config_value(key, &plain) {
+                    let _ = conn.execute(
+                        "UPDATE vite_config SET value = ?1 WHERE name = ?2",
+                        rusqlite::params![enc, key],
+                    );
+                    info!(key, "encrypted config secret under master key");
+                }
+            }
+            None => warn!(key, "config secret undecryptable under current master key; left as-is, re-enter it in settings"),
         }
     }
 }
@@ -532,7 +629,10 @@ mod tests {
             "INSERT INTO tunnel_entry_failover VALUES (1, 'cf-plain-token');
              INSERT INTO tunnel_entry_failover VALUES (2, 'enc2:not-valid');
              INSERT INTO tunnel_entry_failover VALUES (3, '********');
-             INSERT INTO vite_config VALUES ('github_oauth_secret', 'plain-client-secret', 0);",
+             INSERT INTO vite_config VALUES ('github_oauth_secret', 'plain-client-secret', 0);
+             INSERT INTO vite_config VALUES ('notify_telegram_bot_token', '123:plain-bot', 0);
+             INSERT INTO vite_config VALUES ('global_sub_token', 'plain-global-token', 0);
+             INSERT INTO vite_config VALUES ('notify_webhook_url', 'https://h/hook?t=1', 0);",
         )
         .unwrap();
 
@@ -580,6 +680,23 @@ mod tests {
             m.decrypt("any-jwt", "github-oauth", b"github_oauth_secret", &github).unwrap().as_deref(),
             Some("plain-client-secret")
         );
+
+        // Config secrets encrypted too, readable via get_secret_config,
+        // and ciphertext is bound to its key name (AAD).
+        for (key, plain) in [
+            ("notify_telegram_bot_token", "123:plain-bot"),
+            ("global_sub_token", "plain-global-token"),
+            ("notify_webhook_url", "https://h/hook?t=1"),
+        ] {
+            let stored: String = conn
+                .query_row("SELECT value FROM vite_config WHERE name = ?1", rusqlite::params![key], |r| r.get(0))
+                .unwrap();
+            assert!(stored.starts_with("enc2:"), "{key}: {stored}");
+            assert_eq!(get_secret_config(&m, "any-jwt", &conn, key).as_deref(), Some(plain));
+            assert!(m.decrypt_config_value("any-jwt", "other_key", &stored).is_err());
+        }
+        assert!(is_encrypted_config_key("cloudflare_secret_key"));
+        assert!(!is_encrypted_config_key("app_name"));
 
         // Idempotent: a second run changes nothing.
         migrate_stored_secrets_conn(&m, "old-jwt", &conn);

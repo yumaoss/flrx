@@ -839,12 +839,24 @@ impl KernelManager {
         let _ = std::fs::create_dir_all(&base_dir);
         let http = reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(120))
             .user_agent("flyx-agent/4.0")
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10 {
                     return attempt.error(anyhow::anyhow!("下载重定向次数过多"));
+                }
+                // An https download must never be redirected down
+                // to http (the panel-relay shape is the one http
+                // form validate_http_url accepts; it is only
+                // legitimate when the original URL already was it).
+                if redirect_is_downgrade(attempt.previous(), attempt.url()) {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "下载重定向从 https 降级到 http，拒绝跟随",
+                    ));
                 }
                 if let Err(e) = validate_http_url(attempt.url().as_str()) {
                     return attempt.error(std::io::Error::new(
@@ -985,6 +997,10 @@ impl KernelManager {
                 continue;
             };
             if !meta.enabled {
+                continue;
+            }
+            if !kernel_has_work(&ktype, meta.processes.is_empty(), meta.args.is_empty()) {
+                warn!(kernel = %ktype, "persisted kernel has no inbounds/processes, leaving stopped");
                 continue;
             }
             let bin_name = if meta.bin_name.is_empty() {
@@ -1172,8 +1188,12 @@ impl KernelManager {
         }
     }
 
-    pub async fn apply(&self, req: KernelApplyRequest) -> Result<KernelState> {
+    pub async fn apply(&self, mut req: KernelApplyRequest) -> Result<KernelState> {
         let ktype = req.r#type.trim().to_ascii_lowercase();
+        if req.enabled && !kernel_has_work(&ktype, req.processes.is_empty(), req.args.is_empty()) {
+            // No inbounds to serve: stopped, not a crash loop.
+            req.enabled = false;
+        }
         if !SUPPORTED_KERNELS.contains(&ktype.as_str()) {
             bail!("不支持的内核类型: {}", req.r#type);
         }
@@ -1190,6 +1210,11 @@ impl KernelManager {
 
         let kdir = self.base_dir.join(&ktype);
         tokio::fs::create_dir_all(&kdir).await?;
+        // Under the per-kernel apply lock, any download tmp file
+        // present is residue from a killed/crashed apply (the
+        // TempFileGuard drop never ran); sweep it so repeated
+        // crashes cannot accumulate up-to-cap-sized partials.
+        sweep_stale_download_tmps(&kdir);
 
         let bin_name = req
             .download
@@ -1413,7 +1438,7 @@ impl KernelManager {
             if actual != pinned {
                 bail!("geodata {} SHA-256 校验失败: expected {pinned}, got {actual}", geo.name);
             }
-            tokio::fs::rename(tmp.path(), &dest).await?;
+            rename_and_sync_dir(tmp.path(), &dest).await?;
             tmp.disarm();
             geo_sha256.insert(geo.name.clone(), actual);
         }
@@ -1730,6 +1755,29 @@ impl KernelManager {
                 guard.running = false;
                 guard.pid = 0;
             }
+            // ACME issuance failure is otherwise silent: sing-box
+            // stays up, TLS handshakes fail, error stays empty.
+            // After a grace period, report configured ACME domains
+            // with no cert on disk in the kernel error (panel
+            // surfaces it as last_error); clear it once issued.
+            if guard.kernel_type == "singbox" && guard.running && guard.started_at > 0 {
+                const ACME_ISSUE_GRACE_MS: i64 = 600_000;
+                if chrono_now_ms() - guard.started_at > ACME_ISSUE_GRACE_MS {
+                    let missing = acme_missing_cert_domains(&guard.dir);
+                    if missing.is_empty() {
+                        if guard.error.starts_with("ACME 证书尚未签发") {
+                            guard.error.clear();
+                        }
+                    } else if guard.error.is_empty()
+                        || guard.error.starts_with("ACME 证书尚未签发")
+                    {
+                        guard.error = format!(
+                            "ACME 证书尚未签发（{}）：请检查域名解析/80 端口或 DNS 凭据，详见内核日志",
+                            missing.join(", ")
+                        );
+                    }
+                }
+            }
             if guard.running
                 && guard.stats_port > 0
                 && !guard.stats_users.is_empty()
@@ -1815,6 +1863,20 @@ impl KernelManager {
             if !guard.enabled {
                 continue;
             }
+            if !kernel_has_work(
+                &guard.kernel_type,
+                guard.processes.is_empty(),
+                guard.args.is_empty(),
+            ) {
+                if guard.running || !guard.children.is_empty() {
+                    stop_children(&mut guard.children).await;
+                }
+                guard.running = false;
+                guard.pid = 0;
+                guard.enabled = false;
+                guard.error.clear();
+                continue;
+            }
             let mut dead = guard.children.is_empty();
             let mut exit_err = None;
             for child in &mut guard.children {
@@ -1857,8 +1919,7 @@ impl KernelManager {
             let ktype = guard.kernel_type.clone();
             if let Err(err) = self.prepare_kernel_start(&ktype, &dir).await {
                 guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
-                let backoff_secs =
-                    (5u64 << (guard.consecutive_failures.saturating_sub(1).min(4))).min(60);
+                let backoff_secs = restart_backoff_secs(guard.consecutive_failures);
                 warn!(
                     kernel = %ktype,
                     %err,
@@ -1872,8 +1933,7 @@ impl KernelManager {
 
             guard.restarts += 1;
             guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
-            let backoff_secs =
-                (5u64 << (guard.consecutive_failures.saturating_sub(1).min(4))).min(60);
+            let backoff_secs = restart_backoff_secs(guard.consecutive_failures);
             warn!(
                 kernel = %guard.kernel_type,
                 restarts = guard.restarts,
@@ -2070,7 +2130,7 @@ impl KernelManager {
         // Record the extracted binary's own hash (the spec hash covers
         // the archive) so later starts can re-verify the installed file.
         let bin_sha256 = hash_file_sha256(bin_tmp.path())?;
-        tokio::fs::rename(bin_tmp.path(), dest_bin).await?;
+        rename_and_sync_dir(bin_tmp.path(), dest_bin).await?;
         bin_tmp.disarm();
         Ok((resolved_version, downloaded, bin_sha256, actual))
     }
@@ -2160,6 +2220,78 @@ fn parse_singbox_version_tags(output: &str) -> bool {
     })
 }
 
+/// A kernel with no process specs and no args has nothing to run
+/// (e.g. snell/mieru whose inbounds were all deleted but whose
+/// persisted meta still says enabled). Starting the bare binary
+/// crash-loops (snell picks a random port and exits), so such
+/// kernels are treated as stopped everywhere.
+fn kernel_has_work(kernel_type: &str, processes_empty: bool, args_empty: bool) -> bool {
+    // xray/sing-box always render a config file and run with args;
+    // snell/mieru run one process per inbound.
+    if matches!(kernel_type, "snell" | "mieru") {
+        !processes_empty
+    } else {
+        !(processes_empty && args_empty)
+    }
+}
+
+/// Restart backoff: 5s doubling to 60s, then 300s once a kernel has
+/// failed 10+ times in a row so a permanently broken config does
+/// not churn CPU/logs forever. Stable uptime resets the counter.
+fn restart_backoff_secs(consecutive_failures: u32) -> u64 {
+    if consecutive_failures >= 10 {
+        300
+    } else {
+        (5u64 << (consecutive_failures.saturating_sub(1).min(4))).min(60)
+    }
+}
+
+/// Create a kernel-writable directory (sing-box ACME store, mita
+/// run dir) without ever following a symlink. The kernel uid owns
+/// the contents, so a compromised kernel (or a pre-planted link in
+/// a restored data dir) could otherwise point `acme` at e.g.
+/// `/etc/flyx-agent` and have the agent's chown/chmod — and the
+/// kernel's own cert writes — land outside the kernel dir.
+/// Fail closed: a symlinked/non-directory path refuses the start.
+fn ensure_kernel_writable_dir(
+    dir: &Path,
+    ids: Option<(u32, u32)>,
+    mode: u32,
+) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!(
+                    "{} 不是真实目录（可能是符号链接重定向），拒绝启动内核；请检查并移除后重试",
+                    dir.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(dir)
+                .with_context(|| format!("创建目录失败: {}", dir.display()))?;
+            // Re-check after creation: what we made must be a real
+            // directory, not something swapped in concurrently.
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("{} 创建后不是真实目录，拒绝启动内核", dir.display());
+            }
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("检查目录失败: {}", dir.display()));
+        }
+    }
+    if let Some((uid, gid)) = ids {
+        use std::os::unix::fs::chown;
+        chown(dir, Some(uid), Some(gid))
+            .with_context(|| format!("chown {} 失败", dir.display()))?;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("设置 {} 权限失败", dir.display()))?;
+    Ok(())
+}
+
 async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
     k.pid = 0;
     // M20: re-verify installed files against meta-recorded hashes on
@@ -2201,28 +2333,13 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
         // sing-box ACME stores account/certs in ./acme under the kernel
         // dir; the kernel uid needs write access there (the rest of
         // the dir stays read-only for it).
-        let acme_dir = k.dir.join("acme");
-        let _ = std::fs::create_dir_all(&acme_dir);
-        if let Some((uid, gid)) = kernel_ids {
-            use std::os::unix::fs::chown;
-            let _ = chown(&acme_dir, Some(uid), Some(gid));
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
-            &acme_dir,
-            std::fs::Permissions::from_mode(0o700),
-        );
+        ensure_kernel_writable_dir(&k.dir.join("acme"), kernel_ids, 0o700)?;
     }
     if k.kernel_type == "mieru" {
         // mita binds its RPC socket at /var/run/mita/mita.sock and
         // fails to start when the directory does not exist (/run is
         // tmpfs, so recreate it on every start).
-        let run_dir = Path::new("/run/mita");
-        let _ = std::fs::create_dir_all(run_dir);
-        if let Some((uid, gid)) = kernel_ids {
-            use std::os::unix::fs::chown;
-            let _ = chown(run_dir, Some(uid), Some(gid));
-        }
+        ensure_kernel_writable_dir(Path::new("/run/mita"), kernel_ids, 0o755)?;
     }
     let specs = if k.processes.is_empty() {
         vec![ProcessSpec {
@@ -2640,6 +2757,153 @@ fn unique_tmp_path(dest: &Path) -> PathBuf {
         ".{fname}.{}.{suffix:016x}.tmp",
         std::process::id()
     ))
+}
+
+/// Whether `name` matches the `unique_tmp_path` shape
+/// `.{fname}.{pid}.{16-hex}.tmp` (fname itself may contain dots).
+fn is_download_tmp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let mut parts = rest.rsplitn(3, '.');
+    let (Some(hex), Some(pid), Some(fname)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !fname.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !pid.is_empty()
+        && hex.len() == 16
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn sweep_stale_download_tmps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Only regular files (never symlinks/dirs) with our tmp
+        // shape; anything else in the kernel dir is left alone.
+        if is_download_tmp_name(name)
+            && entry
+                .file_type()
+                .is_ok_and(|t| t.is_file() && !t.is_symlink())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// True when a redirect chain that started on https would hop to
+/// http. The panel-relay http shape stays usable only as the
+/// original URL, never as a downgrade target.
+fn redirect_is_downgrade(previous: &[url::Url], next: &url::Url) -> bool {
+    next.scheme() == "http" && previous.iter().any(|u| u.scheme() == "https")
+}
+
+/// Rename a verified tmp file into place and fsync the parent
+/// directory, so a crash cannot resurrect the old name pointing
+/// at a zero-length/half-written file (the tmp contents are
+/// fsynced before this by the download/extract writers).
+async fn rename_and_sync_dir(tmp: &Path, dest: &Path) -> Result<()> {
+    tokio::fs::rename(tmp, dest).await?;
+    if let Some(parent) = dest.parent() {
+        if let Ok(dir) = tokio::fs::File::open(parent).await {
+            let _ = dir.sync_all().await;
+        }
+    }
+    Ok(())
+}
+
+/// ACME domains configured in a rendered sing-box config
+/// (`inbounds[].tls.acme.domain`, string or array).
+fn acme_domains_from_config(cfg: &serde_json::Value) -> Vec<String> {
+    let mut domains = Vec::new();
+    if let Some(inbounds) = cfg.get("inbounds").and_then(|v| v.as_array()) {
+        for ib in inbounds {
+            let Some(domain) = ib
+                .get("tls")
+                .and_then(|t| t.get("acme"))
+                .and_then(|a| a.get("domain"))
+            else {
+                continue;
+            };
+            match domain {
+                serde_json::Value::String(d) => domains.push(d.clone()),
+                serde_json::Value::Array(list) => {
+                    for d in list.iter().filter_map(|v| v.as_str()) {
+                        domains.push(d.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    domains
+        .into_iter()
+        .filter(|d| {
+            !d.is_empty()
+                && d.len() <= 253
+                && !d.contains('/')
+                && !d.contains("..")
+                && d.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '*'))
+        })
+        .collect()
+}
+
+/// Whether a non-empty `{domain}.crt` exists under the sing-box
+/// ACME data dir (certmagic layout
+/// `certificates/<issuer>/<domain>/<domain>.crt`, searched to a
+/// bounded depth so layout tweaks do not false-alarm).
+fn acme_cert_present(acme_dir: &Path, domain: &str) -> bool {
+    fn search(dir: &Path, wanted: &str, depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() && !ft.is_symlink() {
+                if search(&entry.path(), wanted, depth + 1) {
+                    return true;
+                }
+            } else if ft.is_file()
+                && entry.file_name().to_str() == Some(wanted)
+                && entry.metadata().is_ok_and(|m| m.len() > 0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    search(acme_dir, &format!("{domain}.crt"), 0)
+}
+
+/// Configured ACME domains with no issued cert on disk yet.
+/// ACME issuance happens inside sing-box after start; without
+/// this check a failed issuance (DNS/HTTP-01 unreachable, rate
+/// limit) leaves the process "running" with every TLS handshake
+/// failing and nothing in the reported kernel error.
+fn acme_missing_cert_domains(kernel_dir: &Path) -> Vec<String> {
+    let config_path = kernel_dir.join("config.json");
+    let Ok(raw) = std::fs::read(&config_path) else {
+        return Vec::new();
+    };
+    if raw.len() > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let acme_dir = kernel_dir.join("acme");
+    acme_domains_from_config(&cfg)
+        .into_iter()
+        .filter(|d| !acme_cert_present(&acme_dir, d))
+        .collect()
 }
 
 
@@ -3064,7 +3328,14 @@ async fn stream_response_to_file_and_sha256(
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
     }
+    if total == 0 {
+        bail!("下载内容为空");
+    }
     file.flush().await?;
+    // Durable before the caller hash-checks and renames into
+    // place; otherwise a crash can leave the destination name
+    // pointing at a truncated file.
+    file.sync_all().await?;
     Ok((
         hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(),
         total,
@@ -3080,6 +3351,7 @@ fn copy_bounded_to_file<R: Read>(mut reader: R, out_path: &Path) -> Result<()> {
     if copied > MAX_EXTRACT_BYTES {
         bail!("解压文件体积超过限制");
     }
+    out.sync_all()?;
     Ok(())
 }
 
@@ -3303,6 +3575,45 @@ fn chrono_now_ms() -> i64 {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn no_inbound_kernels_have_no_work_and_backoff_caps() {
+        assert!(!kernel_has_work("snell", true, true));
+        assert!(!kernel_has_work("mieru", true, false));
+        assert!(kernel_has_work("snell", false, true));
+        assert!(kernel_has_work("xray", true, false));
+        assert!(!kernel_has_work("xray", true, true));
+        assert_eq!(restart_backoff_secs(1), 5);
+        assert_eq!(restart_backoff_secs(5), 60);
+        assert_eq!(restart_backoff_secs(9), 60);
+        assert_eq!(restart_backoff_secs(10), 300);
+        assert_eq!(restart_backoff_secs(1000), 300);
+    }
+
+    #[test]
+    fn kernel_writable_dir_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-acme-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        // Fresh create works and is a real 0700 dir.
+        let acme = dir.join("acme");
+        ensure_kernel_writable_dir(&acme, None, 0o700).unwrap();
+        assert!(acme.is_dir() && !acme.is_symlink());
+        // Existing real dir is fine.
+        ensure_kernel_writable_dir(&acme, None, 0o700).unwrap();
+        // Symlink redirect is refused.
+        std::fs::remove_dir(&acme).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &acme).unwrap();
+        assert!(ensure_kernel_writable_dir(&acme, None, 0o700).is_err());
+        // Regular file in the way is refused.
+        std::fs::remove_file(&acme).unwrap();
+        std::fs::write(&acme, b"x").unwrap();
+        assert!(ensure_kernel_writable_dir(&acme, None, 0o700).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn extract_binary_skips_directory_with_same_basename() {
@@ -3685,5 +3996,80 @@ mod tests {
             "sing-box version 1.14.9\nTags: with_quic,with_clash_api,with_acme\n"
         ));
         assert!(!parse_singbox_version_tags("sing-box version 1.14.9\n"));
+    }
+
+    #[test]
+    fn download_tmp_name_shape_and_sweep() {
+        assert!(is_download_tmp_name(".xray.1234.0123456789abcdef.tmp"));
+        assert!(is_download_tmp_name(".geoip.dat.42.aaaaaaaaaaaaaaaa.tmp"));
+        assert!(!is_download_tmp_name("xray.1234.0123456789abcdef.tmp"));
+        assert!(!is_download_tmp_name(".xray.tmp"));
+        assert!(!is_download_tmp_name(".xray.1234.short.tmp"));
+        assert!(!is_download_tmp_name(".config.json"));
+        assert!(!is_download_tmp_name("..tmp"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-tmp-sweep-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".xray.1.0123456789abcdef.tmp"), b"partial").unwrap();
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        std::fs::write(dir.join(".keep.tmp"), b"x").unwrap();
+        sweep_stale_download_tmps(&dir);
+        assert!(!dir.join(".xray.1.0123456789abcdef.tmp").exists());
+        assert!(dir.join("config.json").exists());
+        assert!(dir.join(".keep.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirect_downgrade_detection() {
+        let https = url::Url::parse("https://github.com/a/b").unwrap();
+        let http = url::Url::parse("http://panel.example.com/api/v1/open_api/gh/https://github.com/a/b").unwrap();
+        assert!(redirect_is_downgrade(std::slice::from_ref(&https), &http));
+        assert!(!redirect_is_downgrade(std::slice::from_ref(&http), &http));
+        assert!(!redirect_is_downgrade(std::slice::from_ref(&https), &https));
+        assert!(!redirect_is_downgrade(&[], &http));
+    }
+
+    #[test]
+    fn acme_missing_cert_detection() {
+        let cfg = serde_json::json!({
+            "inbounds": [
+                { "type": "vless", "tls": { "enabled": true,
+                    "acme": { "domain": ["node.example.com"] } } },
+                { "type": "trojan", "tls": { "enabled": true,
+                    "acme": { "domain": "b.example.com" } } },
+                { "type": "socks" },
+                { "type": "vless", "tls": { "acme": { "domain": ["../evil"] } } },
+            ]
+        });
+        assert_eq!(
+            acme_domains_from_config(&cfg),
+            vec!["node.example.com".to_string(), "b.example.com".to_string()]
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-acme-missing-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cert_dir = dir
+            .join("acme/certificates/acme-v02.api.letsencrypt.org-directory/node.example.com");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        // No cert yet: both domains missing.
+        assert_eq!(acme_missing_cert_domains(&dir).len(), 2);
+        std::fs::write(cert_dir.join("node.example.com.crt"), b"cert").unwrap();
+        assert_eq!(
+            acme_missing_cert_domains(&dir),
+            vec!["b.example.com".to_string()]
+        );
+        // Empty cert file does not count as issued.
+        std::fs::write(cert_dir.join("node.example.com.crt"), b"").unwrap();
+        assert_eq!(acme_missing_cert_domains(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

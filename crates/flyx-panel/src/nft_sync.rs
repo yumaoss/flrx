@@ -48,10 +48,19 @@ pub(crate) fn capped_counter_delta(
     let (raw_delta, cap) = match prev {
         None => (cur, MAX_FIRST_SAMPLE_DELTA),
         Some((prev_bytes, _prev_gen, prev_ms)) => {
-            let elapsed_sec = ((now_ms - prev_ms).max(1000) as i64) / 1000;
-            let window_cap = elapsed_sec
-                .saturating_mul(MAX_COUNTER_BYTES_PER_SEC)
-                .max(MAX_COUNTER_BYTES_PER_SEC);
+            // Cap is proportional to the actual elapsed window. The
+            // old whole-second rounding with a 1s floor let a
+            // malicious agent reporting every 100ms bill 10x the
+            // physical rate per counter (each report got a full
+            // second of cap). +10% and a 1 MiB burst allowance cover
+            // collect/ingest timestamp jitter on the normal 10s
+            // telemetry cadence without reopening the amplification.
+            let elapsed_ms = (now_ms - prev_ms).max(0) as i128;
+            let window_cap = (((elapsed_ms * MAX_COUNTER_BYTES_PER_SEC as i128 / 1000)
+                * 11
+                / 10
+                + (1 << 20))
+            .min(i64::MAX as i128 / 2)) as i64;
             if cur >= prev_bytes {
                 // Monotonic cumulative total (agent settles offsets across
                 // plan generations): bill the difference even when the
@@ -102,6 +111,27 @@ fn dispatched_generations() -> &'static StdMutex<HashMap<i64, String>> {
 fn generation_base(generation: &str) -> &str {
     // Agent appends "-dns<ts>" when it re-resolves target domains.
     generation.split("-dns").next().unwrap_or(generation)
+}
+
+/// Last plan-build warnings per node (skipped rules). Kept in memory
+/// and merged with the agent's collect error at ingest time, so the
+/// two warning sources do not overwrite each other in nft_error.
+fn build_warnings_by_node() -> &'static StdMutex<HashMap<i64, String>> {
+    static MAP: OnceLock<StdMutex<HashMap<i64, String>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn record_build_warnings(node_id: i64, warnings: &[String]) {
+    if let Ok(mut map) = build_warnings_by_node().lock() {
+        if warnings.is_empty() {
+            map.remove(&node_id);
+        } else {
+            map.insert(
+                node_id,
+                warnings.join("; ").chars().take(512).collect(),
+            );
+        }
+    }
 }
 
 fn record_dispatched_generation(node_id: i64, generation: &str) {
@@ -200,7 +230,14 @@ pub async fn collect_node_nft_counters(state: &AppState, node_id: i64) {
     }
 }
 
-pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForwardPlan> {
+/// Build the node's forward plan. Rules that cannot be built (bad
+/// port, unparsable target) are skipped for that rule only and
+/// returned as explicit warnings for the caller to surface in
+/// nft_error — never silently dropped from the plan.
+pub fn build_node_nft_plan(
+    conn: &Connection,
+    node_id: i64,
+) -> Result<(NftForwardPlan, Vec<String>)> {
     // Node-level egress / listen restrictions travel with the plan so
     // the agent renders SNAT + destination-address matches.
     let (egress, tcp_listen_addr, udp_listen_addr): (String, String, String) = conn
@@ -251,6 +288,7 @@ pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForward
 
     let now = Utc::now().timestamp_millis();
     let mut rules = Vec::new();
+    let mut warnings = Vec::new();
     for row in rows {
         let (forward_id, port, in_ip, remote_addr, status, raw_target_addr, role_id, strategy,
              owner_id, owner_status, owner_exp, owner_exists, ut_status, ut_exp, ut_exists) =
@@ -267,13 +305,22 @@ pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForward
                 || ut_status != 1
                 || (ut_exp > 0 && ut_exp <= now));
         if port <= 0 || port > 65535 {
+            warnings.push(format!(
+                "转发 {forward_id} 入口端口 {port} 不合法，已跳过该规则"
+            ));
             continue;
         }
         // Chain hops (target_addr set) are single-target by
         // construction; only the final hop carries the forward's
         // possibly multi-target remote_addr + strategy.
-        let Ok(parsed) = parse_multi_target(&remote_addr) else {
-            continue;
+        let parsed = match parse_multi_target(&remote_addr) {
+            Ok(parsed) if !parsed.is_empty() => parsed,
+            _ => {
+                warnings.push(format!(
+                    "转发 {forward_id} 目标地址 {remote_addr:?} 解析失败，已跳过该规则"
+                ));
+                continue;
+            }
         };
         let (target_host, target_port) = parsed[0].clone();
         let targets = if parsed.len() > 1 {
@@ -298,23 +345,30 @@ pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForward
         });
     }
 
-    Ok(NftForwardPlan {
-        generation: format!("g{}", Utc::now().timestamp_millis()),
-        node_id,
-        rules,
-        egress: egress.trim().to_string(),
-        tcp_listen_addr: tcp_listen_addr.trim().to_string(),
-        udp_listen_addr: udp_listen_addr.trim().to_string(),
-    })
+    for w in &warnings {
+        warn!(node_id, "{w}");
+    }
+    Ok((
+        NftForwardPlan {
+            generation: format!("g{}", Utc::now().timestamp_millis()),
+            node_id,
+            rules,
+            egress: egress.trim().to_string(),
+            tcp_listen_addr: tcp_listen_addr.trim().to_string(),
+            udp_listen_addr: udp_listen_addr.trim().to_string(),
+        },
+        warnings,
+    ))
 }
 
 pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()> {
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
-    let plan = {
+    let (plan, build_warnings) = {
         let conn = state.db.get()?;
         build_node_nft_plan(&conn, node_id)?
     };
+    record_build_warnings(node_id, &build_warnings);
     let hashes = plan_hashes(&plan);
     let payload = serde_json::to_value(&plan)?;
     // M2/H8: bind future counter samples to this generation only
@@ -340,7 +394,14 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             // reported instead of leaving panel state half-applied while
             // claiming success. Retrying sync is idempotent.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute("UPDATE node SET nft_error = '' WHERE id = ?1", params![node_id])?;
+            // Skipped-rule warnings stay visible instead of the sync
+            // reporting plain success; agent-side partial failures
+            // additionally arrive via collect's error field.
+            let nft_error: String = build_warnings.join("; ").chars().take(512).collect();
+            tx.execute(
+                "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+                params![nft_error, node_id],
+            )?;
             let mut active_ids = HashSet::new();
             for rule in &plan.rules {
                 active_ids.insert(rule.forward_id);
@@ -495,6 +556,12 @@ pub async fn clear_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
     // with an in-flight apply or block (see set_forward_port_blocked).
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
+    // Bill the tail before clearing, same as forward deletion. The
+    // agent also settles offsets on clear and keeps reporting final
+    // totals, so counter baselines must be kept: deleting them would
+    // make the next settled-total sample a "first sample" and
+    // re-bill up to the first-sample cap.
+    collect_node_nft_counters(state, node_id).await;
     let resp = state
         .ws
         .send_command(
@@ -511,7 +578,6 @@ pub async fn clear_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
         let cleared = (|| -> rusqlite::Result<()> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM nft_rule_binding WHERE node_id = ?1", params![node_id])?;
-            tx.execute("DELETE FROM nft_counter_state WHERE node_id = ?1", params![node_id])?;
             tx.commit()
         })();
         if let Err(err) = cleared {
@@ -546,8 +612,28 @@ pub fn ingest_nft_counters(state: &AppState, node_id: i64, resp: &NftForwardColl
         );
         return;
     }
-    if let Err(e) = conn.execute("UPDATE node SET nft_error = '' WHERE id = ?1", params![node_id]) {
-        warn!(node_id, %e, "failed to clear nft error state");
+    // resp.error carries agent-side partial failures (dropped rules,
+    // prev-IP fallback, non-local bind/egress, counter capture
+    // failure) even when samples are available; surface it instead
+    // of clearing nft_error over the top of it.
+    let build_warning = build_warnings_by_node()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&node_id).cloned())
+        .unwrap_or_default();
+    let agent_error: String = [build_warning, resp.error.clone()]
+        .into_iter()
+        .filter(|e| !e.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+        .chars()
+        .take(512)
+        .collect();
+    if let Err(e) = conn.execute(
+        "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+        params![agent_error, node_id],
+    ) {
+        warn!(node_id, %e, "failed to record nft error state");
     }
     if resp.samples.is_empty() {
         return;
@@ -1003,10 +1089,11 @@ mod tests {
     #[test]
     fn delta_over_cap_clamped() {
         // 9e18-style fabricated sample: clamped to the window cap
-        // (10s at 10 Gbit/s), not wrapped negative and not free.
+        // (10s at 10 Gbit/s + 10% jitter + 1 MiB burst), not wrapped
+        // negative and not free.
         assert_eq!(
             capped_counter_delta(i64::MAX, Some((0, "g1", 0)), "g1", 10_000, "t"),
-            10 * MAX_COUNTER_BYTES_PER_SEC
+            11 * MAX_COUNTER_BYTES_PER_SEC + (1 << 20)
         );
         // First sample above 1 TiB clamps to 1 TiB.
         assert_eq!(
@@ -1025,9 +1112,9 @@ mod tests {
     fn delta_epoch_flip_bounded_by_window() {
         // Monotonic totals bill only the difference across generations
         // (agent settles offsets), so epoch flipping cannot re-bill the
-        // whole history; a rollback is bounded by the elapsed window:
-        // 10s at 10 Gbit/s = 12.5 GB.
-        let cap = 10 * MAX_COUNTER_BYTES_PER_SEC;
+        // whole history; a rollback is bounded by the elapsed window
+        // (10s at 10 Gbit/s + jitter allowance).
+        let cap = 11 * MAX_COUNTER_BYTES_PER_SEC + (1 << 20);
         assert_eq!(
             capped_counter_delta(cap + 1, Some((cap, "epoch-a", 0)), "epoch-b", 10_000, "t"),
             1
@@ -1061,4 +1148,40 @@ mod tests {
         assert!(sql.contains("CASE WHEN in_flow >"));
         assert!(sql.contains("ELSE in_flow + ?1 END"));
     }
+    #[test]
+    fn delta_cap_not_amplified_by_high_frequency_reports() {
+        // Reporting every 100ms must not bill 10x the physical rate:
+        // each 100ms window caps at ~100ms of 10 Gbit/s (+10% + burst),
+        // so 10 reports over 1s stay near 1s of cap, not 10s.
+        let mut prev_bytes = 0i64;
+        let mut total = 0i64;
+        for i in 1..=10i64 {
+            let cur = i * MAX_COUNTER_BYTES_PER_SEC; // fabricated 1.25 GB per 100ms
+            total += capped_counter_delta(
+                cur,
+                Some((prev_bytes, "g1", (i - 1) * 100)),
+                "g1",
+                i * 100,
+                "t",
+            );
+            prev_bytes = cur;
+        }
+        // ~1.1s of cap + 10 MiB burst, far below the fabricated 12.5 GB.
+        assert!(
+            total <= MAX_COUNTER_BYTES_PER_SEC * 11 / 10 + 10 * (1 << 20),
+            "total {total} exceeds high-frequency cap"
+        );
+        // Same-millisecond duplicate reports bill at most the burst.
+        assert_eq!(
+            capped_counter_delta(
+                MAX_COUNTER_BYTES_PER_SEC,
+                Some((0, "g1", 5_000)),
+                "g1",
+                5_000,
+                "t"
+            ),
+            1 << 20
+        );
+    }
+
 }

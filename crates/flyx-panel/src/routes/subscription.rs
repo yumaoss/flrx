@@ -56,6 +56,7 @@ use crate::routes::helpers::{
     i64_field, i64_vec_field, ok, ok_empty, parse_tags_vec, str_field, traffic_range_since_sec,
     ApiResult,
 };
+use crate::middleware::AuthUser;
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Extension, Path, Query, State},
@@ -352,7 +353,11 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
     ok(item)
 }
 
-pub async fn subscription_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn subscription_delete(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     if let Ok(mut conn) = state.db.get() {
         // Rotate shared credentials while the selector still exists;
@@ -365,6 +370,9 @@ pub async fn subscription_delete(State(state): State<AppState>, Json(req): Json<
             let _ = tx.execute("DELETE FROM subscription WHERE id = ?1", params![id]);
             let _ = tx.commit();
         }
+    }
+    if let (Some(Extension(u)), Ok(conn)) = (&auth, state.db.get()) {
+        crate::db::record_audit(&conn, u.user_id, &u.username, "subscription.delete", "", &format!("id={id}"));
     }
     spawn_access_sync(&state);
     ok_empty()
@@ -458,7 +466,11 @@ pub async fn subscription_batch(State(state): State<AppState>, Json(req): Json<V
     ok(json!({ "updated": updated }))
 }
 
-pub async fn subscription_reset(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn subscription_reset(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let new_token = Uuid::new_v4().simple().to_string();
     if let Ok(conn) = state.db.get() {
@@ -474,6 +486,9 @@ pub async fn subscription_reset(State(state): State<AppState>, Json(req): Json<V
                 id
             ],
         );
+    }
+    if let (Some(Extension(u)), Ok(conn)) = (&auth, state.db.get()) {
+        crate::db::record_audit(&conn, u.user_id, &u.username, "subscription.reset", "", &format!("id={id}"));
     }
     spawn_access_sync(&state);
     ok(json!({ "id": id, "token": new_token }))
@@ -716,7 +731,7 @@ pub async fn open_subscription(
         .flatten();
 
     let Some((sub_id, sub_uuid, sub_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until, sub_name, owner_id, owner_status, owner_exp, owner_exists)) = row else {
-        let global_tok = crate::db::get_config_value(&conn, "global_sub_token").unwrap_or_default();
+        let global_tok = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "global_sub_token").unwrap_or_default();
         if !global_tok.trim().is_empty()
             && flyx_common::crypto::constant_time_eq(
                 global_tok.trim().as_bytes(),

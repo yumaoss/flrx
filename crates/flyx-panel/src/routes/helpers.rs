@@ -590,6 +590,13 @@ fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
     }
 }
 
+/// Whether forwarded headers (X-Forwarded-For/Host/Proto) from this
+/// peer may be trusted: only a configured trusted proxy (loopback by
+/// default, i.e. a same-host reverse proxy) qualifies.
+pub fn peer_is_trusted_proxy(peer: Option<std::net::SocketAddr>) -> bool {
+    peer.is_some_and(|a| is_configured_trusted_proxy(normalize_ip(a.ip())))
+}
+
 fn is_configured_trusted_proxy(ip: std::net::IpAddr) -> bool {
     let norm = normalize_ip(ip);
     if let Ok(guard) = TRUSTED_PROXIES.read() {

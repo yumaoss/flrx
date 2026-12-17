@@ -13,7 +13,7 @@ use crate::routes::topology::{
 };
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, Offset, Utc};
 use flyx_common::netsec::is_forbidden_ssrf_ip;
 use flyx_common::protocol::{KernelStatus, NftForwardCollectResponse};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -72,7 +72,15 @@ pub fn register_ws_hooks(state: AppState) {
                 ingest_nft_counters(&tele_state, node_id, &nft);
             }
             if let Some(ks) = kernel_opt {
-                ingest_kernel_status(&tele_state, node_id, &ks);
+                // Event-triggered access reconcile: a telemetry frame
+                // that billed traffic or set an IP suspension may have
+                // crossed a quota / ban threshold. Revoking on the
+                // frame (throttled + single-flight) cuts the ban
+                // latency from up to a minute (60s tick) to roughly
+                // the agent telemetry interval plus one kernel sync.
+                if ingest_kernel_status(&tele_state, node_id, &ks) {
+                    spawn_reconcile_subscription_access(&tele_state, false);
+                }
             }
         },
     );
@@ -175,7 +183,10 @@ fn normalize_reported_ip(raw: &str) -> Option<String> {
     raw.trim().parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
 
-fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) {
+/// Returns true when the frame may have changed subscription access
+/// (billed user traffic or set an IP suspension), so the caller can
+/// reconcile immediately instead of waiting for the periodic tick.
+fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) -> bool {
     // M15: bound array sizes before touching the DB. A 4 MiB frame could
     // otherwise carry tens of thousands of samples / arbitrary keys.
     if ks.kernels.len() > 64
@@ -192,7 +203,7 @@ fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) {
             user_ips = ks.user_ips.len(),
             "dropping oversized kernel status telemetry"
         );
-        return;
+        return false;
     }
     if !ks.stats_error.is_empty() {
         // Metering degradation (e.g. official sing-box without
@@ -201,15 +212,18 @@ fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) {
         warn!(node_id, stats_error = %ks.stats_error.chars().take(256).collect::<String>(), "kernel stats collection degraded");
     }
     let Ok(mut conn) = state.db.get() else {
-        return;
+        return false;
     };
     // M3: one Immediate transaction for the whole ingest. Previously each
     // statement autocommitted, so concurrent telemetry frames could read
     // the same baseline and double-bill, and a mid-way failure advanced
     // baselines without billing.
     match ingest_kernel_status_tx(&mut conn, node_id, ks) {
-        Ok(()) => {}
-        Err(err) => warn!(node_id, %err, "kernel status ingest rolled back"),
+        Ok(access_may_change) => access_may_change,
+        Err(err) => {
+            warn!(node_id, %err, "kernel status ingest rolled back");
+            false
+        }
     }
 }
 
@@ -217,7 +231,8 @@ fn ingest_kernel_status_tx(
     conn: &mut Connection,
     node_id: i64,
     ks: &KernelStatus,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
+    let mut access_may_change = false;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now = Utc::now().timestamp_millis();
 
@@ -380,6 +395,7 @@ fn ingest_kernel_status_tx(
             params![node_id, sub_id, dir, ks.epoch, bytes, now],
         )?;
         if delta > 0 {
+            access_may_change = true;
             let (up_delta, down_delta) = if dir == "up" { (delta, 0) } else { (0, delta) };
             tx.execute(
                 &format!(
@@ -437,11 +453,90 @@ fn ingest_kernel_status_tx(
                         "UPDATE subscription SET ip_suspended_until = MAX(ip_suspended_until, ?1), updated_time = ?2 WHERE id = ?3",
                         params![until, now, sub_id],
                     )?;
+                    access_may_change = true;
                 }
             }
         }
     }
-    tx.commit()
+    tx.commit()?;
+    Ok(access_may_change)
+}
+
+/// Minimum spacing between event-triggered access reconciles. Agent
+/// telemetry arrives every ~10s per node, so with many nodes frames
+/// land constantly; the reconcile itself is one subscription scan
+/// plus (only on transitions) a kernel sync, and 3s spacing keeps
+/// the scan rate bounded without adding meaningful ban latency.
+const RECONCILE_MIN_INTERVAL_MS: i64 = 3_000;
+static RECONCILE_LAST_START_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+static RECONCILE_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RECONCILE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Pure throttle decision for event-triggered reconciles: run when
+/// forced, when never run, or when the minimum interval elapsed.
+/// A backwards clock jump never wedges the throttle shut.
+fn reconcile_due(last_start_ms: i64, now_ms: i64, force: bool) -> bool {
+    force || last_start_ms <= 0 || now_ms < last_start_ms || now_ms - last_start_ms >= RECONCILE_MIN_INTERVAL_MS
+}
+
+/// Spawn `reconcile_subscription_access` single-flight: concurrent
+/// triggers coalesce into one extra round (dirty flag) instead of
+/// piling up syncs, and non-forced triggers inside the minimum
+/// interval are dropped because the running/next round or the 15s
+/// periodic tick observes the same DB state. `force` (monthly
+/// reset, periodic tick) bypasses the interval but not single-flight.
+fn spawn_reconcile_subscription_access(state: &AppState, force: bool) {
+    use std::sync::atomic::Ordering;
+    let now_ms = Utc::now().timestamp_millis();
+    if !reconcile_due(RECONCILE_LAST_START_MS.load(Ordering::SeqCst), now_ms, force) {
+        // A round started moments ago; its DB scan may predate this
+        // trigger's commit, so mark dirty for one follow-up round.
+        RECONCILE_DIRTY.store(true, Ordering::SeqCst);
+        if !RECONCILE_RUNNING.load(Ordering::SeqCst) {
+            // Nobody will consume the dirty flag (the last round
+            // already finished): fall through and run now.
+        } else {
+            return;
+        }
+    }
+    if RECONCILE_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        RECONCILE_DIRTY.store(true, Ordering::SeqCst);
+        return;
+    }
+    // The telemetry hook runs on a blocking thread; go through
+    // the runtime handle instead of tokio::spawn so a missing
+    // runtime context degrades to the 15s tick, never a panic.
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        RECONCILE_RUNNING.store(false, Ordering::SeqCst);
+        RECONCILE_DIRTY.store(true, Ordering::SeqCst);
+        return;
+    };
+    let st = state.clone();
+    handle.spawn(async move {
+        loop {
+            RECONCILE_DIRTY.store(false, Ordering::SeqCst);
+            RECONCILE_LAST_START_MS.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+            reconcile_subscription_access(&st).await;
+            if !RECONCILE_DIRTY.load(Ordering::SeqCst) {
+                break;
+            }
+            // Coalesced follow-up: respect the minimum interval
+            // instead of spinning on back-to-back telemetry.
+            tokio::time::sleep(Duration::from_millis(RECONCILE_MIN_INTERVAL_MS as u64)).await;
+        }
+        RECONCILE_RUNNING.store(false, Ordering::SeqCst);
+        // A trigger that raced the flag reset above set dirty but
+        // saw RUNNING=true and returned; pick it up here.
+        if RECONCILE_DIRTY.load(Ordering::SeqCst) {
+            spawn_reconcile_subscription_access(&st, true);
+        }
+    });
 }
 
 /// `monitor_retention_days`: monitor history retention, default 7,
@@ -603,6 +698,13 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                             run_due_monitor_services(&st, &last_map).await;
                         });
                     }
+                    // Expiry / IP-suspension-end transitions have no
+                    // event source; a 15s scan (single-flight, early
+                    // return when nothing transitioned) bounds their
+                    // revocation / reactivation latency well under
+                    // the old minute tick. Quota/IP bans additionally
+                    // reconcile on the telemetry frame itself.
+                    spawn_reconcile_subscription_access(&state, true);
                 }
                 _ = tick_30s.tick() => {
                     if let Ok(permit) = quality_sem.clone().try_acquire_owned() {
@@ -639,9 +741,10 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         });
                     }
                     sample_uptime_and_resets(&state).await;
-                    // Expiry/quota/IP-suspension transitions revoke kernel
-                    // client credentials within a minute.
-                    reconcile_subscription_access(&state).await;
+                    // A monthly reset may reactivate quota-suspended
+                    // subscriptions; reconcile right after instead of
+                    // waiting for the next 15s tick.
+                    spawn_reconcile_subscription_access(&state, true);
                     if let Ok(permit) = region_sem.clone().try_acquire_owned() {
                         let st = state.clone();
                         let rs = region_state.clone();
@@ -689,33 +792,151 @@ async fn sample_uptime_and_resets(state: &AppState) {
         );
     }
 
-    // Monthly flow reset check for users, user_tunnels & subscriptions
-    let today = Utc::now().date_naive();
-    let day = today.day() as i64;
-    let (ny, nm) = if today.month() == 12 {
-        (today.year() + 1, 1)
-    } else {
-        (today.year(), today.month() + 1)
-    };
-    let last_day_of_month = NaiveDate::from_ymd_opt(ny, nm, 1)
-        .and_then(|d| d.pred_opt())
-        .map(|d| d.day() as i64)
-        .unwrap_or(28);
-    let is_last_day = if day == last_day_of_month { 1 } else { 0 };
+    // Monthly flow reset for users, user_tunnels & subscriptions.
+    // The reset day is a calendar day in the panel timezone
+    // (`notify_timezone`, default UTC+8 — the same口径 as
+    // notifications), not UTC: previously the reset fired at
+    // 08:00 local for UTC+8 installs. Due-ness compares the last
+    // reset (or creation) against the current cycle start, so a
+    // panel that was down on the reset day still resets on the
+    // next tick instead of skipping the whole month, and a
+    // reset_day past month-end (e.g. 31 in February) clamps to
+    // the last day of the month.
     let now_ms = Utc::now().timestamp_millis();
-    let day_ago = now_ms - 86_400_000;
-    let _ = conn.execute(
-        "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE flow_reset_time > 0 AND (flow_reset_time = ?2 OR (?3 = 1 AND flow_reset_time > ?2)) AND flow_reset_at < ?4",
-        params![now_ms, day, is_last_day, day_ago],
-    );
-    let _ = conn.execute(
-        "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE flow_reset_time > 0 AND (flow_reset_time = ?2 OR (?3 = 1 AND flow_reset_time > ?2)) AND flow_reset_at < ?4",
-        params![now_ms, day, is_last_day, day_ago],
-    );
-    let _ = conn.execute(
-        "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_reset_time = ?1, traffic_since = ?1 WHERE reset_day > 0 AND (reset_day = ?2 OR (?3 = 1 AND reset_day > ?2)) AND traffic_reset_time < ?4",
-        params![now_ms, day, is_last_day, day_ago],
-    );
+    let tz_offset_secs =
+        parse_reset_tz_offset_secs(get_config_value(&conn, "notify_timezone").as_deref());
+    let reset_rows = |sql: &str| -> Vec<(i64, i64, i64)> {
+        conn.prepare(sql)
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    };
+    for (id, reset_day, baseline) in reset_rows(
+        "SELECT id, flow_reset_time, MAX(flow_reset_at, COALESCE(created_time, 0)) FROM \"user\" WHERE flow_reset_time > 0",
+    ) {
+        if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
+            let _ = conn.execute(
+                "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
+                params![now_ms, id],
+            );
+        }
+    }
+    for (id, reset_day, baseline) in reset_rows(
+        "SELECT id, flow_reset_time, flow_reset_at FROM user_tunnel WHERE flow_reset_time > 0",
+    ) {
+        if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
+            let _ = conn.execute(
+                "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
+                params![now_ms, id],
+            );
+        }
+    }
+    for (id, reset_day, baseline) in reset_rows(
+        "SELECT id, reset_day, MAX(traffic_reset_time, COALESCE(created_time, 0)) FROM subscription WHERE reset_day > 0",
+    ) {
+        if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
+            let _ = conn.execute(
+                "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_reset_time = ?1, traffic_since = ?1 WHERE id = ?2",
+                params![now_ms, id],
+            );
+        }
+    }
+}
+
+/// Fixed UTC offset (seconds) for monthly traffic resets, parsed
+/// from `notify_timezone` with the same accepted forms and the
+/// same UTC+8 default as `notify_events::parse_notify_tz` (kept
+/// local: that parser is private to the notify module). Anything
+/// unrecognized falls back to UTC+8 rather than guessing DST.
+fn parse_reset_tz_offset_secs(raw: Option<&str>) -> i64 {
+    const DEFAULT: i64 = 8 * 3600;
+    let Some(raw) = raw.map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+        return DEFAULT;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "local" | "server" | "system" => {
+            return chrono::Local::now().offset().local_minus_utc() as i64
+        }
+        "utc" | "gmt" | "z" => return 0,
+        "asia/shanghai" | "asia/chongqing" | "asia/hong_kong" | "asia/taipei"
+        | "asia/singapore" | "asia/kuala_lumpur" | "asia/manila" => return DEFAULT,
+        "asia/tokyo" | "asia/seoul" => return 9 * 3600,
+        _ => {}
+    }
+    let body = raw
+        .strip_prefix("UTC")
+        .or_else(|| raw.strip_prefix("utc"))
+        .or_else(|| raw.strip_prefix("GMT"))
+        .or_else(|| raw.strip_prefix("gmt"))
+        .unwrap_or(raw)
+        .trim();
+    let (sign, rest) = match body.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, body.strip_prefix('+').unwrap_or(body)),
+    };
+    let (hours, minutes) = match rest.split_once(':') {
+        Some((h, m)) => (h.parse::<i64>(), m.parse::<i64>()),
+        None if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) => {
+            (rest[..2].parse::<i64>(), rest[2..].parse::<i64>())
+        }
+        None => (rest.parse::<i64>(), Ok(0)),
+    };
+    if let (Ok(h), Ok(m)) = (hours, minutes) {
+        if (0..=14).contains(&h) && (0..60).contains(&m) && h * 60 + m <= 14 * 60 {
+            return sign * (h * 3600 + m * 60);
+        }
+    }
+    DEFAULT
+}
+
+/// Start (epoch ms) of the current monthly cycle for `reset_day`
+/// in the fixed-offset timezone: the most recent local date whose
+/// day is `min(reset_day, days_in_month)` at local midnight.
+/// `reset_day` is clamped to 1..=31; values <= 0 disable resets.
+fn monthly_cycle_start_ms(reset_day: i64, now_ms: i64, tz_offset_secs: i64) -> Option<i64> {
+    if reset_day <= 0 {
+        return None;
+    }
+    let target_day = reset_day.min(31) as u32;
+    let local_ms = now_ms.checked_add(tz_offset_secs.checked_mul(1000)?)?;
+    let today = chrono::DateTime::from_timestamp_millis(local_ms)?.date_naive();
+    let days_in_month = |y: i32, m: u32| -> u32 {
+        let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+        NaiveDate::from_ymd_opt(ny, nm, 1)
+            .and_then(|d| d.pred_opt())
+            .map(|d| d.day())
+            .unwrap_or(28)
+    };
+    let cur_eff = target_day.min(days_in_month(today.year(), today.month()));
+    let start_date = if today.day() >= cur_eff {
+        NaiveDate::from_ymd_opt(today.year(), today.month(), cur_eff)?
+    } else {
+        let (py, pm) = if today.month() == 1 {
+            (today.year() - 1, 12)
+        } else {
+            (today.year(), today.month() - 1)
+        };
+        let prev_eff = target_day.min(days_in_month(py, pm));
+        NaiveDate::from_ymd_opt(py, pm, prev_eff)?
+    };
+    let local_midnight_ms = start_date
+        .and_hms_opt(0, 0, 0)?
+        .and_utc()
+        .timestamp_millis();
+    local_midnight_ms.checked_sub(tz_offset_secs.checked_mul(1000)?)
+}
+
+/// A monthly reset is due when the baseline (last reset, or row
+/// creation for never-reset rows) predates the current cycle
+/// start. Rows created inside the current cycle wait for the
+/// next one; a reset stamped inside the cycle is not repeated.
+fn monthly_reset_due(reset_day: i64, baseline_ms: i64, now_ms: i64, tz_offset_secs: i64) -> bool {
+    monthly_cycle_start_ms(reset_day, now_ms, tz_offset_secs)
+        .is_some_and(|cycle_start| baseline_ms < cycle_start)
 }
 
 type DueMonitorService = (i64, String, String, i64, i64, i64, i64, i64);
@@ -1968,5 +2189,82 @@ mod tests {
         assert_eq!(tunnel_quality_interval_sec(Some("0")), 1);
         assert_eq!(tunnel_quality_interval_sec(Some("99999")), 3600);
         assert_eq!(tunnel_quality_interval_sec(Some("junk")), 1);
+    }
+
+    #[test]
+    fn reconcile_throttle_decision() {
+        assert!(reconcile_due(0, 1_000, false));
+        assert!(!reconcile_due(1_000, 1_000 + RECONCILE_MIN_INTERVAL_MS - 1, false));
+        assert!(reconcile_due(1_000, 1_000 + RECONCILE_MIN_INTERVAL_MS, false));
+        assert!(reconcile_due(1_000, 1_001, true));
+        // Clock jumped backwards: never wedge shut.
+        assert!(reconcile_due(10_000, 5_000, false));
+    }
+
+    #[test]
+    fn monthly_reset_timezone_and_boundaries() {
+        // Epoch ms for a UTC instant.
+        let ms = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let plus8 = 8 * 3600;
+        // reset_day=1 at UTC+8: cycle starts 2026-12-31T16:00Z.
+        let now = ms("2026-12-31T16:30:00Z"); // 2027-01-01 00:30 +08
+        assert_eq!(
+            monthly_cycle_start_ms(1, now, plus8),
+            Some(ms("2026-12-31T16:00:00Z"))
+        );
+        // Just before local midnight the cycle is still December's.
+        let before = ms("2026-12-31T15:59:00Z");
+        assert_eq!(
+            monthly_cycle_start_ms(1, before, plus8),
+            Some(ms("2026-11-30T16:00:00Z"))
+        );
+        // UTC口径 (notify_timezone=UTC) starts at UTC midnight.
+        assert_eq!(
+            monthly_cycle_start_ms(1, now, 0),
+            Some(ms("2026-12-01T00:00:00Z"))
+        );
+        // reset_day=31 clamps to Feb 28 in a non-leap year, and the
+        // March cycle starts Mar 31 (not Mar 28).
+        let feb = ms("2027-02-28T12:00:00Z");
+        assert_eq!(
+            monthly_cycle_start_ms(31, feb, 0),
+            Some(ms("2027-02-28T00:00:00Z"))
+        );
+        let mar = ms("2027-03-30T12:00:00Z");
+        assert_eq!(
+            monthly_cycle_start_ms(31, mar, 0),
+            Some(ms("2027-02-28T00:00:00Z"))
+        );
+        // Leap year: reset_day=30 clamps to Feb 29.
+        let leap = ms("2028-02-29T12:00:00Z");
+        assert_eq!(
+            monthly_cycle_start_ms(30, leap, 0),
+            Some(ms("2028-02-29T00:00:00Z"))
+        );
+        // reset_day past 31 clamps; <= 0 disables.
+        assert_eq!(
+            monthly_cycle_start_ms(99, feb, 0),
+            monthly_cycle_start_ms(31, feb, 0)
+        );
+        assert_eq!(monthly_cycle_start_ms(0, feb, 0), None);
+        assert!(!monthly_reset_due(0, 0, feb, 0));
+        // Missed reset day (panel down on the 15th, back on the
+        // 20th): still due. Reset already stamped this cycle: not
+        // due again. Created inside the cycle: not due.
+        let on20th = ms("2027-03-20T00:00:00Z");
+        assert!(monthly_reset_due(15, ms("2027-02-15T00:00:00Z"), on20th, 0));
+        assert!(!monthly_reset_due(15, ms("2027-03-15T00:00:01Z"), on20th, 0));
+        assert!(!monthly_reset_due(15, ms("2027-03-18T00:00:00Z"), on20th, 0));
+        // Timezone parsing mirrors notify_timezone口径.
+        assert_eq!(parse_reset_tz_offset_secs(None), plus8);
+        assert_eq!(parse_reset_tz_offset_secs(Some("")), plus8);
+        assert_eq!(parse_reset_tz_offset_secs(Some("Asia/Shanghai")), plus8);
+        assert_eq!(parse_reset_tz_offset_secs(Some("UTC")), 0);
+        assert_eq!(parse_reset_tz_offset_secs(Some("UTC-5:30")), -(5 * 3600 + 1800));
+        assert_eq!(parse_reset_tz_offset_secs(Some("Mars/Olympus")), plus8);
     }
 }

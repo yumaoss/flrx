@@ -446,6 +446,12 @@ pub fn kernel_download_spec(
     mirror_prefix: &str,
     overrides_json: &str,
 ) -> Result<KernelDownload, String> {
+    if !crate::routes::config::kernel_version_valid(version) {
+        return Err(format!(
+            "内核版本号格式不合法: {}（版本会拼入下载 URL，只允许数字版本如 1.14.9）",
+            version.trim()
+        ));
+    }
     let ver = if version.trim().is_empty() || version.trim() == "latest" {
         None
     } else {
@@ -456,13 +462,23 @@ pub fn kernel_download_spec(
         // https mirrors always; plain http only for the panel's own
         // relay endpoint (the 面板中转 preset on an http panel), where
         // the panel signs the URL and the archive hash is still pinned.
-        if m.starts_with("https://")
-            || (m.starts_with("http://") && m.trim_end_matches('/').ends_with("/api/v1/open_api/gh"))
-        {
+        // Userinfo/query/fragment in the prefix would corrupt the
+        // spliced download URL (and the agent rejects userinfo), so
+        // a malformed mirror is ignored like a non-https one.
+        let shape_ok = (m.starts_with("https://")
+            || (m.starts_with("http://") && m.trim_end_matches('/').ends_with("/api/v1/open_api/gh")))
+            && url::Url::parse(m).is_ok_and(|u| {
+                u.host_str().is_some_and(|h| !h.is_empty())
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+            });
+        if shape_ok {
             m.trim_end_matches('/').to_string()
         } else {
             if !m.is_empty() {
-                tracing::warn!(mirror = %m, "ignoring non-https github_proxy_url");
+                tracing::warn!(mirror = %m, "ignoring invalid github_proxy_url");
             }
             String::new()
         }
@@ -603,7 +619,14 @@ pub fn geo_data_specs(config_json: &str) -> Result<Vec<GeoFile>, String> {
     }
     let entries: Vec<Value> = serde_json::from_str(trimmed)
         .map_err(|e| format!("配置 {GEODATA_FILES_KEY} 不是合法 JSON 数组: {e}"))?;
-    let mut out = Vec::new();
+    // Same cap as backup-import validation; dispatch must not rely
+    // on every writer of the config having enforced it.
+    if entries.len() > 64 {
+        return Err(format!(
+            "配置 {GEODATA_FILES_KEY} 条目过多（上限 64），拒绝下发 geodata"
+        ));
+    }
+    let mut out: Vec<GeoFile> = Vec::new();
     for entry in &entries {
         let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -639,9 +662,16 @@ pub fn geo_data_specs(config_json: &str) -> Result<Vec<GeoFile>, String> {
                 "geodata 文件 {name} 缺少合法 sha256，拒绝无校验下发；请在配置 {GEODATA_FILES_KEY} 中为其提供 64 位 sha256"
             ));
         }
+        // Duplicate names would let a later entry silently
+        // overwrite an earlier file on the agent.
+        if out.iter().any(|g: &GeoFile| g.name == name_t) {
+            return Err(format!(
+                "配置 {GEODATA_FILES_KEY} 中 geodata 文件名重复: {name_t}，拒绝下发"
+            ));
+        }
         out.push(GeoFile {
-            name: name.to_string(),
-            url: url.to_string(),
+            name: name_t.to_string(),
+            url: url.trim().to_string(),
             sha256: normalize_sha256(hash).unwrap_or_default(),
         });
     }
@@ -746,5 +776,50 @@ mod download_spec_tests {
         let specs = geo_data_specs(&with_hash).unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].sha256, HASH_A);
+    }
+
+    #[test]
+    fn geodata_duplicates_and_overflow_rejected() {
+        let dup = format!(
+            r#"[{{"name":"geoip.dat","url":"https://example.com/a","sha256":"{HASH_A}"}},{{"name":" geoip.dat ","url":"https://example.com/b","sha256":"{HASH_B}"}}]"#
+        );
+        assert!(geo_data_specs(&dup).is_err());
+        let many = format!(
+            "[{}]",
+            (0..65)
+                .map(|i| format!(
+                    r#"{{"name":"g{i}.dat","url":"https://example.com/g{i}","sha256":"{HASH_A}"}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(geo_data_specs(&many).is_err());
+        // Names/URLs are dispatched trimmed, as validated.
+        let padded = format!(
+            r#"[{{"name":" geoip.dat ","url":" https://example.com/geoip.dat ","sha256":"{HASH_A}"}}]"#
+        );
+        let specs = geo_data_specs(&padded).unwrap();
+        assert_eq!(specs[0].name, "geoip.dat");
+        assert_eq!(specs[0].url, "https://example.com/geoip.dat");
+    }
+
+    #[test]
+    fn malformed_mirror_ignored_not_spliced() {
+        let overrides = format!(
+            r#"{{"xray":{{"25.1.1":{{"64":"{HASH_A}","arm64-v8a":"{HASH_B}","32":"{HASH_C}","arm32-v7a":"{HASH_D}"}}}}}}"#
+        );
+        for bad in [
+            "https://user:pass@mirror.example.com",
+            "https://mirror.example.com/?x=1",
+            "https://mirror.example.com/#frag",
+            "http://mirror.example.com",
+        ] {
+            let spec = kernel_download_spec("xray", "25.1.1", bad, &overrides).unwrap();
+            assert!(
+                spec.url.starts_with("https://github.com/"),
+                "{bad} -> {}",
+                spec.url
+            );
+        }
     }
 }

@@ -2063,7 +2063,15 @@ fn filter_theme_config_values(config: &Value, values: &Value) -> Value {
     Value::Object(out)
 }
 
-pub async fn public_status_theme_config(State(state): State<AppState>) -> ApiResult {
+pub async fn public_status_theme_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> ApiResult {
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    if !state.check_rate_limit_ns("status_ip", &client_ip, 60, 60).await {
+        return err_code(429, "请求过于频繁");
+    }
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };

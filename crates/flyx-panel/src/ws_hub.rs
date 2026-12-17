@@ -336,7 +336,18 @@ impl WsHub {
         let payload = serde_json::to_string(&env)?;
 
         let (resp_tx, resp_rx) = oneshot::channel();
-        self.pending.lock().await.insert(req_id.clone(), (node_id, resp_tx));
+        {
+            // Bound pending state: a hung agent + repeated admin
+            // actions must not grow this map (and its waiters)
+            // without limit. Per-node cap keeps one bad node from
+            // starving commands to the rest.
+            let mut pending = self.pending.lock().await;
+            let per_node = pending.values().filter(|(nid, _)| *nid == node_id).count();
+            if pending.len() >= 1024 || per_node >= 128 {
+                bail!("节点待处理指令过多，请稍后再试");
+            }
+            pending.insert(req_id.clone(), (node_id, resp_tx));
+        }
         let mut guard = PendingCommandGuard {
             pending: self.pending.clone(),
             req_id: Some(req_id),
@@ -566,13 +577,20 @@ async fn handle_admin_ws(socket: WebSocket, state: crate::state::AppState, token
     let (tx, mut rx) = mpsc::channel::<Message>(128);
     let session_id = Uuid::new_v4().to_string();
 
-    state.ws.admins.write().await.insert(
-        session_id.clone(),
-        AdminSession {
-            id: session_id.clone(),
-            tx: tx.clone(),
-        },
-    );
+    {
+        let mut admins = state.ws.admins.write().await;
+        if admins.len() >= 256 {
+            // Bounded admin-session state; excess connections close.
+            return;
+        }
+        admins.insert(
+            session_id.clone(),
+            AdminSession {
+                id: session_id.clone(),
+                tx: tx.clone(),
+            },
+        );
+    }
 
     let write_task = tokio::spawn(async move {
         let mut ping_tick = interval(Duration::from_secs(30));

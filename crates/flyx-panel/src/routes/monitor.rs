@@ -1510,9 +1510,9 @@ pub async fn notify_test(State(state): State<AppState>, Json(req): Json<Value>) 
             return err_code(-2, "数据库错误");
         };
         let (t, from_db) = if req_token.is_empty() {
-            let db_tok = get_config_value(&conn, "notify_telegram_bot_token")
-                .or_else(|| get_config_value(&conn, "notify_telegram_token"))
-                .or_else(|| get_config_value(&conn, "notify_tg_bot_token"))
+            let db_tok = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_telegram_bot_token")
+                .or_else(|| crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_telegram_token"))
+                .or_else(|| crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_tg_bot_token"))
                 .unwrap_or_default();
             (db_tok, true)
         } else {
@@ -1541,7 +1541,7 @@ pub async fn notify_test(State(state): State<AppState>, Json(req): Json<Value>) 
         let wh = {
             let v = str_field(&req, &["webhookUrl", "url"]);
             if v.is_empty() {
-                get_config_value(&conn, "notify_webhook_url").unwrap_or_default()
+                crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_webhook_url").unwrap_or_default()
             } else {
                 v
             }

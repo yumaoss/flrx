@@ -13,9 +13,16 @@ pub struct Cli {
     #[arg(short = 'a', long = "addr", env = "FLYX_PANEL_ADDR")]
     pub addr: Option<String>,
 
-    /// Node secret token
+    /// Node secret token. Prefer --secret-file, FLYX_SECRET, or the
+    /// config file: a value on the command line is visible in
+    /// /proc/<pid>/cmdline and shell history.
     #[arg(short = 's', long = "secret", env = "FLYX_SECRET")]
     pub secret: Option<String>,
+
+    /// File containing the node secret (first line). Takes precedence
+    /// over --secret/FLYX_SECRET; keep it 0600.
+    #[arg(long = "secret-file", env = "FLYX_SECRET_FILE")]
+    pub secret_file: Option<PathBuf>,
 
     /// WebSocket scheme: ws or wss
     #[arg(long = "scheme", env = "FLYX_SCHEME")]
@@ -129,6 +136,53 @@ pub struct AgentConfig {
     pub allow_insecure_ws: bool,
     pub allow_private_targets: bool,
     pub download_hosts: Vec<String>,
+    /// Security-relevant flags exactly as found in the config file.
+    /// `save_if_writable` writes these back, never the CLI/env-merged
+    /// values: a one-off `--allow-insecure-ws` (or env var) on a
+    /// manual run must not silently become permanent policy.
+    persisted_allow_insecure_ws: bool,
+    persisted_allow_private_targets: bool,
+    persisted_download_hosts: String,
+}
+
+/// True when the secret was passed as a literal argv value
+/// (`-s X`, `--secret X`, `--secret=X`), as opposed to env/config.
+/// clap merges env into the same field, so argv is inspected
+/// directly. Only the flag names are looked at, never logged.
+fn secret_passed_via_argv() -> bool {
+    std::env::args_os().skip(1).any(|a| {
+        let a = a.to_string_lossy();
+        a == "-s" || a == "--secret" || a.starts_with("--secret=")
+    })
+}
+
+/// Read the node secret from `path` (first line, trimmed). Refuses
+/// world/group-readable files on unix: a secret file anyone can read
+/// is no better than argv.
+fn read_secret_file(path: &Path) -> anyhow::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| anyhow::anyhow!("读取 --secret-file {} 失败: {e}", path.display()))?;
+        if !meta.is_file() {
+            anyhow::bail!("--secret-file {} 不是普通文件", path.display());
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!(
+                "--secret-file {} 权限过宽（{:o}），请 chmod 600 后重试",
+                path.display(),
+                meta.permissions().mode() & 0o777
+            );
+        }
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("读取 --secret-file {} 失败: {e}", path.display()))?;
+    let secret = raw.lines().next().unwrap_or("").trim().to_string();
+    if secret.is_empty() {
+        anyhow::bail!("--secret-file {} 为空", path.display());
+    }
+    Ok(secret)
 }
 
 impl AgentConfig {
@@ -146,10 +200,21 @@ impl AgentConfig {
             .addr
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(file_cfg.addr);
-        let secret = cli
-            .secret
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(file_cfg.secret);
+        // Precedence: --secret-file > --secret/FLYX_SECRET > config
+        // file. argv is the least safe channel (world-readable via
+        // /proc, persisted in shell history), so warn loudly.
+        if secret_passed_via_argv() {
+            tracing::warn!(
+                "节点 secret 通过命令行参数传入，会暴露于 /proc/<pid>/cmdline 与 shell 历史；请改用 --secret-file、FLYX_SECRET 环境变量或配置文件"
+            );
+        }
+        let secret = match &cli.secret_file {
+            Some(path) => read_secret_file(path)?,
+            None => cli
+                .secret
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| file_cfg.secret.clone()),
+        };
 
         let (parsed_scheme, normalized_addr) = parse_panel_addr(&raw_addr);
         let scheme = cli
@@ -198,6 +263,9 @@ impl AgentConfig {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&file_cfg.download_hosts),
             ),
+            persisted_allow_insecure_ws: file_cfg.allow_insecure_ws,
+            persisted_allow_private_targets: file_cfg.allow_private_targets,
+            persisted_download_hosts: file_cfg.download_hosts.clone(),
         };
         let _ = DOWNLOAD_HOSTS.set(cfg.download_hosts.clone());
         if !cfg.download_hosts.is_empty() {
@@ -249,9 +317,13 @@ impl AgentConfig {
             secret: self.secret.clone(),
             scheme: self.scheme.clone(),
             data_dir: self.data_dir.to_string_lossy().to_string(),
-            allow_insecure_ws: self.allow_insecure_ws,
-            allow_private_targets: self.allow_private_targets,
-            download_hosts: self.download_hosts.join(","),
+            // Only file-origin policy is written back. CLI/env flags
+            // apply to this run only; persisting them would turn a
+            // one-off operator override into permanent policy (and
+            // there would be no way to turn it off from the CLI).
+            allow_insecure_ws: self.persisted_allow_insecure_ws,
+            allow_private_targets: self.persisted_allow_private_targets,
+            download_hosts: self.persisted_download_hosts.clone(),
             ..Default::default()
         };
         if let Some(parent) = self.config_path.parent() {
@@ -383,7 +455,7 @@ pub fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{parse_download_hosts, validate_node_secret, validate_ws_url, write_file_atomic, AgentConfig, Cli};
+    use super::{parse_download_hosts, read_secret_file, validate_node_secret, validate_ws_url, write_file_atomic, AgentConfig, Cli};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -419,6 +491,7 @@ mod tests {
             allow_insecure_ws: false,
             allow_private_targets: false,
             download_hosts: None,
+            secret_file: None,
         };
         assert!(AgentConfig::load(err_cli).is_err());
 
@@ -431,6 +504,7 @@ mod tests {
             allow_insecure_ws: false,
             allow_private_targets: false,
             download_hosts: None,
+            secret_file: None,
         };
         assert!(AgentConfig::load(loopback_cli).is_ok());
 
@@ -443,6 +517,7 @@ mod tests {
             allow_insecure_ws: true,
             allow_private_targets: false,
             download_hosts: None,
+            secret_file: None,
         };
         assert!(AgentConfig::load(allowed_cli).is_ok());
 
@@ -479,6 +554,7 @@ mod tests {
             allow_insecure_ws: false,
             allow_private_targets: false,
             download_hosts: None,
+            secret_file: None,
         };
         assert!(AgentConfig::load(cli).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -494,5 +570,77 @@ mod tests {
         assert!(validate_ws_url("ws://panel.example.com/system-info?type=1", false).is_err());
         assert!(validate_ws_url("ws://203.0.113.10:6365/system-info?type=1", true).is_ok());
         assert!(validate_ws_url("http://203.0.113.10:6365/", true).is_err());
+    }
+
+    fn test_cli(dir: &std::path::Path) -> Cli {
+        Cli {
+            addr: Some("127.0.0.1:6365".into()),
+            secret: Some("9f2ac41bd807e653a1c94f07d25b8e6a".into()),
+            scheme: Some("ws".into()),
+            config: dir.join("config.json"),
+            data_dir: Some(dir.to_path_buf()),
+            allow_insecure_ws: false,
+            allow_private_targets: false,
+            download_hosts: None,
+            secret_file: None,
+        }
+    }
+
+    #[test]
+    fn cli_security_flags_are_not_persisted() {
+        let dir = std::env::temp_dir().join(format!("flyx-agent-flag-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One-off CLI overrides apply to this run...
+        let mut cli = test_cli(&dir);
+        cli.allow_insecure_ws = true;
+        cli.allow_private_targets = true;
+        cli.download_hosts = Some("mirror.example.com".into());
+        let cfg = AgentConfig::load(cli).unwrap();
+        assert!(cfg.allow_insecure_ws && cfg.allow_private_targets);
+        assert_eq!(cfg.download_hosts, vec!["mirror.example.com".to_string()]);
+        // ...but save_if_writable must not bake them into the file.
+        cfg.save_if_writable();
+        let saved: super::FileConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        assert!(!saved.allow_insecure_ws);
+        assert!(!saved.allow_private_targets);
+        assert!(saved.download_hosts.is_empty());
+        // File-origin policy round-trips unchanged.
+        let mut cli = test_cli(&dir);
+        cli.secret = None;
+        cli.addr = None;
+        let cfg = AgentConfig::load(cli).unwrap();
+        cfg.save_if_writable();
+        let saved: super::FileConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        assert!(!saved.allow_insecure_ws && !saved.allow_private_targets);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_file_precedence_and_permissions() {
+        let dir = std::env::temp_dir().join(format!("flyx-agent-secret-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret_path = dir.join("secret.txt");
+        std::fs::write(&secret_path, "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6\n").unwrap();
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_secret_file(&secret_path).unwrap(),
+            "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+        );
+        // Group/world-readable secret files are refused.
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_secret_file(&secret_path).is_err());
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // --secret-file wins over --secret.
+        let mut cli = test_cli(&dir);
+        cli.secret_file = Some(secret_path);
+        let cfg = AgentConfig::load(cli).unwrap();
+        assert_eq!(cfg.secret, "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -233,6 +233,25 @@ pub struct InboundRow {
     pub outbound_ip_strategy: String,
 }
 
+/// Normalize protocol/security/transport type casing at load time.
+/// Validation lowercases before checking, so a stored "TLS"/"VLESS"
+/// (backup import, manual DB edit, older frontend) passed validation
+/// but renderers matching exact lowercase silently emitted plaintext.
+pub(crate) fn normalize_type_fields(protocol: &str, transport: &mut Value, security: &mut Value) -> String {
+    for v in [transport, security] {
+        if let Some(t) = v.get_mut("type").and_then(|t| t.as_str().map(|x| x.to_string())) {
+            v["type"] = json!(t.trim().to_ascii_lowercase());
+        }
+        if let Some(cm) = v
+            .get_mut("certMode")
+            .and_then(|t| t.as_str().map(|x| x.to_string()))
+        {
+            v["certMode"] = json!(cm.trim().to_ascii_lowercase());
+        }
+    }
+    protocol.trim().to_ascii_lowercase()
+}
+
 pub fn load_kernel_inbounds(conn: &Connection, kernel_id: i64) -> Vec<InboundRow> {
     let mut stmt = match conn.prepare(
         "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, mux_port, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, rate_up_mbps, rate_down_mbps, outbound_id, split_rules, default_block, outbound_ip_strategy
@@ -242,16 +261,21 @@ pub fn load_kernel_inbounds(conn: &Connection, kernel_id: i64) -> Vec<InboundRow
         Err(_) => return Vec::new(),
     };
     stmt.query_map(params![kernel_id], |r| {
+        let mut transport: Value =
+            serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_else(|_| json!({}));
+        let mut security: Value =
+            serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_else(|_| json!({}));
+        let protocol = normalize_type_fields(&r.get::<_, String>(4)?, &mut transport, &mut security);
         Ok(InboundRow {
             id: r.get(0)?,
             kernel_id: r.get(1)?,
             node_id: r.get(2)?,
             name: r.get(3)?,
-            protocol: r.get(4)?,
+            protocol,
             listen: r.get(5)?,
             port: r.get(6)?,
-            transport: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_else(|_| json!({})),
-            security: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_else(|_| json!({})),
+            transport,
+            security,
             settings: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_else(|_| json!({})),
             extra: normalize_extra(
                 &serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_else(|_| json!({})),
@@ -429,20 +453,83 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
             continue;
         }
         let cred = ClientCred { subscription_id: id, uuid, password };
+        // collect emits one node per line (direct + each relay entry,
+        // and once per matching group), all sharing the inbound id:
+        // entitlement is per inbound, so push the credential once.
+        let mut seen_inbounds: HashSet<i64> = HashSet::new();
         for node in collect_subscription_nodes(
             conn, &group_ids, source_all != 0, &inbound_ids, &source_ids, &options,
         ) {
-            map.entry(node.id).or_default().push(cred.clone());
+            if seen_inbounds.insert(node.id) {
+                map.entry(node.id).or_default().push(cred.clone());
+            }
         }
     }
     map
 }
 
-fn clients_for<'a>(
-    map: &'a HashMap<i64, Vec<ClientCred>>,
+/// Dedupe one inbound's client list for rendering.
+///
+/// Exact repeats of the same identity (admin/global/subscription)
+/// collapse to one entry. The same identity carrying a *different*
+/// credential keeps the first entry and warns: rendering both would
+/// duplicate the email/username the kernel keys stats and auth on.
+/// Different identities that share the protocol's auth key (same UUID
+/// on vless/vmess/tuic, same password on trojan/hysteria2/anytls/
+/// shadowsocks) are a real credential conflict: both stay rendered
+/// (never silently merged into one identity) and a warning names the
+/// labels so the conflict is diagnosable; the kernel attributes such
+/// traffic to whichever entry it matches first. Username-keyed
+/// protocols (socks/http/naive/mieru) authenticate by label, so a
+/// shared password there is not a conflict.
+fn dedupe_client_creds(ib: &InboundRow, creds: &[ClientCred]) -> Vec<ClientCred> {
+    let mut out: Vec<ClientCred> = Vec::with_capacity(creds.len());
+    for cred in creds {
+        if let Some(prev) = out
+            .iter()
+            .find(|c| c.subscription_id == cred.subscription_id)
+        {
+            if prev.uuid != cred.uuid || prev.password != cred.password {
+                tracing::warn!(
+                    inbound = ib.id,
+                    label = %cred.label(),
+                    "duplicate client identity with different credential; keeping first"
+                );
+            }
+            continue;
+        }
+        let auth_key = |c: &ClientCred| -> Option<String> {
+            let key = match ib.protocol.as_str() {
+                "vless" | "vmess" | "tuic" => c.uuid.as_str(),
+                "trojan" | "hysteria2" | "anytls" | "shadowsocks" => c.password.as_str(),
+                _ => return None,
+            };
+            (!key.is_empty()).then(|| key.to_string())
+        };
+        if let Some(key) = auth_key(cred) {
+            if let Some(prev) = out.iter().find(|c| auth_key(c).as_deref() == Some(key.as_str())) {
+                tracing::warn!(
+                    inbound = ib.id,
+                    protocol = %ib.protocol,
+                    first = %prev.label(),
+                    second = %cred.label(),
+                    "different client identities share the same protocol credential; \
+                     traffic attribution is ambiguous until one credential rotates"
+                );
+            }
+        }
+        out.push(cred.clone());
+    }
+    out
+}
+
+fn clients_for(
+    map: &HashMap<i64, Vec<ClientCred>>,
     ib: &InboundRow,
-) -> &'a [ClientCred] {
-    map.get(&ib.id).map(|v| v.as_slice()).unwrap_or(&[])
+) -> Vec<ClientCred> {
+    map.get(&ib.id)
+        .map(|v| dedupe_client_creds(ib, v))
+        .unwrap_or_default()
 }
 
 /// Whether traffic through this inbound can be attributed to a single
@@ -650,18 +737,21 @@ fn load_chain_targets(conn: &Connection) -> HashMap<i64, ChainTarget> {
         return map;
     };
     let Ok(rows) = stmt.query_map([], |r| {
+        let mut transport: Value =
+            serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_else(|_| json!({}));
+        let mut security: Value =
+            serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_else(|_| json!({}));
+        let protocol = normalize_type_fields(&r.get::<_, String>(3)?, &mut transport, &mut security);
         Ok(ChainTarget {
             id: r.get(0)?,
             node_id: r.get(1)?,
             name: r.get(2)?,
-            protocol: r.get(3)?,
+            protocol,
             listen: r.get(4)?,
             port: r.get(5)?,
             mux_port: r.get(6)?,
-            transport: serde_json::from_str(&r.get::<_, String>(7)?)
-                .unwrap_or_else(|_| json!({})),
-            security: serde_json::from_str(&r.get::<_, String>(8)?)
-                .unwrap_or_else(|_| json!({})),
+            transport,
+            security,
             settings: serde_json::from_str(&r.get::<_, String>(9)?)
                 .unwrap_or_else(|_| json!({})),
             extra: serde_json::from_str(&r.get::<_, String>(10)?)
@@ -914,8 +1004,14 @@ fn expand_matchers(kernel_type: &str, ib_id: i64, rule: &SplitRule) -> Result<Ma
 }
 
 /// Outbound references of a (potential intermediate) target, parsed
-/// leniently: malformed rules surface when that inbound's own kernel
-/// renders; here they only matter for cycle detection.
+/// with the same leniency `parse_split_rules` applies when that
+/// inbound itself renders (action case/whitespace-insensitive,
+/// missing action with an outboundId means proxy, outboundId may be
+/// a numeric string): anything the renderer would honor as a proxy
+/// hop must be visible to cycle detection, or a stored `"Proxy"` /
+/// `"outboundId": "2"` rule would evade it. Malformed matchers
+/// surface when that inbound's own kernel renders; here only the
+/// reference graph matters.
 fn chain_refs_of(t: &ChainTarget) -> Vec<i64> {
     let mut refs = Vec::new();
     if !t.default_block && t.outbound_id > 0 {
@@ -923,33 +1019,59 @@ fn chain_refs_of(t: &ChainTarget) -> Vec<i64> {
     }
     if let Some(rules) = t.split_rules.as_array() {
         for r in rules {
-            if r.get("action").and_then(|v| v.as_str()) == Some("proxy") {
-                if let Some(id) = r.get("outboundId").and_then(|v| v.as_i64()) {
-                    if id > 0 {
-                        refs.push(id);
-                    }
-                }
+            let outbound_id = match r.get("outboundId") {
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+                Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+                _ => 0,
+            };
+            let is_proxy = match r.get("action").and_then(|v| v.as_str()) {
+                Some(a) => a.trim().eq_ignore_ascii_case("proxy"),
+                None => outbound_id > 0,
+            };
+            if is_proxy && outbound_id > 0 {
+                refs.push(outbound_id);
             }
         }
     }
     refs
 }
 
+/// Chain depth cap (hops from the source inbound, inclusive) and the
+/// total edge-examination budget for one cycle check. The budget is
+/// a backstop on top of visited-state memoization: a diamond-shaped
+/// split graph is linear with memoization, and anything still
+/// exceeding the budget is an explicit render error, never a hang.
+const MAX_CHAIN_DEPTH: usize = 16;
+const MAX_CHAIN_EDGE_VISITS: usize = 4096;
+
 fn check_chain_cycle(ctx: &ChainCtx, src_id: i64, target: &ChainTarget) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Visit {
+        Visiting,
+        Done,
+    }
     fn dfs(
         ctx: &ChainCtx,
         src_id: i64,
         cur: &ChainTarget,
         path: &mut Vec<i64>,
+        state: &mut HashMap<i64, Visit>,
+        edge_visits: &mut usize,
     ) -> Result<()> {
-        if path.len() > 16 {
+        if path.len() > MAX_CHAIN_DEPTH {
             return Err(anyhow!(
                 "入站 {src_id} 链式代理链路过深（>{} 跳，疑似成环）: {}",
-                16,
+                MAX_CHAIN_DEPTH,
                 path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" -> ")
             ));
         }
         for next_id in chain_refs_of(cur) {
+            *edge_visits += 1;
+            if *edge_visits > MAX_CHAIN_EDGE_VISITS {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理引用图过大（边访问超过 {MAX_CHAIN_EDGE_VISITS} 上限），拒绝渲染以防环路检测爆炸；请减少分流 proxy 引用"
+                ));
+            }
             if next_id == src_id || path.contains(&next_id) {
                 let mut chain: Vec<String> =
                     path.iter().map(|i| i.to_string()).collect();
@@ -971,15 +1093,37 @@ fn check_chain_cycle(ctx: &ChainCtx, src_id: i64, target: &ChainTarget) -> Resul
                     cur.id
                 ));
             }
-            if next.is_local() {
+            // Memoize finished subgraphs: without this, a split graph
+            // where each hop references two next hops costs 2^depth
+            // path walks. A node already proven acyclic from another
+            // branch stays acyclic; only the depth heuristic is
+            // path-dependent, and it is checked on entry above.
+            if next.is_local() && state.get(&next_id) != Some(&Visit::Done) {
+                state.insert(next_id, Visit::Visiting);
                 path.push(next_id);
-                dfs(ctx, src_id, next, path)?;
+                let r = dfs(ctx, src_id, next, path, state, edge_visits);
                 path.pop();
+                r?;
+                state.insert(next_id, Visit::Done);
             }
         }
         Ok(())
     }
-    dfs(ctx, src_id, target, &mut vec![src_id, target.id])
+    if target.id == src_id {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理成环: {src_id} -> {}",
+            target.id
+        ));
+    }
+    let mut state = HashMap::from([(target.id, Visit::Visiting)]);
+    dfs(
+        ctx,
+        src_id,
+        target,
+        &mut vec![src_id, target.id],
+        &mut state,
+        &mut 0,
+    )
 }
 
 fn validate_chain_target<'a>(
@@ -1484,7 +1628,7 @@ fn xray_chain_outbound(
                 "users": [{ "user": cred.username, "pass": cred.password }],
             }]})
         }
-        _ => unreachable!("validate_chain_target gates xray target protocols"),
+        other => return Err(anyhow!("链式目标协议 {other} 不被 xray 支持")),
     };
     Ok(json!({
         "tag": format!("chain-{}", t.id),
@@ -1705,7 +1849,7 @@ fn singbox_chain_outbounds(
             obj.insert("username".into(), json!(cred.username));
             obj.insert("password".into(), json!(cred.password));
         }
-        _ => unreachable!("validate_chain_target gates singbox target protocols"),
+        other => return Err(anyhow!("链式目标协议 {other} 不被 sing-box 支持")),
     }
     if matches!(
         proto.as_str(),
@@ -1777,6 +1921,18 @@ fn collect_chain_outbounds(
         }
         for target_id in ids {
             if tags.contains_key(&target_id) {
+                // The outbound is already built (or blocked) for an
+                // earlier inbound, but cycle detection is per source:
+                // this inbound may close a loop through the shared
+                // target that the first source did not. Re-check;
+                // CHAIN_UNAVAILABLE stays the already-rendered block.
+                if let Some(t) = ctx.targets.get(&target_id) {
+                    match check_chain_cycle(ctx, ib.id, t) {
+                        Ok(()) => {}
+                        Err(e) if e.to_string().starts_with("CHAIN_UNAVAILABLE:") => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 continue;
             }
             // A deleted/disabled/SSRF-rejected target renders as a
@@ -2503,18 +2659,47 @@ fn build_allow_list(conn: &Connection, ib: &InboundRow) -> Result<Option<Vec<Str
         Ok(())
     };
     if ib.relay_whitelist {
+        // Queried live from the DB on every render (no cache), with
+        // the same口径 as subscription relay entries: only enabled
+        // forwards count, so disabling/deleting a forward or relay,
+        // or a node IP change, is reflected on the next render
+        // instead of whitelisting a stale relay node forever.
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT n.server_ip FROM node_inbound_relay r
-             JOIN forward f ON f.id = r.forward_id
+            "SELECT COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
+                    COALESCE(n.server_ip_v6, '')
+             FROM node_inbound_relay r
+             JOIN forward f ON f.id = r.forward_id AND f.status = 1
              JOIN forward_port fp ON fp.forward_id = f.id
              JOIN node n ON n.id = fp.node_id
              WHERE r.inbound_id = ?1",
         ) {
-            if let Ok(rows) = stmt.query_map(params![ib.id], |r| r.get::<_, String>(0)) {
-                for ip in rows.flatten() {
-                    let t = ip.trim();
-                    if !t.is_empty() {
-                        push_validated(t, &mut cidrs)?;
+            if let Ok(rows) = stmt.query_map(params![ib.id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (server_ip, server_ip_v4, server_ip_v6) in rows.flatten() {
+                    // server_ip may hold a hostname while the literal
+                    // addresses live in server_ip_v4/v6: whitelist
+                    // every candidate that parses as an IP/CIDR. A
+                    // relay node with no parseable address at all is
+                    // an explicit error, not a silently loopback-only
+                    // whitelist that breaks the relay unnoticed.
+                    let mut found = false;
+                    for cand in [&server_ip, &server_ip_v4, &server_ip_v6] {
+                        let t = cand.trim().trim_start_matches('[').trim_end_matches(']');
+                        if normalize_cidr(t).is_some() {
+                            push_validated(t, &mut cidrs)?;
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return Err(anyhow!(
+                            "入站 {} 中转节点没有可用的 IP 地址（server_ip/server_ip_v4/server_ip_v6 均非 IP），无法生成中转白名单；请在服务器设置中填写 IP，或用额外放行补充中转机出口 IP",
+                            ib.id
+                        ));
                     }
                 }
             }
@@ -3119,10 +3304,20 @@ fn render_singbox(
                     );
                     obj.insert("congestion_control".into(), json!("bbr"));
                 }
-                "anytls" | "trojan" | "naive" => {
+                "anytls" | "trojan" => {
                     obj.insert(
                         "users".into(),
                         json!(creds.iter().map(|c| json!({ "name": c.label(), "password": c.password })).collect::<Vec<_>>()),
+                    );
+                }
+                "naive" => {
+                    // sing-box naive inbound users key the login as
+                    // `username` (like socks/http), not `name` like
+                    // trojan/anytls; the client side already renders
+                    // `username` (subscription outbound + share URI).
+                    obj.insert(
+                        "users".into(),
+                        json!(creds.iter().map(|c| json!({ "username": c.label(), "password": c.password })).collect::<Vec<_>>()),
                     );
                 }
                 "vless" => {
@@ -3571,71 +3766,60 @@ fn render_mieru(
     clients: &HashMap<i64, Vec<ClientCred>>,
 ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
     reject_split_on_unsupported("mieru", inbounds)?;
-    let bindings: Vec<Value> = inbounds
-        .iter()
-        .map(|ib| {
-            let proto = ib
-                .transport
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tcp")
-                .to_ascii_uppercase();
-            json!({
-                "port": ib.port,
-                "protocol": proto,
-            })
-        })
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut users: Vec<Value> = Vec::new();
+    // mita's `users` list is global to the process: one shared
+    // process with several portBindings lets a credential entitled
+    // to inbound A authenticate on inbound B's port too. Run one
+    // mita process per inbound (like snell), each with only that
+    // inbound's port and entitled users, so entitlements stay
+    // isolated per port. Per-inbound MTU also stops conflicting
+    // across inbounds. Each process needs its own RPC socket path:
+    // mita's default /run/mita/mita.sock would collide.
+    let mut files = Vec::new();
+    let mut processes = Vec::new();
     for ib in inbounds {
-        for c in clients_for(clients, ib) {
-            if seen.insert(c.subscription_id) {
-                users.push(json!({ "name": c.label(), "password": c.password }));
-            }
+        let proto = ib
+            .transport
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tcp")
+            .to_ascii_uppercase();
+        let users: Vec<Value> = clients_for(clients, ib)
+            .iter()
+            .map(|c| json!({ "name": c.label(), "password": c.password }))
+            .collect();
+        let mut cfg = json!({
+            "portBindings": [{ "port": ib.port, "protocol": proto }],
+            "users": users,
+            "loggingLevel": "WARN",
+        });
+        if let Some(mtu) = ib
+            .settings
+            .get("mtu")
+            .and_then(|v| v.as_i64())
+            .filter(|v| *v > 0)
+        {
+            cfg["mtu"] = json!(mtu);
         }
-    }
-    // MTU is a mita server setting (and mirrored to clients); all
-    // inbounds on one kernel share one mita process, so conflicting
-    // values are an explicit error instead of first-wins.
-    let mut mtu: Option<i64> = None;
-    for ib in inbounds {
-        if let Some(v) = ib.settings.get("mtu").and_then(|v| v.as_i64()).filter(|v| *v > 0) {
-            match mtu {
-                None => mtu = Some(v),
-                Some(cur) if cur != v => {
-                    return Err(anyhow!(
-                        "同一 Mieru 内核的入站 MTU 不一致（{cur} vs {v}），mita 只有一个 MTU 设置，请统一"
-                    ))
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut cfg = json!({
-        "portBindings": bindings,
-        "users": users,
-        "loggingLevel": "WARN",
-    });
-    if let Some(mtu) = mtu {
-        cfg["mtu"] = json!(mtu);
-    }
-    let mut env = HashMap::new();
-    env.insert("MITA_CONFIG_JSON_FILE".into(), "config.json".into());
-    env.insert("MITA_LOG_NO_TIMESTAMP".into(), "1".into());
-    Ok((
-        vec![KernelFile {
-            name: "config.json".into(),
+        let fname = format!("mieru-{}.json", ib.id);
+        files.push(KernelFile {
+            name: fname.clone(),
             content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
-        }],
-        vec!["run".into()],
-        vec![ProcessSpec {
-            name: "mieru".into(),
+        });
+        let mut env = HashMap::new();
+        env.insert("MITA_CONFIG_JSON_FILE".into(), fname);
+        env.insert(
+            "MITA_UDS_PATH".into(),
+            format!("/run/mita/mita-{}.sock", ib.id),
+        );
+        env.insert("MITA_LOG_NO_TIMESTAMP".into(), "1".into());
+        processes.push(ProcessSpec {
+            name: format!("mieru-{}", ib.id),
             bin: String::new(),
             args: vec!["run".into()],
             env,
-        }],
-    ))
+        });
+    }
+    Ok((files, vec!["run".into()], processes))
 }
 
 pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
@@ -4032,6 +4216,17 @@ pub async fn sync_node_port_mux(state: &AppState, node_id: i64) -> Result<()> {
 mod tests {
     use super::*;
     use crate::kernel::{generate_ss2022_password, is_valid_ss2022_password};
+
+    #[test]
+    fn type_fields_normalized_lowercase() {
+        let mut tr = json!({ "type": " WS " });
+        let mut sec = json!({ "type": "TLS", "certMode": "ACME" });
+        let proto = normalize_type_fields(" VLESS ", &mut tr, &mut sec);
+        assert_eq!(proto, "vless");
+        assert_eq!(tr["type"], "ws");
+        assert_eq!(sec["type"], "tls");
+        assert_eq!(sec["certMode"], "acme");
+    }
 
     // Default test renders carry no stats API; metering tests call
     // the super:: fns with an explicit port.
@@ -4910,14 +5105,254 @@ mod tests {
         let (files, _, _) = render_mieru(&[&m1], &clients).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert_eq!(cfg["mtu"], 1400);
-        // Conflicting MTU across one kernel errors.
+        // Per-inbound processes: differing MTU across inbounds on one
+        // kernel is fine, each process carries its own.
         let mut m2 = sample_inbound(6, "mieru");
         m2.settings = json!({ "password": "p2", "mtu": 1280 });
         m2.transport = json!({ "type": "tcp" });
-        assert!(render_mieru(&[&m1, &m2], &clients).is_err());
+        let (files, _, processes) = render_mieru(&[&m1, &m2], &clients).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(processes.len(), 2);
+        let cfg2: Value = serde_json::from_str(&files[1].content).unwrap();
+        assert_eq!(cfg2["mtu"], 1280);
         // Invalid enum values error at validation.
         m1.settings["mieruMultiplexing"] = json!("MULTIPLEXING_TURBO");
         assert!(validate_inbound_combo("mieru", &m1).is_err());
+    }
+
+    #[test]
+    fn client_dedupe_exact_and_conflict_not_merged() {
+        let ib = sample_inbound(7, "vless");
+        let cred = |id: i64, uuid: &str, pw: &str| ClientCred {
+            subscription_id: id,
+            uuid: uuid.into(),
+            password: pw.into(),
+        };
+        let mut clients = HashMap::new();
+        clients.insert(7, vec![
+            cred(0, "admin-uuid", "admin-pw"),
+            cred(0, "admin-uuid", "admin-pw"), // exact repeat (relay lines)
+            cred(42, "shared-uuid", "pw-42"),
+            cred(42, "shared-uuid", "pw-42"), // exact repeat
+            cred(42, "other-uuid", "pw-x"),   // same identity, other cred
+            cred(43, "shared-uuid", "pw-43"), // different identity, same UUID
+        ]);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let rendered = cfg["inbounds"][0]["settings"]["clients"].as_array().unwrap();
+        // Exact repeats and the same-identity variant collapse; the
+        // cross-identity UUID conflict is kept, not silently merged.
+        let emails: Vec<&str> = rendered.iter().map(|c| c["email"].as_str().unwrap()).collect();
+        assert_eq!(emails, vec!["admin", "sub-42", "sub-43"]);
+        assert_eq!(rendered[1]["id"], "shared-uuid");
+
+        // Username-keyed protocols: shared password is not a conflict.
+        let ib = sample_inbound(8, "socks");
+        let mut clients = HashMap::new();
+        clients.insert(8, vec![cred(1, "u1", "same-pw"), cred(2, "u2", "same-pw")]);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(
+            cfg["inbounds"][0]["settings"]["accounts"].as_array().unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn singbox_naive_users_use_username_field() {
+        // sing-box naive inbound users are {username, password};
+        // trojan/anytls keep {name, password}.
+        for (proto, field) in [("naive", "username"), ("trojan", "name"), ("anytls", "name")] {
+            let mut ib = sample_inbound(9, proto);
+            ib.security = json!({ "type": "tls", "sni": "n.example.com" });
+            let mut clients = HashMap::new();
+            clients.insert(9, vec![ClientCred {
+                subscription_id: 42,
+                uuid: "u".into(),
+                password: "pw".into(),
+            }]);
+            let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+            let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+            let user = &cfg["inbounds"][0]["users"][0];
+            assert_eq!(user[field], "sub-42", "{proto}: {user}");
+            assert_eq!(user["password"], "pw");
+            let other = if field == "username" { "name" } else { "username" };
+            assert!(user.get(other).is_none(), "{proto}: {user}");
+        }
+    }
+
+    #[test]
+    fn chain_cycle_split_lenient_diamond_and_budget() {
+        // Stored split rules the renderer honors (action casing /
+        // whitespace, string outboundId, missing action) must also
+        // be visible to cycle detection.
+        for rules in [
+            json!([{ "domains": ["a.example.com"], "action": " Proxy ", "outboundId": "1" }]),
+            json!([{ "domains": ["a.example.com"], "outboundId": 1 }]),
+        ] {
+            let mut ib = sample_inbound(1, "vless");
+            ib.outbound_id = 2;
+            let mut t = sample_target(2, "vless", 1);
+            t.split_rules = rules;
+            let chain = ChainCtx::from_targets(vec![t], admin_cred());
+            let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+            assert!(e.contains("成环"), "{e}");
+        }
+
+        // Diamond split graph: 13 layers x 2, each referencing both
+        // nodes of the next layer. Memoized DFS is linear; naive
+        // path-walking is 2^12 walks per source.
+        let layers = 13i64;
+        let mut targets = Vec::new();
+        for l in 0..layers {
+            for k in 0..2i64 {
+                let id = 100 + l * 2 + k;
+                let mut t = sample_target(id, "vless", 1);
+                if l + 1 < layers {
+                    t.split_rules = json!([
+                        { "domains": ["a.example.com"], "action": "proxy", "outboundId": 100 + (l + 1) * 2 },
+                        { "domains": ["b.example.com"], "action": "proxy", "outboundId": 101 + (l + 1) * 2 },
+                    ]);
+                }
+                targets.push(t);
+            }
+        }
+        let mut ib = sample_inbound(1, "vless");
+        ib.split_rules = json!([
+            { "domains": ["a.example.com"], "action": "proxy", "outboundId": 100 },
+            { "domains": ["b.example.com"], "action": "proxy", "outboundId": 101 },
+        ]);
+        let chain = ChainCtx::from_targets(targets, admin_cred());
+        assert!(render_singbox(&[&ib], &HashMap::new(), &chain).is_ok());
+
+        // Edge-visit budget: 100 mids each referencing 100 leaves
+        // exceeds the cap and errors explicitly instead of hanging.
+        let proxy_rules = |ids: std::ops::Range<i64>| -> Value {
+            Value::Array(ids.map(|id| json!({
+                "domains": ["a.example.com"], "action": "proxy", "outboundId": id,
+            })).collect())
+        };
+        let mut targets = Vec::new();
+        let mut t2 = sample_target(2, "vless", 1);
+        t2.split_rules = proxy_rules(1000..1100);
+        targets.push(t2);
+        for mid in 1000..1100 {
+            let mut t = sample_target(mid, "vless", 1);
+            t.split_rules = proxy_rules(2000..2100);
+            targets.push(t);
+        }
+        for leaf in 2000..2100 {
+            targets.push(sample_target(leaf, "vless", 1));
+        }
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 2;
+        let chain = ChainCtx::from_targets(targets, admin_cred());
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("上限"), "{e}");
+
+        // Shared target: the second source inbound closes a loop
+        // through an outbound already built for the first source.
+        let ib_a = {
+            let mut ib = sample_inbound(1, "vless");
+            ib.outbound_id = 2;
+            ib
+        };
+        let ib_b = {
+            let mut ib = sample_inbound(3, "vless");
+            ib.outbound_id = 2;
+            ib
+        };
+        let mut t2 = sample_target(2, "vless", 1);
+        t2.outbound_id = 3;
+        let t3 = sample_target(3, "vless", 1);
+        let chain = ChainCtx::from_targets(vec![t2, t3], admin_cred());
+        let e = expect_err(render_xray(&[&ib_a, &ib_b], &HashMap::new(), &chain));
+        assert!(e.contains("成环"), "{e}");
+    }
+
+    #[test]
+    fn relay_whitelist_reads_live_db_state() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT,
+               server_ip_v4 TEXT, server_ip_v6 TEXT);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER,
+               port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY,
+               inbound_id INTEGER, forward_id INTEGER);
+             INSERT INTO node VALUES (2, 'relay.example.com', '203.0.113.9', '');
+             INSERT INTO forward VALUES (10, 1);
+             INSERT INTO forward_port VALUES (10, 2, 31000, 0);
+             INSERT INTO node_inbound_relay VALUES (1, 5, 10);",
+        )
+        .unwrap();
+        let mut ib = sample_inbound(5, "vless");
+        ib.relay_whitelist = true;
+        // Hostname in server_ip, literal in server_ip_v4.
+        let allow = build_allow_list(&conn, &ib).unwrap().unwrap();
+        assert!(allow.iter().any(|c| c == "203.0.113.9/32"), "{allow:?}");
+        assert!(allow.iter().any(|c| c == "127.0.0.1/32"), "{allow:?}");
+        // Node IP change is picked up on the next render (no cache).
+        conn.execute("UPDATE node SET server_ip_v4 = '198.51.100.4'", []).unwrap();
+        let allow = build_allow_list(&conn, &ib).unwrap().unwrap();
+        assert!(allow.iter().any(|c| c == "198.51.100.4/32"), "{allow:?}");
+        assert!(!allow.iter().any(|c| c == "203.0.113.9/32"), "{allow:?}");
+        // Disabled forward no longer whitelists its node, matching
+        // the subscription relay-entry口径.
+        conn.execute("UPDATE forward SET status = 0", []).unwrap();
+        let allow = build_allow_list(&conn, &ib).unwrap().unwrap();
+        assert!(!allow.iter().any(|c| c == "198.51.100.4/32"), "{allow:?}");
+        // Enabled relay node with no parseable IP: explicit error.
+        conn.execute_batch(
+            "UPDATE forward SET status = 1;
+             UPDATE node SET server_ip_v4 = '';",
+        )
+        .unwrap();
+        let e = expect_err(build_allow_list(&conn, &ib));
+        assert!(e.contains("没有可用的 IP"), "{e}");
+    }
+
+    #[test]
+    fn mieru_users_isolated_per_inbound() {
+        let mut m1 = sample_inbound(5, "mieru");
+        m1.transport = json!({ "type": "tcp" });
+        let mut m2 = sample_inbound(6, "mieru");
+        m2.transport = json!({ "type": "udp" });
+        let cred = |id: i64, pw: &str| ClientCred {
+            subscription_id: id,
+            uuid: String::new(),
+            password: pw.into(),
+        };
+        let clients = HashMap::from([
+            (5, vec![cred(1, "pw-1")]),
+            (6, vec![cred(2, "pw-2"), cred(0, "admin-pw")]),
+        ]);
+        let (files, _, processes) = render_mieru(&[&m1, &m2], &clients).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(processes.len(), 2);
+        let cfg1: Value = serde_json::from_str(&files[0].content).unwrap();
+        let cfg2: Value = serde_json::from_str(&files[1].content).unwrap();
+        // Each process binds only its own port with only its own users:
+        // sub-1 cannot authenticate on inbound 6's port and vice versa.
+        assert_eq!(cfg1["portBindings"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg1["portBindings"][0]["port"], m1.port);
+        assert_eq!(cfg1["users"], json!([{ "name": "sub-1", "password": "pw-1" }]));
+        assert_eq!(cfg2["portBindings"][0]["port"], m2.port);
+        assert_eq!(cfg2["portBindings"][0]["protocol"], "UDP");
+        assert_eq!(cfg2["users"].as_array().unwrap().len(), 2);
+        assert!(!files[1].content.contains("sub-1"));
+        // Distinct config files and RPC sockets per process.
+        assert_ne!(files[0].name, files[1].name);
+        assert_ne!(processes[0].name, processes[1].name);
+        assert_ne!(
+            processes[0].env.get("MITA_UDS_PATH"),
+            processes[1].env.get("MITA_UDS_PATH")
+        );
+        assert_eq!(
+            processes[0].env.get("MITA_CONFIG_JSON_FILE"),
+            Some(&files[0].name)
+        );
     }
 
     #[test]

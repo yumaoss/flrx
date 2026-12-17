@@ -734,7 +734,7 @@ export function SubRowItem({
   const onlineIpCount = sub.onlineIpCount ?? 0;
   const maxOnlineIps = sub.maxOnlineIps ?? 0;
   const showIpPill = maxOnlineIps > 0 || onlineIpCount > 0;
-  const overIpLimit = maxOnlineIps > 0 && onlineIpCount > maxOnlineIps;
+  const overIpLimit = false; // online IP tracking unsupported; never claim over-limit
 
   const expiryText = !sub.expireTime
     ? ""
@@ -842,7 +842,7 @@ export function SubRowItem({
                 }`}
               >
                 {maxOnlineIps > 0
-                  ? `${onlineIpCount}/${maxOnlineIps} IP`
+                  ? t("在线 IP 暂不支持")
                   : `${onlineIpCount} IP`}
               </span>
             )}

@@ -33,6 +33,43 @@ impl r2d2::CustomizeConnection<Connection, rusqlite::Error> for SqliteCustomizer
     }
 }
 
+
+/// Tighten data-directory / DB file permissions: the DB holds node
+/// secrets, subscription credentials and inbound private keys, so
+/// group/other must not read it even if the service umask or a
+/// restore left it 0644. Best-effort with a warning (a read-only
+/// mount must not prevent startup), except the files are re-checked
+/// on every start. WAL/SHM sidecars carry the same data.
+fn tighten_db_permissions(db_path: &Path, db_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut targets: Vec<(std::path::PathBuf, u32)> = Vec::new();
+        if db_dir != Path::new(".") && !db_dir.as_os_str().is_empty() {
+            targets.push((db_dir.to_path_buf(), 0o700));
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_owned();
+            p.push(suffix);
+            targets.push((std::path::PathBuf::from(p), 0o600));
+        }
+        for (path, want) in targets {
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(want)) {
+                    Ok(()) => tracing::warn!(path = %path.display(), mode = format!("{mode:o}"), "tightened data file permissions"),
+                    Err(e) => tracing::warn!(path = %path.display(), error = %e, "could not tighten data file permissions; chmod manually"),
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (db_path, db_dir);
+    }
+}
+
 pub fn init_pool(db_path: &Path, configured_jwt_secret: &str) -> Result<(DbPool, String)> {
     let db_dir = db_path
         .parent()
@@ -50,6 +87,7 @@ pub fn init_pool(db_path: &Path, configured_jwt_secret: &str) -> Result<(DbPool,
 
     let conn = pool.get()?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    tighten_db_permissions(db_path, &db_dir);
     migrate_schema(&conn)?;
     let jwt_secret = seed_defaults(&conn, configured_jwt_secret, AdminSeed::File { db_dir })?;
     Ok((pool, jwt_secret))
@@ -725,6 +763,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS login_lockout (
+    key_hash TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    locked_until_ms INTEGER NOT NULL DEFAULT 0,
+    last_failure_ms INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS ws_handshake_replay (
     node_id INTEGER NOT NULL,
     ts_ms INTEGER NOT NULL,
@@ -1074,6 +1119,11 @@ fn seed_defaults(conn: &Connection, configured_jwt_secret: &str, admin_seed: Adm
                 opts.mode(0o600);
             }
             if let Ok(mut f) = opts.open(&pwd_file) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
                 let _ = writeln!(f, "username: admin_user\npassword: {init_pwd}");
                 tracing::warn!(
                     path = %pwd_file.display(),

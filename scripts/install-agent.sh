@@ -101,22 +101,44 @@ download_release_bundle() {
   if [ -n "${FLYX_VERSION:-}" ] && [ "${FLYX_VERSION}" != "latest" ]; then
     base="${FLYX_RELEASE_BASE:-https://github.com/yumaoss/flrx/releases/download/${FLYX_VERSION}}"
   fi
+  case "$base" in
+    https://*) ;;
+    *) echo "拒绝非 HTTPS 发布包地址: $base（FLYX_RELEASE_BASE 必须为 https://）" >&2; return 1 ;;
+  esac
   tmp="$(mktemp -d)"
   echo "下载发布包: ${base}/${asset}"
-  curl -fL --retry 3 -o "$tmp/$asset" "${base}/${asset}" || { echo "下载失败: ${base}/${asset}" >&2; return 1; }
-  if curl -fsL -o "$tmp/checksums.txt" "${base}/checksums.txt"; then
-    (cd "$tmp" && grep " ${asset}$" checksums.txt | sha256sum -c -) || { echo "SHA-256 校验失败" >&2; return 1; }
-  else
-    echo "警告: 未能下载 checksums.txt，跳过校验" >&2
+  curl -fL --proto '=https' --retry 3 -o "$tmp/$asset" "${base}/${asset}" || { echo "下载失败: ${base}/${asset}" >&2; return 1; }
+  # checksums.txt is mandatory: installing an unverified bundle as
+  # root is never acceptable, including on mirror overrides.
+  curl -fsL --proto '=https' -o "$tmp/checksums.txt" "${base}/checksums.txt" || { echo "下载 checksums.txt 失败，拒绝安装未校验的发布包" >&2; return 1; }
+  expected="$(awk -v a="$asset" '$2 == a || $2 == "*"a {print $1; exit}' "$tmp/checksums.txt")"
+  if ! [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "checksums.txt 中缺少 ${asset} 的合法 SHA-256，拒绝安装" >&2; return 1
   fi
-  tar -xzf "$tmp/$asset" -C "$tmp"
+  actual="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
+  if [ "$(printf '%s' "$expected" | tr 'A-F' 'a-f')" != "$actual" ]; then
+    echo "SHA-256 校验失败（期望 $expected，实际 $actual），拒绝安装" >&2; return 1
+  fi
+  # Reject absolute paths, .. components, and link/device entries
+  # before extracting as root: a symlink entry followed by a file
+  # entry through it would write outside the temp dir.
+  if tar -tzf "$tmp/$asset" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    echo "发布包包含绝对路径或 .. 条目，拒绝解包" >&2; return 1
+  fi
+  if tar -tvzf "$tmp/$asset" | grep -Eq '^[lhcbps]'; then
+    echo "发布包包含链接/设备条目，拒绝解包" >&2; return 1
+  fi
+  tar --no-same-owner --no-same-permissions -xzf "$tmp/$asset" -C "$tmp"
   REPO_ROOT="$(find "$tmp" -maxdepth 2 -type d -name scripts | head -1 | xargs -r dirname)"
   [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/scripts" ] || { echo "发布包结构异常" >&2; return 1; }
   SCRIPT_DIR="$REPO_ROOT/scripts"
 }
 
 if [ ! -f "$REPO_ROOT/target/release/flyx-agent" ]; then
-  download_release_bundle || true
+  # No silent fallback to a previously installed binary: a failed
+  # download/checksum must stop the install, not quietly reinstall
+  # the old build while rewriting config as if upgraded.
+  download_release_bundle || exit 1
 fi
 if [ -f "$REPO_ROOT/target/release/flyx-agent" ]; then
   install -m 0755 "$REPO_ROOT/target/release/flyx-agent" /usr/local/bin/flyx-agent
@@ -140,9 +162,31 @@ chmod 600 /etc/sysctl.d/99-flyx-tune.conf
 chown -R flyx-agent:flyx-agent /etc/flyx-agent /var/lib/flyx-agent
 ALLOW_INSECURE_JSON=""
 if [ "$PANEL_SCHEME" = "ws" ]; then
-  echo "警告: 当前配置使用明文 ws://，生产环境建议使用 wss://" >&2
-  ALLOW_INSECURE_JSON=',
+  # Plaintext ws is auto-allowed only to a loopback panel. For a
+  # remote panel the operator must explicitly opt in with
+  # FLYX_ALLOW_INSECURE_WS=1; the script must not silently persist
+  # allow_insecure_ws=true just because ws was selected.
+  panel_host="${PANEL_ADDR%%:*}"
+  case "$PANEL_ADDR" in
+    \[::1\]:*) panel_host="::1" ;;
+  esac
+  case "$panel_host" in
+    127.*|localhost|::1)
+      echo "警告: 当前配置使用明文 ws://（本地面板），生产环境建议使用 wss://" >&2
+      ALLOW_INSECURE_JSON=',
   "allow_insecure_ws": true'
+      ;;
+    *)
+      if [ "${FLYX_ALLOW_INSECURE_WS:-}" = "1" ]; then
+        echo "警告: 已按 FLYX_ALLOW_INSECURE_WS=1 对远程面板启用明文 ws://，流量与握手可被窃听/中继" >&2
+        ALLOW_INSECURE_JSON=',
+  "allow_insecure_ws": true'
+      else
+        echo "拒绝: 远程面板 ${PANEL_ADDR} 使用明文 ws://。请改用 wss，或显式设置 FLYX_ALLOW_INSECURE_WS=1 后重试" >&2
+        exit 1
+      fi
+      ;;
+  esac
 fi
 (
   umask 077

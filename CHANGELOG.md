@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (feat/topology)
+
+- 拓扑监控（嵌入 linkscope 原版前端 + 后端适配）、通知事件补齐、节点升级、入口 DNS failover、订阅模板/图标库、Gist 备份、GitHub OAuth + Passkey 登录、状态页主题
+- 安全审查 Critical+High 修复：订阅计费接通（stats API）、内核出口 SSRF 守卫、吊销边界、agent caps 清理与下载 allowlist、备份导入真预览
+- Medium/Low 清扫：无入站 snell/mieru 停止而非崩溃循环、协议/security 大小写归一化、在线 IP 诚实标注、错误提示脱敏
+
 ## v4.0.1 (2026-12-16)
 
 - 备份 UI：导出可选密码加密，导入加密备份输密码解密，敏感项跳过清单弹窗确认后导入

@@ -1,12 +1,13 @@
 use crate::db::{get_config_value, record_audit, set_config_value};
 use crate::middleware::AuthUser;
 use crate::routes::helpers::{
-    err_code, err_msg, fetch_public_http_bytes, i64_field, ok, ok_empty, str_field, ApiResult,
+    err_code, err_msg, extract_client_ip, fetch_public_http_bytes, i64_field, ok, ok_empty,
+    str_field, ApiResult,
 };
 use crate::routes::node::is_valid_node_secret;
 use crate::state::AppState;
 use axum::{
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::IntoResponse,
     Extension, Json,
@@ -129,7 +130,8 @@ fn is_importable_config_key(key: &str) -> bool {
         k.as_str(),
         "global_sub_token" | "admin_client_uuid" | "admin_client_password"
             | "global_client_uuid" | "global_client_password" | "notify_webhook_url"
-            | "notify_telegram_bot_token" | "cloudflare_secret_key" | "github_oauth_secret"
+            | "notify_telegram_bot_token" | "notify_telegram_token" | "notify_tg_bot_token"
+            | "cloudflare_secret_key" | "turnstile_secret_key" | "github_oauth_secret"
     ) {
         return true;
     }
@@ -284,9 +286,71 @@ fn strip_disallowed_cert_paths(security: &str) -> (String, Vec<String>) {
     }
 }
 
-/// True when a forward target is an IP literal in private/loopback/
-/// link-local/metadata space. Hostnames cannot be judged statically and
-/// remain subject to agent-side checks.
+/// Hostnames that are private by definition (no DNS needed):
+/// localhost names, mDNS/internal suffixes, cloud metadata names,
+/// and non-canonical IPv4 encodings (single integer, hex, octal
+/// parts) that some resolvers still interpret as addresses.
+fn host_is_private_name(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h.ends_with(".intranet")
+        || h.ends_with(".lan")
+        || h.ends_with(".home")
+        || h.ends_with(".corp")
+        || h == "metadata.google"
+        || h == "metadata"
+        || h == "instance-data"
+    {
+        return true;
+    }
+    // Single-integer / hex IPv4 forms: 2130706433, 0x7f000001.
+    let numeric = h
+        .strip_prefix("0x")
+        .map(|hex| u32::from_str_radix(hex, 16).ok())
+        .unwrap_or_else(|| h.parse::<u32>().ok());
+    if let Some(n) = numeric {
+        return is_forbidden_ssrf_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::from(n)));
+    }
+    // Dotted forms with hex/octal parts: 0x7f.0.0.1, 0177.0.0.1.
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && (p.bytes().all(|b| b.is_ascii_digit())
+                    || p.strip_prefix("0x")
+                        .is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_hexdigit())))
+        })
+    {
+        let mut octets = [0u8; 4];
+        for (i, part) in parts.iter().enumerate() {
+            let v = if let Some(hex) = part.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16).unwrap_or(256)
+            } else if part.len() > 1 && part.starts_with('0') {
+                u32::from_str_radix(part, 8).unwrap_or(256)
+            } else {
+                part.parse::<u32>().unwrap_or(256)
+            };
+            if v > 255 {
+                return false;
+            }
+            octets[i] = v as u8;
+        }
+        return is_forbidden_ssrf_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)));
+    }
+    false
+}
+
+/// True when a forward target is in private/loopback/link-local/
+/// metadata space: IP literals, private-by-definition hostnames and
+/// non-canonical IP encodings. Ordinary public hostnames cannot be
+/// judged statically (DNS can rebind) and remain subject to
+/// agent-side checks at apply/dial time.
 fn target_is_private(addr: &str) -> bool {
     let Ok(targets) = parse_multi_target(addr) else {
         return false;
@@ -294,7 +358,39 @@ fn target_is_private(addr: &str) -> bool {
     targets.iter().any(|(host, _port)| {
         host.parse::<std::net::IpAddr>()
             .map(is_forbidden_ssrf_ip)
-            .unwrap_or(false)
+            .unwrap_or_else(|_| host_is_private_name(host))
+    })
+}
+
+/// Kernel version strings end up interpolated into download URLs by
+/// the agent; only a strict version charset may be stored/dispatched
+/// (no path traversal, query or fragment injection via a backup or
+/// settings value). "latest"/empty stay allowed (auto-resolve).
+pub(crate) fn kernel_version_valid(version: &str) -> bool {
+    let v = version.trim();
+    if v.is_empty() || v == "latest" {
+        return true;
+    }
+    let v = v.strip_prefix('v').unwrap_or(v);
+    if v.len() > 64 || v.contains("..") {
+        return false;
+    }
+    let (core, suffix) = match v.split_once(['-', '+']) {
+        Some((c, s)) => (c, Some(s)),
+        None => (v, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(2..=4).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    suffix.is_none_or(|s| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     })
 }
 
@@ -345,12 +441,40 @@ fn prepare_config_value(
     if let Some(kept) = mask_keep_existing(key, val, get_config_value(conn, key)) {
         return Ok(kept);
     }
-    if key != "github_oauth_secret" {
+    if key != "github_oauth_secret" && !crate::master_key::is_encrypted_config_key(key) {
         return Ok(val.to_string());
     }
     let trimmed = val.trim();
-    if trimmed.is_empty() || trimmed == SECRET_MASK {
+    if trimmed == SECRET_MASK {
         return Ok(get_config_value(conn, key).unwrap_or_default());
+    }
+    if trimmed.is_empty() {
+        // GitHub secret: empty form field keeps the stored secret.
+        // Other encrypted keys: empty clears (webhook/token removal
+        // must stay possible from settings).
+        if key == "github_oauth_secret" {
+            return Ok(get_config_value(conn, key).unwrap_or_default());
+        }
+        return Ok(String::new());
+    }
+    if key != "github_oauth_secret" {
+        if crate::master_key::MasterKey::is_encrypted(trimmed) {
+            // Pasted ciphertext (old backup): keep only if this
+            // panel's master key decrypts it, re-encrypted current.
+            return match state.master_key.decrypt_config_value(&state.jwt_secret, key, trimmed) {
+                Ok(Some(plain)) if crate::master_key::MasterKey::is_encrypted(trimmed) => state
+                    .master_key
+                    .encrypt_config_value(key, &plain)
+                    .map_err(|_| "配置 secret 加密失败".to_string()),
+                _ => Err(format!(
+                    "该 {key} 密文无法用当前主密钥解密（恢复备份时未迁移 master.key/FLYX_MASTER_KEY？）；请填写明文重新保存"
+                )),
+            };
+        }
+        return state
+            .master_key
+            .encrypt_config_value(key, trimmed)
+            .map_err(|_| "配置 secret 加密失败".to_string());
     }
     if crate::master_key::MasterKey::is_encrypted(trimmed) {
         // A pasted ciphertext is only kept when this panel's master
@@ -458,7 +582,16 @@ pub async fn config_get(
     ok(json!({ "name": name, "value": val }))
 }
 
-pub async fn public_config_get(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn public_config_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    if !state.check_rate_limit_ns("public_config_ip", &client_ip, 60, 60).await {
+        return err_code(429, "请求过于频繁，请稍后再试");
+    }
     let name = str_field(&req, &["name"]);
     if !PUBLIC_CONFIG_KEYS.contains(&name.as_str()) {
         return ok(json!({ "name": name, "value": "" }));
@@ -587,7 +720,11 @@ fn spawn_kernel_sync(state: &AppState) {
     });
 }
 
-pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn config_update(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
     let Some(obj) = req.as_object() else {
         return err_msg("请求参数错误");
     };
@@ -621,11 +758,25 @@ pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>
         spawn_kernel_sync(&state);
     }
     state.invalidate_public_status_cache().await;
+    // Audit key names only, never values (secrets included).
+    let keys: Vec<String> = obj
+        .keys()
+        .map(|k| {
+            let k = k.trim();
+            if is_sensitive_config_key(k) || is_dangerous_config_key(k) {
+                format!("{k}*")
+            } else {
+                k.to_string()
+            }
+        })
+        .collect();
+    audit_backup(&state, &auth, "config.update", &format!("keys={}", keys.join(",")));
     ok_empty()
 }
 
 pub async fn config_update_single(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Json(req): Json<Value>,
 ) -> ApiResult {
     let name = str_field(&req, &["name"]);
@@ -660,6 +811,12 @@ pub async fn config_update_single(
         spawn_kernel_sync(&state);
     }
     state.invalidate_public_status_cache().await;
+    let marked = if is_sensitive_config_key(&name) || is_dangerous_config_key(&name) {
+        format!("{name}*")
+    } else {
+        name.clone()
+    };
+    audit_backup(&state, &auth, "config.update", &format!("keys={marked}"));
     ok_empty()
 }
 
@@ -1017,9 +1174,14 @@ pub async fn system_check_updates(
 const GITHUB_PROXY_MAX_BYTES: usize = 256 * 1024 * 1024;
 const GITHUB_PROXY_TOKEN_TTL_SECS: i64 = 3600;
 
-fn github_proxy_signature(secret: &str, exp: i64) -> String {
+/// Signature bound to the exact normalized upstream URL: a token
+/// issued for one kernel archive cannot be replayed against another
+/// GitHub path (previously any signed token proxied any allow-listed
+/// URL for its whole TTL).
+fn github_proxy_signature(secret: &str, exp: i64, upstream: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(format!("flyx-gh-proxy-v1:{exp}:{secret}").as_bytes());
+    let digest =
+        Sha256::digest(format!("flyx-gh-proxy-v2:{exp}:{upstream}:{secret}").as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1030,16 +1192,18 @@ pub(crate) fn sign_github_proxy_url(url: &str, secret: &str, now_secs: i64) -> S
     let Some(idx) = url.find("/api/v1/open_api/gh/") else {
         return url.to_string();
     };
+    let tail = &url[idx + "/api/v1/open_api/gh/".len()..];
+    let upstream = github_proxy_upstream_url(tail, None).unwrap_or_else(|| tail.to_string());
     let exp = now_secs + GITHUB_PROXY_TOKEN_TTL_SECS;
-    let sig = github_proxy_signature(secret, exp);
+    let sig = github_proxy_signature(secret, exp, &upstream);
     format!(
         "{}/api/v1/open_api/gh/t/{exp}.{sig}/{}",
         &url[..idx],
-        &url[idx + "/api/v1/open_api/gh/".len()..]
+        tail
     )
 }
 
-fn github_proxy_token_valid(secret: &str, token: &str, now_secs: i64) -> bool {
+fn github_proxy_token_valid(secret: &str, token: &str, now_secs: i64, upstream: &str) -> bool {
     let Some((exp_raw, sig)) = token.split_once('.') else {
         return false;
     };
@@ -1049,7 +1213,7 @@ fn github_proxy_token_valid(secret: &str, token: &str, now_secs: i64) -> bool {
     if exp < now_secs || exp > now_secs + GITHUB_PROXY_TOKEN_TTL_SECS + 300 {
         return false;
     }
-    let expected = github_proxy_signature(secret, exp);
+    let expected = github_proxy_signature(secret, exp, upstream);
     // Constant-time compare over equal-length hex strings.
     sig.len() == expected.len()
         && sig
@@ -1126,7 +1290,14 @@ pub async fn github_proxy(
     Path(tail): Path<String>,
     uri: Uri,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
 ) -> impl IntoResponse {
+    // Bandwidth-amplification guard: even signed/admin callers are
+    // capped per client IP (kernel downloads are a handful per node).
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    if !state.check_rate_limit_ns("gh_proxy_ip", &client_ip, 60, 60).await {
+        return (StatusCode::TOO_MANY_REQUESTS, "请求过于频繁，请稍后再试").into_response();
+    }
     let enabled = state
         .db
         .get()
@@ -1137,26 +1308,24 @@ pub async fn github_proxy(
         return (StatusCode::FORBIDDEN, "GitHub 加速未开启").into_response();
     }
     // Optional signed-token segment issued to agents by the panel.
-    let (tail, signed_ok) = match tail.strip_prefix("t/") {
+    // The signature covers the normalized upstream URL (path+query),
+    // so it is verified only after normalization.
+    let (tail, token) = match tail.strip_prefix("t/") {
         Some(rest) => match rest.split_once('/') {
-            Some((token, upstream)) => (
-                upstream.to_string(),
-                github_proxy_token_valid(
-                    &state.jwt_secret,
-                    token,
-                    Utc::now().timestamp(),
-                ),
-            ),
-            None => (tail.clone(), false),
+            Some((token, upstream)) => (upstream.to_string(), Some(token.to_string())),
+            None => (tail.clone(), None),
         },
-        None => (tail.clone(), false),
+        None => (tail.clone(), None),
     };
-    if !signed_ok && !github_proxy_admin_authorized(&state, &headers) {
-        return (StatusCode::UNAUTHORIZED, "需要管理员登录或有效的面板签名").into_response();
-    }
     let Some(upstream) = github_proxy_upstream_url(&tail, uri.query()) else {
         return (StatusCode::BAD_REQUEST, "仅代理 GitHub 域名").into_response();
     };
+    let signed_ok = token.as_deref().is_some_and(|t| {
+        github_proxy_token_valid(&state.jwt_secret, t, Utc::now().timestamp(), &upstream)
+    });
+    if !signed_ok && !github_proxy_admin_authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "需要管理员登录或有效的面板签名").into_response();
+    }
     match fetch_public_http_bytes(&upstream, Some("flyx-panel"), GITHUB_PROXY_MAX_BYTES).await {
         Ok((body, upstream_headers)) => {
             let mut resp_headers = HeaderMap::new();
@@ -1168,7 +1337,10 @@ pub async fn github_proxy(
             }
             (StatusCode::OK, resp_headers, body).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, format!("GitHub 代理下载失败: {e}")).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "github proxy download failed");
+            (StatusCode::BAD_GATEWAY, "GitHub 代理下载失败").into_response()
+        }
     }
 }
 
@@ -1408,6 +1580,13 @@ async fn backup_export_inner(
                         state
                             .master_key
                             .decrypt(&state.jwt_secret, "github-oauth", b"github_oauth_secret", &v)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(v)
+                    } else if include_secrets && crate::master_key::is_encrypted_config_key(&k) {
+                        state
+                            .master_key
+                            .decrypt_config_value(&state.jwt_secret, &k, &v)
                             .ok()
                             .flatten()
                             .unwrap_or(v)
@@ -2577,6 +2756,16 @@ pub async fn backup_import(
                         continue;
                     }
                     let version = nk.get("version").and_then(|v| v.as_str()).unwrap_or("latest");
+                    if !kernel_version_valid(version)
+                        || !matches!(kernel_type, "xray" | "singbox" | "snell" | "mieru")
+                    {
+                        skipped_sensitive.push(skipped_entry(
+                            "node_kernel",
+                            &format!("{kernel_type} {version}"),
+                            "内核类型或版本格式不合法，未导入（版本会拼入下载 URL）",
+                        ));
+                        continue;
+                    }
                     let enabled = nk.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
                     let created_time = nk.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
 
@@ -3460,6 +3649,28 @@ mod tests {
         assert!(target_is_private("[::1]:443"));
         assert!(!target_is_private("1.1.1.1:443"));
         assert!(!target_is_private("example.com:443"));
+        // Private-by-definition names and non-canonical IP encodings.
+        assert!(target_is_private("localhost:8080"));
+        assert!(target_is_private("db.internal:5432"));
+        assert!(target_is_private("metadata.google.internal:80"));
+        assert!(target_is_private("printer.local:9100"));
+        assert!(target_is_private("2130706433:8080"));
+        assert!(target_is_private("0x7f000001:8080"));
+        assert!(target_is_private("0177.0.0.1:8080"));
+        assert!(!target_is_private("8.8.8.8:53"));
+        assert!(!target_is_private("134744072:53")); // 8.8.8.8 as integer
+        // Kernel version charset.
+        assert!(kernel_version_valid("26.11.9"));
+        assert!(kernel_version_valid("v1.14.9"));
+        assert!(kernel_version_valid("5.0.1"));
+        assert!(kernel_version_valid("latest"));
+        assert!(kernel_version_valid("1.2.3-beta.1"));
+        assert!(!kernel_version_valid("../../etc/passwd"));
+        assert!(!kernel_version_valid("1.2.3/../../x"));
+        assert!(!kernel_version_valid("1.2.3?x=1"));
+        assert!(!kernel_version_valid("1.2.3#frag"));
+        assert!(!kernel_version_valid("1.2.3%2f..%2f"));
+        assert!(!kernel_version_valid("abc"));
     }
 
     #[test]
@@ -3498,9 +3709,23 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split('/').next())
             .unwrap();
-        assert!(github_proxy_token_valid("secret", token, 1_500));
-        assert!(!github_proxy_token_valid("secret", token, 1_000 + 3601));
-        assert!(!github_proxy_token_valid("other", token, 1_500));
+        let upstream = "https://github.com/a/b/x.zip";
+        assert!(github_proxy_token_valid("secret", token, 1_500, upstream));
+        assert!(!github_proxy_token_valid("secret", token, 1_000 + 3601, upstream));
+        assert!(!github_proxy_token_valid("other", token, 1_500, upstream));
+        // Bound to the URL: replay against another path/query fails.
+        assert!(!github_proxy_token_valid(
+            "secret",
+            token,
+            1_500,
+            "https://github.com/a/b/other.zip"
+        ));
+        assert!(!github_proxy_token_valid(
+            "secret",
+            token,
+            1_500,
+            "https://github.com/a/b/x.zip?x=1"
+        ));
         // Public mirrors are not panel-signed.
         assert_eq!(
             sign_github_proxy_url("https://mirror.example/https://github.com/a", "secret", 1),

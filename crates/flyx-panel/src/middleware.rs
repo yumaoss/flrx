@@ -95,12 +95,24 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .unwrap_or("");
-        let forwarded_host = headers
-            .get("x-forwarded-host")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
+        // Forwarded host/proto are only honoured from a trusted
+        // proxy peer; a direct client must not be able to make its
+        // Origin appear same-site by spoofing them.
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0);
+        let trusted_peer = crate::routes::helpers::peer_is_trusted_proxy(peer);
+        let forwarded_host = if trusted_peer {
+            headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
 
         let origin_host = origin
             .strip_prefix("https://")
@@ -110,12 +122,16 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
         if expected.is_empty() || !origin_host.eq_ignore_ascii_case(expected) {
             return true;
         }
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty());
+        let proto = if trusted_peer {
+            headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
         if let Some(proto) = proto {
             let origin_scheme = if origin.starts_with("https://") {
                 "https"

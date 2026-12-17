@@ -28,6 +28,19 @@ export const isUnauthorizedError = (error: unknown): boolean => {
   return axios.isAxiosError(error) && error.response?.status === 401;
 };
 
+/** Strip URLs / tokens / uuids that axios or backend errors may embed
+ * (e.g. a subscription URL in a request-failed message) before the
+ * text reaches a toast or screenshot. */
+export const sanitizeErrorMessage = (raw: string): string =>
+  raw
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[url]")
+    .replace(/\b(token|password|secret|uuid|key)=[^&\s"']+/gi, "$1=[redacted]")
+    .replace(
+      /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+      "[uuid]",
+    )
+    .slice(0, 300);
+
 export const extractApiErrorMessage = (
   error: unknown,
   fallback = "网络请求失败",
@@ -38,11 +51,11 @@ export const extractApiErrorMessage = (
     }
     const payload = error.response?.data as ErrorPayload | undefined;
 
-    return payload?.msg || payload?.message || error.message || fallback;
+    return sanitizeErrorMessage(payload?.msg || payload?.message || error.message || fallback);
   }
 
   if (error instanceof Error && error.message) {
-    return error.message;
+    return sanitizeErrorMessage(error.message);
   }
 
   return fallback;

@@ -466,6 +466,89 @@ fn extract_agent_binary_file(bundle_path: &Path, dest_dir: &Path) -> Result<Temp
     bail!("发布包中未找到 flyx-agent 二进制")
 }
 
+/// Sidecar next to a `.bak`: `<bak>.sha256` in `sha256sum -c`
+/// format plus the version that was running when the backup was
+/// taken. Rollback (and the watchdog) verify the hash before the
+/// backup is installed, so a corrupted/tampered `.bak` is refused
+/// instead of executed. Backups written by older agents have no
+/// sidecar and fall back to ELF + smoke-test checks only.
+fn bak_sidecar_path(bak: &Path) -> PathBuf {
+    let mut p = bak.as_os_str().to_owned();
+    p.push(".sha256");
+    PathBuf::from(p)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开文件失败: {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("读取文件失败: {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_digest(hasher))
+}
+
+/// Record hash+version for a freshly written backup. Best effort:
+/// failure to write the sidecar must not fail the upgrade, but it
+/// is logged because rollback then has no hash to verify.
+fn write_bak_sidecar(bak: &Path) {
+    let version = crate::config::AGENT_VERSION;
+    match sha256_file(bak) {
+        Ok(hash) => {
+            let name = bak
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let content = format!("{hash}  {name}\n# flyx-agent version {version}\n");
+            if let Err(e) = crate::config::write_file_atomic(&bak_sidecar_path(bak), content.as_bytes()) {
+                warn!(%e, bak = %bak.display(), "failed to write backup hash sidecar; rollback will rely on ELF/smoke checks");
+            }
+        }
+        Err(e) => warn!(%e, bak = %bak.display(), "failed to hash backup binary for sidecar"),
+    }
+}
+
+/// Verify a backup against its sidecar when one exists. Returns the
+/// recorded version (if any) for reporting/smoke-test matching.
+fn verify_bak_sidecar(bak: &Path) -> Result<Option<String>> {
+    let sidecar = bak_sidecar_path(bak);
+    let Ok(content) = std::fs::read_to_string(&sidecar) else {
+        warn!(bak = %bak.display(), "backup has no hash sidecar (written by an older agent); relying on ELF/smoke checks");
+        return Ok(None);
+    };
+    let mut expected_hash: Option<String> = None;
+    let mut version: Option<String> = None;
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("# flyx-agent version ") {
+            version = Some(v.trim().to_string());
+        } else if expected_hash.is_none() {
+            if let Some(hash) = line.split_whitespace().next() {
+                if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    expected_hash = Some(hash.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let Some(expected) = expected_hash else {
+        bail!("备份哈希侧车 {} 格式无效，拒绝回退", sidecar.display());
+    };
+    let actual = sha256_file(bak)?;
+    if actual != expected {
+        bail!(
+            "备份二进制哈希不符（期望 {expected}，实际 {actual}），.bak 可能已损坏或被篡改，拒绝回退"
+        );
+    }
+    Ok(version)
+}
+
 fn bak_path(exe: &Path) -> PathBuf {
     let mut name = exe
         .file_name()
@@ -672,6 +755,13 @@ const WATCHDOG_SCRIPT: &str = r#"
 mode="$1"; unit="$2"; target="$3"; bak="$4"; pid="$5"; shift 5
 restore_file() {
   [ -f "$bak" ] || return 1
+  # Verify the hash sidecar recorded at backup time when present;
+  # a corrupted/tampered .bak must not be restored and executed.
+  if [ -f "$bak.sha256" ]; then
+    expected=$(awk 'NR==1 {print $1}' "$bak.sha256")
+    actual=$(sha256sum "$bak" 2>/dev/null | awk '{print $1}')
+    [ -n "$expected" ] && [ "$expected" = "$actual" ] || return 1
+  fi
   tmp="$target.rollback.$$"
   cp "$bak" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$target"
 }
@@ -993,6 +1083,7 @@ fn install_binary_file(
             MAX_BACKUP_BYTES,
         )
         .with_context(|| format!("备份当前二进制失败: {}", bak.display()))?;
+        write_bak_sidecar(&bak_written);
         write_executable_atomic_from(&exe_dir, &exe_name, binary_path, max_candidate_bytes)?;
         Ok(bak_written)
     })();
@@ -1021,6 +1112,7 @@ fn install_binary_file(
                 &exe,
                 MAX_BACKUP_BYTES,
             ) {
+                write_bak_sidecar(&written);
                 staged_bak = written;
             }
             let staged =
@@ -1062,6 +1154,9 @@ pub async fn rollback_agent() -> Result<UpgradeOutcome> {
     };
     validate_elf_file_for_host(&backup_path)
         .map_err(|e| anyhow!("备份二进制校验失败，拒绝回退：{e}"))?;
+    // Hash-verify against the sidecar recorded at backup time; the
+    // recorded version is then also smoke-test matched below.
+    let recorded_version = verify_bak_sidecar(&backup_path)?;
     // Copy the backup aside first (streamed): the install path
     // overwrites `.bak` with the current binary, which must not
     // destroy the rollback source before it is installed.
@@ -1074,8 +1169,15 @@ pub async fn rollback_agent() -> Result<UpgradeOutcome> {
     .context("暂存备份二进制失败")?;
     // Reuse install path: it backs up the current binary first, so
     // rollback is itself reversible, and smoke-tests the backup.
-    let mut outcome =
-        install_binary_file(candidate.path(), "rollback", None, MAX_BACKUP_BYTES)?;
+    let mut outcome = install_binary_file(
+        candidate.path(),
+        "rollback",
+        recorded_version.as_deref(),
+        MAX_BACKUP_BYTES,
+    )?;
+    if let Some(v) = &recorded_version {
+        outcome.version = v.clone();
+    }
     outcome.message = if outcome.staged {
         "已回退到备份版本（暂存运行，服务重启后回到当前版本，请手动安装暂存文件以持久化），agent 正在重启".into()
     } else {
@@ -1265,6 +1367,27 @@ mod tests {
         // Cap is enforced on the streamed copy.
         assert!(write_executable_atomic_from(&dir, "flyx-agent", &src, 4).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bak_sidecar_hash_verification() {
+        let dir = temp_test_dir();
+        let bak = dir.join("flyx-agent.bak");
+        std::fs::write(&bak, b"old-binary-bytes").unwrap();
+        // No sidecar (older agent): allowed, no recorded version.
+        assert_eq!(verify_bak_sidecar(&bak).unwrap(), None);
+        write_bak_sidecar(&bak);
+        assert_eq!(
+            verify_bak_sidecar(&bak).unwrap().as_deref(),
+            Some(crate::config::AGENT_VERSION)
+        );
+        // Tampered backup is refused.
+        std::fs::write(&bak, b"evil-binary-bytes").unwrap();
+        assert!(verify_bak_sidecar(&bak).is_err());
+        // Malformed sidecar is refused, not ignored.
+        std::fs::write(bak_sidecar_path(&bak), "not-a-hash\n").unwrap();
+        assert!(verify_bak_sidecar(&bak).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

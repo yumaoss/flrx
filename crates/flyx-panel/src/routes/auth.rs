@@ -22,8 +22,7 @@ use tracing::{info, warn};
 use flyx_common::crypto::{generate_token_at, hash_password, verify_password, JWT_EXPIRE_DAYS};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 const DUMMY_BCRYPT_HASH: &str = "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW";
@@ -113,34 +112,24 @@ fn password_policy_error(pwd: &str, username: Option<&str>) -> Option<&'static s
     }
 }
 
-// ---- M26: progressive login lockout (in-memory; resets on restart) ----
+// ---- M26: progressive login lockout (persisted in login_lockout) ----
 //
-// Keyed by account+IP so an attacker cannot lock a victim out from
-// elsewhere, and a distributed guesser still hits the per-account 60s
-// window in state.rs. After LOCKOUT_THRESHOLD consecutive failures the
+// Keyed by account+IP (SHA-256 of the pair, so the table does not
+// enumerate usernames) so an attacker cannot lock a victim out from
+// elsewhere, and a distributed guesser still hits the per-account
+// 60s window in state.rs. Persisted: restarting the panel no longer
+// resets the lock. After LOCKOUT_THRESHOLD consecutive failures the
 // pair is locked for 60s, doubling per further failure up to 1h; a
 // successful login clears the entry. Failures older than the decay
 // window (and not currently locked) reset the counter.
-const LOCKOUT_THRESHOLD: u32 = 10;
+const LOCKOUT_THRESHOLD: u32 = 5;
 const LOCKOUT_BASE_SECS: i64 = 60;
 const LOCKOUT_MAX_SECS: i64 = 3600;
 const LOCKOUT_DECAY_MS: i64 = 3600_000;
-const LOCKOUT_MAX_ENTRIES: usize = 8192;
+const LOCKOUT_MAX_ENTRIES: i64 = 8192;
 
-#[derive(Clone, Copy)]
-struct LoginLockState {
-    failures: u32,
-    locked_until_ms: i64,
-    last_failure_ms: i64,
-}
-
-fn login_lockouts() -> &'static Mutex<HashMap<String, LoginLockState>> {
-    static MAP: OnceLock<Mutex<HashMap<String, LoginLockState>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn lockout_key(username: &str, ip: &str) -> String {
-    format!("{username}\u{0}{ip}")
+fn lockout_key_hash(username: &str, ip: &str) -> String {
+    flyx_common::crypto::sha256_hex(format!("{username}\u{0}{ip}").as_bytes())
 }
 
 /// Lock duration after `failures` consecutive failures (0 = not locked).
@@ -153,56 +142,76 @@ fn lockout_duration_secs(failures: u32) -> i64 {
 }
 
 /// Remaining lock time in seconds for this account+IP, if locked.
-fn login_locked_remaining_secs(username: &str, ip: &str, now_ms: i64) -> Option<i64> {
-    let map = login_lockouts().lock().ok()?;
-    let st = map.get(&lockout_key(username, ip))?;
-    if st.locked_until_ms > now_ms {
-        Some((st.locked_until_ms - now_ms + 999) / 1000)
+fn login_locked_remaining_secs(
+    conn: &rusqlite::Connection,
+    username: &str,
+    ip: &str,
+    now_ms: i64,
+) -> Option<i64> {
+    let locked_until: i64 = conn
+        .query_row(
+            "SELECT locked_until_ms FROM login_lockout WHERE key_hash = ?1",
+            params![lockout_key_hash(username, ip)],
+            |r| r.get(0),
+        )
+        .ok()?;
+    if locked_until > now_ms {
+        Some((locked_until - now_ms + 999) / 1000)
     } else {
         None
     }
 }
 
-fn record_login_failure(username: &str, ip: &str, now_ms: i64) {
-    let Ok(mut map) = login_lockouts().lock() else {
-        return;
-    };
-    if map.len() >= LOCKOUT_MAX_ENTRIES {
-        map.retain(|_, st| {
-            st.locked_until_ms > now_ms || now_ms - st.last_failure_ms < LOCKOUT_DECAY_MS
-        });
-        if map.len() >= LOCKOUT_MAX_ENTRIES {
-            // Still full of active entries: evict the stalest unlocked one.
-            if let Some(oldest) = map
-                .iter()
-                .filter(|(_, st)| st.locked_until_ms <= now_ms)
-                .min_by_key(|(_, st)| st.last_failure_ms)
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
-            }
-        }
+fn record_login_failure(conn: &rusqlite::Connection, username: &str, ip: &str, now_ms: i64) {
+    // Bound the table: drop decayed, unlocked rows; if still full of
+    // active rows, evict the stalest unlocked one.
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM login_lockout", [], |r| r.get(0))
+        .unwrap_or(0);
+    if count >= LOCKOUT_MAX_ENTRIES {
+        let _ = conn.execute(
+            "DELETE FROM login_lockout WHERE locked_until_ms <= ?1 AND last_failure_ms < ?2",
+            params![now_ms, now_ms - LOCKOUT_DECAY_MS],
+        );
+        let _ = conn.execute(
+            "DELETE FROM login_lockout WHERE key_hash = (
+                 SELECT key_hash FROM login_lockout
+                 WHERE locked_until_ms <= ?1 ORDER BY last_failure_ms ASC LIMIT 1)
+             AND (SELECT COUNT(*) FROM login_lockout) >= ?2",
+            params![now_ms, LOCKOUT_MAX_ENTRIES],
+        );
     }
-    let entry = map.entry(lockout_key(username, ip)).or_insert(LoginLockState {
-        failures: 0,
-        locked_until_ms: 0,
-        last_failure_ms: 0,
-    });
-    if entry.locked_until_ms <= now_ms && now_ms - entry.last_failure_ms > LOCKOUT_DECAY_MS {
-        entry.failures = 0;
+    let key = lockout_key_hash(username, ip);
+    let existing: Option<(i64, i64, i64)> = conn
+        .query_row(
+            "SELECT failures, locked_until_ms, last_failure_ms FROM login_lockout WHERE key_hash = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let (mut failures, locked_until, last_failure) = existing.unwrap_or((0, 0, 0));
+    if locked_until <= now_ms && now_ms - last_failure > LOCKOUT_DECAY_MS {
+        failures = 0;
     }
-    entry.failures = entry.failures.saturating_add(1);
-    entry.last_failure_ms = now_ms;
-    let dur = lockout_duration_secs(entry.failures);
-    if dur > 0 {
-        entry.locked_until_ms = now_ms + dur * 1000;
-    }
+    failures = failures.saturating_add(1);
+    let dur = lockout_duration_secs(failures.max(0) as u32);
+    let new_locked_until = if dur > 0 { now_ms + dur * 1000 } else { locked_until };
+    let _ = conn.execute(
+        "INSERT INTO login_lockout (key_hash, failures, locked_until_ms, last_failure_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key_hash) DO UPDATE SET
+            failures = excluded.failures,
+            locked_until_ms = excluded.locked_until_ms,
+            last_failure_ms = excluded.last_failure_ms",
+        params![key, failures, new_locked_until, now_ms],
+    );
 }
 
-fn clear_login_lockout(username: &str, ip: &str) {
-    if let Ok(mut map) = login_lockouts().lock() {
-        map.remove(&lockout_key(username, ip));
-    }
+fn clear_login_lockout(conn: &rusqlite::Connection, username: &str, ip: &str) {
+    let _ = conn.execute(
+        "DELETE FROM login_lockout WHERE key_hash = ?1",
+        params![lockout_key_hash(username, ip)],
+    );
 }
 
 async fn verify_turnstile_token(
@@ -279,9 +288,12 @@ pub async fn login(
     // case-sensitive, so a lowercased key would let a different account
     // (e.g. ADMIN_USER vs admin_user) clear the target's rate-limit bucket.
     let user_rl_key = format!("user:{}", username);
-    if let Some(remaining) =
-        login_locked_remaining_secs(&username, &client_ip, login_started_ms)
-    {
+    let locked_remaining = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| login_locked_remaining_secs(&conn, &username, &client_ip, login_started_ms));
+    if let Some(remaining) = locked_remaining {
         return err_code(
             429,
             format!("登录失败次数过多，账号已临时锁定，请 {remaining} 秒后再试"),
@@ -289,7 +301,7 @@ pub async fn login(
         .into_response();
     }
     if !state
-        .try_reserve_login_attempt(&client_ip, &user_rl_key, 15, 10)
+        .try_reserve_login_attempt(&client_ip, &user_rl_key, 10, 5)
         .await
     {
         return err_code(429, "登录失败次数过多，请稍后再试").into_response();
@@ -304,7 +316,7 @@ pub async fn login(
         let cap_enabled = get_config_value(&conn, "captcha_enabled")
             .map(|v| v == "true")
             .unwrap_or(false);
-        let cf_secret = get_config_value(&conn, "cloudflare_secret_key").unwrap_or_default();
+        let cf_secret = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "cloudflare_secret_key").unwrap_or_default();
         let user_row: Option<(i64, String, String, i32, i32, i64, i64)> = conn
             .query_row(
                 "SELECT id, user, pwd, role_id, status, password_changed_at, token_version FROM \"user\" WHERE user = ?1",
@@ -333,7 +345,9 @@ pub async fn login(
     let Some((user_id, db_user, stored_pwd, role_id, status, pwd_changed_at, token_version)) = row else {
         let pwd_clone = password.clone();
         let _ = tokio::task::spawn_blocking(move || verify_password(DUMMY_BCRYPT_HASH, &pwd_clone)).await;
-        record_login_failure(&username, &client_ip, Utc::now().timestamp_millis());
+        if let Ok(conn) = state.db.get() {
+            record_login_failure(&conn, &username, &client_ip, Utc::now().timestamp_millis());
+        }
         warn!(username = %username, ip = %client_ip, "login failed: unknown user");
         audit_event(&state, 0, &username, "login.failed", &client_ip, "unknown_user");
         return err_msg("用户名或密码错误").into_response();
@@ -368,7 +382,9 @@ pub async fn login(
     };
 
     if !valid {
-        record_login_failure(&username, &client_ip, Utc::now().timestamp_millis());
+        if let Ok(conn) = state.db.get() {
+            record_login_failure(&conn, &username, &client_ip, Utc::now().timestamp_millis());
+        }
         warn!(username = %username, ip = %client_ip, "login failed: invalid password");
         audit_event(&state, 0, &username, "login.failed", &client_ip, "invalid_password");
         return err_msg("用户名或密码错误").into_response();
@@ -420,7 +436,9 @@ pub async fn login(
     // the IP throttle for password guessing against other accounts.
     state.release_login_attempt(&client_ip, &user_rl_key).await;
     state.clear_login_failures(&user_rl_key).await;
-    clear_login_lockout(&username, &client_ip);
+    if let Ok(conn) = state.db.get() {
+        clear_login_lockout(&conn, &username, &client_ip);
+    }
     let token = match generate_token_at(
         user_id,
         &db_user,
@@ -477,7 +495,15 @@ pub async fn logout(
 }
 
 
-pub async fn check_captcha(State(state): State<AppState>) -> ApiResult {
+pub async fn check_captcha(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> ApiResult {
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    if !state.check_rate_limit_ns("captcha_check_ip", &client_ip, 60, 60).await {
+        return err_code(429, "请求过于频繁，请稍后再试");
+    }
     let enabled = state
         .db
         .get()
@@ -518,7 +544,7 @@ pub async fn verify_captcha(
         let enabled = get_config_value(&conn, "captcha_enabled")
             .map(|v| v == "true")
             .unwrap_or(false);
-        let secret = get_config_value(&conn, "cloudflare_secret_key").unwrap_or_default();
+        let secret = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "cloudflare_secret_key").unwrap_or_default();
         (enabled, secret)
     };
     if !enabled || secret_key.trim().is_empty() {
@@ -1559,28 +1585,44 @@ mod tests {
 
     #[test]
     fn lockout_records_locks_and_clears() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE login_lockout (
+                key_hash TEXT PRIMARY KEY,
+                failures INTEGER NOT NULL DEFAULT 0,
+                locked_until_ms INTEGER NOT NULL DEFAULT 0,
+                last_failure_ms INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
         let user = "lockout-test-user";
         let ip = "203.0.113.99";
-        clear_login_lockout(user, ip);
+        clear_login_lockout(&conn, user, ip);
         let now = 1_700_000_000_000i64;
         for _ in 0..LOCKOUT_THRESHOLD - 1 {
-            record_login_failure(user, ip, now);
+            record_login_failure(&conn, user, ip, now);
         }
-        assert!(login_locked_remaining_secs(user, ip, now).is_none());
-        record_login_failure(user, ip, now);
-        let remaining = login_locked_remaining_secs(user, ip, now).unwrap();
+        assert!(login_locked_remaining_secs(&conn, user, ip, now).is_none());
+        record_login_failure(&conn, user, ip, now);
+        let remaining = login_locked_remaining_secs(&conn, user, ip, now).unwrap();
         assert!((59..=60).contains(&remaining));
         // Other IP for same account is not locked.
-        assert!(login_locked_remaining_secs(user, "198.51.100.1", now).is_none());
+        assert!(login_locked_remaining_secs(&conn, user, "198.51.100.1", now).is_none());
+        // Persisted row survives a "restart" (same DB, fresh read) and
+        // does not store the username in plaintext.
+        let stored_key: String = conn
+            .query_row("SELECT key_hash FROM login_lockout", [], |r| r.get(0))
+            .unwrap();
+        assert!(!stored_key.contains(user));
         // Lock expires; next failure doubles the duration.
         let after = now + 61_000;
-        assert!(login_locked_remaining_secs(user, ip, after).is_none());
-        record_login_failure(user, ip, after);
-        let remaining = login_locked_remaining_secs(user, ip, after).unwrap();
+        assert!(login_locked_remaining_secs(&conn, user, ip, after).is_none());
+        record_login_failure(&conn, user, ip, after);
+        let remaining = login_locked_remaining_secs(&conn, user, ip, after).unwrap();
         assert!((119..=120).contains(&remaining));
         // Success clears.
-        clear_login_lockout(user, ip);
-        assert!(login_locked_remaining_secs(user, ip, after).is_none());
+        clear_login_lockout(&conn, user, ip);
+        assert!(login_locked_remaining_secs(&conn, user, ip, after).is_none());
     }
 
     #[test]

@@ -143,8 +143,23 @@ fn confirm_locked(key: &str, now_ms: i64) -> bool {
 
 fn confirm_record_failure(key: &str, now_ms: i64) {
     if let Ok(mut map) = confirm_locks().lock() {
-        if map.len() >= 4096 {
+        if map.len() >= 4096 && !map.contains_key(key) {
             map.retain(|_, l| now_ms - l.last_ms < CONFIRM_WINDOW_MS || l.locked_until_ms > now_ms);
+            if map.len() >= 4096 {
+                // Hard cap: evict the stalest unlocked entry; if every
+                // entry is locked, skip recording rather than grow.
+                let stalest = map
+                    .iter()
+                    .filter(|(_, l)| l.locked_until_ms <= now_ms)
+                    .min_by_key(|(_, l)| l.last_ms)
+                    .map(|(k, _)| k.clone());
+                match stalest {
+                    Some(k) => {
+                        map.remove(&k);
+                    }
+                    None => return,
+                }
+            }
         }
         let entry = map.entry(key.to_string()).or_insert(ConfirmLock { failures: 0, locked_until_ms: 0, last_ms: now_ms });
         if now_ms - entry.last_ms > CONFIRM_WINDOW_MS && entry.locked_until_ms <= now_ms {
@@ -268,7 +283,14 @@ fn password_login_disabled(conn: &rusqlite::Connection) -> bool {
 
 // ---------- login methods / status ----------
 
-pub async fn login_methods(State(state): State<AppState>) -> ApiResult {
+pub async fn login_methods(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> ApiResult {
+    if !alt_auth_rate_ok(&state, "login_methods", &client_ip(&headers, peer)).await {
+        return err_code(429, "请求过于频繁，请稍后再试");
+    }
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
@@ -302,12 +324,26 @@ fn alternative_github_bound(conn: &rusqlite::Connection) -> bool {
         > 0
 }
 
-pub async fn passkey_status(State(state): State<AppState>) -> ApiResult {
+pub async fn passkey_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> ApiResult {
+    if !alt_auth_rate_ok(&state, "passkey_status", &client_ip(&headers, peer)).await {
+        return err_code(429, "请求过于频繁，请稍后再试");
+    }
     let enabled = state.db.get().map(|c| passkey_count(&c) > 0).unwrap_or(false);
     ok(json!({ "enabled": enabled }))
 }
 
-pub async fn github_status(State(state): State<AppState>) -> ApiResult {
+pub async fn github_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> ApiResult {
+    if !alt_auth_rate_ok(&state, "github_status", &client_ip(&headers, peer)).await {
+        return err_code(429, "请求过于频繁，请稍后再试");
+    }
     let enabled = state
         .db
         .get()

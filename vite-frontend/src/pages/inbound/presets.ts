@@ -748,7 +748,10 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
       ...(form.securityType === "tls" && form.certMode === "acme"
         ? {
             acmeEmail: form.acmeEmail.trim() || undefined,
-            acmeDns: form.acmeDns || undefined,
+            // Explicit "" = HTTP validation (clears stored DNS
+            // credentials); omitting the field would mean "keep
+            // the stored provider" to the backend.
+            acmeDns: form.acmeDns,
             // Empty keeps the stored credentials when editing.
             acmeDnsKey: form.acmeDnsKey.trim() || undefined,
             acmeDnsSecret: form.acmeDnsSecret.trim() || undefined,

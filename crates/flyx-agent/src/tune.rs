@@ -64,6 +64,12 @@ pub fn get_tune_status() -> serde_json::Value {
 }
 
 pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, String> {
+    if !matches!(
+        req.profile.trim(),
+        "" | "bbr" | "default" | "custom" | "auto" | "deep"
+    ) {
+        return Err(format!("未知 tune profile: {}", req.profile.trim()));
+    }
     let mut params: HashMap<String, String> = HashMap::new();
     if req.profile == "bbr" || req.profile == "default" || req.sysctl.is_empty() {
         params.insert("net.core.default_qdisc".into(), "fq".into());
@@ -73,11 +79,15 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
         params.insert("net.core.wmem_max".into(), "33554432".into());
         params.insert("net.core.somaxconn".into(), "65535".into());
     }
-    for (k, v) in req.sysctl {
-        let vt = v.trim();
-        if is_valid_sysctl_key(&k) && is_valid_sysctl_value(vt) {
-            params.insert(k, vt.to_string());
-        }
+    // Every panel-supplied entry must validate for its specific key;
+    // a malformed entry rejects the whole request instead of being
+    // silently dropped (which would report success for a tune that
+    // never applied) or persisted into the sysctl conf (which would
+    // fail every future `sysctl -p`/boot apply).
+    for (k, v) in &req.sysctl {
+        let key = k.trim();
+        validate_sysctl_entry(key, v.trim())?;
+        params.insert(key.to_string(), v.trim().to_string());
     }
 
     let enable_v6_fwd = params
@@ -107,8 +117,15 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
             }
         }
     }
-    if !keys.is_empty() && !applied_any {
-        return Err(format!("写入 sysctl 内核参数失败: {}", write_errs.join("; ")));
+    if !write_errs.is_empty() {
+        // Do not persist a conf the kernel rejected: it would fail
+        // `sysctl -p` now and at every boot, and partial application
+        // must be reported, not hidden behind a success response.
+        return Err(format!(
+            "写入 sysctl 内核参数失败（未持久化{}）: {}",
+            if applied_any { "，部分参数已生效" } else { "" },
+            write_errs.join("; ")
+        ));
     }
     crate::config::write_file_atomic(std::path::Path::new(SYSCTL_CONF_PATH), content.as_bytes())
         .map_err(|e| format!("写入 {SYSCTL_CONF_PATH} 失败: {e}"))?;
@@ -168,6 +185,81 @@ fn is_valid_sysctl_value(v: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
 }
 
+fn parse_uint_in(v: &str, lo: u64, hi: u64) -> Option<u64> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse::<u64>().ok().filter(|n| (lo..=hi).contains(n))
+}
+
+/// Per-key typed validation. The generic charset check alone let
+/// through values the kernel rejects (`ip_forward=999999`,
+/// `tcp_congestion_control=xyz`, `tcp_rmem=1`) or that are dangerous
+/// if accepted (`rmem_max` near u64 max). Ranges are generous
+/// operational bounds, not tuning opinions.
+fn validate_sysctl_entry(key: &str, value: &str) -> Result<(), String> {
+    if !is_valid_sysctl_key(key) {
+        return Err(format!("不允许的 sysctl 键: {key}"));
+    }
+    if !is_valid_sysctl_value(value) {
+        return Err(format!("sysctl {key} 值格式无效: {value:?}"));
+    }
+    let ok = match key {
+        // Boolean switches.
+        "net.ipv4.ip_forward" | "net.ipv6.conf.all.forwarding"
+        | "net.ipv4.tcp_slow_start_after_idle" => parse_uint_in(value, 0, 1).is_some(),
+        "net.ipv4.tcp_tw_reuse" => parse_uint_in(value, 0, 2).is_some(),
+        // Small enums.
+        "net.ipv4.tcp_fastopen" => parse_uint_in(value, 0, 0x7ff).is_some(),
+        "net.ipv4.tcp_mtu_probing" => parse_uint_in(value, 0, 2).is_some(),
+        // Byte/count ceilings: at most 1 GiB buffers, sane table sizes.
+        "net.core.rmem_max" | "net.core.wmem_max" => {
+            parse_uint_in(value, 1024, 1 << 30).is_some()
+        }
+        "net.core.somaxconn" | "net.ipv4.tcp_max_syn_backlog"
+        | "net.core.netdev_max_backlog" => parse_uint_in(value, 128, 1_048_576).is_some(),
+        "net.netfilter.nf_conntrack_max" => {
+            parse_uint_in(value, 1024, 67_108_864).is_some()
+        }
+        "net.ipv4.tcp_fin_timeout" => parse_uint_in(value, 1, 3600).is_some(),
+        "net.ipv4.tcp_keepalive_time" => parse_uint_in(value, 1, 86400).is_some(),
+        "net.ipv4.tcp_notsent_lowat" => parse_uint_in(value, 0, 1 << 30).is_some(),
+        // "min default max" triples, non-decreasing.
+        "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => {
+            let parts: Vec<&str> = value.split_whitespace().collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .map(|p| parse_uint_in(p, 256, 1 << 30))
+                    .collect::<Option<Vec<_>>>()
+                    .is_some_and(|n| n[0] <= n[1] && n[1] <= n[2])
+        }
+        // Named algorithms: must be a single token; congestion
+        // control must additionally be in the kernel's available
+        // list when that list is readable.
+        "net.core.default_qdisc" => {
+            !value.contains(' ')
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        }
+        "net.ipv4.tcp_congestion_control" => {
+            !value.contains(' ')
+                && fs::read_to_string(
+                    "/proc/sys/net/ipv4/tcp_available_congestion_control",
+                )
+                .map(|avail| avail.split_whitespace().any(|a| a == value))
+                .unwrap_or(true)
+        }
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("sysctl {key} 值超出允许范围: {value:?}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +276,36 @@ mod tests {
         assert!(!is_valid_sysctl_value(""));
         assert!(!is_valid_sysctl_value("1\nkernel.core_pattern=|/tmp/x"));
         assert!(!is_valid_sysctl_value("1;id"));
+    }
+
+    #[test]
+    fn sysctl_entry_typed_validation() {
+        // Valid operational values.
+        for (k, v) in [
+            ("net.ipv4.ip_forward", "1"),
+            ("net.core.rmem_max", "33554432"),
+            ("net.ipv4.tcp_rmem", "4096 87380 6291456"),
+            ("net.core.default_qdisc", "fq"),
+            ("net.ipv4.tcp_fastopen", "3"),
+            ("net.netfilter.nf_conntrack_max", "1048576"),
+        ] {
+            assert!(validate_sysctl_entry(k, v).is_ok(), "{k}={v}");
+        }
+        // Malformed / out-of-range values the charset check allowed.
+        for (k, v) in [
+            ("net.ipv4.ip_forward", "999999"),
+            ("net.ipv4.ip_forward", "-1"),
+            ("net.core.rmem_max", "18446744073709551615"),
+            ("net.core.rmem_max", "10"),
+            ("net.ipv4.tcp_rmem", "1"),
+            ("net.ipv4.tcp_rmem", "6291456 87380 4096"),
+            ("net.ipv4.tcp_rmem", "a b c"),
+            ("net.core.somaxconn", "0"),
+            ("net.ipv4.tcp_mtu_probing", "99"),
+            ("net.core.default_qdisc", "fq extra"),
+            ("kernel.core_pattern", "|/tmp/x"),
+        ] {
+            assert!(validate_sysctl_entry(k, v).is_err(), "{k}={v}");
+        }
     }
 }

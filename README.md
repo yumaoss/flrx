@@ -87,6 +87,11 @@ panel.example.com {
 - NaïveProxy 无法生成 mihomo 节点（mihomo 不支持该协议），预览会明确提示。
 - ACME 自动证书仅 sing-box 内核支持，在 agent 所在机器上由 sing-box 申请（HTTP-01 需域名解析到该机器且 80 端口可达，或使用 Cloudflare/阿里云 DNS-01）。
 - VLESS Encryption 客户端需 Xray 25.9+ / 新版 Mihomo / Surge 6+。
+- 订阅流量计量走内核 stats API：Xray 入站可计量；sing-box 官方构建不含 `with_v2ray_api`，其协议（Hysteria2/TUIC/AnyTLS/Naïve 等）不计量（面板日志与前端文案会标注，带该 tag 的自定义构建可计量）。WireGuard/Snell/Mieru/共享密码 Shadowsocks/ShadowTLS 不计量，流量上限对这些协议不触发。
+- 在线 IP 统计暂不支持（内核不提供 per-user 源 IP）：在线 IP 上限不会触发暂停/停用；24 小时订阅拉取 IP 限制与拉取记录可用。
+- 备份导入为两步流程（预览 → 确认敏感项后落库）；SNI mux fallback 仅允许 loopback 目标。
+- 外部内核下载镜像需在 agent 本地配置 `download_hosts`（官方 GitHub/面板中转不受影响）；checksums 未签名。
+- 无 arm64 发布包；Passkey 需 HTTPS 域名且未在全部认证器上实测；Loon/QX 订阅字段按公开惯例生成，未在真实客户端逐一验证。
 
 ## 致谢
 

@@ -130,6 +130,18 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
     ok(json!(list))
 }
 
+/// Kernel version strings are spliced into download/API URLs;
+/// same charset rule as the agent's `validate_version_str`.
+fn valid_kernel_version(version: &str) -> bool {
+    let v = version.trim().trim_start_matches('v');
+    !v.is_empty()
+        && v.len() <= 64
+        && !v.contains("..")
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        && v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
 /// Resolve a kernel version and pin its release-archive SHA-256 digests
 /// into the `kernel_sha256_overrides` config, so installing "latest" (or
 /// a concrete version without a built-in pin) does not require the admin
@@ -197,6 +209,11 @@ async fn resolve_and_pin_kernel(
             }
         }
     }
+    // The version is spliced into the GitHub API path; restrict
+    // its charset so it cannot traverse to another repo/endpoint.
+    if !want_latest && !valid_kernel_version(version) {
+        return Err(format!("非法内核版本号: {version}"));
+    }
     let url = if want_latest {
         format!("https://api.github.com/repos/{repo}/releases/latest")
     } else {
@@ -205,12 +222,31 @@ async fn resolve_and_pin_kernel(
             version.trim().trim_start_matches('v')
         )
     };
+    // Redirects stay on https://api.github.com (a renamed repo
+    // redirect is the only legitimate hop); anything else could
+    // feed the pinning code digests from a non-official origin.
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            if attempt.previous().len() >= 3
+                || url.scheme() != "https"
+                || url.host_str() != Some("api.github.com")
+            {
+                attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "GitHub API 重定向离开 api.github.com，拒绝跟随",
+                ))
+            } else {
+                attempt.follow()
+            }
+        }))
         .user_agent("flyx-panel")
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
+    let mut resp = client
         .get(&url)
         .send()
         .await
@@ -221,15 +257,36 @@ async fn resolve_and_pin_kernel(
             resp.status()
         ));
     }
-    let release: Value = resp
-        .json()
+    // Streamed with a hard cap: resp.json() would buffer an
+    // unbounded body into panel memory.
+    const MAX_RELEASE_JSON_BYTES: usize = 8 * 1024 * 1024;
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_RELEASE_JSON_BYTES as u64)
+    {
+        return Err("官方 Release 响应体过大，拒绝解析".into());
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
+        .map_err(|e| format!("读取 {kernel_type} 官方 Release 失败: {e}"))?
+    {
+        if body.len() + chunk.len() > MAX_RELEASE_JSON_BYTES {
+            return Err("官方 Release 响应体过大，拒绝解析".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let release: Value = serde_json::from_slice(&body)
         .map_err(|e| format!("解析 {kernel_type} Release 信息失败: {e}"))?;
     let tag = release
         .get("tag_name")
         .and_then(|v| v.as_str())
         .ok_or("Release 信息缺少 tag_name")?;
     let resolved = tag.trim_start_matches('v').to_string();
+    if !valid_kernel_version(&resolved) {
+        return Err(format!("官方 Release tag 格式非法: {tag}"));
+    }
     let release_assets = release
         .get("assets")
         .and_then(|v| v.as_array())
@@ -243,7 +300,13 @@ async fn resolve_and_pin_kernel(
             .and_then(|a| a.get("digest").and_then(|v| v.as_str()))
             .and_then(|d| d.strip_prefix("sha256:"))
             .ok_or_else(|| format!("官方 Release 缺少 {name} 的 sha256 digest，无法 pin"))?;
-        hashes.insert(arch.to_string(), json!(digest));
+        // Never pin a malformed digest: it would poison the
+        // overrides config and fail every later install closed
+        // with a confusing hash mismatch.
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("官方 Release 中 {name} 的 sha256 digest 格式非法，拒绝 pin"));
+        }
+        hashes.insert(arch.to_string(), json!(digest.to_ascii_lowercase()));
     }
     // Merge into overrides config; conflicting existing pin = error.
     let conn = state.db.get().map_err(|_| "数据库错误".to_string())?;
@@ -493,7 +556,8 @@ pub async fn inbound_list(State(state): State<AppState>) -> ApiResult {
             let source_id: i64 = r.get(29)?;
             let settings: Value = serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_else(|_| json!({}));
             let transport: Value = serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_else(|_| json!({}));
-            let security: Value = serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_else(|_| json!({}));
+            let mut security: Value = serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_else(|_| json!({}));
+            mask_acme_credentials(&mut security);
             let extra_str: String = r.get(14)?;
             let server_ip: String = r.get(6)?;
             let share_host: String = r.get(16)?;
@@ -708,6 +772,170 @@ fn parse_share_address_mode(req: &Value, existing: Option<&str>) -> Result<Strin
     Ok(mode)
 }
 
+fn security_str<'a>(security: &'a Value, key: &str) -> &'a str {
+    security
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+}
+
+/// Mask ACME DNS credentials in an inbound-list security object:
+/// the list response carries only `acmeDnsSet` (whether the
+/// credentials the configured provider needs are stored), never
+/// the key/secret themselves. The edit form loads empty fields
+/// and an empty submit means "keep stored" (see
+/// `preserve_and_validate_acme`).
+fn mask_acme_credentials(security: &mut Value) {
+    let Some(obj) = security.as_object_mut() else {
+        return;
+    };
+    let provider = obj
+        .get("acmeDns")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let has_key = obj
+        .get("acmeDnsKey")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_secret = obj
+        .get("acmeDnsSecret")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    obj.remove("acmeDnsKey");
+    obj.remove("acmeDnsSecret");
+    let set = match provider.as_str() {
+        "cloudflare" => has_key,
+        "alidns" => has_key && has_secret,
+        _ => has_key || has_secret,
+    };
+    obj.insert("acmeDnsSet".into(), json!(set));
+}
+
+/// Preserve stored ACME DNS credentials across an edit and reject
+/// ACME shapes that would silently downgrade at render time.
+///
+/// Edit口径 (mirrors the form): the list masks credentials, so an
+/// edit submits empty/missing `acmeDnsKey`/`acmeDnsSecret` to keep
+/// the stored ones. Backfill happens only when the provider is
+/// unchanged (or omitted, meaning keep provider too); an explicit
+/// empty `acmeDns` switches to HTTP-01 and clears stored
+/// credentials; switching provider requires fresh credentials.
+/// Without this, any edit that did not retype the token silently
+/// dropped DNS-01 to HTTP-01 (render omits `dns01_challenge`
+/// when the key is empty).
+///
+/// Validation口径: `certMode=acme` requires TLS + sing-box + a
+/// domain SNI, and a named DNS provider requires its credentials.
+/// Anything else is an error here instead of a saved inbound that
+/// renders without TLS / without DNS-01 or fails only at sync.
+fn preserve_and_validate_acme(
+    security: &mut Value,
+    existing: Option<&Value>,
+    kernel_type: &str,
+) -> Result<(), String> {
+    if !security.is_object() {
+        return Ok(());
+    }
+    // Read everything needed as owned values before mutating.
+    let cert_mode = security_str(security, "certMode").to_ascii_lowercase();
+    let sec_type = security_str(security, "type").to_ascii_lowercase();
+    let sni = {
+        let direct = security_str(security, "sni");
+        if !direct.is_empty() {
+            direct.to_string()
+        } else {
+            security_str(security, "serverName").to_string()
+        }
+    };
+    // `acmeDns` absent = keep provider; present-but-empty (or
+    // "http") = explicit HTTP-01, clearing stored credentials.
+    let provider_field: Option<String> = security
+        .get("acmeDns")
+        .map(|v| v.as_str().unwrap_or("").trim().to_ascii_lowercase());
+    let mut key = security_str(security, "acmeDnsKey").to_string();
+    let mut secret = security_str(security, "acmeDnsSecret").to_string();
+    let cur_provider = existing
+        .map(|e| security_str(e, "acmeDns").to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let obj = security.as_object_mut().expect("checked object above");
+    // The mask marker is a list-response field, never stored.
+    obj.remove("acmeDnsSet");
+    if !matches!(cert_mode.as_str(), "" | "self" | "file" | "acme") {
+        return Err(format!("certMode 无效: {cert_mode}（self/file/acme）"));
+    }
+    if cert_mode != "acme" {
+        // Leaving ACME (or never using it) must not retain DNS
+        // credentials in the stored security blob.
+        obj.remove("acmeDnsKey");
+        obj.remove("acmeDnsSecret");
+        return Ok(());
+    }
+    if sec_type != "tls" {
+        return Err("ACME 自动证书需要 security type 为 tls，否则将无 TLS 下发".into());
+    }
+    let ktype = kernel_type.trim().to_ascii_lowercase();
+    if !ktype.is_empty() && ktype != "singbox" {
+        return Err(
+            "ACME 自动证书目前仅支持 sing-box 内核（证书在 agent 所在机器上由 sing-box 申请）"
+                .into(),
+        );
+    }
+    if sni.is_empty() || sni.parse::<std::net::IpAddr>().is_ok() {
+        return Err("ACME 需要填写解析到本节点的域名（SNI），不能是 IP 或空".into());
+    }
+
+    let provider = provider_field.unwrap_or_else(|| cur_provider.clone());
+    let provider = if provider == "http" {
+        String::new()
+    } else {
+        provider
+    };
+    if !matches!(provider.as_str(), "" | "cloudflare" | "alidns") {
+        return Err(format!(
+            "ACME DNS 提供商无效: {provider}（cloudflare/alidns，留空为 HTTP 验证）"
+        ));
+    }
+    if provider.is_empty() {
+        obj.remove("acmeDns");
+        obj.remove("acmeDnsKey");
+        obj.remove("acmeDnsSecret");
+        return Ok(());
+    }
+    obj.insert("acmeDns".into(), json!(provider));
+    // Backfill empty credentials from the stored ones only for
+    // the same provider; a provider switch must not carry the
+    // old provider's token into the new provider's fields.
+    if provider == cur_provider {
+        if let Some(cur) = existing {
+            if key.is_empty() {
+                key = security_str(cur, "acmeDnsKey").to_string();
+                if !key.is_empty() {
+                    obj.insert("acmeDnsKey".into(), json!(key));
+                }
+            }
+            if secret.is_empty() {
+                secret = security_str(cur, "acmeDnsSecret").to_string();
+                if !secret.is_empty() {
+                    obj.insert("acmeDnsSecret".into(), json!(secret));
+                }
+            }
+        }
+    }
+    match provider.as_str() {
+        "cloudflare" if key.is_empty() => {
+            Err("ACME Cloudflare DNS 验证需要填写 API Token（留空将降级为 HTTP 验证，已拒绝保存）".into())
+        }
+        "alidns" if key.is_empty() || secret.is_empty() => {
+            Err("ACME 阿里云 DNS 验证需要填写 AccessKey ID 和 Secret（留空将降级为 HTTP 验证，已拒绝保存）".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Kernel type for validation: payload first, then the kernel row.
 fn resolve_kernel_type(
     conn: &rusqlite::Connection,
@@ -729,6 +957,24 @@ fn resolve_kernel_type(
             .to_ascii_lowercase();
     }
     String::new()
+}
+
+/// Saved-inbound response. A failed kernel sync (render error,
+/// agent apply failure — e.g. sing-box refusing an ACME config)
+/// must not read as plain success: the row is saved, so this is
+/// code 0 with a warning `msg` (the form toasts non-default msg)
+/// plus `syncError`, instead of silently keeping the old running
+/// config while the UI claims 已下发.
+fn ok_saved(id: i64, sync_error: Option<String>) -> ApiResult {
+    match sync_error {
+        None => ok(json!({ "id": id })),
+        Some(e) => Json(flyx_common::api::ApiResponse {
+            code: 0,
+            msg: format!("已保存，但下发到节点失败（节点仍运行旧配置）: {e}"),
+            ts: Utc::now().timestamp_millis(),
+            data: Some(json!({ "id": id, "syncError": e })),
+        }),
+    }
 }
 
 pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -787,6 +1033,12 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
         return err_code(-2, "数据库错误");
     };
 
+    {
+        let ktype = resolve_kernel_type(&conn, kernel_id, &kernel_type);
+        if let Err(e) = preserve_and_validate_acme(&mut security_val, None, &ktype) {
+            return err_msg(e);
+        }
+    }
     let transport = req.get("transport").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
     let security = security_val.to_string();
     let extra = match parse_extra_payload(&req, None) {
@@ -857,11 +1109,14 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     let id = conn.last_insert_rowid();
     drop(conn);
 
+    let mut sync_error = None;
     if kernel_id > 0 && state.ws.is_node_online(node_id).await {
-        let _ = sync_node_kernel(&state, kernel_id).await;
+        if let Err(e) = sync_node_kernel(&state, kernel_id).await {
+            sync_error = Some(e.to_string());
+        }
     }
     sync_chain_referencers(&state, id).await;
-    ok(json!({ "id": id }))
+    ok_saved(id, sync_error)
 }
 
 pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -987,6 +1242,11 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
         if let Err(e) = validate_inbound_settings(&ktype, &protocol, &settings, &extra_val) {
             return err_msg(e);
         }
+        if let Err(e) =
+            preserve_and_validate_acme(&mut security_val, Some(&cur_security), &ktype)
+        {
+            return err_msg(e);
+        }
     }
 
     let _ = conn.execute(
@@ -1024,10 +1284,13 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     );
     drop(conn);
 
+    let mut sync_error = None;
     if kernel_id > 0 && state.ws.is_node_online(node_id).await {
-        let _ = sync_node_kernel(&state, kernel_id).await;
+        if let Err(e) = sync_node_kernel(&state, kernel_id).await {
+            sync_error = Some(e.to_string());
+        }
     }
-    ok(json!({ "id": id }))
+    ok_saved(id, sync_error)
 }
 
 /// Re-sync kernels whose inbounds chain to `target_id` (default
@@ -1867,17 +2130,24 @@ pub async fn inbound_probe(State(state): State<AppState>, Json(req): Json<Value>
     ok(Value::Object(probe_and_store_inbounds(&state, &ids).await))
 }
 
-pub async fn inbound_sub_info(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn inbound_sub_info(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
     let reset = bool_field(&req, &["reset"], false);
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let mut token = crate::db::get_config_value(&conn, "global_sub_token").unwrap_or_default();
+    let mut token = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "global_sub_token").unwrap_or_default();
     if reset {
         // Resetting only the token left previously distributed global
         // client configurations working; rotate the credential too
         // and push it to kernels.
         rotate_client_credential(&conn, "global");
+        if let Some(Extension(u)) = &auth {
+            crate::db::record_audit(&conn, u.user_id, &u.username, "global_subscription.reset", "", "");
+        }
         drop(conn);
         let st = state.clone();
         tokio::spawn(async move {
@@ -1887,7 +2157,9 @@ pub async fn inbound_sub_info(State(state): State<AppState>, Json(req): Json<Val
             return err_code(-2, "数据库错误");
         };
         token = Uuid::new_v4().simple().to_string();
-        let _ = crate::db::set_config_value(&conn, "global_sub_token", &token);
+        if let Ok(enc) = state.master_key.encrypt_config_value("global_sub_token", &token) {
+            let _ = crate::db::set_config_value(&conn, "global_sub_token", &enc);
+        }
         return ok(json!({
             "token": token,
             "path": format!("/api/v1/open_api/sub/{token}"),
@@ -1895,7 +2167,9 @@ pub async fn inbound_sub_info(State(state): State<AppState>, Json(req): Json<Val
     }
     if token.is_empty() {
         token = Uuid::new_v4().simple().to_string();
-        let _ = crate::db::set_config_value(&conn, "global_sub_token", &token);
+        if let Ok(enc) = state.master_key.encrypt_config_value("global_sub_token", &token) {
+            let _ = crate::db::set_config_value(&conn, "global_sub_token", &enc);
+        }
     }
     ok(json!({
         "token": token,
@@ -1907,7 +2181,11 @@ pub async fn inbound_sub_info(State(state): State<AppState>, Json(req): Json<Val
 /// Rotate the admin or global client credential (uuid+password)
 /// rendered into every local inbound, then sync kernels. This is the
 /// revocation path for previously distributed admin/global configs.
-pub async fn credential_rotate(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn credential_rotate(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
     let target = str_field(&req, &["target"]);
     let prefix = match target.as_str() {
         "admin" => "admin",
@@ -1918,6 +2196,9 @@ pub async fn credential_rotate(State(state): State<AppState>, Json(req): Json<Va
         return err_code(-2, "数据库错误");
     };
     rotate_client_credential(&conn, prefix);
+    if let Some(Extension(u)) = &auth {
+        crate::db::record_audit(&conn, u.user_id, &u.username, "credential.rotate", "", prefix);
+    }
     drop(conn);
     let st = state.clone();
     tokio::spawn(async move {
@@ -2652,4 +2933,126 @@ pub async fn port_mux_save(State(state): State<AppState>, Json(req): Json<Value>
         let _ = sync_node_port_mux(&state, node_id).await;
     }
     port_mux_get(State(state), Json(json!({ "nodeId": node_id }))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acme_security() -> Value {
+        json!({
+            "type": "tls",
+            "sni": "node.example.com",
+            "certMode": "acme",
+            "acmeDns": "cloudflare",
+            "acmeDnsKey": "cf-token",
+        })
+    }
+
+    #[test]
+    fn acme_mask_hides_credentials_and_marks_set() {
+        let mut sec = acme_security();
+        mask_acme_credentials(&mut sec);
+        assert!(sec.get("acmeDnsKey").is_none());
+        assert!(sec.get("acmeDnsSecret").is_none());
+        assert_eq!(sec["acmeDnsSet"], json!(true));
+
+        // AliDNS needs both halves to count as set.
+        let mut sec = json!({
+            "type": "tls", "certMode": "acme", "acmeDns": "alidns",
+            "acmeDnsKey": "ak-id",
+        });
+        mask_acme_credentials(&mut sec);
+        assert_eq!(sec["acmeDnsSet"], json!(false));
+    }
+
+    #[test]
+    fn acme_edit_empty_credentials_keep_stored() {
+        let cur = acme_security();
+        // Form edit: masked fields come back empty/missing.
+        let mut sec = json!({
+            "type": "tls", "sni": "node.example.com", "certMode": "acme",
+            "acmeDns": "cloudflare",
+        });
+        preserve_and_validate_acme(&mut sec, Some(&cur), "singbox").unwrap();
+        assert_eq!(sec["acmeDnsKey"], json!("cf-token"));
+
+        // Provider field omitted entirely: keep provider + creds.
+        let mut sec = json!({
+            "type": "tls", "sni": "node.example.com", "certMode": "acme",
+        });
+        preserve_and_validate_acme(&mut sec, Some(&cur), "singbox").unwrap();
+        assert_eq!(sec["acmeDns"], json!("cloudflare"));
+        assert_eq!(sec["acmeDnsKey"], json!("cf-token"));
+    }
+
+    #[test]
+    fn acme_explicit_http_clears_credentials() {
+        let cur = acme_security();
+        let mut sec = json!({
+            "type": "tls", "sni": "node.example.com", "certMode": "acme",
+            "acmeDns": "",
+        });
+        preserve_and_validate_acme(&mut sec, Some(&cur), "singbox").unwrap();
+        assert!(sec.get("acmeDns").is_none());
+        assert!(sec.get("acmeDnsKey").is_none());
+    }
+
+    #[test]
+    fn acme_provider_switch_does_not_carry_credentials() {
+        let cur = acme_security();
+        let mut sec = json!({
+            "type": "tls", "sni": "node.example.com", "certMode": "acme",
+            "acmeDns": "alidns",
+        });
+        // Old Cloudflare token must not fill AliDNS fields; the
+        // save is rejected instead of silently downgrading.
+        assert!(preserve_and_validate_acme(&mut sec, Some(&cur), "singbox").is_err());
+    }
+
+    #[test]
+    fn acme_silent_downgrade_shapes_rejected() {
+        // No TLS at all.
+        let mut sec = json!({ "type": "none", "certMode": "acme", "sni": "a.example.com" });
+        assert!(preserve_and_validate_acme(&mut sec, None, "singbox").is_err());
+        // Wrong kernel.
+        let mut sec = acme_security();
+        assert!(preserve_and_validate_acme(&mut sec, None, "xray").is_err());
+        // IP SNI.
+        let mut sec = json!({
+            "type": "tls", "certMode": "acme", "sni": "203.0.113.7",
+        });
+        assert!(preserve_and_validate_acme(&mut sec, None, "singbox").is_err());
+        // Named provider without credentials (would render HTTP-01).
+        let mut sec = json!({
+            "type": "tls", "certMode": "acme", "sni": "a.example.com",
+            "acmeDns": "cloudflare",
+        });
+        assert!(preserve_and_validate_acme(&mut sec, None, "singbox").is_err());
+        // Unknown provider.
+        let mut sec = json!({
+            "type": "tls", "certMode": "acme", "sni": "a.example.com",
+            "acmeDns": "route53", "acmeDnsKey": "k",
+        });
+        assert!(preserve_and_validate_acme(&mut sec, None, "singbox").is_err());
+        // Unknown certMode.
+        let mut sec = json!({ "type": "tls", "certMode": "magic" });
+        assert!(preserve_and_validate_acme(&mut sec, None, "singbox").is_err());
+        // Leaving ACME strips stored credentials.
+        let mut sec = json!({
+            "type": "tls", "certMode": "self", "acmeDnsKey": "cf-token",
+        });
+        preserve_and_validate_acme(&mut sec, None, "singbox").unwrap();
+        assert!(sec.get("acmeDnsKey").is_none());
+    }
+
+    #[test]
+    fn kernel_version_charset() {
+        assert!(valid_kernel_version("25.1.1"));
+        assert!(valid_kernel_version("v1.11.0-beta.1"));
+        assert!(!valid_kernel_version("../latest"));
+        assert!(!valid_kernel_version("1.0/../../x"));
+        assert!(!valid_kernel_version(""));
+        assert!(!valid_kernel_version("-rf"));
+    }
 }

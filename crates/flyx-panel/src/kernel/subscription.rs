@@ -281,6 +281,15 @@ fn fetch_nodes_by_selector(
             let extra: Value = crate::kernel::render::normalize_extra(
                 &serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})),
             );
+            let mut transport: Value =
+                serde_json::from_str(&transport_s).unwrap_or_else(|_| json!({}));
+            let mut security: Value =
+                serde_json::from_str(&security_s).unwrap_or_else(|_| json!({}));
+            let protocol = crate::kernel::render::normalize_type_fields(
+                &protocol,
+                &mut transport,
+                &mut security,
+            );
             let base = ShareNode {
                 id,
                 name: name.clone(),
@@ -288,8 +297,8 @@ fn fetch_nodes_by_selector(
                 server: String::new(),
                 port: 0,
                 settings: serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({})),
-                transport: serde_json::from_str(&transport_s).unwrap_or_else(|_| json!({})),
-                security: serde_json::from_str(&security_s).unwrap_or_else(|_| json!({})),
+                transport,
+                security,
                 extra: extra.clone(),
                 region: region.clone(),
                 tags,
@@ -3291,6 +3300,57 @@ mod tests {
             ]
         );
         assert_eq!(nodes[1].region, "JP");
+    }
+
+    #[test]
+    fn relay_entries_reflect_live_db_changes() {
+        // collect queries relay/forward/source state live on every
+        // call (no cache): forward disable, relay entry change and
+        // remote-source relayOnly flips apply to the next pull.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, server_ip_v6 TEXT, region TEXT);
+             CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, node_id INTEGER, name TEXT, protocol TEXT,
+               share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
+               security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
+               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
+               share_address_mode TEXT, external INTEGER DEFAULT 0);
+             CREATE TABLE remote_source (id INTEGER PRIMARY KEY, relay_only INTEGER, enabled INTEGER);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
+               name TEXT, share_host TEXT);
+             INSERT INTO node VALUES (1, '10.0.0.1', '', '', 'HK'), (2, '10.0.0.2', '203.0.113.9', '', 'JP');
+             INSERT INTO remote_source VALUES (7, 0, 1);
+             INSERT INTO node_inbound VALUES
+               (2, 1, 'relayonly', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 0, 'auto', 0),
+               (3, 0, 'remote', 'vless', 'up.example.com', 0, 443, '{\"uuid\":\"u3\"}', '{}', '{}', '{}', '', '', 7, 0, 0, 1, 1, 'auto', 1);
+             INSERT INTO forward VALUES (10, 'fwd-a', 1);
+             INSERT INTO forward_port VALUES (10, 2, 31000, 0);
+             INSERT INTO node_inbound_relay VALUES (1, 2, 10, 'via-jp', '');",
+        )
+        .unwrap();
+        let names = |conn: &Connection| -> Vec<String> {
+            collect_subscription_nodes(conn, "", true, "", "", "")
+                .iter()
+                .map(|n| format!("{}@{}:{}", n.name, n.server, n.port))
+                .collect()
+        };
+        assert_eq!(names(&conn), vec!["via-jp@203.0.113.9:31000", "remote@up.example.com:443"]);
+        // Relay entry host/port change (forward re-pointed).
+        conn.execute_batch(
+            "UPDATE node SET server_ip_v4 = '198.51.100.7' WHERE id = 2;
+             UPDATE forward_port SET port = 32000 WHERE forward_id = 10;",
+        )
+        .unwrap();
+        assert_eq!(names(&conn), vec!["via-jp@198.51.100.7:32000", "remote@up.example.com:443"]);
+        // Forward disabled: relayOnly inbound emits nothing.
+        conn.execute("UPDATE forward SET status = 0 WHERE id = 10", []).unwrap();
+        assert_eq!(names(&conn), vec!["remote@up.example.com:443"]);
+        // Remote source flipped to relayOnly (refresh): its direct
+        // address disappears too.
+        conn.execute("UPDATE remote_source SET relay_only = 1 WHERE id = 7", []).unwrap();
+        assert!(names(&conn).is_empty());
     }
 
     #[test]
