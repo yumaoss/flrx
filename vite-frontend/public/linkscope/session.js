@@ -8,8 +8,8 @@ window.sessionFetch = async (url, options = {}) => {
   if (token) headers.Authorization = token;
   const response = await fetch(url, { ...options, headers });
   if (response.status === 401) {
-    // Back to the panel home / login instead of linkscope's /login.
-    window.top.location.replace('/');
+    // Back to the panel login page.
+    window.top.location.replace('/login');
     throw new Error('请重新登录');
   }
   return response;
@@ -31,5 +31,5 @@ document.querySelector('#sign-out')?.addEventListener('click', () => {
   for (const key of ['token', 'role_id', 'name', 'admin', 'user_id', 'flyx_demo']) {
     localStorage.removeItem(key);
   }
-  window.top.location.replace('/');
+  window.top.location.replace('/login');
 });

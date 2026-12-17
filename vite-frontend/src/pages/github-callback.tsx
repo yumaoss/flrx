@@ -17,7 +17,7 @@ export default function GithubCallbackPage() {
     started.current = true;
 
     const callback = takeGithubCallback();
-    const back = callback.flow === "bind" ? "/profile" : "/";
+    const back = callback.flow === "bind" ? "/profile" : "/login";
 
     if ("error" in callback) {
       toast.error(callback.error);

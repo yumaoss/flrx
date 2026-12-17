@@ -191,6 +191,18 @@ pub async fn jwt_middleware(
 ) -> Response {
     let path = req.uri().path().to_string();
 
+    // Cloudflare Zero Trust Access: when enabled, the login APIs
+    // require a valid Access JWT even though they skip panel-session
+    // auth below. This is what stops direct calls to the login APIs
+    // (including over the panel's direct IP:port) from bypassing the
+    // Access application that guards the /login page. No-op when the
+    // feature is disabled.
+    if crate::cf_access::cf_access_protected_path(&path) {
+        if let Err(msg) = crate::cf_access::verify_request(&state, req.headers()).await {
+            return Json(ApiResponse::<serde_json::Value>::err(403, msg)).into_response();
+        }
+    }
+
     if !path.starts_with("/api/") || should_skip(&path) {
         return next.run(req).await;
     }

@@ -92,6 +92,9 @@ fn is_dangerous_config_key(key: &str) -> bool {
     matches!(
         k.as_str(),
         "admin_password_login_disabled"
+            | "cf_access_enabled"
+            | "cf_access_team_domain"
+            | "cf_access_aud"
             | "github_login_enabled"
             | "github_oauth_client_id"
             | "notify_telegram_api_base"
@@ -453,6 +456,9 @@ fn prepare_config_value(
     if let Some(kept) = mask_keep_existing(key, val, get_config_value(conn, key)) {
         return Ok(kept);
     }
+    if crate::cf_access::is_cf_access_key(key) {
+        return crate::cf_access::prepare_cf_access_value(key, val);
+    }
     if key == "panel_direct_url" {
         // Direct panel address for download_via_panel nodes, baked
         // into install scripts and agent download URLs: only a bare
@@ -755,6 +761,21 @@ fn spawn_kernel_sync(state: &AppState) {
     });
 }
 
+/// Post-save CF Access combination check, run inside the config
+/// transaction after all keys of the batch are applied (key order in
+/// the request must not matter). Enabling with an incomplete team
+/// domain / AUD would reject every login, so refuse the save.
+fn check_cf_access_combination(tx: &rusqlite::Transaction) -> Result<(), String> {
+    let enabled = config_truthy(
+        get_config_value(tx, "cf_access_enabled")
+            .as_deref()
+            .unwrap_or(""),
+    );
+    let team = get_config_value(tx, "cf_access_team_domain").unwrap_or_default();
+    let aud = get_config_value(tx, "cf_access_aud").unwrap_or_default();
+    crate::cf_access::validate_cf_access_combination(enabled, &team, &aud)
+}
+
 pub async fn config_update(
     State(state): State<AppState>,
     auth: Option<Extension<AuthUser>>,
@@ -784,6 +805,9 @@ pub async fn config_update(
             if let Err(e) = apply_guarded_config(&state, &tx, key, &val_str) {
                 return err_msg(e);
             }
+        }
+        if let Err(e) = check_cf_access_combination(&tx) {
+            return err_msg(e);
         }
         if let Err(e) = tx.commit() {
             return err_code(-2, e.to_string());
@@ -836,6 +860,9 @@ pub async fn config_update_single(
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
         if let Err(e) = apply_guarded_config(&state, &tx, &name, &val) {
+            return err_msg(e);
+        }
+        if let Err(e) = check_cf_access_combination(&tx) {
             return err_msg(e);
         }
         if let Err(e) = tx.commit() {
@@ -2052,6 +2079,19 @@ pub async fn backup_import(
                     }
                 }
             }
+        }
+
+        // A backup that enables CF Access without a complete team
+        // domain / AUD would reject every login after restore; keep
+        // the imported values but leave the feature disabled and say
+        // so, instead of planting a lockout.
+        if has("configs") && check_cf_access_combination(&tx).is_err() {
+            let _ = set_config_value(&tx, "cf_access_enabled", "false");
+            skipped_sensitive.push(skipped_entry(
+                "config_dangerous",
+                "cf_access_enabled",
+                "备份中 Cloudflare Access 配置不完整（团队域名/AUD），已保持禁用；补全后在系统设置中启用",
+            ));
         }
 
         if has("users") {
@@ -3325,6 +3365,7 @@ mod tests {
     fn dangerous_and_importable_config_keys() {
         for key in [
             "admin_password_login_disabled", "notify_telegram_api_base",
+            "cf_access_enabled", "cf_access_team_domain", "cf_access_aud",
             "fetch_allow_local", "panel_direct_url", "ip", "geodata_files",
             "captcha_enabled", "status_page_enabled", "status_page_title",
             "status_theme_src_default", "status_theme_selected",

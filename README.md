@@ -20,6 +20,7 @@
   - Sub-Store 风格订阅分发（Clash/Mihomo、sing-box、Surge、Base64）、节点组筛选/改名/排序、拉取 IP 审计
   - 延迟探测、回程路由探测、服务可用性监控、公开状态页、Telegram / Webhook 通知与 JSON 备份导入导出
   - 节点下载通道：节点默认直连 GitHub 下载 agent 包、内核与 geodata；开启「下载走面板通道」（`download_via_panel`）的节点改经面板拉取——面板先从 GitHub 下载、校验并缓存后直供，适用于封 443 的国内机器，需在系统设置填写「面板直连地址」
+  - 登录入口固定为 `/login`（根路径未登录自动跳转），可与 Cloudflare Zero Trust Access 配合：面板经 cloudflared 域名访问时，在 Zero Trust → Access → Applications 新建 Self-hosted 应用（域名填面板域名、Path 填 `login`，策略选邮箱/IdP），访问登录页先过 Cloudflare 验证；再在系统设置「安全与登录 → Cloudflare Zero Trust」填团队域名与 AUD Tag 并启用，面板会对登录 API 本地校验 Cloudflare Access JWT（RS256 验签 + iss/aud/exp），绕过页面直打登录 API 或直连面板 IP:端口登录都会被拒绝。只护 `/login` 时订阅与 agent 通道不受影响。被锁在外面时设置环境变量 `FLYX_DISABLE_CF_ACCESS=1` 重启面板恢复
 
 ## 构建指南
 

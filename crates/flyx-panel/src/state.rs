@@ -69,6 +69,7 @@ pub struct AppState {
     pub syncing_nodes: Arc<std::sync::Mutex<HashSet<i64>>>,
     pub quota_checking_users: Arc<std::sync::Mutex<HashSet<i64>>>,
     pub agent_sha_cache: AgentShaCache,
+    pub cf_access_jwks: crate::cf_access::CfAccessJwksCacheHandle,
     pub public_status_cache: PublicStatusCache,
     pub csp: String,
 }
@@ -284,6 +285,7 @@ impl AppState {
             syncing_nodes: Arc::new(std::sync::Mutex::new(HashSet::new())),
             quota_checking_users: Arc::new(std::sync::Mutex::new(HashSet::new())),
             agent_sha_cache: Arc::new(RwLock::new(HashMap::new())),
+            cf_access_jwks: Arc::new(crate::cf_access::CfAccessJwksCache::default()),
             public_status_cache: Arc::new(RwLock::new(None)),
             csp,
         }

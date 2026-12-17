@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- 登录入口固定为 `/login`（未登录访问受保护页/根路径跳转 `/login`，退出回 `/login`）；新增 Cloudflare Zero Trust Access 登录保护：设置填团队域名 + AUD Tag 启用后，登录 API 必须带有效 Access JWT（`Cf-Access-Jwt-Assertion` 头或 `CF_Authorization` cookie，面板本地 RS256 验签），直连 IP 登录被拒，应急恢复 `FLYX_DISABLE_CF_ACCESS=1`
+
 ## v4.1.0-rc2 (2026-12-18, prerelease)
 
 - 面板下载通道：面板缓存 agent 发布包与内核/geodata 文件，开启通道的节点（封 443 的国内机器）升级/安装/内核下载全经面板直连拉取，签名令牌绑定节点+哈希

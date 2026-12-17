@@ -251,6 +251,33 @@ const CONFIG_ITEMS: ConfigItem[] = [
     dependsValue: "true",
   },
   {
+    key: "cf_access_enabled",
+    label: "启用 Cloudflare Zero Trust 登录保护",
+    description:
+      "面板经 cloudflared 域名访问时，在 Cloudflare Zero Trust 给 域名/login 建 Access 应用后开启：登录 API 必须带有效的 Cloudflare Access JWT（面板本地验签），绕过页面直打登录 API、或直连面板 IP:端口登录都会被拒绝。订阅、agent 通道和已登录会话不受影响。被锁在外面时，在面板服务环境变量设置 FLYX_DISABLE_CF_ACCESS=1 后重启面板恢复",
+    type: "switch",
+  },
+  {
+    key: "cf_access_team_domain",
+    label: "Cloudflare Access 团队域名",
+    placeholder: "myteam.cloudflareaccess.com",
+    description:
+      "Zero Trust 团队域名（只填团队名也可以）。CF 侧配置：Zero Trust → Access → Applications → Add an application → Self-hosted，域名填面板域名、Path 填 login，策略选邮箱/IdP 登录；面板从该域名拉取 JWKS 验签",
+    type: "input",
+    dependsOn: "cf_access_enabled",
+    dependsValue: "true",
+  },
+  {
+    key: "cf_access_aud",
+    label: "Cloudflare Access AUD Tag",
+    placeholder: "请输入 Audience (AUD) Tag",
+    description:
+      "Access 应用详情页的 Application Audience (AUD) Tag，把令牌绑定到这个应用；不是密钥",
+    type: "input",
+    dependsOn: "cf_access_enabled",
+    dependsValue: "true",
+  },
+  {
     key: "panel_direct_url",
     label: "面板直连地址",
     placeholder: "http://面板IP:6365",
@@ -300,6 +327,9 @@ const getInitialConfigs = (): Record<string, string> => {
     "app_bg_image_light",
     "app_bg_image_dark",
     "panel_direct_url",
+    "cf_access_enabled",
+    "cf_access_team_domain",
+    "cf_access_aud",
     "fetch_allow_local",
     "hide_footer_brand",
   ];
@@ -409,6 +439,9 @@ const SECTION_CONFIG_KEYS: Partial<Record<SectionKey, string[]>> = {
     "github_oauth_client_id",
     "github_oauth_secret",
     "admin_password_login_disabled",
+    "cf_access_enabled",
+    "cf_access_team_domain",
+    "cf_access_aud",
     "fetch_allow_local",
   ],
   network: [
@@ -1568,7 +1601,7 @@ export default function ConfigPage() {
     )}`,
     security: `${tr("启用验证码")} ${onOff("captcha_enabled")} · ${tr("GitHub 登录")} ${onOff(
       "github_login_enabled",
-    )} · ${tr("拉取订阅可访问内网地址")} ${onOff("fetch_allow_local", tr("允许"), tr("禁止"))}`,
+    )} · Zero Trust ${onOff("cf_access_enabled")} · ${tr("拉取订阅可访问内网地址")} ${onOff("fetch_allow_local", tr("允许"), tr("禁止"))}`,
     network: `${tunnelQualitySummary} · ${tr("监控数据保留天数")} ${
       configs.monitor_retention_days || 7
     }`,
@@ -1729,6 +1762,11 @@ export default function ConfigPage() {
             <div className="border-t border-divider/70 pt-3">
               {renderItem("fetch_allow_local")}
             </div>
+          </ConfigCard>
+          <ConfigCard title={tr("Cloudflare Zero Trust")}>
+            {renderItem("cf_access_enabled")}
+            {renderItem("cf_access_team_domain")}
+            {renderItem("cf_access_aud")}
           </ConfigCard>
           <ConfigCard title={tr("人机验证")}>
             {renderItem("captcha_enabled")}

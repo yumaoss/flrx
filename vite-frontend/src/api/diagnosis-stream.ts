@@ -98,8 +98,8 @@ const isStreamSupported = (): boolean => {
 
 const handleTokenExpired = () => {
   clearSession();
-  if (window.location.pathname !== "/") {
-    window.location.href = "/";
+  if (window.location.pathname !== "/login") {
+    window.location.href = "/login";
   }
 };
 

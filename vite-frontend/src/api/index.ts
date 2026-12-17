@@ -776,7 +776,7 @@ export const exportBackup = async (types: string[] = [], password = "") => {
         if (parsed.code === 401) {
           clearSession();
           if (typeof window !== "undefined") {
-            window.location.href = "/";
+            window.location.href = "/login";
           }
           throw new Error(parsed.msg || "登录已失效，请重新登录");
         }
