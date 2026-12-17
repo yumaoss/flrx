@@ -2281,14 +2281,24 @@ fn ensure_kernel_writable_dir(
             return Err(e).with_context(|| format!("检查目录失败: {}", dir.display()));
         }
     }
+    // The agent itself is unprivileged: once a previous start handed
+    // the directory to the kernel uid it can neither chown nor chmod
+    // it again. That state is already exactly what we want, so only
+    // adjust ownership/mode when they do not already match.
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir)?;
     if let Some((uid, gid)) = ids {
-        use std::os::unix::fs::chown;
-        chown(dir, Some(uid), Some(gid))
-            .with_context(|| format!("chown {} 失败", dir.display()))?;
+        if meta.uid() != uid || meta.gid() != gid {
+            use std::os::unix::fs::chown;
+            chown(dir, Some(uid), Some(gid))
+                .with_context(|| format!("chown {} 失败", dir.display()))?;
+        }
     }
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("设置 {} 权限失败", dir.display()))?;
+    if meta.permissions().mode() & 0o7777 != mode {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("设置 {} 权限失败", dir.display()))?;
+    }
     Ok(())
 }
 
