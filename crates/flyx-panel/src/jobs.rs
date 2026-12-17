@@ -1571,7 +1571,7 @@ async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
 // Node region auto-detection (flag icons on the node list / topology page).
 //
 // Privacy: the only data sent out is the node's own public IP, to
-// ipapi.co (primary) or ip-api.com (fallback), to map it to a country
+// ipapi.co over HTTPS, to map it to a country
 // code. No credentials, node names, or traffic data leave the panel.
 // Admins can disable this with config `region_detect_enabled=false`.
 // ---------------------------------------------------------------------------
@@ -1710,19 +1710,7 @@ async fn lookup_country_code(http: &reqwest::Client, ip: IpAddr) -> Option<Strin
             }
         }
     }
-    // Fallback: ip-api.com JSON (free tier is HTTP-only).
-    let resp = http
-        .get(format!("http://ip-api.com/json/{ip}?fields=countryCode"))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body = read_body_capped(resp, 16_384).await?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    parse_country_code(v.get("countryCode")?.as_str()?)
+    None
 }
 
 /// Fill `node.region_detected` for nodes that lack it or whose public

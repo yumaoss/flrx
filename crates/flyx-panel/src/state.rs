@@ -155,7 +155,7 @@ impl Drop for ActiveIdGuard {
 /// never pick the private answer out of a mixed set.
 ///
 /// All shared-client callers talk to fixed public endpoints (GitHub,
-/// Cloudflare, Turnstile, ipapi/ip-api); admin-configured fetch URLs
+/// Cloudflare, Turnstile, ipapi); admin-configured fetch URLs
 /// go through the pinned clients in `routes::helpers` instead, which
 /// is where the `fetch_allow_local` opt-in lives. IP-literal URLs
 /// bypass DNS entirely, so redirect hops to literals are screened by

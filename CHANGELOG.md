@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.1.0-rc2 (2026-12-18, prerelease)
+
+- 面板下载通道：面板缓存 agent 发布包与内核/geodata 文件，开启通道的节点（封 443 的国内机器）升级/安装/内核下载全经面板直连拉取，签名令牌绑定节点+哈希
+- 删除 GitHub 代理中转功能
+- 地区检测去掉明文 HTTP 回退
+
 ## v4.1.0-rc (2026-12-17, prerelease)
 
 - 拓扑监控（嵌入 linkscope 原版前端 + 后端适配）、通知事件补齐、节点升级、入口 DNS failover、订阅模板/图标库、Gist 备份、GitHub OAuth + Passkey 登录、状态页主题
