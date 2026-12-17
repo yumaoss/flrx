@@ -220,6 +220,12 @@ export function NodeFormModal({
                     }))
                   }
                 />
+                <SwitchTile
+                  help="国内机器封 443 时，agent 升级和内核下载改经面板拉取；需先在系统设置填「面板直连地址」，并在升级弹窗缓存发布包"
+                  isSelected={form.downloadViaPanel}
+                  label="下载走面板通道"
+                  onChange={(v) => set("downloadViaPanel", v)}
+                />
               </div>
             </Section>
 

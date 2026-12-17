@@ -267,6 +267,14 @@ const CONFIG_ITEMS: ConfigItem[] = [
     dependsValue: "true",
   },
   {
+    key: "panel_direct_url",
+    label: "面板直连地址",
+    placeholder: "http://面板IP:6365",
+    description:
+      "开启「下载走面板通道」的国内 agent 经此地址从面板下载升级包和内核，不用连 GitHub 的 443；填面板的直连 IP:端口（不要套 CDN），防火墙只放行 agent 的 IP",
+    type: "input",
+  },
+  {
     key: "fetch_allow_local",
     label: "拉取订阅可访问内网地址",
     description:
@@ -309,6 +317,7 @@ const getInitialConfigs = (): Record<string, string> => {
     "app_bg_image_dark",
     "github_proxy_enabled",
     "github_proxy_url",
+    "panel_direct_url",
     "fetch_allow_local",
     "hide_footer_brand",
   ];
@@ -426,6 +435,7 @@ const SECTION_CONFIG_KEYS: Partial<Record<SectionKey, string[]>> = {
     "monitor_retention_days",
     "github_proxy_enabled",
     "github_proxy_url",
+    "panel_direct_url",
   ],
 };
 
@@ -1826,6 +1836,7 @@ export default function ConfigPage() {
           <ConfigCard title={tr("下载与更新加速")}>
             {renderItem("github_proxy_enabled")}
             {renderItem("github_proxy_url")}
+            {renderItem("panel_direct_url")}
           </ConfigCard>
         </ConfigCardGrid>
       </ConfigSection>

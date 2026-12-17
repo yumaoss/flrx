@@ -91,6 +91,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/node/traffic/month", post(node::node_traffic_month))
         .route("/api/v1/node/traffic/history", post(node::node_traffic_history))
         .route("/api/v1/node/releases", post(node::node_releases))
+        .route("/api/v1/node/agent-cache/status", post(node::agent_cache_status))
+        .route("/api/v1/node/agent-cache/refresh", post(node::agent_cache_refresh))
         .route("/api/v1/node/upgrade", post(node::node_upgrade))
         .route("/api/v1/node/batch-upgrade", post(node::node_batch_upgrade))
         .route("/api/v1/node/rollback", post(node::node_rollback))
@@ -101,6 +103,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/open_api/agent/challenge", get(node::agent_challenge))
         .route("/api/v1/open_api/agent/install.sh", get(node::agent_install_script))
         .route("/api/v1/open_api/agent/binary", get(node::agent_binary_download))
+        .route(
+            "/api/v1/open_api/agent/release/{version}/{file}",
+            get(crate::agent_cache::agent_release_download),
+        )
         // Tunnels
         .route("/api/v1/tunnel/list", post(tunnel::tunnel_list))
         .route("/api/v1/tunnel/create", post(tunnel::tunnel_create))

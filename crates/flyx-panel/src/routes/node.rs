@@ -1,4 +1,4 @@
-use crate::db::{get_config_value, record_audit};
+use crate::db::record_audit;
 use crate::middleware::AuthUser;
 use crate::nft_sync::{clear_node_nftables, sync_node_nft_forwards, test_node_nftables};
 use crate::routes::helpers::{
@@ -85,7 +85,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
             return err_code(-2, "数据库错误");
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, COALESCE(traffic_adjust_period, 0)
+            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, COALESCE(traffic_adjust_period, 0), COALESCE(download_via_panel, 0)
              FROM node ORDER BY inx ASC, id ASC",
         ) {
             Ok(s) => s,
@@ -142,6 +142,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "trafficAdjustUp": r.get::<_, i64>(36)?,
                 "trafficAdjustDown": r.get::<_, i64>(37)?,
                 "trafficAdjustPeriod": r.get::<_, i64>(38)?,
+                "downloadViaPanel": r.get::<_, i64>(39)? != 0,
                 "http": 0,
                 "tls": 0,
                 "socks": 0,
@@ -243,8 +244,8 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
 
     let key_id = flyx_common::crypto::ws_auth_key_id(&secret);
     if let Err(e) = conn.execute(
-        "INSERT INTO node (name, remark, expiry_time, renewal_cycle, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, created_time, updated_time, status, tcp_listen_addr, udp_listen_addr, inx, forward_mode, notify_events, region, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 0, ?14, ?15, ?16, 'agent', ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+        "INSERT INTO node (name, remark, expiry_time, renewal_cycle, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, created_time, updated_time, status, tcp_listen_addr, udp_listen_addr, inx, forward_mode, notify_events, region, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, download_via_panel)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 0, ?14, ?15, ?16, 'agent', ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         params![
             name,
             opt_str_field(&req, &["remark"]).filter(|s| !s.is_empty()),
@@ -275,6 +276,7 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
             i64_field(&req, &["trafficQuotaGb"], 0),
             str_field(&req, &["trafficCalc"]),
             i64_field(&req, &["trafficResetDay"], 0),
+            if bool_field(&req, &["downloadViaPanel", "download_via_panel"], false) { 1 } else { 0 },
         ],
     ) {
         return err_code(-2, format!("创建服务器失败: {e}"));
@@ -402,6 +404,17 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         if req.get("statusVisible").is_some() {
             let vis = if bool_field(&req, &["statusVisible"], true) { 1 } else { 0 };
             let _ = tx.execute("UPDATE node SET status_visible = ?1 WHERE id = ?2", params![vis, id]);
+        }
+        if req.get("downloadViaPanel").is_some() || req.get("download_via_panel").is_some() {
+            let via = if bool_field(&req, &["downloadViaPanel", "download_via_panel"], false) {
+                1
+            } else {
+                0
+            };
+            let _ = tx.execute(
+                "UPDATE node SET download_via_panel = ?1 WHERE id = ?2",
+                params![via, id],
+            );
         }
         if req.get("trafficQuotaGb").is_some() {
             let _ = tx.execute(
@@ -702,20 +715,36 @@ pub async fn node_install(
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let secret: Option<String> = conn
-        .query_row("SELECT secret FROM node WHERE id = ?1", params![id], |r| r.get(0))
+    let node_row: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT secret, COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+        )
         .optional()
         .ok()
         .flatten();
-    let Some(secret) = secret else {
+    let Some((secret, download_via_panel)) = node_row else {
         return err_msg("服务器不存在");
     };
     if !is_valid_node_secret(&secret) {
         return err_msg("节点密钥格式非法，拒绝生成安装脚本");
     }
 
-    let Some(base_url) = resolve_panel_public_url(&conn) else {
-        return err_msg("请先在系统配置中设置面板公网地址 (ip)");
+    // Panel-channel nodes dial the panel directly (panel_direct_url,
+    // plain http allowed: their network blocks 80/443 egress to the
+    // public https address); other nodes keep the public-url flow.
+    let base_url = if download_via_panel {
+        crate::agent_cache::panel_relay_base(&conn)
+    } else {
+        resolve_panel_public_url(&conn)
+    };
+    let Some(base_url) = base_url else {
+        return err_msg(if download_via_panel {
+            "请先在系统配置中设置面板直连地址 (panel_direct_url，如 http://面板IP:6365) 或面板公网地址 (ip)"
+        } else {
+            "请先在系统配置中设置面板公网地址 (ip)"
+        });
     };
     let panel_host = base_url
         .strip_prefix("https://")
@@ -725,9 +754,17 @@ pub async fn node_install(
     if panel_host.is_empty() || !is_valid_panel_host(panel_host) {
         return err_msg("面板公网地址格式非法，请检查系统配置中的面板地址");
     }
-    if base_url.starts_with("http://") && !is_loopback_panel_host(panel_host) {
+    if base_url.starts_with("http://")
+        && !is_loopback_panel_host(panel_host)
+        && !download_via_panel
+    {
         return err_msg("非本机面板地址必须使用 HTTPS，请将面板公网地址改为 https:// 后重试");
     }
+    let warning = if download_via_panel && base_url.starts_with("http://") {
+        "警告: 该节点经面板通道以明文 HTTP 直连面板安装/升级，安装令牌与节点密钥可能被窃听；发布包完整性由 checksums.txt 校验。能走 HTTPS 时请改用 https 地址。"
+    } else {
+        ""
+    };
     drop(conn);
     let token = state.issue_install_token(id).await;
     info!(node_id = id, "agent install token issued");
@@ -747,6 +784,7 @@ pub async fn node_install(
 
     ok(json!({
         "script": script,
+        "warning": warning,
         "docker": "",
         "dockerPrivileged": "",
         "dockerCompose": "",
@@ -955,21 +993,32 @@ pub async fn agent_install_script(
         );
     }
 
-    let (base_url_opt, secret_opt) = {
+    let (base_url_opt, secret_opt, download_via_panel) = {
         let Ok(conn) = state.db.get() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
         };
-        let secret = conn
+        let row = conn
             .query_row(
-                "SELECT secret FROM node WHERE id = ?1",
+                "SELECT secret, COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
                 params![node_id],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
             )
             .optional()
             .ok()
             .flatten();
-        let url = resolve_panel_public_url(&conn);
-        (url, secret)
+        let (secret, via_panel) = match row {
+            Some((secret, via)) => (Some(secret), via),
+            None => (None, false),
+        };
+        // Panel-channel nodes prefer the direct panel address
+        // (panel_direct_url, http allowed); others keep the public
+        // https address flow unchanged.
+        let url = if via_panel {
+            crate::agent_cache::panel_relay_base(&conn)
+        } else {
+            resolve_panel_public_url(&conn)
+        };
+        (url, secret, via_panel)
     };
     let Some(secret) = secret_opt else {
         return (StatusCode::FORBIDDEN, "node not found").into_response();
@@ -978,7 +1027,15 @@ pub async fn agent_install_script(
         return (StatusCode::FORBIDDEN, "invalid node secret").into_response();
     }
     let Some(base_url) = base_url_opt else {
-        return (StatusCode::BAD_REQUEST, "panel public url not configured").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            if download_via_panel {
+                "panel_direct_url / panel public url not configured"
+            } else {
+                "panel public url not configured"
+            },
+        )
+            .into_response();
     };
 
     let (scheme, rest) = if let Some(r) = base_url.strip_prefix("https://") {
@@ -992,7 +1049,7 @@ pub async fn agent_install_script(
     if !is_valid_panel_host(panel_host) {
         return (StatusCode::BAD_REQUEST, "invalid panel host").into_response();
     }
-    if scheme == "ws" && !is_loopback_panel_host(panel_host) {
+    if scheme == "ws" && !is_loopback_panel_host(panel_host) && !download_via_panel {
         return (
             StatusCode::BAD_REQUEST,
             "panel public url must use HTTPS for non-loopback hosts",
@@ -1004,9 +1061,97 @@ pub async fn agent_install_script(
         if scheme == "wss" { "https" } else { "http" }
     );
 
-    let sha_amd64 = resolve_agent_binary_sha256(&state, "amd64").await;
-    let sha_arm64 = resolve_agent_binary_sha256(&state, "arm64").await;
-    let sha_armv7 = resolve_agent_binary_sha256(&state, "armv7").await;
+    // The binary-acquisition block differs by channel; everything
+    // else in the script (config.json scheme follows the base URL:
+    // http -> ws + allow_insecure_ws, https -> wss) is shared.
+    let download_block = if download_via_panel {
+        // Cache the official package for the panel's own version
+        // first; a failure here is explicit instead of handing out a
+        // script that cannot download anything.
+        let panel_version = env!("CARGO_PKG_VERSION");
+        let cached = match crate::agent_cache::ensure_cached(&state, panel_version).await {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("panel failed to cache agent release v{panel_version}: {e}"),
+                )
+                    .into_response();
+            }
+        };
+        let dl_token = crate::agent_cache::issue_download_token(
+            &state.jwt_secret,
+            node_id,
+            &cached.version,
+            crate::agent_cache::INSTALL_TOKEN_TTL_SECS,
+            Utc::now().timestamp(),
+        );
+        let http_warning = if scheme == "ws" {
+            "echo \"警告: 通过明文 HTTP 从面板下载 agent 发布包，完整性由 checksums.txt 与脚本内嵌 SHA-256 校验，但下载令牌与节点密钥可能被窃听\" >&2\n"
+        } else {
+            ""
+        };
+        format!(
+            r#"ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) ;;
+  *) echo "面板通道安装目前仅支持 amd64 架构 (当前 $ARCH)，终止安装" >&2; exit 1 ;;
+esac
+
+umask 077
+mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
+{http_warning}TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/checksums.txt?token={dl_token}' -o "$TMP_DIR/checksums.txt"
+curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/flrx-linux-amd64.tar.gz?token={dl_token}' -o "$TMP_DIR/flrx-linux-amd64.tar.gz"
+EXPECTED_SHA="$(awk '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == "flrx-linux-amd64.tar.gz") {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
+if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != '{expected_sha}' ]; then
+  echo "checksums.txt 中发布包 SHA-256 缺失或与面板记录不一致，终止安装" >&2
+  exit 1
+fi
+if ! echo "$EXPECTED_SHA  $TMP_DIR/flrx-linux-amd64.tar.gz" | sha256sum -c -; then
+  echo "发布包 SHA-256 校验失败，终止安装" >&2
+  exit 1
+fi
+mkdir -p "$TMP_DIR/extract"
+tar -xzf "$TMP_DIR/flrx-linux-amd64.tar.gz" -C "$TMP_DIR/extract" 'flrx-v{version}/target/release/flyx-agent'
+cp "$TMP_DIR/extract/flrx-v{version}/target/release/flyx-agent" "$BIN_PATH.tmp"
+chmod +x "$BIN_PATH.tmp"
+mv "$BIN_PATH.tmp" "$BIN_PATH"
+"#,
+            version = cached.version,
+            expected_sha = cached.sha256,
+        )
+    } else {
+        let sha_amd64 = resolve_agent_binary_sha256(&state, "amd64").await;
+        let sha_arm64 = resolve_agent_binary_sha256(&state, "arm64").await;
+        let sha_armv7 = resolve_agent_binary_sha256(&state, "armv7").await;
+        format!(
+            r#"ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) EXPECTED_SHA='{sha_amd64}' ;;
+  aarch64|arm64) EXPECTED_SHA='{sha_arm64}' ;;
+  armv7l|armv7|arm) EXPECTED_SHA='{sha_armv7}' ;;
+  *) EXPECTED_SHA='' ;;
+esac
+if [ -z "$EXPECTED_SHA" ]; then
+  echo "面板端未配置对应架构 ($ARCH) 的 flyx-agent 校验指纹，终止安装" >&2
+  exit 1
+fi
+
+umask 077
+mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
+curl -fsSL -H "X-Node-Secret: $NODE_SECRET" '{clean_base}/api/v1/open_api/agent/binary?arch='"$ARCH" -o "$BIN_PATH.tmp"
+if ! echo "$EXPECTED_SHA  $BIN_PATH.tmp" | sha256sum -c -; then
+  rm -f "$BIN_PATH.tmp"
+  echo "flyx-agent 二进制 SHA-256 校验失败，终止安装" >&2
+  exit 1
+fi
+chmod +x "$BIN_PATH.tmp"
+mv "$BIN_PATH.tmp" "$BIN_PATH"
+"#
+        )
+    };
     let insecure_ws_warning = if scheme == "ws" {
         "echo \"警告: 当前面板使用明文 http/ws 连接，存在密钥泄露风险；生产环境请配置 HTTPS 反向代理！\" >&2\n"
     } else {
@@ -1057,29 +1202,7 @@ fi
   fi
 fi
 
-ARCH="$(uname -m)"
-case "$ARCH" in
-  x86_64|amd64) EXPECTED_SHA='{sha_amd64}' ;;
-  aarch64|arm64) EXPECTED_SHA='{sha_arm64}' ;;
-  armv7l|armv7|arm) EXPECTED_SHA='{sha_armv7}' ;;
-  *) EXPECTED_SHA='' ;;
-esac
-if [ -z "$EXPECTED_SHA" ]; then
-  echo "面板端未配置对应架构 ($ARCH) 的 flyx-agent 校验指纹，终止安装" >&2
-  exit 1
-fi
-
-umask 077
-mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
-curl -fsSL -H "X-Node-Secret: $NODE_SECRET" '{clean_base}/api/v1/open_api/agent/binary?arch='"$ARCH" -o "$BIN_PATH.tmp"
-if ! echo "$EXPECTED_SHA  $BIN_PATH.tmp" | sha256sum -c -; then
-  rm -f "$BIN_PATH.tmp"
-  echo "flyx-agent 二进制 SHA-256 校验失败，终止安装" >&2
-  exit 1
-fi
-chmod +x "$BIN_PATH.tmp"
-mv "$BIN_PATH.tmp" "$BIN_PATH"
-
+{download_block}
 (
   umask 077
   cat > "$CFG_DIR/config.json.tmp" <<EOF
@@ -1227,15 +1350,7 @@ pub async fn agent_binary_download(
 }
 
 fn resolve_panel_public_url(conn: &rusqlite::Connection) -> Option<String> {
-    let ip = get_config_value(conn, "ip")?;
-    let trimmed = ip.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.to_string());
-    }
-    Some(format!("https://{trimmed}"))
+    crate::agent_cache::panel_public_base(conn)
 }
 
 pub async fn node_update_order(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1487,40 +1602,15 @@ pub async fn node_traffic_history(
 
 // ---- Node (agent) upgrade / rollback ----
 //
-// The panel only ever sends a version string to the agent; the agent
-// builds the official GitHub release URL itself and verifies
-// checksums.txt before installing (see flyx-agent upgrade module).
+// The panel sends a version string to the agent; the agent builds
+// the official GitHub release URL itself and verifies checksums.txt
+// before installing (see flyx-agent upgrade module). Nodes flagged
+// download_via_panel instead get a panelDownload {token, sha256}
+// payload: the panel caches the verified package first and the agent
+// pulls it from the panel channel (see agent_cache).
 
 fn normalize_release_version(raw: &str) -> Option<String> {
-    let v = raw.trim().trim_start_matches(['v', 'V']);
-    let (core, pre) = match v.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (v, None),
-    };
-    let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    match pre {
-        None => Some(core.to_string()),
-        Some(pre)
-            if !pre.is_empty()
-                && pre.len() <= 32
-                && pre
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-                && !pre.starts_with('.')
-                && !pre.ends_with('.')
-                && !pre.contains("..") =>
-        {
-            Some(format!("{core}-{pre}"))
-        }
-        _ => None,
-    }
+    crate::agent_cache::normalize_version(raw)
 }
 
 /// True when `target` is older than `current` (semver-ish;
@@ -1720,6 +1810,82 @@ async fn resolve_upgrade_version(
         .ok_or_else(|| "没有可用的发布版本".to_string())
 }
 
+/// POST /api/v1/node/agent-cache/status — cached agent release
+/// packages on the panel (for download_via_panel nodes).
+pub async fn agent_cache_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可查看 agent 缓存");
+    }
+    let items: Vec<Value> = crate::agent_cache::list_cached(&state)
+        .iter()
+        .map(|item| item.to_json())
+        .collect();
+    ok(json!({
+        "items": items,
+        "dir": crate::agent_cache::cache_dir(&state.cfg).display().to_string(),
+    }))
+}
+
+/// POST /api/v1/node/agent-cache/refresh {version?, channel?} —
+/// download + verify + cache one release package on the panel.
+/// Without a version, the newest release on the channel (default
+/// stable) is cached.
+pub async fn agent_cache_refresh(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可刷新 agent 缓存");
+    }
+    let channel = {
+        let c = str_field(&req, &["channel"]);
+        if c.trim().is_empty() {
+            "stable".to_string()
+        } else {
+            c
+        }
+    };
+    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), &channel).await
+    {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    match crate::agent_cache::ensure_cached(&state, &version).await {
+        Ok(cached) => {
+            audit_node_action(
+                &state,
+                &auth,
+                "node.agent_cache_refreshed",
+                format!("version={} size={}", cached.version, cached.size),
+            );
+            // The refreshed item, plus the full status shape so the
+            // UI can re-render the cache list without a second call.
+            let mut item = cached.to_json();
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert(
+                    "items".into(),
+                    json!(crate::agent_cache::list_cached(&state)
+                        .iter()
+                        .map(|i| i.to_json())
+                        .collect::<Vec<_>>()),
+                );
+                obj.insert(
+                    "dir".into(),
+                    json!(crate::agent_cache::cache_dir(&state.cfg)
+                        .display()
+                        .to_string()),
+                );
+            }
+            ok(item)
+        }
+        Err(e) => err_msg(e),
+    }
+}
+
 async fn upgrade_one_node(
     state: &AppState,
     auth: &AuthUser,
@@ -1727,13 +1893,15 @@ async fn upgrade_one_node(
     version: &str,
     allow_downgrade: bool,
 ) -> Value {
-    let current_version: Option<Option<String>> = state.db.get().ok().and_then(|conn| {
-        conn.query_row("SELECT version FROM node WHERE id = ?1", params![id], |r| {
-            r.get::<_, Option<String>>(0)
-        })
+    let node_row: Option<(Option<String>, bool)> = state.db.get().ok().and_then(|conn| {
+        conn.query_row(
+            "SELECT version, COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? != 0)),
+        )
         .ok()
     });
-    let Some(current_version) = current_version else {
+    let Some((current_version, download_via_panel)) = node_row else {
         return json!({ "id": id, "success": false, "message": "服务器不存在" });
     };
     // Downgrade needs explicit confirmation; old releases may
@@ -1756,17 +1924,49 @@ async fn upgrade_one_node(
         state,
         auth,
         "node.upgrade_requested",
-        format!("node_id={id} version={version} allow_downgrade={allow_downgrade}"),
+        format!(
+            "node_id={id} version={version} allow_downgrade={allow_downgrade} download_via_panel={download_via_panel}"
+        ),
     );
+    // Panel-channel nodes cannot reach GitHub: cache + verify the
+    // package on the panel first, and only then dispatch, with a
+    // short-lived download token and the expected package hash.
+    let payload = if download_via_panel {
+        broadcast_upgrade_progress(state, id, "downloading", 5, "面板正在缓存并校验发布包").await;
+        match crate::agent_cache::ensure_cached(state, version).await {
+            Ok(cached) => {
+                let token = crate::agent_cache::issue_download_token(
+                    &state.jwt_secret,
+                    id,
+                    version,
+                    crate::agent_cache::TOKEN_TTL_SECS,
+                    Utc::now().timestamp(),
+                );
+                json!({
+                    "version": version,
+                    "allowDowngrade": allow_downgrade,
+                    "panelDownload": { "token": token, "sha256": cached.sha256 },
+                })
+            }
+            Err(e) => {
+                let message = format!("面板缓存发布包失败，未下发升级指令: {e}");
+                broadcast_upgrade_progress(state, id, "failed", 0, &message).await;
+                audit_node_action(
+                    state,
+                    auth,
+                    "node.upgrade_failed",
+                    format!("node_id={id} version={version} error={message}"),
+                );
+                return json!({ "id": id, "success": false, "version": version, "message": message });
+            }
+        }
+    } else {
+        json!({ "version": version, "allowDowngrade": allow_downgrade })
+    };
     broadcast_upgrade_progress(state, id, "downloading", 10, "正在下载并校验新版 agent").await;
     let res = state
         .ws
-        .send_command(
-            id,
-            "AgentUpgrade",
-            json!({ "version": version, "allowDowngrade": allow_downgrade }),
-            Duration::from_secs(300),
-        )
+        .send_command(id, "AgentUpgrade", payload, Duration::from_secs(300))
         .await;
     match res {
         Ok(resp) if resp.success => {

@@ -263,6 +263,26 @@ export const batchUpgradeNodes = (
   );
 export const getNodeReleases = (channel: ReleaseChannel = "stable") =>
   Network.post<NodeReleaseApiItem[]>("/node/releases", { channel });
+
+/** One agent release package the panel has cached for 面板通道 nodes. */
+export interface AgentCacheItem {
+  version: string;
+  size: number;
+  sha256: string;
+  cachedAt: string | number;
+}
+export interface AgentCacheStatus {
+  items: AgentCacheItem[];
+}
+export const getAgentCacheStatus = () =>
+  Network.post<AgentCacheStatus>("/node/agent-cache/status", {});
+/** Download a release package into the panel cache; no version = latest. */
+export const refreshAgentCache = (version?: string) =>
+  Network.post<AgentCacheStatus>(
+    "/node/agent-cache/refresh",
+    version ? { version } : {},
+    { timeout: 5 * 60 * 1000 },
+  );
 export const rollbackNode = (id: number) =>
   Network.post("/node/rollback", { id });
 

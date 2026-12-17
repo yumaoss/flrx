@@ -18,6 +18,7 @@ export interface NodeApiItem {
   regionDetected?: string;
   expiryReminderDismissed?: number;
   syncError?: string;
+  downloadViaPanel?: boolean;
   [key: string]: unknown;
 }
 
@@ -236,6 +237,7 @@ export interface NodeMutationPayload {
   group?: string;
   publicNote?: string;
   statusVisible?: boolean;
+  downloadViaPanel?: boolean;
   price?: number;
   currency?: string;
   trafficQuotaGb?: number;

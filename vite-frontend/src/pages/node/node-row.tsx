@@ -139,6 +139,17 @@ const NodeRowContent = memo(function NodeRowContent({
               {t("远程")}
             </Chip>
           )}
+          {node.downloadViaPanel && (
+            <Chip
+              className="shrink-0"
+              color="primary"
+              size="sm"
+              title={t("agent 升级和内核下载经面板拉取")}
+              variant="flat"
+            >
+              {t("面板通道")}
+            </Chip>
+          )}
           {showExpiry && (
             <Chip
               className="shrink-0"

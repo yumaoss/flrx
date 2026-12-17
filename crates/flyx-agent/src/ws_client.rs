@@ -333,6 +333,11 @@ pub async fn run_agent(
     };
 
     upgrade::set_data_dir(cfg.data_dir.clone());
+    // Panel-channel upgrade endpoint base, derived from the agent's
+    // own config (same origin as the WS connection) — never from a
+    // panel-supplied URL. None only if the scheme config is invalid,
+    // in which case a panelDownload command is refused explicitly.
+    let panel_http_base: Option<Arc<str>> = cfg.http_base_url().ok().map(Arc::from);
     let metrics = Arc::new(std::sync::Mutex::new(MetricsCollector::new()));
 
     // Separate background supervisor and DNS refresh tasks so slow DNS never stalls kernel supervision
@@ -492,6 +497,7 @@ pub async fn run_agent(
                         crypto.clone(),
                         out_tx.clone(),
                         conn_alive.clone(),
+                        panel_http_base.clone(),
                     );
                 }
 
@@ -611,7 +617,7 @@ pub async fn run_agent(
                                         CommandClass::Probe => {
                                             match probe_sem.clone().try_acquire_owned() {
                                                 Ok(permit) => {
-                                                    spawn_probe(cmd, permit, nft.clone(), kernel.clone(), metrics.clone(), crypto.clone(), out_tx.clone());
+                                                    spawn_probe(cmd, permit, nft.clone(), kernel.clone(), metrics.clone(), crypto.clone(), out_tx.clone(), panel_http_base.clone());
                                                 }
                                                 Err(_) => {
                                                     // Shed load with an explicit
@@ -762,13 +768,19 @@ fn spawn_probe(
     metrics: Arc<std::sync::Mutex<MetricsCollector>>,
     crypto: Arc<AesCrypto>,
     out_tx: mpsc::Sender<Message>,
+    panel_http_base: Option<Arc<str>>,
 ) {
     tokio::spawn(async move {
         let _permit = permit;
         let req_id = cmd.request_id.clone();
         let limit = command_timeout(&cmd.r#type);
         let cmd_type = cmd.r#type.clone();
-        match run_probe_with_timeout(dispatch_command(cmd, &nft, &kernel, &metrics), limit).await {
+        match run_probe_with_timeout(
+            dispatch_command(cmd, &nft, &kernel, &metrics, panel_http_base.as_deref()),
+            limit,
+        )
+        .await
+        {
             Some(resp) => reply_response(&crypto, &out_tx, resp, req_id).await,
             None => {
                 warn!(cmd = %cmd_type, "probe command timed out");
@@ -792,6 +804,7 @@ fn spawn_control_lane(
     crypto: Arc<AesCrypto>,
     out_tx: mpsc::Sender<Message>,
     conn_alive: Arc<AtomicBool>,
+    panel_http_base: Option<Arc<str>>,
 ) {
     tokio::spawn(async move {
         let mut last_seq = 0u64;
@@ -815,7 +828,7 @@ fn spawn_control_lane(
             let timeout_req_id = req_id.clone();
             let timeout_cmd_type = cmd_type.clone();
             let (resp, timed_out) = run_control_with_timeout(
-                dispatch_command(cmd, &nft, &kernel, &metrics),
+                dispatch_command(cmd, &nft, &kernel, &metrics, panel_http_base.as_deref()),
                 limit,
                 move || {
                     warn!(cmd = %timeout_cmd_type, "control command exceeded timeout; operation continues to completion");
@@ -847,6 +860,7 @@ async fn dispatch_command(
     nft: &NftForwardManager,
     kernel: &KernelManager,
     metrics: &Arc<std::sync::Mutex<MetricsCollector>>,
+    panel_http_base: Option<&str>,
 ) -> CommandResponse {
     let cmd_type = cmd.r#type.as_str();
     match cmd_type {
@@ -965,15 +979,36 @@ async fn dispatch_command(
         },
         "TuneCancel" => ok_resp("TuneCancelResponse", "ok", None, cmd.request_id),
         "AgentUpgrade" => match serde_json::from_value::<AgentUpgradeRequest>(cmd.data) {
-            Ok(req) => match upgrade::upgrade_agent_with_options(&req.version, req.allow_downgrade).await {
-                Ok(out) => ok_resp(
-                    "AgentUpgradeResponse",
-                    out.message,
-                    Some(json!({ "version": out.version, "staged": out.staged })),
-                    cmd.request_id,
-                ),
-                Err(e) => err_resp("AgentUpgradeResponse", e.to_string(), cmd.request_id),
-            },
+            Ok(req) => {
+                // Panel channel: base URL from the agent's own config
+                // only; the panel supplies just token + pinned hash.
+                let panel = match (req.panel_download, panel_http_base) {
+                    (Some(pd), Some(base)) => Some(upgrade::PanelDownload {
+                        base_url: base.to_string(),
+                        token: pd.token,
+                        sha256: pd.sha256,
+                    }),
+                    (Some(_), None) => {
+                        return err_resp(
+                            "AgentUpgradeResponse",
+                            "面板要求走面板通道升级，但 agent 无法从自身配置推导面板 HTTP 地址（scheme 配置无效），已拒绝",
+                            cmd.request_id,
+                        )
+                    }
+                    (None, _) => None,
+                };
+                match upgrade::upgrade_agent_with_options(&req.version, req.allow_downgrade, panel)
+                    .await
+                {
+                    Ok(out) => ok_resp(
+                        "AgentUpgradeResponse",
+                        out.message,
+                        Some(json!({ "version": out.version, "staged": out.staged })),
+                        cmd.request_id,
+                    ),
+                    Err(e) => err_resp("AgentUpgradeResponse", e.to_string(), cmd.request_id),
+                }
+            }
             Err(e) => err_resp("AgentUpgradeResponse", format!("参数错误: {e}"), cmd.request_id),
         },
         "AgentRollback" => match upgrade::rollback_agent().await {

@@ -99,6 +99,7 @@ fn is_dangerous_config_key(key: &str) -> bool {
             | "fetch_allow_local"
             | "github_proxy_enabled"
             | "github_proxy_url"
+            | "panel_direct_url"
             | "ip"
             | "panel_domain"
             | "panel_url"
@@ -440,6 +441,19 @@ fn prepare_config_value(
 ) -> Result<String, String> {
     if let Some(kept) = mask_keep_existing(key, val, get_config_value(conn, key)) {
         return Ok(kept);
+    }
+    if key == "panel_direct_url" {
+        // Direct panel address for download_via_panel nodes, baked
+        // into install scripts and agent download URLs: only a bare
+        // http(s)://host[:port] origin may be stored.
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        return crate::agent_cache::normalize_panel_base_url(trimmed).ok_or_else(|| {
+            "panel_direct_url 格式非法：应为 http://面板IP:6365 形式（仅协议+主机+端口，无路径/查询/userinfo）"
+                .to_string()
+        });
     }
     if key != "github_oauth_secret" && !crate::master_key::is_encrypted_config_key(key) {
         return Ok(val.to_string());
@@ -1167,8 +1181,11 @@ pub async fn system_check_updates(
 // When the mirror is this panel, agents cannot present an admin JWT, so
 // the panel signs the download URL it hands to the agent with a
 // short-lived token (see sign_github_proxy_url). Direct use requires an
-// admin session. Either way the proxy only serves allow-listed GitHub
-// hosts, only while `github_proxy_enabled` is on, and caps the body.
+// admin session and `github_proxy_enabled`; a valid panel signature is
+// enough on its own (the panel only signs for download_via_panel nodes
+// and panel-mirror kernel downloads, which must work even when the
+// global acceleration switch is off). Either way the proxy only serves
+// allow-listed GitHub hosts and caps the body.
 // ---------------------------------------------------------------------------
 
 const GITHUB_PROXY_MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -1304,9 +1321,6 @@ pub async fn github_proxy(
         .ok()
         .and_then(|conn| get_config_value(&conn, "github_proxy_enabled"))
         .is_some_and(|v| config_truthy(&v));
-    if !enabled {
-        return (StatusCode::FORBIDDEN, "GitHub 加速未开启").into_response();
-    }
     // Optional signed-token segment issued to agents by the panel.
     // The signature covers the normalized upstream URL (path+query),
     // so it is verified only after normalization.
@@ -1323,8 +1337,15 @@ pub async fn github_proxy(
     let signed_ok = token.as_deref().is_some_and(|t| {
         github_proxy_token_valid(&state.jwt_secret, t, Utc::now().timestamp(), &upstream)
     });
-    if !signed_ok && !github_proxy_admin_authorized(&state, &headers) {
-        return (StatusCode::UNAUTHORIZED, "需要管理员登录或有效的面板签名").into_response();
+    if !signed_ok {
+        // Unsigned use is admin-only and still gated by the global
+        // acceleration switch; signed agent downloads are not.
+        if !enabled {
+            return (StatusCode::FORBIDDEN, "GitHub 加速未开启").into_response();
+        }
+        if !github_proxy_admin_authorized(&state, &headers) {
+            return (StatusCode::UNAUTHORIZED, "需要管理员登录或有效的面板签名").into_response();
+        }
     }
     match fetch_public_http_bytes(&upstream, Some("flyx-panel"), GITHUB_PROXY_MAX_BYTES).await {
         Ok((body, upstream_headers)) => {
@@ -1621,7 +1642,7 @@ async fn backup_export_inner(
     }
 
     if has("nodes") {
-        payload.insert("nodes".into(), dump_table(&conn, "SELECT id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time FROM node", |r| {
+        payload.insert("nodes".into(), dump_table(&conn, "SELECT id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, COALESCE(download_via_panel, 0) FROM node", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -1647,6 +1668,7 @@ async fn backup_export_inner(
                 "trafficCalc": r.get::<_, String>(21)?,
                 "trafficResetDay": r.get::<_, i64>(22)?,
                 "createdTime": r.get::<_, i64>(23)?,
+                "downloadViaPanel": r.get::<_, i64>(24)? != 0,
                 "forwardMode": "agent",
             }))
         }));
@@ -2426,13 +2448,19 @@ pub async fn backup_import(
                     let traffic_calc = n.get("trafficCalc").and_then(|v| v.as_str()).unwrap_or("");
                     let traffic_reset_day = n.get("trafficResetDay").and_then(|v| v.as_i64()).unwrap_or(0);
                     let created_time = n.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    // Old backups have no such field: default off.
+                    let download_via_panel = match n.get("downloadViaPanel").or_else(|| n.get("download_via_panel")) {
+                        Some(Value::Bool(b)) => i64::from(*b),
+                        Some(v) => i64::from(v.as_i64().unwrap_or(0) != 0),
+                        None => 0,
+                    };
 
                     let key_id = flyx_common::crypto::ws_auth_key_id(secret);
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO node (id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 0, 'agent')
+                            "INSERT INTO node (id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode, download_via_panel)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 0, 'agent', ?27)
                              ON CONFLICT(id) DO UPDATE SET
                                 name = excluded.name,
                                 secret = excluded.secret,
@@ -2457,31 +2485,33 @@ pub async fn backup_import(
                                 traffic_quota_gb = excluded.traffic_quota_gb,
                                 traffic_calc = excluded.traffic_calc,
                                 traffic_reset_day = excluded.traffic_reset_day,
+                                download_via_panel = excluded.download_via_panel,
                                 updated_time = excluded.updated_time",
                             params![
                                 id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips,
                                 port, interface_name, remark, expiry_time, renewal_cycle,
                                 tcp_listen_addr, udp_listen_addr, inx, region, group_name,
                                 public_note, price, currency, traffic_quota_gb, traffic_calc,
-                                traffic_reset_day, created_time, now
+                                traffic_reset_day, created_time, now, download_via_panel
                             ],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO node (name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0, 'agent')
+                            "INSERT INTO node (name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode, download_via_panel)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0, 'agent', ?26)
                              ON CONFLICT(secret) DO UPDATE SET
                                 name = excluded.name,
                                 key_id = excluded.key_id,
                                 server_ip = excluded.server_ip,
                                 port = excluded.port,
+                                download_via_panel = excluded.download_via_panel,
                                 updated_time = excluded.updated_time",
                             params![
                                 name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips,
                                 port, interface_name, remark, expiry_time, renewal_cycle,
                                 tcp_listen_addr, udp_listen_addr, inx, region, group_name,
                                 public_note, price, currency, traffic_quota_gb, traffic_calc,
-                                traffic_reset_day, created_time, now
+                                traffic_reset_day, created_time, now, download_via_panel
                             ],
                         )
                     };
@@ -3460,7 +3490,7 @@ mod tests {
     fn dangerous_and_importable_config_keys() {
         for key in [
             "admin_password_login_disabled", "notify_telegram_api_base",
-            "fetch_allow_local", "github_proxy_url", "ip", "geodata_files",
+            "fetch_allow_local", "github_proxy_url", "panel_direct_url", "ip", "geodata_files",
             "captcha_enabled", "status_page_enabled", "status_page_title",
             "status_theme_src_default", "status_theme_selected",
         ] {

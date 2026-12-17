@@ -197,7 +197,8 @@ CREATE TABLE IF NOT EXISTS node (
     traffic_adjust_up INTEGER NOT NULL DEFAULT 0,
     traffic_adjust_down INTEGER NOT NULL DEFAULT 0,
     traffic_adjust_period INTEGER NOT NULL DEFAULT 0,
-    key_id TEXT NOT NULL DEFAULT ''
+    key_id TEXT NOT NULL DEFAULT '',
+    download_via_panel INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tunnel (
@@ -993,6 +994,12 @@ fn ensure_node_columns(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if !cols.iter().any(|c| c == "download_via_panel") {
+        conn.execute(
+            "ALTER TABLE node ADD COLUMN download_via_panel INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_node_key_id ON node(key_id)",
         [],
@@ -1282,5 +1289,29 @@ mod tests {
             .query_row("SELECT AVG(swap_usage) FROM node_metric", [], |r| r.get(0))
             .unwrap();
         assert!((avg_swap - 12.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn node_download_via_panel_column_migrates_old_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                secret TEXT NOT NULL UNIQUE,
+                key_id TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO node (name, secret, key_id) VALUES ('n1', 's1', 'k1');",
+        )
+        .unwrap();
+        ensure_node_columns(&conn).unwrap();
+        // Idempotent on an already-migrated table.
+        ensure_node_columns(&conn).unwrap();
+        let via: i64 = conn
+            .query_row("SELECT download_via_panel FROM node WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(via, 0);
     }
 }

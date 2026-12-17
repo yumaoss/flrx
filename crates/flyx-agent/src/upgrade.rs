@@ -4,8 +4,18 @@
 //! constructs the download URL itself from the fixed official repo
 //! (github.com/yumaoss/flrx), fetches `checksums.txt` from the same
 //! release, and refuses to install anything whose SHA-256 does not
-//! match the pinned checksum. No URL, mirror, or hash is accepted
-//! from the panel.
+//! match the pinned checksum. No URL or mirror is accepted from the
+//! panel.
+//!
+//! Panel channel: agents that cannot reach GitHub (e.g. port 443
+//! blocked) may instead fetch the same release files from the panel
+//! itself, which caches them. The panel then also sends a
+//! short-lived download token and the bundle's pinned SHA-256, but
+//! still no URL: the endpoint is built from the agent's own panel
+//! config, redirects are refused outright (so the panel cannot
+//! bounce the agent to an external host), and `checksums.txt` from
+//! the panel must agree with the pinned hash before the bundle is
+//! even downloaded. The token never appears in logs or errors.
 //!
 //! Install strategy: back up the running binary to `<exe>.bak`, then
 //! atomically rename the verified new binary over `<exe>` and restart
@@ -265,6 +275,137 @@ pub fn parse_checksum(text: &str, asset: &str) -> Option<String> {
     None
 }
 
+/// Panel-channel upgrade download: fetch the release bundle and
+/// `checksums.txt` from the panel's cache instead of GitHub.
+/// `base_url` MUST come from the agent's own config
+/// (`AgentConfig::http_base_url`, same origin as the WS connection);
+/// only `token`/`sha256` are panel-supplied, and no panel-supplied
+/// URL is ever accepted.
+pub struct PanelDownload {
+    pub base_url: String,
+    pub token: String,
+    pub sha256: String,
+}
+
+// Manual Debug: the token is a credential and must never reach a log.
+impl std::fmt::Debug for PanelDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PanelDownload")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .field("sha256", &self.sha256)
+            .finish()
+    }
+}
+
+/// Validate a panel-pinned SHA-256: exactly 64 hex chars, returned
+/// lowercased. Anything else is rejected before any download.
+pub fn validate_sha256_hex(raw: &str) -> Result<String> {
+    let v = raw.trim();
+    if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("面板下发的 sha256 格式无效（须为 64 位十六进制），拒绝升级");
+    }
+    Ok(v.to_ascii_lowercase())
+}
+
+/// Validate the download token's charset. Tokens are expected to be
+/// URL-safe already; whitespace/control/non-ASCII is rejected, and
+/// anything outside the RFC 3986 unreserved set is percent-encoded
+/// when the URL is built, so a token can never break out of its
+/// query parameter.
+fn validate_panel_token(token: &str) -> Result<()> {
+    if token.is_empty() || token.len() > 1024 {
+        bail!("面板下发的下载令牌为空或过长，拒绝升级");
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("面板下发的下载令牌含非法字符，拒绝升级");
+    }
+    Ok(())
+}
+
+fn percent_encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Validate the panel base URL (agent's own config): http(s) origin
+/// with no query/fragment/userinfo, returned without trailing `/`.
+fn normalize_panel_base_url(raw: &str) -> Result<String> {
+    let base = raw.trim().trim_end_matches('/');
+    let rest = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .ok_or_else(|| anyhow!("面板地址不是 http(s) URL，无法走面板通道升级"))?;
+    if rest.is_empty()
+        || rest.bytes().any(|b| !b.is_ascii_graphic())
+        || rest.contains(['?', '#', '@'])
+    {
+        bail!("面板地址格式无效，无法走面板通道升级");
+    }
+    Ok(base.to_string())
+}
+
+/// Panel release endpoint for one file:
+/// `{base}/api/v1/open_api/agent/release/v{version}/{file}?token={token}`.
+/// `version` is normalized here so the `v` prefix is added exactly
+/// once; `file` is restricted to the two release files the agent
+/// ever fetches. The returned URL contains the token — never log it;
+/// use [`panel_release_label`] for messages.
+pub fn panel_release_url(base_url: &str, version: &str, file: &str, token: &str) -> Result<String> {
+    if file != "checksums.txt"
+        && file != asset_name("amd64")
+        && file != asset_name("arm64")
+    {
+        bail!("面板通道不允许下载文件 {file}");
+    }
+    validate_panel_token(token)?;
+    let base = normalize_panel_base_url(base_url)?;
+    let version = normalize_version(version)?;
+    Ok(format!(
+        "{base}/api/v1/open_api/agent/release/v{version}/{file}?token={}",
+        percent_encode_query_value(token)
+    ))
+}
+
+/// Token-free form of the panel endpoint, safe for logs/errors.
+fn panel_release_label(base_url: &str, version: &str, file: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    format!("{base}/api/v1/open_api/agent/release/v{version}/{file}?token=<redacted>")
+}
+
+/// Cross-check panel-served `checksums.txt` against the hash the
+/// panel pinned in the upgrade command. Both must agree: this stops
+/// a stale/poisoned panel cache (or a checksums file swapped
+/// independently of the command) from re-pinning a different bundle
+/// than the one the panel announced. Returns the expected bundle
+/// hash on success.
+pub fn verify_panel_checksum(
+    checksums_text: &str,
+    asset: &str,
+    panel_sha256: &str,
+) -> Result<String> {
+    let pinned = validate_sha256_hex(panel_sha256)?;
+    let listed = parse_checksum(checksums_text, asset).ok_or_else(|| {
+        anyhow!(
+            "面板通道 checksums.txt 不含 {asset}（面板缓存可能未就绪或架构不符），拒绝升级"
+        )
+    })?;
+    if listed != pinned {
+        bail!(
+            "面板通道哈希不一致：checksums.txt 中 {asset} 为 {listed}，面板下发 sha256 为 {pinned}，拒绝升级（请检查面板发布包缓存）"
+        );
+    }
+    Ok(pinned)
+}
+
 fn hex_digest(hasher: Sha256) -> String {
     hasher
         .finalize()
@@ -336,9 +477,13 @@ fn create_unique_file(dir: &Path, prefix: &str, mode: u32) -> Result<(TempFileGu
     bail!("无法在 {} 创建唯一临时文件", dir.display())
 }
 
+/// `label` is what error messages show; it differs from `url` on
+/// the panel channel, where the URL carries the download token.
+/// reqwest errors are stripped of their URL for the same reason.
 async fn download_capped(
     client: &reqwest::Client,
     url: &str,
+    label: &str,
     cap: u64,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
@@ -348,19 +493,25 @@ async fn download_capped(
         .timeout(timeout)
         .send()
         .await
-        .with_context(|| format!("下载失败: {url}"))?;
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("下载失败: {label}"))?;
     if !resp.status().is_success() {
-        bail!("下载失败: {url} 返回 HTTP {}", resp.status());
+        bail!("下载失败: {label} 返回 HTTP {}", resp.status());
     }
     if let Some(len) = resp.content_length() {
         if len > cap {
-            bail!("下载文件过大（{len} 字节，上限 {cap}）: {url}");
+            bail!("下载文件过大（{len} 字节，上限 {cap}）: {label}");
         }
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.context("读取下载内容失败")? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url())
+        .context("读取下载内容失败")?
+    {
         if buf.len() as u64 + chunk.len() as u64 > cap {
-            bail!("下载文件超过大小上限 {cap} 字节: {url}");
+            bail!("下载文件超过大小上限 {cap} 字节: {label}");
         }
         buf.extend_from_slice(&chunk);
     }
@@ -372,6 +523,7 @@ async fn download_capped(
 async fn download_to_file_capped(
     client: &reqwest::Client,
     url: &str,
+    label: &str,
     cap: u64,
     timeout: Duration,
     file: &mut std::fs::File,
@@ -382,21 +534,27 @@ async fn download_to_file_capped(
         .timeout(timeout)
         .send()
         .await
-        .with_context(|| format!("下载失败: {url}"))?;
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("下载失败: {label}"))?;
     if !resp.status().is_success() {
-        bail!("下载失败: {url} 返回 HTTP {}", resp.status());
+        bail!("下载失败: {label} 返回 HTTP {}", resp.status());
     }
     if let Some(len) = resp.content_length() {
         if len > cap {
-            bail!("下载文件过大（{len} 字节，上限 {cap}）: {url}");
+            bail!("下载文件过大（{len} 字节，上限 {cap}）: {label}");
         }
     }
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
-    while let Some(chunk) = resp.chunk().await.context("读取下载内容失败")? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url())
+        .context("读取下载内容失败")?
+    {
         total += chunk.len() as u64;
         if total > cap {
-            bail!("下载文件超过大小上限 {cap} 字节: {url}");
+            bail!("下载文件超过大小上限 {cap} 字节: {label}");
         }
         hasher.update(&chunk);
         file.write_all(&chunk).context("写入下载临时文件失败")?;
@@ -943,15 +1101,22 @@ pub struct UpgradeOutcome {
 /// Download, verify and install `version`, then schedule a restart.
 /// The caller replies to the panel before the restart fires.
 pub async fn upgrade_agent(raw_version: &str) -> Result<UpgradeOutcome> {
-    upgrade_agent_with_options(raw_version, false).await
+    upgrade_agent_with_options(raw_version, false, None).await
 }
 
 /// Downgrades require explicit confirmation (`allow_downgrade`),
 /// enforced here on the agent as well as in the panel: an old
 /// release may reintroduce fixed vulnerabilities.
+///
+/// `panel`: when present, checksums + bundle are fetched from the
+/// panel's release cache instead of GitHub (see [`PanelDownload`]).
+/// There is deliberately no fallback between channels: a panel
+/// channel failure is reported as such, never silently retried
+/// against GitHub (which is exactly what these agents cannot reach).
 pub async fn upgrade_agent_with_options(
     raw_version: &str,
     allow_downgrade: bool,
+    panel: Option<PanelDownload>,
 ) -> Result<UpgradeOutcome> {
     let version = normalize_version(raw_version)?;
     let current = crate::config::AGENT_VERSION;
@@ -960,14 +1125,28 @@ pub async fn upgrade_agent_with_options(
             "目标版本 v{version} 低于当前版本 v{current}，降级需要显式确认（allowDowngrade），已拒绝"
         );
     }
+    // Validate panel inputs up front (pinned hash format, token
+    // charset, base URL) so a malformed command fails before any
+    // network traffic. The pinned hash is normalized once here.
+    let panel = match panel {
+        Some(mut pd) => {
+            pd.sha256 = validate_sha256_hex(&pd.sha256)?;
+            pd.base_url = normalize_panel_base_url(&pd.base_url)?;
+            validate_panel_token(&pd.token)?;
+            Some(pd)
+        }
+        None => None,
+    };
     let started = std::time::Instant::now();
     let arch = release_arch()?;
     let asset = asset_name(arch);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(AGENT_UPGRADE_BUDGET)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+    // Panel channel: no redirects at all — the panel must serve the
+    // file itself, never bounce the agent to an external host.
+    // GitHub channel: only official release hosts (see policy).
+    let redirect_policy = if panel.is_some() {
+        reqwest::redirect::Policy::none()
+    } else {
+        reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error(anyhow!("下载重定向次数过多"));
             }
@@ -990,39 +1169,90 @@ pub async fn upgrade_agent_with_options(
                 ));
             }
             attempt.follow()
-        }))
+        })
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(AGENT_UPGRADE_BUDGET)
+        .redirect(redirect_policy)
         .build()
         .context("创建下载客户端失败")?;
 
+    // (url, token-free label) for one release file on the active
+    // channel. The label is the only form allowed in messages.
+    let file_endpoint = |file: &str| -> Result<(String, String)> {
+        match &panel {
+            Some(pd) => Ok((
+                panel_release_url(&pd.base_url, &version, file, &pd.token)?,
+                panel_release_label(&pd.base_url, &version, file),
+            )),
+            None => {
+                let url = release_url(&version, file);
+                Ok((url.clone(), url))
+            }
+        }
+    };
+    if panel.is_some() {
+        info!(%version, %asset, "agent upgrade via panel channel");
+    }
+
     // Checksums first: a missing asset line (e.g. arm64 before an
     // arm64 bundle exists) is an explicit error, never a fallback.
-    let sums_url = release_url(&version, "checksums.txt");
-    let sums = download_capped(
+    // On the panel channel checksums.txt must additionally agree
+    // with the hash pinned in the upgrade command.
+    let (sums_url, sums_label) = file_endpoint("checksums.txt")?;
+    // Inner errors carry only the token-free label, so embedding
+    // them keeps the HTTP status visible in the reported message.
+    let sums = match download_capped(
         &client,
         &sums_url,
+        &sums_label,
         MAX_CHECKSUMS_BYTES,
         CHECKSUMS_TIMEOUT,
     )
     .await
-    .with_context(|| format!("获取 v{version} 的 checksums.txt 失败，该版本可能不存在"))?;
+    {
+        Ok(sums) => sums,
+        Err(e) if panel.is_some() => bail!(
+            "面板通道下载 v{version} 的 checksums.txt 失败：{e}；请检查面板发布包缓存是否就绪、下载令牌是否过期"
+        ),
+        Err(e) => {
+            return Err(
+                e.context(format!("获取 v{version} 的 checksums.txt 失败，该版本可能不存在"))
+            )
+        }
+    };
     let sums_text = String::from_utf8_lossy(&sums);
-    let expected = parse_checksum(&sums_text, &asset).ok_or_else(|| {
-        anyhow!("v{version} 发布包不含 {asset}（{arch} 架构暂无官方发布包），无法升级")
-    })?;
+    let expected = match &panel {
+        Some(pd) => verify_panel_checksum(&sums_text, &asset, &pd.sha256)?,
+        None => parse_checksum(&sums_text, &asset).ok_or_else(|| {
+            anyhow!("v{version} 发布包不含 {asset}（{arch} 架构暂无官方发布包），无法升级")
+        })?,
+    };
 
     // Stream the bundle to a staging temp file, hashing on the way;
     // extract only the agent entry, also streamed to a temp file.
     let dir = staging_dir();
     let (bundle_guard, mut bundle_file) = create_unique_file(&dir, ".bundle-", 0o600)?;
-    let bundle_url = release_url(&version, &asset);
-    let actual = download_to_file_capped(
+    let (bundle_url, bundle_label) = file_endpoint(&asset)?;
+    let bundle_result = download_to_file_capped(
         &client,
         &bundle_url,
+        &bundle_label,
         MAX_BUNDLE_BYTES,
         bundle_download_timeout(started.elapsed())?,
         &mut bundle_file,
     )
-    .await?;
+    .await;
+    // Panel failures get an explicit channel hint; GitHub failures
+    // keep their original message (URL + HTTP status) untouched.
+    let actual = match (&panel, bundle_result) {
+        (Some(_), Err(e)) => bail!(
+            "面板通道下载 v{version} 发布包 {asset} 失败：{e}；请检查面板发布包缓存是否就绪、下载令牌是否过期"
+        ),
+        (_, result) => result?,
+    };
     drop(bundle_file);
     if actual != expected {
         bail!("SHA-256 校验失败：期望 {expected}，实际 {actual}，拒绝安装");
@@ -1226,6 +1456,112 @@ mod tests {
         assert_eq!(parse_checksum(text, "missing.tar.gz"), None);
         assert_eq!(parse_checksum("notahash  flrx-linux-amd64.tar.gz", "flrx-linux-amd64.tar.gz"), None);
     }
+
+    #[test]
+    fn panel_release_url_building() {
+        // Version normalized, exactly one `v` prefix; trailing slash
+        // on the base tolerated.
+        assert_eq!(
+            panel_release_url(
+                "http://203.0.113.7:6365/",
+                "v4.1.0",
+                "checksums.txt",
+                "tok123"
+            )
+            .unwrap(),
+            "http://203.0.113.7:6365/api/v1/open_api/agent/release/v4.1.0/checksums.txt?token=tok123"
+        );
+        assert_eq!(
+            panel_release_url(
+                "https://panel.example.com",
+                "4.1.0-rc.1",
+                "flrx-linux-amd64.tar.gz",
+                "a-b_c.d~e"
+            )
+            .unwrap(),
+            "https://panel.example.com/api/v1/open_api/agent/release/v4.1.0-rc.1/flrx-linux-amd64.tar.gz?token=a-b_c.d~e"
+        );
+        // Token is percent-encoded: it cannot break out of the query.
+        let url = panel_release_url(
+            "http://panel:6365",
+            "4.1.0",
+            "checksums.txt",
+            "a&b=c+d/e",
+        )
+        .unwrap();
+        assert!(url.ends_with("?token=a%26b%3Dc%2Bd%2Fe"), "{url}");
+        // Only the two release files; no path traversal via file,
+        // version, or base URL.
+        for (base, version, file, token) in [
+            ("http://panel:6365", "4.1.0", "../secret", "tok"),
+            ("http://panel:6365", "4.1.0", "flrx-linux-amd64.tar.gz/../x", "tok"),
+            ("http://panel:6365", "../4.1.0", "checksums.txt", "tok"),
+            ("ftp://panel", "4.1.0", "checksums.txt", "tok"),
+            ("http://panel:6365?x=1", "4.1.0", "checksums.txt", "tok"),
+            ("http://user@panel:6365", "4.1.0", "checksums.txt", "tok"),
+            ("http://panel:6365", "4.1.0", "checksums.txt", ""),
+            ("http://panel:6365", "4.1.0", "checksums.txt", "has space"),
+            ("http://panel:6365", "4.1.0", "checksums.txt", "line\nbreak"),
+        ] {
+            assert!(
+                panel_release_url(base, version, file, token).is_err(),
+                "{base} {version} {file} {token:?}"
+            );
+        }
+        // Label never contains the token.
+        let label = panel_release_label("http://panel:6365/", "4.1.0", "checksums.txt");
+        assert_eq!(
+            label,
+            "http://panel:6365/api/v1/open_api/agent/release/v4.1.0/checksums.txt?token=<redacted>"
+        );
+        // Debug output redacts the token too.
+        let pd = PanelDownload {
+            base_url: "http://panel:6365".into(),
+            token: "supersecrettoken".into(),
+            sha256: "a".repeat(64),
+        };
+        assert!(!format!("{pd:?}").contains("supersecrettoken"));
+    }
+
+    #[test]
+    fn panel_sha256_format_validation() {
+        let good = "d7d09a548f227f1a2e87aa34abec0a46cc47f6e58d39a456ddcbd9c982adf4fb";
+        assert_eq!(validate_sha256_hex(good).unwrap(), good);
+        assert_eq!(validate_sha256_hex(&good.to_ascii_uppercase()).unwrap(), good);
+        for bad in [
+            String::new(),
+            "abc123".to_string(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "g".repeat(64),
+            format!("sha256:{good}"),
+        ] {
+            assert!(validate_sha256_hex(&bad).is_err(), "{bad:?}");
+        }
+        // Surrounding whitespace is trimmed before validation.
+        assert!(validate_sha256_hex(&format!(" {good} ")).is_ok());
+    }
+
+    #[test]
+    fn panel_checksum_must_match_pinned_hash() {
+        let asset = "flrx-linux-amd64.tar.gz";
+        let pinned = "d7d09a548f227f1a2e87aa34abec0a46cc47f6e58d39a456ddcbd9c982adf4fb";
+        let sums = format!("{pinned}  {asset}\n");
+        assert_eq!(verify_panel_checksum(&sums, asset, pinned).unwrap(), pinned);
+        // Uppercase pinned hash from the panel still matches.
+        assert!(verify_panel_checksum(&sums, asset, &pinned.to_ascii_uppercase()).is_ok());
+        // checksums.txt disagrees with the pinned hash: refuse.
+        let other = "a".repeat(64);
+        let err = verify_panel_checksum(&format!("{other}  {asset}\n"), asset, pinned)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("哈希不一致"), "{err}");
+        // Asset missing from panel checksums: refuse, no fallback.
+        assert!(verify_panel_checksum(&sums, "flrx-linux-arm64.tar.gz", pinned).is_err());
+        // Malformed pinned hash: refuse before trusting checksums.
+        assert!(verify_panel_checksum(&sums, asset, "not-a-hash").is_err());
+    }
+
     fn elf_header(class: u8, data: u8, e_type: u16, machine: u16) -> Vec<u8> {
         let mut b = vec![0u8; 64];
         b[..4].copy_from_slice(b"\x7fELF");

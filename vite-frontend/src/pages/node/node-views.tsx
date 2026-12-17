@@ -288,6 +288,16 @@ const NodeCardBody = memo(function NodeCardBody({
                 {t("远程")}
               </Chip>
             )}
+            {node.downloadViaPanel && (
+              <Chip
+                color="primary"
+                size="sm"
+                title={t("agent 升级和内核下载经面板拉取")}
+                variant="flat"
+              >
+                {t("面板通道")}
+              </Chip>
+            )}
             {sortable && listeners && (
               <span
                 className="cursor-grab touch-none p-0.5 text-default-300 transition-opacity hover:text-default-500 active:cursor-grabbing sm:opacity-0 sm:group-hover:opacity-100"

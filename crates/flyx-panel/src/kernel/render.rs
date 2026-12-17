@@ -2489,9 +2489,39 @@ pub fn build_kernel_apply_request(
     let (node_id, kernel_type, version, enabled) = krow;
     // The acceleration switch gates the mirror: off means direct
     // GitHub downloads even if a proxy URL is still configured.
+    // Exception: download_via_panel nodes cannot reach GitHub at
+    // all, so their kernel downloads always relay through the panel
+    // (direct address first), regardless of the global switch; the
+    // signed URL is accepted by the proxy endpoint on signature
+    // alone (see routes::config::github_proxy).
+    let download_via_panel = conn
+        .query_row(
+            "SELECT COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+            params![node_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some_and(|v| v != 0);
     let proxy_enabled = get_config_value(conn, "github_proxy_enabled")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
-    let mirror = if proxy_enabled {
+    let mirror = if download_via_panel {
+        match crate::agent_cache::panel_relay_base(conn) {
+            Some(base) => format!("{base}/api/v1/open_api/gh"),
+            None => {
+                tracing::warn!(
+                    node_id,
+                    "download_via_panel node has no panel_direct_url/ip configured; kernel download falls back to global mirror setting"
+                );
+                if proxy_enabled {
+                    get_config_value(conn, "github_proxy_url").unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            }
+        }
+    } else if proxy_enabled {
         get_config_value(conn, "github_proxy_url").unwrap_or_default()
     } else {
         String::new()

@@ -537,10 +537,44 @@ pub struct ServiceCheckRequest {
     pub allow_private: bool,
 }
 
+/// Panel-channel release download (for agents that cannot reach
+/// GitHub, e.g. port 443 blocked): the panel has cached the release
+/// bundle + checksums.txt and issues a short-lived token for
+/// `GET {panel}/api/v1/open_api/agent/release/v{version}/{file}?token=…`.
+/// Only the token and the bundle's pinned SHA-256 cross the wire —
+/// never a URL: the agent builds the endpoint from its own panel
+/// config, refuses redirects, and requires checksums.txt to agree
+/// with `sha256` before installing anything.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct PanelDownloadRequest {
+    /// Short-lived download token for the panel release endpoint.
+    #[serde(default)]
+    pub token: String,
+    /// Expected SHA-256 (64 hex) of the release bundle for the
+    /// agent's architecture, as pinned by the panel from the
+    /// official checksums.txt.
+    #[serde(default)]
+    pub sha256: String,
+}
+
+// Manual Debug: the token is a credential and must never reach a log.
+impl std::fmt::Debug for PanelDownloadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PanelDownloadRequest")
+            .field("token", &"<redacted>")
+            .field("sha256", &self.sha256)
+            .finish()
+    }
+}
+
 /// Panel -> agent: upgrade the agent binary to a published release.
 /// Only the version crosses the wire; the agent constructs the
 /// official GitHub release URL itself and verifies checksums.txt,
 /// so a compromised panel cannot point the agent at arbitrary code.
+/// When `panel_download` is present the bundle is instead fetched
+/// from the panel itself (see [`PanelDownloadRequest`]); the base
+/// URL still comes from the agent's own config, never the panel.
+/// Absent on old panels (agent uses GitHub); ignored by old agents.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AgentUpgradeRequest {
     #[serde(default)]
@@ -548,6 +582,8 @@ pub struct AgentUpgradeRequest {
     /// Explicit admin confirmation for installing an older release.
     #[serde(default, rename = "allowDowngrade")]
     pub allow_downgrade: bool,
+    #[serde(default, rename = "panelDownload", skip_serializing_if = "Option::is_none")]
+    pub panel_download: Option<PanelDownloadRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -556,4 +592,33 @@ pub struct TuneApplyRequest {
     pub profile: String,
     #[serde(default)]
     pub sysctl: HashMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_upgrade_panel_download_compat() {
+        // Old panel: no panelDownload field -> None (GitHub channel).
+        let req: AgentUpgradeRequest =
+            serde_json::from_str(r#"{"version":"4.1.0","allowDowngrade":true}"#).unwrap();
+        assert!(req.panel_download.is_none());
+        // New panel: panelDownload parsed.
+        let req: AgentUpgradeRequest = serde_json::from_str(
+            r#"{"version":"4.1.0","panelDownload":{"token":"abc123","sha256":"d7d09a548f227f1a2e87aa34abec0a46cc47f6e58d39a456ddcbd9c982adf4fb"}}"#,
+        )
+        .unwrap();
+        let pd = req.panel_download.unwrap();
+        assert_eq!(pd.token, "abc123");
+        assert_eq!(pd.sha256.len(), 64);
+        // Serializing without panel download omits the field, so an
+        // old agent sees exactly the old wire shape.
+        let wire = serde_json::to_string(&AgentUpgradeRequest {
+            version: "4.1.0".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!wire.contains("panelDownload"), "{wire}");
+    }
 }
