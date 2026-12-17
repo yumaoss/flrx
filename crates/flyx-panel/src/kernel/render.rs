@@ -776,6 +776,13 @@ pub fn split_categories_json() -> Value {
 /// always-forbidden subset, so a `private -> direct` rule can never
 /// re-open metadata/loopback; RFC1918 egress additionally requires
 /// the agent-local allow_private_targets policy (nft egress guard).
+/// Xray parses ::ffff:a.b.c.d/N as an IPv4 CIDR and rejects prefix
+/// lengths >32, so mapped entries (whose IPv4 equivalents are already
+/// in the tables) must not reach xray routing rules.
+fn xray_cidrs(cidrs: &[&'static str]) -> Vec<&'static str> {
+    cidrs.iter().copied().filter(|c| !c.starts_with("::ffff:")).collect()
+}
+
 fn private_category_cidrs() -> Vec<&'static str> {
     EGRESS_PRIVATE_CIDRS
         .iter()
@@ -803,6 +810,9 @@ fn expand_matchers(kernel_type: &str, ib_id: i64, rule: &SplitRule) -> Result<Ma
         }
         if code == "private" || code == "lan" {
             for cidr in private_category_cidrs() {
+                if kernel_type == "xray" && cidr.starts_with("::ffff:") {
+                    continue;
+                }
                 m.ips.push(cidr.to_string());
             }
             return Ok(());
@@ -2885,7 +2895,7 @@ fn render_xray(
             routing_rules.push(json!({
                 "type": "field",
                 "inboundTag": [&in_tag],
-                "ip": EGRESS_PRIVATE_CIDRS,
+                "ip": xray_cidrs(EGRESS_PRIVATE_CIDRS),
                 "outboundTag": "block",
             }));
             // Unmatched traffic: default_block wins over a default
@@ -3017,7 +3027,7 @@ fn render_xray(
     // (routeOnly) supplies a spoofed SNI/Host domain.
     let mut all_rules = vec![json!({
         "type": "field",
-        "ip": ALWAYS_FORBIDDEN_CIDRS,
+        "ip": xray_cidrs(ALWAYS_FORBIDDEN_CIDRS),
         "outboundTag": "block",
     })];
     all_rules.extend(routing_rules);
