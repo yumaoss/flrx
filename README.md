@@ -25,6 +25,7 @@
   - 节点下载通道：节点默认直连 GitHub 下载 agent 包、内核与 geodata；开启「下载走面板通道」（`download_via_panel`）的节点改经面板拉取——面板先从 GitHub 下载、校验并缓存后直供，适用于封 443 的国内机器，需在系统设置填写「面板直连地址」
   - 登录入口固定为 `/login`（根路径未登录自动跳转），可与 Cloudflare Zero Trust Access 配合：面板经 cloudflared 域名访问时，在 Zero Trust → Access → Applications 新建 Self-hosted 应用（域名填面板域名、Path 填 `login`，策略选邮箱/IdP），访问登录页先过 Cloudflare 验证；再在系统设置「安全与登录 → Cloudflare Zero Trust」填团队域名与 AUD Tag 并启用，面板会对登录 API 本地校验 Cloudflare Access JWT（RS256 验签 + iss/aud/exp），绕过页面直打登录 API 或直连面板 IP:端口登录都会被拒绝。只护 `/login` 时订阅与 agent 通道不受影响。被锁在外面时设置环境变量 `FLYX_DISABLE_CF_ACCESS=1` 重启面板恢复
   - TOTP 两步验证：个人资料页扫码添加（二维码本地生成），密码登录叠加 6 位验证码或一次性恢复码；通行证/GitHub 登录不叠加。secret 主密钥加密存储，加密备份含、明文备份掩码，管理员可重置他人两步验证
+  - 面板在线升级：设置页检查更新后点升级按钮即可升级面板自身（官方发布包 SHA-256 校验、root path-unit helper 应用、健康检查失败自动回滚）；旧版本首次启用需以 root 重跑一次 `install-panel.sh` 安装自升级触发单元
 
 ## 构建指南
 
@@ -61,6 +62,8 @@ cargo test --workspace
 chmod +x scripts/install-panel.sh scripts/install-agent.sh
 sudo ./scripts/install-panel.sh
 ```
+
+安装脚本同时安装面板自升级触发单元（`flyx-panel-upgrade.path`/`.service`）并启用，之后可在面板设置页在线升级面板自身；从旧版本升级上来的机器首次需重跑一次本脚本启用该功能。
 
 默认监听 `127.0.0.1:6365`（避免直接明文暴露公网），首次启动会自动生成随机管理员初始密码并写入 `/var/lib/flyx-panel/initial-admin-password`（或通过 `FLYX_INIT_ADMIN_PASSWORD` 指定），首次登录必须修改默认密码后方可使用管理接口。
 
@@ -101,7 +104,7 @@ panel.example.com {
 - 订阅流量计量走内核 stats API：Xray 入站可计量；sing-box 官方构建不含 `with_v2ray_api`，其协议（Hysteria2/TUIC/AnyTLS/Naïve 等）不计量（面板日志与前端文案会标注，带该 tag 的自定义构建可计量）。WireGuard/Snell/Mieru/共享密码 Shadowsocks/ShadowTLS 不计量，流量上限对这些协议不触发。
 - 在线 IP 统计暂不支持（内核不提供 per-user 源 IP）：在线 IP 上限不会触发暂停/停用；24 小时订阅拉取 IP 限制与拉取记录可用。
 - 备份导入为两步流程（预览 → 确认敏感项后落库）；SNI mux fallback 仅允许 loopback 目标。
-- 外部内核下载镜像需在 agent 本地配置 `download_hosts`（官方 GitHub 直连与面板通道不受影响）；checksums 未签名。
+- 外部内核下载镜像需在 agent 本地配置 `download_hosts`（官方 GitHub 直连与面板通道不受影响）；checksums 未签名（面板在线升级同此口径：信任 GitHub 账号与 TLS）。
 - 无 arm64 发布包；Passkey 需 HTTPS 域名且未在全部认证器上实测；Loon/QX 订阅字段按公开惯例生成，未在真实客户端逐一验证。
 
 ## 许可证

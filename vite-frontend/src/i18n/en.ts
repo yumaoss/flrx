@@ -627,6 +627,38 @@ export const EN_DICT: Record<string, string> = {
     "Leave empty to upgrade to the latest version in the active channel",
   检查更新: "Check for Updates",
   立即升级: "Upgrade Now",
+  在线升级: "Online Upgrade",
+  "下载新版发布包并校验完整性，校验失败不会继续升级":
+    "The new release package is downloaded and verified; the upgrade stops if verification fails",
+  "升级前自动备份当前版本，健康检查失败时自动回滚":
+    "The current version is backed up first and restored automatically if the health check fails",
+  "升级过程中面板会短暂重启，期间页面可能暂时无法访问":
+    "The panel restarts briefly during the upgrade and may be unreachable for a moment",
+  "升级到 v{version}": "Upgrade to v{version}",
+  未在升级: "No upgrade running",
+  "正在下载新版发布包…": "Downloading the new release package…",
+  "正在校验发布包…": "Verifying the release package…",
+  "正在应用升级…": "Applying the upgrade…",
+  "正在重启面板…": "Restarting the panel…",
+  升级成功: "Upgrade successful",
+  升级失败: "Upgrade failed",
+  "升级失败，已自动回滚": "Upgrade failed and was rolled back automatically",
+  "面板重启中…": "Panel is restarting…",
+  刷新页面: "Refresh Page",
+  "新版已生效，刷新页面后即可使用新版界面":
+    "The new version is live; refresh the page to use the new interface",
+  "升级状态查询超时，请稍后刷新页面查看结果":
+    "Timed out waiting for the upgrade status; refresh the page later to check the result",
+  "升级成功，请刷新页面": "Upgrade successful, please refresh the page",
+  启动升级失败: "Failed to start the upgrade",
+  "启动升级失败，请重试": "Failed to start the upgrade, please retry",
+  "已开始升级到 {target}": "Upgrading to {target}",
+  "目标版本 {target} 低于当前版本 v{current}，降级可能重新引入已修复的问题，也可能与现有数据不兼容。确定要降级吗？":
+    "Target version {target} is lower than the current version v{current}. Downgrading may reintroduce fixed issues and may be incompatible with existing data. Downgrade anyway?",
+  "确定重新安装当前版本 {target} 吗？升级前会自动备份，过程中面板会短暂重启。":
+    "Reinstall the current version {target}? A backup is taken first and the panel restarts briefly.",
+  "确定升级到 {target} 吗？升级前会自动备份，健康检查失败会自动回滚，过程中面板会短暂重启。":
+    "Upgrade to {target}? A backup is taken first, the upgrade rolls back automatically if the health check fails, and the panel restarts briefly.",
   选择导出内容: "Select Data to Export",
   导出内容: "Export Selection",
   选择导入内容: "Select Data to Import",

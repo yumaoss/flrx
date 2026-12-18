@@ -677,7 +677,7 @@ async fn full_panel_and_agent_nft_flow() {
     // 12. Config page endpoints (/system/version, /system/storage, /status-theme/list, /kernel/capabilities)
     let sys_ver = api_post(&client, &host, "/api/v1/system/version", Some(&token), json!({})).await;
     assert_eq!(sys_ver["code"], 0);
-    assert_eq!(sys_ver["data"]["capability"]["capable"], false);
+    assert!(sys_ver["data"]["capability"]["capable"].is_boolean());
 
     let sys_storage = client
         .get(format!("http://{host}/api/v1/system/storage"))

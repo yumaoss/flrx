@@ -82,7 +82,7 @@ if [ ! -f "$REPO_ROOT/target/release/flyx-panel" ] || [ ! -d "$REPO_ROOT/vite-fr
   exit 1
 fi
 
-mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$DATA_DIR/themes" "$DATA_DIR/agent-bin"
+mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$DATA_DIR/themes" "$DATA_DIR/agent-bin" "$DATA_DIR/upgrade"
 chown root:flyx "$CONFIG_DIR" 2>/dev/null || true
 
 if ! id -u flyx >/dev/null 2>&1; then
@@ -151,15 +151,33 @@ chmod 750 "$DATA_DIR"
 chown -R root:flyx "$DATA_DIR/agent-bin"
 chmod 750 "$DATA_DIR/agent-bin"
 chmod 755 "$DATA_DIR/agent-bin/flyx-agent" 2>/dev/null || true
+# Self-upgrade staging/request dir: panel (flyx) writes request.json
+# here, the root path-unit helper consumes it. Set ownership/mode
+# explicitly after the recursive chown above so re-running the
+# installer to enable online upgrade always leaves it correct.
+mkdir -p "$DATA_DIR/upgrade"
+chown flyx:flyx "$DATA_DIR/upgrade"
+chmod 750 "$DATA_DIR/upgrade"
 chown root:flyx "$CONFIG_DIR/env"
 chmod 640 "$CONFIG_DIR/env"
 
 install -m 0644 "$SCRIPT_DIR/flyx-panel.service" /etc/systemd/system/flyx-panel.service
+install -m 0644 "$SCRIPT_DIR/flyx-panel-upgrade.service" /etc/systemd/system/flyx-panel-upgrade.service
+install -m 0644 "$SCRIPT_DIR/flyx-panel-upgrade.path" /etc/systemd/system/flyx-panel-upgrade.path
+# A stale pending request must not fire the moment the path unit is
+# (re)enabled: this install just put the bundle version in place,
+# so any earlier online-upgrade request is superseded. The admin
+# can click upgrade again if a newer version is wanted.
+if [ -f "$DATA_DIR/upgrade/request.json" ]; then
+  echo "已清除残留的面板自升级请求（本次安装已取代该请求，如需更新版本请在面板重新发起升级）"
+  rm -f "$DATA_DIR/upgrade/request.json"
+fi
 systemctl daemon-reload
 systemctl enable flyx-panel
+systemctl enable --now flyx-panel-upgrade.path
 systemctl restart flyx-panel
 
-echo "FLYX Panel (Rust) 已安装并启动！"
+echo "FLYX Panel (Rust) 已安装并启动！面板内在线升级已启用（设置页检查更新后点升级按钮）"
 if [ "$FRESH_ENV" -eq 1 ]; then
   echo "监听地址: ${BIND_ADDR}:${PORT}（公网暴露请前置 Caddy/Nginx HTTPS 反向代理，或显式设置 PANEL_BIND=0.0.0.0）"
   INIT_PWD_FILE="${DATA_DIR}/initial-admin-password"

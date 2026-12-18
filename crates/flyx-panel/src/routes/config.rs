@@ -1,7 +1,9 @@
+use crate::config::PanelConfig;
 use crate::db::{get_config_value, record_audit, set_config_value};
 use crate::middleware::AuthUser;
 use crate::routes::helpers::{
-    err_code, err_msg, extract_client_ip, i64_field, ok, ok_empty, str_field, ApiResult,
+    bool_field, err_code, err_msg, extract_client_ip, i64_field, ok, ok_empty, str_field,
+    ApiResult,
 };
 use crate::routes::node::is_valid_node_secret;
 use crate::state::AppState;
@@ -928,21 +930,65 @@ pub async fn audit_list(State(state): State<AppState>, Json(req): Json<Value>) -
     ok(json!(rows))
 }
 
-/// Panel self-upgrade is intentionally not offered: the panel runs as
-/// an unprivileged user and cannot replace its own root-owned binary or
-/// restart its systemd unit. `capable` stays false with honest manual
-/// instructions; there is no /system/upgrade endpoint.
-fn system_upgrade_capability() -> Value {
-    let deploy_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.display().to_string()))
-        .unwrap_or_default();
-    json!({
-        "capable": false,
-        "reasons": ["不支持面板内在线自升级：请下载新版发布包，校验 checksums.txt 后手动替换二进制与前端文件并重启服务"],
-        "deployDir": deploy_dir,
-        "backendContainer": "",
-    })
+/// Real self-upgrade capability: the panel runs unprivileged and
+/// cannot replace its own root-owned binary, so online upgrade goes
+/// through the root systemd path-unit helper (see
+/// crate::self_upgrade). `capable`/`reasons` reflect the actual
+/// install layout; a missing path unit tells the admin to re-run
+/// install-panel.sh once.
+fn system_upgrade_capability(cfg: &PanelConfig) -> Value {
+    crate::self_upgrade::capability_json(cfg)
+}
+
+/// POST /api/v1/system/upgrade — admin only. Starts the async
+/// download/verify/trigger pipeline and returns immediately;
+/// progress is polled via /system/upgrade/status.
+pub async fn system_upgrade(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let Some(Extension(user)) = auth else {
+        return err_code(403, "无权执行面板升级");
+    };
+    if user.role_id != 0 {
+        return err_code(403, "仅管理员可执行面板升级");
+    }
+    let version = str_field(&req, &["version", "targetVersion"]);
+    if version.is_empty() {
+        return err_msg("缺少目标版本号");
+    }
+    let confirm_downgrade = bool_field(&req, &["confirmDowngrade", "confirm_downgrade"], false);
+    match crate::self_upgrade::start_upgrade(
+        state.clone(),
+        &version,
+        confirm_downgrade,
+        &user.username,
+    ) {
+        Ok(data) => {
+            audit_backup(
+                &state,
+                &Some(Extension(user.clone())),
+                "system.upgrade",
+                &format!("version={version} actor={}", user.username),
+            );
+            ok(data)
+        }
+        Err(message) => err_msg(message),
+    }
+}
+
+/// POST /api/v1/system/upgrade/status — admin only. Merged
+/// in-memory + result.json state; survives the upgrade restart.
+pub async fn system_upgrade_status(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+) -> ApiResult {
+    let is_admin = matches!(auth, Some(Extension(ref u)) if u.role_id == 0);
+    if !is_admin {
+        return err_code(403, "仅管理员可查看面板升级状态");
+    }
+    ok(crate::self_upgrade::status_json(&state.cfg))
 }
 
 /// Normalize a requested release channel. The frontend speaks
@@ -1057,13 +1103,13 @@ pub async fn system_version(State(state): State<AppState>, Json(req): Json<Value
                 "checkedAt": cached.checked_at_ms,
                 "channel": channel_label,
                 "reason": if has_update {
-                    "发现新版本，请下载发布包后手动升级二进制并重启服务"
+                    "发现新版本，可点升级按钮在线升级"
                 } else {
                     "当前已是最新版本"
                 },
                 "releaseUrl": cached.release_url,
                 "notes": cached.notes,
-                "capability": system_upgrade_capability(),
+                "capability": system_upgrade_capability(&state.cfg),
             }))
         }
         None => ok(json!({
@@ -1076,7 +1122,7 @@ pub async fn system_version(State(state): State<AppState>, Json(req): Json<Value
             "reason": "尚未检查更新，点击“检查更新”获取最新版本",
             "releaseUrl": "https://github.com/yumaoss/flrx/releases",
             "notes": "",
-            "capability": system_upgrade_capability(),
+            "capability": system_upgrade_capability(&state.cfg),
         })),
     }
 }
@@ -1210,13 +1256,13 @@ pub async fn system_check_updates(
         "checkedAt": checked_at,
         "channel": channel_label,
         "reason": if has_update {
-            "发现新版本，请下载发布包后手动升级二进制并重启服务"
+            "发现新版本，可点升级按钮在线升级"
         } else {
             "当前已是最新版本"
         },
         "releaseUrl": release_url,
         "notes": notes,
-        "capability": system_upgrade_capability(),
+        "capability": system_upgrade_capability(&state.cfg),
         "releases": releases,
     }))
 }

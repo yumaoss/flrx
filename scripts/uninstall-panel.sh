@@ -11,12 +11,17 @@ if [ "${1:-}" = "--purge" ]; then
   PURGE=1
 fi
 
+systemctl stop flyx-panel-upgrade.path 2>/dev/null || true
+systemctl disable flyx-panel-upgrade.path 2>/dev/null || true
+systemctl stop flyx-panel-upgrade.service 2>/dev/null || true
 systemctl stop flyx-panel 2>/dev/null || true
 systemctl disable flyx-panel 2>/dev/null || true
-rm -f /etc/systemd/system/flyx-panel.service
+rm -f /etc/systemd/system/flyx-panel.service \
+  /etc/systemd/system/flyx-panel-upgrade.service \
+  /etc/systemd/system/flyx-panel-upgrade.path
 systemctl daemon-reload
 
-rm -f /usr/local/bin/flyx-panel
+rm -f /usr/local/bin/flyx-panel /usr/local/bin/flyx-panel.bak /usr/local/bin/flyx-panel.bak.sha256
 rm -rf /opt/flyx-panel
 
 if [ "$PURGE" -eq 1 ]; then

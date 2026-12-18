@@ -1,0 +1,24 @@
+[Unit]
+Description=FLYX Panel self-upgrade helper (root, triggered by flyx-panel-upgrade.path)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/bin/flyx-panel --self-upgrade-apply
+EnvironmentFile=-/etc/flyx-panel/env
+UMask=0027
+TimeoutStartSec=900
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

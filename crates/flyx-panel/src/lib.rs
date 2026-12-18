@@ -15,6 +15,7 @@ pub mod nft_sync;
 pub mod notify;
 pub mod notify_events;
 pub mod routes;
+pub mod self_upgrade;
 pub mod state;
 pub mod totp;
 pub mod ws_hub;

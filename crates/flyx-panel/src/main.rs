@@ -4,8 +4,35 @@ use flyx_panel::db::init_pool;
 use tokio::sync::watch;
 use tracing::info;
 
+const USAGE: &str = "usage: flyx-panel [--version | --self-upgrade-apply]";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Argument handling before any config/logging setup: the systemd
+    // unit runs with no arguments (serve), `--version` is the
+    // self-upgrade smoke probe, and `--self-upgrade-apply` is the
+    // root helper triggered by flyx-panel-upgrade.path.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(|a| a.as_str()).collect::<Vec<_>>().as_slice() {
+        [] => {}
+        ["--version"] | ["-V"] => {
+            println!("flyx-panel {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        ["--help"] | ["-h"] => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        ["--self-upgrade-apply"] => {
+            std::process::exit(flyx_panel::self_upgrade::run_self_upgrade_apply());
+        }
+        _ => {
+            eprintln!("flyx-panel: unknown argument(s): {}", args.join(" "));
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

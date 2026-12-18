@@ -1,6 +1,8 @@
 import type {
   SystemUpgradeCheckApiData,
   SystemUpgradeReleaseApiItem,
+  SystemUpgradeState,
+  SystemUpgradeStatusApiData,
   SystemUpgradeVersionApiData,
 } from "@/api/types";
 
@@ -39,6 +41,8 @@ import {
   getStorageSummary,
   getSystemUpgradeVersion,
   checkSystemUpgrade,
+  startSystemUpgrade,
+  getSystemUpgradeStatus,
   getGithubInfo,
   listPasskeys,
 } from "@/api";
@@ -91,6 +95,7 @@ import {
 } from "@/config/tunnel-quality";
 import {
   type UpdateReleaseChannel,
+  compareVersions,
   getUpdateReleaseChannel,
 } from "@/utils/version-update";
 import {
@@ -414,7 +419,7 @@ const SEARCH_EXTRA: Array<[SectionKey, string, string?]> = [
   ["backup", "导入数据"],
   ["backup", "数据库占用"],
   ["backup", "上传到 GitHub Gist", "自动上传、加密密码"],
-  ["system", "检查更新", "最新版本、手动升级"],
+  ["system", "检查更新", "最新版本、在线升级"],
   ["system", "审计日志", "操作记录"],
 ];
 
@@ -461,6 +466,56 @@ const describeBackground = (value?: string) => {
   if (/^(https?:|data:|\/|blob:)/.test(value)) return "自定义图片";
 
   return `纯色 ${value}`;
+};
+
+// In-panel self-upgrade progress (backend: POST /system/upgrade[/status]).
+const SYSTEM_UPGRADE_STATE_LABELS: Record<SystemUpgradeState, string> = {
+  idle: "未在升级",
+  downloading: "正在下载新版发布包…",
+  verifying: "正在校验发布包…",
+  applying: "正在应用升级…",
+  restarting: "正在重启面板…",
+  success: "升级成功",
+  failed: "升级失败",
+  rolled_back: "升级失败，已自动回滚",
+};
+
+const SYSTEM_UPGRADE_ACTIVE_STATES: SystemUpgradeState[] = [
+  "downloading",
+  "verifying",
+  "applying",
+  "restarting",
+];
+
+const SYSTEM_UPGRADE_POLL_INTERVAL_MS = 3000;
+// Polling gives up after ~3 minutes; the panel restart mid-upgrade makes
+// status requests fail for a while, which must not stop the polling.
+const SYSTEM_UPGRADE_POLL_TIMEOUT_MS = 3 * 60 * 1000;
+// A finished upgrade found on page load is only shown while it is recent.
+const SYSTEM_UPGRADE_RECENT_MS = 30 * 60 * 1000;
+
+const stripVersionPrefix = (version: string) =>
+  version.trim().replace(/^v/i, "");
+
+/** updatedAt may be unix seconds, unix ms or an ISO string; null if unknown. */
+const parseUpgradeUpdatedAt = (
+  updatedAt: number | string | undefined,
+): number | null => {
+  if (typeof updatedAt === "number" && updatedAt > 0) {
+    return updatedAt < 1e12 ? updatedAt * 1000 : updatedAt;
+  }
+  if (typeof updatedAt === "string" && updatedAt) {
+    const numeric = Number(updatedAt);
+
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return numeric < 1e12 ? numeric * 1000 : numeric;
+    }
+    const parsed = Date.parse(updatedAt);
+
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+
+  return null;
 };
 
 export default function ConfigPage() {
@@ -592,6 +647,22 @@ export default function ConfigPage() {
   >([]);
   const [systemUpgradeCheckedChannel, setSystemUpgradeCheckedChannel] =
     useState<UpdateReleaseChannel | null>(null);
+  const [systemUpgradeStatus, setSystemUpgradeStatus] =
+    useState<SystemUpgradeStatusApiData | null>(null);
+  // Target version of the upgrade request currently being sent, if any.
+  const [systemUpgradeStartingVersion, setSystemUpgradeStartingVersion] =
+    useState<string | null>(null);
+  // Status polls keep failing (panel restarting mid-upgrade).
+  const [systemUpgradeUnreachable, setSystemUpgradeUnreachable] =
+    useState(false);
+  const [systemUpgradePollTimedOut, setSystemUpgradePollTimedOut] =
+    useState(false);
+  const systemUpgradePollTimerRef = useRef<ReturnType<
+    typeof setTimeout
+  > | null>(null);
+  const systemUpgradePollDeadlineRef = useRef(0);
+  const systemUpgradePollFailuresRef = useRef(0);
+  const systemUpgradeUnmountedRef = useRef(false);
   const [previewLoadFailed, setPreviewLoadFailed] = useState<
     Partial<Record<BrandPreviewKey, boolean>>
   >({});
@@ -605,6 +676,17 @@ export default function ConfigPage() {
   const [altLoginBound, setAltLoginBound] = useState<boolean | null>(null);
   const systemUpgradeReleasesMatchChannel =
     systemUpgradeCheckedChannel === updateChannel;
+  const systemUpgradeCapability =
+    systemUpgradeInfo?.capability ?? systemUpgradeStatus?.capability;
+  const systemUpgradeCapable = systemUpgradeCapability?.capable === true;
+  const systemUpgradeActive =
+    systemUpgradeStatus !== null &&
+    SYSTEM_UPGRADE_ACTIVE_STATES.includes(systemUpgradeStatus.state);
+  const systemUpgradeInProgress =
+    systemUpgradeStartingVersion !== null || systemUpgradeActive;
+  const showSystemUpgradeButton =
+    systemUpgradeCapable &&
+    Boolean(systemUpgradeInfo?.hasUpdate && systemUpgradeInfo.latestVersion);
 
   // 权限检查
   useEffect(() => {
@@ -690,11 +772,219 @@ export default function ConfigPage() {
     }
   };
 
+  const stopSystemUpgradePolling = () => {
+    if (systemUpgradePollTimerRef.current !== null) {
+      clearTimeout(systemUpgradePollTimerRef.current);
+      systemUpgradePollTimerRef.current = null;
+    }
+  };
+
+  // Stop upgrade polling when the page unmounts.
+  useEffect(() => {
+    systemUpgradeUnmountedRef.current = false;
+
+    return () => {
+      systemUpgradeUnmountedRef.current = true;
+      if (systemUpgradePollTimerRef.current !== null) {
+        clearTimeout(systemUpgradePollTimerRef.current);
+        systemUpgradePollTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const syncSystemUpgradeCapability = (
+    capability: SystemUpgradeStatusApiData["capability"] | undefined,
+  ) => {
+    if (!capability) return;
+    setSystemUpgradeInfo((prev) =>
+      prev ? { ...prev, capability } : prev,
+    );
+  };
+
+  const applySystemUpgradeStatus = (status: SystemUpgradeStatusApiData) => {
+    setSystemUpgradeStatus(status);
+    syncSystemUpgradeCapability(status.capability);
+  };
+
+  const pollSystemUpgradeStatus = async (): Promise<void> => {
+    let status: SystemUpgradeStatusApiData | null = null;
+
+    try {
+      const response = await getSystemUpgradeStatus();
+
+      if (response.code === 0 && response.data?.state) {
+        status = response.data;
+      }
+    } catch {
+      status = null;
+    }
+    if (systemUpgradeUnmountedRef.current) return;
+
+    const scheduleNextPoll = () => {
+      stopSystemUpgradePolling();
+      systemUpgradePollTimerRef.current = setTimeout(() => {
+        systemUpgradePollTimerRef.current = null;
+        void pollSystemUpgradeStatus();
+      }, SYSTEM_UPGRADE_POLL_INTERVAL_MS);
+    };
+
+    if (status) {
+      systemUpgradePollFailuresRef.current = 0;
+      setSystemUpgradeUnreachable(false);
+      applySystemUpgradeStatus(status);
+      if (SYSTEM_UPGRADE_ACTIVE_STATES.includes(status.state)) {
+        if (Date.now() < systemUpgradePollDeadlineRef.current) {
+          scheduleNextPoll();
+        } else {
+          setSystemUpgradePollTimedOut(true);
+        }
+      } else {
+        stopSystemUpgradePolling();
+        if (status.state === "success") {
+          toast.success(tr("升级成功，请刷新页面"));
+        } else if (
+          status.state === "failed" ||
+          status.state === "rolled_back"
+        ) {
+          toast.error(tr(SYSTEM_UPGRADE_STATE_LABELS[status.state]));
+        }
+      }
+
+      return;
+    }
+
+    // The panel restarts mid-upgrade, so failed polls are expected for a
+    // while: keep retrying until the deadline instead of giving up.
+    systemUpgradePollFailuresRef.current += 1;
+    if (systemUpgradePollFailuresRef.current >= 2) {
+      setSystemUpgradeUnreachable(true);
+    }
+    if (Date.now() < systemUpgradePollDeadlineRef.current) {
+      scheduleNextPoll();
+    } else {
+      setSystemUpgradeUnreachable(false);
+      setSystemUpgradePollTimedOut(true);
+    }
+  };
+
+  const startSystemUpgradePolling = () => {
+    if (systemUpgradeUnmountedRef.current) return;
+    stopSystemUpgradePolling();
+    systemUpgradePollFailuresRef.current = 0;
+    setSystemUpgradeUnreachable(false);
+    setSystemUpgradePollTimedOut(false);
+    systemUpgradePollDeadlineRef.current =
+      Date.now() + SYSTEM_UPGRADE_POLL_TIMEOUT_MS;
+    systemUpgradePollTimerRef.current = setTimeout(() => {
+      systemUpgradePollTimerRef.current = null;
+      void pollSystemUpgradeStatus();
+    }, SYSTEM_UPGRADE_POLL_INTERVAL_MS);
+  };
+
+  // On page load, surface an upgrade that is still running (and resume
+  // polling it) or one that finished recently.
+  const loadSystemUpgradeStatus = async () => {
+    try {
+      const response = await getSystemUpgradeStatus();
+
+      if (response.code !== 0 || !response.data?.state) return;
+      const status = response.data;
+
+      if (SYSTEM_UPGRADE_ACTIVE_STATES.includes(status.state)) {
+        applySystemUpgradeStatus(status);
+        startSystemUpgradePolling();
+      } else if (status.state !== "idle") {
+        const updatedAt = parseUpgradeUpdatedAt(status.updatedAt);
+
+        if (
+          updatedAt === null ||
+          Date.now() - updatedAt <= SYSTEM_UPGRADE_RECENT_MS
+        ) {
+          applySystemUpgradeStatus(status);
+        } else {
+          syncSystemUpgradeCapability(status.capability);
+        }
+      } else {
+        syncSystemUpgradeCapability(status.capability);
+      }
+    } catch {
+      // Version info still shows without the upgrade status.
+    }
+  };
+
+  const handleStartSystemUpgrade = async (targetVersion: string) => {
+    if (!targetVersion || systemUpgradeInProgress) return;
+    const currentVersion = systemUpgradeInfo?.currentVersion || "";
+    const comparison = currentVersion
+      ? compareVersions(targetVersion, currentVersion)
+      : 1;
+    const isDowngrade = comparison < 0;
+    const displayTarget = `v${stripVersionPrefix(targetVersion)}`;
+    const confirmMessage = isDowngrade
+      ? tr(
+          "目标版本 {target} 低于当前版本 v{current}，降级可能重新引入已修复的问题，也可能与现有数据不兼容。确定要降级吗？",
+          {
+            target: displayTarget,
+            current: stripVersionPrefix(currentVersion),
+          },
+        )
+      : comparison === 0
+        ? tr(
+            "确定重新安装当前版本 {target} 吗？升级前会自动备份，过程中面板会短暂重启。",
+            { target: displayTarget },
+          )
+        : tr(
+            "确定升级到 {target} 吗？升级前会自动备份，健康检查失败会自动回滚，过程中面板会短暂重启。",
+            { target: displayTarget },
+          );
+
+    if (!window.confirm(confirmMessage)) return;
+
+    setSystemUpgradeStartingVersion(targetVersion);
+    setSystemUpgradePollTimedOut(false);
+    setSystemUpgradeUnreachable(false);
+    try {
+      const response = await startSystemUpgrade(targetVersion, isDowngrade);
+
+      if (response.code === 0) {
+        toast.success(tr("已开始升级到 {target}", { target: displayTarget }));
+        if (response.data?.state && response.data.state !== "idle") {
+          applySystemUpgradeStatus(response.data);
+        } else {
+          // Seed the progress display until the first status poll lands.
+          setSystemUpgradeStatus((prev) => ({
+            state: "downloading",
+            version: targetVersion,
+            message: "",
+            updatedAt: Date.now(),
+            capability: prev?.capability ??
+              systemUpgradeCapability ?? {
+                capable: true,
+                reasons: [],
+                deployDir: "",
+                backendContainer: "",
+              },
+          }));
+        }
+        startSystemUpgradePolling();
+      } else {
+        toast.error(response.msg || tr("启动升级失败"));
+        // An upgrade may already be running; show and follow it instead.
+        void loadSystemUpgradeStatus();
+      }
+    } catch {
+      toast.error(tr("启动升级失败，请重试"));
+    } finally {
+      setSystemUpgradeStartingVersion(null);
+    }
+  };
+
   useEffect(() => {
     const timer = setTimeout(() => {
       loadConfigs(initialConfigs);
       loadStorageSummary();
       void loadSystemUpgradeInfo();
+      void loadSystemUpgradeStatus();
       void Promise.allSettled([getGithubInfo(), listPasskeys()]).then(
         ([gh, pk]) => {
           const githubBound =
@@ -1950,17 +2240,17 @@ export default function ConfigPage() {
                 </dd>
                 <dt className="text-default-500">{tr("升级能力")}</dt>
                 <dd>
-                  {systemUpgradeInfo?.capability.capable
+                  {systemUpgradeCapability?.capable
                     ? tr("可升级")
                     : tr("当前不可升级")}
                 </dd>
                 <dt className="text-default-500">{tr("部署目录")}</dt>
                 <dd className="break-all font-mono text-xs leading-5">
-                  {systemUpgradeInfo?.capability.deployDir || "-"}
+                  {systemUpgradeCapability?.deployDir || "-"}
                 </dd>
                 <dt className="text-default-500">{tr("后端容器")}</dt>
                 <dd className="break-all font-mono text-xs leading-5">
-                  {systemUpgradeInfo?.capability.backendContainer || "-"}
+                  {systemUpgradeCapability?.backendContainer || "-"}
                 </dd>
               </dl>
             )}
@@ -1974,21 +2264,103 @@ export default function ConfigPage() {
               </div>
             ) : (
               <>
-                <div className="rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-warning-800 dark:border-warning-900/40 dark:bg-warning-950/30 dark:text-warning-200">
-                  <p className="text-xs font-medium">{tr("手动升级")}</p>
-                  <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
-                    {(systemUpgradeInfo?.capability.reasons?.length
-                      ? systemUpgradeInfo.capability.reasons
-                      : [
-                          tr(
-                            "不支持面板内在线自升级：请下载新版发布包，校验 checksums.txt 后手动替换二进制与前端文件并重启服务",
-                          ),
-                        ]
-                    ).map((reason) => (
-                      <li key={reason}>{reason}</li>
-                    ))}
-                  </ul>
-                </div>
+                {systemUpgradeCapable ? (
+                  <div className="rounded-lg border border-primary/30 bg-primary/5 px-3 py-2">
+                    <p className="text-xs font-medium">{tr("在线升级")}</p>
+                    <ul className="mt-1 list-disc space-y-1 pl-4 text-xs text-default-600">
+                      <li>
+                        {tr(
+                          "下载新版发布包并校验完整性，校验失败不会继续升级",
+                        )}
+                      </li>
+                      <li>
+                        {tr(
+                          "升级前自动备份当前版本，健康检查失败时自动回滚",
+                        )}
+                      </li>
+                      <li>
+                        {tr(
+                          "升级过程中面板会短暂重启，期间页面可能暂时无法访问",
+                        )}
+                      </li>
+                    </ul>
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-warning-800 dark:border-warning-900/40 dark:bg-warning-950/30 dark:text-warning-200">
+                    <p className="text-xs font-medium">{tr("手动升级")}</p>
+                    <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
+                      {(systemUpgradeCapability?.reasons?.length
+                        ? systemUpgradeCapability.reasons
+                        : [
+                            tr(
+                              "不支持面板内在线自升级：请下载新版发布包，校验 checksums.txt 后手动替换二进制与前端文件并重启服务",
+                            ),
+                          ]
+                      ).map((reason) => (
+                        <li key={reason}>{reason}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {systemUpgradeStatus &&
+                  systemUpgradeStatus.state !== "idle" && (
+                    <div
+                      className={`rounded-lg border px-3 py-2 ${
+                        systemUpgradeStatus.state === "success"
+                          ? "border-success/40 bg-success/5"
+                          : systemUpgradeStatus.state === "failed"
+                            ? "border-danger/40 bg-danger/5"
+                            : systemUpgradeStatus.state === "rolled_back"
+                              ? "border-warning-200 bg-warning-50 dark:border-warning-900/40 dark:bg-warning-950/30"
+                              : "border-primary/30 bg-primary/5"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        {systemUpgradeActive && <Spinner size="sm" />}
+                        <p className="min-w-0 flex-1 text-xs font-medium">
+                          {systemUpgradeUnreachable
+                            ? tr("面板重启中…")
+                            : tr(
+                                SYSTEM_UPGRADE_STATE_LABELS[
+                                  systemUpgradeStatus.state
+                                ],
+                              )}
+                          {systemUpgradeStatus.version && (
+                            <span className="ml-1 font-mono font-normal text-default-500">
+                              v{stripVersionPrefix(systemUpgradeStatus.version)}
+                            </span>
+                          )}
+                        </p>
+                        {systemUpgradeStatus.state === "success" && (
+                          <Button
+                            className="shrink-0"
+                            color="success"
+                            size="sm"
+                            variant="flat"
+                            onPress={() => window.location.reload()}
+                          >
+                            {tr("刷新页面")}
+                          </Button>
+                        )}
+                      </div>
+                      {systemUpgradeStatus.message && (
+                        <p className="mt-1 break-all text-xs text-default-600">
+                          {systemUpgradeStatus.message}
+                        </p>
+                      )}
+                      {systemUpgradeStatus.state === "success" && (
+                        <p className="mt-1 text-xs text-default-600">
+                          {tr("新版已生效，刷新页面后即可使用新版界面")}
+                        </p>
+                      )}
+                      {systemUpgradePollTimedOut && systemUpgradeActive && (
+                        <p className="mt-1 text-xs text-default-600">
+                          {tr("升级状态查询超时，请稍后刷新页面查看结果")}
+                        </p>
+                      )}
+                    </div>
+                  )}
 
                 {systemUpgradeInfo?.hasUpdate &&
                   systemUpgradeInfo.latestVersion && (
@@ -2011,7 +2383,7 @@ export default function ConfigPage() {
                       {systemUpgradeReleases.slice(0, 5).map((release) => (
                         <li
                           key={release.version}
-                          className="flex items-baseline justify-between gap-3"
+                          className="flex items-center justify-between gap-3"
                         >
                           <span className="min-w-0 truncate">
                             {release.releaseUrl ? (
@@ -2027,10 +2399,36 @@ export default function ConfigPage() {
                               release.name || release.version
                             )}
                           </span>
-                          <span className="shrink-0 text-xs text-default-500">
-                            {release.publishedAt
-                              ? release.publishedAt.slice(0, 10)
-                              : "-"}
+                          <span className="flex shrink-0 items-center gap-2">
+                            <span className="text-xs text-default-500">
+                              {release.publishedAt
+                                ? release.publishedAt.slice(0, 10)
+                                : "-"}
+                            </span>
+                            {systemUpgradeCapable && (
+                              <Button
+                                color="primary"
+                                isDisabled={systemUpgradeInProgress}
+                                isLoading={
+                                  systemUpgradeStartingVersion ===
+                                    release.version ||
+                                  (systemUpgradeActive &&
+                                    stripVersionPrefix(
+                                      systemUpgradeStatus?.version || "",
+                                    ) ===
+                                      stripVersionPrefix(release.version))
+                                }
+                                size="sm"
+                                variant="flat"
+                                onPress={() =>
+                                  void handleStartSystemUpgrade(
+                                    release.version,
+                                  )
+                                }
+                              >
+                                {tr("升级")}
+                              </Button>
+                            )}
                           </span>
                         </li>
                       ))}
@@ -2039,7 +2437,7 @@ export default function ConfigPage() {
               </>
             )}
 
-            <div className="flex justify-end gap-2 border-t border-divider/70 pt-3">
+            <div className="flex flex-wrap justify-end gap-2 border-t border-divider/70 pt-3">
               {systemUpgradeInfo?.releaseUrl && (
                 <Button
                   size="sm"
@@ -2057,12 +2455,44 @@ export default function ConfigPage() {
               )}
               <Button
                 color="primary"
+                isDisabled={systemUpgradeInProgress}
                 isLoading={systemUpgradeChecking}
                 size="sm"
+                variant={showSystemUpgradeButton ? "flat" : undefined}
                 onPress={handleCheckSystemUpgrade}
               >
                 {tr("检查更新")}
               </Button>
+              {showSystemUpgradeButton &&
+                systemUpgradeInfo?.latestVersion && (
+                  <Button
+                    color="primary"
+                    isDisabled={systemUpgradeInProgress}
+                    isLoading={
+                      systemUpgradeStartingVersion ===
+                        systemUpgradeInfo.latestVersion ||
+                      (systemUpgradeActive &&
+                        stripVersionPrefix(
+                          systemUpgradeStatus?.version || "",
+                        ) ===
+                          stripVersionPrefix(
+                            systemUpgradeInfo.latestVersion,
+                          ))
+                    }
+                    size="sm"
+                    onPress={() =>
+                      void handleStartSystemUpgrade(
+                        systemUpgradeInfo.latestVersion,
+                      )
+                    }
+                  >
+                    {tr("升级到 v{version}", {
+                      version: stripVersionPrefix(
+                        systemUpgradeInfo.latestVersion,
+                      ),
+                    })}
+                  </Button>
+                )}
             </div>
           </ConfigCard>
         </ConfigCardGrid>

@@ -28,6 +28,7 @@ import type {
   TunnelQualityApiItem,
   StorageSummaryApiData,
   SystemUpgradeCheckApiData,
+  SystemUpgradeStatusApiData,
   SystemUpgradeVersionApiData,
   KernelCapabilitiesApiData,
   KernelApiItem,
@@ -659,6 +660,27 @@ export const checkSystemUpgrade = (channel: ReleaseChannel = "stable") =>
   Network.post<SystemUpgradeCheckApiData>("/system/check-updates", {
     channel,
   });
+
+/** Starts an in-panel self-upgrade (admin only); returns as soon as the
+ * upgrade is accepted — progress is polled via getSystemUpgradeStatus. */
+export const startSystemUpgrade = (
+  version: string,
+  confirmDowngrade = false,
+) =>
+  Network.post<SystemUpgradeStatusApiData>(
+    "/system/upgrade",
+    { version, confirmDowngrade },
+    { timeout: 120000 },
+  );
+
+export const getSystemUpgradeStatus = () =>
+  Network.post<SystemUpgradeStatusApiData>(
+    "/system/upgrade/status",
+    {},
+    // Shorter than the default: while the panel restarts for the upgrade
+    // these polls fail, and a quick failure keeps the retry cadence.
+    { timeout: 10000 },
+  );
 
 
 export const exportBackupData = () => Network.post("/backup/export");

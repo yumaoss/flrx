@@ -469,6 +469,26 @@ export interface SystemUpgradeCheckApiData extends SystemUpgradeVersionApiData {
   releases: SystemUpgradeReleaseApiItem[];
 }
 
+export type SystemUpgradeState =
+  | "idle"
+  | "downloading"
+  | "verifying"
+  | "applying"
+  | "restarting"
+  | "success"
+  | "failed"
+  | "rolled_back";
+
+export interface SystemUpgradeStatusApiData {
+  state: SystemUpgradeState;
+  /** Target version of the running/last upgrade; empty when idle. */
+  version: string;
+  message: string;
+  /** Unix time (s or ms) or ISO string of the last state change. */
+  updatedAt: number | string;
+  capability: SystemUpgradeCapabilityApiData;
+}
+
 
 export interface MonitorNodeApiItem {
   id: number;
