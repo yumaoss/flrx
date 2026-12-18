@@ -56,16 +56,26 @@ cargo test --workspace
 
 ## 原生部署（systemd，无 Docker）
 
-### 安装面板端
+要求：Linux x86_64（发布包仅 amd64）、systemd、root 权限。安装脚本会从 GitHub Release 下载发布包并强制校验 `checksums.txt` 的 SHA-256，校验失败拒绝安装。
+
+### 全新安装面板
 
 ```bash
-chmod +x scripts/install-panel.sh scripts/install-agent.sh
-sudo ./scripts/install-panel.sh
+curl -fsSL https://raw.githubusercontent.com/yumaoss/flrx/main/scripts/install-panel.sh -o install-panel.sh
+bash install-panel.sh
 ```
 
-安装脚本同时安装面板自升级触发单元（`flyx-panel-upgrade.path`/`.service`）并启用，之后可在面板设置页在线升级面板自身；从旧版本升级上来的机器首次需重跑一次本脚本启用该功能。
-
-默认监听 `127.0.0.1:6365`（避免直接明文暴露公网），首次启动会自动生成随机管理员初始密码并写入 `/var/lib/flyx-panel/initial-admin-password`（或通过 `FLYX_INIT_ADMIN_PASSWORD` 指定），首次登录必须修改默认密码后方可使用管理接口。
+- 默认安装最新正式版；指定版本用 `FLYX_VERSION`（含预发布版，如含拓扑功能的 rc 线）：
+  ```bash
+  FLYX_VERSION=v4.1.7 bash install-panel.sh     # 指定正式版
+  FLYX_VERSION=v4.2.0-rc bash install-panel.sh  # 预发布版（rc 分支，含拓扑）
+  ```
+- 默认监听 `127.0.0.1:6365`，避免直接明文暴露公网；建议前置 Caddy/Nginx HTTPS 反向代理或 cloudflared 域名访问。确需直连时首次安装加 `PANEL_BIND=0.0.0.0`（端口可用 `SERVER_PORT` 改，默认 6365）：
+  ```bash
+  PANEL_BIND=0.0.0.0 bash install-panel.sh
+  ```
+- 首次启动自动生成随机管理员初始密码并写入 `/var/lib/flyx-panel/initial-admin-password`（或安装时以 `FLYX_INIT_ADMIN_PASSWORD` 指定，至少 12 位）；首次登录必须修改默认密码后方可使用管理接口。登录入口为 `/login`。
+- 脚本同时安装面板自升级触发单元（`flyx-panel-upgrade.path`/`.service`）并启用，之后可在面板设置页在线升级。
 
 #### 公网 HTTPS 反向代理示例（Caddy）
 
@@ -74,6 +84,29 @@ panel.example.com {
     reverse_proxy 127.0.0.1:6365
 }
 ```
+
+### 安装节点 Agent
+
+在面板「节点」页新建节点后，复制面板生成的安装命令到节点机以 root 执行即可（命令已带面板地址、节点密钥与版本）。要点：
+
+- 海外节点默认直连 GitHub 下载 agent 包、内核与 geodata，agent 经面板域名 `wss://` 连接。
+- 国内等无法直连 GitHub/443 的节点：先在系统设置填写「面板直连地址」，再在该节点开启「下载走面板通道」，**然后**再生成安装命令——脚本会改经面板缓存拉取 agent 包（面板先从 GitHub 下载、校验并缓存），后续内核/geodata 下载与 agent 升级同样走面板通道、不回退 GitHub。直连面板需明文 `ws://` 时命令会带 `allow_insecure_ws`（应用层 AES-256-GCM 加密仍在，明文仅为外壳；建议在面板机防火墙把直连端口只放行该节点 IP）。
+- 手动安装亦可：`FLYX_SECRET=<节点密钥> bash scripts/install-agent.sh <面板地址> [ws|wss]`，远程明文 ws 需显式 `FLYX_ALLOW_INSECURE_WS=1`，脚本不会静默放行。
+
+### 升级
+
+升级前先备份数据库与主密钥（见下「备份与迁移」）。三条路径：
+
+1. **面板内在线自升级（推荐）**：设置 → 系统与升级 → 检查更新 → 点「升级到 vX」。面板下载官方发布包、校验 SHA-256、备份后由 root helper 原子替换二进制与前端并重启，健康检查（`/login` 200 且运行二进制哈希一致）失败自动回滚。**首次启用注意**：从未装过自升级触发单元的旧版本，需先以 root 重跑一次 `install-panel.sh`（保留配置与数据）启用，之后即可全程面板内升级。
+2. **脚本升级面板**：在面板机重跑安装脚本即覆盖升级，配置（`/etc/flyx-panel/env`）、数据库与管理员凭据保留：
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/yumaoss/flrx/main/scripts/install-panel.sh -o install-panel.sh
+   bash install-panel.sh                  # 升最新正式版
+   FLYX_VERSION=v4.2.0-rc bash install-panel.sh  # 升/切到指定版本（含 rc）
+   ```
+3. **节点 agent 升级**：面板节点列表 → 操作菜单 → 升级，选择目标版本，agent 自行下载校验、原子安装到 `/usr/local/bin` 并重启确认，失败自动回滚，无需手动 `install`；开启面板通道的节点经面板缓存拉取。面板与 agent 建议同批升级到同一版本。
+
+**降级注意**：面板内升级选择旧版本需二次确认；降级只能到支持 `--version` 冒烟校验的版本（自升级功能首版起），更旧版本会被拒绝，请改用脚本指定 `FLYX_VERSION` 降级。降级前务必备份数据库与 `master.key`，新版数据库结构未必与旧版兼容，必要时连同备份一起恢复。
 
 ### 环境变量
 
@@ -109,8 +142,9 @@ panel.example.com {
 
 ## 致谢
 
-拓扑监控的国旗资产与异常判定思路来自 [Karal23/linkscope](https://github.com/Karal23/linkscope)（MIT）。
+- [kure29/flyx](https://github.com/kure29/flyx)：本项目的上游原项目，面板功能与形态源于此，感谢原作者的开源工作。
+- [Karal23/linkscope](https://github.com/Karal23/linkscope)（MIT）：rc 分支的拓扑功能前端源自该项目（原版前端嵌入，面板侧做数据适配），感谢作者 Karal23 的开源拓扑可视化实现。拓扑功能仅在 rc 分支/预发布版提供，正式版不含。
 
 ## 许可证
 
-本项目基于 [kure29/flyx](https://github.com/kure29/flyx)（GPL-3.0）重构，以 **GPL-3.0** 协议发布，见 [LICENSE](LICENSE)。
+本项目基于 [kure29/flyx](https://github.com/kure29/flyx)（GPL-3.0）重构，以 **GPL-3.0** 协议发布，见 [LICENSE](LICENSE)。rc 分支内嵌的 linkscope 前端遵循其 MIT 许可证，许可证文本随前端一同分发。
