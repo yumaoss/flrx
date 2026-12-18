@@ -2507,6 +2507,275 @@ fn restart_backoff_secs(consecutive_failures: u32) -> u64 {
     }
 }
 
+/// Ownership/mode target for a kernel-dir repair. With a per-kernel
+/// identity the tree is agent-owned with the kernel's gid and
+/// 0750/0640 (0750 executables) — exactly what `prepare_permissions`
+/// wants. AsAgent (no identity) it is agent uid/gid 0700/0600/0700.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KernelRepairPlan {
+    owner_uid: u32,
+    group_gid: u32,
+    kernel_uid: u32,
+    kernel_gid: u32,
+    dir_mode: u32,
+    file_mode: u32,
+    exec_mode: u32,
+}
+
+fn kernel_repair_plan(ids: Option<(u32, u32)>, euid: u32, egid: u32) -> KernelRepairPlan {
+    match ids {
+        Some((kernel_uid, kernel_gid)) => KernelRepairPlan {
+            owner_uid: euid,
+            group_gid: kernel_gid,
+            kernel_uid,
+            kernel_gid,
+            dir_mode: 0o750,
+            file_mode: 0o640,
+            exec_mode: 0o750,
+        },
+        None => KernelRepairPlan {
+            owner_uid: euid,
+            group_gid: egid,
+            kernel_uid: euid,
+            kernel_gid: egid,
+            dir_mode: 0o700,
+            file_mode: 0o600,
+            exec_mode: 0o700,
+        },
+    }
+}
+
+/// Only permission-shaped failures are eligible for the root repair:
+/// EPERM/EACCES anywhere in the chain, or our own ownership/mode
+/// messages (kernel-owned-but-too-wide carries no io error).
+/// Symlink/tampering refusals must never trigger a root chown.
+fn is_permission_failure(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(io.raw_os_error(), Some(1) | Some(13))
+            {
+                return true;
+            }
+        }
+    }
+    let text = format!("{err:#}");
+    [
+        "chown 内核路径失败",
+        "设置内核路径权限失败",
+        "设置内核父目录权限失败",
+        "权限",
+        "过宽",
+        "Operation not permitted",
+        "Permission denied",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+        && !text.contains("符号链接")
+}
+
+/// Fixed-path gate for the root repair: only
+/// `<data_dir>/kernels/<whitelisted-type>`, absolute, no traversal,
+/// and neither the kernel dir nor its `kernels` parent may be a
+/// symlink. Anything else is refused before a root helper is even
+/// spawned (the script re-checks all of this as root).
+fn validate_kernel_dir_for_repair(dir: &Path, kernel_type: &str) -> Result<()> {
+    if !SUPPORTED_KERNELS.contains(&kernel_type) {
+        bail!("内核类型 {kernel_type} 不在白名单，拒绝自动修复权限");
+    }
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || dir.file_name().is_none_or(|n| n != kernel_type)
+        || dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_none_or(|n| n != "kernels")
+        || dir.to_string_lossy().chars().any(|c| c.is_control())
+    {
+        bail!(
+            "内核目录 {} 不是固定的 <数据目录>/kernels/{kernel_type} 路径，拒绝自动修复权限",
+            dir.display()
+        );
+    }
+    for path in [dir, dir.parent().unwrap()] {
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("检查内核目录失败: {}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!(
+                "内核目录 {} 不是真实目录（可能是符号链接重定向），拒绝自动修复权限",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Root repair script for a kernel dir tree. Args (argv only):
+/// dir owner_uid group_gid kernel_uid kernel_gid dir_mode file_mode
+/// exec_mode (modes as octal text). Re-validates the fixed path and
+/// whitelist as root, refuses any symlink in the tree, skips the
+/// sing-box `acme` subtree contents (kernel-owned cert store; only
+/// its top dir is handed back to the kernel uid), normalizes
+/// ownership/modes, makes the two ancestors traverse-only (0711,
+/// same as prepare_permissions), then verifies the result.
+const KERNEL_REPAIR_SCRIPT: &str = r#"
+dir="$1"; owner="$2"; group="$3"; kuser="$4"; kgroup="$5"
+dmode="$6"; fmode="$7"; emode="$8"
+for n in "$owner" "$group" "$kuser" "$kgroup"; do
+  case "$n" in ''|*[!0-9]*) exit 20;; esac
+done
+case "$dmode" in 700|750) ;; *) exit 21;; esac
+case "$fmode" in 600|640) ;; *) exit 21;; esac
+case "$emode" in 700|750) ;; *) exit 21;; esac
+case "$dir" in /*) ;; *) exit 22;; esac
+case "$dir" in */../*|*/..) exit 22;; esac
+base=$(basename "$dir")
+case "$base" in xray|singbox|snell|mieru) ;; *) exit 23;; esac
+parent=$(dirname "$dir")
+[ "$(basename "$parent")" = "kernels" ] || exit 23
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 24
+[ -d "$parent" ] && [ ! -L "$parent" ] || exit 24
+# Any symlink in the tree (outside acme) is tampering: refuse.
+if find "$dir" -path "$dir/acme" -prune -o -type l -print | grep -q .; then
+  exit 25
+fi
+find "$dir" -path "$dir/acme" -prune -o -type d \
+  -exec chown "$owner:$group" {} + -exec chmod "$dmode" {} + || exit 26
+find "$dir" -path "$dir/acme" -prune -o -type f -perm /111 \
+  -exec chown "$owner:$group" {} + -exec chmod "$emode" {} + || exit 27
+find "$dir" -path "$dir/acme" -prune -o -type f ! -perm /111 \
+  -exec chown "$owner:$group" {} + -exec chmod "$fmode" {} + || exit 28
+# ACME store: contents stay kernel-owned, only the top dir is
+# normalized so ensure_kernel_writable_dir can accept it.
+if [ -d "$dir/acme" ] && [ ! -L "$dir/acme" ]; then
+  chown "$kuser:$kgroup" "$dir/acme" && chmod 700 "$dir/acme" || exit 29
+fi
+# Ancestors traverse-only, mirroring prepare_permissions; never
+# touch shallow paths (depth guard keeps / and /var out).
+case "$dir" in
+  /*/*/*/*)
+    grand=$(dirname "$parent")
+    if [ ! -L "$parent" ]; then chmod 711 "$parent" || exit 30; fi
+    if [ "$grand" != "/" ] && [ ! -L "$grand" ]; then chmod 711 "$grand" || exit 30; fi
+    ;;
+esac
+# Verify ownership and modes actually landed.
+if find "$dir" -path "$dir/acme" -prune -o \( -type d -o -type f \) \
+     \( ! -uid "$owner" -o ! -gid "$group" \) -print | grep -q .; then
+  exit 31
+fi
+if find "$dir" -path "$dir/acme" -prune -o -type d ! -perm "$dmode" -print | grep -q .; then
+  exit 32
+fi
+if find "$dir" -path "$dir/acme" -prune -o -type f -perm /111 ! -perm "$emode" -print | grep -q .; then
+  exit 33
+fi
+if find "$dir" -path "$dir/acme" -prune -o -type f ! -perm /111 ! -perm "$fmode" -print | grep -q .; then
+  exit 34
+fi
+exit 0
+"#;
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Manual equivalent of the repair script, shown when the root
+/// helper is unavailable so the operator can fix it in one paste.
+fn kernel_root_fix_command(dir: &Path, plan: &KernelRepairPlan) -> String {
+    let d = shell_quote(&dir.to_string_lossy());
+    format!(
+        "find {d} -path {d}/acme -prune -o -type d -exec chown {o}:{g} {{}} + -exec chmod {dm:o} {{}} +; \
+         find {d} -path {d}/acme -prune -o -type f -perm /111 -exec chown {o}:{g} {{}} + -exec chmod {em:o} {{}} +; \
+         find {d} -path {d}/acme -prune -o -type f ! -perm /111 -exec chown {o}:{g} {{}} + -exec chmod {fm:o} {{}} +; \
+         chown {ku}:{kg} {d}/acme 2>/dev/null; chmod 700 {d}/acme 2>/dev/null; true",
+        o = plan.owner_uid,
+        g = plan.group_gid,
+        ku = plan.kernel_uid,
+        kg = plan.kernel_gid,
+        dm = plan.dir_mode,
+        fm = plan.file_mode,
+        em = plan.exec_mode,
+    )
+}
+
+/// Repair a kernel dir tree via the shared root helper. Path and
+/// ids are derived locally (fixed layout + process/kernel identity)
+/// and passed as argv; nothing comes from the panel.
+fn repair_kernel_dir_permissions(
+    dir: &Path,
+    kernel_type: &str,
+    plan: &KernelRepairPlan,
+) -> Result<()> {
+    validate_kernel_dir_for_repair(dir, kernel_type)?;
+    let args: Vec<String> = vec![
+        dir.to_string_lossy().into_owned(),
+        plan.owner_uid.to_string(),
+        plan.group_gid.to_string(),
+        plan.kernel_uid.to_string(),
+        plan.kernel_gid.to_string(),
+        format!("{:o}", plan.dir_mode),
+        format!("{:o}", plan.file_mode),
+        format!("{:o}", plan.exec_mode),
+    ];
+    crate::root_helper::run_root_script_wait(
+        &format!("flyx-kernel-perm-{kernel_type}"),
+        KERNEL_REPAIR_SCRIPT,
+        &args,
+        Duration::from_secs(60),
+    )
+}
+
+/// Prepare kernel-dir permissions, auto-repairing once via the root
+/// helper when the failure is permission-shaped (root-era ownership
+/// or over-wide modes a non-root agent cannot chown/chmod back).
+/// `prepare` is the local attempt (prepare_permissions + writable
+/// dirs); after a successful repair it is retried once. When the
+/// helper is unavailable the original error is kept and a root fix
+/// command is appended.
+fn prepare_with_root_repair<F>(
+    dir: &Path,
+    kernel_type: &str,
+    ids: Option<(u32, u32)>,
+    mut prepare: F,
+) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+{
+    let first = match prepare() {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if !is_permission_failure(&first) {
+        return Err(first);
+    }
+    #[cfg(unix)]
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    #[cfg(not(unix))]
+    let (euid, egid) = (0, 0);
+    let plan = kernel_repair_plan(ids, euid, egid);
+    match repair_kernel_dir_permissions(dir, kernel_type, &plan) {
+        Ok(()) => {
+            warn!(
+                kernel = %kernel_type,
+                dir = %dir.display(),
+                "kernel dir permissions auto-repaired via root helper; retrying start"
+            );
+            prepare().map_err(|e| {
+                anyhow::anyhow!(
+                    "内核目录权限已自动修复但仍无法准备启动：{e:#}（首次失败：{first:#}）"
+                )
+            })
+        }
+        Err(helper) => Err(anyhow::anyhow!(
+            "{first:#}；自动修复不可用（{helper:#}）。请以 root 执行：{}",
+            kernel_root_fix_command(dir, &plan)
+        )),
+    }
+}
+
 /// Create a kernel-writable directory (sing-box ACME store, mita
 /// run dir) without ever following a symlink. The kernel uid owns
 /// the contents, so a compromised kernel (or a pre-planted link in
@@ -2605,13 +2874,19 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
         // custom builds with the tag keep per-user metering.
         k.stats_error = strip_singbox_v2ray_api_if_unsupported(k, kernel_ids).await;
     }
-    kernel_privs::prepare_permissions(&k.dir, kernel_ids)?;
-    if k.kernel_type == "singbox" {
-        // sing-box ACME stores account/certs in ./acme under the kernel
-        // dir; the kernel uid needs write access there (the rest of
-        // the dir stays read-only for it).
-        ensure_kernel_writable_dir(&k.dir.join("acme"), kernel_ids, 0o700)?;
-    }
+    // Permission-shaped preparation failures (root-era ownership /
+    // over-wide modes the non-root agent cannot chown back) are
+    // auto-repaired once via the root helper, then retried.
+    prepare_with_root_repair(&k.dir, &k.kernel_type, kernel_ids, || {
+        kernel_privs::prepare_permissions(&k.dir, kernel_ids)?;
+        if k.kernel_type == "singbox" {
+            // sing-box ACME stores account/certs in ./acme under the
+            // kernel dir; the kernel uid needs write access there
+            // (the rest of the dir stays read-only for it).
+            ensure_kernel_writable_dir(&k.dir.join("acme"), kernel_ids, 0o700)?;
+        }
+        Ok(())
+    })?;
     if k.kernel_type == "mieru" {
         // mita binds its RPC socket at /var/run/mita/mita.sock and
         // fails to start when the directory does not exist (/run is
@@ -3943,6 +4218,120 @@ mod tests {
         std::fs::write(&acme, b"x").unwrap();
         assert!(ensure_kernel_writable_dir(&acme, None, 0o700).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn kernel_repair_plan_modes() {
+        let p = kernel_repair_plan(Some((61101, 61101)), 1000, 1000);
+        assert_eq!((p.owner_uid, p.group_gid), (1000, 61101));
+        assert_eq!((p.kernel_uid, p.kernel_gid), (61101, 61101));
+        assert_eq!((p.dir_mode, p.file_mode, p.exec_mode), (0o750, 0o640, 0o750));
+        let p = kernel_repair_plan(None, 1000, 1001);
+        assert_eq!((p.owner_uid, p.group_gid), (1000, 1001));
+        assert_eq!((p.dir_mode, p.file_mode, p.exec_mode), (0o700, 0o600, 0o700));
+    }
+
+    #[test]
+    fn permission_failure_classification() {
+        let eperm = anyhow::anyhow!(std::io::Error::from_raw_os_error(1))
+            .context("chown 内核路径失败: /var/lib/flyx-agent/kernels/singbox");
+        assert!(is_permission_failure(&eperm));
+        let wide = anyhow::anyhow!("内核路径 /x 已归内核用户所有但权限 777 过宽，且 agent 无权修正");
+        assert!(is_permission_failure(&wide));
+        let link = anyhow::anyhow!("内核路径 /x 是符号链接，拒绝启动内核；请检查并移除后重试");
+        assert!(!is_permission_failure(&link));
+        let other = anyhow::anyhow!("内核配置解析失败");
+        assert!(!is_permission_failure(&other));
+    }
+
+    #[test]
+    fn kernel_dir_repair_validation_fixed_path() {
+        let root = std::env::temp_dir().join(format!(
+            "flyx-kernel-repair-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("kernels").join("singbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(validate_kernel_dir_for_repair(&dir, "singbox").is_ok());
+        // Wrong type / non-whitelisted / mismatched leaf.
+        assert!(validate_kernel_dir_for_repair(&dir, "xray").is_err());
+        assert!(validate_kernel_dir_for_repair(&dir, "../../etc").is_err());
+        // Traversal component.
+        let trav = root.join("kernels").join("..").join("kernels").join("singbox");
+        assert!(validate_kernel_dir_for_repair(&trav, "singbox").is_err());
+        // Relative path.
+        assert!(validate_kernel_dir_for_repair(
+            Path::new("kernels/singbox"),
+            "singbox"
+        )
+        .is_err());
+        // Symlinked kernel dir refused.
+        let real = root.join("real-singbox");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&real, &dir).unwrap();
+        assert!(validate_kernel_dir_for_repair(&dir, "singbox").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kernel_repair_script_contract() {
+        // Whitelist + fixed layout re-checked as root, symlink refusal,
+        // acme contents pruned, argv-only ids/modes, post-verify.
+        assert!(KERNEL_REPAIR_SCRIPT.contains("xray|singbox|snell|mieru"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("[ \"$(basename \"$parent\")\" = \"kernels\" ]"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("-type l"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("-path \"$dir/acme\" -prune"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chown \"$owner:$group\""));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$dmode\""));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$fmode\""));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$emode\""));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("! -uid \"$owner\""));
+        // No panel/user input is interpolated into the script text.
+        assert!(!KERNEL_REPAIR_SCRIPT.contains("flyx-agent/kernels"));
+    }
+
+    #[test]
+    fn kernel_root_fix_command_contents() {
+        let plan = kernel_repair_plan(Some((61101, 61101)), 1000, 1000);
+        let cmd = kernel_root_fix_command(
+            Path::new("/var/lib/flyx-agent/kernels/singbox"),
+            &plan,
+        );
+        assert!(cmd.contains("chown 1000:61101"));
+        assert!(cmd.contains("chmod 750"));
+        assert!(cmd.contains("chmod 640"));
+        assert!(cmd.contains("-prune"));
+        assert!(cmd.contains("chown 61101:61101"));
+    }
+
+    #[test]
+    fn prepare_with_root_repair_skips_non_permission_errors() {
+        // Symlink refusal must not reach the root helper: the error
+        // comes back untouched (no 自动修复 wording appended).
+        let err = prepare_with_root_repair(
+            Path::new("/var/lib/flyx-agent/kernels/singbox"),
+            "singbox",
+            Some((61101, 61101)),
+            || Err(anyhow::anyhow!("内核路径 /x 是符号链接，拒绝启动内核")),
+        )
+        .unwrap_err();
+        assert!(!format!("{err:#}").contains("自动修复"));
+        // Success path never repairs.
+        let mut calls = 0;
+        prepare_with_root_repair(
+            Path::new("/var/lib/flyx-agent/kernels/singbox"),
+            "singbox",
+            None,
+            || {
+                calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
     }
 
     #[test]

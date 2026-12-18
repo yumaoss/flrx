@@ -46,6 +46,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
+use crate::root_helper::{run_root_script_wait, spawn_root_script, systemd_unit, unique_suffix};
 use tracing::{info, warn};
 
 const RELEASE_REPO: &str = "yumaoss/flrx";
@@ -720,21 +721,6 @@ fn bak_path(exe: &Path) -> PathBuf {
     exe.with_file_name(name)
 }
 
-fn unique_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!(
-        "{}-{}-{}",
-        std::process::id(),
-        nanos,
-        COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
-    )
-}
-
 /// Stream-copy `src` to a uniquely-named temp file in `dir`
 /// (O_EXCL, never follows a pre-planted symlink), fsync, atomically
 /// rename over `dir/file_name`, then fsync the directory so a crash
@@ -897,22 +883,6 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-/// systemd unit this process runs under, if any (from cgroup).
-fn systemd_unit() -> Option<String> {
-    if !Path::new("/run/systemd/system").exists() {
-        return None;
-    }
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    for line in cgroup.lines() {
-        for part in line.rsplit(':').next().unwrap_or("").split('/') {
-            if part.ends_with(".service") && !part.contains("..") {
-                return Some(part.to_string());
-            }
-        }
-    }
-    None
-}
-
 const WATCHDOG_SCRIPT: &str = r#"
 mode="$1"; unit="$2"; target="$3"; bak="$4"; pid="$5"; shift 5
 restore_file() {
@@ -1063,37 +1033,6 @@ sync
 exit 0
 "#;
 
-/// Become root in the child before exec (ambient CAP_SETUID from
-/// the unit), so `systemd-run` talks to PID 1 as root and the
-/// transient unit is allowed. No-op when already root; hard error
-/// when the capability is absent, which the caller treats as
-/// "privileged install unavailable" and falls back to staged mode.
-#[cfg(unix)]
-fn root_pre_exec(cmd: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::geteuid() != 0 {
-                if libc::setgid(0) != 0 || libc::setuid(0) != 0 || libc::geteuid() != 0 {
-                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
-                }
-            }
-            Ok(())
-        });
-    }
-}
-
-/// Run `systemd-run` as root (see [`root_pre_exec`]). The binary is
-/// resolved only from trusted system directories.
-fn root_systemd_run() -> Result<std::process::Command> {
-    let mut cmd = crate::privs::helper_std("systemd-run")
-        .ok_or_else(|| anyhow!("systemd-run 不在可信目录"))?;
-    crate::privs::clean_env_std(&mut cmd);
-    #[cfg(unix)]
-    root_pre_exec(&mut cmd);
-    Ok(cmd)
-}
-
 /// Synchronously persist the staged binary over `target` via a
 /// root transient unit, so the outcome is known before replying
 /// to the panel. Returns the `.bak` path for the watchdog.
@@ -1103,46 +1042,13 @@ fn persist_staged_install(staged: &Path, target: &Path) -> Result<PathBuf> {
     }
     let expected = sha256_file(staged)?;
     validate_sha256_hex(&expected)?;
-    let unit_name = format!("flyx-upgrade-install-{}", unique_suffix());
-    let mut cmd = root_systemd_run()?;
-    cmd.args([
-        "--collect",
-        "--quiet",
-        "--wait",
-        &format!("--unit={unit_name}"),
-        "/bin/sh",
-        "-c",
+    run_root_script_wait(
+        "flyx-upgrade-install",
         PERSIST_SCRIPT,
-        "sh",
-    ])
-    .arg(staged)
-    .arg(target)
-    .arg(&expected)
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .context("启动 systemd-run 持久化安装失败")?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        match child.try_wait().context("等待持久化安装失败")? {
-            Some(status) => break status,
-            None => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("持久化安装超时（60s）");
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    };
-    if !status.success() {
-        bail!(
-            "持久化安装失败（systemd-run 退出码 {:?}）",
-            status.code()
-        );
-    }
+        [staged.as_os_str(), target.as_os_str(), std::ffi::OsStr::new(&expected)],
+        Duration::from_secs(60),
+    )
+    .context("持久化安装失败")?;
     // Confirm from our side too: the target now hashes to the
     // verified staged binary.
     let installed = sha256_file(target)
@@ -1173,21 +1079,13 @@ fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
     script_args.extend(args);
 
     if mode != "exec" {
-        let unit_name = format!("flyx-upgrade-watchdog-{}", unique_suffix());
         // Root transient unit first: a watchdog inside the agent
         // sandbox could not restore `.bak` over the read-only
         // binary path, so rollback would silently fail there.
-        let spawned = root_systemd_run()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))
-            .and_then(|mut c| {
-                c.args(["--collect", "--quiet", &format!("--unit={unit_name}"), "/bin/sh", "-c", WATCHDOG_SCRIPT])
-                    .args(&script_args)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-            });
-        match spawned {
-            Ok(_) => {
+        // script_args[0] is the $0 placeholder the setsid fallback
+        // needs; the root helper supplies its own.
+        match spawn_root_script("flyx-upgrade-watchdog", WATCHDOG_SCRIPT, &script_args[1..]) {
+            Ok(()) => {
                 info!("upgrade watchdog started via systemd-run ({mode})");
                 return;
             }

@@ -3,6 +3,7 @@ mod kernel;
 mod metrics;
 mod nft_forward;
 mod privs;
+mod root_helper;
 mod probe;
 mod tune;
 mod upgrade;
