@@ -28,12 +28,16 @@
 //! Sandbox caveat: the shipped systemd unit runs the agent as the
 //! unprivileged `flyx-agent` user with `ProtectSystem=strict`, so
 //! `/usr/local/bin` is read-only inside the namespace and the atomic
-//! replace will fail there. In that case the verified binary is
-//! staged under `<data_dir>/upgrade/` and exec'd from there so the
-//! upgrade takes effect immediately; the response message says so
-//! explicitly because a later service restart would revert to the
-//! old binary until an operator installs the staged file (or the
-//! unit is adjusted to make the binary path writable).
+//! replace will fail there. The verified binary is then staged
+//! under `<data_dir>/upgrade/` and a root transient unit (via
+//! `systemd-run`, reached with the unit's ambient CAP_SETUID)
+//! atomically installs it over the fixed install path after
+//! re-verifying its SHA-256, keeping a `.bak` for rollback; the
+//! service restart then runs the new binary persistently. Only
+//! when that privileged install is unavailable (no systemd-run /
+//! no CAP_SETUID) does the agent fall back to exec'ing the staged
+//! binary, with a response message saying plainly that a service
+//! restart would revert until an operator installs it in place.
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -982,6 +986,173 @@ esac
 exit 0
 "#;
 
+
+/// Fixed install path used when the running binary is itself the
+/// staged copy (a previous staged upgrade exec'd from the data
+/// dir): the unit's ExecStart still points here.
+const DEFAULT_INSTALL_PATH: &str = "/usr/local/bin/flyx-agent";
+
+/// Normalize `current_exe`: after an in-place replace the kernel
+/// reports the old inode as `<path> (deleted)`.
+fn normalize_exe_path(exe: &Path) -> PathBuf {
+    let s = exe.to_string_lossy();
+    PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s).to_string())
+}
+
+/// Where a staged upgrade must be persisted to survive a service
+/// restart. Derived only from the running binary's own path (or the
+/// fixed default when running staged); never from panel input.
+/// Returns None for paths we refuse to hand to a root helper:
+/// relative paths, shell-hostile characters, or a symlinked target.
+fn persist_target(exe: &Path, staging: &Path) -> Option<PathBuf> {
+    let exe = normalize_exe_path(exe);
+    let target = if exe.starts_with(staging) {
+        PathBuf::from(DEFAULT_INSTALL_PATH)
+    } else {
+        exe
+    };
+    if !target.is_absolute() {
+        return None;
+    }
+    let text = target.to_string_lossy();
+    if text.len() > 512
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    // A symlinked target must not redirect the root install.
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+    }
+    Some(target)
+}
+
+/// Root install script run as a transient systemd unit (outside
+/// the agent's mount namespace, so ProtectSystem does not apply).
+/// Args: staged target expected_sha256. Fixed paths only, passed
+/// as argv and quoted; re-verifies the staged hash, refuses
+/// symlinks, backs the current target up to `<target>.bak` with a
+/// hash sidecar, then atomically installs 0755 and re-verifies.
+const PERSIST_SCRIPT: &str = r#"
+staged="$1"; target="$2"; expected="$3"
+[ -f "$staged" ] && [ ! -L "$staged" ] || exit 10
+[ ! -L "$target" ] || exit 11
+actual=$(sha256sum "$staged" 2>/dev/null | awk '{print $1}')
+[ -n "$actual" ] && [ "$actual" = "$expected" ] || exit 12
+dir=$(dirname "$target")
+if [ -f "$target" ]; then
+  bak_tmp="$target.bak.tmp.$$"
+  cp "$target" "$bak_tmp" && chmod 755 "$bak_tmp" && mv -f "$bak_tmp" "$target.bak" || exit 13
+  bak_hash=$(sha256sum "$target.bak" 2>/dev/null | awk '{print $1}')
+  if [ -n "$bak_hash" ]; then
+    printf '%s  %s\n' "$bak_hash" "$(basename "$target").bak" > "$target.bak.sha256.tmp.$$" \
+      && mv -f "$target.bak.sha256.tmp.$$" "$target.bak.sha256"
+  fi
+fi
+tmp="$dir/.flyx-agent.install.$$"
+cp "$staged" "$tmp" || exit 14
+chmod 755 "$tmp" || { rm -f "$tmp"; exit 15; }
+installed=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
+[ "$installed" = "$expected" ] || { rm -f "$tmp"; exit 16; }
+mv -f "$tmp" "$target" || { rm -f "$tmp"; exit 17; }
+sync
+exit 0
+"#;
+
+/// Become root in the child before exec (ambient CAP_SETUID from
+/// the unit), so `systemd-run` talks to PID 1 as root and the
+/// transient unit is allowed. No-op when already root; hard error
+/// when the capability is absent, which the caller treats as
+/// "privileged install unavailable" and falls back to staged mode.
+#[cfg(unix)]
+fn root_pre_exec(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::geteuid() != 0 {
+                if libc::setgid(0) != 0 || libc::setuid(0) != 0 || libc::geteuid() != 0 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Run `systemd-run` as root (see [`root_pre_exec`]). The binary is
+/// resolved only from trusted system directories.
+fn root_systemd_run() -> Result<std::process::Command> {
+    let mut cmd = crate::privs::helper_std("systemd-run")
+        .ok_or_else(|| anyhow!("systemd-run 不在可信目录"))?;
+    crate::privs::clean_env_std(&mut cmd);
+    #[cfg(unix)]
+    root_pre_exec(&mut cmd);
+    Ok(cmd)
+}
+
+/// Synchronously persist the staged binary over `target` via a
+/// root transient unit, so the outcome is known before replying
+/// to the panel. Returns the `.bak` path for the watchdog.
+fn persist_staged_install(staged: &Path, target: &Path) -> Result<PathBuf> {
+    if systemd_unit().is_none() {
+        bail!("不在 systemd 下运行，无法通过 systemd-run 持久化安装");
+    }
+    let expected = sha256_file(staged)?;
+    validate_sha256_hex(&expected)?;
+    let unit_name = format!("flyx-upgrade-install-{}", unique_suffix());
+    let mut cmd = root_systemd_run()?;
+    cmd.args([
+        "--collect",
+        "--quiet",
+        "--wait",
+        &format!("--unit={unit_name}"),
+        "/bin/sh",
+        "-c",
+        PERSIST_SCRIPT,
+        "sh",
+    ])
+    .arg(staged)
+    .arg(target)
+    .arg(&expected)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .context("启动 systemd-run 持久化安装失败")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait().context("等待持久化安装失败")? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("持久化安装超时（60s）");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    if !status.success() {
+        bail!(
+            "持久化安装失败（systemd-run 退出码 {:?}）",
+            status.code()
+        );
+    }
+    // Confirm from our side too: the target now hashes to the
+    // verified staged binary.
+    let installed = sha256_file(target)
+        .with_context(|| format!("持久化后无法读取 {}", target.display()))?;
+    if installed != expected {
+        bail!("持久化后目标哈希不符，拒绝确认升级");
+    }
+    Ok(bak_path(target))
+}
+
 /// Spawn a detached watchdog that health-checks the restarted agent
 /// and restores `.bak` if the new binary does not stay up. Best
 /// effort: under systemd we try `systemd-run` so the watchdog
@@ -1003,8 +1174,11 @@ fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
 
     if mode != "exec" {
         let unit_name = format!("flyx-upgrade-watchdog-{}", unique_suffix());
-        let spawned = crate::privs::helper_std("systemd-run")
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "systemd-run not in trusted dirs"))
+        // Root transient unit first: a watchdog inside the agent
+        // sandbox could not restore `.bak` over the read-only
+        // binary path, so rollback would silently fail there.
+        let spawned = root_systemd_run()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))
             .and_then(|mut c| {
                 c.args(["--collect", "--quiet", &format!("--unit={unit_name}"), "/bin/sh", "-c", WATCHDOG_SCRIPT])
                     .args(&script_args)
@@ -1290,7 +1464,7 @@ fn install_binary_file(
     expected_version: Option<&str>,
     max_candidate_bytes: u64,
 ) -> Result<UpgradeOutcome> {
-    let exe = std::env::current_exe().context("无法确定当前 agent 二进制路径")?;
+    let exe = normalize_exe_path(&std::env::current_exe().context("无法确定当前 agent 二进制路径")?);
     let exe_dir = exe
         .parent()
         .map(|p| p.to_path_buf())
@@ -1348,13 +1522,35 @@ fn install_binary_file(
             let staged =
                 write_executable_atomic_from(&dir, &exe_name, binary_path, max_candidate_bytes)
                     .context("暂存新版 agent 二进制失败")?;
+            // Persist automatically: root transient unit installs
+            // the hash-verified staged binary over the fixed target
+            // (with .bak), then the normal systemd restart runs it
+            // for good. No manual install step.
+            if let Some(target) = persist_target(&exe, &dir) {
+                match persist_staged_install(&staged, &target) {
+                    Ok(bak) => {
+                        info!(%version, target = %target.display(), "agent upgrade persisted via systemd-run");
+                        schedule_restart(target, true, bak);
+                        return Ok(UpgradeOutcome {
+                            version: version.to_string(),
+                            message: format!("已升级到 v{version} 并持久化安装，agent 正在重启"),
+                            staged: false,
+                        });
+                    }
+                    Err(e) => {
+                        warn!(%e, "privileged persist install unavailable; falling back to staged exec");
+                    }
+                }
+            }
             schedule_restart(staged.clone(), false, staged_bak);
             Ok(UpgradeOutcome {
                 version: version.to_string(),
                 message: format!(
-                    "已下载并校验 v{version}，但二进制目录只读（systemd 沙箱），已暂存到 {} 并立即运行新版；服务重启后会回到旧版，请将暂存文件安装到 {} 以持久化",
+                    "已下载并校验 v{version}，但二进制目录只读且自动持久化不可用，已暂存到 {} 并立即运行新版；服务重启后会回到旧版，请将暂存文件安装到 {} 以持久化",
                     staged.display(),
-                    exe.display()
+                    persist_target(&exe, &dir)
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_INSTALL_PATH))
+                        .display()
                 ),
                 staged: true,
             })
@@ -1365,7 +1561,7 @@ fn install_binary_file(
 /// Roll back to `<exe>.bak` (or the staged backup), swapping current
 /// and backup so a second rollback toggles back.
 pub async fn rollback_agent() -> Result<UpgradeOutcome> {
-    let exe = std::env::current_exe().context("无法确定当前 agent 二进制路径")?;
+    let exe = normalize_exe_path(&std::env::current_exe().context("无法确定当前 agent 二进制路径")?);
     let exe_name = exe
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -1409,7 +1605,7 @@ pub async fn rollback_agent() -> Result<UpgradeOutcome> {
         outcome.version = v.clone();
     }
     outcome.message = if outcome.staged {
-        "已回退到备份版本（暂存运行，服务重启后回到当前版本，请手动安装暂存文件以持久化），agent 正在重启".into()
+        "已回退到备份版本（暂存运行，自动持久化不可用，服务重启后回到当前版本，请手动安装暂存文件以持久化），agent 正在重启".into()
     } else {
         "已回退到备份版本，agent 正在重启".into()
     };
@@ -1704,6 +1900,56 @@ mod tests {
         assert!(write_executable_atomic_from(&dir, "flyx-agent", &src, 4).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_target_rules() {
+        let staging = Path::new("/var/lib/flyx-agent/upgrade");
+        // Normal install path is its own target; (deleted) stripped.
+        assert_eq!(
+            persist_target(Path::new("/usr/local/bin/flyx-agent"), staging).unwrap(),
+            PathBuf::from("/usr/local/bin/flyx-agent")
+        );
+        assert_eq!(
+            persist_target(Path::new("/usr/local/bin/flyx-agent (deleted)"), staging).unwrap(),
+            PathBuf::from("/usr/local/bin/flyx-agent")
+        );
+        // Running the staged copy: persist to the fixed install path.
+        assert_eq!(
+            persist_target(Path::new("/var/lib/flyx-agent/upgrade/flyx-agent"), staging).unwrap(),
+            PathBuf::from(DEFAULT_INSTALL_PATH)
+        );
+        // Relative / shell-hostile paths refused for the root helper.
+        assert!(persist_target(Path::new("relative/flyx-agent"), staging).is_none());
+        assert!(persist_target(Path::new("/usr/local/bin/flyx agent"), staging).is_none());
+        assert!(persist_target(Path::new("/usr/local/bin/$(reboot)"), staging).is_none());
+    }
+
+    #[test]
+    fn persist_target_refuses_symlink() {
+        let dir = temp_test_dir();
+        let real = dir.join("real-agent");
+        std::fs::write(&real, b"bin").unwrap();
+        let link = dir.join("flyx-agent");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(persist_target(&link, Path::new("/nonexistent-staging")).is_none());
+        assert_eq!(
+            persist_target(&real, Path::new("/nonexistent-staging")).unwrap(),
+            real
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_script_verifies_hash_and_backs_up() {
+        // Script contract: hash check, symlink refusal, .bak backup,
+        // atomic mv, fixed argv positions — no panel input.
+        assert!(PERSIST_SCRIPT.contains("sha256sum \"$staged\""));
+        assert!(PERSIST_SCRIPT.contains("[ ! -L \"$target\" ]"));
+        assert!(PERSIST_SCRIPT.contains("$target.bak"));
+        assert!(PERSIST_SCRIPT.contains("chmod 755"));
+        assert!(PERSIST_SCRIPT.contains("mv -f \"$tmp\" \"$target\""));
     }
 
     #[test]
