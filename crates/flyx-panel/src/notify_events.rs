@@ -1,11 +1,10 @@
-//! Notification event evaluators (everything except `link_anomaly`,
-//! which lives with the topology sampler in jobs.rs).
+//! Notification event evaluators.
 //!
 //! Evaluated once a minute from the background job loop, plus a
 //! 10s node-offline check so the 90s threshold is not rounded up to
 //! the next minute tick. Stateful events (offline / inbound /
 //! latency / kernel) keep in-memory state machines in the same
-//! style as link_anomaly: consecutive-sample streaks, recovery
+//! style: consecutive-sample streaks, recovery
 //! notices, 30min re-fire cooldown. Once-only events (node expiry,
 //! subscription quota/expiry, daily report) persist markers in
 //! vite_config so a panel restart does not re-send them.
@@ -38,8 +37,8 @@ const OFFLINE_ALERT_MS: i64 = 90_000;
 /// 3 bad samples ≈ 9min.
 const PROBE_INTERVAL_MS: i64 = 180_000;
 /// Counted latency samples must be at least this far apart, so the
-/// topology sampler's 60s fixed-ingress probes do not turn the
-/// 3-sample streak into a 3-minute alert.
+/// 60s background test-point probes do not turn the 3-sample
+/// streak into a 3-minute alert.
 const LATENCY_MIN_SAMPLE_GAP_MS: i64 = 150_000;
 const INBOUND_BAD_ROUNDS: u32 = 2;
 const LATENCY_BAD_ROUNDS: u32 = 3;
@@ -679,9 +678,9 @@ async fn evaluate_inbound_down(state: &AppState) {
 // notify settings (notify_latency_loss_pct, default 20;
 // notify_latency_ms optional — empty means loss-only, per the
 // settings UI copy). Probing rides a 3min cadence for every online
-// node with configured points; the topology fixed-ingress probes
-// (60s, entry nodes) feed the same history and are de-duplicated
-// by the minimum counted-sample gap.
+// node with configured points; the 60s background test-point
+// probes feed the same history and are de-duplicated by the
+// minimum counted-sample gap.
 // ---------------------------------------------------------------------------
 
 fn parse_latency_thresholds(loss_raw: Option<&str>, ms_raw: Option<&str>) -> (f64, Option<f64>) {
@@ -1437,27 +1436,6 @@ async fn evaluate_daily_report(state: &AppState, online: &HashSet<i64>) {
         )
         .unwrap_or(0);
 
-    // Links whose latest sample (within the freshness window) is a
-    // failure or has loss — same口径 as the topology page's stale
-    // handling, without baseline elevation.
-    let mut latest_link: HashMap<String, (bool, f64)> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT link_key, success, loss_pct FROM link_measurement
-         WHERE timestamp >= ?1 ORDER BY timestamp ASC",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![now - 90_000], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, f64>(2)?))
-        }) {
-            for row in rows.flatten() {
-                latest_link.insert(row.0, (row.1, row.2));
-            }
-        }
-    }
-    let abnormal_links = latest_link
-        .values()
-        .filter(|(success, loss)| !success || *loss > 0.0)
-        .count();
-
     let now_sec = now / 1000;
     let (traffic_in, traffic_out): (i64, i64) = conn
         .query_row(
@@ -1487,7 +1465,7 @@ async fn evaluate_daily_report(state: &AppState, online: &HashSet<i64>) {
     drop(conn);
 
     let mut text = format!(
-        "📊 每日汇总（{date}）\n服务器: 在线 {online_count}/{total}\n异常链路: {abnormal_links} 段，内核错误: {kernel_errors} 个\n近 24 小时流量: 入 {} / 出 {}\n分享订阅: {sub_total} 个（流量/到期预警 {sub_warn} 个）",
+        "📊 每日汇总（{date}）\n服务器: 在线 {online_count}/{total}\n内核错误: {kernel_errors} 个\n近 24 小时流量: 入 {} / 出 {}\n分享订阅: {sub_total} 个（流量/到期预警 {sub_warn} 个）",
         fmt_bytes(traffic_in),
         fmt_bytes(traffic_out),
     );

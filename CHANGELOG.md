@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v4.1.0 (2026-12-18)
+
+- 移除拓扑监控功能（linkscope 嵌入前端、/topology 页面、拓扑 API 与 10s 分段采样、拓扑链路异常通知）；admin 登录落地改回概览页。延迟测试点、节点延迟历史、地区检测国旗保留；隧道质量入口→出口改由质量探测轮次实测各跳聚合，中转延迟改手动探测实测。旧数据库的 link_measurement 表保留兼容，不再读写
 
 - 登录入口固定为 `/login`（未登录访问受保护页/根路径跳转 `/login`，退出回 `/login`）；新增 Cloudflare Zero Trust Access 登录保护：设置填团队域名 + AUD Tag 启用后，登录 API 必须带有效 Access JWT（`Cf-Access-Jwt-Assertion` 头或 `CF_Authorization` cookie，面板本地 RS256 验签），直连 IP 登录被拒，应急恢复 `FLYX_DISABLE_CF_ACCESS=1`
 

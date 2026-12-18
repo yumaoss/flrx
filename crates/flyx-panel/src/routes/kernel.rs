@@ -17,7 +17,6 @@ use crate::routes::helpers::{
     parse_tags_vec, resolve_public_host_port, str_field, ApiResult,
 };
 use crate::routes::monitor::configured_latency_targets;
-use crate::routes::topology::{derive_topology, external_display_name, Topology};
 use crate::state::AppState;
 use std::collections::HashMap;
 use axum::{extract::{Extension, State}, Json};
@@ -2207,101 +2206,124 @@ pub async fn credential_rotate(
     ok(json!({ "target": prefix, "rotated": true }))
 }
 
-/// Relay-line latency from real measurements: every leg is a
-/// topology segment sample (link_measurement, 10s cadence) from the
-/// entry node through the tunnel hops to the landing inbound;
-/// per-reference-point estimates add the entry node's latest
-/// latency-test-point sample (node_latency_history). Without
-/// configured points the single point is the path itself
-/// ("中转路径", matching the frontend).
-fn relay_latency_json(
+/// One leg of a relay line to probe on demand.
+struct RelayHopTarget {
+    from_node_id: i64,
+    from_name: String,
+    to_name: String,
+    host: String,
+    port: u16,
+}
+
+/// Everything a relay probe needs, collected synchronously so no
+/// pooled connection is held across the network probes.
+struct RelayProbePlan {
+    entry_node_id: i64,
+    entry_name: String,
+    hops: Vec<RelayHopTarget>,
+    /// (name, pinned, latest entry test-point sample)
+    points: Vec<(String, bool, Option<(f64, f64, bool, i64)>)>,
+}
+
+/// Split `host:port` / `[v6]:port` / bare host. Port defaults to 443.
+fn parse_host_port(addr: &str) -> (String, u16) {
+    let a = addr.trim();
+    if let Some(rest) = a.strip_prefix('[') {
+        if let Some((host, port)) = rest.split_once("]:") {
+            return (host.to_string(), port.parse().unwrap_or(443));
+        }
+        return (a.trim_matches(['[', ']']).to_string(), 443);
+    }
+    match a.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            (host.to_string(), port.parse().unwrap_or(443))
+        }
+        _ => (a.to_string(), 443),
+    }
+}
+
+fn relay_probe_plan(
     state: &AppState,
     conn: &rusqlite::Connection,
-    topo: &Topology,
     tunnel_id: i64,
     forward_id: i64,
     entry_node_id: i64,
-    now: i64,
-) -> Value {
-    let node_name = |id: i64| {
-        topo.nodes
-            .iter()
-            .find(|n| n.id == id)
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| format!("#{id}"))
-    };
-    // Latest sample per link key of this tunnel.
-    let mut latest: HashMap<String, (f64, f64, bool, i64)> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT link_key, latency_ms, loss_pct, success, timestamp
-         FROM link_measurement WHERE tunnel_id = ?1 ORDER BY timestamp ASC",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![tunnel_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, f64>(2)?,
-                    r.get::<_, i32>(3)? != 0,
-                    r.get::<_, i64>(4)?,
-                ),
-            ))
+) -> RelayProbePlan {
+    let hops = load_tunnel_hops(conn, tunnel_id);
+    let entry_name = hops
+        .first()
+        .map(|h| h.node_name.clone())
+        .unwrap_or_else(|| format!("#{entry_node_id}"));
+    // Allocated forward port per hop index; the probe target port
+    // for hop i+1 is its allocated port.
+    let mut ports: HashMap<i64, i64> = HashMap::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT hop_index, port FROM forward_port WHERE forward_id = ?1")
+    {
+        if let Ok(rows) = stmt.query_map(params![forward_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         }) {
-            for row in rows.flatten() {
-                latest.insert(row.0, row.1);
+            for (idx, port) in rows.flatten() {
+                ports.insert(idx, port);
             }
         }
     }
-    let final_key = format!("t{tunnel_id}:f{forward_id}");
-    let path_links: Vec<_> = topo
-        .links
-        .iter()
-        .filter(|l| {
-            l.tunnel_id == tunnel_id && (l.to_node_id.is_some() || l.key == final_key)
-        })
-        .collect();
-    let mut hops = Vec::new();
-    let mut path_ms = 0.0;
-    let mut survive = 1.0f64;
-    let mut path_ok = !path_links.is_empty()
-        && path_links.iter().any(|l| l.key == final_key);
-    let mut checked_at = 0i64;
-    for l in &path_links {
-        let sample = latest.get(&l.key);
-        let fresh = sample.is_some_and(|s| now - s.3 <= 90_000);
-        let (ok, lat, loss, error) = match sample {
-            Some((lat, loss, true, ts)) if fresh => {
-                checked_at = checked_at.max(*ts);
-                (true, Some(*lat), Some(*loss), Value::Null)
-            }
-            Some((_, loss, _, ts)) if fresh => {
-                checked_at = checked_at.max(*ts);
-                (false, None, Some(*loss), json!("分段探测失败"))
-            }
-            Some(_) => (false, None, None, json!("分段采样已过期")),
-            None => (false, None, None, json!("暂无分段采样")),
-        };
-        if ok {
-            path_ms += lat.unwrap_or(0.0);
-            survive *= 1.0 - loss.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+    let mut targets: Vec<RelayHopTarget> = Vec::new();
+    for (i, pair) in hops.windows(2).enumerate() {
+        let (from, to) = (&pair[0], &pair[1]);
+        if from.node_id == to.node_id {
+            continue;
+        }
+        let port = ports.get(&((i + 1) as i64)).copied().unwrap_or(0);
+        targets.push(RelayHopTarget {
+            from_node_id: from.node_id,
+            from_name: from.node_name.clone(),
+            to_name: to.node_name.clone(),
+            host: to.connect_ip.clone(),
+            port: if port > 0 && port <= 65535 {
+                port as u16
+            } else {
+                443
+            },
+        });
+    }
+    // Final leg: last hop -> landing target (first of a multi-target
+    // forward). The landing display name is the forward rule name
+    // when set, never the remote address itself.
+    let forward_row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT COALESCE(name, ''), COALESCE(remote_addr, '') FROM forward WHERE id = ?1",
+            params![forward_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let (Some(last), Some((fname, remote))) = (hops.last(), forward_row) {
+        let first = remote
+            .split([',', '\n', ';'])
+            .map(str::trim)
+            .find(|t| !t.is_empty())
+            .unwrap_or(remote.as_str());
+        let (host, port) = parse_host_port(first);
+        let to_name = if !fname.trim().is_empty() && fname.trim() != remote.trim() {
+            fname.trim().to_string()
         } else {
-            path_ok = false;
-        }
-        hops.push(json!({
-            "from": node_name(l.from_node_id),
-            "to": external_display_name(l),
-            "ok": ok,
-            "latencyMs": lat,
-            "lossPct": loss,
-            "error": error,
-        }));
+            "落地".to_string()
+        };
+        targets.push(RelayHopTarget {
+            from_node_id: last.node_id,
+            from_name: last.node_name.clone(),
+            to_name,
+            host,
+            port,
+        });
     }
-    let path_loss = (1.0 - survive) * 100.0;
     // Reference points from the entry node's configured test points.
     let mut points = Vec::new();
     if entry_node_id > 0 {
-        if let Some(targets) = configured_latency_targets(state, entry_node_id) {
-            for t in targets {
+        if let Some(targets_cfg) = configured_latency_targets(state, entry_node_id) {
+            for t in targets_cfg {
                 let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 if name.is_empty() {
                     continue;
@@ -2326,30 +2348,97 @@ fn relay_latency_json(
                     .optional()
                     .ok()
                     .flatten();
-                match row {
-                    Some((lat, loss, true, ts)) if path_ok => {
-                        checked_at = checked_at.max(ts);
-                        points.push(json!({
-                            "name": name, "pinned": pinned, "ok": true,
-                            "latencyMs": lat + path_ms,
-                            "lossPct": (1.0 - (1.0 - loss.clamp(0.0, 100.0) / 100.0)
-                                * (1.0 - path_loss / 100.0)) * 100.0,
-                        }));
-                    }
-                    Some((_, loss, _, ts)) => {
-                        checked_at = checked_at.max(ts);
-                        points.push(json!({
-                            "name": name, "pinned": pinned, "ok": false,
-                            "lossPct": loss,
-                            "error": if path_ok { "入口测试点探测失败" } else { "中转路径不通" },
-                        }));
-                    }
-                    None => points.push(json!({
-                        "name": name, "pinned": pinned, "ok": false,
-                        "error": "暂无入口测试点采样",
-                    })),
-                }
+                points.push((name.to_string(), pinned, row));
             }
+        }
+    }
+    RelayProbePlan {
+        entry_node_id,
+        entry_name,
+        hops: targets,
+        points,
+    }
+}
+
+/// Relay-line latency measured on demand: each leg is TcpPinged
+/// from its from-node agent right now (no background segment
+/// sampling); per-reference-point estimates add the entry node's
+/// latest latency-test-point sample. Without configured points
+/// the single point is the path itself ("中转路径").
+async fn relay_latency_probe(state: &AppState, plan: RelayProbePlan) -> Value {
+    let now = Utc::now().timestamp_millis();
+    let mut hops = Vec::new();
+    let mut path_ms = 0.0;
+    let mut survive = 1.0f64;
+    let mut path_ok = !plan.hops.is_empty();
+    for hop in &plan.hops {
+        let (ok, lat, loss, error) = if hop.host.trim().is_empty() {
+            (false, None, None, json!("缺少连接地址"))
+        } else if !state.ws.is_node_online(hop.from_node_id).await {
+            (false, None, None, json!("探测服务器离线"))
+        } else {
+            match state
+                .ws
+                .send_command(
+                    hop.from_node_id,
+                    "TcpPing",
+                    json!({ "ip": hop.host, "port": hop.port, "count": 3, "timeout": 3000, "allowPrivate": true }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(r) if r.success => {
+                    let d = r.data.unwrap_or_else(|| json!({}));
+                    let ok = d.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let ms = d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let loss = d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(100.0);
+                    if ok {
+                        (true, Some(ms), Some(loss), Value::Null)
+                    } else {
+                        (false, None, Some(loss), json!("分段探测失败"))
+                    }
+                }
+                _ => (false, None, None, json!("分段探测失败")),
+            }
+        };
+        if ok {
+            path_ms += lat.unwrap_or(0.0);
+            survive *= 1.0 - loss.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+        } else {
+            path_ok = false;
+        }
+        hops.push(json!({
+            "from": hop.from_name,
+            "to": hop.to_name,
+            "ok": ok,
+            "latencyMs": lat,
+            "lossPct": loss,
+            "error": error,
+        }));
+    }
+    let path_loss = (1.0 - survive) * 100.0;
+    let mut points = Vec::new();
+    for (name, pinned, row) in &plan.points {
+        match row {
+            Some((lat, loss, true, _)) if path_ok => {
+                points.push(json!({
+                    "name": name, "pinned": pinned, "ok": true,
+                    "latencyMs": lat + path_ms,
+                    "lossPct": (1.0 - (1.0 - loss.clamp(0.0, 100.0) / 100.0)
+                        * (1.0 - path_loss / 100.0)) * 100.0,
+                }));
+            }
+            Some((_, loss, _, _)) => {
+                points.push(json!({
+                    "name": name, "pinned": pinned, "ok": false,
+                    "lossPct": loss,
+                    "error": if path_ok { "入口测试点探测失败" } else { "中转路径不通" },
+                }));
+            }
+            None => points.push(json!({
+                "name": name, "pinned": pinned, "ok": false,
+                "error": "暂无入口测试点采样",
+            })),
         }
     }
     if points.is_empty() {
@@ -2357,7 +2446,7 @@ fn relay_latency_json(
             "name": "中转路径", "pinned": true, "ok": path_ok,
             "latencyMs": if path_ok { json!(path_ms) } else { Value::Null },
             "lossPct": if path_ok { json!(path_loss) } else { Value::Null },
-            "error": if path_ok { Value::Null } else { json!("中转路径不通或采样过期") },
+            "error": if path_ok { Value::Null } else { json!("中转路径不通") },
         }));
     }
     json!({
@@ -2366,17 +2455,16 @@ fn relay_latency_json(
         "latencyMs": if path_ok { json!(path_ms) } else { Value::Null },
         "pathMs": if path_ok { json!(path_ms) } else { Value::Null },
         "lossPct": if path_ok { json!(path_loss) } else { Value::Null },
-        "error": if path_ok { Value::Null } else { json!("中转路径不通或采样过期") },
-        "checkedAt": if checked_at > 0 { checked_at } else { now },
-        "entry": if entry_node_id > 0 { json!(node_name(entry_node_id)) } else { Value::Null },
-        "entryNodeId": entry_node_id,
+        "error": if path_ok { Value::Null } else { json!("中转路径不通") },
+        "checkedAt": now,
+        "entry": if plan.entry_node_id > 0 { json!(plan.entry_name) } else { Value::Null },
+        "entryNodeId": plan.entry_node_id,
         "hops": hops,
         "points": points,
     })
 }
 
 pub async fn inbound_relay_list(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
-    let online_ids = state.ws.online_node_ids().await;
     let inbound_id = i64_field(&req, &["inboundId"], 0);
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
@@ -2450,20 +2538,26 @@ pub async fn inbound_relay_list(State(state): State<AppState>, Json(req): Json<V
             .unwrap_or_default()
     };
     drop(stmt);
-    let topo = derive_topology(&conn, &online_ids);
-    // Attach measured relay latency so Dashboard / relay pages show
-    // it without a manual probe.
-    let now = Utc::now().timestamp_millis();
+    // Relay latency is measured on demand (inbound_relay_probe);
+    // the list carries a skipped placeholder with checkedAt 0 so a
+    // fresh probe result is never overwritten by a list refresh.
     for item in &mut list {
         let tunnel_id = item["tunnelId"].as_i64().unwrap_or(0);
         let forward_id = item["forwardId"].as_i64().unwrap_or(0);
         let entry_node_id = item["entryNodeId"].as_i64().unwrap_or(0);
         if tunnel_id > 0 && forward_id > 0 {
-            let latency = relay_latency_json(
-                &state, &conn, &topo, tunnel_id, forward_id, entry_node_id, now,
-            );
             if let Some(obj) = item.as_object_mut() {
-                obj.insert("latency".into(), latency);
+                obj.insert(
+                    "latency".into(),
+                    json!({
+                        "ok": false,
+                        "skipped": true,
+                        "checkedAt": 0,
+                        "entryNodeId": entry_node_id,
+                        "hops": [],
+                        "points": [],
+                    }),
+                );
             }
         }
     }
@@ -2663,21 +2757,24 @@ pub async fn inbound_relay_probe(State(state): State<AppState>, Json(req): Json<
                 .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
-    let online_ids = state.ws.online_node_ids().await;
-    let topo = derive_topology(&conn, &online_ids);
-    let now = Utc::now().timestamp_millis();
+    // Collect probe plans first, then release the pooled
+    // connection before the network probes.
+    let plans: Vec<(i64, RelayProbePlan)> = rows
+        .into_iter()
+        .filter(|(rid, tunnel_id, forward_id, _)| {
+            (ids.is_empty() || ids.contains(rid)) && *tunnel_id > 0 && *forward_id > 0
+        })
+        .map(|(rid, tunnel_id, forward_id, entry_node_id)| {
+            (
+                rid,
+                relay_probe_plan(&state, &conn, tunnel_id, forward_id, entry_node_id),
+            )
+        })
+        .collect();
+    drop(conn);
     let mut out = serde_json::Map::new();
-    for (rid, tunnel_id, forward_id, entry_node_id) in rows {
-        if !ids.is_empty() && !ids.contains(&rid) {
-            continue;
-        }
-        if tunnel_id <= 0 || forward_id <= 0 {
-            continue;
-        }
-        out.insert(
-            rid.to_string(),
-            relay_latency_json(&state, &conn, &topo, tunnel_id, forward_id, entry_node_id, now),
-        );
+    for (rid, plan) in plans {
+        out.insert(rid.to_string(), relay_latency_probe(&state, plan).await);
     }
     ok(Value::Object(out))
 }
@@ -3054,5 +3151,12 @@ mod tests {
         assert!(!valid_kernel_version("1.0/../../x"));
         assert!(!valid_kernel_version(""));
         assert!(!valid_kernel_version("-rf"));
+    }
+    #[test]
+    fn relay_parse_host_port() {
+        assert_eq!(parse_host_port("example.com:8443"), ("example.com".into(), 8443));
+        assert_eq!(parse_host_port("[2001:db8::1]:443"), ("2001:db8::1".into(), 443));
+        assert_eq!(parse_host_port("example.com"), ("example.com".into(), 443));
+        assert_eq!(parse_host_port("2001:db8::1"), ("2001:db8::1".into(), 443));
     }
 }

@@ -8,7 +8,6 @@ pub mod monitor;
 pub mod node;
 pub mod status;
 pub mod subscription;
-pub mod topology;
 pub mod tunnel;
 
 use crate::middleware::jwt_middleware;
@@ -216,11 +215,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/node/route", post(monitor::node_route_get))
         .route("/api/v1/node/route/probe", post(monitor::node_route_probe))
         .route("/api/v1/notify/test", post(monitor::notify_test))
-        .route("/api/v1/topology/state", post(topology::topology_state))
-        .route("/api/v1/topology/history", post(topology::topology_history))
-        .route("/api/v1/topology/ls/state", get(topology::ls_state))
-        .route("/api/v1/topology/ls/history", get(topology::ls_history))
-        .route("/api/v1/topology/ls/versions", get(topology::ls_versions))
         .route("/api/v1/monitor/nodes", get(monitor::monitor_nodes_list))
         .route("/api/v1/monitor/nodes/{*tail}", get(monitor::monitor_node_metrics))
         .route("/api/v1/monitor/tunnels", get(monitor::monitor_tunnels_list))
@@ -295,8 +289,6 @@ async fn security_headers_middleware(
 ) -> Response {
     let path = req.uri().path().to_string();
     let is_api = path.starts_with("/api/");
-    // The embedded linkscope topology page is framed by the panel itself.
-    let is_linkscope = path.starts_with("/linkscope/");
     // Status themes (builtin included) run in a sandboxed opaque
     // origin so theme scripts can never act with the admin's session;
     // see STATUS_THEME_CSP. The public status data APIs they read get
@@ -311,7 +303,7 @@ async fn security_headers_middleware(
     );
     headers.insert(
         header::X_FRAME_OPTIONS,
-        HeaderValue::from_static(if is_linkscope { "SAMEORIGIN" } else { "DENY" }),
+        HeaderValue::from_static("DENY"),
     );
     headers.insert(
         header::REFERRER_POLICY,
@@ -319,8 +311,6 @@ async fn security_headers_middleware(
     );
     let csp = if is_status_theme {
         status::STATUS_THEME_CSP.to_string()
-    } else if is_linkscope {
-        state.csp.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
     } else {
         state.csp.clone()
     };

@@ -729,6 +729,8 @@ CREATE TABLE IF NOT EXISTS tunnel_quality (
     timestamp INTEGER NOT NULL
 );
 
+-- Legacy topology segment samples: table kept so existing databases
+-- upgrade in place; nothing reads or writes it anymore.
 CREATE TABLE IF NOT EXISTS link_measurement (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     link_key TEXT NOT NULL,

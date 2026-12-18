@@ -7,10 +7,6 @@ use crate::nft_sync::{
     MAX_TELEMETRY_SAMPLES,
 };
 use crate::routes::monitor::{configured_latency_targets, probe_single_node_latency, run_service_check};
-use crate::routes::topology::{
-    baseline_median, derive_topology, external_display_name, link_status,
-    load_references, record_link_sample_round, reference_series_id, Topology,
-};
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
 use chrono::{Datelike, NaiveDate, Offset, Utc};
@@ -563,10 +559,6 @@ fn config_value(state: &AppState, key: &str) -> Option<String> {
 
 pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
     tokio::spawn(async move {
-        // Per-link topology sampling runs every 10s (linkscope flags
-        // lastReport older than 15s as 上报已中断); it has its own
-        // semaphore so a slow round skips ticks instead of piling up,
-        // and it no longer waits behind the 30s quality sampling.
         let mut tick_1s = interval(Duration::from_secs(1));
         let mut tick_10s = interval(Duration::from_secs(10));
         let mut tick_15s = interval(Duration::from_secs(15));
@@ -583,7 +575,6 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         tick_1h.tick().await;
 
         let quality_sem = Arc::new(Semaphore::new(1));
-        let link_sem = Arc::new(Semaphore::new(1));
         let monitor_sem = Arc::new(Semaphore::new(1));
         let remote_sem = Arc::new(Semaphore::new(1));
         let region_sem = Arc::new(Semaphore::new(1));
@@ -599,7 +590,6 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         {
             let init_state = state.clone();
             let q_sem = quality_sem.clone();
-            let l_sem = link_sem.clone();
             let m_sem = monitor_sem.clone();
             let m_last = monitor_last_checked.clone();
             let r_sem = region_sem.clone();
@@ -620,9 +610,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                 if let Ok(_p) = q_sem.try_acquire_owned() {
                     sample_tunnel_quality_and_metrics(&init_state, true, true).await;
                 }
-                if let Ok(_p) = l_sem.try_acquire_owned() {
-                    sample_link_measurements(&init_state).await;
-                }
+                probe_latency_test_points(&init_state).await;
                 if let Ok(_p) = m_sem.try_acquire_owned() {
                     run_due_monitor_services(&init_state, &m_last).await;
                 }
@@ -658,16 +646,6 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                     }
                 }
                 _ = tick_10s.tick() => {
-                    // try_acquire: if the previous round is still
-                    // running (many links, serial TcpPing), skip this
-                    // tick rather than queueing rounds back to back.
-                    if let Ok(permit) = link_sem.clone().try_acquire_owned() {
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            sample_link_measurements(&st).await;
-                        });
-                    }
                     // Entry DNS failover checks on the 10s tick so a
                     // configured check interval as low as 10s (and
                     // next-round DNS drift reconciliation) is honored
@@ -730,6 +708,15 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         let st = state.clone();
                         tokio::spawn(async move {
                             crate::routes::kernel::probe_inbounds_periodic(&st).await;
+                        });
+                    }
+                    {
+                        // Latency test points (~60s cadence): feeds
+                        // node_latency_history for the monitor page,
+                        // status page and latency_bad notifications.
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            probe_latency_test_points(&st).await;
                         });
                     }
                     {
@@ -1017,8 +1004,7 @@ async fn sample_tunnel_quality_and_metrics(
         let enabled = get_config_value(&conn, "monitor_tunnel_quality_enabled")
             .map(|v| v != "false")
             .unwrap_or(true);
-        // Entry/exit follow chain order (entry 1, chain 2, exit 3),
-        // matching derive_topology's hop ordering.
+        // Entry/exit follow chain order (entry 1, chain 2, exit 3).
         let rows: Vec<(i64, String, i64, i64, i64, i64, i64)> = conn
             .prepare(
                 "SELECT t.id, COALESCE(t.probe_target_host, ''), COALESCE(t.probe_target_port, 0),
@@ -1086,60 +1072,10 @@ async fn sample_tunnel_quality_and_metrics(
                 Ok(r) => (false, 0.0, 100.0, r.message),
                 Err(e) => (false, 0.0, 100.0, e.to_string()),
             };
-            // Entry -> exit: aggregate the real per-segment samples
-            // (link_measurement, 10s cadence) over the hop links.
-            let (entry_lat, entry_loss, entry_ok) = {
-                let mut result = (0.0, 0.0, entry_nid == exit_nid);
-                if let Ok(conn) = state.db.get() {
-                    let topo = derive_topology(&conn, &[]);
-                    let hop_keys: Vec<String> = topo
-                        .links
-                        .iter()
-                        .filter(|l| l.tunnel_id == tid && l.to_node_id.is_some())
-                        .map(|l| l.key.clone())
-                        .collect();
-                    if hop_keys.is_empty() {
-                        result = (0.0, 0.0, true);
-                    } else {
-                        let mut latency = 0.0;
-                        let mut survive = 1.0f64;
-                        let mut complete = true;
-                        for key in &hop_keys {
-                            let latest: Option<(f64, f64, bool, i64)> = conn
-                                .query_row(
-                                    "SELECT latency_ms, loss_pct, success, timestamp
-                                     FROM link_measurement WHERE link_key = ?1
-                                     ORDER BY timestamp DESC LIMIT 1",
-                                    params![key],
-                                    |r| {
-                                        Ok((
-                                            r.get(0)?,
-                                            r.get(1)?,
-                                            r.get::<_, i32>(2)? != 0,
-                                            r.get(3)?,
-                                        ))
-                                    },
-                                )
-                                .optional()
-                                .ok()
-                                .flatten();
-                            match latest {
-                                Some((lat, loss, true, ts)) if now - ts <= 90_000 => {
-                                    latency += lat;
-                                    survive *= 1.0 - loss.clamp(0.0, 100.0) / 100.0;
-                                }
-                                _ => complete = false,
-                            }
-                        }
-                        result = if complete {
-                            (latency, (1.0 - survive) * 100.0, true)
-                        } else {
-                            (-1.0, 100.0, false)
-                        };
-                    }
-                }
-                result
-            };
+            // Entry -> exit: measured hop aggregate (throttled,
+            // see probe_entry_exit).
+            let (entry_lat, entry_loss, entry_ok) =
+                probe_entry_exit(state, tid, entry_nid, exit_nid, now).await;
             avg_ms = if ok_flag && entry_ok { entry_lat + ms } else { ms };
             if let Ok(conn) = state.db.get() {
                 let _ = conn.execute(
@@ -1172,403 +1108,201 @@ async fn sample_tunnel_quality_and_metrics(
     }
 }
 
-/// Topology per-link sampling: TcpPing each derived link from its
-/// from-node agent and record latency/loss for state + history.
-/// Runs every 10s; on completion it stamps the round time that the
-/// ls state reports as `lastReport`.
-/// Link sampling round counter; fixed-ingress (latency test point)
-/// probing rides every 6th round (~60s) instead of every 10s.
-static LINK_SAMPLE_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Detached reference-probe guard so a slow probe round never delays
-/// the 10s link rounds (and their lastReport stamp).
-static REFERENCE_PROBE_RUNNING: std::sync::atomic::AtomicBool =
+/// Latency test points: probe every online node that has configured
+/// points (~60s cadence from the minute tick). TcpPing count 3 /
+/// timeout 3000 inside probe_single_node_latency, written to
+/// node_latency_history for the monitor/status pages and the
+/// latency_bad notification. Only when the admin configured test
+/// points — the default Cloudflare/Google pool is never probed.
+/// Single-flight: a slow round skips the next tick.
+static LATENCY_PROBE_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-async fn sample_link_measurements(state: &AppState) {
-    let topo = {
-        let Ok(conn) = state.db.get() else {
-            return;
-        };
-        derive_topology(&conn, &[])
+async fn probe_latency_test_points(state: &AppState) {
+    if LATENCY_PROBE_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let node_ids: Vec<i64> = match state.db.get() {
+        Ok(conn) => conn
+            .prepare("SELECT id FROM node ORDER BY inx ASC, id ASC")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get(0))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
     };
-    let links = topo.links.clone();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut sampled = 0usize;
-    for link in links {
-        if sampled >= 200 {
+    let mut probed_points = 0usize;
+    for node_id in node_ids {
+        if probed_points >= 200 {
             break;
         }
-        if !seen.insert(link.key.clone()) {
+        if !state.ws.is_node_online(node_id).await {
             continue;
         }
-        if link.target_host.trim().is_empty()
-            || !state.ws.is_node_online(link.from_node_id).await
-        {
+        let Some(targets) = configured_latency_targets(state, node_id) else {
             continue;
-        }
-        sampled += 1;
-        let (success, ms, loss) = match state
-            .ws
-            .send_command(
-                link.from_node_id,
-                "TcpPing",
-                json!({ "ip": link.target_host, "port": link.target_port, "count": 3, "timeout": 3000, "allowPrivate": true }),
-                Duration::from_secs(10),
-            )
-            .await
-        {
-            Ok(r) if r.success => {
-                let d = r.data.unwrap_or_else(|| json!({}));
-                (
-                    d.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
-                    d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(100.0),
-                )
-            }
-            _ => (false, 0.0, 100.0),
         };
-        if let Ok(conn) = state.db.get() {
-            let _ = conn.execute(
-                "INSERT INTO link_measurement (link_key, tunnel_id, from_node_id, to_label, latency_ms, loss_pct, success, timestamp)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    link.key,
-                    link.tunnel_id,
-                    link.from_node_id,
-                    link.to_label,
-                    ms,
-                    loss,
-                    if success { 1 } else { 0 },
-                    Utc::now().timestamp_millis()
-                ],
-            );
+        if targets.is_empty() {
+            continue;
+        }
+        probed_points += targets.len();
+        probe_single_node_latency(state, node_id).await;
+    }
+    LATENCY_PROBE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Entry->exit hop aggregate for tunnel quality, measured by
+/// TcpPinging each chain hop from its from-node agent. Throttled
+/// per tunnel to one probe round per 30s (the quality tick can run
+/// every second); the cached aggregate is reused in between.
+/// Returns (latency_ms, loss_pct, ok); any failed/offline hop
+/// yields (-1, 100, false) rather than a partial sum.
+static ENTRY_PROBE_CACHE: std::sync::Mutex<Option<HashMap<i64, (i64, f64, f64, bool)>>> =
+    std::sync::Mutex::new(None);
+const ENTRY_PROBE_MIN_INTERVAL_MS: i64 = 30_000;
+
+async fn probe_entry_exit(
+    state: &AppState,
+    tunnel_id: i64,
+    entry_nid: i64,
+    exit_nid: i64,
+    now: i64,
+) -> (f64, f64, bool) {
+    if entry_nid > 0 && entry_nid == exit_nid {
+        // Single-node tunnel: entry and exit are the same node.
+        return (0.0, 0.0, true);
+    }
+    if entry_nid <= 0 || exit_nid <= 0 {
+        return (-1.0, 100.0, false);
+    }
+    {
+        let guard = ENTRY_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, lat, loss, ok)) = guard
+            .as_ref()
+            .and_then(|m| m.get(&tunnel_id))
+            .copied()
+        {
+            if now - ts < ENTRY_PROBE_MIN_INTERVAL_MS {
+                return (lat, loss, ok);
+            }
         }
     }
-    record_link_sample_round(Utc::now().timestamp_millis());
-    evaluate_link_anomalies(state, &topo).await;
-
-    // Latency test points: probe every online node that has configured
-    // points (the settings copy says all servers are tested), not only
-    // topology entry nodes. TcpPing count 3 / timeout 3000 inside
-    // probe_single_node_latency, written to node_latency_history.
-    // Only when the admin configured test points — the default
-    // Cloudflare/Google pool is never probed. Runs detached under its
-    // own guard.
-    let round = LINK_SAMPLE_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if round % 6 == 0
-        && REFERENCE_PROBE_RUNNING
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
+    // Hop targets in forwarding order: (from_node, host, port).
+    let targets: Vec<(i64, String, u16)> = {
+        let Ok(conn) = state.db.get() else {
+            return (-1.0, 100.0, false);
+        };
+        let hops: Vec<(i64, String, i64)> = conn
+            .prepare(
+                "SELECT ct.node_id,
+                        COALESCE(ct.connect_ip, ''), COALESCE(n.server_ip, ''),
+                        COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, ''),
+                        COALESCE(ct.port, 0)
+                 FROM chain_tunnel ct JOIN node n ON n.id = ct.node_id
+                 WHERE ct.tunnel_id = ?1
+                 ORDER BY CASE ct.chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 WHEN '3' THEN 3 ELSE 4 END ASC,
+                          COALESCE(ct.inx, 0) ASC, ct.id ASC",
             )
-            .is_ok()
-    {
-        let st = state.clone();
-        let entries: Vec<i64> = topo.nodes.iter().map(|n| n.id).collect();
-        tokio::spawn(async move {
-            let mut probed_points = 0usize;
-            for node_id in entries {
-                if probed_points >= 200 {
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![tunnel_id], |r| {
+                    let explicit: String = r.get(1)?;
+                    let server_ip: String = r.get(2)?;
+                    let v4: String = r.get(3)?;
+                    let v6: String = r.get(4)?;
+                    let host = [explicit, v4, server_ip, v6]
+                        .into_iter()
+                        .map(|h| h.trim().to_string())
+                        .find(|h| !h.is_empty())
+                        .unwrap_or_default();
+                    Ok((r.get::<_, i64>(0)?, host, r.get::<_, i64>(5)?))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        hops.windows(2)
+            .filter(|pair| pair[0].0 != pair[1].0)
+            .map(|pair| {
+                let port = pair[1].2;
+                (
+                    pair[0].0,
+                    pair[1].1.clone(),
+                    if port > 0 && port <= 65535 {
+                        port as u16
+                    } else {
+                        443
+                    },
+                )
+            })
+            .collect()
+    };
+    let result = if targets.is_empty() {
+        (0.0, 0.0, true)
+    } else {
+        let mut latency = 0.0;
+        let mut survive = 1.0f64;
+        let mut complete = true;
+        for (from_nid, host, port) in &targets {
+            if host.trim().is_empty() || !state.ws.is_node_online(*from_nid).await {
+                complete = false;
+                break;
+            }
+            match state
+                .ws
+                .send_command(
+                    *from_nid,
+                    "TcpPing",
+                    json!({ "ip": host, "port": port, "count": 3, "timeout": 3000, "allowPrivate": true }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(r) if r.success => {
+                    let d = r.data.unwrap_or_else(|| json!({}));
+                    let ok = d.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !ok {
+                        complete = false;
+                        break;
+                    }
+                    latency += d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let loss = d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(100.0);
+                    survive *= 1.0 - loss.clamp(0.0, 100.0) / 100.0;
+                }
+                _ => {
+                    complete = false;
                     break;
                 }
-                if !st.ws.is_node_online(node_id).await {
-                    continue;
-                }
-                let Some(targets) = configured_latency_targets(&st, node_id) else {
-                    continue;
-                };
-                if targets.is_empty() {
-                    continue;
-                }
-                probed_points += targets.len();
-                probe_single_node_latency(&st, node_id).await;
-            }
-            REFERENCE_PROBE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-        });
-    }
-}
-
-
-// ---------------------------------------------------------------------------
-// Topology link anomaly notifications (event key `link_anomaly`).
-//
-// Evaluated after each 10s sampling round over segment links and
-// fixed-ingress references. A link must look bad/warn for
-// LINK_ALERT_BAD_ROUNDS consecutive *new samples* before an anomaly
-// notification fires, and ok for LINK_ALERT_OK_ROUNDS before the
-// recovery one; re-firing an anomaly for the same link is cooled
-// down for LINK_ALERT_COOLDOWN_MS. Stale samples (node offline /
-// probing paused) never advance the state machine, so an offline
-// node does not spam link alerts on top of node_offline.
-// ---------------------------------------------------------------------------
-
-/// Consecutive bad/warn samples before an anomaly notification.
-const LINK_ALERT_BAD_ROUNDS: u32 = 3;
-/// Consecutive ok samples before a recovery notification.
-const LINK_ALERT_OK_ROUNDS: u32 = 2;
-/// Minimum gap between anomaly notifications for the same link.
-const LINK_ALERT_COOLDOWN_MS: i64 = 30 * 60 * 1000;
-/// Segment samples are taken every 10s; older than this is stale.
-const LINK_ALERT_FRESH_MS: i64 = 90_000;
-/// Reference probes run every ~60s; older than this is stale.
-const LINK_ALERT_REF_FRESH_MS: i64 = 180_000;
-
-#[derive(Debug, Default, Clone)]
-struct LinkAlertState {
-    bad_streak: u32,
-    ok_streak: u32,
-    alerting: bool,
-    last_anomaly_ms: i64,
-    /// Timestamp of the last sample fed to the machine; the same
-    /// sample evaluated again (references update every ~60s while
-    /// rounds run every 10s) must not advance the streaks.
-    last_sample_ts: i64,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum LinkAlertAction {
-    Anomaly,
-    Recovery,
-}
-
-/// Pure state-machine step. `status` is link_status()'s
-/// "ok" | "warn" | "bad" | "unknown"; unknown never advances.
-fn advance_link_alert(
-    st: &mut LinkAlertState,
-    status: &str,
-    sample_ts: i64,
-    now_ms: i64,
-) -> Option<LinkAlertAction> {
-    if status == "unknown" || sample_ts <= st.last_sample_ts {
-        return None;
-    }
-    st.last_sample_ts = sample_ts;
-    match status {
-        "ok" => {
-            st.ok_streak += 1;
-            st.bad_streak = 0;
-            if st.alerting && st.ok_streak >= LINK_ALERT_OK_ROUNDS {
-                st.alerting = false;
-                st.ok_streak = 0;
-                return Some(LinkAlertAction::Recovery);
             }
         }
-        "warn" | "bad" => {
-            st.bad_streak += 1;
-            st.ok_streak = 0;
-            if !st.alerting
-                && st.bad_streak >= LINK_ALERT_BAD_ROUNDS
-                && now_ms - st.last_anomaly_ms >= LINK_ALERT_COOLDOWN_MS
-            {
-                st.alerting = true;
-                st.last_anomaly_ms = now_ms;
-                st.bad_streak = 0;
-                return Some(LinkAlertAction::Anomaly);
-            }
+        if complete {
+            (latency, (1.0 - survive) * 100.0, true)
+        } else {
+            (-1.0, 100.0, false)
         }
-        _ => {}
-    }
-    None
-}
-
-static LINK_ALERT_STATES: std::sync::Mutex<Option<HashMap<String, LinkAlertState>>> =
-    std::sync::Mutex::new(None);
-
-fn fmt_alert_time(now_ms: i64) -> String {
-    let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
-    chrono::DateTime::from_timestamp_millis(now_ms)
-        .map(|t| t.with_timezone(&tz).format("%Y-%m-%d %H:%M:%S UTC+8").to_string())
-        .unwrap_or_default()
-}
-
-/// One evaluated link: (state key, human label, latest sample, baseline).
-struct AlertCandidate {
-    key: String,
-    label: String,
-    latest: (f64, f64, bool, i64),
-    baseline: Option<f64>,
-    /// Nodes this link belongs to for the per-node notify opt-out:
-    /// segment endpoints, or the entry node for a reference.
-    node_ids: Vec<i64>,
-}
-
-/// Per-node opt-out from `node.notify_events` (JSON object of
-/// event -> bool); only an explicit `false` disables. Mirrors
-/// notify_events::node_event_enabled.
-fn node_link_anomaly_enabled(raw: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return true;
     };
-    v.get("link_anomaly").and_then(|x| x.as_bool()) != Some(false)
-}
-
-async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
-    let now = Utc::now().timestamp_millis();
-    let online: HashSet<i64> = state.ws.online_node_ids().await.into_iter().collect();
-    let node_name = |id: i64| {
-        topo.nodes
-            .iter()
-            .find(|n| n.id == id)
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| format!("节点{id}"))
-    };
-    let route_name = |link_key: &str| {
-        topo.routes
-            .iter()
-            .find(|r| r.link_keys.iter().any(|k| k == link_key))
-            .map(|r| r.name.clone())
-    };
-
-    let mut candidates: Vec<AlertCandidate> = Vec::new();
-    let mut node_opt_out: HashSet<i64> = HashSet::new();
     {
-        let Ok(conn) = state.db.get() else {
-            return;
-        };
-        // Per-node link_anomaly opt-out. A segment is suppressed
-        // when any endpoint node disabled the event; a reference
-        // when its entry node did.
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT id, COALESCE(notify_events, '') FROM node")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            }) {
-                for (id, raw) in rows.flatten() {
-                    if !node_link_anomaly_enabled(&raw) {
-                        node_opt_out.insert(id);
-                    }
-                }
-            }
-        }
-        // Latest + 24h baseline per segment link.
-        let mut latest: HashMap<String, (f64, f64, bool, i64)> = HashMap::new();
-        let mut baseline_samples: HashMap<String, Vec<f64>> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT link_key, latency_ms, loss_pct, success, timestamp
-             FROM link_measurement WHERE timestamp >= ?1 ORDER BY timestamp ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![now - 86_400_000], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, f64>(2)?,
-                    r.get::<_, i64>(3)? != 0,
-                    r.get::<_, i64>(4)?,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    let (key, lat, loss, success, ts) = row;
-                    if success {
-                        baseline_samples.entry(key.clone()).or_default().push(lat);
-                    }
-                    latest.insert(key, (lat, loss, success, ts));
-                }
-            }
-        }
-        let mut seen: HashSet<String> = HashSet::new();
-        for link in &topo.links {
-            if !seen.insert(link.key.clone()) || !online.contains(&link.from_node_id) {
-                continue;
-            }
-            let Some(sample) = latest.get(&link.key).copied() else {
-                continue;
-            };
-            if now - sample.3 > LINK_ALERT_FRESH_MS {
-                continue;
-            }
-            let segment = format!(
-                "{} → {}",
-                node_name(link.from_node_id),
-                external_display_name(link)
-            );
-            let label = match route_name(&link.key) {
-                Some(route) => format!("线路 {route} 段 {segment}"),
-                None => format!("链路 {segment}"),
-            };
-            let mut node_ids = vec![link.from_node_id];
-            if let Some(to) = link.to_node_id {
-                node_ids.push(to);
-            }
-            candidates.push(AlertCandidate {
-                baseline: baseline_samples
-                    .get(&link.key)
-                    .and_then(|v| baseline_median(v.clone())),
-                key: link.key.clone(),
-                label,
-                latest: sample,
-                node_ids,
-            });
-        }
-        // Fixed-ingress references (entry node probes the test point).
-        let (references, _) = load_references(state, &conn, topo, now);
-        for r in references {
-            if !online.contains(&r.node_id) {
-                continue;
-            }
-            let Some(sample) = r.latest else {
-                continue;
-            };
-            if now - sample.3 > LINK_ALERT_REF_FRESH_MS {
-                continue;
-            }
-            candidates.push(AlertCandidate {
-                key: reference_series_id(&r.name, r.node_id),
-                label: format!("固定入口 {} → {}", r.name, node_name(r.node_id)),
-                latest: sample,
-                baseline: r.baseline,
-                node_ids: vec![r.node_id],
-            });
-        }
+        let mut guard = ENTRY_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(tunnel_id, (now, result.0, result.1, result.2));
     }
-
-    let mut notices: Vec<String> = Vec::new();
-    {
-        let mut guard = LINK_ALERT_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        let states = guard.get_or_insert_with(HashMap::new);
-        for c in candidates {
-            // Per-node opt-out: do not advance the state machine,
-            // and drop any alerting state so re-enabling later does
-            // not emit a stale recovery.
-            if c.node_ids.iter().any(|id| node_opt_out.contains(id)) {
-                states.remove(&c.key);
-                continue;
-            }
-            let (latency, loss, success, ts) = c.latest;
-            let status = link_status(Some((latency, loss, success)), c.baseline);
-            let st = states.entry(c.key).or_default();
-            match advance_link_alert(st, status, ts, now) {
-                Some(LinkAlertAction::Anomaly) => notices.push(format!(
-                    "⚠️ 拓扑链路异常\n{}\n状态: {}\n延迟: {:.1} ms，丢包: {:.0}%\n时间: {}",
-                    c.label,
-                    if status == "bad" { "中断/严重丢包" } else { "延迟/丢包偏高" },
-                    latency,
-                    loss,
-                    fmt_alert_time(now),
-                )),
-                Some(LinkAlertAction::Recovery) => notices.push(format!(
-                    "✅ 拓扑链路恢复\n{}\n延迟: {:.1} ms，丢包: {:.0}%\n时间: {}",
-                    c.label,
-                    latency,
-                    loss,
-                    fmt_alert_time(now),
-                )),
-                None => {}
-            }
-        }
-    }
-    for text in notices {
-        let st = state.clone();
-        tokio::spawn(async move {
-            crate::notify::send_notify(&st, "link_anomaly", &text).await;
-        });
-    }
+    result
 }
 
 // ---------------------------------------------------------------------------
-// Node region auto-detection (flag icons on the node list / topology page).
+// Node region auto-detection (flag icons on the node list).
 //
 // Privacy: the only data sent out is the node's own public IP, to
 // ipapi.co over HTTPS, to map it to a country
@@ -1669,8 +1403,19 @@ fn pick_public_ip(addrs: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
     addrs.into_iter().find(|ip| is_public_ip(*ip))
 }
 
+/// Normalize a region value to an uppercase alpha-2 country code;
+/// anything that is not exactly two ASCII letters yields "".
+fn country_code_of(region: &str) -> String {
+    let r = region.trim();
+    if r.len() == 2 && r.bytes().all(|b| b.is_ascii_alphabetic()) {
+        r.to_ascii_uppercase()
+    } else {
+        String::new()
+    }
+}
+
 fn parse_country_code(raw: &str) -> Option<String> {
-    let code = crate::routes::topology::country_code_of(raw);
+    let code = country_code_of(raw);
     // "XX" is the providers' unknown-country placeholder, not a flag.
     if code.is_empty() || code == "XX" {
         None
@@ -1925,7 +1670,6 @@ fn prune_old_history(state: &AppState) {
         prune_table_chunked(&conn, "subscription_pull_log", "created_time", now - 30 * 86_400_000);
         prune_table_chunked(&conn, "monitor_result", "checked_at", now - retention_ms);
         prune_table_chunked(&conn, "tunnel_quality", "timestamp", now - retention_ms);
-        prune_table_chunked(&conn, "link_measurement", "timestamp", now - retention_ms);
         prune_table_chunked(&conn, "tunnel_metric", "timestamp", now - retention_ms);
         prune_table_chunked(&conn, "node_latency_history", "checked_at", now - retention_ms);
         prune_table_chunked(&conn, "node_uptime", "bucket", now_sec - 35 * 86_400);
@@ -2109,60 +1853,15 @@ mod tests {
         assert_eq!(normalize_reported_ip("192.0.2.1/32"), None);
     }
 
-    #[test]
-    fn link_anomaly_per_node_opt_out() {
-        assert!(node_link_anomaly_enabled(""));
-        assert!(node_link_anomaly_enabled("not json"));
-        assert!(node_link_anomaly_enabled("{}"));
-        assert!(node_link_anomaly_enabled(r#"{"link_anomaly":true}"#));
-        assert!(!node_link_anomaly_enabled(r#"{"link_anomaly":false}"#));
-        assert!(node_link_anomaly_enabled(r#"{"node_offline":false}"#));
-    }
 
     #[test]
-    fn link_alert_state_machine() {
-        let mut st = LinkAlertState::default();
-        let t0 = 10_000_000i64;
-        // Two bad samples: no alert yet; same sample re-evaluated
-        // (reference cadence) does not advance the streak.
-        assert_eq!(advance_link_alert(&mut st, "bad", t0, t0), None);
-        assert_eq!(advance_link_alert(&mut st, "bad", t0, t0), None);
-        assert_eq!(advance_link_alert(&mut st, "warn", t0 + 10_000, t0 + 10_000), None);
-        // Third consecutive bad/warn fires.
-        assert_eq!(
-            advance_link_alert(&mut st, "bad", t0 + 20_000, t0 + 20_000),
-            Some(LinkAlertAction::Anomaly)
-        );
-        // Still bad while alerting: no repeat.
-        assert_eq!(advance_link_alert(&mut st, "bad", t0 + 30_000, t0 + 30_000), None);
-        // One ok is not recovery; second consecutive ok is.
-        assert_eq!(advance_link_alert(&mut st, "ok", t0 + 40_000, t0 + 40_000), None);
-        assert_eq!(
-            advance_link_alert(&mut st, "ok", t0 + 50_000, t0 + 50_000),
-            Some(LinkAlertAction::Recovery)
-        );
-        // Flap back to bad inside the 30min cooldown: suppressed...
-        for i in 0..3 {
-            let ts = t0 + 60_000 + i * 10_000;
-            assert_eq!(advance_link_alert(&mut st, "bad", ts, ts), None);
-        }
-        // ...but fires once the cooldown has passed and it is still bad.
-        let ts = t0 + 20_000 + LINK_ALERT_COOLDOWN_MS + 10_000;
-        assert_eq!(
-            advance_link_alert(&mut st, "bad", ts, ts),
-            Some(LinkAlertAction::Anomaly)
-        );
-        // Unknown never advances.
-        let mut st2 = LinkAlertState::default();
-        assert_eq!(advance_link_alert(&mut st2, "unknown", t0, t0), None);
-        assert_eq!(st2.bad_streak, 0);
-        // An ok sample resets the bad streak.
-        let mut st3 = LinkAlertState::default();
-        assert_eq!(advance_link_alert(&mut st3, "bad", t0, t0), None);
-        assert_eq!(advance_link_alert(&mut st3, "bad", t0 + 1, t0 + 1), None);
-        assert_eq!(advance_link_alert(&mut st3, "ok", t0 + 2, t0 + 2), None);
-        assert_eq!(advance_link_alert(&mut st3, "bad", t0 + 3, t0 + 3), None);
-        assert_eq!(advance_link_alert(&mut st3, "bad", t0 + 4, t0 + 4), None);
+    fn country_code_normalization() {
+        assert_eq!(country_code_of("de"), "DE");
+        assert_eq!(country_code_of(" DE "), "DE");
+        assert_eq!(country_code_of("Germany"), "");
+        assert_eq!(country_code_of(""), "");
+        assert_eq!(parse_country_code("xx"), None);
+        assert_eq!(parse_country_code("jp"), Some("JP".to_string()));
     }
 
     #[test]

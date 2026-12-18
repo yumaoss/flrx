@@ -103,7 +103,6 @@ fn webhook_title(event_key: &str, text: &str) -> String {
         "node_offline" => "服务器掉线 / 恢复",
         "inbound_down" => "节点连不上 / 恢复",
         "latency_bad" => "延迟 / 丢包异常",
-        "link_anomaly" => "拓扑链路异常 / 恢复",
         "tunnel_failover" => "入口故障切换 / 恢复",
         "route_change" => "回程线路变化",
         "kernel_error" => "内核运行出错",
@@ -213,20 +212,20 @@ mod tests {
     #[test]
     fn event_selection_parsing() {
         // Empty / unset = all events.
-        assert!(event_selected(None, "link_anomaly"));
-        assert!(event_selected(Some(""), "link_anomaly"));
+        assert!(event_selected(None, "latency_bad"));
+        assert!(event_selected(Some(""), "latency_bad"));
         assert!(event_selected(Some("  "), "node_offline"));
         // "none" = no events.
-        assert!(!event_selected(Some("none"), "link_anomaly"));
-        assert!(!event_selected(Some("NONE"), "link_anomaly"));
+        assert!(!event_selected(Some("none"), "latency_bad"));
+        assert!(!event_selected(Some("NONE"), "latency_bad"));
         // Comma list, whitespace/case tolerant.
         assert!(event_selected(
-            Some("node_offline, link_anomaly"),
-            "link_anomaly"
+            Some("node_offline, latency_bad"),
+            "latency_bad"
         ));
-        assert!(event_selected(Some("LINK_ANOMALY"), "link_anomaly"));
-        assert!(!event_selected(Some("node_offline,expiry"), "link_anomaly"));
-        assert!(!event_selected(Some("link_anomaly2"), "link_anomaly"));
+        assert!(event_selected(Some("LATENCY_BAD"), "latency_bad"));
+        assert!(!event_selected(Some("node_offline,expiry"), "latency_bad"));
+        assert!(!event_selected(Some("latency_bad2"), "latency_bad"));
     }
 
     #[test]

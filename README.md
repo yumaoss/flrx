@@ -95,10 +95,6 @@ panel.example.com {
 - 外部内核下载镜像需在 agent 本地配置 `download_hosts`（官方 GitHub 直连与面板通道不受影响）；checksums 未签名。
 - 无 arm64 发布包；Passkey 需 HTTPS 域名且未在全部认证器上实测；Loon/QX 订阅字段按公开惯例生成，未在真实客户端逐一验证。
 
-## 致谢
-
-拓扑监控的国旗资产与异常判定思路来自 [Karal23/linkscope](https://github.com/Karal23/linkscope)（MIT）。
-
 ## 许可证
 
 本项目基于 [kure29/flyx](https://github.com/kure29/flyx)（GPL-3.0）重构，以 **GPL-3.0** 协议发布，见 [LICENSE](LICENSE)。

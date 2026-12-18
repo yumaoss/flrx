@@ -3,7 +3,6 @@ use crate::routes::helpers::{
     bool_field, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty,
     resolve_public_host_port, str_field, ApiResult,
 };
-use crate::routes::topology::{derive_topology, external_display_name, TopoLink, Topology};
 use crate::state::AppState;
 use std::collections::HashMap;
 use axum::{
@@ -49,213 +48,82 @@ fn bucket_start(ts: i64, start: i64, bucket_ms: i64) -> i64 {
     start + ((ts - start).max(0) / bucket_ms) * bucket_ms
 }
 
-/// Combined loss across serial segments: 1 - prod(1 - loss_i).
-fn combined_loss_pct(losses: &[f64]) -> f64 {
-    let survive: f64 = losses
-        .iter()
-        .map(|l| 1.0 - l.clamp(0.0, 100.0) / 100.0)
-        .product();
-    (1.0 - survive) * 100.0
-}
+const QUALITY_FRESH_MS: i64 = 120_000;
 
-#[derive(Debug, Clone, Copy)]
-struct LinkSample {
-    latency_ms: f64,
-    loss_pct: f64,
-    success: bool,
-    ts: i64,
-}
-
-/// Entry->exit aggregate over hop segments from per-link samples.
-/// `None` when any hop has no successful sample (missing/failed):
-/// callers surface -1/100 rather than a fabricated 0ms/0%.
-fn aggregate_entry_exit(
-    hop_keys: &[String],
-    samples: &HashMap<String, Vec<LinkSample>>,
-) -> Option<(f64, f64)> {
-    if hop_keys.is_empty() {
-        // Single-node tunnel: entry and exit are the same node.
-        return Some((0.0, 0.0));
-    }
-    let mut latency = 0.0;
-    let mut losses = Vec::new();
-    for key in hop_keys {
-        let rows = samples.get(key)?;
-        let ok: Vec<&LinkSample> = rows.iter().filter(|r| r.success).collect();
-        if ok.is_empty() {
-            return None;
-        }
-        latency += ok.iter().map(|r| r.latency_ms).sum::<f64>() / ok.len() as f64;
-        losses.push(rows.iter().map(|r| r.loss_pct).sum::<f64>() / rows.len() as f64);
-    }
-    Some((latency, combined_loss_pct(&losses)))
-}
-
-fn hop_keys_of(topo: &Topology, tunnel_id: i64) -> Vec<String> {
-    topo.links
-        .iter()
-        .filter(|l| l.tunnel_id == tunnel_id && l.to_node_id.is_some())
-        .map(|l| l.key.clone())
-        .collect()
-}
-
-fn latest_link_samples(
-    conn: &rusqlite::Connection,
-    tunnel_id: i64,
-) -> HashMap<String, LinkSample> {
-    let mut out: HashMap<String, LinkSample> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT link_key, latency_ms, loss_pct, success, timestamp
-         FROM link_measurement WHERE tunnel_id = ?1 ORDER BY timestamp ASC",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![tunnel_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                LinkSample {
-                    latency_ms: r.get(1)?,
-                    loss_pct: r.get(2)?,
-                    success: r.get::<_, i32>(3)? != 0,
-                    ts: r.get(4)?,
-                },
-            ))
-        }) {
-            for row in rows.flatten() {
-                out.insert(row.0, row.1);
-            }
-        }
-    }
-    out
-}
-
-const LINK_SAMPLE_FRESH_MS: i64 = 90_000;
-const EXIT_PROBE_FRESH_MS: i64 = 120_000;
-
-/// chainDetails JSON string for the forwarding-chain topology view:
-/// primary path = hop segments plus the best final (landing)
-/// segment, from real link_measurement samples. Stale/failed hops
-/// report latency -1 with an error instead of a fake 0ms.
-fn chain_details_json(
-    topo: &Topology,
-    tunnel_id: i64,
-    latest: &HashMap<String, LinkSample>,
-    now: i64,
-) -> String {
-    let node_name = |id: i64| {
-        topo.nodes
-            .iter()
-            .find(|n| n.id == id)
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| format!("#{id}"))
-    };
-    let hop_json = |l: &TopoLink| {
-        let sample = latest.get(&l.key);
-        let fresh = sample.is_some_and(|s| now - s.ts <= LINK_SAMPLE_FRESH_MS);
-        let (latency, loss, error) = match sample {
-            Some(s) if fresh && s.success => (s.latency_ms, s.loss_pct, Value::Null),
-            Some(s) if fresh => (-1.0, s.loss_pct, json!("分段探测失败")),
-            Some(_) => (-1.0, 100.0, json!("分段采样已过期")),
-            None => (-1.0, 100.0, json!("暂无分段采样")),
-        };
-        json!({
-            "fromNodeId": l.from_node_id,
-            "fromNodeName": node_name(l.from_node_id),
-            "toNodeId": l.to_node_id.unwrap_or(0),
-            "toNodeName": external_display_name(l),
-            "latency": latency,
-            "loss": loss,
-            "errorMessage": error,
-        })
-    };
-    let mut primary: Vec<Value> = topo
-        .links
-        .iter()
-        .filter(|l| l.tunnel_id == tunnel_id && l.to_node_id.is_some())
-        .map(&hop_json)
-        .collect();
-    // Best final segment (fresh + successful, lowest latency); fall
-    // back to the first final so the landing still shows as failed.
-    let finals: Vec<&TopoLink> = topo
-        .links
-        .iter()
-        .filter(|l| l.tunnel_id == tunnel_id && l.to_node_id.is_none())
-        .collect();
-    let best_final = finals
-        .iter()
-        .filter(|l| {
-            latest
-                .get(&l.key)
-                .is_some_and(|s| s.success && now - s.ts <= LINK_SAMPLE_FRESH_MS)
-        })
-        .min_by(|a, b| {
-            latest[&a.key]
-                .latency_ms
-                .partial_cmp(&latest[&b.key].latency_ms)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .copied()
-        .or_else(|| finals.first().copied());
-    if let Some(l) = best_final {
-        primary.push(hop_json(l));
-    }
-    json!({ "primaryPath": primary, "candidateHops": [] }).to_string()
-}
-
-/// Latest tunnel quality: entry->exit from real per-segment
-/// link_measurement samples, exit->target from the exit node's
-/// direct probe stored in tunnel_quality (jobs.rs probes from the
-/// exit node; it does not traverse the tunnel).
+/// Latest tunnel quality from the probe rounds stored in
+/// tunnel_quality: entry->exit is the measured hop aggregate and
+/// exit->target the exit node's direct probe (jobs.rs; the exit
+/// probe does not traverse the tunnel and the UI labels it so).
+/// Stale or missing rows report -1/100 instead of a fake 0ms.
 fn tunnel_quality_latest_json(
     conn: &rusqlite::Connection,
-    topo: &Topology,
     tunnel_id: i64,
     probe_host: &str,
     probe_port: i64,
     now: i64,
 ) -> Value {
-    let latest = latest_link_samples(conn, tunnel_id);
-    let hops = hop_keys_of(topo, tunnel_id);
-    let fresh_samples: HashMap<String, Vec<LinkSample>> = latest
-        .iter()
-        .filter(|(_, s)| now - s.ts <= LINK_SAMPLE_FRESH_MS)
-        .map(|(k, s)| (k.clone(), vec![*s]))
-        .collect();
-    let entry = aggregate_entry_exit(&hops, &fresh_samples);
-    let exit_row: Option<(f64, f64, bool, String, i64)> = conn
+    let row: Option<(f64, f64, f64, f64, bool, String, i64)> = conn
         .query_row(
-            "SELECT exit_to_bing_latency, exit_to_bing_loss, success, error_message, timestamp
-             FROM tunnel_quality WHERE tunnel_id = ?1 ORDER BY timestamp DESC LIMIT 1",
+            "SELECT entry_to_exit_latency, exit_to_bing_latency,
+                    entry_to_exit_loss, exit_to_bing_loss,
+                    success, error_message, timestamp
+             FROM tunnel_quality WHERE tunnel_id = ?1
+             ORDER BY timestamp DESC LIMIT 1",
             params![tunnel_id],
             |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
-                    r.get::<_, i32>(2)? != 0,
+                    r.get(2)?,
                     r.get(3)?,
-                    r.get(4)?,
+                    r.get::<_, i32>(4)? != 0,
+                    r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()
         .ok()
         .flatten();
-    let (exit_lat, exit_loss, exit_ok, exit_err, exit_ts) = match exit_row {
-        Some((lat, loss, ok, err, ts)) if now - ts <= EXIT_PROBE_FRESH_MS => {
-            (if ok { lat } else { -1.0 }, loss, ok, err, ts)
+    let (entry_lat, exit_lat, entry_loss, exit_loss, success, error, ts) = match row {
+        Some((el, xl, elo, xlo, ok, err, ts)) if now - ts <= QUALITY_FRESH_MS => {
+            let entry_ok = el >= 0.0;
+            let mut errors = Vec::new();
+            if !entry_ok {
+                errors.push("入口→出口探测失败".to_string());
+            }
+            if !ok && !err.is_empty() {
+                errors.push(err);
+            }
+            (
+                el,
+                if ok { xl } else { -1.0 },
+                elo,
+                xlo,
+                entry_ok && ok,
+                errors.join("；"),
+                ts,
+            )
         }
-        Some((_, _, _, _, ts)) => (-1.0, 100.0, false, "出口探测已过期".to_string(), ts),
-        None => (-1.0, 100.0, false, "暂无出口探测".to_string(), 0),
+        Some((_, _, _, _, _, _, ts)) => (
+            -1.0,
+            -1.0,
+            100.0,
+            100.0,
+            false,
+            "隧道质量探测已过期".to_string(),
+            ts,
+        ),
+        None => (
+            -1.0,
+            -1.0,
+            100.0,
+            100.0,
+            false,
+            "暂无隧道质量探测".to_string(),
+            0,
+        ),
     };
-    let (entry_lat, entry_loss, entry_ok) = match entry {
-        Some((lat, loss)) => (lat, loss, true),
-        None => (-1.0, 100.0, false),
-    };
-    let mut errors = Vec::new();
-    if !entry_ok {
-        errors.push("入口→出口分段采样缺失或失败".to_string());
-    }
-    if !exit_ok && !exit_err.is_empty() {
-        errors.push(exit_err);
-    }
     json!({
         "tunnelId": tunnel_id,
         "entryToExitLatency": entry_lat,
@@ -264,19 +132,17 @@ fn tunnel_quality_latest_json(
         "exitToBingLoss": exit_loss,
         "probeTargetHost": if probe_host.trim().is_empty() { "www.bing.com" } else { probe_host.trim() },
         "probeTargetPort": if probe_port > 0 { probe_port } else { 443 },
-        "success": entry_ok && exit_ok,
-        "errorMessage": errors.join("；"),
-        "timestamp": exit_ts.max(latest.values().map(|s| s.ts).max().unwrap_or(0)),
-        "chainDetails": chain_details_json(topo, tunnel_id, &latest, now),
+        "success": success,
+        "errorMessage": error,
+        "timestamp": ts,
     })
 }
 
-/// Bucketed tunnel-quality history over the full window: entry->exit
-/// aggregated per bucket from link_measurement hop samples,
-/// exit->target averaged per bucket from tunnel_quality probes.
+/// Bucketed tunnel-quality history over the full window, averaged
+/// per bucket from tunnel_quality probe rows. Failed probes
+/// (latency -1) count toward loss but not the latency average.
 fn tunnel_quality_history_json(
     conn: &rusqlite::Connection,
-    topo: &Topology,
     tunnel_id: i64,
     probe_host: &str,
     probe_port: i64,
@@ -284,39 +150,14 @@ fn tunnel_quality_history_json(
     end: i64,
 ) -> Vec<Value> {
     let bucket_ms = bucket_ms_for_window(start, end);
-    let hops = hop_keys_of(topo, tunnel_id);
-    let mut link_by_bucket: HashMap<i64, HashMap<String, Vec<LinkSample>>> = HashMap::new();
+    // bucket -> (entry lat sum, entry ok n, entry loss sum,
+    //            exit lat sum, exit ok n, exit loss sum, total, last error)
+    let mut by_bucket: HashMap<i64, (f64, usize, f64, f64, usize, f64, usize, String)> =
+        HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT link_key, latency_ms, loss_pct, success, timestamp
-         FROM link_measurement
-         WHERE tunnel_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
-         ORDER BY timestamp ASC",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![tunnel_id, start, end], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                LinkSample {
-                    latency_ms: r.get(1)?,
-                    loss_pct: r.get(2)?,
-                    success: r.get::<_, i32>(3)? != 0,
-                    ts: r.get(4)?,
-                },
-            ))
-        }) {
-            for (key, sample) in rows.flatten() {
-                link_by_bucket
-                    .entry(bucket_start(sample.ts, start, bucket_ms))
-                    .or_default()
-                    .entry(key)
-                    .or_default()
-                    .push(sample);
-            }
-        }
-    }
-    // bucket -> (ok latency sum, ok count, loss sum, total, last error)
-    let mut exit_by_bucket: HashMap<i64, (f64, usize, f64, usize, String)> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT exit_to_bing_latency, exit_to_bing_loss, success, error_message, timestamp
+        "SELECT entry_to_exit_latency, exit_to_bing_latency,
+                entry_to_exit_loss, exit_to_bing_loss,
+                success, error_message, timestamp
          FROM tunnel_quality
          WHERE tunnel_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
          ORDER BY timestamp ASC",
@@ -325,70 +166,56 @@ fn tunnel_quality_history_json(
             Ok((
                 r.get::<_, f64>(0)?,
                 r.get::<_, f64>(1)?,
-                r.get::<_, i32>(2)? != 0,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i32>(4)? != 0,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         }) {
-            for (lat, loss, ok, err, ts) in rows.flatten() {
-                let e = exit_by_bucket
+            for (el, xl, elo, xlo, ok, err, ts) in rows.flatten() {
+                let e = by_bucket
                     .entry(bucket_start(ts, start, bucket_ms))
-                    .or_insert((0.0, 0, 0.0, 0, String::new()));
-                if ok {
-                    e.0 += lat;
+                    .or_insert((0.0, 0, 0.0, 0.0, 0, 0.0, 0, String::new()));
+                if el >= 0.0 {
+                    e.0 += el;
                     e.1 += 1;
                 }
-                e.2 += loss;
-                e.3 += 1;
+                e.2 += elo;
+                if ok && xl >= 0.0 {
+                    e.3 += xl;
+                    e.4 += 1;
+                }
+                e.5 += xlo;
+                e.6 += 1;
                 if !err.is_empty() {
-                    e.4 = err;
+                    e.7 = err;
                 }
             }
         }
     }
-    let mut buckets: Vec<i64> = link_by_bucket
-        .keys()
-        .chain(exit_by_bucket.keys())
-        .copied()
-        .collect();
+    let mut buckets: Vec<i64> = by_bucket.keys().copied().collect();
     buckets.sort_unstable();
-    buckets.dedup();
     buckets
         .into_iter()
         .map(|b| {
-            let entry = link_by_bucket
-                .get(&b)
-                .and_then(|samples| aggregate_entry_exit(&hops, samples));
-            let (entry_lat, entry_loss, entry_ok) = match entry {
-                Some((lat, loss)) => (lat, loss, true),
-                None if hops.is_empty() => (0.0, 0.0, true),
-                None => (-1.0, 100.0, false),
-            };
-            let (exit_lat, exit_loss, exit_ok, exit_err) = match exit_by_bucket.get(&b) {
-                Some((sum, ok_cnt, loss_sum, total, err)) if *ok_cnt > 0 => (
-                    sum / *ok_cnt as f64,
-                    loss_sum / *total as f64,
-                    true,
-                    err.clone(),
-                ),
-                Some((_, _, loss_sum, total, err)) => {
-                    (-1.0, loss_sum / *total as f64, false, err.clone())
-                }
-                None => (-1.0, 100.0, false, String::new()),
-            };
+            let (el_sum, el_n, elo_sum, xl_sum, xl_n, xlo_sum, total, err) = &by_bucket[&b];
+            let total = (*total).max(1) as f64;
+            let entry_ok = *el_n > 0;
+            let exit_ok = *xl_n > 0;
             let mut errors = Vec::new();
             if !entry_ok {
-                errors.push("入口→出口分段采样缺失或失败".to_string());
+                errors.push("入口→出口探测失败".to_string());
             }
-            if !exit_ok && !exit_err.is_empty() {
-                errors.push(exit_err);
+            if !exit_ok && !err.is_empty() {
+                errors.push(err.clone());
             }
             json!({
                 "tunnelId": tunnel_id,
-                "entryToExitLatency": entry_lat,
-                "exitToBingLatency": exit_lat,
-                "entryToExitLoss": entry_loss,
-                "exitToBingLoss": exit_loss,
+                "entryToExitLatency": if entry_ok { el_sum / *el_n as f64 } else { -1.0 },
+                "exitToBingLatency": if exit_ok { xl_sum / *xl_n as f64 } else { -1.0 },
+                "entryToExitLoss": elo_sum / total,
+                "exitToBingLoss": xlo_sum / total,
                 "probeTargetHost": if probe_host.trim().is_empty() { "www.bing.com" } else { probe_host.trim() },
                 "probeTargetPort": if probe_port > 0 { probe_port } else { 443 },
                 "success": entry_ok && exit_ok,
@@ -655,14 +482,10 @@ pub async fn monitor_tunnels_quality(State(state): State<AppState>) -> ApiResult
                 .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
-    let online_ids = state.ws.online_node_ids().await;
-    let topo = derive_topology(&conn, &online_ids);
     let now = Utc::now().timestamp_millis();
     let list: Vec<Value> = tunnels
         .iter()
-        .map(|(tid, host, port)| {
-            tunnel_quality_latest_json(&conn, &topo, *tid, host, *port, now)
-        })
+        .map(|(tid, host, port)| tunnel_quality_latest_json(&conn, *tid, host, *port, now))
         .collect();
     ok(json!(list))
 }
@@ -696,10 +519,8 @@ pub async fn monitor_tunnel_metrics(
             .ok()
             .flatten()
             .unwrap_or_default();
-        let online_ids = state.ws.online_node_ids().await;
-        let topo = derive_topology(&conn, &online_ids);
         return ok(json!(tunnel_quality_history_json(
-            &conn, &topo, tid, &host, port, start, end
+            &conn, tid, &host, port, start, end
         )));
     }
 
@@ -1205,8 +1026,8 @@ fn load_latency_targets(state: &AppState, node_id: i64) -> Vec<Value> {
 
 /// Latency test points the admin actually configured (global pool
 /// and/or per-node selection); `None` when nothing is configured, so
-/// callers (topology fixed ingress) don't surface the default
-/// Cloudflare/Google pool as if it were a chosen 固定入口.
+/// background probing doesn't surface the default
+/// Cloudflare/Google pool as if it were admin-chosen test points.
 pub(crate) fn configured_latency_targets(state: &AppState, node_id: i64) -> Option<Vec<Value>> {
     let default_pool = default_latency_pool();
     let Ok(conn) = state.db.get() else {
@@ -1599,25 +1420,29 @@ mod tests {
     }
 
     #[test]
-    fn entry_exit_aggregates_segments() {
-        let keys = vec!["t1:h2".to_string(), "t1:h3".to_string()];
-        let mut samples: HashMap<String, Vec<LinkSample>> = HashMap::new();
-        samples.insert(
-            "t1:h2".into(),
-            vec![LinkSample { latency_ms: 10.0, loss_pct: 0.0, success: true, ts: 1 }],
-        );
-        samples.insert(
-            "t1:h3".into(),
-            vec![LinkSample { latency_ms: 30.0, loss_pct: 10.0, success: true, ts: 1 }],
-        );
-        let (lat, loss) = aggregate_entry_exit(&keys, &samples).expect("complete");
-        assert_eq!(lat, 40.0);
-        assert!((loss - 10.0).abs() < 1e-9);
-        // Missing segment must not read as 0ms.
-        samples.remove("t1:h3");
-        assert!(aggregate_entry_exit(&keys, &samples).is_none());
-        // Single-node tunnel: legitimately zero.
-        assert_eq!(aggregate_entry_exit(&[], &samples), Some((0.0, 0.0)));
+    fn tunnel_quality_latest_reads_probe_rows() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tunnel_quality (
+                tunnel_id INTEGER, entry_to_exit_latency REAL,
+                exit_to_bing_latency REAL, entry_to_exit_loss REAL,
+                exit_to_bing_loss REAL, success INTEGER,
+                error_message TEXT, timestamp INTEGER);
+             INSERT INTO tunnel_quality VALUES (1, 40.0, 10.0, 0.0, 0.0, 1, '', 1000);",
+        )
+        .unwrap();
+        let v = tunnel_quality_latest_json(&conn, 1, "", 0, 2000);
+        assert_eq!(v["entryToExitLatency"], 40.0);
+        assert_eq!(v["exitToBingLatency"], 10.0);
+        assert_eq!(v["success"], true);
+        assert!(v.get("chainDetails").is_none());
+        // Stale rows must not read as live data.
+        let stale = tunnel_quality_latest_json(&conn, 1, "", 0, 1000 + QUALITY_FRESH_MS + 1);
+        assert_eq!(stale["entryToExitLatency"], -1.0);
+        assert_eq!(stale["success"], false);
+        // Missing tunnel: honest -1, not 0ms.
+        let none = tunnel_quality_latest_json(&conn, 99, "", 0, 2000);
+        assert_eq!(none["entryToExitLatency"], -1.0);
     }
 
     #[test]
@@ -1640,9 +1465,4 @@ mod tests {
         assert_eq!(total, 800);
     }
 
-    #[test]
-    fn combined_loss_is_probabilistic() {
-        assert!((combined_loss_pct(&[10.0, 10.0]) - 19.0).abs() < 1e-9);
-        assert_eq!(combined_loss_pct(&[]), 0.0);
-    }
 }
