@@ -254,6 +254,35 @@ fn build_shared_http_client() -> reqwest::Client {
         .expect("构造共享 HTTP 客户端失败")
 }
 
+const INSTALL_TOKEN_TTL: Duration = Duration::from_secs(600);
+
+fn peek_install_token_in(
+    map: &mut HashMap<String, (i64, Instant)>,
+    token: &str,
+    now: Instant,
+) -> Option<i64> {
+    let (node_id, issued_at) = map.get(token).copied()?;
+    if now.duration_since(issued_at) < INSTALL_TOKEN_TTL {
+        Some(node_id)
+    } else {
+        map.remove(token);
+        None
+    }
+}
+
+fn consume_install_token_in(
+    map: &mut HashMap<String, (i64, Instant)>,
+    token: &str,
+    now: Instant,
+) -> Option<i64> {
+    let (node_id, issued_at) = map.remove(token)?;
+    if now.duration_since(issued_at) < INSTALL_TOKEN_TTL {
+        Some(node_id)
+    } else {
+        None
+    }
+}
+
 impl AppState {
     pub fn new(cfg: PanelConfig, db: DbPool, jwt_secret: String) -> Self {
         let csp = build_csp_header(&cfg.frontend_dir, &cfg.builtin_status_theme_dir);
@@ -385,14 +414,19 @@ impl AppState {
         token
     }
 
+    /// Validate an install token without consuming it, so callers
+    /// can run every other check (node exists, secret valid, panel
+    /// URL configured, release cached) before burning the one-time
+    /// token on a script that is actually handed out. Expired
+    /// tokens are dropped.
+    pub async fn peek_install_token(&self, token: &str) -> Option<i64> {
+        let mut guard = self.install_tokens.lock().await;
+        peek_install_token_in(&mut guard, token, Instant::now())
+    }
+
     pub async fn consume_install_token(&self, token: &str) -> Option<i64> {
         let mut guard = self.install_tokens.lock().await;
-        let (node_id, issued_at) = guard.remove(token)?;
-        if Instant::now().duration_since(issued_at) < Duration::from_secs(600) {
-            Some(node_id)
-        } else {
-            None
-        }
+        consume_install_token_in(&mut guard, token, Instant::now())
     }
 
     pub async fn check_rate_limit(&self, key: &str, max_requests: usize, window_secs: u64) -> bool {
@@ -552,6 +586,29 @@ mod tests {
     use base64::engine::general_purpose;
     use sha2::{Digest, Sha256};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn install_token_peek_does_not_consume() {
+        let now = Instant::now();
+        let mut map: HashMap<String, (i64, Instant)> = HashMap::new();
+        map.insert("tok".to_string(), (7, now));
+        // Peek validates repeatedly without burning the token, so a
+        // failed script build leaves it usable.
+        assert_eq!(peek_install_token_in(&mut map, "tok", now), Some(7));
+        assert_eq!(peek_install_token_in(&mut map, "tok", now), Some(7));
+        assert_eq!(peek_install_token_in(&mut map, "nope", now), None);
+        // Consume is one-time.
+        assert_eq!(consume_install_token_in(&mut map, "tok", now), Some(7));
+        assert_eq!(consume_install_token_in(&mut map, "tok", now), None);
+        assert_eq!(peek_install_token_in(&mut map, "tok", now), None);
+        // Expired tokens fail both and are dropped by peek.
+        map.insert(
+            "old".to_string(),
+            (9, now - INSTALL_TOKEN_TTL - Duration::from_secs(1)),
+        );
+        assert_eq!(peek_install_token_in(&mut map, "old", now), None);
+        assert!(!map.contains_key("old"));
+    }
 
     #[test]
     fn csp_hashes_only_inline_scripts() {

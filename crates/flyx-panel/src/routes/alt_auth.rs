@@ -21,7 +21,10 @@
 use crate::db::{get_config_value, record_audit};
 use crate::master_key::MasterKey;
 use crate::middleware::{build_session_cookie, extract_cookie, request_is_secure, AuthUser};
-use crate::routes::helpers::{err_code, err_msg, extract_client_ip, ok, ok_empty, str_field, ApiResult};
+use crate::routes::helpers::{
+    err_code, err_msg, extract_client_ip, ok, ok_empty, peer_is_trusted_proxy, str_field,
+    ApiResult,
+};
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Extension, State},
@@ -393,7 +396,7 @@ pub(crate) fn github_secret_decryptable(master: &MasterKey, jwt_secret: &str, ra
 /// /github-callback, and — when the browser sent an Origin — the same
 /// origin. An arbitrary https host is refused even though GitHub's
 /// registered callback would also catch it.
-fn valid_redirect_uri(uri: &str, headers: &HeaderMap) -> bool {
+fn valid_redirect_uri(uri: &str, headers: &HeaderMap, trusted_peer: bool) -> bool {
     let Ok(url) = url::Url::parse(uri.trim()) else { return false };
     if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
         return false;
@@ -408,13 +411,21 @@ fn valid_redirect_uri(uri: &str, headers: &HeaderMap) -> bool {
         "http" if local => {}
         _ => return false,
     }
-    // Anchor to the host this request arrived on (proxy-aware).
-    let req_host = headers
-        .get("x-forwarded-host")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+    // Anchor to the host this request arrived on. X-Forwarded-Host
+    // is only honoured from a configured trusted proxy (same rule
+    // as X-Forwarded-For / the CSRF origin check); a direct client
+    // cannot spoof it to anchor the callback to an arbitrary host.
+    let forwarded_host = if trusted_peer {
+        headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    let req_host = forwarded_host
         .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(str::trim))
         .unwrap_or("");
     if req_host.is_empty() {
@@ -498,8 +509,8 @@ fn oauth_states() -> &'static Mutex<HashMap<String, OAuthState>> {
 
 const MAX_PENDING_STATES: usize = 4096;
 
-fn begin_github(state: &AppState, headers: &HeaderMap, flow: &'static str, user_id: i64, redirect_uri: &str) -> Response {
-    if !valid_redirect_uri(redirect_uri, headers) {
+fn begin_github(state: &AppState, headers: &HeaderMap, trusted_peer: bool, flow: &'static str, user_id: i64, redirect_uri: &str) -> Response {
+    if !valid_redirect_uri(redirect_uri, headers, trusted_peer) {
         return err_msg("回调地址无效：必须是面板域名下的 /github-callback 页面（https，本地开发可用 http://localhost）").into_response();
     }
     let Ok(conn) = state.db.get() else {
@@ -554,11 +565,12 @@ pub async fn github_login_begin(
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(req): Json<Value>,
 ) -> Response {
+    let trusted_peer = peer_is_trusted_proxy(peer.as_ref().map(|Extension(ConnectInfo(a))| *a));
     let ip = client_ip(&headers, peer);
     if !alt_auth_rate_ok(&state, "github_login_begin", &ip).await {
         return err_msg("请求过于频繁，请稍后再试").into_response();
     }
-    begin_github(&state, &headers, "login", 0, &str_field(&req, &["redirectUri"]))
+    begin_github(&state, &headers, trusted_peer, "login", 0, &str_field(&req, &["redirectUri"]))
 }
 
 pub async fn github_bind_begin(
@@ -568,11 +580,12 @@ pub async fn github_bind_begin(
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(req): Json<Value>,
 ) -> Response {
+    let trusted_peer = peer_is_trusted_proxy(peer.as_ref().map(|Extension(ConnectInfo(a))| *a));
     let ip = client_ip(&headers, peer);
     if let Err(resp) = verify_admin_password(&state, &auth, &str_field(&req, &["password"]), &ip).await {
         return resp;
     }
-    begin_github(&state, &headers, "bind", auth.user_id, &str_field(&req, &["redirectUri"]))
+    begin_github(&state, &headers, trusted_peer, "bind", auth.user_id, &str_field(&req, &["redirectUri"]))
 }
 
 /// Verify the begin-time binding cookie and build the clear-cookie
@@ -642,7 +655,7 @@ async fn github_user_from_code(state: &AppState, code: &str, redirect_uri: &str)
             .http
             .get("https://api.github.com/user")
             .header(header::ACCEPT, "application/vnd.github+json")
-            .header(header::USER_AGENT, "flrx-panel")
+            .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
             .bearer_auth(&access_token)
             .send()
             .await
@@ -661,7 +674,7 @@ async fn github_user_from_code(state: &AppState, code: &str, redirect_uri: &str)
         .http
         .delete(format!("https://api.github.com/applications/{client_id}/token"))
         .header(header::ACCEPT, "application/vnd.github+json")
-        .header(header::USER_AGENT, "flrx-panel")
+        .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .basic_auth(&client_id, Some(&secret))
         .json(&json!({ "access_token": access_token }))
         .send()
@@ -1678,26 +1691,35 @@ mod tests {
     #[test]
     fn redirect_uri_must_match_panel_host_exactly() {
         let h = headers_with("panel.example.com", Some("https://panel.example.com"));
-        assert!(valid_redirect_uri("https://panel.example.com/github-callback", &h));
-        assert!(valid_redirect_uri("https://panel.example.com/base/github-callback", &h));
+        assert!(valid_redirect_uri("https://panel.example.com/github-callback", &h, false));
+        assert!(valid_redirect_uri("https://panel.example.com/base/github-callback", &h, false));
         // Arbitrary https host no longer passes.
-        assert!(!valid_redirect_uri("https://evil.example.com/github-callback", &h));
-        assert!(!valid_redirect_uri("https://panel.example.com.evil.com/github-callback", &h));
-        assert!(!valid_redirect_uri("http://panel.example.com/github-callback", &h));
-        assert!(!valid_redirect_uri("https://panel.example.com/other", &h));
-        assert!(!valid_redirect_uri("https://panel.example.com/github-callback?next=/admin", &h));
-        assert!(!valid_redirect_uri("https://user@panel.example.com/github-callback", &h));
-        assert!(!valid_redirect_uri("https://panel.example.com:8443/github-callback", &h));
-        assert!(!valid_redirect_uri("javascript:alert(1)", &h));
+        assert!(!valid_redirect_uri("https://evil.example.com/github-callback", &h, false));
+        assert!(!valid_redirect_uri("https://panel.example.com.evil.com/github-callback", &h, false));
+        assert!(!valid_redirect_uri("http://panel.example.com/github-callback", &h, false));
+        assert!(!valid_redirect_uri("https://panel.example.com/other", &h, false));
+        assert!(!valid_redirect_uri("https://panel.example.com/github-callback?next=/admin", &h, false));
+        assert!(!valid_redirect_uri("https://user@panel.example.com/github-callback", &h, false));
+        assert!(!valid_redirect_uri("https://panel.example.com:8443/github-callback", &h, false));
+        assert!(!valid_redirect_uri("javascript:alert(1)", &h, false));
         // Origin mismatch is refused even when Host matches.
         let h2 = headers_with("panel.example.com", Some("https://other.example.com"));
-        assert!(!valid_redirect_uri("https://panel.example.com/github-callback", &h2));
+        assert!(!valid_redirect_uri("https://panel.example.com/github-callback", &h2, false));
         // Localhost development with explicit port.
         let hl = headers_with("localhost:5173", Some("http://localhost:5173"));
-        assert!(valid_redirect_uri("http://localhost:5173/github-callback", &hl));
-        assert!(!valid_redirect_uri("http://localhost:9999/github-callback", &hl));
+        assert!(valid_redirect_uri("http://localhost:5173/github-callback", &hl, false));
+        assert!(!valid_redirect_uri("http://localhost:9999/github-callback", &hl, false));
+        // X-Forwarded-Host from an untrusted peer is ignored: it
+        // cannot re-anchor the callback to a spoofed host.
+        let mut hx = headers_with("panel.example.com", None);
+        hx.insert("x-forwarded-host", "evil.example.com".parse().unwrap());
+        assert!(!valid_redirect_uri("https://evil.example.com/github-callback", &hx, false));
+        assert!(valid_redirect_uri("https://panel.example.com/github-callback", &hx, false));
+        // From a trusted proxy it is honoured (panel behind a
+        // same-host reverse proxy / cloudflared).
+        assert!(valid_redirect_uri("https://evil.example.com/github-callback", &hx, true));
         // No Host header: cannot anchor, refuse.
-        assert!(!valid_redirect_uri("https://panel.example.com/github-callback", &HeaderMap::new()));
+        assert!(!valid_redirect_uri("https://panel.example.com/github-callback", &HeaderMap::new(), false));
     }
 
     fn cose_es256(kty: u8, crv: u8) -> Vec<u8> {

@@ -857,7 +857,7 @@ impl KernelManager {
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(120))
-            .user_agent("flyx-agent/4.0")
+            .user_agent(concat!("flyx-agent/", env!("CARGO_PKG_VERSION")))
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10 {
@@ -887,7 +887,7 @@ impl KernelManager {
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(120))
-            .user_agent("flyx-agent/4.0")
+            .user_agent(concat!("flyx-agent/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build panel file-cache HTTP client");

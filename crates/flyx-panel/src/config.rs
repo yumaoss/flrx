@@ -69,7 +69,7 @@ impl PanelConfig {
         let version = std::env::var("FLYX_VERSION")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "4.0.0-rust".to_string());
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
         let trusted_proxies = std::env::var("TRUSTED_PROXIES")
             .ok()

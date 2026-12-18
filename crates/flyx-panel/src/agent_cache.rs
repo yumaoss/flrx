@@ -464,7 +464,7 @@ pub async fn ensure_cached(state: &AppState, version: &str) -> Result<CachedRele
     let mut checksums_resp = state
         .http
         .get(format!("{base}/{CHECKSUMS_FILE}"))
-        .header(header::USER_AGENT, "flyx-panel")
+        .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(60))
         .send()
         .await
@@ -567,7 +567,7 @@ async fn download_package(
     let mut resp = state
         .http
         .get(format!("{base}/{RELEASE_PACKAGE}"))
-        .header(header::USER_AGENT, "flyx-panel")
+        .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(600))
         .send()
         .await

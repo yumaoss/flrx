@@ -1810,9 +1810,12 @@ async fn fetch_https_bytes(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, S
         }
         let bare_host = host.trim_start_matches('[').trim_end_matches(']');
         let mut builder = reqwest::Client::builder()
+            // The connection is pinned to the validated address;
+            // an environment proxy would defeat that pinning.
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(60))
-            .user_agent("flyx-panel");
+            .user_agent(concat!("flyx-panel/", env!("CARGO_PKG_VERSION")));
         if bare_host.parse::<std::net::IpAddr>().is_err() {
             builder = builder.resolve(bare_host, addr);
         }

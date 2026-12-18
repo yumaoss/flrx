@@ -44,6 +44,16 @@ const JWKS_TTL: Duration = Duration::from_secs(3600);
 /// Minimum spacing between JWKS fetch attempts (success or failure),
 /// so a flood of bad tokens cannot turn into a fetch flood.
 const JWKS_MIN_FETCH_INTERVAL: Duration = Duration::from_secs(30);
+/// Hard cap on serving a stale JWKS cache when refreshes keep
+/// failing: beyond this, verification fails closed instead of
+/// trusting keys Cloudflare may have rotated away long ago.
+const JWKS_MAX_STALE: Duration = Duration::from_secs(24 * 3600);
+
+/// Whether a cached JWKS of this age may still be served as a
+/// fallback when a refresh is rate-limited or fails.
+fn jwks_stale_usable(age: Duration) -> bool {
+    age < JWKS_MAX_STALE
+}
 const JWKS_MAX_BYTES: usize = 256 * 1024;
 /// Clock-skew allowance for `exp` / `nbf`.
 const CLOCK_SKEW_SECS: i64 = 60;
@@ -339,8 +349,9 @@ async fn fetch_jwks(state: &AppState, team_domain: &str) -> Result<Vec<Jwk>, Str
 
 /// Keys for `team_domain`, from cache when fresh. When the token's
 /// `kid` is unknown (key rotation) or the cache is stale, one
-/// rate-limited refresh is attempted; a still-valid stale cache is
-/// used if the refresh fails, but an unknown kid never verifies.
+/// rate-limited refresh is attempted; a stale cache younger than
+/// `JWKS_MAX_STALE` is used if the refresh fails (older fails
+/// closed), and an unknown kid never verifies.
 async fn jwks_for(state: &AppState, team_domain: &str, kid: &str) -> Result<Vec<Jwk>, String> {
     {
         let guard = state.cf_access_jwks.inner.read().await;
@@ -372,7 +383,7 @@ async fn jwks_for(state: &AppState, team_domain: &str, kid: &str) -> Result<Vec<
         // for this team (possibly stale); kid matching still applies.
         let guard = state.cf_access_jwks.inner.read().await;
         if let Some(cached) = guard.as_ref() {
-            if cached.team_domain == team_domain {
+            if cached.team_domain == team_domain && jwks_stale_usable(cached.fetched_at.elapsed()) {
                 return Ok(cached.keys.clone());
             }
         }
@@ -392,7 +403,9 @@ async fn jwks_for(state: &AppState, team_domain: &str, kid: &str) -> Result<Vec<
         Err(e) => {
             let guard = state.cf_access_jwks.inner.read().await;
             if let Some(cached) = guard.as_ref() {
-                if cached.team_domain == team_domain {
+                if cached.team_domain == team_domain
+                    && jwks_stale_usable(cached.fetched_at.elapsed())
+                {
                     return Ok(cached.keys.clone());
                 }
             }
@@ -887,6 +900,14 @@ mod tests {
         assert!(
             validate_cf_access_combination(true, "myteam", "test-aud-tag-1234567890").is_ok()
         );
+    }
+
+    #[test]
+    fn jwks_stale_cache_has_hard_cap() {
+        assert!(jwks_stale_usable(Duration::from_secs(3600)));
+        assert!(jwks_stale_usable(JWKS_MAX_STALE - Duration::from_secs(1)));
+        assert!(!jwks_stale_usable(JWKS_MAX_STALE));
+        assert!(!jwks_stale_usable(Duration::from_secs(7 * 24 * 3600)));
     }
 
     #[test]

@@ -1,7 +1,17 @@
 # Changelog
 
+## v4.1.1 (2026-12-18)
+
+- 修复 v4.1.0 审查发现：前端版本号、tunnel_failover 每节点通知开关、禁止密码登录开关显隐、README master.key 披露；OAuth 回调 XFH 只信 trusted proxy、JWKS 陈旧缓存上限、安装令牌先验后消费等 Low 项
+
 ## v4.1.0 (2026-12-18)
 
+- 通知事件补齐（服务器掉线/恢复、节点连不上、延迟丢包异常、入口故障切换、回程线路变化、内核出错、服务器到期、订阅流量/到期、Gist 备份失败、每日汇总），全局开关 + 每节点开关，Telegram / Webhook 双通道
+- 节点 agent 在线升级/回滚（官方包校验、smoke、watchdog 自动回滚、批量升级）；入口 DNS failover（Cloudflare 记录切换、阈值与冷却防抖）
+- 订阅模板与图标库（Clash/Surge/sing-box 模板、Qure 与自定义图标库）、订阅流水线（地区分组、信息节点、国旗、排序、规则注入、链式落地/中转）
+- GitHub OAuth + Passkey 登录（绑定后可禁用管理员密码登录）；Gist 加密备份与自动上传；状态页主题（内置主题 + 主题包安装、sandbox CSP）
+- 安全审查 Critical→Low 修复：订阅计费接通内核 stats API（Xray 可计量，sing-box 官方构建不计量并诚实标注）、内核出口 SSRF 守卫、订阅/隧道吊销边界、agent 权限与下载 allowlist、备份导入真预览（两步确认）、config 密钥 master-key 加密、登录锁定与限流
+- 面板下载通道：面板缓存 agent 发布包与内核/geodata，开启通道的节点（封 443 的国内机器）升级/安装/内核下载全经面板直连拉取，签名令牌绑定节点+哈希；删除 GitHub 代理中转
 - 移除拓扑监控功能（linkscope 嵌入前端、/topology 页面、拓扑 API 与 10s 分段采样、拓扑链路异常通知）；admin 登录落地改回概览页。延迟测试点、节点延迟历史、地区检测国旗保留；隧道质量入口→出口改由质量探测轮次实测各跳聚合，中转延迟改手动探测实测。旧数据库的 link_measurement 表保留兼容，不再读写
 
 - 登录入口固定为 `/login`（未登录访问受保护页/根路径跳转 `/login`，退出回 `/login`）；新增 Cloudflare Zero Trust Access 登录保护：设置填团队域名 + AUD Tag 启用后，登录 API 必须带有效 Access JWT（`Cf-Access-Jwt-Assertion` 头或 `CF_Authorization` cookie，面板本地 RS256 验签），直连 IP 登录被拒，应急恢复 `FLYX_DISABLE_CF_ACCESS=1`

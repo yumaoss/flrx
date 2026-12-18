@@ -27,7 +27,7 @@ export const NODE_NOTIFY_EVENTS = [
   {
     key: "kernel_error",
     label: "内核运行出错",
-    description: "Xray / sing-box / Snell 报错时提醒",
+    description: "Xray / sing-box / Snell / Mieru 报错时提醒",
   },
   {
     key: "node_expiry",
@@ -44,8 +44,8 @@ export const NOTIFY_EVENTS = [
   ...NODE_NOTIFY_EVENTS,
   {
     key: "user_quota",
-    label: "分享订阅流量 / 到期",
-    description: "分享出去的订阅流量用到 90%、用完，或 3 天内到期",
+    label: "订阅流量 / 到期",
+    description: "所有启用中的订阅流量用到 90%、用完，或 3 天内到期时提醒",
   },
   {
     key: "backup_failed",

@@ -435,7 +435,7 @@ async fn github_call(
         .bearer_auth(token)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .header(reqwest::header::USER_AGENT, "flyx-panel")
+        .header(reqwest::header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .timeout(API_TIMEOUT);
     if let Some(body) = body {
         req = req.json(&body);
@@ -528,7 +528,7 @@ async fn fetch_raw(state: &AppState, token: &str, raw_url: &str) -> Result<Strin
         .http
         .get(raw_url)
         .bearer_auth(token)
-        .header(reqwest::header::USER_AGENT, "flyx-panel")
+        .header(reqwest::header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .timeout(API_TIMEOUT)
         .send()
         .await

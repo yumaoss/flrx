@@ -43,6 +43,19 @@ pub fn event_enabled(conn: &rusqlite::Connection, event_key: &str) -> bool {
         && event_selected(get_config_value(conn, "notify_events").as_deref(), event_key)
 }
 
+/// Per-node opt-out from `node.notify_events` (JSON object of
+/// event -> bool). Absent/invalid means enabled; only an explicit
+/// `false` disables, matching the node form's semantics. The global
+/// switch/selection (`event_enabled` / `send_notify`) still applies
+/// on top: global off silences everything, a per-node `false`
+/// silences that node only.
+pub fn node_event_enabled(raw: &str, event_key: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return true;
+    };
+    v.get(event_key).and_then(|x| x.as_bool()) != Some(false)
+}
+
 pub fn valid_telegram_token(token: &str) -> bool {
     token
         .split_once(':')
@@ -107,7 +120,7 @@ fn webhook_title(event_key: &str, text: &str) -> String {
         "route_change" => "回程线路变化",
         "kernel_error" => "内核运行出错",
         "node_expiry" => "服务器即将到期",
-        "user_quota" => "分享订阅流量 / 到期",
+        "user_quota" => "订阅流量 / 到期",
         "backup_failed" => "Gist 备份失败",
         "daily_report" => "每日汇总",
         "test" => "通知测试",

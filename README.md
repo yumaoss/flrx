@@ -82,9 +82,14 @@ panel.example.com {
 | `CORS_ALLOWED_ORIGINS` | 空（仅同源） | 允许的跨域 Origin 列表（本地联调可设 `http://localhost:5173`） |
 | `DB_PATH` | `./data/flyx.db` | SQLite 数据库路径 |
 | `JWT_SECRET` | 自动生成并持久化 | JWT 签名密钥 |
+| `FLYX_MASTER_KEY` | 数据目录 `master.key` 文件（0600，首次启动生成） | 凭据加密主密钥（64 位 hex / 32 字节 base64 / ≥32 字节口令）；设置后优先于 `master.key` 文件 |
 | `FRONTEND_DIR` | `./vite-frontend/dist` | 前端静态资源目录 |
 | `BUILTIN_STATUS_THEME_DIR` | `./vite-frontend/dist-status-theme` | 内置状态页主题目录 |
 | `AGENT_BIN_DIR` | `./data/agent-bin` | 供节点一键脚本下载的 `flyx-agent` 二进制目录 |
+
+#### 备份与迁移：`master.key` 必须与数据库一起备份
+
+面板保存的凭据（Cloudflare / Turnstile / Telegram / Webhook / GitHub OAuth 等密钥）用主密钥加密后存入数据库。主密钥默认在数据库同目录的 `master.key` 文件（0600），不在数据库内。**备份、迁移、恢复数据库时，必须把 `master.key` 与数据库文件一起备份和还原**（或在新机器设置相同的 `FLYX_MASTER_KEY` 环境变量）；只恢复数据库而换了主密钥，已加密的凭据将无法解密，只能逐个重新填写。JSON 备份导出同理：加密导出包含解密后的凭据、明文导出会掩码，但恢复到另一台面板后仍需该面板的主密钥重新加密保存。
 
 ## 已知限制
 

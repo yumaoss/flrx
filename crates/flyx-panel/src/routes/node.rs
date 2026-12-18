@@ -978,20 +978,12 @@ pub async fn agent_install_script(
     if token.is_empty() || token.len() > 128 {
         return (StatusCode::FORBIDDEN, "invalid install token").into_response();
     }
-    let Some(node_id) = state.consume_install_token(&token).await else {
+    // Validate first, consume last: a misconfigured panel URL, a
+    // deleted node or a failed release cache must not burn the
+    // one-time token before a script is actually handed out.
+    let Some(node_id) = state.peek_install_token(&token).await else {
         return (StatusCode::FORBIDDEN, "invalid or expired install token").into_response();
     };
-    info!(node_id, "agent install script fetched with one-time token");
-    if let Ok(conn) = state.db.get() {
-        record_audit(
-            &conn,
-            0,
-            "agent-install",
-            "node.install_script_fetched",
-            &client_ip,
-            &format!("node_id={node_id}"),
-        );
-    }
 
     let (base_url_opt, secret_opt, download_via_panel) = {
         let Ok(conn) = state.db.get() else {
@@ -1257,6 +1249,23 @@ echo "flyx-agent 已安装并启动！"
 "#
     );
 
+    // Every check passed and the script is built: consume the
+    // one-time token now. A concurrent fetch that already consumed
+    // it loses here instead of receiving a second script.
+    if state.consume_install_token(&token).await != Some(node_id) {
+        return (StatusCode::FORBIDDEN, "invalid or expired install token").into_response();
+    }
+    info!(node_id, "agent install script fetched with one-time token");
+    if let Ok(conn) = state.db.get() {
+        record_audit(
+            &conn,
+            0,
+            "agent-install",
+            "node.install_script_fetched",
+            &client_ip,
+            &format!("node_id={node_id}"),
+        );
+    }
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8".parse().unwrap());
     (StatusCode::OK, resp_headers, script).into_response()
@@ -1702,7 +1711,7 @@ async fn fetch_node_releases(state: &AppState) -> Result<Vec<Value>, String> {
     let mut resp = state
         .http
         .get("https://api.github.com/repos/yumaoss/flrx/releases?per_page=30")
-        .header(header::USER_AGENT, "flyx-panel")
+        .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .header(header::ACCEPT, "application/vnd.github+json")
         .timeout(Duration::from_secs(10))
         .send()

@@ -181,7 +181,7 @@ async fn fetch_ws_challenge(cfg: &AgentConfig) -> Option<String> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
-        .user_agent("flyx-agent/4.0")
+        .user_agent(concat!("flyx-agent/", env!("CARGO_PKG_VERSION")))
         .build()
         .ok()?;
     let mut resp = timeout(Duration::from_secs(15), client.get(&url).send())

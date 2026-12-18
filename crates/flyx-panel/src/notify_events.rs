@@ -17,7 +17,7 @@
 //! fired by the Gist auto-backup job in gist_backup.rs.
 
 use crate::db::{get_config_value, set_config_value};
-use crate::notify::{event_enabled, send_notify};
+use crate::notify::{event_enabled, node_event_enabled, send_notify};
 use crate::routes::monitor::{configured_latency_targets, probe_single_node_latency};
 use crate::state::AppState;
 use chrono::{Datelike, Offset, Timelike, Utc};
@@ -175,16 +175,6 @@ fn fmt_bytes(bytes: i64) -> String {
     } else {
         format!("{} B", bytes.max(0))
     }
-}
-
-/// Per-node opt-out from `node.notify_events` (JSON object of
-/// event -> bool). Absent/invalid means enabled; only an explicit
-/// `false` disables, matching the node form's semantics.
-fn node_event_enabled(raw: &str, event_key: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<Value>(raw) else {
-        return true;
-    };
-    v.get(event_key).and_then(|x| x.as_bool()) != Some(false)
 }
 
 fn dispatch(state: &AppState, event_key: &'static str, text: String) {
@@ -1023,7 +1013,7 @@ async fn evaluate_user_quota(state: &AppState) {
                     0.0
                 };
                 notices.push(format!(
-                    "{} 分享订阅流量{}\n{} 已用 {} / {}（{:.1}%）\n时间: {}",
+                    "{} 订阅流量{}\n{} 已用 {} / {}（{:.1}%）\n时间: {}",
                     if tier >= 100 { "⚠️" } else { "⏰" },
                     if tier >= 100 { "已用完" } else { "已达 90%" },
                     clean_name(name, "未命名订阅"),
@@ -1040,7 +1030,7 @@ async fn evaluate_user_quota(state: &AppState) {
                     entry["expire"] = json!(expire_time);
                     changed = true;
                     notices.push(format!(
-                        "⏰ 分享订阅即将到期\n{} 将在 {} 到期（约 {} 天）\n时间: {}",
+                        "⏰ 订阅即将到期\n{} 将在 {} 到期（约 {} 天）\n时间: {}",
                         clean_name(name, "未命名订阅"),
                         fmt_time(*expire_time),
                         days_until(*expire_time, now),

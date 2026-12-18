@@ -27,7 +27,6 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
     "app_bg_image_light",
     "app_bg_image_dark",
     "captcha_enabled",
-    "captcha_type",
     "cloudflare_site_key",
     "hide_footer_brand",
     "status_page_enabled",
@@ -107,7 +106,6 @@ fn is_dangerous_config_key(key: &str) -> bool {
             | "app_url"
             | "geodata_files"
             | "captcha_enabled"
-            | "captcha_type"
             | "kernel_sha256_overrides"
             | "latency_targets"
             | "region_detect_enabled"
@@ -149,7 +147,9 @@ fn is_importable_config_key(key: &str) -> bool {
     )
 }
 
-/// Retired config keys from the removed GitHub download proxy.
+/// Retired config keys: the removed GitHub download proxy, and
+/// `captcha_type` (only Turnstile was ever implemented; the type
+/// selector was dead config).
 /// Old backups and old settings forms may still carry them: they are
 /// silently ignored everywhere (backup import drops them without a
 /// skippedSensitive entry, a settings save succeeds and deletes any
@@ -159,7 +159,7 @@ fn is_importable_config_key(key: &str) -> bool {
 fn is_legacy_ignored_config_key(key: &str) -> bool {
     matches!(
         key.trim().to_ascii_lowercase().as_str(),
-        "github_proxy_enabled" | "github_proxy_url"
+        "github_proxy_enabled" | "github_proxy_url" | "captcha_type"
     )
 }
 
@@ -1146,7 +1146,7 @@ pub async fn system_check_updates(
     let resp = state
         .http
         .get("https://api.github.com/repos/yumaoss/flrx/releases?per_page=30")
-        .header(header::USER_AGENT, "flyx-panel")
+        .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .header(header::ACCEPT, "application/vnd.github+json")
         .timeout(std::time::Duration::from_secs(10))
         .send()

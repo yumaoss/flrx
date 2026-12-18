@@ -225,6 +225,10 @@ async fn resolve_and_pin_kernel(
     // redirect is the only legitimate hop); anything else could
     // feed the pinning code digests from a non-official origin.
     let client = reqwest::Client::builder()
+        // Official GitHub API only: never route through an
+        // environment proxy (HTTPS_PROXY), matching the other
+        // download clients.
+        .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(20))
@@ -242,7 +246,7 @@ async fn resolve_and_pin_kernel(
                 attempt.follow()
             }
         }))
-        .user_agent("flyx-panel")
+        .user_agent(concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
     let mut resp = client

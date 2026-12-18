@@ -489,7 +489,7 @@ async fn download_capped(
 ) -> Result<Vec<u8>> {
     let mut resp = client
         .get(url)
-        .header(reqwest::header::USER_AGENT, "flyx-agent")
+        .header(reqwest::header::USER_AGENT, concat!("flyx-agent/", env!("CARGO_PKG_VERSION")))
         .timeout(timeout)
         .send()
         .await
@@ -530,7 +530,7 @@ async fn download_to_file_capped(
 ) -> Result<String> {
     let mut resp = client
         .get(url)
-        .header(reqwest::header::USER_AGENT, "flyx-agent")
+        .header(reqwest::header::USER_AGENT, concat!("flyx-agent/", env!("CARGO_PKG_VERSION")))
         .timeout(timeout)
         .send()
         .await

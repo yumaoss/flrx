@@ -251,7 +251,7 @@ fn build_pinned_client(host: &str, addr: std::net::SocketAddr) -> Result<reqwest
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
-        .user_agent("flyx-panel");
+        .user_agent(concat!("flyx-panel/", env!("CARGO_PKG_VERSION")));
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
     if bare_host.parse::<std::net::IpAddr>().is_err() {
         builder = builder.resolve(bare_host, addr);
@@ -277,7 +277,7 @@ async fn download_to_tmp(url: &str, tmp_path: &FsPath) -> Result<(u64, String), 
         let client = build_pinned_client(&resolved_host, addr)?;
         let mut resp = client
             .get(target.clone())
-            .header(header::USER_AGENT, "flyx-panel")
+            .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
             .send()
             .await
             .map_err(|e| format!("面板下载 {host} 失败：无法连接上游（{e}）"))?;

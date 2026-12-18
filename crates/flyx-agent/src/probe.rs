@@ -77,7 +77,7 @@ fn build_probe_http_client(panel_intent: bool, local_policy: bool) -> reqwest::C
     reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(30))
-        .user_agent("flyx-agent/4.0")
+        .user_agent(concat!("flyx-agent/", env!("CARGO_PKG_VERSION")))
         .dns_resolver(std::sync::Arc::new(PolicyDnsResolver {
             panel_intent,
             local_policy,

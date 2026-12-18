@@ -1162,7 +1162,6 @@ fn seed_defaults(conn: &Connection, configured_jwt_secret: &str, admin_seed: Adm
     let default_configs = [
         ("app_name", "FLYX"),
         ("captcha_enabled", "false"),
-        ("captcha_type", "turnstile"),
         ("status_page_enabled", "false"),
         ("status_page_title", ""),
         ("status_theme_selected", "default"),

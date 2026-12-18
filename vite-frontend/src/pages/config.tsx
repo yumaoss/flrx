@@ -39,6 +39,8 @@ import {
   getStorageSummary,
   getSystemUpgradeVersion,
   checkSystemUpgrade,
+  getGithubInfo,
+  listPasskeys,
 } from "@/api";
 import { AnimatedPage } from "@/components/animated-page";
 import { PageHeader } from "@/components/page-kit";
@@ -247,8 +249,9 @@ const CONFIG_ITEMS: ConfigItem[] = [
     description:
       "登录页不再显示账号密码，只能用 GitHub 或通行证密钥登录，密码泄露也进不来。需先在个人资料页绑定 GitHub 或注册通行证密钥。被锁在外面时，在面板服务环境变量设置 FLYX_ALLOW_PASSWORD_LOGIN=1 后重启面板恢复",
     type: "switch",
-    dependsOn: "github_login_enabled",
-    dependsValue: "true",
+    // Visibility is bound-state driven (GitHub bound OR a passkey
+    // registered), not tied to the GitHub login switch: see
+    // shouldShowItem.
   },
   {
     key: "cf_access_enabled",
@@ -596,6 +599,10 @@ export default function ConfigPage() {
     Partial<Record<BrandPreviewKey, boolean>>
   >({});
   const [storageSummary, setStorageSummary] = useState("加载中...");
+  // Whether an alternative admin login exists (GitHub bound or a
+  // passkey registered); null while loading. Gates the
+  // "禁止密码登录" switch visibility.
+  const [altLoginBound, setAltLoginBound] = useState<boolean | null>(null);
   const systemUpgradeReleasesMatchChannel =
     systemUpgradeCheckedChannel === updateChannel;
 
@@ -688,6 +695,16 @@ export default function ConfigPage() {
       loadConfigs(initialConfigs);
       loadStorageSummary();
       void loadSystemUpgradeInfo();
+      void Promise.allSettled([getGithubInfo(), listPasskeys()]).then(
+        ([gh, pk]) => {
+          const githubBound =
+            gh.status === "fulfilled" && gh.value.data?.bound === true;
+          const passkeyBound =
+            pk.status === "fulfilled" && (pk.value.data?.length ?? 0) > 0;
+
+          setAltLoginBound(githubBound || passkeyBound);
+        },
+      );
     }, 100);
 
     return () => clearTimeout(timer);
@@ -854,6 +871,12 @@ export default function ConfigPage() {
 
   // 检查配置项是否应该显示（依赖检查）
   const shouldShowItem = (item: ConfigItem): boolean => {
+    if (item.key === "admin_password_login_disabled") {
+      // Visible once GitHub is bound OR a passkey is registered,
+      // regardless of the GitHub login switch; always visible while
+      // already enabled so it can be turned back off.
+      return configs[item.key] === "true" || altLoginBound === true;
+    }
     if (!item.dependsOn || !item.dependsValue) {
       return true;
     }

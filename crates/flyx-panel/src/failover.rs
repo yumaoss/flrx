@@ -252,6 +252,20 @@ pub struct Entry {
     pub ip: String,
     pub online: bool,
     pub reachable: bool,
+    /// Raw `node.notify_events` JSON for the per-node opt-out.
+    pub notify_events: String,
+}
+
+/// Whether a failover switch notice may be sent for a switch from
+/// `from_node_id` to `to_node_id`: suppressed when either involved
+/// entry node opted out of `tunnel_failover` in its per-node
+/// `notify_events`. The global switch/selection is still enforced
+/// by `send_notify`, so global off silences everything.
+fn failover_notify_allowed(entries: &[Entry], from_node_id: i64, to_node_id: i64) -> bool {
+    entries
+        .iter()
+        .filter(|e| e.node_id == from_node_id || e.node_id == to_node_id)
+        .all(|e| crate::notify::node_event_enabled(&e.notify_events, "tunnel_failover"))
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -470,7 +484,8 @@ pub fn load_entries(
     if let Ok(mut stmt) = conn.prepare(
         "SELECT ct.node_id, COALESCE(NULLIF(n.name,''), '节点#' || ct.node_id),
                 COALESCE(ct.connect_ip,''), COALESCE(n.server_ip,''),
-                COALESCE(n.server_ip_v4,''), COALESCE(n.server_ip_v6,'')
+                COALESCE(n.server_ip_v4,''), COALESCE(n.server_ip_v6,''),
+                COALESCE(n.notify_events,'')
          FROM chain_tunnel ct LEFT JOIN node n ON n.id = ct.node_id
          WHERE ct.tunnel_id = ?1 AND ct.chain_type = '1'
          ORDER BY COALESCE(ct.inx,0) ASC, ct.id ASC",
@@ -486,9 +501,10 @@ pub fn load_entries(
                     &r.get::<_, String>(4)?,
                     &r.get::<_, String>(5)?,
                 ),
+                r.get::<_, String>(6)?,
             ))
         }) {
-            for (node_id, name, ip) in rows.flatten() {
+            for (node_id, name, ip, notify_events) in rows.flatten() {
                 if !entries.iter().any(|e| e.node_id == node_id) {
                     entries.push(Entry {
                         node_id,
@@ -496,16 +512,17 @@ pub fn load_entries(
                         ip: clean_ip(&ip),
                         online: online_ids.contains(&node_id),
                         reachable: false,
+                        notify_events,
                     });
                 }
             }
         }
     }
     if backup_node_id > 0 && !entries.iter().any(|e| e.node_id == backup_node_id) {
-        if let Ok((name, ip)) = conn.query_row(
+        if let Ok((name, ip, notify_events)) = conn.query_row(
             "SELECT COALESCE(NULLIF(name,''), '节点#' || id),
                     COALESCE(server_ip,''), COALESCE(server_ip_v4,''),
-                    COALESCE(server_ip_v6,'')
+                    COALESCE(server_ip_v6,''), COALESCE(notify_events,'')
              FROM node WHERE id = ?1",
             params![backup_node_id],
             |r| {
@@ -518,6 +535,7 @@ pub fn load_entries(
                         &r.get::<_, String>(2)?,
                         &r.get::<_, String>(3)?,
                     ),
+                    r.get::<_, String>(4)?,
                 ))
             },
         ) {
@@ -527,6 +545,7 @@ pub fn load_entries(
                 ip: clean_ip(&ip),
                 online: online_ids.contains(&backup_node_id),
                 reachable: false,
+                notify_events,
             });
         }
     }
@@ -1019,7 +1038,9 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
                             "隧道「{}」入口已切换：{} → {}（{}），域名 {} 已指向新入口",
                             cfg.tunnel_name, reason, target.name, target.ip, cfg.domain
                         );
-                        crate::notify::send_notify(state, "tunnel_failover", &text).await;
+                        if failover_notify_allowed(&entries, cfg.state.active_node_id, *to_node_id) {
+                            crate::notify::send_notify(state, "tunnel_failover", &text).await;
+                        }
                     }
                     Err(e) => {
                         // Honest failure: keep old active, record error,
@@ -1222,7 +1243,26 @@ mod tests {
             ip: format!("1.2.3.{id}"),
             online: reachable,
             reachable,
+            notify_events: String::new(),
         }
+    }
+
+    #[test]
+    fn failover_notify_respects_per_node_opt_out() {
+        let mut entries = vec![entry(1, false), entry(2, true), entry(3, true)];
+        assert!(failover_notify_allowed(&entries, 1, 2));
+        // Target node opted out: suppressed.
+        entries[1].notify_events = r#"{"tunnel_failover":false}"#.to_string();
+        assert!(!failover_notify_allowed(&entries, 1, 2));
+        // Uninvolved node opted out: still sent.
+        assert!(failover_notify_allowed(&entries, 1, 3));
+        // Source node opted out: suppressed.
+        entries[1].notify_events = String::new();
+        entries[0].notify_events = r#"{"tunnel_failover":false}"#.to_string();
+        assert!(!failover_notify_allowed(&entries, 1, 2));
+        // Other events off / invalid JSON: still sent.
+        entries[0].notify_events = r#"{"node_offline":false}"#.to_string();
+        assert!(failover_notify_allowed(&entries, 1, 2));
     }
 
     #[test]
