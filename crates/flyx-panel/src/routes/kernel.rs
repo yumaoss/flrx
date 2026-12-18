@@ -645,7 +645,13 @@ pub async fn inbound_list(State(state): State<AppState>) -> ApiResult {
                         "error": r.get::<_, Option<String>>(43)?.unwrap_or_default(),
                         "checkedAt": checked_at,
                     }),
-                    _ => Value::Null,
+                    // Never probed (e.g. just created): skipped
+                    // placeholder, not null — frontend reads probe.ok.
+                    _ => json!({
+                        "ok": false,
+                        "skipped": true,
+                        "checkedAt": 0,
+                    }),
                 },
             }))
         })

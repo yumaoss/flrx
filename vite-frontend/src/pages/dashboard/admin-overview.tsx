@@ -96,7 +96,7 @@ function nodeLatencyMs(n: NodeApiItem): number | undefined {
   if (pts.length === 0) return undefined;
   const pinned = pts.find((p) => p.pinned);
 
-  return (pinned ?? pts[0]).latencyMs;
+  return (pinned ?? pts[0]).latencyMs ?? undefined;
 }
 
 function withFlag(n: NodeApiItem): string {

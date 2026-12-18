@@ -8,8 +8,9 @@ const PATH_POINT = "中转路径";
 /** The legs a relay line takes from its entry node to the landing. */
 function RelayPath({ latency }: { latency: RelayLatency }) {
   const pathOnly = latency.points?.[0]?.name === PATH_POINT;
+  const hops = (latency.hops ?? []).filter((h) => h != null);
 
-  if (latency.hops.length === 0 && !latency.error) return null;
+  if (hops.length === 0 && !latency.error) return null;
 
   return (
     <div className="space-y-1 border-t border-divider px-2 py-2 text-xs">
@@ -18,7 +19,7 @@ function RelayPath({ latency }: { latency: RelayLatency }) {
           ? "入口到节点的各段延迟"
           : `= ${latency.entry ?? "入口"} 到测试点 + 下面各段`}
       </div>
-      {latency.hops.map((h, i) => (
+      {hops.map((h, i) => (
         <div
           key={i}
           className="flex items-center justify-between gap-2 font-mono"
@@ -29,14 +30,16 @@ function RelayPath({ latency }: { latency: RelayLatency }) {
           <span
             className={`shrink-0 ${TONE[pointTone({ name: "", ...h })][0].split(" ")[1]}`}
           >
-            {h.ok ? `${h.latencyMs} ms` : h.error || "不通"}
+            {h.ok && typeof h.latencyMs === "number"
+              ? `${h.latencyMs} ms`
+              : h.error || "不通"}
             {h.ok && (h.lossPct ?? 0) > 0 && (
               <span className="ml-1 text-default-400">丢 {h.lossPct}%</span>
             )}
           </span>
         </div>
       ))}
-      {latency.hops.length === 0 && latency.error && (
+      {hops.length === 0 && latency.error && (
         <div className="text-rose-600">{latency.error}</div>
       )}
     </div>
@@ -53,7 +56,7 @@ export function RelayLatencyCell({
   probing,
   onProbe,
 }: {
-  latency?: RelayLatency;
+  latency?: RelayLatency | null;
   probing?: boolean;
   onProbe: () => void;
 }) {

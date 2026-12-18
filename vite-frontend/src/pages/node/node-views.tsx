@@ -90,7 +90,7 @@ export function getNodePrimaryLatencyMs(node: Node): number | undefined {
   if (okPts.length === 0) return undefined;
   const pinned = okPts.find((p) => p.pinned);
 
-  return (pinned ?? okPts[0]).latencyMs;
+  return (pinned ?? okPts[0]).latencyMs ?? undefined;
 }
 
 export function nodeNeedsAttention(

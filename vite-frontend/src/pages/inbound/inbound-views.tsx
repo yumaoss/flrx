@@ -43,11 +43,12 @@ export interface InboundHealth {
 }
 
 export function getInboundHealth(item: InboundApiItem): InboundHealth {
-  const probe = item.probe?.skipped ? undefined : item.probe;
+  const probe =
+    item.probe && !item.probe.skipped ? item.probe : undefined;
   const kernelBad =
     item.enabled && !item.external && item.kernelStatus !== "running";
   const unreachable =
-    item.enabled && !kernelBad && probe !== undefined && !probe.ok;
+    item.enabled && !kernelBad && Boolean(probe && !probe.ok);
   const running = item.enabled && !kernelBad && !unreachable;
   const status: RowStatus = unreachable
     ? "bad"
@@ -67,7 +68,7 @@ export function getInboundHealth(item: InboundApiItem): InboundHealth {
     ? `${t("连不上：")}${probe?.error ?? ""}`
     : running
       ? probe
-        ? item.external
+        ? item.external && typeof probe.latencyMs === "number"
           ? `${t("可连接")} · ${probe.latencyMs} ms`
           : t("可连接")
         : t("运行中")
@@ -262,7 +263,8 @@ export function InboundCard({
 }) {
   const { t } = useI18n();
   const health = getInboundHealth(item);
-  const probe = item.probe?.skipped ? undefined : item.probe;
+  const probe =
+    item.probe && !item.probe.skipped ? item.probe : undefined;
   const selected = actions.selectMode && actions.selectedIds.has(item.id);
   const where = item.external
     ? item.sourceId

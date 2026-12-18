@@ -9,7 +9,7 @@ export interface Node {
   inx?: number;
   name: string;
   /** Latency from the node to each reference point. */
-  latency?: InboundProbe;
+  latency?: InboundProbe | null;
   /** The node's own reference points; null follows the defaults. */
   latencyTargets?: { points: string[]; pinned: string[] } | null;
   /** Missing event overrides follow the global notification settings. */

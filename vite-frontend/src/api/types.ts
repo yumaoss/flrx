@@ -680,15 +680,16 @@ export interface NodePortMuxSavePayload {
 export interface InboundProbe {
   ok: boolean;
   skipped?: boolean;
-  latencyMs?: number;
+  // Backend JSON uses null (not absent) for unmeasured values.
+  latencyMs?: number | null;
   /** Packet loss over the probe's samples, when made by a node agent. */
-  lossPct?: number;
+  lossPct?: number | null;
   /** Vantage point the probe was made from (e.g. "浙江移动"); empty means the panel server. */
-  from?: string;
-  error?: string;
+  from?: string | null;
+  error?: string | null;
   checkedAt: number;
   /** Per reference point results, when the node measured several. */
-  points?: InboundProbePoint[];
+  points?: (InboundProbePoint | null)[] | null;
 }
 
 export interface InboundProbePoint {
@@ -696,13 +697,13 @@ export interface InboundProbePoint {
   /** Chosen in settings to always show on cards. */
   pinned?: boolean;
   ok: boolean;
-  latencyMs?: number;
-  lossPct?: number;
-  error?: string;
+  latencyMs?: number | null;
+  lossPct?: number | null;
+  error?: string | null;
   /** Return route to this point, e.g. "电信 CN2 GIA". */
-  route?: string;
+  route?: string | null;
   /** The IPv6 return route of a dual-stack node, when traced. */
-  routeV6?: string;
+  routeV6?: string | null;
 }
 
 export interface NodeRouteHop {
@@ -796,7 +797,8 @@ export interface InboundApiItem {
   createdTime: number;
   updatedTime: number;
   /** Last latency / reachability check. */
-  probe?: InboundProbe;
+  /** Null until the inbound has been probed at least once. */
+  probe?: InboundProbe | null;
   /** Inbound this one's traffic is chained through; 0 leaves directly. */
   outboundId: number;
   outboundName?: string;
@@ -879,7 +881,7 @@ export interface InboundRelayApiItem {
   entries: { Host: string; Port: number }[];
   createdTime: number;
   /** Last measurement of the line, when made. */
-  latency?: RelayLatency;
+  latency?: RelayLatency | null;
 }
 
 /** One leg of a relay line, measured from its first node. */
@@ -887,9 +889,9 @@ export interface RelayHop {
   from: string;
   to: string;
   ok: boolean;
-  latencyMs?: number;
-  lossPct?: number;
-  error?: string;
+  latencyMs?: number | null;
+  lossPct?: number | null;
+  error?: string | null;
 }
 
 /**
@@ -898,10 +900,10 @@ export interface RelayHop {
  * the only point is the path itself.
  */
 export interface RelayLatency extends InboundProbe {
-  entry?: string;
+  entry?: string | null;
   entryNodeId?: number;
-  hops: RelayHop[];
-  pathMs?: number;
+  hops?: (RelayHop | null)[] | null;
+  pathMs?: number | null;
 }
 
 export interface SubInfoApiData {

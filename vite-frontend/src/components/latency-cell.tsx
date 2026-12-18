@@ -31,8 +31,8 @@ const RANK: Record<Tone, number> = {
   danger: 3,
 };
 
-export function pointTone(p: InboundProbePoint): Tone {
-  if (!p.ok) return "danger";
+export function pointTone(p: InboundProbePoint | null | undefined): Tone {
+  if (!p?.ok) return "danger";
   const ms = p.latencyMs ?? 0;
   const loss = p.lossPct ?? 0;
 
@@ -43,33 +43,53 @@ export function pointTone(p: InboundProbePoint): Tone {
 }
 
 /** The probe's reference points; a single-point probe becomes one point. */
-export function probePoints(probe?: InboundProbe): InboundProbePoint[] {
+export function probePoints(
+  probe?: InboundProbe | null,
+): InboundProbePoint[] {
   if (!probe || probe.skipped) return [];
-  if (probe.points?.length) return probe.points;
+  const points = (probe.points ?? []).filter(
+    (p): p is InboundProbePoint => p != null,
+  );
+
+  if (points.length) {
+    return points.map((p) => ({
+      ...p,
+      latencyMs: p.latencyMs ?? undefined,
+      lossPct: p.lossPct ?? undefined,
+      error: p.error ?? undefined,
+      route: p.route ?? undefined,
+      routeV6: p.routeV6 ?? undefined,
+    }));
+  }
 
   return [
     {
       name: probe.from || "面板服务器",
       ok: probe.ok,
-      latencyMs: probe.latencyMs,
-      lossPct: probe.lossPct,
-      error: probe.error,
+      latencyMs: probe.latencyMs ?? undefined,
+      lossPct: probe.lossPct ?? undefined,
+      error: probe.error ?? undefined,
     },
   ];
 }
 
 // Unreachable sorts above any latency of the same red tone.
-const rank = (p: InboundProbePoint) => (p.ok ? RANK[pointTone(p)] : 4);
+const rank = (p: InboundProbePoint | null | undefined) =>
+  p?.ok ? RANK[pointTone(p)] : 4;
 
 /** Positive when a looks worse than b: unreachable, worse tone, slower. */
-const compare = (a: InboundProbePoint, b: InboundProbePoint) =>
-  rank(a) - rank(b) || (a.latencyMs ?? 0) - (b.latencyMs ?? 0);
+const compare = (
+  a: InboundProbePoint | null | undefined,
+  b: InboundProbePoint | null | undefined,
+) => rank(a) - rank(b) || (a?.latencyMs ?? 0) - (b?.latencyMs ?? 0);
 
-export function worstPoint(points: InboundProbePoint[]) {
-  return points.reduce<InboundProbePoint | undefined>(
-    (w, p) => (!w || compare(p, w) > 0 ? p : w),
-    undefined,
-  );
+export function worstPoint(points: (InboundProbePoint | null)[]) {
+  return points
+    .filter((p): p is InboundProbePoint => p != null)
+    .reduce<InboundProbePoint | undefined>(
+      (w, p) => (!w || compare(p, w) > 0 ? p : w),
+      undefined,
+    );
 }
 
 function ago(ts: number) {
@@ -81,8 +101,12 @@ function ago(ts: number) {
   return `${Math.floor(s / 3600)} 小时前`;
 }
 
-function valueText(p: InboundProbePoint) {
-  return p.ok ? `${p.latencyMs} ms` : p.error || "连不上";
+function valueText(p: InboundProbePoint | null | undefined) {
+  if (!p) return "连不上";
+
+  return p.ok && typeof p.latencyMs === "number"
+    ? `${p.latencyMs} ms`
+    : p.error || "连不上";
 }
 
 function Pill({
@@ -149,7 +173,7 @@ export function LatencyCell({
   title = "到各测试点的延迟",
   footer,
 }: {
-  probe?: InboundProbe;
+  probe?: InboundProbe | null;
   probing?: boolean;
   onProbe: () => void;
   /** Opens the node's return routes; omitted where there is no node. */
@@ -228,7 +252,7 @@ export function LatencyCell({
                     <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
                     <span className="shrink-0">{p.name}</span>
                     <span className="flex min-w-0 flex-wrap items-center gap-1">
-                      <RouteTag short route={p.route} />
+                      <RouteTag short route={p.route ?? undefined} />
                       <V6Route point={p} />
                     </span>
                   </span>

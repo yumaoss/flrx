@@ -862,7 +862,9 @@ export default function InboundPage() {
 
         return;
       }
-      const results = Object.values(res.data ?? {}).filter((p) => !p.skipped);
+      const results = Object.values(res.data ?? {}).filter(
+        (p) => p && !p.skipped,
+      );
       const down = results.filter((p) => !p.ok).length;
 
       if (down > 0) {
@@ -913,12 +915,13 @@ export default function InboundPage() {
   const gridClass = "flex flex-col";
 
   const renderInbound = (item: InboundApiItem) => {
-    const probe = item.probe?.skipped ? undefined : item.probe;
+    const probe =
+    item.probe && !item.probe.skipped ? item.probe : undefined;
     const kernelBad =
       item.enabled && !item.external && item.kernelStatus !== "running";
     // A stopped kernel explains a failed probe, so it is shown instead.
     const unreachable =
-      item.enabled && !kernelBad && probe !== undefined && !probe.ok;
+      item.enabled && !kernelBad && Boolean(probe && !probe.ok);
     const running = item.enabled && !kernelBad && !unreachable;
     // The group header already names the server.
     const where = item.external
