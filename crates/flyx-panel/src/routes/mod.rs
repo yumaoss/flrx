@@ -1,3 +1,4 @@
+pub mod alt_auth;
 pub mod auth;
 pub mod config;
 pub mod forward;
@@ -27,11 +28,21 @@ pub fn build_router(state: AppState) -> Router {
         // Auth & Users
         .route("/api/v1/user/login", post(auth::login))
         .route("/api/v1/user/logout", post(auth::logout))
-        .route("/api/v1/user/login/methods", post(auth::login_methods))
-        .route("/api/v1/user/passkey/status", post(auth::passkey_status))
-        .route("/api/v1/user/passkey/list", post(|| async { helpers::ok(serde_json::json!([])) }))
-        .route("/api/v1/user/github/status", post(auth::github_status))
-        .route("/api/v1/user/github/info", post(|| async { helpers::ok(serde_json::json!({ "enabled": false, "bound": false })) }))
+        .route("/api/v1/user/login/methods", post(alt_auth::login_methods))
+        .route("/api/v1/user/passkey/status", post(alt_auth::passkey_status))
+        .route("/api/v1/user/passkey/login/begin", post(alt_auth::passkey_login_begin))
+        .route("/api/v1/user/passkey/login/finish", post(alt_auth::passkey_login_finish))
+        .route("/api/v1/user/passkey/register/begin", post(alt_auth::passkey_register_begin))
+        .route("/api/v1/user/passkey/register/finish", post(alt_auth::passkey_register_finish))
+        .route("/api/v1/user/passkey/list", post(alt_auth::passkey_list))
+        .route("/api/v1/user/passkey/delete", post(alt_auth::passkey_delete))
+        .route("/api/v1/user/github/status", post(alt_auth::github_status))
+        .route("/api/v1/user/github/login/begin", post(alt_auth::github_login_begin))
+        .route("/api/v1/user/github/login/finish", post(alt_auth::github_login_finish))
+        .route("/api/v1/user/github/info", post(alt_auth::github_info))
+        .route("/api/v1/user/github/bind/begin", post(alt_auth::github_bind_begin))
+        .route("/api/v1/user/github/bind/finish", post(alt_auth::github_bind_finish))
+        .route("/api/v1/user/github/unbind", post(alt_auth::github_unbind))
         .route("/api/v1/captcha/check", post(auth::check_captcha))
         .route("/api/v1/captcha/verify", post(auth::verify_captcha))
         .route("/api/v1/user/updatePassword", post(auth::update_password))
@@ -58,7 +69,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/backup/export", post(config::backup_export))
         .route("/api/v1/backup/import", post(config::backup_import))
         .route("/api/v1/backup/restore", post(config::backup_import))
-        .route("/api/v1/backup/gist/status", post(|| async { helpers::ok(serde_json::json!({ "configured": false, "tokenHint": "", "encrypted": false, "intervalHours": 0, "gistUrl": "", "lastAt": 0, "lastUpload": 0, "lastError": "" })) }))
+        .route("/api/v1/backup/gist/status", post(crate::gist_backup::gist_status))
+        .route("/api/v1/backup/gist/save", post(crate::gist_backup::gist_save))
+        .route("/api/v1/backup/gist/upload", post(crate::gist_backup::gist_upload))
+        .route("/api/v1/backup/gist/versions", post(crate::gist_backup::gist_versions))
+        .route("/api/v1/backup/gist/restore", post(crate::gist_backup::gist_restore))
         // Nodes & Agent Install & Nftables
         .route("/api/v1/node/list", post(node::node_list))
         .route("/api/v1/node/create", post(node::node_create))
@@ -75,12 +90,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/node/traffic/month", post(node::node_traffic_month))
         .route("/api/v1/node/traffic/history", post(node::node_traffic_history))
         .route("/api/v1/node/releases", post(node::node_releases))
+        .route("/api/v1/node/agent-cache/status", post(node::agent_cache_status))
+        .route("/api/v1/node/agent-cache/refresh", post(node::agent_cache_refresh))
+        .route("/api/v1/node/upgrade", post(node::node_upgrade))
+        .route("/api/v1/node/batch-upgrade", post(node::node_batch_upgrade))
+        .route("/api/v1/node/rollback", post(node::node_rollback))
         .route("/api/v1/node/nftables/test", post(node::node_nftables_test))
         .route("/api/v1/node/nftables/reconcile", post(node::node_nftables_reconcile))
         .route("/api/v1/node/nftables/clear", post(node::node_nftables_clear))
         .route("/api/v1/open_api/agent/challenge", get(node::agent_challenge))
         .route("/api/v1/open_api/agent/install.sh", get(node::agent_install_script))
         .route("/api/v1/open_api/agent/binary", get(node::agent_binary_download))
+        .route(
+            "/api/v1/open_api/agent/release/{version}/{file}",
+            get(crate::agent_cache::agent_release_download),
+        )
+        .route(
+            "/api/v1/open_api/kernel/file/{sha256}",
+            get(crate::kernel_cache::kernel_file_download),
+        )
         // Tunnels
         .route("/api/v1/tunnel/list", post(tunnel::tunnel_list))
         .route("/api/v1/tunnel/create", post(tunnel::tunnel_create))
@@ -92,6 +120,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tunnel/batch-delete-preview", post(tunnel::tunnel_batch_delete_preview))
         .route("/api/v1/tunnel/batch-delete-with-forwards", post(tunnel::tunnel_batch_delete_with_forwards))
         .route("/api/v1/tunnel/diagnose", post(tunnel::tunnel_diagnose))
+        .route("/api/v1/tunnel/diagnose/stream", post(tunnel::tunnel_diagnose_stream))
         .route("/api/v1/tunnel/entry-failover/get", post(tunnel::tunnel_entry_failover_get))
         .route("/api/v1/tunnel/entry-failover/save", post(tunnel::tunnel_entry_failover_save))
         .route("/api/v1/tunnel/update-order", post(tunnel::tunnel_update_order))
@@ -109,6 +138,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/forward/resume", post(forward::forward_resume))
         .route("/api/v1/forward/reset-flow", post(forward::forward_reset_flow))
         .route("/api/v1/forward/diagnose", post(forward::forward_diagnose))
+        .route("/api/v1/forward/diagnose/stream", post(forward::forward_diagnose_stream))
         .route("/api/v1/forward/update-order", post(forward::forward_update_order))
         .route("/api/v1/forward/batch-delete", post(forward::forward_batch_delete))
         .route("/api/v1/forward/batch-pause", post(forward::forward_batch_pause))
@@ -141,6 +171,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/inbound/import", post(kernel::inbound_import))
         .route("/api/v1/inbound/external/update", post(kernel::inbound_external_update))
         .route("/api/v1/inbound/sub/info", post(kernel::inbound_sub_info))
+        .route("/api/v1/inbound/credential/rotate", post(kernel::credential_rotate))
         .route("/api/v1/inbound/relay/list", post(kernel::inbound_relay_list))
         .route("/api/v1/inbound/relay/create", post(kernel::inbound_relay_create))
         .route("/api/v1/inbound/relay/update", post(kernel::inbound_relay_update))
@@ -198,21 +229,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/monitor/services/run", post(monitor::monitor_service_run))
         .route("/api/v1/monitor/services/{*tail}", get(monitor::monitor_service_results))
         // Public Status Page & Themes
-        .route("/api/v1/public/status", get(status::public_status))
-        .route("/api/v1/public/status/history", get(status::public_status_history))
-        .route("/api/v1/public/status/ping-history", get(status::public_status_ping_history))
-        .route("/api/v1/public/status/theme-config", get(status::public_status_theme_config))
+        .route("/api/v1/public/status", get(status::public_status).options(status::public_status_options))
+        .route("/api/v1/public/status/history", get(status::public_status_history).options(status::public_status_options))
+        .route("/api/v1/public/status/ping-history", get(status::public_status_ping_history).options(status::public_status_options))
+        .route("/api/v1/public/status/theme-config", get(status::public_status_theme_config).options(status::public_status_options))
         .route("/api/v1/status-theme/list", post(status::status_theme_list))
         .route("/api/v1/status-theme/select", post(status::status_theme_select))
         .route("/api/v1/status-theme/delete", post(status::status_theme_delete))
-        .route("/api/v1/status-theme/upload", post(status::status_theme_stub))
-        .route("/api/v1/status-theme/install", post(status::status_theme_stub))
-        .route("/api/v1/status-theme/update", post(status::status_theme_stub))
+        .route("/api/v1/status-theme/upload", post(status::status_theme_upload).layer(axum::extract::DefaultBodyLimit::max(33 * 1024 * 1024)))
+        .route("/api/v1/status-theme/install", post(status::status_theme_install))
+        .route("/api/v1/status-theme/update", post(status::status_theme_update))
+        .route("/api/v1/status-theme/preview", get(status::status_theme_preview))
         .route("/api/v1/status-theme/config/get", post(status::status_theme_config_get))
         .route("/api/v1/status-theme/config/save", post(status::status_theme_config_save))
-        // Federation read-only stubs to avoid 405 noise on node/forward pages
-        .route("/api/v1/federation/share/list", post(|| async { helpers::ok(serde_json::json!([])) }))
-        .route("/api/v1/federation/share/remote-usage/list", post(|| async { helpers::ok(serde_json::json!([])) }))
         .layer(middleware::from_fn_with_state(state.clone(), jwt_middleware));
 
     let router = Router::new()
@@ -223,6 +252,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/status", get(status::serve_status_root))
         .route("/status/", get(status::serve_status_root))
         .route("/status/{*path}", get(status::serve_status_path))
+        .route("/status-preview/{short}", get(status::serve_status_preview_root))
+        .route("/status-preview/{short}/", get(status::serve_status_preview_root))
+        .route("/status-preview/{short}/{*path}", get(status::serve_status_preview_path))
         .route("/", get(serve_frontend_root))
         .fallback(api_or_frontend_fallback)
         .layer(middleware::from_fn_with_state(
@@ -255,24 +287,66 @@ async fn security_headers_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let is_api = req.uri().path().starts_with("/api/");
+    let path = req.uri().path().to_string();
+    let is_api = path.starts_with("/api/");
+    // Status themes (builtin included) run in a sandboxed opaque
+    // origin so theme scripts can never act with the admin's session;
+    // see STATUS_THEME_CSP. The public status data APIs they read get
+    // credential-free CORS, since an opaque origin is cross-origin.
+    let is_status_theme = status::is_status_theme_path(&path);
+    let is_public_status_api = status::is_public_status_api_path(&path);
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    let csp = if is_status_theme {
+        status::STATUS_THEME_CSP.to_string()
+    } else {
+        state.csp.clone()
+    };
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&state.csp).unwrap_or_else(|_| {
+        HeaderValue::from_str(&csp).unwrap_or_else(|_| {
             HeaderValue::from_static("frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
         }),
     );
+    if is_status_theme || is_public_status_api {
+        // Readable from the sandboxed theme's opaque origin: its
+        // module scripts/styles/fonts are CORS-mode loads, and the
+        // public data APIs are cross-origin fetches from there.
+        // Deliberately no Access-Control-Allow-Credentials and no
+        // Authorization in the allowed headers: nothing here may ever
+        // carry the panel session. (Preview assets stay admin-gated;
+        // ACAO:* does not help a credentialed cross-origin read.)
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
+    if is_public_status_api {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Accept, Content-Type"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("86400"),
+        );
+    }
     if is_api && !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(
             header::CACHE_CONTROL,

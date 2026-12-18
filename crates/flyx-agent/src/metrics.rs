@@ -114,12 +114,37 @@ impl MetricsCollector {
             process_count,
             host,
             agent_version: Some(agent_version.to_string()),
+            nic: read_default_route_iface(),
         }
     }
 }
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+/// Default-route interface from /proc/net/route (Destination
+/// 00000000, lowest Metric wins); empty when unreadable/no default.
+fn read_default_route_iface() -> String {
+    fs::read_to_string("/proc/net/route")
+        .map(|raw| parse_default_route_iface(&raw))
+        .unwrap_or_default()
+}
+
+pub fn parse_default_route_iface(raw: &str) -> String {
+    // Columns: Iface Destination Gateway Flags RefCnt Use Metric ...
+    let mut best: Option<(u64, &str)> = None;
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 || cols[1] != "00000000" {
+            continue;
+        }
+        let metric: u64 = cols[6].parse().unwrap_or(u64::MAX);
+        if best.is_none_or(|(m, _)| metric < m) {
+            best = Some((metric, cols[0]));
+        }
+    }
+    best.map(|(_, iface)| iface.to_string()).unwrap_or_default()
 }
 
 fn read_cpu_sample() -> Option<CpuSample> {
@@ -387,12 +412,14 @@ fn read_cpu_model_name() -> String {
 }
 
 fn detect_virtualization() -> String {
-    if let Ok(out) = std::process::Command::new("systemd-detect-virt").output() {
+    if let Some(mut c) = crate::privs::helper_std("systemd-detect-virt") {
+        if let Ok(out) = c.output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !s.is_empty() && s != "none" {
                 return s;
             }
+        }
         }
     }
     if fs::metadata("/proc/vz").is_ok() {
@@ -432,6 +459,17 @@ mod tests {
         assert!((pct - 40.0).abs() < 0.01);
         assert_eq!(sw_used, 100 * 1024);
         assert_eq!(sw_total, 500 * 1024);
+    }
+
+    #[test]
+    fn parse_default_route_picks_lowest_metric() {
+        let raw = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                   eth1\t00000000\t0101A8C0\t0003\t0\t0\t200\t00000000\n\
+                   eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n\
+                   eth0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\n";
+        assert_eq!(parse_default_route_iface(raw), "eth0");
+        assert_eq!(parse_default_route_iface(""), "");
+        assert_eq!(parse_default_route_iface("Iface Destination\nlo 00000000 x"), "");
     }
 
     #[test]

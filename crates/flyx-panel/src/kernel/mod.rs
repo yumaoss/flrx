@@ -298,7 +298,7 @@ pub fn capabilities_json() -> Value {
             "ssMethod": "2022-blake3-aes-128-gcm",
         },
         "kernels": catalog(),
-        "splitCategories": [],
+        "splitCategories": crate::kernel::render::split_categories_json(),
         "ssMethods": [
             "2022-blake3-aes-128-gcm",
             "2022-blake3-aes-256-gcm",
@@ -436,40 +436,29 @@ fn pinned_sha256(kernel_type: &str, version: &str, mapped_arch: &str) -> Option<
 ///   keeps its historical pinned default 5.0.1),
 /// - any arch lacks a built-in pinned hash and an admin override,
 /// - the override config is malformed.
-/// The mirror only rewrites the download URL; the expected hash always
-/// comes from the manifest/override, so changing source cannot change
-/// what is accepted. Same-origin checksum files (.dgst/sha256sum.txt)
-/// and the GitHub release API are no longer consulted.
+/// The URL is always the official direct download (github.com /
+/// dl.nssurge.com); there is no mirror/proxy rewriting. Nodes that
+/// cannot reach the official host get the same file from the panel
+/// cache instead (panel_tokens, filled at sync time for
+/// download_via_panel nodes). The expected hash always comes from
+/// the manifest/override. Same-origin checksum files
+/// (.dgst/sha256sum.txt) and the GitHub release API are not consulted.
 pub fn kernel_download_spec(
     kernel_type: &str,
     version: &str,
-    mirror_prefix: &str,
     overrides_json: &str,
 ) -> Result<KernelDownload, String> {
+    if !crate::routes::config::kernel_version_valid(version) {
+        return Err(format!(
+            "内核版本号格式不合法: {}（版本会拼入下载 URL，只允许数字版本如 1.14.9）",
+            version.trim()
+        ));
+    }
     let ver = if version.trim().is_empty() || version.trim() == "latest" {
         None
     } else {
         Some(version.trim().trim_start_matches('v').to_string())
     };
-    let clean_mirror = {
-        let m = mirror_prefix.trim();
-        if m.starts_with("https://") {
-            m.trim_end_matches('/').to_string()
-        } else {
-            if !m.is_empty() {
-                tracing::warn!(mirror = %m, "ignoring non-https github_proxy_url");
-            }
-            String::new()
-        }
-    };
-    let apply_mirror = |url: &str| -> String {
-        if clean_mirror.is_empty() || !url.starts_with("https://github.com/") {
-            url.to_string()
-        } else {
-            format!("{clean_mirror}/{url}")
-        }
-    };
-
     let (resolved_ver, url, archive, bin_name, arch_map): (
         String,
         String,
@@ -489,7 +478,7 @@ pub fn kernel_download_spec(
             ]);
             (
                 ver,
-                apply_mirror("https://github.com/XTLS/Xray-core/releases/download/v{VERSION}/Xray-linux-{ARCH}.zip"),
+                "https://github.com/XTLS/Xray-core/releases/download/v{VERSION}/Xray-linux-{ARCH}.zip".into(),
                 "zip",
                 "xray",
                 arch_map,
@@ -507,7 +496,7 @@ pub fn kernel_download_spec(
             ]);
             (
                 ver,
-                apply_mirror("https://github.com/SagerNet/sing-box/releases/download/v{VERSION}/sing-box-{VERSION}-linux-{ARCH}-musl.tar.gz"),
+                "https://github.com/SagerNet/sing-box/releases/download/v{VERSION}/sing-box-{VERSION}-linux-{ARCH}-musl.tar.gz".into(),
                 "tar.gz",
                 "sing-box",
                 arch_map,
@@ -535,7 +524,7 @@ pub fn kernel_download_spec(
             ]);
             (
                 ver,
-                apply_mirror("https://github.com/enfein/mieru/releases/download/v{VERSION}/mita_{VERSION}_linux_{ARCH}.tar.gz"),
+                "https://github.com/enfein/mieru/releases/download/v{VERSION}/mita_{VERSION}_linux_{ARCH}.tar.gz".into(),
                 "tar.gz",
                 "mita",
                 arch_map,
@@ -584,6 +573,10 @@ pub fn kernel_download_spec(
         arch_map,
         sha256,
         github: None,
+        // Filled at sync time for download_via_panel nodes only
+        // (see kernel::render::sync_node_kernel); empty means the
+        // agent downloads from the official URL directly.
+        panel_tokens: HashMap::new(),
     })
 }
 
@@ -598,7 +591,14 @@ pub fn geo_data_specs(config_json: &str) -> Result<Vec<GeoFile>, String> {
     }
     let entries: Vec<Value> = serde_json::from_str(trimmed)
         .map_err(|e| format!("配置 {GEODATA_FILES_KEY} 不是合法 JSON 数组: {e}"))?;
-    let mut out = Vec::new();
+    // Same cap as backup-import validation; dispatch must not rely
+    // on every writer of the config having enforced it.
+    if entries.len() > 64 {
+        return Err(format!(
+            "配置 {GEODATA_FILES_KEY} 条目过多（上限 64），拒绝下发 geodata"
+        ));
+    }
+    let mut out: Vec<GeoFile> = Vec::new();
     for entry in &entries {
         let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -608,16 +608,45 @@ pub fn geo_data_specs(config_json: &str) -> Result<Vec<GeoFile>, String> {
                 "配置 {GEODATA_FILES_KEY} 中存在缺少 name/url 的条目，拒绝下发 geodata"
             ));
         }
+        // Defense in depth at dispatch time (import also validates):
+        // bare file names only, https URL with host, no userinfo.
+        let name_t = name.trim();
+        if name_t.contains('/')
+            || name_t.contains('\\')
+            || name_t.starts_with('.')
+            || name_t.eq_ignore_ascii_case("config.json")
+            || name_t.eq_ignore_ascii_case("acme")
+            || !name_t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(format!("geodata 文件名不合法: {name_t}，拒绝下发"));
+        }
+        match url::Url::parse(url.trim()) {
+            Ok(parsed)
+                if parsed.scheme() == "https"
+                    && parsed.host_str().is_some_and(|h| !h.is_empty())
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none() => {}
+            _ => return Err(format!("geodata URL 必须为 https 且带主机名、无 userinfo: {url}")),
+        }
         if normalize_sha256(hash).is_none() {
             tracing::warn!(file = %name, "geodata entry without valid sha256, not dispatching");
             return Err(format!(
                 "geodata 文件 {name} 缺少合法 sha256，拒绝无校验下发；请在配置 {GEODATA_FILES_KEY} 中为其提供 64 位 sha256"
             ));
         }
+        // Duplicate names would let a later entry silently
+        // overwrite an earlier file on the agent.
+        if out.iter().any(|g: &GeoFile| g.name == name_t) {
+            return Err(format!(
+                "配置 {GEODATA_FILES_KEY} 中 geodata 文件名重复: {name_t}，拒绝下发"
+            ));
+        }
         out.push(GeoFile {
-            name: name.to_string(),
-            url: url.to_string(),
+            name: name_t.to_string(),
+            url: url.trim().to_string(),
             sha256: normalize_sha256(hash).unwrap_or_default(),
+            // Filled at sync time for download_via_panel nodes only.
+            panel_token: String::new(),
         });
     }
     Ok(out)
@@ -634,7 +663,7 @@ mod download_spec_tests {
 
     #[test]
     fn snell_pinned_spec_carries_hashes() {
-        let spec = kernel_download_spec("snell", "5.0.1", "", "").unwrap();
+        let spec = kernel_download_spec("snell", "5.0.1", "").unwrap();
         assert_eq!(spec.sha256.len(), 3);
         assert_eq!(
             spec.sha256.get("amd64").map(String::as_str),
@@ -642,43 +671,49 @@ mod download_spec_tests {
         );
         assert!(spec.checksum_url.is_empty());
         assert!(spec.github.is_none());
+        assert_eq!(
+            spec.url,
+            "https://dl.nssurge.com/snell/snell-server-v5.0.1-linux-{ARCH}.zip"
+        );
         // Empty version keeps the pinned Snell default.
-        assert!(kernel_download_spec("snell", "", "", "").is_ok());
+        assert!(kernel_download_spec("snell", "", "").is_ok());
     }
 
     #[test]
     fn unpinned_kernel_version_rejected_without_admin_hash() {
         // No built-in pinned hashes for xray/singbox/mieru yet, and
         // "latest" can never be pinned: both must fail closed.
-        assert!(kernel_download_spec("xray", "25.1.1", "", "").is_err());
-        assert!(kernel_download_spec("xray", "latest", "", "").is_err());
-        assert!(kernel_download_spec("singbox", "", "", "").is_err());
-        assert!(kernel_download_spec("mieru", "3.0.0", "", "").is_err());
+        assert!(kernel_download_spec("xray", "25.1.1", "").is_err());
+        assert!(kernel_download_spec("xray", "latest", "").is_err());
+        assert!(kernel_download_spec("singbox", "", "").is_err());
+        assert!(kernel_download_spec("mieru", "3.0.0", "").is_err());
         // Snell version outside the manifest, and unknown kernel types,
         // must not silently reuse whatever binary is on the node.
-        assert!(kernel_download_spec("snell", "9.9.9", "", "").is_err());
-        assert!(kernel_download_spec("unknown-kernel", "1.0.0", "", "").is_err());
+        assert!(kernel_download_spec("snell", "9.9.9", "").is_err());
+        assert!(kernel_download_spec("unknown-kernel", "1.0.0", "").is_err());
         // Snell 6.0.0 has no pinned armv7l hash: partial coverage rejects.
-        assert!(kernel_download_spec("snell", "6.0.0", "", "").is_err());
+        assert!(kernel_download_spec("snell", "6.0.0", "").is_err());
     }
 
     #[test]
-    fn admin_override_hashes_accepted_and_mirror_keeps_hash() {
+    fn admin_override_hashes_accepted_official_url() {
         let overrides = format!(
             r#"{{"xray":{{"25.1.1":{{"64":"{HASH_A}","arm64-v8a":"{HASH_B}","32":"{HASH_C}","arm32-v7a":"{HASH_D}"}}}}}}"#
         );
-        let spec = kernel_download_spec("xray", "v25.1.1", "", &overrides).unwrap();
+        let spec = kernel_download_spec("xray", "v25.1.1", &overrides).unwrap();
         assert_eq!(spec.sha256.get("64").map(String::as_str), Some(HASH_A));
         assert_eq!(spec.sha256.len(), 4);
-        // Mirror rewrites the URL only; expected hashes are unchanged.
-        let mirrored =
-            kernel_download_spec("xray", "25.1.1", "https://mirror.example.com", &overrides)
-                .unwrap();
-        assert!(mirrored.url.starts_with("https://mirror.example.com/https://github.com/"));
-        assert_eq!(mirrored.sha256, spec.sha256);
+        // URL is always the official direct download template; no
+        // mirror rewriting, and no panel tokens until sync fills them
+        // for download_via_panel nodes.
+        assert_eq!(
+            spec.url,
+            "https://github.com/XTLS/Xray-core/releases/download/v{VERSION}/Xray-linux-{ARCH}.zip"
+        );
+        assert!(spec.panel_tokens.is_empty());
         // Partial admin coverage still rejects, naming the missing arch.
         let partial = format!(r#"{{"xray":{{"25.1.1":{{"64":"{HASH_A}"}}}}}}"#);
-        let err = kernel_download_spec("xray", "25.1.1", "", &partial).unwrap_err();
+        let err = kernel_download_spec("xray", "25.1.1", &partial).unwrap_err();
         assert!(err.contains("arm64-v8a"), "{err}");
     }
 
@@ -691,7 +726,7 @@ mod download_spec_tests {
             r#"{"xray":[]}"#,
         ] {
             assert!(
-                kernel_download_spec("xray", "25.1.1", "", bad).is_err(),
+                kernel_download_spec("xray", "25.1.1", bad).is_err(),
                 "should reject: {bad}"
             );
         }
@@ -700,7 +735,7 @@ mod download_spec_tests {
             r#"{{"mieru":{{"3.0.0":{{"amd64":"{}","arm64":"{HASH_B}"}}}}}}"#,
             HASH_A.to_uppercase()
         );
-        let spec = kernel_download_spec("mieru", "3.0.0", "", &upper).unwrap();
+        let spec = kernel_download_spec("mieru", "3.0.0", &upper).unwrap();
         assert_eq!(spec.sha256.get("amd64").map(String::as_str), Some(HASH_A));
     }
 
@@ -721,5 +756,31 @@ mod download_spec_tests {
         let specs = geo_data_specs(&with_hash).unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].sha256, HASH_A);
+    }
+
+    #[test]
+    fn geodata_duplicates_and_overflow_rejected() {
+        let dup = format!(
+            r#"[{{"name":"geoip.dat","url":"https://example.com/a","sha256":"{HASH_A}"}},{{"name":" geoip.dat ","url":"https://example.com/b","sha256":"{HASH_B}"}}]"#
+        );
+        assert!(geo_data_specs(&dup).is_err());
+        let many = format!(
+            "[{}]",
+            (0..65)
+                .map(|i| format!(
+                    r#"{{"name":"g{i}.dat","url":"https://example.com/g{i}","sha256":"{HASH_A}"}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(geo_data_specs(&many).is_err());
+        // Names/URLs are dispatched trimmed, as validated.
+        let padded = format!(
+            r#"[{{"name":" geoip.dat ","url":" https://example.com/geoip.dat ","sha256":"{HASH_A}"}}]"#
+        );
+        let specs = geo_data_specs(&padded).unwrap();
+        assert_eq!(specs[0].name, "geoip.dat");
+        assert_eq!(specs[0].url, "https://example.com/geoip.dat");
+        assert!(specs[0].panel_token.is_empty());
     }
 }

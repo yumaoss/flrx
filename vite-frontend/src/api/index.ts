@@ -28,7 +28,6 @@ import type {
   TunnelQualityApiItem,
   StorageSummaryApiData,
   SystemUpgradeCheckApiData,
-  SystemUpgradeRunApiData,
   SystemUpgradeVersionApiData,
   KernelCapabilitiesApiData,
   KernelApiItem,
@@ -192,6 +191,10 @@ export interface NodeBatchDeleteResult {
 /** `uninstall` also removes the agent and what it installed on the server. */
 export const deleteNode = (id: number, uninstall = false) =>
   Network.post<NodeDeleteResult>("/node/delete", { id, uninstall });
+/** Rotating evicts the live agent session; the returned secret must be
+ * put into the agent config (or a fresh install command) to reconnect. */
+export const rotateNodeSecret = (id: number) =>
+  Network.post<{ id: number; secret: string }>("/node/rotate-secret", { id });
 export interface NodeInstallCommands {
   script: string;
   docker: string;
@@ -219,28 +222,65 @@ export const checkNodeStatus = (nodeId?: number) => {
   return Network.post("/node/check-status", params);
 };
 
+export interface NodeUpgradeResult {
+  id: number;
+  success: boolean;
+  version?: string;
+  message?: string;
+  staged?: boolean;
+  /** True when refused as a downgrade; resend with allowDowngrade. */
+  downgrade?: boolean;
+  currentVersion?: string;
+}
 export const upgradeNode = (
   id: number,
   version?: string,
   channel: ReleaseChannel = "stable",
+  allowDowngrade = false,
 ) =>
-  Network.post(
+  Network.post<NodeUpgradeResult>(
     "/node/upgrade",
-    { id, version: version || "", channel },
+    { id, version: version || "", channel, allowDowngrade },
     { timeout: 5 * 60 * 1000 },
   );
 export const batchUpgradeNodes = (
   ids: number[],
   version?: string,
   channel: ReleaseChannel = "stable",
+  allowDowngrade = false,
 ) =>
-  Network.post(
+  Network.post<{
+    version: string;
+    total: number;
+    successCount: number;
+    results: NodeUpgradeResult[];
+  }>(
     "/node/batch-upgrade",
-    { ids, version: version || "", channel },
+    { ids, version: version || "", channel, allowDowngrade },
     { timeout: 15 * 60 * 1000 },
   );
 export const getNodeReleases = (channel: ReleaseChannel = "stable") =>
   Network.post<NodeReleaseApiItem[]>("/node/releases", { channel });
+
+/** One agent release package the panel has cached for 面板通道 nodes. */
+export interface AgentCacheItem {
+  version: string;
+  size: number;
+  sha256: string;
+  cachedAt: string | number;
+}
+export interface AgentCacheStatus {
+  items: AgentCacheItem[];
+}
+export const getAgentCacheStatus = () =>
+  Network.post<AgentCacheStatus>("/node/agent-cache/status", {});
+/** Download a release package into the panel cache; no version = latest. */
+export const refreshAgentCache = (version?: string) =>
+  Network.post<AgentCacheStatus>(
+    "/node/agent-cache/refresh",
+    version ? { version } : {},
+    { timeout: 5 * 60 * 1000 },
+  );
 export const rollbackNode = (id: number) =>
   Network.post("/node/rollback", { id });
 
@@ -356,8 +396,13 @@ export interface TunnelEntryFailoverConfig {
   domain?: string;
   zoneId?: string;
   port?: number;
+  backupNodeId?: number;
+  checkIntervalSec?: number;
+  failThreshold?: number;
+  recoverThreshold?: number;
   state?: {
     activeIP?: string;
+    activeNodeId?: number;
     lastCheckAt?: number;
     lastSwitchAt?: number;
     error?: string;
@@ -378,6 +423,10 @@ export const saveTunnelEntryFailover = (data: {
   zoneId?: string;
   apiToken?: string;
   port?: number;
+  backupNodeId?: number;
+  checkIntervalSec?: number;
+  failThreshold?: number;
+  recoverThreshold?: number;
 }) => Network.post("/tunnel/entry-failover/save", data);
 export const updateTunnel = (data: TunnelMutationPayload) =>
   Network.post("/tunnel/update", data, { timeout: 120_000 });
@@ -559,23 +608,26 @@ export const updateConfig = (name: string, value: string) =>
 export const getStorageSummary = () =>
   Network.get<StorageSummaryApiData>("/system/storage");
 
-export const getSystemUpgradeVersion = () =>
-  Network.post<SystemUpgradeVersionApiData>("/system/version");
+export interface AuditLogApiItem {
+  id: number;
+  timestamp: number;
+  actorId: number;
+  actorName: string;
+  action: string;
+  ip: string;
+  detail: string;
+}
+export const getAuditLogs = (limit = 100) =>
+  Network.post<AuditLogApiItem[]>("/system/audit", { limit });
+
+export const getSystemUpgradeVersion = (channel: ReleaseChannel = "stable") =>
+  Network.post<SystemUpgradeVersionApiData>("/system/version", { channel });
 
 export const checkSystemUpgrade = (channel: ReleaseChannel = "stable") =>
   Network.post<SystemUpgradeCheckApiData>("/system/check-updates", {
     channel,
   });
 
-export const runSystemUpgrade = (
-  version?: string,
-  channel: ReleaseChannel = "stable",
-) =>
-  Network.post<SystemUpgradeRunApiData>(
-    "/system/upgrade",
-    { version: version || "", channel },
-    { timeout: 60 * 1000 },
-  );
 
 export const exportBackupData = () => Network.post("/backup/export");
 export const importBackupData = (data: BackupImportPayload) =>
@@ -586,6 +638,10 @@ export const restoreBackupData = (data: BackupImportPayload) =>
 /** Backups uploaded to a private GitHub Gist (see gist_backup.go). */
 export interface GistBackupStatus {
   configured: boolean;
+  /** Automatic upload actually armed (interval + token + password). */
+  autoBackupEnabled: boolean;
+  /** Non-empty when an interval is set but auto upload is blocked. */
+  autoBackupWarning: string;
   /** The saved token's start and end, e.g. "ghp_••••••••a1b2". */
   tokenHint: string;
   encrypted: boolean;
@@ -618,16 +674,34 @@ export const uploadGistBackup = () =>
   }>("/backup/gist/upload", {}, { timeout: 120000 });
 export const getGistBackupVersions = () =>
   Network.post<GistBackupVersion[]>("/backup/gist/versions");
+export interface GistRestorePreview {
+  preview: boolean;
+  encrypted: boolean;
+  private: boolean;
+  version: string;
+  exportedAt: number;
+  containsSecrets: boolean;
+  sensitiveCategories: string[];
+  requiresPlaintextConfirm: boolean;
+  requiresSensitiveConfirm?: boolean;
+  staleWarning?: string | null;
+  downgradeBlocked: boolean;
+}
 export const restoreGistBackup = (data: {
   version: string;
   password: string;
-}) => Network.post("/backup/gist/restore", data, { timeout: 120000 });
+  /** Explicit confirmation for restoring an unencrypted backup. */
+  confirmPlaintext?: boolean;
+  confirmSensitive?: boolean;
+  confirmStale?: boolean;
+  previewOnly?: boolean;
+}) =>
+  Network.post<GistRestorePreview>("/backup/gist/restore", data, {
+    timeout: 120000,
+  });
 
 // 验证码相关接口
 export const checkCaptcha = () => Network.post("/captcha/check");
-export const generateCaptcha = () => Network.post(`/captcha/generate`);
-export const verifyCaptcha = (data: { captchaId: string; trackData: string }) =>
-  Network.post("/captcha/verify", data);
 
 // 批量操作接口
 export const batchDeleteForwards = (ids: number[]) =>
@@ -648,40 +722,6 @@ export const batchChangeTunnel = (data: {
   forwardIds: number[];
   targetTunnelId: number;
 }) => Network.post<BatchOperationResult>("/forward/batch-change-tunnel", data);
-
-// 面板共享 (Federation) 接口
-export const getPeerShareList = () =>
-  Network.post<Array<Record<string, unknown>>>("/federation/share/list");
-export const createPeerShare = (data: {
-  name: string;
-  nodeId: number;
-  maxBandwidth?: number;
-  expiryTime?: number;
-  portRangeStart?: number;
-  portRangeEnd?: number;
-  allowedDomains?: string;
-  allowedIps?: string;
-}) => Network.post("/federation/share/create", data);
-export const updatePeerShare = (data: {
-  id: number;
-  name: string;
-  maxBandwidth: number;
-  expiryTime: number;
-  portRangeStart: number;
-  portRangeEnd: number;
-  allowedDomains: string;
-  allowedIps: string;
-}) => Network.post("/federation/share/update", data);
-export const deletePeerShare = (id: number) =>
-  Network.post("/federation/share/delete", { id });
-export const resetPeerShareFlow = (id: number) =>
-  Network.post("/federation/share/reset-flow", { id });
-export const getPeerRemoteUsageList = () =>
-  Network.post<Array<Record<string, unknown>>>(
-    "/federation/share/remote-usage/list",
-  );
-export const importRemoteNode = (data: { remoteUrl: string; token: string }) =>
-  Network.post("/federation/node/import", data);
 
 export interface BackupTypes {
   users?: boolean;
@@ -734,7 +774,7 @@ export const exportBackup = async (types: string[] = [], password = "") => {
         if (parsed.code === 401) {
           clearSession();
           if (typeof window !== "undefined") {
-            window.location.href = "/";
+            window.location.href = "/login";
           }
           throw new Error(parsed.msg || "登录已失效，请重新登录");
         }
@@ -1352,6 +1392,10 @@ export interface SubPreview {
   items: SubPreviewItem[];
   total: number;
   dropped: number;
+  /** Non-empty when the declarative script could not be applied. */
+  scriptError?: string;
+  /** Pipeline warnings, e.g. chain unsupported in some formats. */
+  warnings?: string[];
   /** Relays of the picked inbounds left out because their forward is paused or deleted. */
   inactiveRelays?: { name: string; reason: string }[];
   /** The picked templates' groups with these nodes. */
@@ -1515,6 +1559,11 @@ export const getInboundShare = (id: number) =>
   Network.post<InboundShareEntry[]>("/inbound/share", { id });
 export const getSubInfo = (reset = false) =>
   Network.post<SubInfoApiData>("/inbound/sub/info", { reset });
+export const rotateClientCredential = (target: "admin" | "global") =>
+  Network.post<{ target: string; rotated: boolean }>(
+    "/inbound/credential/rotate",
+    { target },
+  );
 export const getInboundRelays = (inboundId: number) =>
   Network.post<InboundRelayApiItem[]>("/inbound/relay/list", { inboundId });
 /** Measures relay lines (all when ids is empty) and their entry nodes now. */

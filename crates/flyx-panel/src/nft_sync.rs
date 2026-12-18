@@ -1,9 +1,12 @@
 use crate::state::{ActiveIdGuard, AppState};
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
-use flyx_common::nft::{parse_single_target, plan_hashes, COUNTER_DIR_FROM_TARGET, COUNTER_DIR_TO_TARGET};
+use flyx_common::nft::{
+    parse_multi_target, plan_hashes, COUNTER_DIR_FROM_TARGET, COUNTER_DIR_TO_TARGET,
+};
 use flyx_common::protocol::{
-    NftBlockRequest, NftForwardCollectResponse, NftForwardPlan, NftForwardRule,
+    normalized_strategy, NftBlockRequest, NftForwardCollectResponse, NftForwardPlan,
+    NftForwardRule, NftTarget,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -16,8 +19,10 @@ use tracing::warn;
 // A counter delta cannot exceed what a physical link could carry since
 // the previous sample. 10 Gbit/s per counter direction is generous for
 // the VPS-class nodes this panel manages; anything faster is fabricated
-// or corrupted and is discarded (baseline still advances so one bad
-// sample cannot wedge billing forever). First samples / generation
+// or corrupted and is clamped to the cap (baseline still advances so
+// one bad sample cannot wedge billing forever, and a genuinely fast
+// link above 10 Gbit/s is billed at the cap instead of for free).
+// First samples / generation
 // resets have no elapsed window, so they get a fixed 1 TiB ceiling
 // (~13 minutes at 10 Gbit/s of accumulated traffic).
 pub(crate) const MAX_COUNTER_BYTES_PER_SEC: i64 = 1_250_000_000; // 10 Gbit/s
@@ -27,8 +32,8 @@ pub(crate) const MAX_TELEMETRY_SAMPLES: usize = 8192;
 /// Compute a billing delta from a cumulative counter.
 ///
 /// `prev` is `(bytes, generation_or_epoch, collected_ms)`. Returns the
-/// delta to bill; over-cap deltas are discarded (0) with a warning, but
-/// the caller still advances the baseline to `cur`.
+/// delta to bill; over-cap deltas are clamped to the cap with a
+/// warning, and the caller still advances the baseline to `cur`.
 pub(crate) fn capped_counter_delta(
     cur: i64,
     prev: Option<(i64, &str, i64)>,
@@ -43,10 +48,19 @@ pub(crate) fn capped_counter_delta(
     let (raw_delta, cap) = match prev {
         None => (cur, MAX_FIRST_SAMPLE_DELTA),
         Some((prev_bytes, _prev_gen, prev_ms)) => {
-            let elapsed_sec = ((now_ms - prev_ms).max(1000) as i64) / 1000;
-            let window_cap = elapsed_sec
-                .saturating_mul(MAX_COUNTER_BYTES_PER_SEC)
-                .max(MAX_COUNTER_BYTES_PER_SEC);
+            // Cap is proportional to the actual elapsed window. The
+            // old whole-second rounding with a 1s floor let a
+            // malicious agent reporting every 100ms bill 10x the
+            // physical rate per counter (each report got a full
+            // second of cap). +10% and a 1 MiB burst allowance cover
+            // collect/ingest timestamp jitter on the normal 10s
+            // telemetry cadence without reopening the amplification.
+            let elapsed_ms = (now_ms - prev_ms).max(0) as i128;
+            let window_cap = (((elapsed_ms * MAX_COUNTER_BYTES_PER_SEC as i128 / 1000)
+                * 11
+                / 10
+                + (1 << 20))
+            .min(i64::MAX as i128 / 2)) as i64;
             if cur >= prev_bytes {
                 // Monotonic cumulative total (agent settles offsets across
                 // plan generations): bill the difference even when the
@@ -67,9 +81,9 @@ pub(crate) fn capped_counter_delta(
             context,
             raw_delta,
             cap,
-            "discarding counter delta above physical-rate cap"
+            "clamping counter delta to physical-rate cap"
         );
-        return 0;
+        return cap;
     }
     raw_delta.max(0)
 }
@@ -99,6 +113,27 @@ fn generation_base(generation: &str) -> &str {
     generation.split("-dns").next().unwrap_or(generation)
 }
 
+/// Last plan-build warnings per node (skipped rules). Kept in memory
+/// and merged with the agent's collect error at ingest time, so the
+/// two warning sources do not overwrite each other in nft_error.
+fn build_warnings_by_node() -> &'static StdMutex<HashMap<i64, String>> {
+    static MAP: OnceLock<StdMutex<HashMap<i64, String>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn record_build_warnings(node_id: i64, warnings: &[String]) {
+    if let Ok(mut map) = build_warnings_by_node().lock() {
+        if warnings.is_empty() {
+            map.remove(&node_id);
+        } else {
+            map.insert(
+                node_id,
+                warnings.join("; ").chars().take(512).collect(),
+            );
+        }
+    }
+}
+
 fn record_dispatched_generation(node_id: i64, generation: &str) {
     if let Ok(mut map) = dispatched_generations().lock() {
         map.insert(node_id, generation_base(generation).to_string());
@@ -124,15 +159,109 @@ fn generation_accepted(node_id: i64, generation: &str) -> bool {
     }
 }
 
-pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForwardPlan> {
+// Bounded background resync after a failed nft apply (H8): the agent
+// keeps running the old plan (whose samples stay accepted because the
+// generation binding only moves on success), and the panel retries a
+// few times instead of leaving billing/config diverged until the next
+// unrelated write or reconnect.
+fn nft_resync_attempts() -> &'static StdMutex<HashMap<i64, u32>> {
+    static MAP: OnceLock<StdMutex<HashMap<i64, u32>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn clear_nft_resync_attempts(node_id: i64) {
+    if let Ok(mut map) = nft_resync_attempts().lock() {
+        map.remove(&node_id);
+    }
+}
+
+fn schedule_nft_resync(state: &AppState, node_id: i64) {
+    let attempt = {
+        let Ok(mut map) = nft_resync_attempts().lock() else {
+            return;
+        };
+        let entry = map.entry(node_id).or_insert(0);
+        *entry += 1;
+        *entry
+    };
+    if attempt > 5 {
+        warn!(node_id, attempt, "nft resync retries exhausted; waiting for next write/reconnect");
+        return;
+    }
+    let st = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30 * u64::from(attempt))).await;
+        if st.ws.is_node_online(node_id).await {
+            if let Err(err) = sync_node_nft_forwards(&st, node_id).await {
+                warn!(node_id, attempt, %err, "background nft resync failed");
+            }
+        }
+    });
+}
+
+/// Pull the node's current forward counters and bill them now. Used
+/// before deleting forwards so tail traffic since the last telemetry
+/// tick is not lost when the forward rows disappear (H8). Best
+/// effort: an offline node cannot be collected and deletion proceeds.
+pub async fn collect_node_nft_counters(state: &AppState, node_id: i64) {
+    if !state.ws.is_node_online(node_id).await {
+        return;
+    }
+    match state
+        .ws
+        .send_command(
+            node_id,
+            "NftForwardCollect",
+            serde_json::json!({}),
+            Duration::from_secs(10),
+        )
+        .await
+    {
+        Ok(resp) if resp.success => {
+            if let Some(data) = resp.data {
+                match serde_json::from_value::<NftForwardCollectResponse>(data) {
+                    Ok(collect) => ingest_nft_counters(state, node_id, &collect),
+                    Err(err) => warn!(node_id, %err, "pre-delete counter collect: bad payload"),
+                }
+            }
+        }
+        Ok(resp) => warn!(node_id, message = %resp.message, "pre-delete counter collect failed"),
+        Err(err) => warn!(node_id, %err, "pre-delete counter collect failed"),
+    }
+}
+
+/// Build the node's forward plan. Rules that cannot be built (bad
+/// port, unparsable target) are skipped for that rule only and
+/// returned as explicit warnings for the caller to surface in
+/// nft_error — never silently dropped from the plan.
+pub fn build_node_nft_plan(
+    conn: &Connection,
+    node_id: i64,
+) -> Result<(NftForwardPlan, Vec<String>)> {
+    // Node-level egress / listen restrictions travel with the plan so
+    // the agent renders SNAT + destination-address matches.
+    let (egress, tcp_listen_addr, udp_listen_addr): (String, String, String) = conn
+        .query_row(
+            "SELECT COALESCE(interface_name, ''), COALESCE(tcp_listen_addr, ''), COALESCE(udp_listen_addr, '')
+             FROM node WHERE id = ?1",
+            params![node_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+
     let mut stmt = conn.prepare(
         "SELECT f.id, fp.port, COALESCE(fp.in_ip, ''),
                 CASE WHEN COALESCE(fp.target_addr, '') != '' THEN fp.target_addr ELSE f.remote_addr END,
-                f.status, COALESCE(fp.target_addr, ''), COALESCE(u.role_id, 1)
+                f.status, COALESCE(fp.target_addr, ''), COALESCE(u.role_id, 1),
+                COALESCE(f.strategy, 'fifo'), f.user_id,
+                COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL),
+                COALESCE(ut.status, 0), COALESCE(ut.exp_time, 0), (ut.id IS NOT NULL)
          FROM forward f
          JOIN forward_port fp ON fp.forward_id = f.id
          JOIN tunnel t ON t.id = f.tunnel_id
          LEFT JOIN \"user\" u ON u.id = f.user_id
+         LEFT JOIN user_tunnel ut ON ut.user_id = f.user_id AND ut.tunnel_id = f.tunnel_id
          WHERE fp.node_id = ?1 AND t.status = 1 AND t.type IN (1, 2)
          ORDER BY fp.port ASC, f.id ASC",
     )?;
@@ -146,17 +275,61 @@ pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForward
             r.get::<_, i32>(4)?,
             r.get::<_, String>(5)?,
             r.get::<_, i32>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, i32>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, i32>(11)?,
+            r.get::<_, i32>(12)?,
+            r.get::<_, i64>(13)?,
+            r.get::<_, i32>(14)?,
         ))
     })?;
 
+    let now = Utc::now().timestamp_millis();
     let mut rules = Vec::new();
+    let mut warnings = Vec::new();
     for row in rows {
-        let (forward_id, port, in_ip, remote_addr, status, raw_target_addr, role_id) = row?;
+        let (forward_id, port, in_ip, remote_addr, status, raw_target_addr, role_id, strategy,
+             owner_id, owner_status, owner_exp, owner_exists, ut_status, ut_exp, ut_exists) =
+            row?;
+        // Revoked tunnel authorization (row deleted), a disabled/
+        // expired owner, or a disabled/expired grant pauses the
+        // forward in the plan itself — not only in quota enforce.
+        let unauthorized = owner_id > 0
+            && role_id != 0
+            && (owner_exists == 0
+                || owner_status != 1
+                || (owner_exp > 0 && owner_exp <= now)
+                || ut_exists == 0
+                || ut_status != 1
+                || (ut_exp > 0 && ut_exp <= now));
         if port <= 0 || port > 65535 {
+            warnings.push(format!(
+                "转发 {forward_id} 入口端口 {port} 不合法，已跳过该规则"
+            ));
             continue;
         }
-        let Ok((target_host, target_port)) = parse_single_target(&remote_addr) else {
-            continue;
+        // Chain hops (target_addr set) are single-target by
+        // construction; only the final hop carries the forward's
+        // possibly multi-target remote_addr + strategy.
+        let parsed = match parse_multi_target(&remote_addr) {
+            Ok(parsed) if !parsed.is_empty() => parsed,
+            _ => {
+                warnings.push(format!(
+                    "转发 {forward_id} 目标地址 {remote_addr:?} 解析失败，已跳过该规则"
+                ));
+                continue;
+            }
+        };
+        let (target_host, target_port) = parsed[0].clone();
+        let targets = if parsed.len() > 1 {
+            parsed
+                .into_iter()
+                .map(|(host, port)| NftTarget { host, port })
+                .collect()
+        } else {
+            Vec::new()
         };
         rules.push(NftForwardRule {
             forward_id,
@@ -164,30 +337,44 @@ pub fn build_node_nft_plan(conn: &Connection, node_id: i64) -> Result<NftForward
             bind_ip: in_ip.trim().to_string(),
             target_host,
             target_port,
+            targets,
+            strategy: normalized_strategy(&strategy).to_string(),
             protocols: vec!["tcp".to_string(), "udp".to_string()],
-            paused: status != 1,
+            paused: status != 1 || unauthorized,
             allow_private_target: role_id == 0 || !raw_target_addr.trim().is_empty(),
         });
     }
 
-    Ok(NftForwardPlan {
-        generation: format!("g{}", Utc::now().timestamp_millis()),
-        node_id,
-        rules,
-    })
+    for w in &warnings {
+        warn!(node_id, "{w}");
+    }
+    Ok((
+        NftForwardPlan {
+            generation: format!("g{}", Utc::now().timestamp_millis()),
+            node_id,
+            rules,
+            egress: egress.trim().to_string(),
+            tcp_listen_addr: tcp_listen_addr.trim().to_string(),
+            udp_listen_addr: udp_listen_addr.trim().to_string(),
+        },
+        warnings,
+    ))
 }
 
 pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()> {
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
-    let plan = {
+    let (plan, build_warnings) = {
         let conn = state.db.get()?;
         build_node_nft_plan(&conn, node_id)?
     };
+    record_build_warnings(node_id, &build_warnings);
     let hashes = plan_hashes(&plan);
     let payload = serde_json::to_value(&plan)?;
-    // M2: bind future counter samples to this generation.
-    record_dispatched_generation(node_id, &plan.generation);
+    // M2/H8: bind future counter samples to this generation only
+    // after the agent confirms the apply. Recording before dispatch
+    // made every sample from the still-running old plan mismatch and
+    // be dropped (billing blackout) whenever an apply failed.
 
     let resp = state
         .ws
@@ -199,11 +386,22 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
 
     match resp {
         Ok(r) if r.success => {
+            // Agent confirmed: bind the generation immediately so
+            // samples from the new plan are accepted.
+            record_dispatched_generation(node_id, &plan.generation);
+            clear_nft_resync_attempts(node_id);
             // M3: binding writes are one transaction; a DB failure is
             // reported instead of leaving panel state half-applied while
             // claiming success. Retrying sync is idempotent.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute("UPDATE node SET nft_error = '' WHERE id = ?1", params![node_id])?;
+            // Skipped-rule warnings stay visible instead of the sync
+            // reporting plain success; agent-side partial failures
+            // additionally arrive via collect's error field.
+            let nft_error: String = build_warnings.join("; ").chars().take(512).collect();
+            tx.execute(
+                "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+                params![nft_error, node_id],
+            )?;
             let mut active_ids = HashSet::new();
             for rule in &plan.rules {
                 active_ids.insert(rule.forward_id);
@@ -266,6 +464,7 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
                 params![err_msg, now, node_id],
             )?;
             tx.commit()?;
+            schedule_nft_resync(state, node_id);
             Err(anyhow!("{err_msg}"))
         }
         Err(err) => {
@@ -276,6 +475,7 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             ) {
                 warn!(node_id, %db_err, "failed to record nft sync error state");
             }
+            schedule_nft_resync(state, node_id);
             Err(err)
         }
     }
@@ -356,6 +556,12 @@ pub async fn clear_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
     // with an in-flight apply or block (see set_forward_port_blocked).
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
+    // Bill the tail before clearing, same as forward deletion. The
+    // agent also settles offsets on clear and keeps reporting final
+    // totals, so counter baselines must be kept: deleting them would
+    // make the next settled-total sample a "first sample" and
+    // re-bill up to the first-sample cap.
+    collect_node_nft_counters(state, node_id).await;
     let resp = state
         .ws
         .send_command(
@@ -372,7 +578,6 @@ pub async fn clear_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
         let cleared = (|| -> rusqlite::Result<()> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM nft_rule_binding WHERE node_id = ?1", params![node_id])?;
-            tx.execute("DELETE FROM nft_counter_state WHERE node_id = ?1", params![node_id])?;
             tx.commit()
         })();
         if let Err(err) = cleared {
@@ -407,8 +612,28 @@ pub fn ingest_nft_counters(state: &AppState, node_id: i64, resp: &NftForwardColl
         );
         return;
     }
-    if let Err(e) = conn.execute("UPDATE node SET nft_error = '' WHERE id = ?1", params![node_id]) {
-        warn!(node_id, %e, "failed to clear nft error state");
+    // resp.error carries agent-side partial failures (dropped rules,
+    // prev-IP fallback, non-local bind/egress, counter capture
+    // failure) even when samples are available; surface it instead
+    // of clearing nft_error over the top of it.
+    let build_warning = build_warnings_by_node()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&node_id).cloned())
+        .unwrap_or_default();
+    let agent_error: String = [build_warning, resp.error.clone()]
+        .into_iter()
+        .filter(|e| !e.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+        .chars()
+        .take(512)
+        .collect();
+    if let Err(e) = conn.execute(
+        "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+        params![agent_error, node_id],
+    ) {
+        warn!(node_id, %e, "failed to record nft error state");
     }
     if resp.samples.is_empty() {
         return;
@@ -692,7 +917,8 @@ pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
         "SELECT f.id, fp.node_id, fp.port, f.status, f.updated_time,
                 COALESCE(ut.status, 1), COALESCE(ut.flow, 0), COALESCE(ut.flow_mib, 0),
                 COALESCE(ut.in_flow, 0), COALESCE(ut.out_flow, 0), COALESCE(ut.exp_time, 0),
-                COALESCE(b.status, ''), COALESCE(b.updated_time, 0), COALESCE(b.in_port, 0)
+                COALESCE(b.status, ''), COALESCE(b.updated_time, 0), COALESCE(b.in_port, 0),
+                (ut.id IS NOT NULL)
          FROM forward f
          JOIN forward_port fp ON fp.forward_id = f.id
          LEFT JOIN user_tunnel ut ON ut.user_id = f.user_id AND ut.tunnel_id = f.tunnel_id
@@ -715,13 +941,17 @@ pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
                 r.get::<_, String>(11)?,
                 r.get::<_, i64>(12)?,
                 r.get::<_, i64>(13)?,
+                r.get::<_, i32>(14)?,
             ))
         }) {
-            for (fid, nid, port, f_status, f_updated, ut_status, ut_flow, ut_mib, ut_in, ut_out, ut_exp, b_status, b_updated, b_port)
+            for (fid, nid, port, f_status, f_updated, ut_status, ut_flow, ut_mib, ut_in, ut_out, ut_exp, b_status, b_updated, b_port, ut_exists)
                 in rows.flatten()
             {
                 let ut_limit = crate::routes::helpers::compute_flow_limit_bytes(ut_flow, ut_mib);
-                let tunnel_blocked = ut_status != 1
+                // A missing user_tunnel row is a revoked grant, not
+                // "no restriction": existing forwards must stop.
+                let tunnel_blocked = ut_exists == 0
+                    || ut_status != 1
                     || (ut_exp > 0 && ut_exp <= now)
                     || (ut_limit > 0 && ut_in.saturating_add(ut_out) >= ut_limit);
                 if !(global_blocked || tunnel_blocked) || port <= 0 || port > 65535 {
@@ -857,16 +1087,18 @@ mod tests {
     }
 
     #[test]
-    fn delta_over_cap_discarded() {
-        // 9e18-style fabricated sample: discarded, not wrapped negative.
+    fn delta_over_cap_clamped() {
+        // 9e18-style fabricated sample: clamped to the window cap
+        // (10s at 10 Gbit/s + 10% jitter + 1 MiB burst), not wrapped
+        // negative and not free.
         assert_eq!(
             capped_counter_delta(i64::MAX, Some((0, "g1", 0)), "g1", 10_000, "t"),
-            0
+            11 * MAX_COUNTER_BYTES_PER_SEC + (1 << 20)
         );
-        // First sample above 1 TiB discarded.
+        // First sample above 1 TiB clamps to 1 TiB.
         assert_eq!(
             capped_counter_delta(MAX_FIRST_SAMPLE_DELTA + 1, None, "g1", 0, "t"),
-            0
+            MAX_FIRST_SAMPLE_DELTA
         );
         assert_eq!(
             capped_counter_delta(MAX_FIRST_SAMPLE_DELTA, None, "g1", 0, "t"),
@@ -880,9 +1112,9 @@ mod tests {
     fn delta_epoch_flip_bounded_by_window() {
         // Monotonic totals bill only the difference across generations
         // (agent settles offsets), so epoch flipping cannot re-bill the
-        // whole history; a rollback is bounded by the elapsed window:
-        // 10s at 10 Gbit/s = 12.5 GB.
-        let cap = 10 * MAX_COUNTER_BYTES_PER_SEC;
+        // whole history; a rollback is bounded by the elapsed window
+        // (10s at 10 Gbit/s + jitter allowance).
+        let cap = 11 * MAX_COUNTER_BYTES_PER_SEC + (1 << 20);
         assert_eq!(
             capped_counter_delta(cap + 1, Some((cap, "epoch-a", 0)), "epoch-b", 10_000, "t"),
             1
@@ -891,9 +1123,10 @@ mod tests {
             capped_counter_delta(cap, Some((cap + 1, "epoch-a", 0)), "epoch-b", 10_000, "t"),
             cap
         );
+        // Rollback value above the window cap clamps to the cap.
         assert_eq!(
             capped_counter_delta(cap + 1, Some((cap + 2, "epoch-a", 0)), "epoch-b", 10_000, "t"),
-            0
+            cap
         );
     }
 
@@ -915,4 +1148,40 @@ mod tests {
         assert!(sql.contains("CASE WHEN in_flow >"));
         assert!(sql.contains("ELSE in_flow + ?1 END"));
     }
+    #[test]
+    fn delta_cap_not_amplified_by_high_frequency_reports() {
+        // Reporting every 100ms must not bill 10x the physical rate:
+        // each 100ms window caps at ~100ms of 10 Gbit/s (+10% + burst),
+        // so 10 reports over 1s stay near 1s of cap, not 10s.
+        let mut prev_bytes = 0i64;
+        let mut total = 0i64;
+        for i in 1..=10i64 {
+            let cur = i * MAX_COUNTER_BYTES_PER_SEC; // fabricated 1.25 GB per 100ms
+            total += capped_counter_delta(
+                cur,
+                Some((prev_bytes, "g1", (i - 1) * 100)),
+                "g1",
+                i * 100,
+                "t",
+            );
+            prev_bytes = cur;
+        }
+        // ~1.1s of cap + 10 MiB burst, far below the fabricated 12.5 GB.
+        assert!(
+            total <= MAX_COUNTER_BYTES_PER_SEC * 11 / 10 + 10 * (1 << 20),
+            "total {total} exceeds high-frequency cap"
+        );
+        // Same-millisecond duplicate reports bill at most the burst.
+        assert_eq!(
+            capped_counter_delta(
+                MAX_COUNTER_BYTES_PER_SEC,
+                Some((0, "g1", 5_000)),
+                "g1",
+                5_000,
+                "t"
+            ),
+            1 << 20
+        );
+    }
+
 }

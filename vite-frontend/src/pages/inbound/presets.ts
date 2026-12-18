@@ -105,7 +105,6 @@ export interface InboundForm {
   snellMode: string;
   masquerade: string;
   obfsPassword: string;
-  backendPort: number;
   portHopping: string;
   username: string;
   /** VLESS Encryption (Xray); decryption keeps the stored server key. */
@@ -378,7 +377,6 @@ export function emptyForm(
     snellMode: "",
     masquerade: "",
     obfsPassword: "",
-    backendPort: 0,
     portHopping: "",
     username: "",
     vlessEnc: false,
@@ -488,14 +486,18 @@ export function formFromItem(item: InboundApiItem): InboundForm {
     flowVision: Boolean(item.settings.flow),
     password: item.settings.password ?? "",
     method: item.settings.method ?? "",
-    ssSubscriptionUsers: Boolean(item.settings.ssSubscriptionUsers),
+    // Absent flag = pre-switch inbound: SS-2022 multi-user was on,
+    // legacy methods shared. Mirror the backend default so editing
+    // does not silently flip the behaviour.
+    ssSubscriptionUsers:
+      item.settings.ssSubscriptionUsers ??
+      (item.settings.method ?? "").startsWith("2022-"),
     snellVersion: item.settings.snellVersion
       ? String(item.settings.snellVersion)
       : "",
     snellMode: item.settings.snellMode ?? "",
     masquerade: item.settings.masquerade ?? "",
     obfsPassword: item.settings.obfsPassword ?? "",
-    backendPort: item.settings.backendPort ?? 0,
     portHopping: item.settings.portHopping ?? "",
     username: item.settings.username ?? "",
     vlessEnc: Boolean(item.settings.decryption),
@@ -654,7 +656,11 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
         visionAllowed(form) && form.flowVision ? "xtls-rprx-vision" : undefined,
       password: usesPassword ? form.password.trim() : undefined,
       method: form.protocol === "shadowsocks" ? form.method : undefined,
-      ssSubscriptionUsers: ssSubscriptionUsers || undefined,
+      // Explicit false matters: it turns per-subscription users off
+      // (shared password). Absent would mean the legacy default.
+      ssSubscriptionUsers: ssSubscriptionUsersAllowed(form)
+        ? ssSubscriptionUsers
+        : undefined,
       snellVersion:
         form.protocol === "snell" && form.snellVersion
           ? Number(form.snellVersion)
@@ -669,7 +675,6 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
         form.protocol === "hysteria2"
           ? form.obfsPassword.trim() || undefined
           : undefined,
-      backendPort: form.backendPort || undefined,
       portHopping:
         form.protocol === "hysteria2"
           ? form.portHopping.trim() || undefined
@@ -743,7 +748,10 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
       ...(form.securityType === "tls" && form.certMode === "acme"
         ? {
             acmeEmail: form.acmeEmail.trim() || undefined,
-            acmeDns: form.acmeDns || undefined,
+            // Explicit "" = HTTP validation (clears stored DNS
+            // credentials); omitting the field would mean "keep
+            // the stored provider" to the backend.
+            acmeDns: form.acmeDns,
             // Empty keeps the stored credentials when editing.
             acmeDnsKey: form.acmeDnsKey.trim() || undefined,
             acmeDnsSecret: form.acmeDnsSecret.trim() || undefined,

@@ -78,7 +78,7 @@ export function QrImage({ text, size = 220 }: { text: string; size?: number }) {
 function ShareEntryCard({ entry }: { entry: InboundShareEntry }) {
   const [showQr, setShowQr] = useState(false);
   // Snell has no common link format; its Surge line is all there is.
-  const surgeOnly = !entry.uri;
+  const surgeOnly = !entry.uri && !entry.conf;
   // WireGuard apps import a config file or scan it as a QR code.
   const [asConf, setAsConf] = useState(Boolean(entry.conf));
   const text = (asConf && entry.conf) || entry.uri || entry.surge;
@@ -99,6 +99,11 @@ function ShareEntryCard({ entry }: { entry: InboundShareEntry }) {
         <p className="text-xs text-default-500 font-mono mt-1 break-all">
           {entry.host}:{entry.port}
         </p>
+        {entry.shareAddressFallback && (
+          <p className="text-xs text-warning mt-1">
+            所选分享地址（{entry.shareAddressMode}）未配置，已回退到自动地址
+          </p>
+        )}
       </div>
 
       {entry.conf && (

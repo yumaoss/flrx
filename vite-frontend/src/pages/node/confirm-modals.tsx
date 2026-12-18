@@ -233,3 +233,139 @@ export function BatchDeleteNodesModal({
     </Modal>
   );
 }
+
+export interface RotateSecretModalProps {
+  node: Node | null;
+  open: boolean;
+  setOpen: Dispatch<SetStateAction<boolean>>;
+  /** Performs the rotation; resolves to the new secret or null on failure. */
+  onRotate: (node: Node) => Promise<string | null>;
+  /** Opens the install-command dialog (which embeds the new secret). */
+  onOpenInstall: (node: Node) => void;
+  onCopySecret: (secret: string) => void;
+}
+
+/**
+ * Confirm rotating a node's agent secret. Rotation evicts the live
+ * agent session immediately; the server stays offline until its agent
+ * config carries the new secret (reinstall command does that).
+ */
+export function RotateSecretModal({
+  node,
+  open,
+  setOpen,
+  onRotate,
+  onOpenInstall,
+  onCopySecret,
+}: RotateSecretModalProps) {
+  const [loading, setLoading] = useState(false);
+  const [newSecret, setNewSecret] = useState("");
+
+  useEffect(() => {
+    if (open) {
+      setNewSecret("");
+      setLoading(false);
+    }
+  }, [open, node?.id]);
+
+  const confirm = async () => {
+    if (!node || loading) return;
+    setLoading(true);
+    try {
+      const secret = await onRotate(node);
+
+      if (secret) setNewSecret(secret);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <Modal
+      classNames={{
+        base: "!w-[calc(100%-32px)] !mx-auto sm:!w-full overflow-hidden",
+      }}
+      isOpen={open}
+      placement="center"
+      scrollBehavior="inside"
+      size="2xl"
+      onOpenChange={setOpen}
+    >
+      <ModalContent>
+        {(onClose) => (
+          <>
+            <ModalHeader className="flex flex-col gap-1">
+              <h2 className="text-xl font-bold">轮换密钥</h2>
+            </ModalHeader>
+            <ModalBody>
+              {newSecret ? (
+                <div className="space-y-3">
+                  <p>
+                    服务器 <strong>&quot;{node?.name}&quot;</strong>{" "}
+                    的密钥已轮换，旧密钥立即失效，当前 agent 连接已被断开。
+                  </p>
+                  <div className="break-all rounded-lg bg-default-50 px-3 py-2 font-mono text-xs dark:bg-default-100/40">
+                    {newSecret}
+                  </div>
+                  <p className="text-small text-default-500">
+                    请把新密钥写入 agent 配置，或直接在服务器上重新执行安装命令；
+                    在此之前该服务器将保持离线。
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <p>
+                    确定要轮换服务器{" "}
+                    <strong>&quot;{node?.name}&quot;</strong> 的密钥吗？
+                  </p>
+                  <p className="text-small text-default-500">
+                    轮换后旧密钥立即失效，当前 agent
+                    连接会被断开。服务器需用新密钥（重新执行安装命令或改
+                    agent 配置）才能重新连上面板。密钥疑似泄漏时应立即轮换。
+                  </p>
+                </div>
+              )}
+            </ModalBody>
+            <ModalFooter>
+              {newSecret ? (
+                <>
+                  <Button variant="light" onPress={onClose}>
+                    关闭
+                  </Button>
+                  <Button
+                    variant="flat"
+                    onPress={() => onCopySecret(newSecret)}
+                  >
+                    复制新密钥
+                  </Button>
+                  <Button
+                    color="primary"
+                    onPress={() => {
+                      if (node) onOpenInstall(node);
+                      onClose();
+                    }}
+                  >
+                    获取新安装命令
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button variant="light" onPress={onClose}>
+                    取消
+                  </Button>
+                  <Button
+                    color="warning"
+                    isLoading={loading}
+                    onPress={() => void confirm()}
+                  >
+                    {loading ? "轮换中..." : "确认轮换"}
+                  </Button>
+                </>
+              )}
+            </ModalFooter>
+          </>
+        )}
+      </ModalContent>
+    </Modal>
+  );
+}

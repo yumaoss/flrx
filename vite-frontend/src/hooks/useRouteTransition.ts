@@ -2,8 +2,8 @@ import { useEffect, useRef } from "react";
 import { useLocation } from "react-router-dom";
 
 /*
- * The phone's page transitions: a page one level down (网站配置, 面板共享
- * under 更多) slides in from the right, going back slides the previous page
+ * The phone's page transitions: a page one level down (网站配置 under
+ * 更多) slides in from the right, going back slides the previous page
  * in from the left, and switching between the tab bar's pages fades.
  *
  * A browser back (iOS swipe back, the back button) gets no animation: the
@@ -15,7 +15,6 @@ import { useLocation } from "react-router-dom";
 /** Pages below a tab-bar page; every other page is a top-level one. */
 const DEPTH: Record<string, number> = {
   "/config": 2,
-  "/panel-sharing": 2,
   "/user": 2,
 };
 

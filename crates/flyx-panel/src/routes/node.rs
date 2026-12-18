@@ -1,11 +1,13 @@
-use crate::db::{get_config_value, record_audit};
+use crate::db::record_audit;
 use crate::middleware::AuthUser;
 use crate::nft_sync::{clear_node_nftables, sync_node_nft_forwards, test_node_nftables};
 use crate::routes::helpers::{
-    billing_cycle_start_sec, bool_field, err_code, err_msg, extract_client_ip, f64_field,
+    billing_cycle_start_sec, bool_field, effective_traffic_adjust, err_code, err_msg,
+    extract_client_ip, f64_field,
     i64_field, i64_vec_field, ok, ok_empty, opt_str_field, random_token_hex, str_field,
     traffic_range_since_sec, ApiResult,
 };
+use crate::routes::monitor::configured_latency_targets;
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Extension, Query, State},
@@ -20,13 +22,70 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::time::Duration;
 
+
+/// Rebuild the {ok, checkedAt, points} latency snapshot from the
+/// latest persisted sample per configured test point.
+fn latency_snapshot_from_history(state: &AppState, node_id: i64) -> Option<Value> {
+    let targets = configured_latency_targets(state, node_id)?;
+    if targets.is_empty() {
+        return None;
+    }
+    let conn = state.db.get().ok()?;
+    let mut points = Vec::new();
+    let mut checked_at = 0i64;
+    for t in &targets {
+        let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let pinned = t.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+        let row: Option<(f64, f64, bool, i64)> = conn
+            .query_row(
+                "SELECT latency_ms, loss_pct, ok, checked_at
+                 FROM node_latency_history
+                 WHERE node_id = ?1 AND point_name = ?2
+                 ORDER BY checked_at DESC LIMIT 1",
+                params![node_id, name],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, i32>(2)? != 0,
+                        r.get(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((lat, loss, ok_flag, ts)) = row {
+            checked_at = checked_at.max(ts);
+            points.push(json!({
+                "name": name,
+                "ok": ok_flag,
+                "latencyMs": lat,
+                "lossPct": loss,
+                "pinned": pinned,
+            }));
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "ok": points.iter().any(|p| p["ok"].as_bool().unwrap_or(false)),
+        "checkedAt": checked_at,
+        "points": points,
+    }))
+}
+
 pub async fn node_list(State(state): State<AppState>) -> ApiResult {
     let mut items: Vec<Value> = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down
+            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, COALESCE(traffic_adjust_period, 0), COALESCE(download_via_panel, 0)
              FROM node ORDER BY inx ASC, id ASC",
         ) {
             Ok(s) => s,
@@ -82,6 +141,8 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "trafficResetDay": r.get::<_, i64>(35)?,
                 "trafficAdjustUp": r.get::<_, i64>(36)?,
                 "trafficAdjustDown": r.get::<_, i64>(37)?,
+                "trafficAdjustPeriod": r.get::<_, i64>(38)?,
+                "downloadViaPanel": r.get::<_, i64>(39)? != 0,
                 "http": 0,
                 "tls": 0,
                 "socks": 0,
@@ -97,14 +158,40 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
     for item in &mut items {
         let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
         let online = online_ids.contains(&id);
+        // Cache miss (e.g. panel restart): rebuild the snapshot from
+        // persisted node_latency_history instead of showing nothing
+        // until the next probe round.
+        let latency = latency_cache
+            .get(&id)
+            .cloned()
+            .or_else(|| latency_snapshot_from_history(&state, id));
         if let Some(obj) = item.as_object_mut() {
             obj.insert("status".into(), json!(if online { 1 } else { 0 }));
-            if let Some(lat) = latency_cache.get(&id) {
-                obj.insert("latency".into(), lat.clone());
+            if let Some(lat) = latency {
+                obj.insert("latency".into(), lat);
             }
         }
     }
     ok(json!(items))
+}
+
+/// Validate node egress/listen fields at save time so a typo fails
+/// here with a clear message instead of at agent apply time.
+fn validate_node_forward_fields(
+    interface_name: &str,
+    tcp_listen: &str,
+    udp_listen: &str,
+) -> Result<(), String> {
+    if !flyx_common::nft::valid_egress_selector(interface_name) {
+        return Err(format!(
+            "出口网卡名/IP 不合法: {interface_name}（应为网卡名如 eth0，或出口 IP）"
+        ));
+    }
+    flyx_common::nft::parse_listen_addr(tcp_listen)
+        .map_err(|_| format!("TCP 监听地址不合法: {tcp_listen}（应为 IP 或 [::] / 0.0.0.0 通配）"))?;
+    flyx_common::nft::parse_listen_addr(udp_listen)
+        .map_err(|_| format!("UDP 监听地址不合法: {udp_listen}（应为 IP 或 [::] / 0.0.0.0 通配）"))?;
+    Ok(())
 }
 
 pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -140,6 +227,13 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
         let s = str_field(&req, &["udpListenAddr"]);
         if s.is_empty() { "[::]".to_string() } else { s }
     };
+    if let Err(e) = validate_node_forward_fields(
+        &str_field(&req, &["interfaceName"]),
+        &tcp_listen,
+        &udp_listen,
+    ) {
+        return err_msg(e);
+    }
     let notify_events = req
         .get("notifyEvents")
         .filter(|v| !v.is_null())
@@ -150,8 +244,8 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
 
     let key_id = flyx_common::crypto::ws_auth_key_id(&secret);
     if let Err(e) = conn.execute(
-        "INSERT INTO node (name, remark, expiry_time, renewal_cycle, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, created_time, updated_time, status, tcp_listen_addr, udp_listen_addr, inx, forward_mode, notify_events, region, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 0, ?14, ?15, ?16, 'agent', ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+        "INSERT INTO node (name, remark, expiry_time, renewal_cycle, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, created_time, updated_time, status, tcp_listen_addr, udp_listen_addr, inx, forward_mode, notify_events, region, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, download_via_panel)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 0, ?14, ?15, ?16, 'agent', ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         params![
             name,
             opt_str_field(&req, &["remark"]).filter(|s| !s.is_empty()),
@@ -182,6 +276,7 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
             i64_field(&req, &["trafficQuotaGb"], 0),
             str_field(&req, &["trafficCalc"]),
             i64_field(&req, &["trafficResetDay"], 0),
+            if bool_field(&req, &["downloadViaPanel", "download_via_panel"], false) { 1 } else { 0 },
         ],
     ) {
         return err_code(-2, format!("创建服务器失败: {e}"));
@@ -212,18 +307,59 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             Ok(t) => t,
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        let old_ips: Option<(String, String)> = tx
+        let old_row: Option<(String, String, String, String, String, String, i64)> = tx
             .query_row(
-                "SELECT server_ip, COALESCE(server_ip_v4, '') FROM node WHERE id = ?1",
+                "SELECT server_ip, COALESCE(server_ip_v4, ''), COALESCE(server_ip_v6, ''),
+                        COALESCE(interface_name, ''), COALESCE(tcp_listen_addr, ''),
+                        COALESCE(udp_listen_addr, ''), COALESCE(traffic_reset_day, 0)
+                 FROM node WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )
             .optional()
             .ok()
             .flatten();
-        let Some((old_server_ip, old_v4)) = old_ips else {
+        let Some((
+            old_server_ip,
+            old_v4,
+            old_v6,
+            old_interface,
+            old_tcp_listen,
+            old_udp_listen,
+            old_reset_day,
+        )) = old_row
+        else {
             return err_msg("服务器不存在");
         };
+        // Validate egress/listen before any write; effective values
+        // mirror the update semantics below (empty listen = keep).
+        let new_interface = opt_str_field(&req, &["interfaceName"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let new_tcp_listen = opt_str_field(&req, &["tcpListenAddr"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| old_tcp_listen.clone());
+        let new_udp_listen = opt_str_field(&req, &["udpListenAddr"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| old_udp_listen.clone());
+        if let Err(e) =
+            validate_node_forward_fields(&new_interface, &new_tcp_listen, &new_udp_listen)
+        {
+            return err_msg(e);
+        }
+        let forward_fields_changed = new_interface != old_interface
+            || new_tcp_listen != old_tcp_listen
+            || new_udp_listen != old_udp_listen;
         let now = Utc::now().timestamp_millis();
         let port = {
             let p = str_field(&req, &["port"]);
@@ -233,6 +369,9 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         let expiry_opt = (expiry_time > 0).then_some(expiry_time);
         let new_v4_opt = opt_str_field(&req, &["serverIpV4"]).filter(|s| !s.is_empty());
         let new_v4_cmp = new_v4_opt.clone().unwrap_or_default();
+        let new_v6_cmp = opt_str_field(&req, &["serverIpV6"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
 
         let _ = tx.execute(
             "UPDATE node SET name = ?1, remark = ?2, expiry_time = ?3, renewal_cycle = ?4, server_ip = ?5, server_ip_v4 = ?6, server_ip_v6 = ?7, extra_ips = ?8, port = ?9, interface_name = ?10, updated_time = ?11, forward_mode = 'agent'
@@ -265,6 +404,17 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         if req.get("statusVisible").is_some() {
             let vis = if bool_field(&req, &["statusVisible"], true) { 1 } else { 0 };
             let _ = tx.execute("UPDATE node SET status_visible = ?1 WHERE id = ?2", params![vis, id]);
+        }
+        if req.get("downloadViaPanel").is_some() || req.get("download_via_panel").is_some() {
+            let via = if bool_field(&req, &["downloadViaPanel", "download_via_panel"], false) {
+                1
+            } else {
+                0
+            };
+            let _ = tx.execute(
+                "UPDATE node SET download_via_panel = ?1 WHERE id = ?2",
+                params![via, id],
+            );
         }
         if req.get("trafficQuotaGb").is_some() {
             let _ = tx.execute(
@@ -308,7 +458,20 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         if let Some(corr) = req.get("trafficCorrection").and_then(|v| v.as_object()) {
             let up_gb = corr.get("upGb").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let down_gb = corr.get("downGb").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let period = corr.get("period").and_then(|v| v.as_i64()).unwrap_or(0);
+            // Stamp the billing cycle this correction belongs to so
+            // it expires at rollover instead of applying forever. An
+            // explicit API period is respected.
+            let explicit_period = corr.get("period").and_then(|v| v.as_i64()).unwrap_or(0);
+            let period = if explicit_period > 0 {
+                explicit_period
+            } else {
+                let reset_day = if req.get("trafficResetDay").is_some() {
+                    i64_field(&req, &["trafficResetDay"], old_reset_day)
+                } else {
+                    old_reset_day
+                };
+                billing_cycle_start_sec(reset_day)
+            };
             let up_bytes = (up_gb * 1024.0 * 1024.0 * 1024.0).round() as i64;
             let down_bytes = (down_gb * 1024.0 * 1024.0 * 1024.0).round() as i64;
             let _ = tx.execute(
@@ -318,7 +481,11 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         }
 
         let mut affected = std::collections::HashSet::new();
-        if old_server_ip != server_ip || old_v4 != new_v4_cmp {
+        if forward_fields_changed {
+            // Egress/listen changes only take effect via a fresh plan.
+            affected.insert(id);
+        }
+        if old_server_ip != server_ip || old_v4 != new_v4_cmp || old_v6 != new_v6_cmp {
             let mh_fwds: Vec<(i64, i64, String)> = tx
                 .prepare(
                     "SELECT DISTINCT f.id, f.tunnel_id, COALESCE(fp0.in_ip, '')
@@ -548,20 +715,36 @@ pub async fn node_install(
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let secret: Option<String> = conn
-        .query_row("SELECT secret FROM node WHERE id = ?1", params![id], |r| r.get(0))
+    let node_row: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT secret, COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+        )
         .optional()
         .ok()
         .flatten();
-    let Some(secret) = secret else {
+    let Some((secret, download_via_panel)) = node_row else {
         return err_msg("服务器不存在");
     };
     if !is_valid_node_secret(&secret) {
         return err_msg("节点密钥格式非法，拒绝生成安装脚本");
     }
 
-    let Some(base_url) = resolve_panel_public_url(&conn) else {
-        return err_msg("请先在系统配置中设置面板公网地址 (ip)");
+    // Panel-channel nodes dial the panel directly (panel_direct_url,
+    // plain http allowed: their network blocks 80/443 egress to the
+    // public https address); other nodes keep the public-url flow.
+    let base_url = if download_via_panel {
+        crate::agent_cache::panel_download_base(&conn)
+    } else {
+        resolve_panel_public_url(&conn)
+    };
+    let Some(base_url) = base_url else {
+        return err_msg(if download_via_panel {
+            "请先在系统配置中设置面板直连地址 (panel_direct_url，如 http://面板IP:6365) 或面板公网地址 (ip)"
+        } else {
+            "请先在系统配置中设置面板公网地址 (ip)"
+        });
     };
     let panel_host = base_url
         .strip_prefix("https://")
@@ -571,9 +754,17 @@ pub async fn node_install(
     if panel_host.is_empty() || !is_valid_panel_host(panel_host) {
         return err_msg("面板公网地址格式非法，请检查系统配置中的面板地址");
     }
-    if base_url.starts_with("http://") && !is_loopback_panel_host(panel_host) {
+    if base_url.starts_with("http://")
+        && !is_loopback_panel_host(panel_host)
+        && !download_via_panel
+    {
         return err_msg("非本机面板地址必须使用 HTTPS，请将面板公网地址改为 https:// 后重试");
     }
+    let warning = if download_via_panel && base_url.starts_with("http://") {
+        "警告: 该节点经面板通道以明文 HTTP 直连面板安装/升级，安装令牌与节点密钥可能被窃听；发布包完整性由 checksums.txt 校验。能走 HTTPS 时请改用 https 地址。"
+    } else {
+        ""
+    };
     drop(conn);
     let token = state.issue_install_token(id).await;
     info!(node_id = id, "agent install token issued");
@@ -593,6 +784,7 @@ pub async fn node_install(
 
     ok(json!({
         "script": script,
+        "warning": warning,
         "docker": "",
         "dockerPrivileged": "",
         "dockerCompose": "",
@@ -801,21 +993,32 @@ pub async fn agent_install_script(
         );
     }
 
-    let (base_url_opt, secret_opt) = {
+    let (base_url_opt, secret_opt, download_via_panel) = {
         let Ok(conn) = state.db.get() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
         };
-        let secret = conn
+        let row = conn
             .query_row(
-                "SELECT secret FROM node WHERE id = ?1",
+                "SELECT secret, COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
                 params![node_id],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
             )
             .optional()
             .ok()
             .flatten();
-        let url = resolve_panel_public_url(&conn);
-        (url, secret)
+        let (secret, via_panel) = match row {
+            Some((secret, via)) => (Some(secret), via),
+            None => (None, false),
+        };
+        // Panel-channel nodes prefer the direct panel address
+        // (panel_direct_url, http allowed); others keep the public
+        // https address flow unchanged.
+        let url = if via_panel {
+            crate::agent_cache::panel_download_base(&conn)
+        } else {
+            resolve_panel_public_url(&conn)
+        };
+        (url, secret, via_panel)
     };
     let Some(secret) = secret_opt else {
         return (StatusCode::FORBIDDEN, "node not found").into_response();
@@ -824,7 +1027,15 @@ pub async fn agent_install_script(
         return (StatusCode::FORBIDDEN, "invalid node secret").into_response();
     }
     let Some(base_url) = base_url_opt else {
-        return (StatusCode::BAD_REQUEST, "panel public url not configured").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            if download_via_panel {
+                "panel_direct_url / panel public url not configured"
+            } else {
+                "panel public url not configured"
+            },
+        )
+            .into_response();
     };
 
     let (scheme, rest) = if let Some(r) = base_url.strip_prefix("https://") {
@@ -838,7 +1049,7 @@ pub async fn agent_install_script(
     if !is_valid_panel_host(panel_host) {
         return (StatusCode::BAD_REQUEST, "invalid panel host").into_response();
     }
-    if scheme == "ws" && !is_loopback_panel_host(panel_host) {
+    if scheme == "ws" && !is_loopback_panel_host(panel_host) && !download_via_panel {
         return (
             StatusCode::BAD_REQUEST,
             "panel public url must use HTTPS for non-loopback hosts",
@@ -850,9 +1061,97 @@ pub async fn agent_install_script(
         if scheme == "wss" { "https" } else { "http" }
     );
 
-    let sha_amd64 = resolve_agent_binary_sha256(&state, "amd64").await;
-    let sha_arm64 = resolve_agent_binary_sha256(&state, "arm64").await;
-    let sha_armv7 = resolve_agent_binary_sha256(&state, "armv7").await;
+    // The binary-acquisition block differs by channel; everything
+    // else in the script (config.json scheme follows the base URL:
+    // http -> ws + allow_insecure_ws, https -> wss) is shared.
+    let download_block = if download_via_panel {
+        // Cache the official package for the panel's own version
+        // first; a failure here is explicit instead of handing out a
+        // script that cannot download anything.
+        let panel_version = env!("CARGO_PKG_VERSION");
+        let cached = match crate::agent_cache::ensure_cached(&state, panel_version).await {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("panel failed to cache agent release v{panel_version}: {e}"),
+                )
+                    .into_response();
+            }
+        };
+        let dl_token = crate::agent_cache::issue_download_token(
+            &state.jwt_secret,
+            node_id,
+            &cached.version,
+            crate::agent_cache::INSTALL_TOKEN_TTL_SECS,
+            Utc::now().timestamp(),
+        );
+        let http_warning = if scheme == "ws" {
+            "echo \"警告: 通过明文 HTTP 从面板下载 agent 发布包，完整性由 checksums.txt 与脚本内嵌 SHA-256 校验，但下载令牌与节点密钥可能被窃听\" >&2\n"
+        } else {
+            ""
+        };
+        format!(
+            r#"ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) ;;
+  *) echo "面板通道安装目前仅支持 amd64 架构 (当前 $ARCH)，终止安装" >&2; exit 1 ;;
+esac
+
+umask 077
+mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
+{http_warning}TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/checksums.txt?token={dl_token}' -o "$TMP_DIR/checksums.txt"
+curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/flrx-linux-amd64.tar.gz?token={dl_token}' -o "$TMP_DIR/flrx-linux-amd64.tar.gz"
+EXPECTED_SHA="$(awk '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == "flrx-linux-amd64.tar.gz") {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
+if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != '{expected_sha}' ]; then
+  echo "checksums.txt 中发布包 SHA-256 缺失或与面板记录不一致，终止安装" >&2
+  exit 1
+fi
+if ! echo "$EXPECTED_SHA  $TMP_DIR/flrx-linux-amd64.tar.gz" | sha256sum -c -; then
+  echo "发布包 SHA-256 校验失败，终止安装" >&2
+  exit 1
+fi
+mkdir -p "$TMP_DIR/extract"
+tar -xzf "$TMP_DIR/flrx-linux-amd64.tar.gz" -C "$TMP_DIR/extract" 'flrx-v{version}/target/release/flyx-agent'
+cp "$TMP_DIR/extract/flrx-v{version}/target/release/flyx-agent" "$BIN_PATH.tmp"
+chmod +x "$BIN_PATH.tmp"
+mv "$BIN_PATH.tmp" "$BIN_PATH"
+"#,
+            version = cached.version,
+            expected_sha = cached.sha256,
+        )
+    } else {
+        let sha_amd64 = resolve_agent_binary_sha256(&state, "amd64").await;
+        let sha_arm64 = resolve_agent_binary_sha256(&state, "arm64").await;
+        let sha_armv7 = resolve_agent_binary_sha256(&state, "armv7").await;
+        format!(
+            r#"ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) EXPECTED_SHA='{sha_amd64}' ;;
+  aarch64|arm64) EXPECTED_SHA='{sha_arm64}' ;;
+  armv7l|armv7|arm) EXPECTED_SHA='{sha_armv7}' ;;
+  *) EXPECTED_SHA='' ;;
+esac
+if [ -z "$EXPECTED_SHA" ]; then
+  echo "面板端未配置对应架构 ($ARCH) 的 flyx-agent 校验指纹，终止安装" >&2
+  exit 1
+fi
+
+umask 077
+mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
+curl -fsSL -H "X-Node-Secret: $NODE_SECRET" '{clean_base}/api/v1/open_api/agent/binary?arch='"$ARCH" -o "$BIN_PATH.tmp"
+if ! echo "$EXPECTED_SHA  $BIN_PATH.tmp" | sha256sum -c -; then
+  rm -f "$BIN_PATH.tmp"
+  echo "flyx-agent 二进制 SHA-256 校验失败，终止安装" >&2
+  exit 1
+fi
+chmod +x "$BIN_PATH.tmp"
+mv "$BIN_PATH.tmp" "$BIN_PATH"
+"#
+        )
+    };
     let insecure_ws_warning = if scheme == "ws" {
         "echo \"警告: 当前面板使用明文 http/ws 连接，存在密钥泄露风险；生产环境请配置 HTTPS 反向代理！\" >&2\n"
     } else {
@@ -903,29 +1202,7 @@ fi
   fi
 fi
 
-ARCH="$(uname -m)"
-case "$ARCH" in
-  x86_64|amd64) EXPECTED_SHA='{sha_amd64}' ;;
-  aarch64|arm64) EXPECTED_SHA='{sha_arm64}' ;;
-  armv7l|armv7|arm) EXPECTED_SHA='{sha_armv7}' ;;
-  *) EXPECTED_SHA='' ;;
-esac
-if [ -z "$EXPECTED_SHA" ]; then
-  echo "面板端未配置对应架构 ($ARCH) 的 flyx-agent 校验指纹，终止安装" >&2
-  exit 1
-fi
-
-umask 077
-mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
-curl -fsSL -H "X-Node-Secret: $NODE_SECRET" '{clean_base}/api/v1/open_api/agent/binary?arch='"$ARCH" -o "$BIN_PATH.tmp"
-if ! echo "$EXPECTED_SHA  $BIN_PATH.tmp" | sha256sum -c -; then
-  rm -f "$BIN_PATH.tmp"
-  echo "flyx-agent 二进制 SHA-256 校验失败，终止安装" >&2
-  exit 1
-fi
-chmod +x "$BIN_PATH.tmp"
-mv "$BIN_PATH.tmp" "$BIN_PATH"
-
+{download_block}
 (
   umask 077
   cat > "$CFG_DIR/config.json.tmp" <<EOF
@@ -1073,15 +1350,7 @@ pub async fn agent_binary_download(
 }
 
 fn resolve_panel_public_url(conn: &rusqlite::Connection) -> Option<String> {
-    let ip = get_config_value(conn, "ip")?;
-    let trimmed = ip.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.to_string());
-    }
-    Some(format!("https://{trimmed}"))
+    crate::agent_cache::panel_public_base(conn)
 }
 
 pub async fn node_update_order(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1249,18 +1518,24 @@ pub async fn node_traffic_month(State(state): State<AppState>) -> ApiResult {
         return err_code(-2, "数据库错误");
     };
     let mut map = serde_json::Map::new();
-    let node_rows: Vec<(i64, i64, i64, i64)> = conn
-        .prepare("SELECT id, traffic_reset_day, traffic_adjust_up, traffic_adjust_down FROM node")
+    let node_rows: Vec<(i64, i64, i64, i64, i64)> = conn
+        .prepare(
+            "SELECT id, traffic_reset_day, traffic_adjust_up, traffic_adjust_down,
+                    COALESCE(traffic_adjust_period, 0) FROM node",
+        )
         .ok()
         .and_then(|mut s| {
-            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .ok()
-                .map(|it| it.flatten().collect())
+            s.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
 
-    for (nid, reset_day, adj_up, adj_down) in node_rows {
+    for (nid, reset_day, adj_up, adj_down, adj_period) in node_rows {
         let since = billing_cycle_start_sec(reset_day);
+        let (adj_up, adj_down) = effective_traffic_adjust(adj_up, adj_down, adj_period, since);
         let (inf, outf): (i64, i64) = conn
             .query_row(
                 "SELECT COALESCE(SUM(in_bytes), 0), COALESCE(SUM(out_bytes), 0) FROM node_traffic_sample WHERE node_id = ?1 AND bucket >= ?2",
@@ -1325,6 +1600,601 @@ pub async fn node_traffic_history(
     }))
 }
 
-pub async fn node_releases() -> ApiResult {
-    ok(json!([]))
+// ---- Node (agent) upgrade / rollback ----
+//
+// The panel sends a version string to the agent; the agent builds
+// the official GitHub release URL itself and verifies checksums.txt
+// before installing (see flyx-agent upgrade module). Nodes flagged
+// download_via_panel instead get a panelDownload {token, sha256}
+// payload: the panel caches the verified package first and the agent
+// pulls it from the panel channel (see agent_cache).
+
+fn normalize_release_version(raw: &str) -> Option<String> {
+    crate::agent_cache::normalize_version(raw)
+}
+
+/// True when `target` is older than `current` (semver-ish;
+/// prerelease < release of the same core). Unparseable current
+/// version returns false (unknown, cannot prove downgrade).
+fn is_version_downgrade(target: &str, current: &str) -> bool {
+    fn key(v: &str) -> Option<((u64, u64, u64), Option<String>)> {
+        let v = normalize_release_version(v)?;
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c.to_string(), Some(p.to_string())),
+            None => (v, None),
+        };
+        let mut nums = [0u64; 3];
+        for (i, part) in core.split('.').enumerate() {
+            nums[i] = part.parse().ok()?;
+        }
+        Some(((nums[0], nums[1], nums[2]), pre))
+    }
+    let (Some((t_core, t_pre)), Some((c_core, c_pre))) = (key(target), key(current)) else {
+        return false;
+    };
+    if t_core != c_core {
+        return t_core < c_core;
+    }
+    match (t_pre, c_pre) {
+        (Some(_), None) => true,
+        (Some(t), Some(c)) => t < c,
+        _ => false,
+    }
+}
+
+fn parse_github_releases(body: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(items) = body.as_array() else {
+        return out;
+    };
+    for item in items {
+        if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(version) = normalize_release_version(tag) else {
+            continue;
+        };
+        let prerelease = item
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        out.push(json!({
+            "version": version,
+            "name": item.get("name").and_then(|v| v.as_str()).filter(|n| !n.trim().is_empty()).unwrap_or(tag),
+            "publishedAt": item.get("published_at").and_then(|v| v.as_str()).unwrap_or(""),
+            "prerelease": prerelease,
+            "channel": if prerelease { "dev" } else { "stable" },
+        }));
+    }
+    out
+}
+
+type ReleasesCache = std::sync::Mutex<Option<(i64, Vec<Value>)>>;
+
+fn releases_cache() -> &'static ReleasesCache {
+    static CACHE: std::sync::OnceLock<ReleasesCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Append one streamed chunk, refusing to grow past `cap` so an
+/// oversized response is aborted while reading, not after download.
+fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), ()> {
+    if buf.len().saturating_add(chunk.len()) > cap {
+        return Err(());
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn fetch_node_releases(state: &AppState) -> Result<Vec<Value>, String> {
+    const TTL_MS: i64 = 10 * 60 * 1000;
+    let now = Utc::now().timestamp_millis();
+    if let Ok(guard) = releases_cache().lock() {
+        if let Some((ts, items)) = guard.as_ref() {
+            if now - ts < TTL_MS {
+                return Ok(items.clone());
+            }
+        }
+    }
+    let mut resp = state
+        .http
+        .get("https://api.github.com/repos/yumaoss/flrx/releases?per_page=30")
+        .header(header::USER_AGENT, "flyx-panel")
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("获取版本列表失败：无法连接 GitHub（{e}）"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "获取版本列表失败：GitHub 返回 HTTP {}（可能触发 API 限流，请稍后再试）",
+            resp.status()
+        ));
+    }
+    // Stream with a hard cap instead of `resp.json()`, which would
+    // buffer an unbounded (or gzip-inflated) body before parsing.
+    const MAX_RELEASES_BYTES: usize = 4 * 1024 * 1024;
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_RELEASES_BYTES as u64)
+    {
+        return Err("获取版本列表失败：GitHub 响应过大".into());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("获取版本列表失败：读取 GitHub 响应失败（{e}）"))?
+    {
+        append_capped(&mut buf, &chunk, MAX_RELEASES_BYTES)
+            .map_err(|_| "获取版本列表失败：GitHub 响应过大".to_string())?;
+    }
+    let body: Value = serde_json::from_slice(&buf)
+        .map_err(|e| format!("获取版本列表失败：解析 GitHub Release 信息失败（{e}）"))?;
+    let items = parse_github_releases(&body);
+    if items.is_empty() {
+        return Err("获取版本列表失败：GitHub 上暂无可用发布版本".into());
+    }
+    if let Ok(mut guard) = releases_cache().lock() {
+        *guard = Some((now, items.clone()));
+    }
+    Ok(items)
+}
+
+pub async fn node_releases(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let channel = str_field(&req, &["channel"]);
+    match fetch_node_releases(&state).await {
+        Ok(items) => {
+            let filtered: Vec<Value> = if channel == "dev" {
+                items
+            } else {
+                items
+                    .into_iter()
+                    .filter(|i| !i.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false))
+                    .collect()
+            };
+            ok(json!(filtered))
+        }
+        Err(e) => err_msg(e),
+    }
+}
+
+async fn broadcast_upgrade_progress(
+    state: &AppState,
+    node_id: i64,
+    stage: &str,
+    percent: i64,
+    message: &str,
+) {
+    state
+        .ws
+        .broadcast_to_admins(&flyx_common::protocol::BroadcastMessage {
+            id: node_id,
+            r#type: "upgrade_progress".to_string(),
+            data: json!({
+                "message": message,
+                "data": { "stage": stage, "percent": percent },
+            }),
+        })
+        .await;
+}
+
+fn audit_node_action(state: &AppState, auth: &AuthUser, action: &str, detail: String) {
+    if let Ok(conn) = state.db.get() {
+        record_audit(&conn, auth.user_id, &auth.username, action, "", &detail);
+    }
+}
+
+/// Resolve the target version: explicit (validated) or the newest
+/// release on the requested channel.
+async fn resolve_upgrade_version(
+    state: &AppState,
+    raw: &str,
+    channel: &str,
+) -> Result<String, String> {
+    if !raw.trim().is_empty() {
+        return normalize_release_version(raw)
+            .ok_or_else(|| format!("版本号格式无效: {raw}"));
+    }
+    let items = fetch_node_releases(state).await?;
+    items
+        .iter()
+        .find(|i| {
+            channel == "dev"
+                || !i.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+        })
+        .and_then(|i| i.get("version").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .ok_or_else(|| "没有可用的发布版本".to_string())
+}
+
+/// POST /api/v1/node/agent-cache/status — cached agent release
+/// packages on the panel (for download_via_panel nodes).
+pub async fn agent_cache_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可查看 agent 缓存");
+    }
+    let items: Vec<Value> = crate::agent_cache::list_cached(&state)
+        .iter()
+        .map(|item| item.to_json())
+        .collect();
+    ok(json!({
+        "items": items,
+        "dir": crate::agent_cache::cache_dir(&state.cfg).display().to_string(),
+    }))
+}
+
+/// POST /api/v1/node/agent-cache/refresh {version?, channel?} —
+/// download + verify + cache one release package on the panel.
+/// Without a version, the newest release on the channel (default
+/// stable) is cached.
+pub async fn agent_cache_refresh(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可刷新 agent 缓存");
+    }
+    let channel = {
+        let c = str_field(&req, &["channel"]);
+        if c.trim().is_empty() {
+            "stable".to_string()
+        } else {
+            c
+        }
+    };
+    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), &channel).await
+    {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    match crate::agent_cache::ensure_cached(&state, &version).await {
+        Ok(cached) => {
+            audit_node_action(
+                &state,
+                &auth,
+                "node.agent_cache_refreshed",
+                format!("version={} size={}", cached.version, cached.size),
+            );
+            // The refreshed item, plus the full status shape so the
+            // UI can re-render the cache list without a second call.
+            let mut item = cached.to_json();
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert(
+                    "items".into(),
+                    json!(crate::agent_cache::list_cached(&state)
+                        .iter()
+                        .map(|i| i.to_json())
+                        .collect::<Vec<_>>()),
+                );
+                obj.insert(
+                    "dir".into(),
+                    json!(crate::agent_cache::cache_dir(&state.cfg)
+                        .display()
+                        .to_string()),
+                );
+            }
+            ok(item)
+        }
+        Err(e) => err_msg(e),
+    }
+}
+
+async fn upgrade_one_node(
+    state: &AppState,
+    auth: &AuthUser,
+    id: i64,
+    version: &str,
+    allow_downgrade: bool,
+) -> Value {
+    let node_row: Option<(Option<String>, bool)> = state.db.get().ok().and_then(|conn| {
+        conn.query_row(
+            "SELECT version, COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? != 0)),
+        )
+        .ok()
+    });
+    let Some((current_version, download_via_panel)) = node_row else {
+        return json!({ "id": id, "success": false, "message": "服务器不存在" });
+    };
+    // Downgrade needs explicit confirmation; old releases may
+    // reintroduce fixed vulnerabilities.
+    if let Some(current) = current_version.as_deref().filter(|v| !v.trim().is_empty()) {
+        if is_version_downgrade(version, current) && !allow_downgrade {
+            return json!({
+                "id": id, "success": false, "version": version,
+                "downgrade": true, "currentVersion": current,
+                "message": format!(
+                    "目标版本 v{version} 低于节点当前版本 v{current}，降级需显式确认（allowDowngrade=true）"
+                ),
+            });
+        }
+    }
+    if !state.ws.is_node_online(id).await {
+        return json!({ "id": id, "success": false, "message": "服务器离线，无法升级" });
+    }
+    audit_node_action(
+        state,
+        auth,
+        "node.upgrade_requested",
+        format!(
+            "node_id={id} version={version} allow_downgrade={allow_downgrade} download_via_panel={download_via_panel}"
+        ),
+    );
+    // Panel-channel nodes cannot reach GitHub: cache + verify the
+    // package on the panel first, and only then dispatch, with a
+    // short-lived download token and the expected package hash.
+    let payload = if download_via_panel {
+        broadcast_upgrade_progress(state, id, "downloading", 5, "面板正在缓存并校验发布包").await;
+        match crate::agent_cache::ensure_cached(state, version).await {
+            Ok(cached) => {
+                let token = crate::agent_cache::issue_download_token(
+                    &state.jwt_secret,
+                    id,
+                    version,
+                    crate::agent_cache::TOKEN_TTL_SECS,
+                    Utc::now().timestamp(),
+                );
+                json!({
+                    "version": version,
+                    "allowDowngrade": allow_downgrade,
+                    "panelDownload": { "token": token, "sha256": cached.sha256 },
+                })
+            }
+            Err(e) => {
+                let message = format!("面板缓存发布包失败，未下发升级指令: {e}");
+                broadcast_upgrade_progress(state, id, "failed", 0, &message).await;
+                audit_node_action(
+                    state,
+                    auth,
+                    "node.upgrade_failed",
+                    format!("node_id={id} version={version} error={message}"),
+                );
+                return json!({ "id": id, "success": false, "version": version, "message": message });
+            }
+        }
+    } else {
+        json!({ "version": version, "allowDowngrade": allow_downgrade })
+    };
+    broadcast_upgrade_progress(state, id, "downloading", 10, "正在下载并校验新版 agent").await;
+    let res = state
+        .ws
+        .send_command(id, "AgentUpgrade", payload, Duration::from_secs(300))
+        .await;
+    match res {
+        Ok(resp) if resp.success => {
+            broadcast_upgrade_progress(state, id, "restarting", 90, &resp.message).await;
+            audit_node_action(
+                state,
+                auth,
+                "node.upgrade_dispatched",
+                format!("node_id={id} version={version}"),
+            );
+            json!({
+                "id": id,
+                "success": true,
+                "version": version,
+                "message": resp.message,
+                "staged": resp.data.as_ref().and_then(|d| d.get("staged")).and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+        }
+        Ok(resp) => {
+            broadcast_upgrade_progress(state, id, "failed", 0, &resp.message).await;
+            audit_node_action(
+                state,
+                auth,
+                "node.upgrade_failed",
+                format!("node_id={id} version={version} error={}", resp.message),
+            );
+            json!({ "id": id, "success": false, "version": version, "message": resp.message })
+        }
+        Err(e) => {
+            let message = format!("升级命令发送失败: {e}");
+            broadcast_upgrade_progress(state, id, "failed", 0, &message).await;
+            json!({ "id": id, "success": false, "version": version, "message": message })
+        }
+    }
+}
+
+pub async fn node_upgrade(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可升级节点");
+    }
+    let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("服务器ID不能为空");
+    }
+    let channel = str_field(&req, &["channel"]);
+    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), &channel).await {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    let allow_downgrade = bool_field(&req, &["allowDowngrade", "confirmDowngrade"], false);
+    let result = upgrade_one_node(&state, &auth, id, &version, allow_downgrade).await;
+    if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        ok(result)
+    } else if result.get("downgrade").and_then(|v| v.as_bool()).unwrap_or(false) {
+        // Keep the structured payload so the UI can ask for explicit
+        // downgrade confirmation and resend with allowDowngrade=true.
+        Json(flyx_common::api::ApiResponse {
+            code: -1,
+            msg: result
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("降级需显式确认")
+                .to_string(),
+            ts: Utc::now().timestamp_millis(),
+            data: Some(result),
+        })
+    } else {
+        err_msg(
+            result
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("升级失败")
+                .to_string(),
+        )
+    }
+}
+
+pub async fn node_batch_upgrade(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可升级节点");
+    }
+    let mut ids = i64_vec_field(&req, "ids");
+    ids.retain(|id| *id > 0);
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return err_msg("请选择要升级的服务器");
+    }
+    if ids.len() > 100 {
+        return err_msg("单次批量升级最多 100 台服务器");
+    }
+    let channel = str_field(&req, &["channel"]);
+    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), &channel).await {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
+    // Bounded-concurrency dispatch (4 at a time): each node
+    // downloads/restarts independently and reports its own result.
+    // Sequential dispatch of 100 nodes at the 300s per-node timeout
+    // could block for hours; unbounded would stampede GitHub and the
+    // panel. Results keep request order.
+    let allow_downgrade = bool_field(&req, &["allowDowngrade", "confirmDowngrade"], false);
+    const BATCH_UPGRADE_CONCURRENCY: usize = 4;
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(BATCH_UPGRADE_CONCURRENCY));
+    let mut join = tokio::task::JoinSet::new();
+    for (idx, id) in ids.iter().enumerate() {
+        let state = state.clone();
+        let auth = auth.clone();
+        let version = version.clone();
+        let semaphore = semaphore.clone();
+        let id = *id;
+        join.spawn(async move {
+            let _permit = semaphore.acquire_owned().await;
+            (idx, upgrade_one_node(&state, &auth, id, &version, allow_downgrade).await)
+        });
+    }
+    let mut slots: Vec<Option<Value>> = (0..ids.len()).map(|_| None).collect();
+    while let Some(joined) = join.join_next().await {
+        if let Ok((idx, result)) = joined {
+            slots[idx] = Some(result);
+        }
+    }
+    let results: Vec<Value> = slots
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.unwrap_or_else(|| {
+                json!({ "id": ids[idx], "success": false, "message": "升级任务异常终止" })
+            })
+        })
+        .collect();
+    let success_count = results
+        .iter()
+        .filter(|r| r.get("success").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    ok(json!({
+        "version": version,
+        "total": results.len(),
+        "successCount": success_count,
+        "results": results,
+    }))
+}
+
+pub async fn node_rollback(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if auth.role_id != 0 {
+        return err_code(403, "仅管理员可回退节点");
+    }
+    let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("服务器ID不能为空");
+    }
+    if !state.ws.is_node_online(id).await {
+        return err_msg("服务器离线，无法回退");
+    }
+    audit_node_action(&state, &auth, "node.rollback_requested", format!("node_id={id}"));
+    broadcast_upgrade_progress(&state, id, "rollback", 50, "正在回退 agent 版本").await;
+    match state
+        .ws
+        .send_command(id, "AgentRollback", json!({}), Duration::from_secs(120))
+        .await
+    {
+        Ok(resp) if resp.success => {
+            broadcast_upgrade_progress(&state, id, "restarting", 90, &resp.message).await;
+            audit_node_action(&state, &auth, "node.rollback_dispatched", format!("node_id={id}"));
+            ok(json!({ "id": id, "success": true, "message": resp.message }))
+        }
+        Ok(resp) => {
+            broadcast_upgrade_progress(&state, id, "failed", 0, &resp.message).await;
+            err_msg(resp.message)
+        }
+        Err(e) => err_msg(format!("回退命令发送失败: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn version_and_release_parsing() {
+        assert_eq!(normalize_release_version("v4.1.0").as_deref(), Some("4.1.0"));
+        assert_eq!(normalize_release_version("4.1.0-rc.1").as_deref(), Some("4.1.0-rc.1"));
+        for bad in ["", "latest", "4.1", "../etc", "4.1.0;id"] {
+            assert_eq!(normalize_release_version(bad), None, "{bad}");
+        }
+        let body = json!([
+            { "tag_name": "v4.1.0", "name": "FLYX v4.1.0", "published_at": "2026-12-16T00:00:00Z", "prerelease": false, "draft": false },
+            { "tag_name": "v4.2.0-beta.1", "name": "", "published_at": "", "prerelease": true, "draft": false },
+            { "tag_name": "v9.9.9", "prerelease": false, "draft": true },
+            { "tag_name": "not-a-version", "prerelease": false, "draft": false }
+        ]);
+        let items = parse_github_releases(&body);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["version"], "4.1.0");
+        assert_eq!(items[0]["channel"], "stable");
+        assert_eq!(items[1]["channel"], "dev");
+        assert_eq!(items[1]["name"], "v4.2.0-beta.1");
+    }
+    #[test]
+    fn releases_body_cap_is_enforced_while_streaming() {
+        let mut buf = Vec::new();
+        assert!(append_capped(&mut buf, b"1234", 8).is_ok());
+        assert!(append_capped(&mut buf, b"5678", 8).is_ok());
+        assert_eq!(buf, b"12345678");
+        // One byte past the cap is refused and nothing is appended.
+        assert!(append_capped(&mut buf, b"9", 8).is_err());
+        assert_eq!(buf, b"12345678");
+        assert!(append_capped(&mut Vec::new(), b"123456789", 8).is_err());
+    }
+    #[test]
+    fn downgrade_detection() {
+        assert!(is_version_downgrade("4.0.0", "4.1.0"));
+        assert!(is_version_downgrade("4.1.0-rc.1", "4.1.0"));
+        assert!(!is_version_downgrade("4.1.0", "4.1.0"));
+        assert!(!is_version_downgrade("4.2.0", "v4.1.0"));
+        assert!(!is_version_downgrade("4.0.0", ""));
+        assert!(!is_version_downgrade("4.0.0", "unknown"));
+    }
 }

@@ -34,13 +34,13 @@ import {
   updateNode,
   deleteNode,
   getNodeInstallCommands,
+  rotateNodeSecret,
   updateNodeOrder,
   batchDeleteNodes,
   upgradeNode,
   batchUpgradeNodes,
   getNodeReleases,
   rollbackNode,
-  getPeerRemoteUsageList,
   dismissNodeExpiryReminder,
   probeNodeLatency,
   getNodeMonthTraffic,
@@ -93,7 +93,6 @@ import {
   Node,
   NodeForm,
   NodeTab,
-  RemoteUsageNode,
   NodeFilterMode,
 } from "@/pages/node/types";
 import {
@@ -106,6 +105,7 @@ import {
   BatchDeleteNodesModal,
   DeleteNodeModal,
   RollbackNodeModal,
+  RotateSecretModal,
 } from "@/pages/node/confirm-modals";
 import {
   InstallCommandModal,
@@ -195,9 +195,6 @@ export default function NodePage({
       setActiveTab("local");
     }
   }, [activeTab, setActiveTab]);
-  const [remoteUsageMap, setRemoteUsageMap] = useState<
-    Record<number, RemoteUsageNode>
-  >({});
   const [nodeFilterMode, setNodeFilterMode, resetNodeFilterMode] =
     useLocalStorageState<NodeFilterMode>("node-expiry-filter-mode", "all");
   const [isFilterModalOpen, setIsFilterModalOpen] = useState(false);
@@ -229,6 +226,7 @@ export default function NodePage({
     group: "",
     publicNote: "",
     statusVisible: true,
+    downloadViaPanel: false,
     price: "",
     currency: "",
     trafficQuotaGb: "",
@@ -272,6 +270,7 @@ export default function NodePage({
   const [targetNodes, setTargetNodes] = useState<Node[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [batchDeleteModalOpen, setBatchDeleteModalOpen] = useState(false);
+  const [rotateSecretNode, setRotateSecretNode] = useState<Node | null>(null);
   const [batchLoading, setBatchLoading] = useState(false);
 
   // 安装命令相关状态
@@ -441,25 +440,6 @@ export default function NodePage({
       onNodeOffline: handleNodeOffline,
     });
 
-  const loadRemoteUsage = useCallback(async () => {
-    try {
-      const res = await getPeerRemoteUsageList();
-
-      if (res.code === 0 && Array.isArray(res.data)) {
-        const nextMap: Record<number, RemoteUsageNode> = {};
-
-        (res.data as unknown as RemoteUsageNode[]).forEach((item) => {
-          if (!item || typeof item.nodeId !== "number") return;
-          nextMap[item.nodeId] = item;
-        });
-
-        setRemoteUsageMap(nextMap);
-      }
-    } catch {
-      // ignore remote usage errors in node page
-    }
-  }, []);
-
   // 加载节点列表
   const nodesLoadingRef = useRef(false);
   // A reload asked for during a silent poll (after an edit) runs after it.
@@ -591,8 +571,7 @@ export default function NodePage({
     }
     // With cached data on screen, reload without the loading state.
     loadNodes({ silent: pageCached(PAGE) });
-    loadRemoteUsage();
-  }, [active, clearAllOfflineTimers, loadNodes, loadRemoteUsage]);
+  }, [active, clearAllOfflineTimers, loadNodes]);
 
   useEffect(() => {
     setSelectedIds(new Set());
@@ -801,6 +780,7 @@ export default function NodePage({
       group: node.group || "",
       publicNote: node.publicNote || "",
       statusVisible: node.statusVisible !== false,
+      downloadViaPanel: node.downloadViaPanel === true,
       price: node.price ? String(node.price) : "",
       currency: node.currency || "",
       trafficQuotaGb: node.trafficQuotaGb ? String(node.trafficQuotaGb) : "",
@@ -947,6 +927,33 @@ export default function NodePage({
   const handleCopyCommand = async (command: string) =>
     copyWithToast(command, "安装命令已复制到剪贴板");
 
+  const handleRotateSecret = useCallback(
+    async (node: Node): Promise<string | null> => {
+      try {
+        const res = await rotateNodeSecret(node.id);
+
+        if (res.code === 0 && res.data?.secret) {
+          toast.success("密钥已轮换，旧密钥已失效");
+          setNodeList((prev) =>
+            prev.map((n) =>
+              n.id === node.id
+                ? { ...n, status: 0, connectionStatus: "offline" as const }
+                : n,
+            ),
+          );
+
+          return res.data.secret;
+        }
+        toast.error(res.msg || "轮换密钥失败");
+      } catch {
+        toast.error("轮换密钥失败，请重试");
+      }
+
+      return null;
+    },
+    [],
+  );
+
   const loadReleasesByChannel = useCallback(async (channel: ReleaseChannel) => {
     setReleasesLoading(true);
     try {
@@ -995,11 +1002,25 @@ export default function NodePage({
         ),
       );
       try {
-        const res = await upgradeNode(
+        let res = await upgradeNode(
           upgradeTargetNodeId,
           version,
           releaseChannel,
         );
+
+        if (res.code !== 0 && res.data?.downgrade) {
+          const okDowngrade = window.confirm(
+            `${res.msg || "目标版本低于当前版本"}。\n\n降级可能重新引入已修复的漏洞，确定要降级吗？`,
+          );
+
+          if (!okDowngrade) return;
+          res = await upgradeNode(
+            upgradeTargetNodeId,
+            version,
+            releaseChannel,
+            true,
+          );
+        }
 
         if (res.code === 0) {
           toast.success(`服务器升级命令已发送，服务器将自动重启`);
@@ -1032,16 +1053,52 @@ export default function NodePage({
       setBatchUpgradeLoading(true);
       setUpgradeModalOpen(false);
       try {
-        const res = await batchUpgradeNodes(
+        let res = await batchUpgradeNodes(
           selectedLocalIds,
           version,
           releaseChannel,
         );
+        const downgradeIds =
+          res.data?.results
+            ?.filter((r) => r.downgrade)
+            .map((r) => r.id) ?? [];
+
+        if (res.code === 0 && downgradeIds.length > 0) {
+          const okDowngrade = window.confirm(
+            `有 ${downgradeIds.length} 台服务器的目标版本低于当前版本，降级可能重新引入已修复的漏洞。\n\n确定对这 ${downgradeIds.length} 台执行降级吗？`,
+          );
+
+          if (okDowngrade) {
+            res = await batchUpgradeNodes(
+              downgradeIds,
+              version,
+              releaseChannel,
+              true,
+            );
+          } else {
+            toast(
+              `已跳过 ${downgradeIds.length} 台需要降级的服务器，其余已发送升级命令`,
+            );
+            setBatchUpgradeLoading(false);
+
+            return;
+          }
+        }
 
         if (res.code === 0) {
-          toast.success(
-            `批量升级命令已发送到 ${selectedLocalIds.length} 个服务器`,
-          );
+          const failed =
+            res.data?.results?.filter((r) => !r.success && !r.downgrade) ??
+            [];
+
+          if (failed.length > 0) {
+            toast.error(
+              `${failed.length} 台升级失败：${failed[0].message || "未知错误"}`,
+            );
+          } else {
+            toast.success(
+              `批量升级命令已发送到 ${selectedLocalIds.length} 个服务器`,
+            );
+          }
         } else {
           toast.error(res.msg || "批量升级失败");
         }
@@ -1133,6 +1190,7 @@ export default function NodePage({
         group: form.group.trim(),
         publicNote: form.publicNote.trim(),
         statusVisible: form.statusVisible,
+        downloadViaPanel: form.downloadViaPanel,
         price: Number(form.price) || 0,
         currency: form.currency,
         trafficQuotaGb: Number(form.trafficQuotaGb) || 0,
@@ -1171,6 +1229,7 @@ export default function NodePage({
                     group: form.group.trim(),
                     publicNote: form.publicNote.trim(),
                     statusVisible: form.statusVisible,
+                    downloadViaPanel: form.downloadViaPanel,
                     price: Number(form.price) || 0,
                     currency: form.currency,
                     trafficQuotaGb: Number(form.trafficQuotaGb) || 0,
@@ -1223,6 +1282,7 @@ export default function NodePage({
       group: "",
       publicNote: "",
       statusVisible: true,
+      downloadViaPanel: false,
       price: "",
       currency: "",
       trafficQuotaGb: "",
@@ -1792,7 +1852,6 @@ export default function NodePage({
       node={node}
       probing={probingIds.has(node.id)}
       progress={upgradeProgress[node.id]}
-      remoteUsage={remoteUsageMap[node.id]}
       selectMode={selectMode}
       selected={selectedIds.has(node.id)}
       sortable={sortable}
@@ -2209,7 +2268,6 @@ export default function NodePage({
         const node = nodeList.find((n) => n.id === sheetNodeId) ?? null;
         const isRemoteNode = node?.isRemote === 1;
         const online = node?.connectionStatus === "online";
-        const usage = node ? remoteUsageMap[node.id] : undefined;
         const progress = node ? upgradeProgress[node.id] : undefined;
         const expiryMeta = node
           ? getNodeExpiryMeta(node.expiryTime, node.renewalCycle)
@@ -2226,26 +2284,7 @@ export default function NodePage({
                     node.serverIp.trim() ||
                     "-",
                 ],
-                ["地址", usage?.remoteUrl || node.remoteUrl || "-"],
-                ...(usage
-                  ? ([
-                      ["流量", formatFlow(usage.currentFlow)],
-                      [
-                        "流量上限",
-                        usage.maxBandwidth > 0
-                          ? formatFlow(usage.maxBandwidth)
-                          : "不限",
-                      ],
-                      [
-                        "占用端口",
-                        `${usage.usedPorts.length} / ${Math.max(
-                          usage.portRangeEnd - usage.portRangeStart + 1,
-                          0,
-                        )}`,
-                      ],
-                      ["绑定", `${usage.activeBindingNum} 条`],
-                    ] as Array<[string, React.ReactNode]>)
-                  : []),
+                ["地址", node.remoteUrl || "-"],
               ]
             : [
                 [
@@ -2364,6 +2403,12 @@ export default function NodePage({
                             },
                           ]
                         : []),
+                      {
+                        key: "rotate-secret",
+                        label: "轮换密钥",
+                        color: "warning" as const,
+                        onPress: () => setRotateSecretNode(node),
+                      },
                       {
                         key: "delete",
                         label: "删除",
@@ -2495,6 +2540,17 @@ export default function NodePage({
         handleBatchDelete={handleBatchDelete}
         selectedIds={selectedIds}
         setBatchDeleteModalOpen={setBatchDeleteModalOpen}
+      />
+
+      <RotateSecretModal
+        node={rotateSecretNode}
+        open={Boolean(rotateSecretNode)}
+        setOpen={(open) => {
+          if (!open) setRotateSecretNode(null);
+        }}
+        onCopySecret={(secret) => void copyWithToast(secret, "新密钥已复制")}
+        onOpenInstall={(node) => void openInstallSelector(node)}
+        onRotate={handleRotateSecret}
       />
 
       <NodeFilterModal

@@ -1,14 +1,16 @@
 pub mod nft_kernel;
 pub mod sni_mux;
+pub mod stats_grpc;
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use flyx_common::netsec::is_forbidden_ssrf_ip;
 use flyx_common::protocol::{
     KernelApplyRequest, KernelControlRequest, KernelDownload, KernelPort, KernelState,
-    KernelStatus, MuxConfig, MuxState, ProcessSpec, UserOnlineIp,
+    KernelStatus, MuxConfig, MuxState, ProcessSpec, UserCounter, UserOnlineIp,
+    STATS_PORT_RANGE_END, STATS_PORT_RANGE_START,
 };
-use nft_kernel::{ports_require_protection, validate_kernel_ports, KernelNftManager};
+use nft_kernel::{ports_require_protection, validate_kernel_ports, EgressGuard, KernelNftManager};
 use serde::{Deserialize, Serialize};
 use sni_mux::SniMuxManager;
 use std::collections::{HashMap, VecDeque};
@@ -49,6 +51,8 @@ const MAX_FILES_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXTRAS: usize = 8;
 const MAX_EXTRA_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GEO_FILES: usize = 16;
+/// Panel file-cache tokens per download spec (one per mapped arch).
+const MAX_PANEL_TOKENS: usize = 16;
 /// Cumulative download budget for one apply (main + extras + geodata).
 const MAX_APPLY_DOWNLOAD_BYTES: usize = 320 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
@@ -66,6 +70,7 @@ mod kernel_privs {
     const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
     const PR_CAP_AMBIENT: libc::c_int = 47;
     const PR_CAP_AMBIENT_RAISE: libc::c_ulong = 2;
+    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
     const CAP_NET_BIND_SERVICE: u32 = 10;
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
 
@@ -331,6 +336,16 @@ mod kernel_privs {
     }
 
     pub fn configure_child(cmd: &mut Command, ids: Option<(u32, u32)>) {
+        // Decided in the parent: the child may keep at most
+        // CAP_NET_BIND_SERVICE (low-port binds), and only when it is
+        // already in the permitted set (or we are root). Every other
+        // capability — in particular the unit's ambient
+        // CAP_SETUID/SETGID/CHOWN/KILL/NET_ADMIN — is cleared in
+        // pre_exec on BOTH paths: Drop (per-kernel uid) and AsAgent
+        // (uid collision / caps incomplete / operator opt-in), so a
+        // compromised kernel can never setuid(0) with inherited caps.
+        let keep_bind = unsafe { libc::geteuid() } == 0
+            || crate::privs::permitted_caps() & (1u64 << CAP_NET_BIND_SERVICE) != 0;
         unsafe {
             cmd.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
@@ -346,14 +361,23 @@ mod kernel_privs {
                 {
                     return Err(std::io::Error::last_os_error());
                 }
-                // Resource bounds for the third-party kernel (M6). Values
-                // are generous for proxy workloads (many connections /
-                // threads) while bounding fd/process/file exhaustion.
+                // Resource bounds for the third-party kernel (M6).
                 set_rlimit(libc::RLIMIT_NOFILE, 65_536)?;
                 set_rlimit(libc::RLIMIT_NPROC, 4_096)?;
                 set_rlimit(libc::RLIMIT_FSIZE, 512 * 1024 * 1024)?;
                 set_rlimit(libc::RLIMIT_CORE, 0)?;
-                let euid = libc::geteuid();
+                // Clear inherited ambient caps first; permitted is
+                // untouched, so the identity drop below still works.
+                if libc::prctl(
+                    PR_CAP_AMBIENT,
+                    PR_CAP_AMBIENT_CLEAR_ALL,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if let Some((uid, gid)) = ids {
                     if libc::prctl(
                         PR_SET_KEEPCAPS,
@@ -375,39 +399,43 @@ mod kernel_privs {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
-                if euid == 0 {
-                    // Root start (dropped above, or explicit operator
-                    // opt-in): keep only CAP_NET_BIND_SERVICE so kernels
-                    // can still bind low ports, drop everything else.
-                    let header = CapUserHeader {
-                        version: LINUX_CAPABILITY_VERSION_3,
-                        pid: 0,
-                    };
-                    let mut data = [
-                        CapUserData {
-                            effective: 1u32 << CAP_NET_BIND_SERVICE,
-                            permitted: 1u32 << CAP_NET_BIND_SERVICE,
-                            inheritable: 1u32 << CAP_NET_BIND_SERVICE,
-                        },
-                        CapUserData {
-                            effective: 0,
-                            permitted: 0,
-                            inheritable: 0,
-                        },
-                    ];
-                    if libc::syscall(libc::SYS_capset, &header, data.as_mut_ptr()) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::prctl(
+                // Converge permitted/effective/inheritable to at most
+                // CAP_NET_BIND_SERVICE, then re-raise it as ambient so
+                // it (alone) survives execve.
+                let mask: u32 = if keep_bind {
+                    1u32 << CAP_NET_BIND_SERVICE
+                } else {
+                    0
+                };
+                let header = CapUserHeader {
+                    version: LINUX_CAPABILITY_VERSION_3,
+                    pid: 0,
+                };
+                let mut data = [
+                    CapUserData {
+                        effective: mask,
+                        permitted: mask,
+                        inheritable: mask,
+                    },
+                    CapUserData {
+                        effective: 0,
+                        permitted: 0,
+                        inheritable: 0,
+                    },
+                ];
+                if libc::syscall(libc::SYS_capset, &header, data.as_mut_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if keep_bind
+                    && libc::prctl(
                         PR_CAP_AMBIENT,
                         PR_CAP_AMBIENT_RAISE,
                         CAP_NET_BIND_SERVICE as libc::c_ulong,
                         0 as libc::c_ulong,
                         0 as libc::c_ulong,
                     ) != 0
-                    {
-                        return Err(std::io::Error::last_os_error());
-                    }
+                {
+                    return Err(std::io::Error::last_os_error());
                 }
                 // No privilege gain across execve (setuid/file-cap files
                 // in the kernel dir cannot escalate the child).
@@ -488,6 +516,23 @@ mod kernel_privs_tests {
             "kernel config was not readable by the kernel user: {stdout}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn as_agent_child_caps_converged_to_bind_only() {
+        // AsAgent path (ids=None): ambient/permitted must converge to
+        // at most CAP_NET_BIND_SERVICE, never inherit SETUID etc.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "grep -E '^Cap(Amb|Prm|Eff):' /proc/self/status"]);
+        configure_child(&mut cmd, None);
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let hex = line.split(':').nth(1).unwrap_or("").trim();
+            let caps = u64::from_str_radix(hex, 16).unwrap_or(u64::MAX);
+            assert_eq!(caps & !(1u64 << 10), 0, "dangerous caps retained: {text}");
+        }
     }
 
     #[test]
@@ -571,13 +616,26 @@ struct PersistedKernelMeta {
     bin_name: String,
     #[serde(default)]
     ports: Vec<KernelPort>,
+    /// Loopback stats API port + metered subscription ids from the
+    /// last apply (per-user traffic metering). Legacy meta with
+    /// user_marks simply deserializes with these empty.
     #[serde(default)]
-    user_marks: Vec<i64>,
+    stats_port: u16,
+    #[serde(default)]
+    stats_users: Vec<i64>,
     /// SHA-256 of the installed main binary file, recorded at install
     /// time and re-verified on every apply/start (M20). Empty in legacy
     /// meta written before this field existed.
     #[serde(default)]
     installed_sha256: String,
+    /// Panel-pinned SHA-256 of the archive the installed binary came
+    /// from. Compared against the panel spec on every apply: a pin
+    /// change for the same version forces reinstall, so the meta
+    /// self-record alone never authorizes the installed file.
+    #[serde(default)]
+    archive_sha256: String,
+    #[serde(default)]
+    extra_archive_sha256: HashMap<String, String>,
     #[serde(default)]
     extra_sha256: HashMap<String, String>,
     #[serde(default)]
@@ -604,6 +662,11 @@ struct SupervisedKernel {
     processes: Vec<ProcessSpec>,
     bin_path: PathBuf,
     dir: PathBuf,
+    stats_port: u16,
+    stats_users: Vec<i64>,
+    /// Metering degradation note (e.g. sing-box binary without
+    /// with_v2ray_api), surfaced in KernelStatus.stats_error.
+    stats_error: String,
 }
 
 impl SupervisedKernel {
@@ -664,14 +727,94 @@ impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
     }
 }
 
+
+/// Monotonic settlement for kernel stats counters. Raw counters
+/// reset on every kernel restart; the panel bills cumulative totals
+/// per (node, subscription, direction), so the agent folds each
+/// kernel's raw counter into a persisted offset: when raw drops
+/// below the last seen value, the last value is added to the offset
+/// (traffic between the final collect and the restart is lost,
+/// bounded by the telemetry interval — same口径 as the panel's
+/// rollback handling). Totals reported to the panel are the sum
+/// over kernels and never decrease while this state file survives;
+/// losing it degrades to the panel's bounded rollback path.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StatsSettlement {
+    /// key: "{kernel}:{subscription_id}:{up|down}"
+    entries: HashMap<String, SettledCounter>,
+    #[serde(skip)]
+    path: PathBuf,
+    #[serde(skip)]
+    dirty: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct SettledCounter {
+    offset: i64,
+    last_raw: i64,
+}
+
+impl StatsSettlement {
+    fn load(base_dir: &Path) -> Self {
+        let path = base_dir.join("stats-state.json");
+        let mut state: StatsSettlement = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        state.path = path;
+        state
+    }
+
+    fn settle(&mut self, kernel: &str, sub_id: i64, dir: &str, raw: i64) -> i64 {
+        let raw = raw.max(0);
+        let entry = self
+            .entries
+            .entry(format!("{kernel}:{sub_id}:{dir}"))
+            .or_default();
+        if raw < entry.last_raw {
+            entry.offset = entry.offset.saturating_add(entry.last_raw);
+        }
+        if entry.last_raw != raw {
+            entry.last_raw = raw;
+            self.dirty = true;
+        }
+        entry.offset.saturating_add(raw)
+    }
+
+    fn persist(&mut self) {
+        if !self.dirty || self.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_vec(&*self) {
+            if crate::config::write_file_atomic(&self.path, &json).is_ok() {
+                self.dirty = false;
+            }
+        }
+    }
+}
+
 pub struct KernelManager {
     base_dir: PathBuf,
     http: reqwest::Client,
+    /// Agent's own configured panel HTTP origin
+    /// (`AgentConfig::http_base_url`), the only base the panel
+    /// file-cache channel is ever built from — never a
+    /// panel-supplied URL. `None` when the scheme config is
+    /// invalid; a panel-token download then fails explicitly
+    /// instead of falling back to GitHub.
+    panel_http_base: Option<String>,
+    /// Dedicated panel-cache client: no proxy, no redirects (the
+    /// panel must serve the file itself, never bounce the agent
+    /// to an external host), and no SSRF DNS guard — the panel is
+    /// the origin the agent already trusts for commands and may
+    /// legitimately be loopback/private.
+    panel_http: reqwest::Client,
     nft: Arc<KernelNftManager>,
     mux: Arc<SniMuxManager>,
     kernels: Arc<RwLock<HashMap<String, Arc<Mutex<SupervisedKernel>>>>>,
     ports_by_kernel: Arc<Mutex<HashMap<String, Vec<KernelPort>>>>,
-    user_marks_by_kernel: Arc<Mutex<HashMap<String, Vec<i64>>>>,
+    stats_ports_by_kernel: Arc<Mutex<HashMap<String, u16>>>,
+    stats_settlement: Arc<Mutex<StatsSettlement>>,
     nft_sync_mu: Arc<Mutex<()>>,
     apply_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
@@ -706,16 +849,28 @@ fn parse_vlessenc_output(output: &str) -> anyhow::Result<(String, String)> {
 }
 
 impl KernelManager {
-    pub fn new(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path, panel_http_base: Option<String>) -> Self {
         let base_dir = data_dir.join("kernels");
         let _ = std::fs::create_dir_all(&base_dir);
         let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(120))
             .user_agent("flyx-agent/4.0")
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10 {
                     return attempt.error(anyhow::anyhow!("下载重定向次数过多"));
+                }
+                // An https download must never be redirected down
+                // to http; every hop is re-validated against the
+                // download allowlist below.
+                if redirect_is_downgrade(attempt.previous(), attempt.url()) {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "下载重定向从 https 降级到 http，拒绝跟随",
+                    ));
                 }
                 if let Err(e) = validate_http_url(attempt.url().as_str()) {
                     return attempt.error(std::io::Error::new(
@@ -727,15 +882,28 @@ impl KernelManager {
             }))
             .build()
             .expect("failed to build kernel download HTTP client");
+        let panel_http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
+            .user_agent("flyx-agent/4.0")
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("failed to build panel file-cache HTTP client");
+        let stats_settlement = StatsSettlement::load(&base_dir);
 
         Self {
             nft: Arc::new(KernelNftManager::new(&base_dir)),
             mux: Arc::new(SniMuxManager::with_state_path(base_dir.join("mux.json"))),
             base_dir,
             http,
+            panel_http_base,
+            panel_http,
             kernels: Arc::new(RwLock::new(HashMap::new())),
             ports_by_kernel: Arc::new(Mutex::new(HashMap::new())),
-            user_marks_by_kernel: Arc::new(Mutex::new(HashMap::new())),
+            stats_ports_by_kernel: Arc::new(Mutex::new(HashMap::new())),
+            stats_settlement: Arc::new(Mutex::new(stats_settlement)),
             nft_sync_mu: Arc::new(Mutex::new(())),
             apply_locks: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -746,25 +914,84 @@ impl KernelManager {
     /// + 0-RTT (same fixed profile as common one-click scripts).
     /// Returns (decryption, encryption).
     pub async fn generate_vless_encryption(&self) -> anyhow::Result<(String, String)> {
-        let bin = self.base_dir.join("xray").join("xray");
+        let kdir = self.base_dir.join("xray");
+        let bin = kdir.join("xray");
         if !bin.exists() {
             anyhow::bail!("该节点尚未安装 Xray 内核，请先安装 Xray 再启用 VLESS Encryption");
         }
-        let out = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio::process::Command::new(&bin).arg("vlessenc").output(),
-        )
+        // Re-verify the installed binary against the recorded hash
+        // before executing it, and run it with the same privilege
+        // shaping as the kernel itself (per-kernel uid drop when
+        // available, caps converged to bind-only otherwise,
+        // NO_NEW_PRIVS, cleared environment): a swapped/poisoned
+        // binary must not inherit the agent's ambient capabilities.
+        let meta = read_meta(&kdir).unwrap_or_default();
+        verify_recorded_hash(&bin, &meta.installed_sha256, "内核 xray")?;
+        let kernel_ids = kernel_privs::process_ids("xray")?;
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.arg("vlessenc")
+            .current_dir(&kdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        crate::privs::clean_env_tokio(&mut cmd);
+        kernel_privs::configure_child(&mut cmd, kernel_ids);
+        let mut child = cmd.spawn().context("启动 xray vlessenc 失败")?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let read_capped = |pipe: Option<tokio::process::ChildStdout>| async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match p.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() + n > 64 * 1024 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            buf
+        };
+        let read_capped_err = |pipe: Option<tokio::process::ChildStderr>| async move {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match p.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() + n > 64 * 1024 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            buf
+        };
+        let (status, out, err) = tokio::time::timeout(Duration::from_secs(15), async {
+            let (o, e) = tokio::join!(read_capped(stdout), read_capped_err(stderr));
+            let st = child.wait().await;
+            (st, o, e)
+        })
         .await
-        .map_err(|_| anyhow::anyhow!("xray vlessenc 超时"))??;
-        if !out.status.success() {
+        .map_err(|_| anyhow::anyhow!("xray vlessenc 超时"))?;
+        let status = status.context("xray vlessenc 等待失败")?;
+        if !status.success() {
             anyhow::bail!(
                 "xray vlessenc 失败（Xray 版本可能不支持 VLESS Encryption）: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&err).trim()
             );
         }
-        parse_vlessenc_output(&String::from_utf8_lossy(&out.stdout))
+        parse_vlessenc_output(&String::from_utf8_lossy(&out))
     }
-
     async fn kernel_apply_lock(&self, ktype: &str) -> Arc<Mutex<()>> {
         let mut map = self.apply_locks.lock().await;
         map.entry(ktype.to_string())
@@ -797,6 +1024,10 @@ impl KernelManager {
             if !meta.enabled {
                 continue;
             }
+            if !kernel_has_work(&ktype, meta.processes.is_empty(), meta.args.is_empty()) {
+                warn!(kernel = %ktype, "persisted kernel has no inbounds/processes, leaving stopped");
+                continue;
+            }
             let bin_name = if meta.bin_name.is_empty() {
                 default_bin_name(&ktype).to_string()
             } else {
@@ -820,7 +1051,7 @@ impl KernelManager {
             // register the kernel in an error state but do not start it.
             // supervise_tick retries the sync before any restart attempt.
             let nft_result = self
-                .update_kernel_nft(&ktype, true, meta.ports.clone(), meta.user_marks.clone())
+                .update_kernel_nft(&ktype, true, meta.ports.clone(), meta.stats_port)
                 .await;
             let entry = {
                 let mut map = self.kernels.write().await;
@@ -844,6 +1075,9 @@ impl KernelManager {
                             processes: meta.processes.clone(),
                             bin_path: bin_path.clone(),
                             dir: kdir.clone(),
+                            stats_port: meta.stats_port,
+                            stats_users: meta.stats_users.clone(),
+                            stats_error: String::new(),
                         }))
                     })
                     .clone()
@@ -881,7 +1115,7 @@ impl KernelManager {
     }
 
     /// Sync the aggregate nftables table after recording this kernel's
-    /// desired ports/marks.
+    /// desired ports/stats port.
     ///
     /// Fail-closed: if this kernel is being enabled with ports that need
     /// protection (allow-list / rate limit / port hopping), a sync failure
@@ -895,7 +1129,7 @@ impl KernelManager {
         ktype: &str,
         enabled: bool,
         ports: Vec<KernelPort>,
-        marks: Vec<i64>,
+        stats_port: u16,
     ) -> Result<()> {
         let this_requires_protection = enabled && ports_require_protection(&ports);
         let _sync_guard = self.nft_sync_mu.lock().await;
@@ -905,21 +1139,43 @@ impl KernelManager {
         } else {
             ports_map.remove(ktype);
         }
-        let mut marks_map = self.user_marks_by_kernel.lock().await;
-        if enabled {
-            marks_map.insert(ktype.to_string(), marks);
+        let mut stats_map = self.stats_ports_by_kernel.lock().await;
+        if enabled && stats_port > 0 {
+            stats_map.insert(ktype.to_string(), stats_port);
         } else {
-            marks_map.remove(ktype);
+            stats_map.remove(ktype);
         }
         let all_ports: Vec<KernelPort> = ports_map.values().flatten().cloned().collect();
-        let all_marks: Vec<i64> = marks_map.values().flatten().copied().collect();
+        let all_stats_ports: Vec<u16> = stats_map.values().copied().collect();
+        // Egress SSRF guard for every enabled kernel running under a
+        // dedicated uid. AsAgent kernels share the agent uid, so an
+        // skuid rule would also block the agent itself (panel ws may
+        // be loopback/private); those rely on panel routing guards.
+        let euid = unsafe { libc::geteuid() };
+        let mut egress_uids: Vec<u32> = Vec::new();
+        for enabled_type in ports_map.keys() {
+            if let Ok(Some((uid, _))) = kernel_privs::process_ids(enabled_type) {
+                if uid != euid && !egress_uids.contains(&uid) {
+                    egress_uids.push(uid);
+                }
+            }
+        }
         drop(ports_map);
-        drop(marks_map);
-        match self.nft.sync(&all_ports, &all_marks).await {
+        drop(stats_map);
+        let this_egress_guarded = enabled
+            && matches!(kernel_privs::process_ids(ktype), Ok(Some((uid, _))) if uid != euid);
+        let egress = EgressGuard {
+            uids: egress_uids,
+            allow_private: crate::config::allow_private_targets(),
+            stats_ports: all_stats_ports,
+        };
+        match self.nft.sync_with_egress(&all_ports, &egress).await {
             Ok(()) => Ok(()),
-            Err(err) if this_requires_protection => Err(err).with_context(|| {
-                format!("内核 {ktype} 需要 nftables 防护（白名单/限速/端口跳跃）但同步失败，拒绝无防护启动")
-            }),
+            Err(err) if this_requires_protection || this_egress_guarded => {
+                Err(err).with_context(|| {
+                    format!("内核 {ktype} 需要 nftables 防护（白名单/限速/端口跳跃/出口 SSRF 守卫）但同步失败，拒绝无防护启动")
+                })
+            }
             Err(err) => {
                 warn!(
                     kernel = %ktype,
@@ -944,21 +1200,25 @@ impl KernelManager {
             &dir.join("meta.json"),
             &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
         );
-        self.update_kernel_nft(ktype, true, meta.ports, meta.user_marks)
+        self.update_kernel_nft(ktype, true, meta.ports, meta.stats_port)
             .await
     }
 
     pub async fn clear_nft(&self) {
         let _sync_guard = self.nft_sync_mu.lock().await;
         self.ports_by_kernel.lock().await.clear();
-        self.user_marks_by_kernel.lock().await.clear();
+        self.stats_ports_by_kernel.lock().await.clear();
         if let Err(err) = self.nft.remove().await {
             warn!(%err, "failed to clear kernel nftables table");
         }
     }
 
-    pub async fn apply(&self, req: KernelApplyRequest) -> Result<KernelState> {
+    pub async fn apply(&self, mut req: KernelApplyRequest) -> Result<KernelState> {
         let ktype = req.r#type.trim().to_ascii_lowercase();
+        if req.enabled && !kernel_has_work(&ktype, req.processes.is_empty(), req.args.is_empty()) {
+            // No inbounds to serve: stopped, not a crash loop.
+            req.enabled = false;
+        }
         if !SUPPORTED_KERNELS.contains(&ktype.as_str()) {
             bail!("不支持的内核类型: {}", req.r#type);
         }
@@ -975,6 +1235,11 @@ impl KernelManager {
 
         let kdir = self.base_dir.join(&ktype);
         tokio::fs::create_dir_all(&kdir).await?;
+        // Under the per-kernel apply lock, any download tmp file
+        // present is residue from a killed/crashed apply (the
+        // TempFileGuard drop never ran); sweep it so repeated
+        // crashes cannot accumulate up-to-cap-sized partials.
+        sweep_stale_download_tmps(&kdir);
 
         let bin_name = req
             .download
@@ -987,6 +1252,8 @@ impl KernelManager {
         let old_meta = read_meta(&kdir).unwrap_or_default();
         let mut installed_version = old_meta.installed_version.clone();
         let mut installed_sha256 = old_meta.installed_sha256.clone();
+        let mut archive_sha256 = old_meta.archive_sha256.clone();
+        let mut extra_archive_sha256 = old_meta.extra_archive_sha256.clone();
         let mut extra_sha256 = old_meta.extra_sha256.clone();
         let mut extra_versions = old_meta.extra_versions.clone();
         let mut geo_sha256 = old_meta.geo_sha256.clone();
@@ -1013,6 +1280,21 @@ impl KernelManager {
         // without a spec it is refused rather than trusted.
         let mut needs_install = !bin_path.exists()
             || (target_version != "latest" && installed_version != target_version);
+        // Panel archive pin is authoritative on every apply: if the
+        // spec's pinned archive hash differs from the one recorded at
+        // install time (pin corrected / TOFU replaced / legacy meta
+        // without a recorded pin), reinstall even at the same
+        // version. The meta self-record alone never authorizes the
+        // installed binary.
+        if !needs_install {
+            if let Some(dl) = &req.download {
+                let expected_archive = expected_archive_sha(dl)?;
+                if !archive_sha256.eq_ignore_ascii_case(&expected_archive) {
+                    warn!(kernel = %ktype, "panel archive pin changed or unrecorded, reinstalling same version");
+                    needs_install = true;
+                }
+            }
+        }
         if !needs_install {
             match verify_recorded_hash(&bin_path, &installed_sha256, &format!("内核 {ktype}")) {
                 Ok(actual) => installed_sha256 = actual,
@@ -1029,13 +1311,14 @@ impl KernelManager {
         if needs_install {
             if let Some(dl) = &req.download {
                 let cap = MAX_DOWNLOAD_BYTES.min(download_budget);
-                let (resolved_ver, used, bin_sha) = self
+                let (resolved_ver, used, bin_sha, archive_sha) = self
                     .install_binary(dl, &target_version, &bin_path, cap)
                     .await
                     .with_context(|| format!("安装内核 {ktype} 失败"))?;
                 download_budget = download_budget.saturating_sub(used);
                 installed_version = resolved_ver;
                 installed_sha256 = bin_sha;
+                archive_sha256 = archive_sha;
             } else if !bin_path.exists() {
                 bail!("内核 {ktype} 未安装且未提供下载地址");
             } else {
@@ -1063,6 +1346,19 @@ impl KernelManager {
                     && !recorded_ver.is_empty()
                     && recorded_ver != extra.version.trim());
             if !extra_needs_install {
+                if let Some(dl) = &extra.download {
+                    let expected_archive = expected_archive_sha(dl)?;
+                    let recorded_archive = extra_archive_sha256
+                        .get(&extra.name)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !recorded_archive.eq_ignore_ascii_case(&expected_archive) {
+                        warn!(extra = %extra.name, "panel archive pin changed or unrecorded, reinstalling extra");
+                        extra_needs_install = true;
+                    }
+                }
+            }
+            if !extra_needs_install {
                 let recorded = extra_sha256.get(&extra.name).cloned().unwrap_or_default();
                 match verify_recorded_hash(
                     &extra_bin,
@@ -1088,12 +1384,13 @@ impl KernelManager {
                         bail!("本次 apply 下载配额已耗尽，拒绝继续下载附加程序 {}", extra.name);
                     }
                     let cap = MAX_EXTRA_DOWNLOAD_BYTES.min(download_budget);
-                    let (resolved_ver, used, bin_sha) = self
+                    let (resolved_ver, used, bin_sha, archive_sha) = self
                         .install_binary(dl, &extra.version, &extra_bin, cap)
                         .await
                         .with_context(|| format!("安装附加程序 {} 失败", extra.name))?;
                     download_budget = download_budget.saturating_sub(used);
                     extra_sha256.insert(extra.name.clone(), bin_sha);
+                    extra_archive_sha256.insert(extra.name.clone(), archive_sha);
                     extra_versions.insert(extra.name.clone(), resolved_ver);
                 } else if !extra_bin.exists() {
                     bail!("附加程序 {} 未安装且未提供下载规格", extra.name);
@@ -1124,11 +1421,26 @@ impl KernelManager {
                     }
                 }
             }
-            if geo.url.trim().is_empty() {
+            // A panel token selects the panel file-cache channel
+            // (url may be empty — cache direct supply); without one,
+            // an empty url can only reuse an existing pinned file.
+            if geo.url.trim().is_empty() && geo.panel_token.is_empty() {
+                // The panel pin is authoritative even without a URL:
+                // a recorded hash alone never authorizes the file.
+                if !is_valid_sha256_hex(&pinned) {
+                    bail!(
+                        "geodata {} 未提供 pinned SHA-256，拒绝沿用已记录哈希授权现有文件",
+                        geo.name
+                    );
+                }
                 if dest.exists() {
-                    let recorded = geo_sha256.get(&geo.name).cloned().unwrap_or_default();
-                    let actual =
-                        verify_recorded_hash(&dest, &recorded, &format!("geodata {}", geo.name))?;
+                    let actual = hash_file_sha256(&dest)?;
+                    if actual != pinned {
+                        bail!(
+                            "geodata {} 现有文件与 panel pinned SHA-256 不符且未提供下载 URL，拒绝沿用",
+                            geo.name
+                        );
+                    }
                     geo_sha256.insert(geo.name.clone(), actual);
                     continue;
                 }
@@ -1143,9 +1455,17 @@ impl KernelManager {
             if download_budget == 0 {
                 bail!("本次 apply 下载配额已耗尽，拒绝继续下载 geodata {}", geo.name);
             }
-            let parsed = validate_http_url(geo.url.trim())?;
-            info!(url = %redact_url_for_log(geo.url.trim()), "downloading geodata");
-            let resp = self.http.get(parsed).send().await?.error_for_status()?;
+            let resp = if !geo.panel_token.is_empty() {
+                // Panel cache channel; failure is explicit and
+                // never falls back to the official URL.
+                self.fetch_panel_file(&pinned, &geo.panel_token)
+                    .await
+                    .with_context(|| format!("从面板文件缓存下载 geodata {} 失败", geo.name))?
+            } else {
+                let parsed = validate_http_url(geo.url.trim())?;
+                info!(url = %redact_url_for_log(geo.url.trim()), "downloading geodata");
+                self.http.get(parsed).send().await?.error_for_status()?
+            };
             let mut tmp = TempFileGuard::new(unique_tmp_path(&dest));
             let cap = MAX_EXTRA_DOWNLOAD_BYTES.min(download_budget);
             let (actual, used) =
@@ -1154,7 +1474,7 @@ impl KernelManager {
             if actual != pinned {
                 bail!("geodata {} SHA-256 校验失败: expected {pinned}, got {actual}", geo.name);
             }
-            tokio::fs::rename(tmp.path(), &dest).await?;
+            rename_and_sync_dir(tmp.path(), &dest).await?;
             tmp.disarm();
             geo_sha256.insert(geo.name.clone(), actual);
         }
@@ -1168,12 +1488,12 @@ impl KernelManager {
             crate::config::write_file_atomic(&path, f.content.as_bytes())?;
         }
 
-        // Update nftables rules for kernel ports & user marks. Meta is still
+        // Update nftables rules for kernel ports & stats port. Meta is still
         // persisted on failure so a later restart/supervise retry can sync
         // protection once nftables is fixed; the kernel is not started
         // below if protection was required but could not be applied.
         let nft_result = self
-            .update_kernel_nft(&ktype, req.enabled, req.ports.clone(), req.user_marks.clone())
+            .update_kernel_nft(&ktype, req.enabled, req.ports.clone(), req.stats_port)
             .await;
 
         // Save metadata
@@ -1190,8 +1510,11 @@ impl KernelManager {
             processes: req.processes.clone(),
             bin_name: bin_name.clone(),
             ports: req.ports.clone(),
-            user_marks: req.user_marks.clone(),
+            stats_port: req.stats_port,
+            stats_users: req.stats_users.clone(),
             installed_sha256,
+            archive_sha256,
+            extra_archive_sha256,
             extra_sha256,
             extra_versions,
             geo_sha256,
@@ -1224,14 +1547,34 @@ impl KernelManager {
                         processes: req.processes.clone(),
                         bin_path: bin_path.clone(),
                         dir: kdir.clone(),
+                        stats_port: req.stats_port,
+                        stats_users: req.stats_users.clone(),
+                        stats_error: String::new(),
                     }))
                 })
                 .clone()
         };
 
+        // Settle the outgoing kernel's stats counters before it is
+        // stopped: its in-memory counters die with the process, and
+        // the tail since the last telemetry round would be lost.
+        {
+            let (old_port, old_users, was_running) = {
+                let g = entry.lock().await;
+                (g.stats_port, g.stats_users.clone(), g.running)
+            };
+            if was_running && old_port > 0 && !old_users.is_empty() {
+                if let Err(err) = self.collect_kernel_stats(&ktype, old_port, &old_users).await {
+                    warn!(kernel = %ktype, %err, "stats collect before apply failed; tail traffic may be lost");
+                }
+            }
+        }
         let mut guard = entry.lock().await;
         guard.pid = 0;
         stop_children(&mut guard.children).await;
+        guard.stats_port = req.stats_port;
+        guard.stats_users = req.stats_users;
+        guard.stats_error.clear();
         guard.version = meta.installed_version;
         guard.config_hash = req.hash;
         guard.enabled = req.enabled;
@@ -1285,6 +1628,19 @@ impl KernelManager {
             bail!("内核 {ktype} 尚未配置");
         };
 
+        // Settle stats counters before any action that stops the
+        // process (its in-memory counters die with it).
+        if matches!(action.as_str(), "stop" | "start" | "restart" | "remove") {
+            let (port, users, was_running) = {
+                let g = entry.lock().await;
+                (g.stats_port, g.stats_users.clone(), g.running)
+            };
+            if was_running && port > 0 && !users.is_empty() {
+                if let Err(err) = self.collect_kernel_stats(&ktype, port, &users).await {
+                    warn!(kernel = %ktype, %err, "stats collect before control failed; tail traffic may be lost");
+                }
+            }
+        }
         let mut guard = entry.lock().await;
         match action.as_str() {
             "stop" => {
@@ -1302,7 +1658,7 @@ impl KernelManager {
                         &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
                     );
                 }
-                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), Vec::new()).await;
+                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), 0).await;
             }
             "start" => {
                 stop_children(&mut guard.children).await;
@@ -1357,7 +1713,7 @@ impl KernelManager {
                 let dir = guard.dir.clone();
                 drop(guard);
                 self.kernels.write().await.remove(&ktype);
-                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), Vec::new()).await;
+                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), 0).await;
                 let _ = tokio::fs::remove_dir_all(dir).await;
                 return Ok(KernelState {
                     r#type: ktype,
@@ -1387,11 +1743,36 @@ impl KernelManager {
         self.mux.apply(cfg).await
     }
 
+    /// Query one kernel's stats API and settle its raw counters
+    /// into monotonic per-subscription totals. Returns
+    /// (subscription_id, dir, total_bytes) for every metered user,
+    /// including zero-traffic users (absent counter = raw 0, which
+    /// is also how a restart reset is detected).
+    async fn collect_kernel_stats(
+        &self,
+        ktype: &str,
+        port: u16,
+        users: &[i64],
+    ) -> Result<Vec<(i64, &'static str, i64)>> {
+        let raw = stats_grpc::query_user_stats(port).await?;
+        let mut settlement = self.stats_settlement.lock().await;
+        let mut out = Vec::with_capacity(users.len() * 2);
+        for &sub_id in users {
+            let traffic = raw.get(&sub_id).copied().unwrap_or_default();
+            out.push((sub_id, "up", settlement.settle(ktype, sub_id, "up", traffic.up)));
+            out.push((sub_id, "down", settlement.settle(ktype, sub_id, "down", traffic.down)));
+        }
+        settlement.persist();
+        Ok(out)
+    }
+
     pub async fn status(&self) -> KernelStatus {
         let entries: Vec<Arc<Mutex<SupervisedKernel>>> = {
             self.kernels.read().await.values().cloned().collect()
         };
         let mut states = Vec::with_capacity(entries.len());
+        let mut stats_targets: Vec<(String, u16, Vec<i64>)> = Vec::new();
+        let mut stats_errors: Vec<String> = Vec::new();
         for entry in entries {
             let mut guard = entry.lock().await;
             // Reap dead children if any
@@ -1410,16 +1791,84 @@ impl KernelManager {
                 guard.running = false;
                 guard.pid = 0;
             }
+            // ACME issuance failure is otherwise silent: sing-box
+            // stays up, TLS handshakes fail, error stays empty.
+            // After a grace period, report configured ACME domains
+            // with no cert on disk in the kernel error (panel
+            // surfaces it as last_error); clear it once issued.
+            if guard.kernel_type == "singbox" && guard.running && guard.started_at > 0 {
+                const ACME_ISSUE_GRACE_MS: i64 = 600_000;
+                if chrono_now_ms() - guard.started_at > ACME_ISSUE_GRACE_MS {
+                    let missing = acme_missing_cert_domains(&guard.dir);
+                    if missing.is_empty() {
+                        if guard.error.starts_with("ACME 证书尚未签发") {
+                            guard.error.clear();
+                        }
+                    } else if guard.error.is_empty()
+                        || guard.error.starts_with("ACME 证书尚未签发")
+                    {
+                        guard.error = format!(
+                            "ACME 证书尚未签发（{}）：请检查域名解析/80 端口或 DNS 凭据，详见内核日志",
+                            missing.join(", ")
+                        );
+                    }
+                }
+            }
+            if guard.running
+                && guard.stats_port > 0
+                && !guard.stats_users.is_empty()
+                && guard.stats_error.is_empty()
+            {
+                stats_targets.push((
+                    guard.kernel_type.clone(),
+                    guard.stats_port,
+                    guard.stats_users.clone(),
+                ));
+            }
+            if !guard.stats_error.is_empty() {
+                stats_errors.push(format!("{}: {}", guard.kernel_type, guard.stats_error));
+            }
             states.push(guard.to_state(false, Vec::new()));
         }
 
-        let (counters, users, epoch, nft_available, nft_error) = self.nft.read_counters().await;
+        // Per-user metering from the kernel stats APIs, summed over
+        // kernels into the UserCounter shape the panel already
+        // ingests. A failed query reports no samples for that kernel
+        // (panel baselines stay put; the delta cap window grows)
+        // and surfaces in stats_error instead of billing zero.
+        let mut totals: HashMap<(i64, &'static str), i64> = HashMap::new();
+        for (ktype, port, users) in stats_targets {
+            match self.collect_kernel_stats(&ktype, port, &users).await {
+                Ok(samples) => {
+                    for (sub_id, dir, bytes) in samples {
+                        let slot = totals.entry((sub_id, dir)).or_insert(0);
+                        *slot = slot.saturating_add(bytes);
+                    }
+                }
+                Err(err) => {
+                    stats_errors.push(format!("{ktype} stats API 查询失败: {err}"));
+                }
+            }
+        }
+        let mut users: Vec<UserCounter> = totals
+            .into_iter()
+            .map(|((id, dir), bytes)| UserCounter {
+                id,
+                dir: dir.to_string(),
+                bytes,
+            })
+            .collect();
+        users.sort_by_key(|u| (u.id, u.dir.clone()));
+        let stats_error: String = stats_errors.join("; ").chars().take(512).collect();
+
+        let (counters, epoch, nft_available, nft_error) = self.nft.read_counters().await;
         let mux = Some(self.mux.state().await);
 
         KernelStatus {
             kernels: states,
             counters,
             users,
+            stats_error,
             user_ips: Vec::<UserOnlineIp>::new(),
             epoch,
             nft_available,
@@ -1448,6 +1897,20 @@ impl KernelManager {
         for entry in entries {
             let mut guard = entry.lock().await;
             if !guard.enabled {
+                continue;
+            }
+            if !kernel_has_work(
+                &guard.kernel_type,
+                guard.processes.is_empty(),
+                guard.args.is_empty(),
+            ) {
+                if guard.running || !guard.children.is_empty() {
+                    stop_children(&mut guard.children).await;
+                }
+                guard.running = false;
+                guard.pid = 0;
+                guard.enabled = false;
+                guard.error.clear();
                 continue;
             }
             let mut dead = guard.children.is_empty();
@@ -1492,8 +1955,7 @@ impl KernelManager {
             let ktype = guard.kernel_type.clone();
             if let Err(err) = self.prepare_kernel_start(&ktype, &dir).await {
                 guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
-                let backoff_secs =
-                    (5u64 << (guard.consecutive_failures.saturating_sub(1).min(4))).min(60);
+                let backoff_secs = restart_backoff_secs(guard.consecutive_failures);
                 warn!(
                     kernel = %ktype,
                     %err,
@@ -1507,8 +1969,7 @@ impl KernelManager {
 
             guard.restarts += 1;
             guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
-            let backoff_secs =
-                (5u64 << (guard.consecutive_failures.saturating_sub(1).min(4))).min(60);
+            let backoff_secs = restart_backoff_secs(guard.consecutive_failures);
             warn!(
                 kernel = %guard.kernel_type,
                 restarts = guard.restarts,
@@ -1533,19 +1994,59 @@ impl KernelManager {
         }
     }
 
+    /// Fetch one file from the panel file cache:
+    /// `GET {panel_http_base}/api/v1/open_api/kernel/file/{sha256}?token=...`.
+    /// The base comes only from the agent's own config; the panel
+    /// supplies just the token and the pinned hash (which is also
+    /// the cache key — the caller still verifies the streamed
+    /// content against it). No panel base or a malformed token is
+    /// an explicit error: this channel never falls back to a
+    /// direct GitHub/official download. The token-bearing URL is
+    /// never logged or embedded in errors (reqwest errors are
+    /// stripped of their URL).
+    async fn fetch_panel_file(&self, sha256: &str, token: &str) -> Result<reqwest::Response> {
+        validate_panel_file_token(token)?;
+        let Some(base) = self.panel_http_base.as_deref() else {
+            bail!(
+                "面板下发了 panelToken，但 agent 未配置可用的面板 HTTP 地址（scheme 配置无效），拒绝回退 GitHub/官方源直连"
+            );
+        };
+        let url = panel_kernel_file_url(base, sha256, token)?;
+        let label = panel_kernel_file_label(base, sha256);
+        info!(url = %label, "downloading from panel file cache");
+        let resp = self
+            .panel_http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("从面板文件缓存下载失败: {label}"))?;
+        if !resp.status().is_success() {
+            // Redirects land here too (Policy::none): the panel
+            // must serve the file itself.
+            bail!(
+                "面板文件缓存返回 HTTP {} ({label})，拒绝回退 GitHub/官方源直连；请检查面板缓存是否就绪、下载令牌是否过期",
+                resp.status()
+            );
+        }
+        Ok(resp)
+    }
+
     async fn install_binary(
         &self,
         dl: &KernelDownload,
         version: &str,
         dest_bin: &Path,
         max_bytes: usize,
-    ) -> Result<(String, usize, String)> {
+    ) -> Result<(String, usize, String, String)> {
+        validate_version_str(version)?;
         let go_arch = go_arch_name();
         let mapped_arch = dl
             .arch_map
             .get(go_arch)
             .cloned()
             .unwrap_or_else(|| go_arch.to_string());
+        validate_arch_str(&mapped_arch)?;
 
         let mut resolved_version = version.trim().trim_start_matches('v').to_string();
         let mut download_url = dl
@@ -1556,118 +2057,122 @@ impl KernelManager {
         // Fail before any network traffic when it is absent/invalid.
         let expected_sha = required_expected_sha(dl, &mapped_arch)?;
 
-        // Resolve via GitHub releases API only to find the latest tag /
-        // asset URL; its digest field is same-origin and not trusted.
-        if let Some(gh) = &dl.github {
-            if !validate_github_repo(&gh.repo) {
-                bail!("非法的 GitHub 仓库名: {}", gh.repo);
+        // Panel file-cache channel: a token for this host's mapped
+        // arch means the panel has the pinned archive cached and
+        // the version is already concrete. Fetch from the panel
+        // origin only — no GitHub API latest resolution first, and
+        // no fallback to direct download on any failure.
+        let resp = if let Some(token) = dl.panel_tokens.get(&mapped_arch) {
+            validate_panel_file_token(token)?;
+            if resolved_version == "latest" || resolved_version.is_empty() {
+                bail!(
+                    "面板文件缓存通道要求具体版本号（panelTokens 已下发但版本为 latest/空），拒绝先走 GitHub API 解析 latest；请在面板指定具体版本"
+                );
             }
-            if !gh.proxy.trim().is_empty() {
-                validate_http_url(&gh.proxy)?;
-            }
-            if resolved_version == "latest" {
-                let api_url = if resolved_version == "latest" {
-                    format!("https://api.github.com/repos/{}/releases/latest", gh.repo)
-                } else {
-                    let tag = if gh.tag.trim().is_empty() {
-                        format!("v{resolved_version}")
+            self.fetch_panel_file(&expected_sha, token).await?
+        } else {
+            // Resolve via GitHub releases API only to find the latest tag /
+            // asset URL; its digest field is same-origin and not trusted.
+            if let Some(gh) = &dl.github {
+                if !validate_github_repo(&gh.repo) {
+                    bail!("非法的 GitHub 仓库名: {}", gh.repo);
+                }
+                if resolved_version == "latest" {
+                    let api_url = if resolved_version == "latest" {
+                        format!("https://api.github.com/repos/{}/releases/latest", gh.repo)
                     } else {
-                        gh.tag.trim().to_string()
+                        let tag = if gh.tag.trim().is_empty() {
+                            format!("v{resolved_version}")
+                        } else {
+                            gh.tag.trim().to_string()
+                        };
+                        if !validate_github_tag(&tag) {
+                            bail!("非法的 GitHub release tag: {tag}");
+                        }
+                        format!(
+                            "https://api.github.com/repos/{}/releases/tags/{tag}",
+                            gh.repo
+                        )
                     };
-                    if !validate_github_tag(&tag) {
-                        bail!("非法的 GitHub release tag: {tag}");
-                    }
-                    format!(
-                        "https://api.github.com/repos/{}/releases/tags/{tag}",
-                        gh.repo
-                    )
-                };
-                let gh_json: Option<serde_json::Value> = match self.http.get(&api_url).send().await {
-                    Ok(resp) if resp.status().is_success() => match resp.json().await {
-                        Ok(j) => Some(j),
-                        Err(e) => {
-                            if resolved_version == "latest" {
-                                return Err(e).context("解析 GitHub Release API 响应失败");
+                    let gh_json: Option<serde_json::Value> = match self.http.get(&api_url).send().await {
+                        Ok(resp) if resp.status().is_success() => match read_json_capped(resp, 4 * 1024 * 1024).await {
+                            Ok(j) => Some(j),
+                            Err(e) => {
+                                if resolved_version == "latest" {
+                                    return Err(e).context("解析 GitHub Release API 响应失败");
+                                }
+                                warn!(url = %api_url, %e, "failed to parse GitHub Release API response, continuing with fallback checksum if available");
+                                None
                             }
-                            warn!(url = %api_url, %e, "failed to parse GitHub Release API response, continuing with fallback checksum if available");
+                        },
+                        Ok(resp) => {
+                            if resolved_version == "latest" {
+                                bail!(
+                                    "GitHub Release API 返回错误状态 {} ({})",
+                                    resp.status(),
+                                    api_url
+                                );
+                            }
+                            warn!(url = %api_url, status = %resp.status(), "GitHub Release API returned non-success, continuing with fallback checksum if available");
                             None
                         }
-                    },
-                    Ok(resp) => {
+                        Err(e) => {
+                            if resolved_version == "latest" {
+                                return Err(e)
+                                    .with_context(|| format!("请求 GitHub Release API 失败 ({api_url})"));
+                            }
+                            warn!(url = %api_url, %e, "GitHub Release API request failed, continuing with fallback checksum if available");
+                            None
+                        }
+                    };
+                    if let Some(json) = gh_json {
                         if resolved_version == "latest" {
-                            bail!(
-                                "GitHub Release API 返回错误状态 {} ({})",
-                                resp.status(),
-                                api_url
-                            );
+                            if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
+                                resolved_version = tag.trim_start_matches('v').to_string();
+                                validate_version_str(&resolved_version)?;
+                            }
                         }
-                        warn!(url = %api_url, status = %resp.status(), "GitHub Release API returned non-success, continuing with fallback checksum if available");
-                        None
-                    }
-                    Err(e) => {
-                        if resolved_version == "latest" {
-                            return Err(e)
-                                .with_context(|| format!("请求 GitHub Release API 失败 ({api_url})"));
+                        if resolved_version == "latest" || resolved_version.is_empty() {
+                            bail!("无法从 GitHub API 解析最新版本（可能受限流或网络限制），请指定具体版本号");
                         }
-                        warn!(url = %api_url, %e, "GitHub Release API request failed, continuing with fallback checksum if available");
-                        None
-                    }
-                };
-                if let Some(json) = gh_json {
-                    if resolved_version == "latest" {
-                        if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
-                            resolved_version = tag.trim_start_matches('v').to_string();
-                        }
-                    }
-                    if resolved_version == "latest" || resolved_version.is_empty() {
-                        bail!("无法从 GitHub API 解析最新版本（可能受限流或网络限制），请指定具体版本号");
-                    }
-                    let wanted_asset = gh
-                        .asset
-                        .replace("{VERSION}", &resolved_version)
-                        .replace("{ARCH}", &mapped_arch);
-                    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
-                        for asset in assets {
-                            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            if name == wanted_asset {
-                                if let Some(u) = asset
-                                    .get("browser_download_url")
-                                    .and_then(|v| v.as_str())
-                                {
-                                    download_url = if gh.proxy.trim().is_empty() {
-                                        u.to_string()
-                                    } else {
-                                        format!(
-                                            "{}/{}",
-                                            gh.proxy.trim().trim_end_matches('/'),
-                                            u.trim_start_matches('/')
-                                        )
-                                    };
+                        let wanted_asset = gh
+                            .asset
+                            .replace("{VERSION}", &resolved_version)
+                            .replace("{ARCH}", &mapped_arch);
+                        if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+                            for asset in assets {
+                                let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if name == wanted_asset {
+                                    if let Some(u) = asset
+                                        .get("browser_download_url")
+                                        .and_then(|v| v.as_str())
+                                    {
+                                        download_url = u.to_string();
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
                 }
             }
-        }
 
-        if resolved_version == "latest" || resolved_version.is_empty() {
-            bail!("无法确定内核下载版本号，请指定具体版本");
-        }
+            if resolved_version == "latest" || resolved_version.is_empty() {
+                bail!("无法确定内核下载版本号，请指定具体版本");
+            }
 
-        download_url = download_url
-            .replace("{VERSION}", &resolved_version)
-            .replace("{ARCH}", &mapped_arch);
-        let parsed_dl_url = validate_http_url(&download_url)?;
+            download_url = download_url
+                .replace("{VERSION}", &resolved_version)
+                .replace("{ARCH}", &mapped_arch);
+            let parsed_dl_url = validate_http_url(&download_url)?;
 
-        info!(url = %redact_url_for_log(&download_url), "downloading kernel binary");
-        let resp = self
-            .http
-            .get(parsed_dl_url)
-            .send()
-            .await?
-            .error_for_status()?;
+            info!(url = %redact_url_for_log(&download_url), "downloading kernel binary");
+            self.http
+                .get(parsed_dl_url)
+                .send()
+                .await?
+                .error_for_status()?
+        };
         if let Some(parent) = dest_bin.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -1702,11 +2207,176 @@ impl KernelManager {
         // Record the extracted binary's own hash (the spec hash covers
         // the archive) so later starts can re-verify the installed file.
         let bin_sha256 = hash_file_sha256(bin_tmp.path())?;
-        tokio::fs::rename(bin_tmp.path(), dest_bin).await?;
+        rename_and_sync_dir(bin_tmp.path(), dest_bin).await?;
         bin_tmp.disarm();
-        Ok((resolved_version, downloaded, bin_sha256))
+        Ok((resolved_version, downloaded, bin_sha256, actual))
     }
 
+}
+
+
+/// Returns a degradation note when the sing-box binary lacks
+/// with_v2ray_api (block stripped from config.json), empty when
+/// metering is intact. The binary hash was already re-verified by
+/// the caller; `version` runs with the same privilege shaping as
+/// the kernel itself.
+async fn strip_singbox_v2ray_api_if_unsupported(
+    k: &SupervisedKernel,
+    kernel_ids: Option<(u32, u32)>,
+) -> String {
+    let config_path = k.dir.join("config.json");
+    let Ok(raw) = std::fs::read_to_string(&config_path) else {
+        return String::new();
+    };
+    let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return String::new();
+    };
+    if cfg
+        .get("experimental")
+        .and_then(|e| e.get("v2ray_api"))
+        .is_none()
+    {
+        // Already stripped (or panel rendered none): metering is
+        // degraded only if we were asked to meter.
+        return if k.stats_users.is_empty() {
+            String::new()
+        } else {
+            "sing-box 二进制不含 with_v2ray_api，per-user 计量不可用（官方构建限制）".into()
+        };
+    }
+    if singbox_has_v2ray_api(&k.bin_path, &k.dir, kernel_ids).await {
+        return String::new();
+    }
+    if let Some(exp) = cfg.get_mut("experimental").and_then(|e| e.as_object_mut()) {
+        exp.remove("v2ray_api");
+        if exp.is_empty() {
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.remove("experimental");
+            }
+        }
+    }
+    match serde_json::to_string_pretty(&cfg) {
+        Ok(text) => {
+            if let Err(err) = crate::config::write_file_atomic(&config_path, text.as_bytes()) {
+                warn!(%err, "failed to strip v2ray_api from sing-box config");
+            }
+        }
+        Err(err) => warn!(%err, "failed to serialize stripped sing-box config"),
+    }
+    "sing-box 二进制不含 with_v2ray_api，per-user 计量不可用（官方构建限制）".into()
+}
+
+async fn singbox_has_v2ray_api(
+    bin: &Path,
+    dir: &Path,
+    kernel_ids: Option<(u32, u32)>,
+) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.arg("version")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    crate::privs::clean_env_tokio(&mut cmd);
+    kernel_privs::configure_child(&mut cmd, kernel_ids);
+    let output = timeout(Duration::from_secs(5), cmd.output()).await;
+    match output {
+        Ok(Ok(out)) => parse_singbox_version_tags(&String::from_utf8_lossy(&out.stdout)),
+        _ => false,
+    }
+}
+
+/// `sing-box version` prints a `Tags: with_quic,with_utls,...` line.
+fn parse_singbox_version_tags(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.trim()
+            .strip_prefix("Tags:")
+            .map(|tags| tags.split(',').any(|t| t.trim() == "with_v2ray_api"))
+            .unwrap_or(false)
+    })
+}
+
+/// A kernel with no process specs and no args has nothing to run
+/// (e.g. snell/mieru whose inbounds were all deleted but whose
+/// persisted meta still says enabled). Starting the bare binary
+/// crash-loops (snell picks a random port and exits), so such
+/// kernels are treated as stopped everywhere.
+fn kernel_has_work(kernel_type: &str, processes_empty: bool, args_empty: bool) -> bool {
+    // xray/sing-box always render a config file and run with args;
+    // snell/mieru run one process per inbound.
+    if matches!(kernel_type, "snell" | "mieru") {
+        !processes_empty
+    } else {
+        !(processes_empty && args_empty)
+    }
+}
+
+/// Restart backoff: 5s doubling to 60s, then 300s once a kernel has
+/// failed 10+ times in a row so a permanently broken config does
+/// not churn CPU/logs forever. Stable uptime resets the counter.
+fn restart_backoff_secs(consecutive_failures: u32) -> u64 {
+    if consecutive_failures >= 10 {
+        300
+    } else {
+        (5u64 << (consecutive_failures.saturating_sub(1).min(4))).min(60)
+    }
+}
+
+/// Create a kernel-writable directory (sing-box ACME store, mita
+/// run dir) without ever following a symlink. The kernel uid owns
+/// the contents, so a compromised kernel (or a pre-planted link in
+/// a restored data dir) could otherwise point `acme` at e.g.
+/// `/etc/flyx-agent` and have the agent's chown/chmod — and the
+/// kernel's own cert writes — land outside the kernel dir.
+/// Fail closed: a symlinked/non-directory path refuses the start.
+fn ensure_kernel_writable_dir(
+    dir: &Path,
+    ids: Option<(u32, u32)>,
+    mode: u32,
+) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!(
+                    "{} 不是真实目录（可能是符号链接重定向），拒绝启动内核；请检查并移除后重试",
+                    dir.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(dir)
+                .with_context(|| format!("创建目录失败: {}", dir.display()))?;
+            // Re-check after creation: what we made must be a real
+            // directory, not something swapped in concurrently.
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("{} 创建后不是真实目录，拒绝启动内核", dir.display());
+            }
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("检查目录失败: {}", dir.display()));
+        }
+    }
+    // The agent itself is unprivileged: once a previous start handed
+    // the directory to the kernel uid it can neither chown nor chmod
+    // it again. That state is already exactly what we want, so only
+    // adjust ownership/mode when they do not already match.
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if let Some((uid, gid)) = ids {
+        if meta.uid() != uid || meta.gid() != gid {
+            use std::os::unix::fs::chown;
+            chown(dir, Some(uid), Some(gid))
+                .with_context(|| format!("chown {} 失败", dir.display()))?;
+        }
+    }
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o7777 != mode {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("设置 {} 权限失败", dir.display()))?;
+    }
+    Ok(())
 }
 
 async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
@@ -1737,33 +2407,26 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
     // M6 fail-closed: a root agent that cannot drop to the per-kernel
     // identity refuses to start instead of running the kernel as root.
     let kernel_ids = kernel_privs::process_ids(&k.kernel_type)?;
+    if k.kernel_type == "singbox" && k.stats_port > 0 {
+        // Official sing-box builds lack with_v2ray_api and refuse
+        // the rendered experimental.v2ray_api block at startup.
+        // Strip it for such binaries (metering degraded, reported
+        // via stats_error) instead of taking the kernel down;
+        // custom builds with the tag keep per-user metering.
+        k.stats_error = strip_singbox_v2ray_api_if_unsupported(k, kernel_ids).await;
+    }
     kernel_privs::prepare_permissions(&k.dir, kernel_ids)?;
     if k.kernel_type == "singbox" {
         // sing-box ACME stores account/certs in ./acme under the kernel
         // dir; the kernel uid needs write access there (the rest of
         // the dir stays read-only for it).
-        let acme_dir = k.dir.join("acme");
-        let _ = std::fs::create_dir_all(&acme_dir);
-        if let Some((uid, gid)) = kernel_ids {
-            use std::os::unix::fs::chown;
-            let _ = chown(&acme_dir, Some(uid), Some(gid));
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
-            &acme_dir,
-            std::fs::Permissions::from_mode(0o700),
-        );
+        ensure_kernel_writable_dir(&k.dir.join("acme"), kernel_ids, 0o700)?;
     }
     if k.kernel_type == "mieru" {
         // mita binds its RPC socket at /var/run/mita/mita.sock and
         // fails to start when the directory does not exist (/run is
         // tmpfs, so recreate it on every start).
-        let run_dir = Path::new("/run/mita");
-        let _ = std::fs::create_dir_all(run_dir);
-        if let Some((uid, gid)) = kernel_ids {
-            use std::os::unix::fs::chown;
-            let _ = chown(run_dir, Some(uid), Some(gid));
-        }
+        ensure_kernel_writable_dir(Path::new("/run/mita"), kernel_ids, 0o755)?;
     }
     let specs = if k.processes.is_empty() {
         vec![ProcessSpec {
@@ -1963,10 +2626,46 @@ fn redact_url_for_log(raw: &str) -> String {
     }
 }
 
-fn validate_http_url(raw: &str) -> Result<url::Url> {
+/// Official kernel/geodata download hosts. Panel-supplied download
+/// URLs (kernel, extras, geodata, checksum) must land on one of
+/// these or on an agent-locally configured mirror host
+/// (`--download-hosts` / FLYX_DOWNLOAD_HOSTS / config
+/// `download_hosts`), over https. There is no panel-relay URL
+/// shape anymore: restricted-network downloads use the panel file
+/// cache, whose endpoint the agent builds from its own panel
+/// config (see `panel_kernel_file_url`), never from a
+/// panel-supplied URL. The archive hash pin still applies on top;
+/// the allowlist stops a compromised panel from pointing the
+/// agent at arbitrary hosts.
+const OFFICIAL_DOWNLOAD_HOSTS: [&str; 7] = [
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "codeload.github.com",
+    "dl.nssurge.com",
+];
+
+fn download_host_allowed(host: &str, port: Option<u16>) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if OFFICIAL_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+        return port.is_none() || port == Some(443);
+    }
+    crate::config::download_hosts().iter().any(|entry| {
+        match entry.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => {
+                h == host && p.parse::<u16>().ok() == port.or(Some(443))
+            }
+            _ => entry == &host,
+        }
+    })
+}
+
+fn validate_download_url(raw: &str) -> Result<url::Url> {
     let url = url::Url::parse(raw.trim()).map_err(|e| anyhow::anyhow!("非法 URL: {e}"))?;
-    if url.scheme() != "https" {
-        bail!("仅支持 https 下载地址");
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("下载 URL 不允许携带 userinfo");
     }
     let Some(host) = url.host_str().map(str::trim).filter(|s| !s.is_empty()) else {
         bail!("URL 缺少主机名");
@@ -1980,9 +2679,137 @@ fn validate_http_url(raw: &str) -> Result<url::Url> {
             bail!("禁止下载内网或保留 IP 地址");
         }
     }
+    if url.scheme() != "https" {
+        bail!("仅支持 https 下载地址");
+    }
+    if !download_host_allowed(host, url.port()) {
+        bail!(
+            "下载主机 {host} 不在 allowlist（官方发布主机或 agent 本地配置的 download_hosts 镜像），拒绝下载"
+        );
+    }
     Ok(url)
 }
 
+/// Back-compat name: every panel-supplied download URL goes
+/// through the allowlist check.
+fn validate_http_url(raw: &str) -> Result<url::Url> {
+    validate_download_url(raw)
+}
+
+/// Validate a panel file-cache download token's charset/length.
+/// Tokens are expected to be URL-safe already; whitespace,
+/// control and non-ASCII bytes are rejected, and anything
+/// outside the RFC 3986 unreserved set is percent-encoded when
+/// the URL is built, so a token can never break out of its
+/// query parameter. The error never echoes the token.
+fn validate_panel_file_token(token: &str) -> Result<()> {
+    if token.is_empty() || token.len() > 1024 {
+        bail!("面板下发的 panelToken 为空或过长，拒绝下载（不回退 GitHub/官方源直连）");
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("面板下发的 panelToken 含非法字符，拒绝下载（不回退 GitHub/官方源直连）");
+    }
+    Ok(())
+}
+
+fn percent_encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Validate the panel base URL (agent's own config): http(s)
+/// origin — a path prefix is allowed — with no
+/// query/fragment/userinfo, returned without trailing `/`.
+fn normalize_panel_http_base(raw: &str) -> Result<String> {
+    let base = raw.trim().trim_end_matches('/');
+    let rest = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("agent 配置的面板地址不是 http(s) URL，无法走面板文件缓存通道")
+        })?;
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty()
+        || rest.bytes().any(|b| !b.is_ascii_graphic())
+        || rest.contains(['?', '#', '@'])
+    {
+        bail!("agent 配置的面板地址格式无效，无法走面板文件缓存通道");
+    }
+    Ok(base.to_string())
+}
+
+/// Panel file-cache endpoint for one pinned file:
+/// `{base}/api/v1/open_api/kernel/file/{sha256}?token={token}`.
+/// `sha256` must be the panel-pinned 64-hex hash (normalized to
+/// lowercase); it is both the cache key and the hash the caller
+/// verifies the streamed content against. The returned URL
+/// contains the token — never log it; use
+/// [`panel_kernel_file_label`] for messages.
+fn panel_kernel_file_url(base: &str, sha256: &str, token: &str) -> Result<String> {
+    validate_panel_file_token(token)?;
+    if !is_valid_sha256_hex(sha256) {
+        bail!("面板文件缓存通道的 SHA-256 格式非法（须为 64 位十六进制），拒绝下载");
+    }
+    let base = normalize_panel_http_base(base)?;
+    Ok(format!(
+        "{base}/api/v1/open_api/kernel/file/{}?token={}",
+        sha256.trim().to_ascii_lowercase(),
+        percent_encode_query_value(token)
+    ))
+}
+
+/// Token-free form of the panel file-cache endpoint, safe for
+/// logs/errors.
+fn panel_kernel_file_label(base: &str, sha256: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    format!(
+        "{base}/api/v1/open_api/kernel/file/{}?token=<redacted>",
+        sha256.trim().to_ascii_lowercase()
+    )
+}
+
+/// Kernel/extra version strings are spliced into download URLs and
+/// GitHub API paths; restrict the charset so `../` etc. can never
+/// traverse to another repo/path. `latest` and empty are allowed
+/// here (resolved/pinned rules apply elsewhere).
+fn validate_version_str(version: &str) -> Result<()> {
+    let v = version.trim();
+    if v.is_empty() || v == "latest" {
+        return Ok(());
+    }
+    let v = v.trim_start_matches('v');
+    if v.is_empty()
+        || v.len() > 64
+        || v.contains("..")
+        || !v
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        || !v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        bail!("非法版本号: {version}");
+    }
+    Ok(())
+}
+
+fn validate_arch_str(arch: &str) -> Result<()> {
+    if arch.is_empty()
+        || arch.len() > 32
+        || !arch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        bail!("非法架构名: {arch}");
+    }
+    Ok(())
+}
 fn validate_github_repo(repo: &str) -> bool {
     let Some((owner, name)) = repo.trim().split_once('/') else {
         return false;
@@ -2018,10 +2845,26 @@ fn validate_download_spec(dl: &KernelDownload) -> Result<()> {
         // expected-hash source (M20 same-origin checksum).
         validate_http_url(&dl.checksum_url)?;
     }
+    for arch in dl.arch_map.values() {
+        validate_arch_str(arch)?;
+    }
     for (arch, hash) in &dl.sha256 {
         if !is_valid_sha256_hex(hash) {
             bail!("下载规格 SHA-256 格式非法 (arch={arch})，拒绝安装");
         }
+    }
+    // Panel file-cache tokens: keyed by mapped arch, each token
+    // charset/length-checked up front so a malformed spec fails
+    // before any download (and never silently downgrades to the
+    // direct channel). Errors name the arch, never the token.
+    if dl.panel_tokens.len() > MAX_PANEL_TOKENS {
+        bail!("panelTokens 条目过多: {} > {MAX_PANEL_TOKENS}", dl.panel_tokens.len());
+    }
+    for (arch, token) in &dl.panel_tokens {
+        validate_arch_str(arch)
+            .map_err(|_| anyhow::anyhow!("panelTokens 的 arch 名非法: {arch}，拒绝安装"))?;
+        validate_panel_file_token(token)
+            .map_err(|_| anyhow::anyhow!("panelTokens[{arch}] 令牌格式非法，拒绝安装"))?;
     }
     if let Some(gh) = &dl.github {
         if !validate_github_repo(&gh.repo) {
@@ -2029,9 +2872,6 @@ fn validate_download_spec(dl: &KernelDownload) -> Result<()> {
         }
         if !gh.tag.trim().is_empty() && !validate_github_tag(&gh.tag) {
             bail!("非法的 GitHub release tag: {}", gh.tag);
-        }
-        if !gh.proxy.trim().is_empty() {
-            validate_http_url(&gh.proxy)?;
         }
     }
     Ok(())
@@ -2044,6 +2884,153 @@ fn unique_tmp_path(dest: &Path) -> PathBuf {
         ".{fname}.{}.{suffix:016x}.tmp",
         std::process::id()
     ))
+}
+
+/// Whether `name` matches the `unique_tmp_path` shape
+/// `.{fname}.{pid}.{16-hex}.tmp` (fname itself may contain dots).
+fn is_download_tmp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let mut parts = rest.rsplitn(3, '.');
+    let (Some(hex), Some(pid), Some(fname)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !fname.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !pid.is_empty()
+        && hex.len() == 16
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn sweep_stale_download_tmps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Only regular files (never symlinks/dirs) with our tmp
+        // shape; anything else in the kernel dir is left alone.
+        if is_download_tmp_name(name)
+            && entry
+                .file_type()
+                .is_ok_and(|t| t.is_file() && !t.is_symlink())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// True when a redirect chain that started on https would hop to
+/// http. Downloads are https-only, so this is a downgrade that
+/// must never be followed.
+fn redirect_is_downgrade(previous: &[url::Url], next: &url::Url) -> bool {
+    next.scheme() == "http" && previous.iter().any(|u| u.scheme() == "https")
+}
+
+/// Rename a verified tmp file into place and fsync the parent
+/// directory, so a crash cannot resurrect the old name pointing
+/// at a zero-length/half-written file (the tmp contents are
+/// fsynced before this by the download/extract writers).
+async fn rename_and_sync_dir(tmp: &Path, dest: &Path) -> Result<()> {
+    tokio::fs::rename(tmp, dest).await?;
+    if let Some(parent) = dest.parent() {
+        if let Ok(dir) = tokio::fs::File::open(parent).await {
+            let _ = dir.sync_all().await;
+        }
+    }
+    Ok(())
+}
+
+/// ACME domains configured in a rendered sing-box config
+/// (`inbounds[].tls.acme.domain`, string or array).
+fn acme_domains_from_config(cfg: &serde_json::Value) -> Vec<String> {
+    let mut domains = Vec::new();
+    if let Some(inbounds) = cfg.get("inbounds").and_then(|v| v.as_array()) {
+        for ib in inbounds {
+            let Some(domain) = ib
+                .get("tls")
+                .and_then(|t| t.get("acme"))
+                .and_then(|a| a.get("domain"))
+            else {
+                continue;
+            };
+            match domain {
+                serde_json::Value::String(d) => domains.push(d.clone()),
+                serde_json::Value::Array(list) => {
+                    for d in list.iter().filter_map(|v| v.as_str()) {
+                        domains.push(d.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    domains
+        .into_iter()
+        .filter(|d| {
+            !d.is_empty()
+                && d.len() <= 253
+                && !d.contains('/')
+                && !d.contains("..")
+                && d.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '*'))
+        })
+        .collect()
+}
+
+/// Whether a non-empty `{domain}.crt` exists under the sing-box
+/// ACME data dir (certmagic layout
+/// `certificates/<issuer>/<domain>/<domain>.crt`, searched to a
+/// bounded depth so layout tweaks do not false-alarm).
+fn acme_cert_present(acme_dir: &Path, domain: &str) -> bool {
+    fn search(dir: &Path, wanted: &str, depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() && !ft.is_symlink() {
+                if search(&entry.path(), wanted, depth + 1) {
+                    return true;
+                }
+            } else if ft.is_file()
+                && entry.file_name().to_str() == Some(wanted)
+                && entry.metadata().is_ok_and(|m| m.len() > 0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    search(acme_dir, &format!("{domain}.crt"), 0)
+}
+
+/// Configured ACME domains with no issued cert on disk yet.
+/// ACME issuance happens inside sing-box after start; without
+/// this check a failed issuance (DNS/HTTP-01 unreachable, rate
+/// limit) leaves the process "running" with every TLS handshake
+/// failing and nothing in the reported kernel error.
+fn acme_missing_cert_domains(kernel_dir: &Path) -> Vec<String> {
+    let config_path = kernel_dir.join("config.json");
+    let Ok(raw) = std::fs::read(&config_path) else {
+        return Vec::new();
+    };
+    if raw.len() > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let acme_dir = kernel_dir.join("acme");
+    acme_domains_from_config(&cfg)
+        .into_iter()
+        .filter(|d| !acme_cert_present(&acme_dir, d))
+        .collect()
 }
 
 
@@ -2170,6 +3157,20 @@ fn validate_apply_request(req: &KernelApplyRequest) -> Result<()> {
     if req.extras.len() > MAX_EXTRAS {
         bail!("附加组件过多: {} > {MAX_EXTRAS}", req.extras.len());
     }
+    if req.stats_users.len() > 8192 || req.stats_users.iter().any(|id| *id <= 0) {
+        bail!("statsUsers 非法");
+    }
+    if req.stats_port != 0
+        && !(STATS_PORT_RANGE_START..STATS_PORT_RANGE_END).contains(&req.stats_port)
+    {
+        bail!(
+            "statsPort {} 不在保留段 {STATS_PORT_RANGE_START}-{STATS_PORT_RANGE_END}",
+            req.stats_port
+        );
+    }
+    if req.stats_port > 0 && req.ports.iter().any(|p| p.port == req.stats_port) {
+        bail!("statsPort {} 与入站端口冲突", req.stats_port);
+    }
     if req.geo_data.len() > MAX_GEO_FILES {
         bail!("geodata 文件过多: {} > {MAX_GEO_FILES}", req.geo_data.len());
     }
@@ -2183,11 +3184,13 @@ fn validate_apply_request(req: &KernelApplyRequest) -> Result<()> {
     if req.version.len() > 128 || req.hash.len() > 256 {
         bail!("version/hash 字段过长");
     }
+    validate_version_str(&req.version)?;
     validate_kernel_args(&ktype, &req.args)?;
     if let Some(dl) = &req.download {
         validate_download_spec(dl)?;
     }
     for e in &req.extras {
+        validate_version_str(&e.version)?;
         if !is_safe_rel_path(&e.name) {
             bail!("非法附加组件路径: {}", e.name);
         }
@@ -2215,7 +3218,18 @@ fn validate_apply_request(req: &KernelApplyRequest) -> Result<()> {
         {
             bail!("geodata 文件名不能覆盖元数据或可执行文件: {}", geo.name);
         }
-        if !geo.url.trim().is_empty() && !is_valid_sha256_hex(&geo.sha256) {
+        if !geo.panel_token.is_empty() {
+            validate_panel_file_token(&geo.panel_token).map_err(|_| {
+                anyhow::anyhow!("geodata {} 的 panelToken 格式非法，拒绝下载", geo.name)
+            })?;
+        }
+        // Either download channel (official URL or panel cache
+        // token, the latter with a possibly empty URL) requires
+        // the pinned hash: it is the cache key and the
+        // verification hash on the panel channel.
+        if (!geo.url.trim().is_empty() || !geo.panel_token.is_empty())
+            && !is_valid_sha256_hex(&geo.sha256)
+        {
             bail!("geodata {} 未提供 pinned SHA-256，拒绝下载未经校验的数据文件", geo.name);
         }
     }
@@ -2294,6 +3308,18 @@ fn required_expected_sha(dl: &KernelDownload, mapped_arch: &str) -> Result<Strin
             "下载规格未提供 SHA-256（arch={mapped_arch}），拒绝下载/安装未经面板 pinned hash 校验的二进制；请更新面板的内核下载规格"
         ),
     }
+}
+
+/// Panel-pinned archive hash for this host's arch (same selection
+/// as install). Used to detect pin changes at the same version.
+fn expected_archive_sha(dl: &KernelDownload) -> Result<String> {
+    let go_arch = go_arch_name();
+    let mapped_arch = dl
+        .arch_map
+        .get(go_arch)
+        .cloned()
+        .unwrap_or_else(|| go_arch.to_string());
+    required_expected_sha(dl, &mapped_arch)
 }
 
 fn hash_file_sha256(path: &Path) -> Result<String> {
@@ -2394,6 +3420,24 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Read a JSON response body with a hard byte cap (streamed, so an
+/// oversized body is rejected without buffering it whole).
+async fn read_json_capped(mut resp: reqwest::Response, cap: usize) -> Result<serde_json::Value> {
+    if let Some(len) = resp.content_length() {
+        if len > cap as u64 {
+            bail!("响应体过大（{len} 字节，上限 {cap}）");
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("读取响应失败")? {
+        if buf.len() + chunk.len() > cap {
+            bail!("响应体超过大小上限 {cap} 字节");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).context("解析 JSON 响应失败")
+}
+
 async fn stream_response_to_file_and_sha256(
     mut resp: reqwest::Response,
     dest: &Path,
@@ -2414,7 +3458,9 @@ async fn stream_response_to_file_and_sha256(
         .await?;
     let mut hasher = Sha256::new();
     let mut total = 0usize;
-    while let Some(chunk) = resp.chunk().await? {
+    // without_url: on the panel-cache channel the response URL
+    // carries the download token, which must never reach an error.
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? {
         total = total.saturating_add(chunk.len());
         if total > max_bytes {
             bail!("下载内容超出上限 {max_bytes} 字节");
@@ -2422,7 +3468,14 @@ async fn stream_response_to_file_and_sha256(
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
     }
+    if total == 0 {
+        bail!("下载内容为空");
+    }
     file.flush().await?;
+    // Durable before the caller hash-checks and renames into
+    // place; otherwise a crash can leave the destination name
+    // pointing at a truncated file.
+    file.sync_all().await?;
     Ok((
         hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(),
         total,
@@ -2438,6 +3491,7 @@ fn copy_bounded_to_file<R: Read>(mut reader: R, out_path: &Path) -> Result<()> {
     if copied > MAX_EXTRACT_BYTES {
         bail!("解压文件体积超过限制");
     }
+    out.sync_all()?;
     Ok(())
 }
 
@@ -2663,6 +3717,45 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn no_inbound_kernels_have_no_work_and_backoff_caps() {
+        assert!(!kernel_has_work("snell", true, true));
+        assert!(!kernel_has_work("mieru", true, false));
+        assert!(kernel_has_work("snell", false, true));
+        assert!(kernel_has_work("xray", true, false));
+        assert!(!kernel_has_work("xray", true, true));
+        assert_eq!(restart_backoff_secs(1), 5);
+        assert_eq!(restart_backoff_secs(5), 60);
+        assert_eq!(restart_backoff_secs(9), 60);
+        assert_eq!(restart_backoff_secs(10), 300);
+        assert_eq!(restart_backoff_secs(1000), 300);
+    }
+
+    #[test]
+    fn kernel_writable_dir_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-acme-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        // Fresh create works and is a real 0700 dir.
+        let acme = dir.join("acme");
+        ensure_kernel_writable_dir(&acme, None, 0o700).unwrap();
+        assert!(acme.is_dir() && !acme.is_symlink());
+        // Existing real dir is fine.
+        ensure_kernel_writable_dir(&acme, None, 0o700).unwrap();
+        // Symlink redirect is refused.
+        std::fs::remove_dir(&acme).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &acme).unwrap();
+        assert!(ensure_kernel_writable_dir(&acme, None, 0o700).is_err());
+        // Regular file in the way is refused.
+        std::fs::remove_file(&acme).unwrap();
+        std::fs::write(&acme, b"x").unwrap();
+        assert!(ensure_kernel_writable_dir(&acme, None, 0o700).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn extract_binary_skips_directory_with_same_basename() {
         // ZIP containing directory "xray/" before actual binary "xray/xray"
         let mut zip_bytes = Vec::new();
@@ -2829,7 +3922,7 @@ mod tests {
         assert!(validate_apply_request(&req).is_err());
         req.extras = vec![];
         req.geo_data = (0..=MAX_GEO_FILES)
-            .map(|i| GeoFile { name: format!("g{i}.dat"), url: "https://example.com/x".into(), sha256: String::new() })
+            .map(|i| GeoFile { name: format!("g{i}.dat"), url: "https://example.com/x".into(), sha256: String::new(), panel_token: String::new() })
             .collect();
         assert!(validate_apply_request(&req).is_err());
         req.geo_data = vec![];
@@ -2886,6 +3979,7 @@ mod tests {
             name: "geoip.dat".to_string(),
             url: String::new(),
             sha256: String::new(),
+            panel_token: String::new(),
         });
         assert!(validate_apply_request(&req).is_ok());
 
@@ -2919,13 +4013,14 @@ mod tests {
     #[test]
     fn m20_pinned_hash_required_and_validated() {
         let mut dl = KernelDownload {
-            url: "https://example.com/x.zip".into(),
-            checksum_url: "https://example.com/x.zip.dgst".into(),
+            url: "https://github.com/XTLS/Xray-core/releases/download/v1/x.zip".into(),
+            checksum_url: "https://github.com/XTLS/Xray-core/releases/download/v1/x.zip.dgst".into(),
             archive: "zip".into(),
             bin_name: "xray".into(),
             arch_map: HashMap::new(),
             sha256: HashMap::new(),
             github: None,
+            panel_tokens: HashMap::new(),
         };
         // No pinned hash: same-origin checksum_url does not substitute.
         assert!(required_expected_sha(&dl, "amd64").is_err());
@@ -2965,11 +4060,301 @@ mod tests {
     }
 
     #[test]
+    fn download_url_allowlist() {
+        // Official hosts pass.
+        assert!(validate_download_url("https://github.com/XTLS/Xray-core/releases/download/v1/x.zip").is_ok());
+        assert!(validate_download_url("https://objects.githubusercontent.com/x").is_ok());
+        assert!(validate_download_url("https://dl.nssurge.com/snell/x.zip").is_ok());
+        // Arbitrary / mirror hosts refused without agent-local config.
+        assert!(validate_download_url("https://evil.example.com/x.zip").is_err());
+        assert!(validate_download_url("https://unconfigured-mirror.example.org/https://github.com/a/b").is_err());
+        assert!(validate_download_url("https://github.com.evil.example.com/x").is_err());
+        // Non-default port / userinfo / http on official host refused.
+        assert!(validate_download_url("https://github.com:8443/x").is_err());
+        assert!(validate_download_url("https://user@github.com/x").is_err());
+        assert!(validate_download_url("http://github.com/x").is_err());
+        // The old panel-relay mirror shape is gone: relay URLs are
+        // just non-allowlisted hosts now, signed or not, https or
+        // http. Panel-cache downloads are built by the agent from
+        // its own panel config, never accepted as a supplied URL —
+        // so even the kernel/file endpoint shape is refused here.
+        assert!(validate_download_url(
+            "https://panel.example.com/api/v1/open_api/gh/t/123.abc/https://github.com/a/b/releases/x.zip"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "http://panel.example.com:6365/api/v1/open_api/gh/https://github.com/a/b/x.zip"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://panel.example.com/api/v1/open_api/gh/https://evil.example.com/x.zip"
+        )
+        .is_err());
+        assert!(validate_download_url(
+            "https://panel.example.com/api/v1/open_api/kernel/file/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?token=x"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn panel_kernel_file_url_building() {
+        let sha = "a".repeat(64);
+        // Base trailing slash trimmed; sha is the path segment,
+        // token the only query parameter.
+        assert_eq!(
+            panel_kernel_file_url("https://panel.example.com/", &sha, "tok123").unwrap(),
+            format!(
+                "https://panel.example.com/api/v1/open_api/kernel/file/{sha}?token=tok123"
+            )
+        );
+        // http panel + port + path prefix (agent's own config).
+        assert_eq!(
+            panel_kernel_file_url("http://127.0.0.1:6365", &sha, "tok123").unwrap(),
+            format!("http://127.0.0.1:6365/api/v1/open_api/kernel/file/{sha}?token=tok123")
+        );
+        // Uppercase pinned hash normalized to lowercase cache key.
+        let upper = "A".repeat(64);
+        assert!(panel_kernel_file_url("https://panel.example.com", &upper, "t")
+            .unwrap()
+            .contains(&format!("/file/{sha}?")));
+        // Token characters outside the unreserved set are
+        // percent-encoded: a token cannot break out of its query
+        // parameter or smuggle a second one.
+        assert_eq!(
+            panel_kernel_file_url("https://panel.example.com", &sha, "a+b/c=&d?e#f").unwrap(),
+            format!(
+                "https://panel.example.com/api/v1/open_api/kernel/file/{sha}?token=a%2Bb%2Fc%3D%26d%3Fe%23f"
+            )
+        );
+        // Label is token-free.
+        let label = panel_kernel_file_label("https://panel.example.com/", &sha);
+        assert_eq!(
+            label,
+            format!(
+                "https://panel.example.com/api/v1/open_api/kernel/file/{sha}?token=<redacted>"
+            )
+        );
+        // Invalid sha / token / base rejected; errors never echo
+        // the token.
+        for (base, hash, token) in [
+            ("https://panel.example.com", "not-a-hash", "tok-secret"),
+            ("https://panel.example.com", sha.as_str(), ""),
+            ("https://panel.example.com", sha.as_str(), "has space-secret"),
+            ("ftp://panel.example.com", sha.as_str(), "tok-secret"),
+            ("https://user@panel.example.com", sha.as_str(), "tok-secret"),
+            ("https://panel.example.com?x=1", sha.as_str(), "tok-secret"),
+            ("https://panel.example.com#frag", sha.as_str(), "tok-secret"),
+            ("https://", sha.as_str(), "tok-secret"),
+            ("", sha.as_str(), "tok-secret"),
+        ] {
+            let err = panel_kernel_file_url(base, hash, token).unwrap_err();
+            assert!(
+                !format!("{err:#}").contains("secret"),
+                "error leaked token: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_file_token_validation() {
+        assert!(validate_panel_file_token("abc123").is_ok());
+        assert!(validate_panel_file_token("exp.sig-_~+/=").is_ok());
+        assert!(validate_panel_file_token(&"a".repeat(1024)).is_ok());
+        assert!(validate_panel_file_token("").is_err());
+        assert!(validate_panel_file_token(&"a".repeat(1025)).is_err());
+        assert!(validate_panel_file_token("has space").is_err());
+        assert!(validate_panel_file_token("line\nbreak").is_err());
+        assert!(validate_panel_file_token("tab\ttoken").is_err());
+        assert!(validate_panel_file_token("令牌").is_err());
+    }
+
+    #[test]
+    fn validate_download_spec_panel_tokens() {
+        let mut dl = KernelDownload {
+            url: String::new(),
+            checksum_url: String::new(),
+            archive: "zip".into(),
+            bin_name: "xray".into(),
+            arch_map: HashMap::new(),
+            sha256: HashMap::from([("amd64".to_string(), "a".repeat(64))]),
+            github: None,
+            panel_tokens: HashMap::from([("amd64".to_string(), "tok123".to_string())]),
+        };
+        assert!(validate_download_spec(&dl).is_ok());
+        // Bad arch key rejected.
+        dl.panel_tokens = HashMap::from([("../amd64".to_string(), "tok123".to_string())]);
+        assert!(validate_download_spec(&dl).is_err());
+        // Empty / malformed token rejected (never silently
+        // downgraded to the direct channel), without leaking it.
+        dl.panel_tokens = HashMap::from([("amd64".to_string(), String::new())]);
+        assert!(validate_download_spec(&dl).is_err());
+        dl.panel_tokens =
+            HashMap::from([("amd64".to_string(), "bad token-secret".to_string())]);
+        let err = validate_download_spec(&dl).unwrap_err();
+        assert!(!format!("{err:#}").contains("secret"), "{err:#}");
+        dl.panel_tokens = HashMap::from([("amd64".to_string(), "a".repeat(1025))]);
+        assert!(validate_download_spec(&dl).is_err());
+        // Entry-count cap.
+        dl.panel_tokens = (0..=MAX_PANEL_TOKENS)
+            .map(|i| (format!("arch{i}"), "tok123".to_string()))
+            .collect();
+        assert!(validate_download_spec(&dl).is_err());
+    }
+
+    #[test]
+    fn validate_apply_request_geodata_panel_token() {
+        use flyx_common::protocol::GeoFile;
+        let mut req = KernelApplyRequest {
+            r#type: "xray".to_string(),
+            ..Default::default()
+        };
+        // Panel cache direct supply: empty url + token + pin passes.
+        req.geo_data.push(GeoFile {
+            name: "geoip.dat".to_string(),
+            url: String::new(),
+            sha256: "b".repeat(64),
+            panel_token: "tok123".to_string(),
+        });
+        assert!(validate_apply_request(&req).is_ok());
+        // Token without pinned hash rejected (pin is cache key +
+        // verification hash).
+        req.geo_data[0].sha256 = String::new();
+        assert!(validate_apply_request(&req).is_err());
+        req.geo_data[0].sha256 = "b".repeat(64);
+        // Malformed token rejected without leaking it.
+        req.geo_data[0].panel_token = "bad token-secret".to_string();
+        let err = validate_apply_request(&req).unwrap_err();
+        assert!(!format!("{err:#}").contains("secret"), "{err:#}");
+        // Token alongside an official URL also passes (panel
+        // channel wins at download time).
+        req.geo_data[0].panel_token = "tok123".to_string();
+        req.geo_data[0].url = "https://github.com/a/b/geoip.dat".to_string();
+        assert!(validate_apply_request(&req).is_ok());
+    }
+
+    #[test]
+    fn version_and_arch_charset() {
+        assert!(validate_version_str("26.11.9").is_ok());
+        assert!(validate_version_str("v1.14.9").is_ok());
+        assert!(validate_version_str("latest").is_ok());
+        assert!(validate_version_str("").is_ok());
+        assert!(validate_version_str("../../etc").is_err());
+        assert!(validate_version_str("1.0/../x").is_err());
+        assert!(validate_version_str("1.0;rm").is_err());
+        assert!(validate_version_str("-1.0").is_err());
+        assert!(validate_arch_str("arm64-v8a").is_ok());
+        assert!(validate_arch_str("../x").is_err());
+    }
+
+    #[test]
     fn m20_version_change_without_download_errors() {
         assert!(check_version_change("xray", "1.0", "2.0", false).is_err());
         assert!(check_version_change("xray", "1.0", "2.0", true).is_ok());
         assert!(check_version_change("xray", "1.0", "1.0", false).is_ok());
         assert!(check_version_change("xray", "1.0", "latest", false).is_ok());
         assert!(check_version_change("xray", "", "2.0", false).is_ok());
+    }
+
+    #[test]
+    fn stats_settlement_monotonic_across_restarts() {
+        let mut st = StatsSettlement::default();
+        assert_eq!(st.settle("xray", 7, "up", 100), 100);
+        assert_eq!(st.settle("xray", 7, "up", 250), 250);
+        // Kernel restart: raw resets, offset folds the old total.
+        assert_eq!(st.settle("xray", 7, "up", 30), 280);
+        assert_eq!(st.settle("xray", 7, "up", 30), 280);
+        // Second restart with no traffic in between (absent = 0).
+        assert_eq!(st.settle("xray", 7, "up", 0), 280);
+        assert_eq!(st.settle("xray", 7, "up", 10), 290);
+        // Directions and kernels settle independently; panel sums.
+        assert_eq!(st.settle("xray", 7, "down", 500), 500);
+        assert_eq!(st.settle("singbox", 7, "up", 50), 50);
+        assert_eq!(st.settle("xray", 8, "up", 5), 5);
+    }
+
+    #[test]
+    fn singbox_version_tags_parse() {
+        assert!(parse_singbox_version_tags(
+            "sing-box version 1.14.9\nTags: with_quic,with_v2ray_api,with_acme\n"
+        ));
+        assert!(!parse_singbox_version_tags(
+            "sing-box version 1.14.9\nTags: with_quic,with_clash_api,with_acme\n"
+        ));
+        assert!(!parse_singbox_version_tags("sing-box version 1.14.9\n"));
+    }
+
+    #[test]
+    fn download_tmp_name_shape_and_sweep() {
+        assert!(is_download_tmp_name(".xray.1234.0123456789abcdef.tmp"));
+        assert!(is_download_tmp_name(".geoip.dat.42.aaaaaaaaaaaaaaaa.tmp"));
+        assert!(!is_download_tmp_name("xray.1234.0123456789abcdef.tmp"));
+        assert!(!is_download_tmp_name(".xray.tmp"));
+        assert!(!is_download_tmp_name(".xray.1234.short.tmp"));
+        assert!(!is_download_tmp_name(".config.json"));
+        assert!(!is_download_tmp_name("..tmp"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-tmp-sweep-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".xray.1.0123456789abcdef.tmp"), b"partial").unwrap();
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        std::fs::write(dir.join(".keep.tmp"), b"x").unwrap();
+        sweep_stale_download_tmps(&dir);
+        assert!(!dir.join(".xray.1.0123456789abcdef.tmp").exists());
+        assert!(dir.join("config.json").exists());
+        assert!(dir.join(".keep.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirect_downgrade_detection() {
+        let https = url::Url::parse("https://github.com/a/b").unwrap();
+        let http = url::Url::parse("http://objects.githubusercontent.com/a/b").unwrap();
+        assert!(redirect_is_downgrade(std::slice::from_ref(&https), &http));
+        assert!(!redirect_is_downgrade(std::slice::from_ref(&http), &http));
+        assert!(!redirect_is_downgrade(std::slice::from_ref(&https), &https));
+        assert!(!redirect_is_downgrade(&[], &http));
+    }
+
+    #[test]
+    fn acme_missing_cert_detection() {
+        let cfg = serde_json::json!({
+            "inbounds": [
+                { "type": "vless", "tls": { "enabled": true,
+                    "acme": { "domain": ["node.example.com"] } } },
+                { "type": "trojan", "tls": { "enabled": true,
+                    "acme": { "domain": "b.example.com" } } },
+                { "type": "socks" },
+                { "type": "vless", "tls": { "acme": { "domain": ["../evil"] } } },
+            ]
+        });
+        assert_eq!(
+            acme_domains_from_config(&cfg),
+            vec!["node.example.com".to_string(), "b.example.com".to_string()]
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-acme-missing-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cert_dir = dir
+            .join("acme/certificates/acme-v02.api.letsencrypt.org-directory/node.example.com");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        // No cert yet: both domains missing.
+        assert_eq!(acme_missing_cert_domains(&dir).len(), 2);
+        std::fs::write(cert_dir.join("node.example.com.crt"), b"cert").unwrap();
+        assert_eq!(
+            acme_missing_cert_domains(&dir),
+            vec!["b.example.com".to_string()]
+        );
+        // Empty cert file does not count as issued.
+        std::fs::write(cert_dir.join("node.example.com.crt"), b"").unwrap();
+        assert_eq!(acme_missing_cert_domains(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

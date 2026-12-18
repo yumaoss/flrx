@@ -6,7 +6,8 @@ use flyx_common::nft::{
     validate_forward_plan, QUOTA_TABLE_SCRIPT,
 };
 use flyx_common::protocol::{
-    NftCounterSample, NftForwardCollectResponse, NftForwardPlan, NftForwardRule,
+    normalized_strategy, NftCounterSample, NftForwardCollectResponse, NftForwardPlan,
+    NftForwardRule, NftTarget, STRATEGY_FIFO,
 };
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,6 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -39,7 +39,8 @@ impl NftCommandExecutor for SystemNftExecutor {
         args: &'a [&'a str],
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
-            let mut cmd = Command::new("nft");
+            let mut cmd = crate::privs::helper_tokio("nft")
+                .map_err(|e| anyhow!("无法执行 nft 命令（请确认已安装 nftables）: {e}"))?;
             cmd.args(args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -158,13 +159,32 @@ struct PersistedState {
     counters: BTreeMap<String, CounterState>,
 }
 
+/// Previously resolved IP for one declared target, keyed by the
+/// declared (host, port) identity. DNS-failure fallback may only reuse
+/// the IP that this exact target resolved to before — never another
+/// target's IP from the same forward (fifo/multi-target cross-talk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrevTarget {
+    declared_host: String,
+    declared_port: u16,
+    ip: IpAddr,
+}
+
+fn normalize_declared_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 #[derive(Default)]
 struct ForwardState {
     desired_plan: Option<NftForwardPlan>,
     quota_blocked_ports: BTreeSet<u16>,
     counter_generation: String,
     counters: BTreeMap<String, CounterState>,
-    last_applied_ips: HashMap<i64, String>,
+    last_applied_targets: HashMap<i64, Vec<PrevTarget>>,
     last_applied_rules: Vec<NftForwardRule>,
     plan_version: u64,
     last_error: String,
@@ -341,8 +361,9 @@ impl NftForwardManager {
         // DNS resolution runs without the apply lock, with bounded
         // concurrency and a total deadline, so set_blocked/clear are
         // never stuck behind a slow plan (M18).
-        let prev_ips = self.mu.lock().await.last_applied_ips.clone();
-        let (resolved, warnings) = resolve_plan_hosts(&plan, &prev_ips, self.allow_private_targets).await;
+        let prev_targets = self.mu.lock().await.last_applied_targets.clone();
+        let (resolved, warnings, new_prev) =
+            resolve_plan_hosts(&plan, &prev_targets, self.allow_private_targets).await?;
         for w in &warnings {
             warn!("{w}");
         }
@@ -357,7 +378,8 @@ impl NftForwardManager {
         ensure_ip_forwarding(has_ipv6);
 
         let _apply_guard = self.apply_mu.lock().await;
-        self.apply_resolved(plan, resolved, prune_quota).await
+        self.apply_resolved(plan, resolved, prune_quota, warnings, new_prev)
+            .await
     }
 
     /// Caller must hold apply_mu. Lock order: apply -> quota -> counter -> mu.
@@ -366,6 +388,8 @@ impl NftForwardManager {
         plan: NftForwardPlan,
         resolved: NftForwardPlan,
         prune_quota: bool,
+        mut warnings: Vec<String>,
+        new_prev: HashMap<i64, Vec<PrevTarget>>,
     ) -> Result<()> {
         let _quota_guard = self.quota_mu.lock().await;
         let _counter_guard = self.counter_mu.lock().await;
@@ -388,6 +412,9 @@ impl NftForwardManager {
         // values are settled into offsets only after a successful apply.
         let captured = self.raw_counter_samples().await.unwrap_or_else(|err| {
             warn!(%err, "failed to capture nft counters before apply; unreported tail may be lost");
+            warnings.push(format!(
+                "apply 前抓取 nft 计数失败，自上次上报以来的尾部流量可能少计: {err}"
+            ));
             Vec::new()
         });
 
@@ -403,17 +430,22 @@ impl NftForwardManager {
             // Samples carry the latest applied plan generation so the
             // panel can bind them to its last dispatch; the settled
             // offsets keep byte totals monotonic across generations.
-            guard.counter_generation = plan.generation.clone();
+            // An empty generation (startup reconcile of a cleared
+            // state) must not wipe the settled counters' generation.
+            if !plan.generation.is_empty() {
+                guard.counter_generation = plan.generation.clone();
+            }
             guard.quota_blocked_ports = quota_snapshot;
-            guard.last_applied_ips = resolved
-                .rules
-                .iter()
-                .map(|r| (r.forward_id, r.target_host.clone()))
-                .collect();
+            guard.last_applied_targets = new_prev;
             guard.last_applied_rules = resolved.rules.clone();
             guard.desired_plan = Some(plan);
             guard.plan_version = guard.plan_version.saturating_add(1);
-            guard.last_error.clear();
+            // Partial failures (a rule dropped on DNS/bind errors, a
+            // prev-IP fallback, a non-local bind/egress) are explicit:
+            // they ride collect_counters' error field to the panel's
+            // nft_error instead of vanishing into the agent log while
+            // the apply reports plain success.
+            guard.last_error = join_warnings(&warnings);
             // Persistence failure is surfaced, not swallowed (M4). The
             // nft state is already live; the panel retrying the sync (or
             // the next apply) re-persists.
@@ -451,6 +483,25 @@ impl NftForwardManager {
         if port == 0 {
             bail!("invalid port");
         }
+        if blocked {
+            // The quota table drops by port number alone (tcp+udp,
+            // any local destination), so blocking a port that is not
+            // a forward in_port would also kill whatever else listens
+            // there (kernel inbound, panel, SSH) on a panel bug or
+            // compromise. Only forward ports may be blocked; unblock
+            // is always allowed so stale entries can be cleaned up.
+            let guard = self.mu.lock().await;
+            let in_plan = guard
+                .desired_plan
+                .as_ref()
+                .is_some_and(|plan| plan.rules.iter().any(|r| r.in_port == port))
+                || guard.last_applied_rules.iter().any(|r| r.in_port == port);
+            if !in_plan {
+                bail!(
+                    "拒绝封锁端口 {port}：它不在当前转发计划中（配额封锁按端口号生效，封锁非转发端口会误伤同端口其他服务）"
+                );
+            }
+        }
         let _quota_guard = self.quota_mu.lock().await;
         self.ensure_quota_table_locked().await?;
         self.set_blocked_locked(port, blocked).await?;
@@ -469,25 +520,34 @@ impl NftForwardManager {
         let _quota_guard = self.quota_mu.lock().await;
         let _counter_guard = self.counter_mu.lock().await;
         let old_rules = self.mu.lock().await.last_applied_rules.clone();
+        // Capture + settle the counter tail before the tables go away,
+        // and keep the settled offsets/generation: the next collect
+        // reports the final totals (delta vs the panel baseline bills
+        // the tail) instead of the clear silently discarding them.
+        let mut clear_warnings = Vec::new();
+        let captured = self.raw_counter_samples().await.unwrap_or_else(|err| {
+            warn!(%err, "failed to capture nft counters before clear; unreported tail may be lost");
+            clear_warnings.push(format!(
+                "clear 前抓取 nft 计数失败，自上次上报以来的尾部流量可能少计: {err}"
+            ));
+            Vec::new()
+        });
         self.delete_tables_locked().await?;
-        {
+        let persist_result = {
             let mut guard = self.mu.lock().await;
+            settle_counters(&mut guard.counters, &captured);
             guard.desired_plan = None;
             guard.quota_blocked_ports.clear();
-            guard.counters.clear();
-            guard.counter_generation.clear();
-            guard.last_applied_ips.clear();
+            guard.last_applied_targets.clear();
             guard.last_applied_rules.clear();
             guard.plan_version = guard.plan_version.saturating_add(1);
-        }
+            guard.last_error = join_warnings(&clear_warnings);
+            self.persist_locked(&guard)
+        };
         drop(_counter_guard);
         drop(_quota_guard);
         cleanup_conntrack(&old_rules, &[]).await;
-        match std::fs::remove_file(&self.state_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(anyhow!("删除 nft 转发状态文件失败: {e}")),
-        }
+        persist_result
     }
 
     pub async fn collect_counters(&self) -> NftForwardCollectResponse {
@@ -524,10 +584,14 @@ impl NftForwardManager {
         } else {
             guard.counter_generation.clone()
         };
-        let (samples, offsets_changed) =
+        let (samples, counters_changed) =
             merge_counter_samples(&mut guard.counters, &raw_samples, &generation);
-        let mut error = String::new();
-        if offsets_changed {
+        // Persist last_raw too, not only settled offsets: after a
+        // reboot the table is gone, and the persisted last_raw is what
+        // keeps reported totals monotonic vs the panel baseline
+        // (otherwise the panel sees a rollback and re-bills).
+        let mut error = guard.last_error.clone();
+        if counters_changed {
             if let Err(err) = self.persist_locked(&guard) {
                 warn!(%err, "failed to persist settled nft counter offsets");
                 error = err.to_string();
@@ -542,35 +606,62 @@ impl NftForwardManager {
 
     /// Re-resolves domain targets every 60s and re-applies nftables if an IP changed.
     pub async fn refresh_dns_if_changed(&self) {
-        let (plan, version, prev_ips) = {
+        let (plan, version, prev_targets) = {
             let guard = self.mu.lock().await;
             let Some(p) = guard.desired_plan.clone() else {
                 return;
             };
-            (p, guard.plan_version, guard.last_applied_ips.clone())
+            (p, guard.plan_version, guard.last_applied_targets.clone())
         };
         if plan.rules.is_empty() {
             return;
         }
-        let (resolved, warnings) = resolve_plan_hosts(&plan, &prev_ips, self.allow_private_targets).await;
+        // Also re-probes 主备 (fifo) multi-target health, so a dead
+        // primary fails over (and a recovered primary fails back)
+        // within one refresh tick.
+        let (resolved, warnings, new_prev) =
+            match resolve_plan_hosts(&plan, &prev_targets, self.allow_private_targets).await {
+                Ok(v) => v,
+                Err(err) => {
+                    warn!(%err, "failed to resolve nft forward plan on refresh");
+                    self.mu.lock().await.last_error =
+                        format!("转发目标解析刷新失败，保留上一版规则: {err}");
+                    return;
+                }
+            };
         for w in &warnings {
             warn!("{w}");
         }
 
         let _apply_guard = self.apply_mu.lock().await;
         {
-            let guard = self.mu.lock().await;
+            let mut guard = self.mu.lock().await;
             if guard.plan_version != version || guard.desired_plan.is_none() {
                 return;
             }
-            let changed = resolved.rules.iter().any(|r| {
-                guard
-                    .last_applied_ips
-                    .get(&r.forward_id)
-                    .map(|old| old != &r.target_host)
-                    .unwrap_or(true)
-            });
+            // A rule that no longer resolves must count as a change:
+            // re-applying drops it fail-closed (with the warning
+            // surfaced) instead of the stale DNAT living on silently.
+            let resolved_ids: HashSet<i64> =
+                resolved.rules.iter().map(|r| r.forward_id).collect();
+            let dropped = guard
+                .last_applied_rules
+                .iter()
+                .any(|old| !resolved_ids.contains(&old.forward_id));
+            let changed = dropped
+                || resolved.rules.iter().any(|r| {
+                    guard
+                        .last_applied_rules
+                        .iter()
+                        .find(|old| old.forward_id == r.forward_id)
+                        .map(|old| old.effective_targets() != r.effective_targets())
+                        .unwrap_or(true)
+                });
             if !changed {
+                // No re-apply, but warnings (prev-IP fallback, non-local
+                // bind/egress) still surface via collect's error field;
+                // a clean refresh clears a stale warning.
+                guard.last_error = join_warnings(&warnings);
                 return;
             }
         }
@@ -587,7 +678,10 @@ impl NftForwardManager {
         // settled in apply_resolved keep samples monotonic, so flipping
         // a target domain's DNS no longer creates a counting loss window.
         info!("target DNS resolved IP changed, re-applying nftables forward rules");
-        if let Err(err) = self.apply_resolved(plan, resolved, true).await {
+        if let Err(err) = self
+            .apply_resolved(plan, resolved, true, warnings, new_prev)
+            .await
+        {
             warn!(%err, "failed to re-apply nftables rules after DNS change");
         }
     }
@@ -641,32 +735,56 @@ impl NftForwardManager {
     }
 }
 
-/// Fold captured pre-flush counters into persistent offsets.
+/// Join partial-failure warnings for the collect error field (the
+/// panel caps what lands in nft_error; cap here too so a plan with
+/// thousands of bad rules cannot produce an unbounded string).
+fn join_warnings(warnings: &[String]) -> String {
+    warnings.join("; ").chars().take(1024).collect()
+}
+
+/// Fold captured pre-flush counters into persistent offsets. Counters
+/// missing from the capture (table already flushed externally, capture
+/// failed, reboot) settle their last reported raw value instead, so
+/// totals stay monotonic and only the tail since the last collect is
+/// lost — never the whole already-reported history.
 fn settle_counters(
     counters: &mut BTreeMap<String, CounterState>,
     captured: &[NftCounterSample],
 ) {
+    let mut captured_keys: HashSet<String> = HashSet::new();
     for sample in captured {
-        let entry = counters
-            .entry(counter_key(sample.forward_id, &sample.direction, &sample.protocol))
-            .or_default();
+        let key = counter_key(sample.forward_id, &sample.direction, &sample.protocol);
+        captured_keys.insert(key.clone());
+        let entry = counters.entry(key).or_default();
         entry.offset_bytes = entry.offset_bytes.saturating_add(sample.bytes);
         entry.offset_packets = entry.offset_packets.saturating_add(sample.packets);
         entry.last_raw_bytes = 0;
         entry.last_raw_packets = 0;
     }
+    for (key, entry) in counters.iter_mut() {
+        if !captured_keys.contains(key)
+            && (entry.last_raw_bytes > 0 || entry.last_raw_packets > 0)
+        {
+            entry.offset_bytes = entry.offset_bytes.saturating_add(entry.last_raw_bytes);
+            entry.offset_packets =
+                entry.offset_packets.saturating_add(entry.last_raw_packets);
+            entry.last_raw_bytes = 0;
+            entry.last_raw_packets = 0;
+        }
+    }
 }
 
 /// Merge raw table counters with settled offsets into monotonic samples.
 /// Also emits settled-only samples for rules whose counters no longer
-/// exist in the table (removed/paused), so their final tail is reported.
-/// Returns (samples, whether offsets changed and should be persisted).
+/// exist in the table (removed/paused/cleared), so their final tail is
+/// reported. Returns (samples, whether counter state changed and
+/// should be persisted — including last_raw, for reboot monotonicity).
 fn merge_counter_samples(
     counters: &mut BTreeMap<String, CounterState>,
     raw_samples: &[NftCounterSample],
     generation: &str,
 ) -> (Vec<NftCounterSample>, bool) {
-    let mut offsets_changed = false;
+    let mut counters_changed = false;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for raw in raw_samples {
@@ -679,7 +797,10 @@ fn merge_counter_samples(
             // samples never go backwards.
             entry.offset_bytes = entry.offset_bytes.saturating_add(entry.last_raw_bytes);
             entry.offset_packets = entry.offset_packets.saturating_add(entry.last_raw_packets);
-            offsets_changed = true;
+            counters_changed = true;
+        }
+        if entry.last_raw_bytes != raw.bytes || entry.last_raw_packets != raw.packets {
+            counters_changed = true;
         }
         entry.last_raw_bytes = raw.bytes;
         entry.last_raw_packets = raw.packets;
@@ -693,7 +814,15 @@ fn merge_counter_samples(
         });
     }
     for (key, entry) in counters.iter() {
-        if seen.contains(key) || (entry.offset_bytes == 0 && entry.offset_packets == 0) {
+        // Settled total includes last_raw when the counter vanished
+        // without an apply-time settle (external flush): that total
+        // was already reported, so emitting it bills delta 0 and
+        // keeps the panel baseline anchored instead of dropping it.
+        let total_bytes = entry.offset_bytes.saturating_add(entry.last_raw_bytes);
+        let total_packets = entry
+            .offset_packets
+            .saturating_add(entry.last_raw_packets);
+        if seen.contains(key) || (total_bytes == 0 && total_packets == 0) {
             continue;
         }
         let mut parts = key.split('|');
@@ -710,11 +839,11 @@ fn merge_counter_samples(
             forward_id,
             direction: direction.to_string(),
             protocol: protocol.to_string(),
-            bytes: entry.offset_bytes,
-            packets: entry.offset_packets,
+            bytes: total_bytes,
+            packets: total_packets,
         });
     }
-    (out, offsets_changed)
+    (out, counters_changed)
 }
 
 /// Delete conntrack entries for rules that were removed, paused, or had
@@ -737,6 +866,8 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
                     || new.bind_ip != old.bind_ip
                     || new.target_host != old.target_host
                     || new.target_port != old.target_port
+                    || new.effective_targets() != old.effective_targets()
+                    || normalized_strategy(&new.strategy) != normalized_strategy(&old.strategy)
                     || normalized_protocols(&new.protocols)
                         != normalized_protocols(&old.protocols)
             }
@@ -749,9 +880,16 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
     }
     for (proto, port) in targets {
         let port_s = port.to_string();
+        let mut conntrack_cmd = match crate::privs::helper_tokio("conntrack") {
+            Ok(c) => c,
+            Err(_) => {
+                warn!("conntrack tool not found in trusted dirs; established flows for removed/changed forwards may persist until timeout");
+                return;
+            }
+        };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            Command::new("conntrack")
+            conntrack_cmd
                 .args(["-D", "-p", &proto, "--orig-port-dst", &port_s])
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -779,20 +917,64 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
     }
 }
 
-async fn resolve_plan_hosts(
-    plan: &NftForwardPlan,
-    prev_ips: &HashMap<i64, String>,
+/// Resolve every rule's target host(s) to IPs and the plan egress
+/// selector to a concrete SNAT address. 主备 (fifo) multi-target rules
+/// are health-probed here and collapsed to the first healthy target;
+/// 轮询/随机 keep the full list for kernel numgen selection.
+///
+/// Returns (resolved plan, warnings, new prev-target map). A rule that
+/// cannot resolve is dropped from the plan (fail-closed for that rule
+/// only) and always produces a warning the caller surfaces to the
+/// panel — never a silent drop of a rule or the whole batch.
+fn resolve_plan_hosts<'a>(
+    plan: &'a NftForwardPlan,
+    prev_targets: &'a HashMap<i64, Vec<PrevTarget>>,
     local_policy: bool,
-) -> (NftForwardPlan, Vec<String>) {
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<(
+                    NftForwardPlan,
+                    Vec<String>,
+                    HashMap<i64, Vec<PrevTarget>>,
+                )>,
+            > + Send
+            + 'a,
+    >,
+> {
+    Box::pin(resolve_plan_hosts_inner(plan, prev_targets, local_policy))
+}
+
+async fn resolve_plan_hosts_inner(
+    plan: &NftForwardPlan,
+    prev_targets: &HashMap<i64, Vec<PrevTarget>>,
+    local_policy: bool,
+) -> Result<(
+    NftForwardPlan,
+    Vec<String>,
+    HashMap<i64, Vec<PrevTarget>>,
+)> {
     // Bounded concurrency + total deadline (M18): a plan full of
     // unresolvable domains finishes in ~DNS_TOTAL_TIMEOUT, not
     // rules * per-host timeout.
     let deadline = tokio::time::Instant::now() + DNS_TOTAL_TIMEOUT;
-    let results: Vec<(Option<NftForwardRule>, Vec<String>)> =
-        stream::iter(plan.rules.iter().cloned().map(|rule| {
-            let prev = prev_ips.get(&rule.forward_id).cloned();
-            async move { resolve_one_host(rule, prev.as_deref(), deadline, local_policy).await }
-        }))
+    let futs: Vec<_> = plan
+        .rules
+        .iter()
+        .cloned()
+        .map(|rule| {
+            let prev = prev_targets
+                .get(&rule.forward_id)
+                .cloned()
+                .unwrap_or_default();
+            async move { resolve_rule_targets(rule, prev, deadline, local_policy).await }
+        })
+        .collect();
+    let results: Vec<(
+        Option<NftForwardRule>,
+        Vec<String>,
+        Vec<PrevTarget>,
+    )> = stream::iter(futs)
         .buffer_unordered(DNS_CONCURRENCY)
         .collect()
         .await;
@@ -800,150 +982,515 @@ async fn resolve_plan_hosts(
         generation: plan.generation.clone(),
         node_id: plan.node_id,
         rules: Vec::with_capacity(plan.rules.len()),
+        egress: plan.egress.clone(),
+        tcp_listen_addr: plan.tcp_listen_addr.clone(),
+        udp_listen_addr: plan.udp_listen_addr.clone(),
     };
     let mut warnings = Vec::new();
-    for (rule, mut w) in results {
+    let mut new_prev: HashMap<i64, Vec<PrevTarget>> = HashMap::new();
+    for (rule, mut w, prev) in results {
         warnings.append(&mut w);
         if let Some(r) = rule {
+            if !prev.is_empty() {
+                new_prev.insert(r.forward_id, prev);
+            }
             out.rules.push(r);
         }
     }
     // buffer_unordered completion order varies; keep rendering deterministic.
     out.rules.sort_by_key(|r| r.forward_id);
-    (out, warnings)
-}
 
-async fn resolve_one_host(
-    rule: NftForwardRule,
-    prev_ip_str: Option<&str>,
-    deadline: tokio::time::Instant,
-    local_policy: bool,
-) -> (Option<NftForwardRule>, Vec<String>) {
-    let mut warnings = Vec::new();
-    {
-        let mut r = rule;
-        let bind_trimmed = r
+    // Bind/listen/egress locality. Hard-reject addresses that can
+    // never be a local bind/SNAT source (multicast, broadcast,
+    // reserved, metadata/link-local/loopback SNAT). A specific unicast
+    // address that is not on any local interface is only warned
+    // about, not rejected: 1:1-NAT cloud public IPs and floating IPs
+    // legitimately live off-interface, and killing those forwards
+    // would be worse than the misconfiguration it might indicate.
+    // When local addresses cannot be enumerated at all, locality is
+    // reported as unverified rather than assumed.
+    let locals = local_addresses().await;
+    let mut kept_rules = Vec::with_capacity(out.rules.len());
+    for rule in out.rules {
+        let bind = rule
             .bind_ip
             .trim()
             .trim_start_matches('[')
             .trim_end_matches(']');
-        let want_family: Option<bool> = if bind_trimmed.is_empty()
-            || bind_trimmed == "0.0.0.0"
-            || bind_trimmed == "::"
-        {
-            None
-        } else if let Ok(bip) = bind_trimmed.parse::<IpAddr>() {
-            Some(bip.is_ipv6())
-        } else {
-            warnings.push(format!(
-                "转发 {} 非法 bind_ip '{}'，已跳过",
-                r.forward_id, r.bind_ip
-            ));
-            return (None, warnings);
-        };
-
-        let trimmed = r
-            .target_host
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            if !target_ip_allowed(ip, r.allow_private_target, local_policy) {
-                warnings.push(format!(
-                    "转发 {} 目标 IP {ip} 为内网或保留地址，已拒绝（如需私网转发，请在 agent 本地开启 allow_private_targets）",
-                    r.forward_id
-                ));
-                return (None, warnings);
-            }
-            if let Some(want_v6) = want_family {
-                if ip.is_ipv6() != want_v6 {
+        if !bind.is_empty() && bind != "0.0.0.0" && bind != "::" {
+            if let Ok(ip) = bind.parse::<IpAddr>() {
+                if let Err(why) = validate_bind_addr(ip) {
                     warnings.push(format!(
-                        "转发 {} bind_ip 与目标 IP 地址族不匹配，已跳过",
-                        r.forward_id
+                        "转发 {} bind_ip {ip} 不合法（{why}），已跳过该规则",
+                        rule.forward_id
                     ));
-                    return (None, warnings);
+                    new_prev.remove(&rule.forward_id);
+                    continue;
+                }
+                if let Some(w) =
+                    locality_warning(ip, locals.as_ref(), &format!("转发 {} bind_ip", rule.forward_id))
+                {
+                    warnings.push(w);
                 }
             }
-            r.target_host = ip.to_string();
-            return (Some(r), warnings);
         }
+        kept_rules.push(rule);
+    }
+    out.rules = kept_rules;
+    for (what, raw) in [
+        ("tcp_listen_addr", out.tcp_listen_addr.clone()),
+        ("udp_listen_addr", out.udp_listen_addr.clone()),
+    ] {
+        let v = raw.trim().trim_start_matches('[').trim_end_matches(']');
+        if v.is_empty() || v == "0.0.0.0" || v == "::" {
+            continue;
+        }
+        let ip: IpAddr = v
+            .parse()
+            .map_err(|_| anyhow!("{what} 不合法: {raw}（应为 IP 或通配）"))?;
+        validate_bind_addr(ip).map_err(|why| anyhow!("{what} {ip} 不合法（{why}）"))?;
+        if let Some(w) = locality_warning(ip, locals.as_ref(), what) {
+            warnings.push(w);
+        }
+    }
 
-        let prev_ip = prev_ip_str
-            .and_then(|s| s.parse::<IpAddr>().ok())
-            .filter(|ip| want_family.is_none_or(|v6| ip.is_ipv6() == v6))
-            .filter(|ip| target_ip_allowed(*ip, r.allow_private_target, local_policy));
+    // Egress: an IP literal is validated as a SNAT source; an
+    // interface name resolves to that interface's primary IP. Failure
+    // is a hard apply error — silently falling back to masquerade
+    // would make the setting a fake promise again.
+    let egress = out.egress.trim().to_string();
+    if !egress.is_empty() {
+        let stripped = egress.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = stripped.parse::<IpAddr>() {
+            validate_egress_addr(ip)
+                .map_err(|why| anyhow!("出口 SNAT 地址 {ip} 不合法（{why}）"))?;
+            if let Some(w) = locality_warning(ip, locals.as_ref(), "出口 SNAT 地址") {
+                warnings.push(w);
+            }
+            out.egress = ip.to_string();
+        } else {
+            let ip = resolve_interface_ip(egress.clone()).await?;
+            out.egress = ip.to_string();
+        }
+    }
+    Ok((out, warnings, new_prev))
+}
 
-        let lookup_target = format!("{trimmed}:{}", r.target_port);
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let per_host = DNS_PER_HOST_TIMEOUT.min(remaining);
-        let addrs: Vec<_> = match tokio::time::timeout(
-            per_host,
-            tokio::net::lookup_host(&lookup_target),
+/// Addresses that can never be a bind/listen destination match:
+/// multicast, broadcast, reserved 240/4, 0.0.0.0/8 source-only.
+/// Wildcards (0.0.0.0/::) and loopback/private/public unicast pass.
+fn validate_bind_addr(ip: IpAddr) -> std::result::Result<(), &'static str> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_multicast() {
+                Err("组播地址不能作为监听/绑定地址")
+            } else if v4.is_broadcast() {
+                Err("广播地址不能作为监听/绑定地址")
+            } else if v4.octets()[0] == 0 && !v4.is_unspecified() {
+                Err("0.0.0.0/8 不是可绑定的本地地址")
+            } else if v4.octets()[0] >= 240 {
+                Err("保留地址不能作为监听/绑定地址")
+            } else {
+                Ok(())
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_multicast() {
+                Err("组播地址不能作为监听/绑定地址")
+            } else if let Some(v4) = v6.to_ipv4_mapped() {
+                validate_bind_addr(IpAddr::V4(v4))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// SNAT source validation: additionally rejects loopback, link-local
+/// (incl. the cloud metadata address) and unspecified sources, which
+/// would blackhole or spoof forwarded traffic. Private/CGNAT egress
+/// stays legal (tunnel/ISP egress).
+fn validate_egress_addr(ip: IpAddr) -> std::result::Result<(), &'static str> {
+    validate_bind_addr(ip)?;
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                Err("未指定地址不能作为 SNAT 源")
+            } else if v4.is_loopback() {
+                Err("loopback 不能作为出口 SNAT 源")
+            } else if v4.is_link_local() {
+                Err("链路本地/元数据地址不能作为出口 SNAT 源")
+            } else {
+                Ok(())
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                Err("未指定地址不能作为 SNAT 源")
+            } else if v6.is_loopback() {
+                Err("loopback 不能作为出口 SNAT 源")
+            } else if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                Err("链路本地地址不能作为出口 SNAT 源")
+            } else if let Some(v4) = v6.to_ipv4_mapped() {
+                validate_egress_addr(IpAddr::V4(v4))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Explicit warning when a specific address is not on a local
+/// interface (or locality cannot be verified). Never rejects: see
+/// the 1:1-NAT / floating-IP rationale at the call site.
+fn locality_warning(
+    ip: IpAddr,
+    locals: Option<&HashSet<IpAddr>>,
+    what: &str,
+) -> Option<String> {
+    match locals {
+        Some(set) if set.contains(&ip) || ip.is_loopback() => None,
+        Some(_) => Some(format!(
+            "{what} {ip} 不在本机网卡地址中（如为 1:1 NAT 公网 IP 或浮动 IP 可忽略，否则该地址不会命中流量）"
+        )),
+        None => Some(format!(
+            "{what} {ip} 的本地性无法核实（ip 命令不可用），已按配置应用"
+        )),
+    }
+}
+
+/// All local interface addresses via `ip -j addr`, or None when they
+/// cannot be enumerated (no iproute2, restricted container).
+async fn local_addresses() -> Option<HashSet<IpAddr>> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        crate::privs::helper_tokio("ip")
+            .ok()?
+            .args(["-j", "addr", "show"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_local_addrs_json(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_local_addrs_json(raw: &str) -> Option<HashSet<IpAddr>> {
+    let doc: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut out = HashSet::new();
+    for iface in doc.as_array()? {
+        let Some(addrs) = iface.get("addr_info").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for addr in addrs {
+            if let Some(ip) = addr
+                .get("local")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<IpAddr>().ok())
+            {
+                out.insert(ip);
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Primary IP of a local interface via `ip -j addr`. IPv4 preferred;
+/// link-local IPv6 is skipped (not a usable SNAT source).
+async fn resolve_interface_ip(name: String) -> Result<IpAddr> {
+    let name = name.as_str();
+    if !Path::new(&format!("/sys/class/net/{name}")).exists() {
+        bail!("出口网卡 {name} 不存在，请检查节点出口网卡名/IP 设置");
+    }
+    for family in ["-4", "-6"] {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::privs::helper_tokio("ip")?
+                .args(["-j", family, "addr", "show", "dev", name])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(output)) = output {
+            if output.status.success() {
+                if let Some(ip) =
+                    parse_ip_addr_json(&String::from_utf8_lossy(&output.stdout))
+                {
+                    return Ok(ip);
+                }
+            }
+        }
+    }
+    bail!("出口网卡 {name} 没有可用的 IP 地址（或 ip 命令不可用），无法设置出口 SNAT")
+}
+
+/// First usable `local` address from `ip -j addr` JSON output.
+fn parse_ip_addr_json(raw: &str) -> Option<IpAddr> {
+    let doc: serde_json::Value = serde_json::from_str(raw).ok()?;
+    for iface in doc.as_array()? {
+        for addr in iface.get("addr_info")?.as_array()? {
+            let Some(local) = addr.get("local").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(ip) = local.parse::<IpAddr>() else {
+                continue;
+            };
+            if ip.is_loopback() || ip.is_unspecified() {
+                continue;
+            }
+            if let IpAddr::V6(v6) = ip {
+                // fe80::/10 link-local cannot be a SNAT source.
+                if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                    continue;
+                }
+            }
+            return Some(ip);
+        }
+    }
+    None
+}
+
+const FIFO_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// TCP connect probe for 主备 target health. Forwarding is tcp+udp;
+/// a target that refuses/times out TCP is treated as down.
+async fn tcp_probe(ip: IpAddr, port: u16) -> bool {
+    tokio::time::timeout(
+        FIFO_PROBE_TIMEOUT,
+        tokio::net::TcpStream::connect((ip, port)),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+}
+
+/// Pick the first healthy target (probed concurrently, order decides).
+/// None healthy -> None (caller keeps the first target).
+async fn pick_fifo_target(targets: Vec<(IpAddr, u16)>) -> Option<usize> {
+    let n = targets.len().max(1);
+    let futs: Vec<_> = targets.iter().map(|(ip, port)| tcp_probe(*ip, *port)).collect();
+    let probes: Vec<bool> = stream::iter(futs)
+        .buffered(n)
+        .collect()
+        .await;
+    probes.iter().position(|ok| *ok)
+}
+
+async fn resolve_rule_targets(
+    rule: NftForwardRule,
+    prev: Vec<PrevTarget>,
+    deadline: tokio::time::Instant,
+    local_policy: bool,
+) -> (Option<NftForwardRule>, Vec<String>, Vec<PrevTarget>) {
+    let mut warnings = Vec::new();
+    let mut r = rule;
+    let bind_trimmed = r
+        .bind_ip
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let want_family: Option<bool> = if bind_trimmed.is_empty()
+        || bind_trimmed == "0.0.0.0"
+        || bind_trimmed == "::"
+    {
+        None
+    } else if let Ok(bip) = bind_trimmed.parse::<IpAddr>() {
+        Some(bip.is_ipv6())
+    } else {
+        warnings.push(format!(
+            "转发 {} 非法 bind_ip '{}'，已跳过",
+            r.forward_id, r.bind_ip
+        ));
+        return (None, warnings, Vec::new());
+    };
+
+    let declared = r.effective_targets();
+    let multi = declared.len() > 1;
+    // Resolved (ip, port) per declared target, in declared order,
+    // before any fifo collapse — the prev map must remember every
+    // target's own IP, not just the fifo winner's.
+    let mut resolved: Vec<(IpAddr, u16)> = Vec::new();
+    let mut new_prev: Vec<PrevTarget> = Vec::new();
+    for target in &declared {
+        // Prev-IP fallback is keyed by this target's declared
+        // (host, port) identity only: another target's IP (or the
+        // same host on a different port) must never stand in for it.
+        let declared_host = normalize_declared_host(&target.host);
+        let prev_ip = prev
+            .iter()
+            .find(|p| p.declared_host == declared_host && p.declared_port == target.port)
+            .map(|p| p.ip);
+        match resolve_target_ip(
+            r.forward_id,
+            target.host.clone(),
+            target.port,
+            want_family,
+            prev_ip,
+            deadline,
+            local_policy,
+            r.allow_private_target,
         )
         .await
         {
-            Ok(Ok(it)) => it.collect(),
-            Ok(Err(e)) => {
-                if let Some(fallback_ip) = prev_ip {
+            Ok((ip, mut w)) => {
+                warnings.append(&mut w);
+                if !new_prev.iter().any(|p: &PrevTarget| {
+                    p.declared_host == declared_host && p.declared_port == target.port
+                }) {
+                    new_prev.push(PrevTarget {
+                        declared_host,
+                        declared_port: target.port,
+                        ip,
+                    });
+                }
+                if !resolved.contains(&(ip, target.port)) {
+                    resolved.push((ip, target.port));
+                }
+            }
+            Err(w) => warnings.push(w),
+        }
+    }
+    if resolved.is_empty() {
+        // Explicit, and only this rule is dropped; siblings in the
+        // same plan still apply.
+        if warnings.is_empty() {
+            warnings.push(format!(
+                "转发 {} 所有目标均解析失败，已跳过该规则",
+                r.forward_id
+            ));
+        }
+        return (None, warnings, Vec::new());
+    }
+
+    let strategy = normalized_strategy(&r.strategy);
+    if multi && strategy == STRATEGY_FIFO && !r.paused {
+        match pick_fifo_target(resolved.clone()).await {
+            Some(idx) => {
+                let chosen = resolved[idx];
+                if idx > 0 {
                     warnings.push(format!(
-                        "转发 {} 解析目标域名 {trimmed} 失败，沿用上次 IP {fallback_ip}: {e}",
-                        r.forward_id
-                    ));
-                    r.target_host = fallback_ip.to_string();
-                    return (Some(r), warnings);
-                } else {
-                    warnings.push(format!(
-                        "转发 {} 解析目标域名 {trimmed} 失败，已跳过: {e}",
-                        r.forward_id
+                        "转发 {} 主备切换：目标 {}:{} 不健康，使用 {}:{}",
+                        r.forward_id, resolved[0].0, resolved[0].1, chosen.0, chosen.1
                     ));
                 }
-                return (None, warnings);
+                resolved = vec![chosen];
             }
-            Err(_) => {
-                if let Some(fallback_ip) = prev_ip {
-                    warnings.push(format!(
-                        "转发 {} 解析目标域名 {trimmed} 超时，沿用上次 IP {fallback_ip}",
-                        r.forward_id
-                    ));
-                    r.target_host = fallback_ip.to_string();
-                    return (Some(r), warnings);
-                } else {
-                    warnings.push(format!(
-                        "转发 {} 解析目标域名 {trimmed} 超时，已跳过",
-                        r.forward_id
-                    ));
-                }
-                return (None, warnings);
-            }
-        };
-        let matching_ips: Vec<IpAddr> = addrs
-            .into_iter()
-            .map(|a| a.ip())
-            .filter(|ip| want_family.is_none_or(|v6| ip.is_ipv6() == v6))
-            .filter(|ip| target_ip_allowed(*ip, r.allow_private_target, local_policy))
-            .collect();
-        let chosen = prev_ip
-            .filter(|p| matching_ips.contains(p))
-            .or_else(|| matching_ips.iter().find(|ip| ip.is_ipv4()).copied())
-            .or_else(|| matching_ips.first().copied());
-        let Some(ip) = chosen else {
-            if let Some(fallback_ip) = prev_ip {
+            None => {
                 warnings.push(format!(
-                    "转发 {} 目标域名 {trimmed} 无合法可用解析结果，沿用上次 IP {fallback_ip}",
-                    r.forward_id
+                    "转发 {} 主备全部目标 TCP 探测失败，暂用第一个 {}:{}",
+                    r.forward_id, resolved[0].0, resolved[0].1
                 ));
-                r.target_host = fallback_ip.to_string();
-                return (Some(r), warnings);
-            } else {
-                warnings.push(format!(
-                    "转发 {} 目标域名 {trimmed} 无合法可用解析结果，已跳过",
-                    r.forward_id
+                resolved.truncate(1);
+            }
+        }
+    }
+
+    r.target_host = resolved[0].0.to_string();
+    r.target_port = resolved[0].1;
+    r.targets = if resolved.len() > 1 {
+        resolved
+            .iter()
+            .map(|(ip, port)| NftTarget {
+                host: ip.to_string(),
+                port: *port,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (Some(r), warnings, new_prev)
+}
+
+/// Resolve one target host to an allowed IP. `prev_ip` is this exact
+/// target's previously applied IP, used as an explicit (warned)
+/// fallback on DNS failure. Ok carries (ip, warnings); Err carries
+/// the operator-facing warning for dropping this target.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_target_ip(
+    forward_id: i64,
+    host: String,
+    port: u16,
+    want_family: Option<bool>,
+    prev_ip: Option<IpAddr>,
+    deadline: tokio::time::Instant,
+    local_policy: bool,
+    allow_private_target: bool,
+) -> std::result::Result<(IpAddr, Vec<String>), String> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if !target_ip_allowed(ip, allow_private_target, local_policy) {
+            return Err(format!(
+                "转发 {forward_id} 目标 IP {ip} 为内网或保留地址，已拒绝（如需私网转发，请在 agent 本地开启 allow_private_targets）"
+            ));
+        }
+        if let Some(want_v6) = want_family {
+            if ip.is_ipv6() != want_v6 {
+                return Err(format!(
+                    "转发 {forward_id} bind_ip 与目标 IP 地址族不匹配，已跳过"
                 ));
             }
-            return (None, warnings);
-        };
-        r.target_host = ip.to_string();
-        return (Some(r), warnings);
+        }
+        return Ok((ip, Vec::new()));
+    }
+
+    // The prev IP must still pass today's family/policy checks; a
+    // policy tightening invalidates the fallback instead of quietly
+    // keeping a now-forbidden target alive.
+    let prev_ip = prev_ip
+        .filter(|ip| want_family.is_none_or(|v6| ip.is_ipv6() == v6))
+        .filter(|ip| target_ip_allowed(*ip, allow_private_target, local_policy));
+    let fallback = |reason: String| -> std::result::Result<(IpAddr, Vec<String>), String> {
+        match prev_ip {
+            Some(ip) => Ok((
+                ip,
+                vec![format!(
+                    "转发 {forward_id} 目标域名 {trimmed} {reason}，暂用上次解析的 {ip}"
+                )],
+            )),
+            None => Err(format!(
+                "转发 {forward_id} 解析目标域名 {trimmed} {reason}，已跳过该目标"
+            )),
+        }
+    };
+
+    let lookup_target = format!("{trimmed}:{port}");
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let per_host = DNS_PER_HOST_TIMEOUT.min(remaining);
+    let addrs: Vec<_> = match tokio::time::timeout(per_host, tokio::net::lookup_host(&lookup_target))
+        .await
+    {
+        Ok(Ok(it)) => it.collect(),
+        Ok(Err(e)) => return fallback(format!("解析失败: {e}")),
+        Err(_) => return fallback("解析超时".to_string()),
+    };
+    let matching_ips: Vec<IpAddr> = addrs
+        .into_iter()
+        .map(|a| a.ip())
+        .filter(|ip| want_family.is_none_or(|v6| ip.is_ipv6() == v6))
+        .filter(|ip| target_ip_allowed(*ip, allow_private_target, local_policy))
+        .collect();
+    // Prefer the previously applied IP when still present (stable
+    // target across refreshes), then IPv4, then anything.
+    let chosen = prev_ip
+        .filter(|p| matching_ips.contains(p))
+        .or_else(|| matching_ips.iter().find(|ip| ip.is_ipv4()).copied())
+        .or_else(|| matching_ips.first().copied());
+    match chosen {
+        Some(ip) => Ok((ip, Vec::new())),
+        None => fallback("无合法可用解析结果".to_string()),
     }
 }
 
@@ -1143,6 +1690,8 @@ mod tests {
                     protocols: vec!["tcp".into(), "udp".into()],
                     paused: false,
                     allow_private_target: true,
+                    targets: Vec::new(),
+                    strategy: String::new(),
                 },
                 NftForwardRule {
                     forward_id: 2,
@@ -1153,8 +1702,11 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: true,
                     allow_private_target: true,
+                    targets: Vec::new(),
+                    strategy: String::new(),
                 },
             ],
+            ..Default::default()
         };
 
         mgr.apply_plan(plan).await.unwrap();
@@ -1193,16 +1745,16 @@ mod tests {
                 protocols: vec!["tcp".into()],
                 paused: false,
                 allow_private_target: true,
+                targets: Vec::new(),
+                strategy: String::new(),
             }],
+            ..Default::default()
         };
 
         mgr.apply_plan(plan).await.unwrap();
         // Simulate a previous IP mismatch so refresh_dns_if_changed triggers re-apply
-        mgr.mu
-            .lock()
-            .await
-            .last_applied_ips
-            .insert(1, "198.51.100.250".into());
+        mgr.mu.lock().await.last_applied_rules[0].target_host =
+            "198.51.100.250".into();
 
         let before = mock.calls.lock().unwrap().len();
         mgr.refresh_dns_if_changed().await;
@@ -1230,6 +1782,8 @@ mod tests {
             protocols: vec!["tcp".into()],
             paused,
             allow_private_target: true,
+            targets: Vec::new(),
+            strategy: String::new(),
         }
     }
 
@@ -1238,6 +1792,7 @@ mod tests {
             generation: generation.into(),
             node_id: 1,
             rules,
+            ..Default::default()
         }
     }
 
@@ -1279,6 +1834,27 @@ mod tests {
             .contains(&10001));
         mgr2.set_blocked(10001, false).await.unwrap();
         assert!(mock.blocked_ports.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quota_block_rejects_non_forward_port() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-quota-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        // No plan yet: blocking an arbitrary port (e.g. SSH) refused.
+        assert!(mgr.set_blocked(22, true).await.is_err());
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false)]))
+            .await
+            .unwrap();
+        // Forward port blocks fine; other ports still refused.
+        mgr.set_blocked(10001, true).await.unwrap();
+        assert!(mgr.set_blocked(6365, true).await.is_err());
+        // Unblock is always allowed (stale cleanup).
+        mgr.set_blocked(6365, false).await.unwrap();
+        mgr.set_blocked(10001, false).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1358,6 +1934,9 @@ mod tests {
         };
         let (samples, changed) = merge_counter_samples(&mut counters, &raw(1000), "g1");
         assert_eq!(samples[0].bytes, 1000);
+        // last_raw changed -> must persist for reboot monotonicity.
+        assert!(changed);
+        let (_, changed) = merge_counter_samples(&mut counters, &raw(1000), "g1");
         assert!(!changed);
         // External flush: raw restarts, reported stays monotonic.
         let (samples, changed) = merge_counter_samples(&mut counters, &raw(50), "g1");
@@ -1375,26 +1954,253 @@ mod tests {
         rule.allow_private_target = true;
 
         // Panel intent alone (no local policy): rejected.
-        let (resolved, warnings) =
-            resolve_one_host(rule.clone(), None, deadline, false).await;
+        let (resolved, warnings, _) =
+            resolve_rule_targets(rule.clone(), Vec::new(), deadline, false).await;
         assert!(resolved.is_none());
         assert!(warnings.iter().any(|w| w.contains("allow_private_targets")));
 
         // Intent + local policy: allowed.
-        let (resolved, _) = resolve_one_host(rule.clone(), None, deadline, true).await;
+        let (resolved, _, _) = resolve_rule_targets(rule.clone(), Vec::new(), deadline, true).await;
         assert_eq!(resolved.unwrap().target_host, "192.168.1.10");
 
         // Local policy without panel intent: rejected.
         rule.allow_private_target = false;
-        let (resolved, _) = resolve_one_host(rule.clone(), None, deadline, true).await;
+        let (resolved, _, _) = resolve_rule_targets(rule.clone(), Vec::new(), deadline, true).await;
         assert!(resolved.is_none());
 
         // Metadata / loopback: rejected even with both flags.
         rule.allow_private_target = true;
         for host in ["169.254.169.254", "127.0.0.1", "fd00:ec2::254"] {
             rule.target_host = host.into();
-            let (resolved, _) = resolve_one_host(rule.clone(), None, deadline, true).await;
+            let (resolved, _, _) = resolve_rule_targets(rule.clone(), Vec::new(), deadline, true).await;
             assert!(resolved.is_none(), "{host} must always be rejected");
         }
     }
+
+    #[test]
+    fn parse_ip_addr_json_picks_usable_address() {
+        let raw = r#"[{"ifname":"eth0","addr_info":[
+            {"family":"inet","local":"203.0.113.9","prefixlen":24},
+            {"family":"inet","local":"203.0.113.10","prefixlen":24}]}]"#;
+        assert_eq!(
+            parse_ip_addr_json(raw),
+            Some("203.0.113.9".parse::<IpAddr>().unwrap())
+        );
+        // Link-local v6 skipped, global v6 picked.
+        let raw6 = r#"[{"ifname":"eth0","addr_info":[
+            {"family":"inet6","local":"fe80::1","prefixlen":64},
+            {"family":"inet6","local":"2001:db8::5","prefixlen":64}]}]"#;
+        assert_eq!(
+            parse_ip_addr_json(raw6),
+            Some("2001:db8::5".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(parse_ip_addr_json("[]"), None);
+        assert_eq!(parse_ip_addr_json("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn fifo_picks_first_healthy_and_round_keeps_all() {
+        // Healthy target: a real local TCP listener. Dead target:
+        // a port we bind then drop (connection refused).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_port = listener.local_addr().unwrap().port();
+        let dead_port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        tokio::spawn(async move {
+            loop {
+                let _ = listener.accept().await;
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut rule = test_rule(1, 10001, false);
+        rule.allow_private_target = true;
+        rule.target_host = "127.0.0.1".into();
+        rule.target_port = dead_port;
+        rule.targets = vec![
+            NftTarget { host: "127.0.0.1".into(), port: dead_port },
+            NftTarget { host: "127.0.0.1".into(), port: healthy_port },
+        ];
+
+        // Loopback is always rejected as a target, so probe the picker
+        // directly and use public-IP literals for the resolve path.
+        let picked = pick_fifo_target(vec![
+            ("127.0.0.1".parse().unwrap(), dead_port),
+            ("127.0.0.1".parse().unwrap(), healthy_port),
+        ])
+        .await;
+        assert_eq!(picked, Some(1));
+        assert_eq!(
+            pick_fifo_target(vec![("127.0.0.1".parse().unwrap(), dead_port)]).await,
+            None
+        );
+
+        // Round-robin resolution keeps both targets for numgen.
+        rule.strategy = "round".into();
+        rule.target_host = "10.255.255.1".into();
+        rule.target_port = 443;
+        rule.targets = vec![
+            NftTarget { host: "10.255.255.1".into(), port: 1 },
+            NftTarget { host: "10.255.255.2".into(), port: 1 },
+        ];
+        let (resolved, _, _) = resolve_rule_targets(rule.clone(), Vec::new(), deadline, true).await;
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.effective_targets().len(), 2);
+        assert_eq!(resolved.target_host, "10.255.255.1");
+
+        // 主备 with both targets unreachable collapses to the first.
+        rule.strategy = "fifo".into();
+        let (resolved, warnings, _) = resolve_rule_targets(rule, Vec::new(), deadline, true).await;
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.effective_targets().len(), 1);
+        assert_eq!(resolved.target_host, "10.255.255.1");
+        assert!(warnings.iter().any(|w| w.contains("主备全部目标")));
+    }
+    #[tokio::test]
+    async fn prev_ip_fallback_is_keyed_by_target_identity() {
+        // Two targets; only the second has a prev IP. The first
+        // target's DNS failure must not borrow the second's IP, and
+        // the second must fall back to its own with a warning.
+        // ".invalid" never resolves (RFC 2606).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut rule = test_rule(1, 10001, false);
+        rule.strategy = "round".into();
+        rule.target_host = "a.example.invalid".into();
+        rule.target_port = 443;
+        rule.targets = vec![
+            NftTarget { host: "a.example.invalid".into(), port: 443 },
+            NftTarget { host: "b.example.invalid".into(), port: 8443 },
+        ];
+        let prev = vec![PrevTarget {
+            declared_host: "b.example.invalid".into(),
+            declared_port: 8443,
+            ip: "198.51.100.7".parse().unwrap(),
+        }];
+        let (resolved, warnings, new_prev) =
+            resolve_rule_targets(rule.clone(), prev, deadline, false).await;
+        let resolved = resolved.expect("second target falls back to its own prev IP");
+        assert_eq!(resolved.effective_targets().len(), 1);
+        assert_eq!(resolved.target_host, "198.51.100.7");
+        assert_eq!(resolved.target_port, 8443);
+        assert!(warnings.iter().any(|w| w.contains("a.example.invalid")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("b.example.invalid") && w.contains("暂用上次解析")));
+        assert_eq!(new_prev.len(), 1);
+        assert_eq!(new_prev[0].declared_host, "b.example.invalid");
+
+        // Same host, different port: prev must not cross ports either.
+        rule.targets = vec![NftTarget { host: "b.example.invalid".into(), port: 443 }];
+        rule.target_host = "b.example.invalid".into();
+        rule.target_port = 443;
+        let prev = vec![PrevTarget {
+            declared_host: "b.example.invalid".into(),
+            declared_port: 8443,
+            ip: "198.51.100.7".parse().unwrap(),
+        }];
+        let (resolved, warnings, _) =
+            resolve_rule_targets(rule, prev, deadline, false).await;
+        assert!(resolved.is_none());
+        assert!(!warnings.is_empty());
+    }
+
+    #[test]
+    fn bind_and_egress_addr_validation() {
+        for ok in ["0.0.0.0", "::", "127.0.0.1", "192.168.1.5", "203.0.113.9", "::1", "fe80::1"] {
+            assert!(validate_bind_addr(ok.parse().unwrap()).is_ok(), "{ok}");
+        }
+        for bad in ["224.0.0.1", "255.255.255.255", "240.0.0.1", "0.1.2.3", "ff02::1", "::ffff:224.0.0.1"] {
+            assert!(validate_bind_addr(bad.parse().unwrap()).is_err(), "{bad}");
+        }
+        for ok in ["203.0.113.9", "192.168.1.5", "100.64.1.2", "2001:db8::5"] {
+            assert!(validate_egress_addr(ok.parse().unwrap()).is_ok(), "{ok}");
+        }
+        for bad in [
+            "0.0.0.0", "::", "127.0.0.1", "169.254.169.254", "fe80::1",
+            "224.0.0.1", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+        ] {
+            assert!(validate_egress_addr(bad.parse().unwrap()).is_err(), "{bad}");
+        }
+        // Locality: known-local and loopback are quiet; off-interface
+        // and unverifiable are explicit warnings, never rejections.
+        let locals: HashSet<IpAddr> = ["192.168.1.5".parse().unwrap()].into_iter().collect();
+        assert!(locality_warning("192.168.1.5".parse().unwrap(), Some(&locals), "bind").is_none());
+        assert!(locality_warning("127.0.0.1".parse().unwrap(), Some(&locals), "bind").is_none());
+        assert!(locality_warning("203.0.113.9".parse().unwrap(), Some(&locals), "bind").is_some());
+        assert!(locality_warning("203.0.113.9".parse().unwrap(), None, "bind").is_some());
+        let parsed = parse_local_addrs_json(
+            r#"[{"ifname":"lo","addr_info":[{"local":"127.0.0.1"}]},
+                {"ifname":"eth0","addr_info":[{"local":"192.168.1.5"},{"local":"2001:db8::5"}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert!(parse_local_addrs_json("[]").is_none());
+        assert!(parse_local_addrs_json("not json").is_none());
+    }
+
+    #[tokio::test]
+    async fn dropped_rule_warns_and_sibling_still_applies() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        let mut bad = test_rule(2, 10002, false);
+        bad.target_host = "nope.example.invalid".into();
+        // Partial failure: apply succeeds for the good rule, and the
+        // dropped rule is explicit in collect's error field.
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false), bad]))
+            .await
+            .unwrap();
+        let resp = mgr.collect_counters().await;
+        assert!(resp.available);
+        assert!(resp.error.contains("转发 2"), "error: {}", resp.error);
+        assert_eq!(mgr.mu.lock().await.last_applied_rules.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_settles_counter_tail() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false)]))
+            .await
+            .unwrap();
+        *mock.counter_bytes.lock().unwrap() = 900;
+        mgr.clear().await.unwrap();
+        // Final tail still reported after clear (settled-only sample).
+        let resp = mgr.collect_counters().await;
+        assert_eq!(resp.samples.len(), 1);
+        assert_eq!(resp.samples[0].bytes, 900);
+        assert_eq!(resp.samples[0].generation, "g1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_missing_counter_uses_last_raw() {
+        let mut counters = BTreeMap::new();
+        counters.insert(
+            counter_key(1, "to-target", "tcp"),
+            CounterState {
+                offset_bytes: 100,
+                offset_packets: 1,
+                last_raw_bytes: 50,
+                last_raw_packets: 1,
+            },
+        );
+        // Capture empty (reboot/external flush): settle last_raw.
+        settle_counters(&mut counters, &[]);
+        let entry = &counters[&counter_key(1, "to-target", "tcp")];
+        assert_eq!(entry.offset_bytes, 150);
+        assert_eq!(entry.last_raw_bytes, 0);
+        // Settled-only merge emits the anchored total.
+        let (samples, _) = merge_counter_samples(&mut counters, &[], "g1");
+        assert_eq!(samples[0].bytes, 150);
+    }
+
 }

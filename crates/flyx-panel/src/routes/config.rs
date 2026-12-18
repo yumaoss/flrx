@@ -1,10 +1,12 @@
 use crate::db::{get_config_value, record_audit, set_config_value};
 use crate::middleware::AuthUser;
-use crate::routes::helpers::{err_code, err_msg, i64_field, ok, ok_empty, str_field, ApiResult};
+use crate::routes::helpers::{
+    err_code, err_msg, extract_client_ip, i64_field, ok, ok_empty, str_field, ApiResult,
+};
 use crate::routes::node::is_valid_node_secret;
 use crate::state::AppState;
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Extension, Json,
@@ -12,8 +14,8 @@ use axum::{
 use chrono::Utc;
 use flyx_common::crypto::{decrypt_backup, encrypt_backup, BackupEnvelope, BACKUP_ENVELOPE_FORMAT};
 use flyx_common::netsec::is_forbidden_ssrf_ip;
-use flyx_common::nft::parse_single_target;
-use rusqlite::{params, TransactionBehavior};
+use flyx_common::nft::parse_multi_target;
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -29,6 +31,9 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
     "cloudflare_site_key",
     "hide_footer_brand",
     "status_page_enabled",
+    // Display preference the settings copy promises applies to every
+    // user; ordinary users read it through config/get.
+    "forward_compact_mode",
 ];
 
 
@@ -39,12 +44,18 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
 // come from another operator or have been tampered with. Sensitive fields
 // (credentials that grant access) are therefore skipped on import unless
 // the admin explicitly passes confirmSensitive=true after reviewing the
-// skippedSensitive list returned by a first, unconfirmed import. Exports
-// can be password-encrypted; plaintext exports are labelled with the
-// secret categories they contain.
+// skippedSensitive list returned by a first, unconfirmed import. Only
+// password-encrypted exports carry secret values; plaintext exports
+// mask every secret (mask_backup_secrets), say so in
+// secretsMasked/secretNotice, and import skips masked values so a
+// restore never plants the mask as a live credential.
 // ---------------------------------------------------------------------------
 
-/// Config keys whose values are access-granting secrets.
+/// Config keys whose values are access-granting secrets. Sensitive
+/// values are masked in config/get + config/list for every caller
+/// (admin included) and in plaintext backups; only an encrypted
+/// backup carries them. Saving the mask back keeps the stored value
+/// (see prepare_config_value), so settings forms round-trip safely.
 fn is_sensitive_config_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
     matches!(
@@ -56,11 +67,186 @@ fn is_sensitive_config_key(key: &str) -> bool {
             | "admin_client_password"
             | "global_client_uuid"
             | "global_client_password"
+            // Webhook URLs commonly embed an access token in the path.
+            | "notify_webhook_url"
     ) || k.contains("secret")
         || k.contains("token")
         || k.contains("password")
+        || k.contains("passwd")
         || k.contains("private_key")
         || k.contains("privatekey")
+        || k.contains("api_key")
+        || k.contains("apikey")
+        || k.contains("credential")
+}
+
+/// Config keys that are not secrets themselves but change the panel's
+/// trust posture when a backup plants them: lockout switches, outbound
+/// endpoints that receive stored tokens, fetch/SSRF relaxation, the
+/// panel address baked into install commands, geodata sources,
+/// captcha/status-page exposure, theme update
+/// sources. Importing them requires confirmSensitive and they are
+/// applied through the same guarded path as a settings save.
+fn is_dangerous_config_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "admin_password_login_disabled"
+            | "cf_access_enabled"
+            | "cf_access_team_domain"
+            | "cf_access_aud"
+            | "github_login_enabled"
+            | "github_oauth_client_id"
+            | "notify_telegram_api_base"
+            | "fetch_allow_local"
+            | "panel_direct_url"
+            | "ip"
+            | "panel_domain"
+            | "panel_url"
+            | "site_url"
+            | "app_url"
+            | "geodata_files"
+            | "captcha_enabled"
+            | "captcha_type"
+            | "kernel_sha256_overrides"
+            | "latency_targets"
+            | "region_detect_enabled"
+            | "sub_icon_libraries"
+    ) || k.starts_with("status_page_")
+        || k.starts_with("status_theme_src_")
+        || k == "status_theme_selected"
+}
+
+/// Allowlist of config keys a backup may carry at all. Unknown keys
+/// are dropped (reported) instead of landing in vite_config where a
+/// future reader might trust them; runtime state keys (daily-report
+/// markers, route-change state, sent-notification markers) are
+/// deliberately absent so a backup cannot forge them.
+fn is_importable_config_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if is_dangerous_config_key(&k) {
+        return true;
+    }
+    if matches!(
+        k.as_str(),
+        "global_sub_token" | "admin_client_uuid" | "admin_client_password"
+            | "global_client_uuid" | "global_client_password" | "notify_webhook_url"
+            | "notify_telegram_bot_token" | "notify_telegram_token" | "notify_tg_bot_token"
+            | "cloudflare_secret_key" | "turnstile_secret_key" | "github_oauth_secret"
+    ) {
+        return true;
+    }
+    matches!(
+        k.as_str(),
+        "app_name" | "app_logo" | "app_favicon" | "app_bg_image" | "app_bg_image_light"
+            | "app_bg_image_dark" | "cloudflare_site_key" | "hide_footer_brand"
+            | "forward_compact_mode" | "forward_group_collapsed_map"
+            | "forward_group_order_map" | "monitor_retention_days"
+            | "monitor_tunnel_quality_enabled" | "monitor_tunnel_quality_interval_sec"
+            | "notify_enabled" | "notify_events" | "notify_daily_hour" | "notify_timezone"
+            | "notify_latency_loss_pct" | "notify_latency_ms" | "notify_route_change_target"
+            | "notify_telegram_chat_id" | "notify_tg_chat_id"
+    )
+}
+
+/// Retired config keys from the removed GitHub download proxy.
+/// Old backups and old settings forms may still carry them: they are
+/// silently ignored everywhere (backup import drops them without a
+/// skippedSensitive entry, a settings save succeeds and deletes any
+/// stored row) instead of erroring or landing back in vite_config.
+/// Kernel/geodata downloads for panel-channel nodes now go through
+/// the content-addressed panel cache (see crate::kernel_cache).
+fn is_legacy_ignored_config_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "github_proxy_enabled" | "github_proxy_url"
+    )
+}
+
+/// Validate a `geodata_files` config value before it is stored (and
+/// later dispatched to agents): bare file names only (no paths, no
+/// config.json/acme collisions), https URLs with a real host and no
+/// userinfo, and a well-formed sha256 per entry.
+fn validate_geodata_files_value(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<Value> = serde_json::from_str(trimmed)
+        .map_err(|e| format!("geodata_files 不是合法 JSON 数组: {e}"))?;
+    if entries.len() > 64 {
+        return Err("geodata_files 条目过多（上限 64）".into());
+    }
+    for entry in &entries {
+        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let hash = entry.get("sha256").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.starts_with('.')
+            || name.eq_ignore_ascii_case("config.json")
+            || name.eq_ignore_ascii_case("acme")
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(format!("geodata 文件名不合法: {name}"));
+        }
+        let parsed = url::Url::parse(url).map_err(|_| format!("geodata URL 不合法: {url}"))?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none_or(|h| h.is_empty())
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(format!("geodata URL 必须为 https 且带主机名、无 userinfo: {url}"));
+        }
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("geodata 文件 {name} 缺少合法 sha256"));
+        }
+    }
+    Ok(())
+}
+
+/// Subscription tokens are bearer credentials: require real entropy
+/// on import even when confirmed (panel-generated tokens are
+/// 122-bit). A 1-char token is enumerable.
+fn subscription_token_strong_enough(token: &str) -> bool {
+    token.len() >= 16
+        && token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && token.chars().collect::<HashSet<_>>().len() >= 8
+}
+
+/// Imported user password hashes: only formats the login path
+/// understands, with bcrypt cost capped so a planted cost-31 hash
+/// cannot turn every login attempt into a CPU DoS. Legacy MD5 is
+/// refused on import (it upgrades on login for existing users; a
+/// backup must not plant a known-weak hash).
+fn password_hash_acceptable(hash: &str) -> bool {
+    let h = hash.trim();
+    if let Some(rest) = h.strip_prefix("$2a$").or_else(|| h.strip_prefix("$2b$")).or_else(|| h.strip_prefix("$2y$")) {
+        let Some((cost, body)) = rest.split_once('$') else { return false };
+        let Ok(cost) = cost.parse::<u32>() else { return false };
+        return (4..=14).contains(&cost) && body.len() >= 50;
+    }
+    if h.starts_with("$argon2") {
+        return h.len() >= 40;
+    }
+    false
+}
+
+/// Redact URLs (which may embed tokens) from a stored last_error
+/// before it leaves in a plaintext backup.
+fn redact_last_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_inclusive(char::is_whitespace) {
+        let trimmed = word.trim_end();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            out.push_str(SECRET_MASK);
+            out.push_str(&word[trimmed.len()..]);
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// Node secrets must carry real entropy: panel-generated secrets are
@@ -115,16 +301,112 @@ fn strip_disallowed_cert_paths(security: &str) -> (String, Vec<String>) {
     }
 }
 
-/// True when a forward target is an IP literal in private/loopback/
-/// link-local/metadata space. Hostnames cannot be judged statically and
-/// remain subject to agent-side checks.
+/// Hostnames that are private by definition (no DNS needed):
+/// localhost names, mDNS/internal suffixes, cloud metadata names,
+/// and non-canonical IPv4 encodings (single integer, hex, octal
+/// parts) that some resolvers still interpret as addresses.
+fn host_is_private_name(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h.ends_with(".intranet")
+        || h.ends_with(".lan")
+        || h.ends_with(".home")
+        || h.ends_with(".corp")
+        || h == "metadata.google"
+        || h == "metadata"
+        || h == "instance-data"
+    {
+        return true;
+    }
+    // Single-integer / hex IPv4 forms: 2130706433, 0x7f000001.
+    let numeric = h
+        .strip_prefix("0x")
+        .map(|hex| u32::from_str_radix(hex, 16).ok())
+        .unwrap_or_else(|| h.parse::<u32>().ok());
+    if let Some(n) = numeric {
+        return is_forbidden_ssrf_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::from(n)));
+    }
+    // Dotted forms with hex/octal parts: 0x7f.0.0.1, 0177.0.0.1.
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && (p.bytes().all(|b| b.is_ascii_digit())
+                    || p.strip_prefix("0x")
+                        .is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_hexdigit())))
+        })
+    {
+        let mut octets = [0u8; 4];
+        for (i, part) in parts.iter().enumerate() {
+            let v = if let Some(hex) = part.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16).unwrap_or(256)
+            } else if part.len() > 1 && part.starts_with('0') {
+                u32::from_str_radix(part, 8).unwrap_or(256)
+            } else {
+                part.parse::<u32>().unwrap_or(256)
+            };
+            if v > 255 {
+                return false;
+            }
+            octets[i] = v as u8;
+        }
+        return is_forbidden_ssrf_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)));
+    }
+    false
+}
+
+/// True when a forward target is in private/loopback/link-local/
+/// metadata space: IP literals, private-by-definition hostnames and
+/// non-canonical IP encodings. Ordinary public hostnames cannot be
+/// judged statically (DNS can rebind) and remain subject to
+/// agent-side checks at apply/dial time.
 fn target_is_private(addr: &str) -> bool {
-    let Ok((host, _port)) = parse_single_target(addr) else {
+    let Ok(targets) = parse_multi_target(addr) else {
         return false;
     };
-    host.parse::<std::net::IpAddr>()
-        .map(is_forbidden_ssrf_ip)
-        .unwrap_or(false)
+    targets.iter().any(|(host, _port)| {
+        host.parse::<std::net::IpAddr>()
+            .map(is_forbidden_ssrf_ip)
+            .unwrap_or_else(|_| host_is_private_name(host))
+    })
+}
+
+/// Kernel version strings end up interpolated into download URLs by
+/// the agent; only a strict version charset may be stored/dispatched
+/// (no path traversal, query or fragment injection via a backup or
+/// settings value). "latest"/empty stay allowed (auto-resolve).
+pub(crate) fn kernel_version_valid(version: &str) -> bool {
+    let v = version.trim();
+    if v.is_empty() || v == "latest" {
+        return true;
+    }
+    let v = v.strip_prefix('v').unwrap_or(v);
+    if v.len() > 64 || v.contains("..") {
+        return false;
+    }
+    let (core, suffix) = match v.split_once(['-', '+']) {
+        Some((c, s)) => (c, Some(s)),
+        None => (v, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(2..=4).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    suffix.is_none_or(|s| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    })
 }
 
 fn skipped_entry(category: &str, identifier: &str, reason: &str) -> Value {
@@ -151,7 +433,139 @@ fn audit_backup(
     }
 }
 
-pub async fn config_list(State(state): State<AppState>) -> ApiResult {
+/// Values as stored: the GitHub OAuth secret is AES-GCM-encrypted at
+/// rest; the masked placeholder round-trips as "keep existing".
+/// Saving the mask placeholder for a sensitive key means "keep the
+/// stored value" (config/get + config/list only ever return the mask,
+/// and settings forms submit it back unchanged). Returns the value to
+/// store, or None when `val` is a real new value.
+fn mask_keep_existing(key: &str, val: &str, existing: Option<String>) -> Option<String> {
+    if is_sensitive_config_key(key) && val.trim() == SECRET_MASK {
+        Some(existing.unwrap_or_default())
+    } else {
+        None
+    }
+}
+
+fn prepare_config_value(
+    state: &AppState,
+    conn: &rusqlite::Connection,
+    key: &str,
+    val: &str,
+) -> Result<String, String> {
+    if let Some(kept) = mask_keep_existing(key, val, get_config_value(conn, key)) {
+        return Ok(kept);
+    }
+    if crate::cf_access::is_cf_access_key(key) {
+        return crate::cf_access::prepare_cf_access_value(key, val);
+    }
+    if key == "panel_direct_url" {
+        // Direct panel address for download_via_panel nodes, baked
+        // into install scripts and agent download URLs: only a bare
+        // http(s)://host[:port] origin may be stored.
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        return crate::agent_cache::normalize_panel_base_url(trimmed).ok_or_else(|| {
+            "panel_direct_url 格式非法：应为 http://面板IP:6365 形式（仅协议+主机+端口，无路径/查询/userinfo）"
+                .to_string()
+        });
+    }
+    if key != "github_oauth_secret" && !crate::master_key::is_encrypted_config_key(key) {
+        return Ok(val.to_string());
+    }
+    let trimmed = val.trim();
+    if trimmed == SECRET_MASK {
+        return Ok(get_config_value(conn, key).unwrap_or_default());
+    }
+    if trimmed.is_empty() {
+        // GitHub secret: empty form field keeps the stored secret.
+        // Other encrypted keys: empty clears (webhook/token removal
+        // must stay possible from settings).
+        if key == "github_oauth_secret" {
+            return Ok(get_config_value(conn, key).unwrap_or_default());
+        }
+        return Ok(String::new());
+    }
+    if key != "github_oauth_secret" {
+        if crate::master_key::MasterKey::is_encrypted(trimmed) {
+            // Pasted ciphertext (old backup): keep only if this
+            // panel's master key decrypts it, re-encrypted current.
+            return match state.master_key.decrypt_config_value(&state.jwt_secret, key, trimmed) {
+                Ok(Some(plain)) if crate::master_key::MasterKey::is_encrypted(trimmed) => state
+                    .master_key
+                    .encrypt_config_value(key, &plain)
+                    .map_err(|_| "配置 secret 加密失败".to_string()),
+                _ => Err(format!(
+                    "该 {key} 密文无法用当前主密钥解密（恢复备份时未迁移 master.key/FLYX_MASTER_KEY？）；请填写明文重新保存"
+                )),
+            };
+        }
+        return state
+            .master_key
+            .encrypt_config_value(key, trimmed)
+            .map_err(|_| "配置 secret 加密失败".to_string());
+    }
+    if crate::master_key::MasterKey::is_encrypted(trimmed) {
+        // A pasted ciphertext is only kept when this panel's master
+        // key can decrypt it; foreign-master-key ciphertext (e.g.
+        // from a backup restored without master.key) must be
+        // re-entered as plaintext instead of silently stored dead.
+        if crate::routes::alt_auth::github_secret_decryptable(
+            &state.master_key,
+            &state.jwt_secret,
+            trimmed,
+        ) {
+            // Re-encrypt legacy ciphertext under the master key.
+            if let Some(plain) = state.master_key.decrypt(
+                &state.jwt_secret,
+                "github-oauth",
+                b"github_oauth_secret",
+                trimmed,
+            )
+            .ok()
+            .flatten()
+            {
+                if let Some(enc) =
+                    crate::routes::alt_auth::encrypt_github_secret(&state.master_key, &plain)
+                {
+                    return Ok(enc);
+                }
+            }
+            return Ok(trimmed.to_string());
+        }
+        return Err(
+            "该 GitHub Client Secret 密文无法用当前主密钥解密（恢复备份时未迁移 master.key/FLYX_MASTER_KEY？）；请填写明文 Secret 重新保存"
+                .to_string(),
+        );
+    }
+    crate::routes::alt_auth::encrypt_github_secret(&state.master_key, trimmed)
+        .ok_or_else(|| "GitHub Client Secret 加密失败".to_string())
+}
+
+const SECRET_MASK: &str = "********";
+
+/// Mask every sensitive value, for every caller: no endpoint returns a
+/// stored secret, not even to an admin (the mask round-trips as
+/// "keep existing" on save). Empty stays empty so forms can tell
+/// "not configured" from "configured".
+fn mask_config_value(key: &str, val: &str) -> String {
+    if is_sensitive_config_key(key) && !val.trim().is_empty() {
+        SECRET_MASK.to_string()
+    } else {
+        val.to_string()
+    }
+}
+
+pub async fn config_list(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+) -> ApiResult {
+    // The middleware already restricts this route to admins; enforce
+    // it here too so a routing change can never leak the full config
+    // (non-admins only ever see the public allowlist, masked).
+    let is_admin = matches!(auth, Some(Extension(ref u)) if u.role_id == 0);
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
@@ -163,7 +577,11 @@ pub async fn config_list(State(state): State<AppState>) -> ApiResult {
     let mut map = HashMap::new();
     if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
         for (k, v) in rows.flatten() {
-            map.insert(k, v);
+            if !is_admin && !PUBLIC_CONFIG_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            let masked = mask_config_value(&k, &v);
+            map.insert(k, masked);
         }
     }
     ok(json!(map))
@@ -188,10 +606,23 @@ pub async fn config_get(
     let Some(val) = get_config_value(&conn, &name) else {
         return err_code(-1, "配置不存在");
     };
+    // Masked for admins and non-admins alike: the public allowlist
+    // contains no secrets today, and masking keeps that true even if
+    // a sensitive key is ever added to it by mistake.
+    let val = mask_config_value(&name, &val);
     ok(json!({ "name": name, "value": val }))
 }
 
-pub async fn public_config_get(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn public_config_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    if !state.check_rate_limit_ns("public_config_ip", &client_ip, 60, 60).await {
+        return err_code(429, "请求过于频繁，请稍后再试");
+    }
     let name = str_field(&req, &["name"]);
     if !PUBLIC_CONFIG_KEYS.contains(&name.as_str()) {
         return ok(json!({ "name": name, "value": "" }));
@@ -202,10 +633,154 @@ pub async fn public_config_get(State(state): State<AppState>, Json(req): Json<Va
     let Some(val) = get_config_value(&conn, &name) else {
         return err_code(-1, "配置不存在");
     };
-    ok(json!({ "name": name, "value": val }))
+    ok(json!({ "name": name, "value": mask_config_value(&name, &val) }))
 }
 
-pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+
+fn config_truthy(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
+}
+
+/// Enabling `admin_password_login_disabled` without a working
+/// alternative (bound GitHub account or registered passkey) would lock
+/// the admin out. Refuse to turn it on until one exists; turning it
+/// off is always allowed, and re-saving an already-enabled value is
+/// allowed so other settings stay editable (login-side defense +
+/// FLYX_ALLOW_PASSWORD_LOGIN=1 cover recovery).
+fn password_login_disable_rejected(
+    key: &str,
+    new_val: &str,
+    current_val: Option<&str>,
+    alternative_available: bool,
+) -> bool {
+    key == "admin_password_login_disabled"
+        && config_truthy(new_val)
+        && !current_val.is_some_and(config_truthy)
+        && !alternative_available
+}
+
+const PASSWORD_LOGIN_DISABLE_ERR: &str =
+    "尚未绑定 GitHub 账号或注册通行证密钥，禁止密码登录会锁死管理员账号，已拒绝保存";
+
+/// Keys whose change can strand the admin when password login is
+/// disabled: the disable switch itself and the GitHub credentials
+/// that form the alternative.
+fn lockout_relevant_key(key: &str) -> bool {
+    matches!(
+        key,
+        "admin_password_login_disabled"
+            | "github_login_enabled"
+            | "github_oauth_client_id"
+            | "github_oauth_secret"
+    )
+}
+
+/// Apply one config change inside `tx`, refusing any change that
+/// would leave password login disabled with no working alternative
+/// (GitHub secret is trial-decrypted by the availability check).
+/// Shared by the batch and single update endpoints. A panel that is
+/// already locked (disabled + no alternative) may still edit these
+/// keys — that is how it gets fixed — as long as the edit does not
+/// newly enable the disable switch.
+fn apply_guarded_config(
+    state: &AppState,
+    tx: &rusqlite::Transaction,
+    key: &str,
+    val_str: &str,
+) -> Result<(), String> {
+    if is_legacy_ignored_config_key(key) {
+        // Retired proxy keys: saving them (old form / old backup via
+        // the guarded path) is a no-op success that also cleans any
+        // stored row, never an error and never re-stored.
+        let _ = tx.execute(
+            "DELETE FROM vite_config WHERE lower(name) = lower(?1)",
+            params![key.trim()],
+        );
+        return Ok(());
+    }
+    let relevant = lockout_relevant_key(key);
+    let (pwd_disabled_before, alternative_before) = if relevant {
+        (
+            config_truthy(
+                get_config_value(tx, "admin_password_login_disabled")
+                    .as_deref()
+                    .unwrap_or(""),
+            ),
+            crate::routes::alt_auth::alternative_login_available(&state.master_key, &state.jwt_secret, tx),
+        )
+    } else {
+        (false, false)
+    };
+    if password_login_disable_rejected(
+        key,
+        val_str,
+        get_config_value(tx, key).as_deref(),
+        alternative_before,
+    ) {
+        return Err(PASSWORD_LOGIN_DISABLE_ERR.to_string());
+    }
+    let stored_val = prepare_config_value(state, tx, key, val_str)?;
+    set_config_value(tx, key, &stored_val).map_err(|e| e.to_string())?;
+    if relevant {
+        let pwd_disabled_after = config_truthy(
+            get_config_value(tx, "admin_password_login_disabled")
+                .as_deref()
+                .unwrap_or(""),
+        );
+        if pwd_disabled_after
+            && !crate::routes::alt_auth::alternative_login_available(&state.master_key, &state.jwt_secret, tx)
+            && (alternative_before || !pwd_disabled_before)
+        {
+            return Err(
+                "密码登录已禁用，该修改会使最后一个可用的替代登录方式失效，已拒绝保存"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Config keys whose change must reach kernel client lists: clearing
+/// global_sub_token removes the global client, and editing the
+/// admin/global client credential rotates it in place.
+fn credential_config_key(key: &str) -> bool {
+    matches!(
+        key,
+        "global_sub_token"
+            | "admin_client_uuid"
+            | "admin_client_password"
+            | "global_client_uuid"
+            | "global_client_password"
+    )
+}
+
+fn spawn_kernel_sync(state: &AppState) {
+    let st = state.clone();
+    tokio::spawn(async move {
+        crate::kernel::render::sync_all_kernels(&st).await;
+    });
+}
+
+/// Post-save CF Access combination check, run inside the config
+/// transaction after all keys of the batch are applied (key order in
+/// the request must not matter). Enabling with an incomplete team
+/// domain / AUD would reject every login, so refuse the save.
+fn check_cf_access_combination(tx: &rusqlite::Transaction) -> Result<(), String> {
+    let enabled = config_truthy(
+        get_config_value(tx, "cf_access_enabled")
+            .as_deref()
+            .unwrap_or(""),
+    );
+    let team = get_config_value(tx, "cf_access_team_domain").unwrap_or_default();
+    let aud = get_config_value(tx, "cf_access_aud").unwrap_or_default();
+    crate::cf_access::validate_cf_access_combination(enabled, &team, &aud)
+}
+
+pub async fn config_update(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
     let Some(obj) = req.as_object() else {
         return err_msg("请求参数错误");
     };
@@ -227,20 +802,40 @@ pub async fn config_update(State(state): State<AppState>, Json(req): Json<Value>
             } else {
                 v.to_string()
             };
-            if let Err(e) = set_config_value(&tx, key, &val_str) {
-                return err_code(-2, e.to_string());
+            if let Err(e) = apply_guarded_config(&state, &tx, key, &val_str) {
+                return err_msg(e);
             }
+        }
+        if let Err(e) = check_cf_access_combination(&tx) {
+            return err_msg(e);
         }
         if let Err(e) = tx.commit() {
             return err_code(-2, e.to_string());
         }
     }
+    if obj.keys().any(|k| credential_config_key(k.trim())) {
+        spawn_kernel_sync(&state);
+    }
     state.invalidate_public_status_cache().await;
+    // Audit key names only, never values (secrets included).
+    let keys: Vec<String> = obj
+        .keys()
+        .map(|k| {
+            let k = k.trim();
+            if is_sensitive_config_key(k) || is_dangerous_config_key(k) {
+                format!("{k}*")
+            } else {
+                k.to_string()
+            }
+        })
+        .collect();
+    audit_backup(&state, &auth, "config.update", &format!("keys={}", keys.join(",")));
     ok_empty()
 }
 
 pub async fn config_update_single(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Json(req): Json<Value>,
 ) -> ApiResult {
     let name = str_field(&req, &["name"]);
@@ -257,14 +852,33 @@ pub async fn config_update_single(
         .unwrap_or_default();
 
     {
-        let Ok(conn) = state.db.get() else {
+        let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        if let Err(e) = set_config_value(&conn, &name, &val) {
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        if let Err(e) = apply_guarded_config(&state, &tx, &name, &val) {
+            return err_msg(e);
+        }
+        if let Err(e) = check_cf_access_combination(&tx) {
+            return err_msg(e);
+        }
+        if let Err(e) = tx.commit() {
             return err_code(-2, e.to_string());
         }
     }
+    if credential_config_key(&name) {
+        spawn_kernel_sync(&state);
+    }
     state.invalidate_public_status_cache().await;
+    let marked = if is_sensitive_config_key(&name) || is_dangerous_config_key(&name) {
+        format!("{name}*")
+    } else {
+        name.clone()
+    };
+    audit_backup(&state, &auth, "config.update", &format!("keys={marked}"));
     ok_empty()
 }
 
@@ -314,44 +928,498 @@ pub async fn audit_list(State(state): State<AppState>, Json(req): Json<Value>) -
     ok(json!(rows))
 }
 
-pub async fn system_version(State(state): State<AppState>) -> ApiResult {
-    ok(json!({
-        "currentVersion": state.cfg.version,
-        "latestVersion": state.cfg.version,
-        "hasUpdate": false,
-        "channel": "stable",
-        "reason": "原生 Rust 版本，请使用 systemd 手动升级二进制",
-        "capability": {
-            "capable": false,
-            "reasons": ["当前为原生 Rust 无 Docker 部署，暂不支持面板内在线自升级"],
-            "deployDir": "/opt/flyx-panel",
-            "backendContainer": "",
+/// Panel self-upgrade is intentionally not offered: the panel runs as
+/// an unprivileged user and cannot replace its own root-owned binary or
+/// restart its systemd unit. `capable` stays false with honest manual
+/// instructions; there is no /system/upgrade endpoint.
+fn system_upgrade_capability() -> Value {
+    let deploy_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.display().to_string()))
+        .unwrap_or_default();
+    json!({
+        "capable": false,
+        "reasons": ["不支持面板内在线自升级：请下载新版发布包，校验 checksums.txt 后手动替换二进制与前端文件并重启服务"],
+        "deployDir": deploy_dir,
+        "backendContainer": "",
+    })
+}
+
+/// Normalize a requested release channel. The frontend speaks
+/// stable/dev; "prerelease" is accepted as an alias for dev. Returns
+/// (cache key, label to echo back).
+fn normalize_release_channel(raw: &str) -> Option<(&'static str, &'static str)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "stable" => Some(("stable", "stable")),
+        "dev" => Some(("dev", "dev")),
+        "prerelease" | "pre-release" | "beta" => Some(("dev", "prerelease")),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct CachedUpdateCheck {
+    latest_version: String,
+    release_url: String,
+    notes: String,
+    releases: Vec<Value>,
+    checked_at_ms: i64,
+}
+
+fn update_check_cache() -> &'static std::sync::Mutex<HashMap<&'static str, CachedUpdateCheck>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<&'static str, CachedUpdateCheck>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn cached_update_check(channel_key: &str) -> Option<CachedUpdateCheck> {
+    update_check_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(channel_key).cloned())
+}
+
+/// Parse a GitHub releases list into the entries eligible for a
+/// channel: stable excludes prereleases, dev/prerelease includes them.
+/// Sorted newest-version-first; drafts and unparseable tags dropped.
+fn parse_panel_releases(body: &Value, channel_key: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let Some(items) = body.as_array() else {
+        return out;
+    };
+    for item in items {
+        if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
         }
+        let prerelease = item
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if channel_key == "stable" && prerelease {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+        if parse_version(&version).is_none() {
+            continue;
+        }
+        let release_url = item
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://github.com/yumaoss/flrx/releases")
+            .to_string();
+        let notes: String = item
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(2000)
+            .collect();
+        out.push(json!({
+            "version": version,
+            "name": item.get("name").and_then(|v| v.as_str()).filter(|n| !n.trim().is_empty()).unwrap_or(tag),
+            "publishedAt": item.get("published_at").and_then(|v| v.as_str()).unwrap_or(""),
+            "prerelease": prerelease,
+            "channel": if prerelease { "dev" } else { "stable" },
+            "releaseUrl": release_url,
+            "notes": notes,
+        }));
+    }
+    out.sort_by(|a, b| {
+        let av = a.get("version").and_then(|v| v.as_str()).unwrap_or("");
+        let bv = b.get("version").and_then(|v| v.as_str()).unwrap_or("");
+        version_is_newer(av, bv).cmp(&version_is_newer(bv, av))
+    });
+    out
+}
+
+pub async fn system_version(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let current = current_panel_version(&state.cfg.version);
+    let Some((channel_key, channel_label)) =
+        normalize_release_channel(&str_field(&req, &["channel"]))
+    else {
+        return err_msg("更新通道无效，可选 stable 或 prerelease");
+    };
+    // Only report what a previous check-updates actually learned.
+    // Without a cache entry the latest version is unknown — never
+    // claim "already latest".
+    match cached_update_check(channel_key) {
+        Some(cached) => {
+            let has_update = version_is_newer(&current, &cached.latest_version);
+            ok(json!({
+                "currentVersion": current,
+                "latestVersion": cached.latest_version,
+                "hasUpdate": has_update,
+                "updateKnown": true,
+                "checkedAt": cached.checked_at_ms,
+                "channel": channel_label,
+                "reason": if has_update {
+                    "发现新版本，请下载发布包后手动升级二进制并重启服务"
+                } else {
+                    "当前已是最新版本"
+                },
+                "releaseUrl": cached.release_url,
+                "notes": cached.notes,
+                "capability": system_upgrade_capability(),
+            }))
+        }
+        None => ok(json!({
+            "currentVersion": current,
+            "latestVersion": "",
+            "hasUpdate": false,
+            "updateKnown": false,
+            "checkedAt": 0,
+            "channel": channel_label,
+            "reason": "尚未检查更新，点击“检查更新”获取最新版本",
+            "releaseUrl": "https://github.com/yumaoss/flrx/releases",
+            "notes": "",
+            "capability": system_upgrade_capability(),
+        })),
+    }
+}
+
+/// Parse a semver-ish version ("v4.1.0", "4.0.0-rust") into
+/// (major, minor, patch, prerelease). Missing components default to 0.
+fn parse_version(raw: &str) -> Option<(u64, u64, u64, String)> {
+    let t = raw.trim().trim_start_matches(['v', 'V']);
+    if t.is_empty() {
+        return None;
+    }
+    let (core, pre) = match t.split_once('-') {
+        Some((c, p)) => (c, p.split('+').next().unwrap_or("").to_string()),
+        None => (t.split('+').next().unwrap_or(t), String::new()),
+    };
+    let mut parts = [0u64; 3];
+    for (i, part) in core.split('.').enumerate() {
+        if i >= 3 {
+            return None;
+        }
+        parts[i] = part.parse().ok()?;
+    }
+    Some((parts[0], parts[1], parts[2], pre))
+}
+
+/// True when `latest` is a newer release than `current`. A release
+/// without a prerelease suffix outranks the same core with one.
+fn version_is_newer(current: &str, latest: &str) -> bool {
+    let (Some(cur), Some(lat)) = (parse_version(current), parse_version(latest)) else {
+        return false;
+    };
+    if (lat.0, lat.1, lat.2) != (cur.0, cur.1, cur.2) {
+        return (lat.0, lat.1, lat.2) > (cur.0, cur.1, cur.2);
+    }
+    match (cur.3.is_empty(), lat.3.is_empty()) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => lat.3 > cur.3,
+    }
+}
+
+/// Current panel version. `FLYX_VERSION` may override the display
+/// version, but the legacy "4.0.0-rust" default is not the real
+/// binary version, so fall back to the Cargo package version.
+fn current_panel_version(cfg_version: &str) -> String {
+    if cfg_version.trim().is_empty() || cfg_version.trim() == "4.0.0-rust" {
+        env!("CARGO_PKG_VERSION").to_string()
+    } else {
+        cfg_version.trim().to_string()
+    }
+}
+
+pub async fn system_check_updates(
+    State(state): State<AppState>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let current = current_panel_version(&state.cfg.version);
+    let Some((channel_key, channel_label)) =
+        normalize_release_channel(&str_field(&req, &["channel"]))
+    else {
+        return err_msg("更新通道无效，可选 stable 或 prerelease");
+    };
+    // Really query GitHub; on any failure return an explicit error
+    // instead of falsely reporting "already latest". The list endpoint
+    // is used for both channels: stable filters prereleases out,
+    // dev/prerelease keeps them.
+    let resp = state
+        .http
+        .get("https://api.github.com/repos/yumaoss/flrx/releases?per_page=30")
+        .header(header::USER_AGENT, "flyx-panel")
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => return err_msg(format!("检查更新失败：无法连接 GitHub（{e}）")),
+    };
+    if !resp.status().is_success() {
+        return err_msg(format!(
+            "检查更新失败：GitHub 返回 HTTP {}（可能触发 API 限流，请稍后再试）",
+            resp.status()
+        ));
+    }
+    let body: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => return err_msg(format!("检查更新失败：解析 GitHub Release 信息失败（{e}）")),
+    };
+    let releases = parse_panel_releases(&body, channel_key);
+    let Some(latest_entry) = releases.first() else {
+        return err_msg(if channel_key == "stable" {
+            "检查更新失败：GitHub 上暂无稳定版发布"
+        } else {
+            "检查更新失败：GitHub 上暂无可用发布版本"
+        });
+    };
+    let latest = latest_entry
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let release_url = latest_entry
+        .get("releaseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/yumaoss/flrx/releases")
+        .to_string();
+    let notes = latest_entry
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let has_update = version_is_newer(&current, &latest);
+    let checked_at = Utc::now().timestamp_millis();
+    if let Ok(mut guard) = update_check_cache().lock() {
+        guard.insert(
+            channel_key,
+            CachedUpdateCheck {
+                latest_version: latest.clone(),
+                release_url: release_url.clone(),
+                notes: notes.clone(),
+                releases: releases.clone(),
+                checked_at_ms: checked_at,
+            },
+        );
+    }
+    ok(json!({
+        "currentVersion": current,
+        "latestVersion": latest,
+        "hasUpdate": has_update,
+        "updateKnown": true,
+        "checkedAt": checked_at,
+        "channel": channel_label,
+        "reason": if has_update {
+            "发现新版本，请下载发布包后手动升级二进制并重启服务"
+        } else {
+            "当前已是最新版本"
+        },
+        "releaseUrl": release_url,
+        "notes": notes,
+        "capability": system_upgrade_capability(),
+        "releases": releases,
     }))
 }
 
-pub async fn system_check_updates(State(state): State<AppState>) -> ApiResult {
-    ok(json!({
-        "currentVersion": state.cfg.version,
-        "latestVersion": state.cfg.version,
-        "hasUpdate": false,
-        "channel": "stable",
-        "reason": "原生 Rust 版本，请使用 systemd 手动升级二进制",
-        "capability": {
-            "capable": false,
-            "reasons": ["当前为原生 Rust 无 Docker 部署，暂不支持面板内在线自升级"],
-            "deployDir": "/opt/flyx-panel",
-            "backendContainer": "",
-        },
-        "releases": []
-    }))
+
+/// Backup type selection. The settings UI offers six legacy types;
+/// selecting all six (or sending no types) is a full backup and also
+/// carries subscriptions / remote sources / node groups / templates,
+/// which have no dedicated checkbox yet. Explicit new type names are
+/// honoured for API callers.
+fn backup_type_selected(types: &[String], name: &str) -> bool {
+    const LEGACY: [&str; 6] = ["users", "nodes", "tunnels", "forwards", "configs", "inbounds"];
+    if types.is_empty() || types.iter().any(|t| t == name) {
+        return true;
+    }
+    let full_legacy = LEGACY.iter().all(|t| types.iter().any(|x| x == t));
+    full_legacy
+        && matches!(
+            name,
+            "subscriptions" | "remoteSources" | "nodeGroups" | "subscriptionTemplates"
+        )
+}
+
+/// Notice carried by every export so the admin knows the secret
+///口径 without reading docs: encrypted backups carry secret values,
+/// plaintext backups mask them and restoring one requires re-filling.
+const BACKUP_SECRET_NOTICE_ENCRYPTED: &str =
+    "加密备份包含 secret 明文值（配置 secret、节点 secret、订阅凭据、用户密码哈希、入站凭据等），请妥善保管备份口令；Gist 令牌/备份密码、Cloudflare 故障转移令牌、通行证与 GitHub 绑定不在备份内，恢复后需重新填写/绑定";
+const BACKUP_SECRET_NOTICE_MASKED: &str =
+    "明文备份已掩码全部 secret（配置 secret、节点 secret、订阅 token/uuid/password、用户密码哈希、远程源 URL、入站凭据等显示为 ********）；恢复后这些 secret 需重新填写/重置，如需完整恢复请改用加密备份导出";
+
+fn mask_json_string_field(obj: &mut serde_json::Map<String, Value>, field: &str) {
+    if let Some(v) = obj.get(field).and_then(|v| v.as_str()) {
+        if !v.trim().is_empty() {
+            obj.insert(field.to_string(), json!(SECRET_MASK));
+        }
+    }
+}
+
+/// Credential-ish keys inside inbound settings/security/extra JSON.
+fn is_credential_json_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "id" | "uuid" | "auth" | "shortid" | "shortids" | "psk" | "key" | "pass"
+            | "decryption" | "acmednskey" | "acme_dns_key"
+    ) || k.ends_with("key")
+        || k.contains("password")
+        || k.contains("passwd")
+        || k.contains("secret")
+        || k.contains("token")
+        || k.contains("private")
+        || k.contains("credential")
+}
+
+fn scrub_credential_json(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            for (k, v) in obj.iter_mut() {
+                if is_credential_json_key(k) {
+                    match v {
+                        Value::String(s) if !s.trim().is_empty() => *s = SECRET_MASK.to_string(),
+                        Value::Array(items) => {
+                            for item in items.iter_mut() {
+                                if let Value::String(s) = item {
+                                    if !s.trim().is_empty() {
+                                        *s = SECRET_MASK.to_string();
+                                    }
+                                } else {
+                                    scrub_credential_json(item);
+                                }
+                            }
+                        }
+                        other => scrub_credential_json(other),
+                    }
+                } else {
+                    scrub_credential_json(v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_credential_json(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mask credential values inside a JSON-string field (inbound
+/// settings/security/extra). Unparseable non-empty content is masked
+/// whole rather than leaked.
+fn mask_json_string_credentials(obj: &mut serde_json::Map<String, Value>, field: &str) {
+    let Some(raw) = obj.get(field).and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+        return;
+    };
+    if raw.trim().is_empty() {
+        return;
+    }
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(mut parsed) => {
+            scrub_credential_json(&mut parsed);
+            obj.insert(field.to_string(), json!(parsed.to_string()));
+        }
+        Err(_) => {
+            obj.insert(field.to_string(), json!(SECRET_MASK));
+        }
+    }
+}
+
+/// Plaintext-backup口径: no secret value leaves in a plaintext file.
+/// Every known secret field is replaced with the mask; import skips
+/// masked values (see backup_import) so a restore never plants the
+/// mask as a live credential — the admin re-fills them instead.
+fn mask_backup_secrets(payload: &mut serde_json::Map<String, Value>) {
+    if let Some(cfgs) = payload.get_mut("configs").and_then(|v| v.as_object_mut()) {
+        for (k, v) in cfgs.iter_mut() {
+            if is_sensitive_config_key(k) {
+                if let Value::String(s) = v {
+                    if !s.trim().is_empty() {
+                        *s = SECRET_MASK.to_string();
+                    }
+                }
+            }
+        }
+    }
+    let row_fields: [(&str, &[&str]); 5] = [
+        ("users", &["pwd"]),
+        ("nodes", &["secret"]),
+        ("subscriptions", &["token", "uuid", "password"]),
+        ("remoteSources", &["url", "userinfo"]),
+        ("subscriptionTemplates", &["sourceUrl"]),
+    ];
+    for (table, fields) in row_fields {
+        if let Some(rows) = payload.get_mut(table).and_then(|v| v.as_array_mut()) {
+            for row in rows {
+                if let Value::Object(obj) = row {
+                    for field in fields {
+                        mask_json_string_field(obj, field);
+                    }
+                }
+            }
+        }
+    }
+    for table in ["remoteSources", "subscriptionTemplates"] {
+        if let Some(rows) = payload.get_mut(table).and_then(|v| v.as_array_mut()) {
+            for row in rows {
+                if let Value::Object(obj) = row {
+                    if let Some(v) = obj.get("lastError").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                        if !v.trim().is_empty() {
+                            obj.insert("lastError".to_string(), json!(redact_last_error(&v)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rows) = payload.get_mut("nodeInbounds").and_then(|v| v.as_array_mut()) {
+        for row in rows {
+            if let Value::Object(obj) = row {
+                for field in ["settings", "security", "extra"] {
+                    mask_json_string_credentials(obj, field);
+                }
+            }
+        }
+    }
 }
 
 pub async fn backup_export(
+    state: State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    req: Json<Value>,
+) -> impl IntoResponse {
+    backup_export_inner(state, auth, req, false).await
+}
+
+/// Full-fidelity export for a caller that encrypts the returned body
+/// itself before it leaves the panel (Gist upload with a backup
+/// password). The HTTP route must never use this: a plaintext
+/// response body would carry every secret. `gist_backup::upload_inner`
+/// currently calls `backup_export` and encrypts afterwards, so its
+/// encrypted Gist backups now contain masked secrets until it is
+/// switched to this entry point when a password is set.
+#[allow(dead_code)]
+pub(crate) async fn backup_export_for_encrypted_envelope(
+    state: State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    req: Json<Value>,
+) -> impl IntoResponse {
+    backup_export_inner(state, auth, req, true).await
+}
+
+async fn backup_export_inner(
     State(state): State<AppState>,
     auth: Option<Extension<AuthUser>>,
     Json(req): Json<Value>,
+    caller_will_encrypt: bool,
 ) -> impl IntoResponse {
+    // Secret口径 is decided up front: only an encrypted backup (a
+    // password here, or a caller that encrypts the envelope itself)
+    // carries secret values; a plaintext backup masks them all.
+    let password = str_field(&req, &["password", "backupPassword"]);
+    let include_secrets = caller_will_encrypt || !password.is_empty();
     let types: Vec<String> = req
         .get("types")
         .and_then(|v| v.as_array())
@@ -361,8 +1429,7 @@ pub async fn backup_export(
                 .collect()
         })
         .unwrap_or_default();
-    let export_all = types.is_empty();
-    let has = |name: &str| export_all || types.iter().any(|t| t == name);
+    let has = |name: &str| backup_type_selected(&types, name);
 
     let Ok(conn) = state.db.get() else {
         return (
@@ -381,6 +1448,29 @@ pub async fn backup_export(
         if let Ok(mut stmt) = conn.prepare("SELECT name, value FROM vite_config WHERE name != 'jwt_secret'") {
             if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
                 for (k, v) in rows.flatten() {
+                    // Encrypted backup carries the GitHub secret as a
+                    // plaintext value (import re-encrypts it under
+                    // the restoring panel's master key), so a restore
+                    // does not depend on migrating master.key. When
+                    // it cannot be decrypted the ciphertext is kept
+                    // and import reports it must be re-entered.
+                    let v = if include_secrets && k == "github_oauth_secret" {
+                        state
+                            .master_key
+                            .decrypt(&state.jwt_secret, "github-oauth", b"github_oauth_secret", &v)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(v)
+                    } else if include_secrets && crate::master_key::is_encrypted_config_key(&k) {
+                        state
+                            .master_key
+                            .decrypt_config_value(&state.jwt_secret, &k, &v)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(v)
+                    } else {
+                        v
+                    };
                     cfgs.insert(k, json!(v));
                 }
             }
@@ -409,7 +1499,7 @@ pub async fn backup_export(
     }
 
     if has("nodes") {
-        payload.insert("nodes".into(), dump_table(&conn, "SELECT id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time FROM node", |r| {
+        payload.insert("nodes".into(), dump_table(&conn, "SELECT id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, COALESCE(download_via_panel, 0) FROM node", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -435,6 +1525,7 @@ pub async fn backup_export(
                 "trafficCalc": r.get::<_, String>(21)?,
                 "trafficResetDay": r.get::<_, i64>(22)?,
                 "createdTime": r.get::<_, i64>(23)?,
+                "downloadViaPanel": r.get::<_, i64>(24)? != 0,
                 "forwardMode": "agent",
             }))
         }));
@@ -477,7 +1568,7 @@ pub async fn backup_export(
     }
 
     if has("forwards") {
-        payload.insert("forwards".into(), dump_table(&conn, "SELECT id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, status, inx, created_time FROM forward", |r| {
+        payload.insert("forwards".into(), dump_table(&conn, "SELECT id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, status, inx, created_time, COALESCE(strategy, 'fifo') FROM forward", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "userId": r.get::<_, i64>(1)?,
@@ -490,6 +1581,7 @@ pub async fn backup_export(
                 "status": r.get::<_, i32>(8)?,
                 "inx": r.get::<_, i64>(9)?,
                 "createdTime": r.get::<_, i64>(10)?,
+                "strategy": r.get::<_, String>(11)?,
             }))
         }));
     }
@@ -528,7 +1620,7 @@ pub async fn backup_export(
         }));
     }
 
-    if has("nodes") || has("kernels") || has("nodeKernels") {
+    if has("nodes") || has("inbounds") || has("kernels") || has("nodeKernels") {
         payload.insert("nodeKernels".into(), dump_table(&conn, "SELECT id, node_id, kernel_type, version, enabled, created_time, updated_time FROM node_kernel", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
@@ -542,8 +1634,8 @@ pub async fn backup_export(
         }));
     }
 
-    if has("nodes") || has("kernels") || has("nodeInbounds") {
-        payload.insert("nodeInbounds".into(), dump_table(&conn, "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags FROM node_inbound", |r| {
+    if has("nodes") || has("inbounds") || has("kernels") || has("nodeInbounds") {
+        payload.insert("nodeInbounds".into(), dump_table(&conn, "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name, COALESCE(external, 0) FROM node_inbound", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "kernelId": r.get::<_, i64>(1)?,
@@ -576,6 +1668,106 @@ pub async fn backup_export(
                 "rateDownMbps": r.get::<_, i64>(28)?,
                 "outboundIpStrategy": r.get::<_, String>(29)?,
                 "tags": r.get::<_, String>(30)?,
+                "sourceId": r.get::<_, i64>(31)?,
+                "sourceOrder": r.get::<_, i64>(32)?,
+                "importedName": r.get::<_, String>(33)?,
+                "external": r.get::<_, i32>(34)?,
+            }))
+        }));
+    }
+
+
+    if has("remoteSources") {
+        payload.insert("remoteSources".into(), dump_table(&conn, "SELECT id, name, url, interval_hours, relay_only, kind, role, enabled, last_fetch, last_error, node_count, userinfo, user_agent, created_time, updated_time FROM remote_source", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "url": r.get::<_, String>(2)?,
+                "intervalHours": r.get::<_, i64>(3)?,
+                "relayOnly": r.get::<_, i32>(4)?,
+                "kind": r.get::<_, String>(5)?,
+                "role": r.get::<_, String>(6)?,
+                "enabled": r.get::<_, i32>(7)?,
+                "lastFetch": r.get::<_, i64>(8)?,
+                "lastError": r.get::<_, String>(9)?,
+                "nodeCount": r.get::<_, i32>(10)?,
+                "userinfo": r.get::<_, String>(11)?,
+                "userAgent": r.get::<_, String>(12)?,
+                "createdTime": r.get::<_, i64>(13)?,
+                "updatedTime": r.get::<_, i64>(14)?,
+            }))
+        }));
+    }
+
+    if has("nodeGroups") {
+        payload.insert("nodeGroups".into(), dump_table(&conn, "SELECT id, name, source_all, inbound_ids, source_ids, options, inx, created_time, updated_time FROM node_group", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "sourceAll": r.get::<_, i32>(2)?,
+                "inboundIds": r.get::<_, String>(3)?,
+                "sourceIds": r.get::<_, String>(4)?,
+                "options": r.get::<_, String>(5)?,
+                "inx": r.get::<_, i64>(6)?,
+                "createdTime": r.get::<_, i64>(7)?,
+                "updatedTime": r.get::<_, i64>(8)?,
+            }))
+        }));
+    }
+
+    if has("subscriptionTemplates") {
+        payload.insert("subscriptionTemplates".into(), dump_table(&conn, "SELECT id, name, kind, content, builder_config, source_url, last_fetch, last_error, created_time, updated_time FROM subscription_template", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "content": r.get::<_, String>(3)?,
+                "builderConfig": r.get::<_, String>(4)?,
+                "sourceUrl": r.get::<_, String>(5)?,
+                "lastFetch": r.get::<_, i64>(6)?,
+                "lastError": r.get::<_, String>(7)?,
+                "createdTime": r.get::<_, i64>(8)?,
+                "updatedTime": r.get::<_, i64>(9)?,
+            }))
+        }));
+    }
+
+    if has("subscriptions") {
+        payload.insert("subscriptions".into(), dump_table(&conn, "SELECT id, name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, upload_bytes, download_bytes, traffic_limit, reset_day, traffic_reset_time, traffic_since, max_online_ips, ip_action, ip_suspend_minutes, ip_suspended_until, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time FROM subscription", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "token": r.get::<_, String>(3)?,
+                "uuid": r.get::<_, String>(4)?,
+                "password": r.get::<_, String>(5)?,
+                "sourceAll": r.get::<_, i32>(6)?,
+                "inboundIds": r.get::<_, String>(7)?,
+                "sourceIds": r.get::<_, String>(8)?,
+                "groupIds": r.get::<_, String>(9)?,
+                "options": r.get::<_, String>(10)?,
+                "expireTime": r.get::<_, i64>(11)?,
+                "enabled": r.get::<_, i32>(12)?,
+                "appliedActive": r.get::<_, i32>(13)?,
+                "uploadBytes": r.get::<_, i64>(14)?,
+                "downloadBytes": r.get::<_, i64>(15)?,
+                "trafficLimit": r.get::<_, i64>(16)?,
+                "resetDay": r.get::<_, i64>(17)?,
+                "trafficResetTime": r.get::<_, i64>(18)?,
+                "trafficSince": r.get::<_, i64>(19)?,
+                "maxOnlineIps": r.get::<_, i64>(20)?,
+                "ipAction": r.get::<_, String>(21)?,
+                "ipSuspendMinutes": r.get::<_, i64>(22)?,
+                "ipSuspendedUntil": r.get::<_, i64>(23)?,
+                "maxPullIps": r.get::<_, i64>(24)?,
+                "remark": r.get::<_, String>(25)?,
+                "pinned": r.get::<_, i32>(26)?,
+                "groupName": r.get::<_, String>(27)?,
+                "tags": r.get::<_, String>(28)?,
+                "userId": r.get::<_, i64>(29)?,
+                "inx": r.get::<_, i64>(30)?,
+                "createdTime": r.get::<_, i64>(31)?,
+                "updatedTime": r.get::<_, i64>(32)?,
             }))
         }));
     }
@@ -590,7 +1782,10 @@ pub async fn backup_export(
         .collect();
     let mut sensitive_categories: Vec<&str> = Vec::new();
     if let Some(cfgs) = payload.get("configs").and_then(|v| v.as_object()) {
-        if cfgs.keys().any(|k| is_sensitive_config_key(k)) {
+        if cfgs.iter().any(|(k, v)| {
+            is_sensitive_config_key(k)
+                && v.as_str().is_some_and(|s| !s.trim().is_empty())
+        }) {
             sensitive_categories.push("config_secrets");
         }
     }
@@ -610,16 +1805,38 @@ pub async fn backup_export(
     if non_empty("nodeInbounds") {
         sensitive_categories.push("inbound_credentials_and_private_keys");
     }
-    let contains_secrets = !sensitive_categories.is_empty();
+    if non_empty("subscriptions") {
+        sensitive_categories.push("subscription_tokens_and_credentials");
+    }
+    if non_empty("remoteSources") {
+        // Source URLs commonly embed access tokens.
+        sensitive_categories.push("remote_source_urls");
+    }
+    // Plaintext口径: mask every secret value before serialization.
+    // `sensitiveCategories` then lists what was masked, and
+    // `containsSecrets` describes the file as written (false once
+    // masked), with `secretsMasked` + `secretNotice` telling the
+    // admin a restore needs those secrets re-filled.
+    let secrets_masked = !include_secrets && !sensitive_categories.is_empty();
+    if !include_secrets {
+        mask_backup_secrets(&mut payload);
+    }
+    let contains_secrets = include_secrets && !sensitive_categories.is_empty();
+    let secret_notice = if include_secrets {
+        BACKUP_SECRET_NOTICE_ENCRYPTED
+    } else {
+        BACKUP_SECRET_NOTICE_MASKED
+    };
     payload.insert("requestedTypes".into(), json!(types));
     payload.insert("includedTypes".into(), json!(included_types.clone()));
     payload.insert("containsSecrets".into(), json!(contains_secrets));
+    payload.insert("secretsMasked".into(), json!(secrets_masked));
+    payload.insert("secretNotice".into(), json!(secret_notice));
     payload.insert(
         "sensitiveCategories".into(),
         json!(sensitive_categories.clone()),
     );
 
-    let password = str_field(&req, &["password", "backupPassword"]);
     let plain_body = serde_json::to_vec_pretty(&Value::Object(payload)).unwrap_or_default();
     let (body, encrypted) = if password.is_empty() {
         (plain_body, false)
@@ -630,6 +1847,8 @@ pub async fn backup_export(
                 if let Value::Object(ref mut obj) = outer {
                     obj.insert("encrypted".into(), json!(true));
                     obj.insert("containsSecrets".into(), json!(contains_secrets));
+                    obj.insert("secretsMasked".into(), json!(secrets_masked));
+                    obj.insert("secretNotice".into(), json!(secret_notice));
                     obj.insert(
                         "sensitiveCategories".into(),
                         json!(sensitive_categories.clone()),
@@ -648,12 +1867,16 @@ pub async fn backup_export(
         }
     };
 
+    // Release the pooled connection before auditing: audit_backup
+    // acquires its own, and holding this one across it self-deadlocks
+    // a size-1 pool (and needlessly pins a connection in production).
+    drop(conn);
     audit_backup(
         &state,
         &auth,
         "backup.export",
         &format!(
-            "encrypted={encrypted} containsSecrets={contains_secrets} categories={} includedTypes={}",
+            "encrypted={encrypted} containsSecrets={contains_secrets} secretsMasked={secrets_masked} categories={} includedTypes={}",
             sensitive_categories.join(","),
             included_types.join(",")
         ),
@@ -674,6 +1897,12 @@ pub async fn backup_export(
     headers.insert(
         "x-flyx-backup-encrypted",
         if encrypted { "true" } else { "false" }.parse().unwrap(),
+    );
+    // Lets the UI warn "明文备份 secret 已掩码，恢复后需重填" without
+    // parsing the downloaded file.
+    headers.insert(
+        "x-flyx-secrets-masked",
+        if secrets_masked { "true" } else { "false" }.parse().unwrap(),
     );
     (StatusCode::OK, headers, body).into_response()
 }
@@ -715,9 +1944,10 @@ pub async fn backup_import(
     } else {
         req
     };
-    // H6: sensitive fields land only on explicit confirmation. A first
-    // unconfirmed import acts as the preview: everything non-sensitive is
-    // imported and skippedSensitive lists what confirmation would add.
+    // H6: an unconfirmed import is a true preview: the whole import
+    // runs inside the transaction (so counts and skippedSensitive are
+    // exact) and is then rolled back — no entity, sensitive or
+    // structural, is overwritten until confirmSensitive=true.
     let confirm_sensitive = req
         .get("confirmSensitive")
         .or_else(|| req.get("confirm_sensitive"))
@@ -733,8 +1963,7 @@ pub async fn backup_import(
                 .collect()
         })
         .unwrap_or_default();
-    let import_all = types.is_empty();
-    let has = |name: &str| import_all || types.iter().any(|t| t == name);
+    let has = |name: &str| backup_type_selected(&types, name);
 
     let now = Utc::now().timestamp_millis();
     let mut configs_imported = 0i64;
@@ -747,6 +1976,11 @@ pub async fn backup_import(
     let mut user_tunnels_imported = 0i64;
     let mut node_kernels_imported = 0i64;
     let mut node_inbounds_imported = 0i64;
+    let mut admin_users_skipped = 0i64;
+    let mut subscriptions_imported = 0i64;
+    let mut remote_sources_imported = 0i64;
+    let mut node_groups_imported = 0i64;
+    let mut subscription_templates_imported = 0i64;
 
     {
         let Ok(mut conn) = state.db.get() else {
@@ -769,20 +2003,74 @@ pub async fn backup_import(
                         ));
                         continue;
                     }
-                    if is_sensitive_config_key(k) && !confirm_sensitive {
+                    if is_legacy_ignored_config_key(k) {
+                        // Retired proxy keys in an old backup: drop
+                        // silently, do not store, do not report.
+                        continue;
+                    }
+                    if !is_importable_config_key(k) {
+                        skipped_sensitive.push(skipped_entry(
+                            "config_unknown",
+                            k,
+                            "未知/运行时配置键不在导入白名单内，已丢弃",
+                        ));
+                        continue;
+                    }
+                    if (is_sensitive_config_key(k) || is_dangerous_config_key(k))
+                        && !confirm_sensitive
+                    {
                         skipped_sensitive.push(skipped_entry(
                             "config_secret",
                             k,
-                            "敏感配置需 confirmSensitive=true 才导入",
+                            "敏感/危险配置需 confirmSensitive=true 才导入",
                         ));
                         continue;
                     }
                     if let Some(s) = v.as_str() {
+                        // Masked plaintext-backup value: never plant
+                        // the mask as a live secret; keep whatever is
+                        // configured here and tell the admin to refill.
+                        if is_sensitive_config_key(k) && s.trim() == SECRET_MASK {
+                            skipped_sensitive.push(skipped_entry(
+                                "config_secret",
+                                k,
+                                "明文备份中该 secret 已掩码，未导入；恢复后请在系统设置中重新填写",
+                            ));
+                            continue;
+                        }
+                        if k == "geodata_files" {
+                            if let Err(e) = validate_geodata_files_value(s) {
+                                skipped_sensitive.push(skipped_entry("config_dangerous", k, &e));
+                                continue;
+                            }
+                        }
+                        if is_dangerous_config_key(k) {
+                            // Same guarded path as a settings save:
+                            // lockout protection cannot be bypassed
+                            // by importing instead of saving.
+                            match apply_guarded_config(&state, &tx, k, s) {
+                                Ok(()) => configs_imported += 1,
+                                Err(e) => skipped_sensitive
+                                    .push(skipped_entry("config_dangerous", k, &e)),
+                            }
+                            continue;
+                        }
+                        // GitHub secret arrives as plaintext from an
+                        // encrypted backup (or ciphertext from an old
+                        // one): store it encrypted under this panel's
+                        // master key, exactly like a settings save.
+                        let stored = match prepare_config_value(&state, &tx, k, s) {
+                            Ok(stored) => stored,
+                            Err(e) => {
+                                skipped_sensitive.push(skipped_entry("config_secret", k, &e));
+                                continue;
+                            }
+                        };
                         if tx
                             .execute(
                                 "INSERT INTO vite_config (name, value, time) VALUES (?1, ?2, ?3)
                                  ON CONFLICT(name) DO UPDATE SET value = excluded.value, time = excluded.time",
-                                params![k, s, now],
+                                params![k, stored, now],
                             )
                             .is_ok()
                         {
@@ -793,6 +2081,19 @@ pub async fn backup_import(
             }
         }
 
+        // A backup that enables CF Access without a complete team
+        // domain / AUD would reject every login after restore; keep
+        // the imported values but leave the feature disabled and say
+        // so, instead of planting a lockout.
+        if has("configs") && check_cf_access_combination(&tx).is_err() {
+            let _ = set_config_value(&tx, "cf_access_enabled", "false");
+            skipped_sensitive.push(skipped_entry(
+                "config_dangerous",
+                "cf_access_enabled",
+                "备份中 Cloudflare Access 配置不完整（团队域名/AUD），已保持禁用；补全后在系统设置中启用",
+            ));
+        }
+
         if has("users") {
             if let Some(users) = req.get("users").and_then(|v| v.as_array()) {
                 for u in users {
@@ -800,7 +2101,38 @@ pub async fn backup_import(
                     let uname = u.get("user").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let pwd = u.get("pwd").and_then(|v| v.as_str()).unwrap_or("");
                     let role_id = u.get("roleId").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-                    if role_id == 0 || uname.is_empty() || pwd.is_empty() {
+                    if role_id == 0 {
+                        // Security stance: admin accounts (and their
+                        // password hashes) are never restored from a
+                        // backup, even with confirmSensitive. Report
+                        // the skip instead of silently dropping it;
+                        // the entry rides skippedSensitive so the UI
+                        // shows it, but confirming will not restore it.
+                        admin_users_skipped += 1;
+                        skipped_sensitive.push(skipped_entry(
+                            "admin_account",
+                            if uname.is_empty() { "(unnamed admin)" } else { uname },
+                            "管理员账号不从备份恢复（安全口径，确认敏感导入也不会恢复其密码）",
+                        ));
+                        continue;
+                    }
+                    if uname.is_empty() || pwd.is_empty() {
+                        continue;
+                    }
+                    if pwd.trim() == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "user_password_hash",
+                            uname,
+                            "明文备份中密码哈希已掩码，未导入该用户；恢复后请重新创建用户或重置密码（完整恢复请用加密备份）",
+                        ));
+                        continue;
+                    }
+                    if confirm_sensitive && !password_hash_acceptable(pwd) {
+                        skipped_sensitive.push(skipped_entry(
+                            "user_password_hash",
+                            uname,
+                            "密码哈希格式不接受或 bcrypt cost 过高，整条拒绝（防弱口令种植/登录 CPU DoS）",
+                        ));
                         continue;
                     }
                     let exp_time = u.get("expTime").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -892,9 +2224,10 @@ pub async fn backup_import(
                                 num = excluded.num,
                                 status = excluded.status,
                                 updated_time = excluded.updated_time,
-                                password_changed_at = ?14
+                                password_changed_at = ?14,
+                                token_version = token_version + ?15
                              WHERE \"user\".role_id != 0",
-                            params![uname, effective_pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time, now, pwd_changed_at],
+                            params![uname, effective_pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time, now, pwd_changed_at, token_bump],
                         )
                     };
                     if let Ok(changed) = res {
@@ -914,6 +2247,14 @@ pub async fn backup_import(
                     let secret = n.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let server_ip = n.get("serverIp").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let port = n.get("port").and_then(|v| v.as_str()).unwrap_or("1000-65535");
+                    if secret == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "node_secret",
+                            name,
+                            "明文备份中节点 secret 已掩码，未导入该节点；恢复后请重新创建节点/轮换 secret（完整恢复请用加密备份）",
+                        ));
+                        continue;
+                    }
                     if name.is_empty() || server_ip.is_empty() || !is_valid_node_secret(secret) {
                         continue;
                     }
@@ -982,13 +2323,19 @@ pub async fn backup_import(
                     let traffic_calc = n.get("trafficCalc").and_then(|v| v.as_str()).unwrap_or("");
                     let traffic_reset_day = n.get("trafficResetDay").and_then(|v| v.as_i64()).unwrap_or(0);
                     let created_time = n.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    // Old backups have no such field: default off.
+                    let download_via_panel = match n.get("downloadViaPanel").or_else(|| n.get("download_via_panel")) {
+                        Some(Value::Bool(b)) => i64::from(*b),
+                        Some(v) => i64::from(v.as_i64().unwrap_or(0) != 0),
+                        None => 0,
+                    };
 
                     let key_id = flyx_common::crypto::ws_auth_key_id(secret);
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO node (id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 0, 'agent')
+                            "INSERT INTO node (id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode, download_via_panel)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 0, 'agent', ?27)
                              ON CONFLICT(id) DO UPDATE SET
                                 name = excluded.name,
                                 secret = excluded.secret,
@@ -1013,31 +2360,33 @@ pub async fn backup_import(
                                 traffic_quota_gb = excluded.traffic_quota_gb,
                                 traffic_calc = excluded.traffic_calc,
                                 traffic_reset_day = excluded.traffic_reset_day,
+                                download_via_panel = excluded.download_via_panel,
                                 updated_time = excluded.updated_time",
                             params![
                                 id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips,
                                 port, interface_name, remark, expiry_time, renewal_cycle,
                                 tcp_listen_addr, udp_listen_addr, inx, region, group_name,
                                 public_note, price, currency, traffic_quota_gb, traffic_calc,
-                                traffic_reset_day, created_time, now
+                                traffic_reset_day, created_time, now, download_via_panel
                             ],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO node (name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0, 'agent')
+                            "INSERT INTO node (name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode, download_via_panel)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0, 'agent', ?26)
                              ON CONFLICT(secret) DO UPDATE SET
                                 name = excluded.name,
                                 key_id = excluded.key_id,
                                 server_ip = excluded.server_ip,
                                 port = excluded.port,
+                                download_via_panel = excluded.download_via_panel,
                                 updated_time = excluded.updated_time",
                             params![
                                 name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips,
                                 port, interface_name, remark, expiry_time, renewal_cycle,
                                 tcp_listen_addr, udp_listen_addr, inx, region, group_name,
                                 public_note, price, currency, traffic_quota_gb, traffic_calc,
-                                traffic_reset_day, created_time, now
+                                traffic_reset_day, created_time, now, download_via_panel
                             ],
                         )
                     };
@@ -1156,7 +2505,7 @@ pub async fn backup_import(
                     let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let tunnel_id = f.get("tunnelId").and_then(|v| v.as_i64()).unwrap_or(0);
                     let remote_addr = f.get("remoteAddr").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    if name.is_empty() || tunnel_id <= 0 || parse_single_target(remote_addr).is_err() {
+                    if name.is_empty() || tunnel_id <= 0 || parse_multi_target(remote_addr).is_err() {
                         continue;
                     }
                     if !confirm_sensitive && target_is_private(remote_addr) {
@@ -1172,29 +2521,33 @@ pub async fn backup_import(
                     let status = f.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
                     let inx = f.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
                     let created_time = f.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    let strategy = flyx_common::protocol::normalized_strategy(
+                        f.get("strategy").and_then(|v| v.as_str()).unwrap_or("fifo"),
+                    );
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, updated_time, status, inx)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, updated_time, status, inx)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                              ON CONFLICT(id) DO UPDATE SET
                                 user_id = excluded.user_id,
                                 user_name = excluded.user_name,
                                 name = excluded.name,
                                 tunnel_id = excluded.tunnel_id,
                                 remote_addr = excluded.remote_addr,
+                                strategy = excluded.strategy,
                                 in_flow = excluded.in_flow,
                                 out_flow = excluded.out_flow,
                                 updated_time = excluded.updated_time,
                                 status = excluded.status,
                                 inx = excluded.inx",
-                            params![id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, now, status, inx],
+                            params![id, user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, now, status, inx],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, updated_time, status, inx)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                            params![user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, created_time, now, status, inx],
+                            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, updated_time, status, inx)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                            params![user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, now, status, inx],
                         )
                     };
                     if res.is_ok() {
@@ -1303,7 +2656,7 @@ pub async fn backup_import(
             }
         }
 
-        if has("nodes") || has("kernels") || has("nodeKernels") {
+        if has("nodes") || has("inbounds") || has("kernels") || has("nodeKernels") {
             if let Some(nks) = req.get("nodeKernels").and_then(|v| v.as_array()) {
                 for nk in nks {
                     let id = nk.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1313,6 +2666,16 @@ pub async fn backup_import(
                         continue;
                     }
                     let version = nk.get("version").and_then(|v| v.as_str()).unwrap_or("latest");
+                    if !kernel_version_valid(version)
+                        || !matches!(kernel_type, "xray" | "singbox" | "snell" | "mieru")
+                    {
+                        skipped_sensitive.push(skipped_entry(
+                            "node_kernel",
+                            &format!("{kernel_type} {version}"),
+                            "内核类型或版本格式不合法，未导入（版本会拼入下载 URL）",
+                        ));
+                        continue;
+                    }
                     let enabled = nk.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
                     let created_time = nk.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
 
@@ -1344,7 +2707,7 @@ pub async fn backup_import(
             }
         }
 
-        if has("nodes") || has("kernels") || has("nodeInbounds") {
+        if has("nodes") || has("inbounds") || has("kernels") || has("nodeInbounds") {
             if let Some(nis) = req.get("nodeInbounds").and_then(|v| v.as_array()) {
                 for ni in nis {
                     let id = ni.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1353,7 +2716,34 @@ pub async fn backup_import(
                     let name = ni.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let protocol = ni.get("protocol").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let port = ni.get("port").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if kernel_id <= 0 || node_id <= 0 || name.is_empty() || protocol.is_empty() || !(1..=65535).contains(&port) {
+                    let source_id = ni.get("sourceId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    // Older backups have no external flag: kernel/node
+                    // 0 rows are imported nodes by construction.
+                    let external: i32 = match ni.get("external") {
+                        Some(v) => {
+                            if v.as_i64().unwrap_or(0) != 0 || v.as_bool().unwrap_or(false) {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        None => {
+                            if kernel_id == 0 && node_id == 0 {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    let external = if source_id > 0 { 1 } else { external };
+                    let source_order = ni.get("sourceOrder").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let imported_name = ni.get("importedName").and_then(|v| v.as_str()).unwrap_or("");
+                    // Local inbounds need kernel+node; remote-source
+                    // inbounds legitimately carry kernel_id/node_id 0
+                    // with a source_id.
+                    let local_ok = kernel_id > 0 && node_id > 0 && external == 0;
+                    let remote_ok = kernel_id == 0 && node_id == 0 && (source_id > 0 || external != 0);
+                    if !(local_ok || remote_ok) || name.is_empty() || protocol.is_empty() || !(1..=65535).contains(&port) {
                         continue;
                     }
                     let listen = ni.get("listen").and_then(|v| v.as_str()).unwrap_or("::");
@@ -1361,6 +2751,36 @@ pub async fn backup_import(
                     let mut security = ni.get("security").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let mut settings = ni.get("settings").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let extra = ni.get("extra").and_then(|v| v.as_str()).unwrap_or("");
+                    if security.contains(SECRET_MASK)
+                        || settings.contains(SECRET_MASK)
+                        || extra.contains(SECRET_MASK)
+                    {
+                        // Never plant the mask as a live credential
+                        // (a known ******** SS password): skip the
+                        // whole inbound, like every other category.
+                        skipped_sensitive.push(skipped_entry(
+                            "inbound_credentials",
+                            name,
+                            "明文备份中入站凭据已掩码，整条跳过不种掩码凭据；恢复后请重新创建入站（完整恢复请用加密备份）",
+                        ));
+                        continue;
+                    }
+                    // extra is deep-merged into kernel config: apply
+                    // the same protected-path validation as a save.
+                    {
+                        let extra_value = crate::kernel::render::normalize_extra(
+                            &serde_json::from_str::<Value>(extra)
+                                .unwrap_or_else(|_| json!(extra)),
+                        );
+                        if let Err(e) = crate::kernel::render::validate_advanced_extra(&extra_value) {
+                            skipped_sensitive.push(skipped_entry(
+                                "inbound_extra",
+                                name,
+                                &format!("高级配置校验失败，整条跳过: {e}"),
+                            ));
+                            continue;
+                        }
+                    }
                     let share_address_mode = ni.get("shareAddressMode").and_then(|v| v.as_str()).unwrap_or("auto");
                     let share_host = ni.get("shareHost").and_then(|v| v.as_str()).unwrap_or("");
                     let share_port = ni.get("sharePort").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1432,8 +2852,8 @@ pub async fn backup_import(
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO node_inbound (id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
+                            "INSERT INTO node_inbound (id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name, external)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)
                              ON CONFLICT(id) DO UPDATE SET
                                 kernel_id = excluded.kernel_id,
                                 node_id = excluded.node_id,
@@ -1463,25 +2883,31 @@ pub async fn backup_import(
                                 rate_up_mbps = excluded.rate_up_mbps,
                                 rate_down_mbps = excluded.rate_down_mbps,
                                 outbound_ip_strategy = excluded.outbound_ip_strategy,
-                                tags = excluded.tags",
+                                tags = excluded.tags,
+                                source_id = excluded.source_id,
+                                source_order = excluded.source_order,
+                                imported_name = excluded.imported_name,
+                                external = excluded.external",
                             params![
                                 id, kernel_id, node_id, name, protocol, listen, port, transport,
                                 security, settings, extra, share_address_mode, share_host, share_port,
                                 mux_port, remark, relay_only, accept_pp, relay_wl, wl_extra, enabled,
                                 inx, created_time, now, outbound_id, split_rules, default_block,
-                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags
+                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags,
+                                source_id, source_order, imported_name, external
                             ],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
+                            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name, external)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)",
                             params![
                                 kernel_id, node_id, name, protocol, listen, port, transport,
                                 security, settings, extra, share_address_mode, share_host, share_port,
                                 mux_port, remark, relay_only, accept_pp, relay_wl, wl_extra, enabled,
                                 inx, created_time, now, outbound_id, split_rules, default_block,
-                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags
+                                rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags,
+                                source_id, source_order, imported_name, external
                             ],
                         )
                     };
@@ -1492,8 +2918,358 @@ pub async fn backup_import(
             }
         }
 
-        if let Err(e) = tx.commit() {
-            return err_code(-2, format!("提交导入事务失败: {e}"));
+
+        if has("remoteSources") {
+            if let Some(rows) = req.get("remoteSources").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let url = row.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if url == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "remote_source_url",
+                            name,
+                            "明文备份中远程源 URL 已掩码，未导入该远程源；恢复后请重新填写 URL（完整恢复请用加密备份）",
+                        ));
+                        continue;
+                    }
+                    if name.is_empty() || !(url.starts_with("https://") || url.starts_with("http://")) {
+                        continue;
+                    }
+                    // Source URLs often embed access tokens: unconfirmed
+                    // import keeps the existing URL, new sources skip.
+                    let effective_url: String = if confirm_sensitive {
+                        url.to_string()
+                    } else {
+                        let existing: Option<String> = if id > 0 {
+                            tx.query_row(
+                                "SELECT url FROM remote_source WHERE id = ?1",
+                                params![id],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        match existing {
+                            Some(old) => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "remote_source_url",
+                                    name,
+                                    "未确认：保留现有远程源 URL",
+                                ));
+                                old
+                            }
+                            None => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "remote_source_url",
+                                    name,
+                                    "未确认：新远程源不以备份 URL 创建，整条跳过",
+                                ));
+                                continue;
+                            }
+                        }
+                    };
+                    let interval_hours = row.get("intervalHours").and_then(|v| v.as_i64()).unwrap_or(6).clamp(1, 720);
+                    let relay_only = row.get("relayOnly").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("subscription");
+                    let role = row.get("role").and_then(|v| v.as_str()).unwrap_or("landing");
+                    let enabled = row.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let user_agent = row.get("userAgent").and_then(|v| v.as_str()).unwrap_or("");
+                    let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO remote_source (id, name, url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, url = excluded.url,
+                                interval_hours = excluded.interval_hours, relay_only = excluded.relay_only,
+                                kind = excluded.kind, role = excluded.role, enabled = excluded.enabled,
+                                user_agent = excluded.user_agent, updated_time = excluded.updated_time",
+                            params![id, name, effective_url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, now],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO remote_source (name, url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            params![name, effective_url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, now],
+                        )
+                    };
+                    if res.is_ok() {
+                        remote_sources_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("nodeGroups") {
+            if let Some(rows) = req.get("nodeGroups").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let source_all = row.get("sourceAll").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let inbound_ids = row.get("inboundIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let source_ids = row.get("sourceIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let options = row.get("options").and_then(|v| v.as_str()).unwrap_or("{}");
+                    let inx = row.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO node_group (id, name, source_all, inbound_ids, source_ids, options, inx, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, source_all = excluded.source_all,
+                                inbound_ids = excluded.inbound_ids, source_ids = excluded.source_ids,
+                                options = excluded.options, inx = excluded.inx, updated_time = excluded.updated_time",
+                            params![id, name, source_all, inbound_ids, source_ids, options, inx, created_time, now],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO node_group (name, source_all, inbound_ids, source_ids, options, inx, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![name, source_all, inbound_ids, source_ids, options, inx, created_time, now],
+                        )
+                    };
+                    if res.is_ok() {
+                        node_groups_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("subscriptionTemplates") {
+            if let Some(rows) = req.get("subscriptionTemplates").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("clash");
+                    let content = row.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let builder_config = row.get("builderConfig").and_then(|v| v.as_str()).unwrap_or("{}");
+                    // Template source URLs can embed tokens too.
+                    let source_url = row.get("sourceUrl").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let source_url = if source_url == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "template_source_url",
+                            name,
+                            "明文备份中模板来源 URL 已掩码，未导入该 URL；恢复后请重新填写",
+                        ));
+                        ""
+                    } else {
+                        source_url
+                    };
+                    let effective_source_url: String = if confirm_sensitive || source_url.is_empty() {
+                        source_url.to_string()
+                    } else {
+                        let existing: Option<String> = if id > 0 {
+                            tx.query_row(
+                                "SELECT source_url FROM subscription_template WHERE id = ?1",
+                                params![id],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        match existing {
+                            Some(old) => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "template_source_url",
+                                    name,
+                                    "未确认：保留现有模板来源 URL",
+                                ));
+                                old
+                            }
+                            None => {
+                                skipped_sensitive.push(skipped_entry(
+                                    "template_source_url",
+                                    name,
+                                    "未确认：新模板不带备份来源 URL 导入（内容照常恢复）",
+                                ));
+                                String::new()
+                            }
+                        }
+                    };
+                    let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO subscription_template (id, name, kind, content, builder_config, source_url, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind,
+                                content = excluded.content, builder_config = excluded.builder_config,
+                                source_url = excluded.source_url, updated_time = excluded.updated_time",
+                            params![id, name, kind, content, builder_config, effective_source_url, created_time, now],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO subscription_template (name, kind, content, builder_config, source_url, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![name, kind, content, builder_config, effective_source_url, created_time, now],
+                        )
+                    };
+                    if res.is_ok() {
+                        subscription_templates_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if has("subscriptions") {
+            if let Some(rows) = req.get("subscriptions").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let token = row.get("token").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let uuid = row.get("uuid").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let password = row.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                    if name.is_empty() || token.is_empty() {
+                        continue;
+                    }
+                    if token == SECRET_MASK || uuid == SECRET_MASK || password.trim() == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "subscription_credentials",
+                            name,
+                            "明文备份中订阅 token/uuid/password 已掩码，未导入该订阅；恢复后请重新创建订阅（完整恢复请用加密备份）",
+                        ));
+                        continue;
+                    }
+                    if confirm_sensitive && !subscription_token_strong_enough(token) {
+                        skipped_sensitive.push(skipped_entry(
+                            "subscription_credentials",
+                            name,
+                            "订阅 token 熵不足（至少 16 字符），整条拒绝（防枚举）",
+                        ));
+                        continue;
+                    }
+                    // Token/uuid/password are live credentials: same
+                    // confirmSensitive stance as user password hashes.
+                    let (effective_token, effective_uuid, effective_password): (String, String, String) =
+                        if confirm_sensitive {
+                            (token.to_string(), uuid.to_string(), password.to_string())
+                        } else {
+                            let existing: Option<(String, String, String)> = if id > 0 {
+                                tx.query_row(
+                                    "SELECT token, uuid, password FROM subscription WHERE id = ?1",
+                                    params![id],
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+                            match existing {
+                                Some(old) => {
+                                    skipped_sensitive.push(skipped_entry(
+                                        "subscription_credentials",
+                                        name,
+                                        "未确认：保留现有订阅 token/uuid/password",
+                                    ));
+                                    old
+                                }
+                                None => {
+                                    skipped_sensitive.push(skipped_entry(
+                                        "subscription_credentials",
+                                        name,
+                                        "未确认：新订阅不以备份凭据创建，整条跳过",
+                                    ));
+                                    continue;
+                                }
+                            }
+                        };
+                    let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("clash");
+                    let source_all = row.get("sourceAll").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let inbound_ids = row.get("inboundIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let source_ids = row.get("sourceIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let group_ids = row.get("groupIds").and_then(|v| v.as_str()).unwrap_or("[]");
+                    let options = row.get("options").and_then(|v| v.as_str()).unwrap_or("{}");
+                    let expire_time = row.get("expireTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let enabled = row.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let traffic_limit = row.get("trafficLimit").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let reset_day = row.get("resetDay").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let max_online_ips = row.get("maxOnlineIps").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ip_action = row.get("ipAction").and_then(|v| v.as_str()).unwrap_or("suspend");
+                    let ip_suspend_minutes = row.get("ipSuspendMinutes").and_then(|v| v.as_i64()).unwrap_or(60);
+                    let max_pull_ips = row.get("maxPullIps").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let remark = row.get("remark").and_then(|v| v.as_str()).unwrap_or("");
+                    let pinned = row.get("pinned").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let group_name = row.get("groupName").and_then(|v| v.as_str()).unwrap_or("");
+                    let tags = row.get("tags").and_then(|v| v.as_str()).unwrap_or("");
+                    let user_id = row.get("userId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let inx = row.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                    // Import does not auto-sync (H6): applied_active is
+                    // recorded as the desired state so the reconciler
+                    // does not push restored access to kernels on its
+                    // own. A manual re-sync applies it; until then
+                    // kernels keep whatever they already run.
+                    let owner_ok = if user_id <= 0 {
+                        true
+                    } else {
+                        tx.query_row(
+                            "SELECT status, exp_time FROM \"user\" WHERE id = ?1",
+                            params![user_id],
+                            |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .map(|(st, uexp)| {
+                            crate::kernel::render::subscription_owner_active(
+                                user_id, true, st, uexp, now,
+                            )
+                        })
+                        .unwrap_or(false)
+                    };
+                    let applied_active: i32 = if enabled != 0
+                        && (expire_time <= 0 || expire_time > now)
+                        && owner_ok
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    let res = if id > 0 {
+                        tx.execute(
+                            "INSERT INTO subscription (id, name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?28, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                             ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind,
+                                token = excluded.token, uuid = excluded.uuid, password = excluded.password,
+                                source_all = excluded.source_all, inbound_ids = excluded.inbound_ids,
+                                source_ids = excluded.source_ids, group_ids = excluded.group_ids,
+                                options = excluded.options, expire_time = excluded.expire_time,
+                                enabled = excluded.enabled, applied_active = excluded.applied_active,
+                                traffic_limit = excluded.traffic_limit, reset_day = excluded.reset_day,
+                                max_online_ips = excluded.max_online_ips, ip_action = excluded.ip_action,
+                                ip_suspend_minutes = excluded.ip_suspend_minutes,
+                                max_pull_ips = excluded.max_pull_ips, remark = excluded.remark,
+                                pinned = excluded.pinned, group_name = excluded.group_name,
+                                tags = excluded.tags, user_id = excluded.user_id, inx = excluded.inx,
+                                updated_time = excluded.updated_time",
+                            params![id, name, kind, effective_token, effective_uuid, effective_password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, now, applied_active],
+                        )
+                    } else {
+                        tx.execute(
+                            "INSERT INTO subscription (name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?27, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                            params![name, kind, effective_token, effective_uuid, effective_password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, now, applied_active],
+                        )
+                    };
+                    if res.is_ok() {
+                        subscriptions_imported += 1;
+                    }
+                }
+            }
+        }
+
+        if confirm_sensitive {
+            if let Err(e) = tx.commit() {
+                return err_code(-2, format!("提交导入事务失败: {e}"));
+            }
+        } else if let Err(e) = tx.rollback() {
+            return err_code(-2, format!("回滚预览事务失败: {e}"));
         }
     }
 
@@ -1507,16 +3283,21 @@ pub async fn backup_import(
         &auth,
         "backup.import",
         &format!(
-            "confirmSensitive={confirm_sensitive} skippedSensitive={} configs={configs_imported} users={users_imported} nodes={nodes_imported} forwards={forwards_imported} inbounds={node_inbounds_imported}",
+            "preview={} confirmSensitive={confirm_sensitive} skippedSensitive={} configs={configs_imported} users={users_imported} nodes={nodes_imported} forwards={forwards_imported} inbounds={node_inbounds_imported}",
+            !confirm_sensitive,
             skipped_sensitive.len()
         ),
     );
 
     ok(json!({
+        "preview": !confirm_sensitive,
         "confirmSensitive": confirm_sensitive,
         "skippedSensitive": skipped_sensitive,
         "autoSync": false,
-        "notice": "导入完成，未自动同步 nft/内核；请检查 skippedSensitive 后手动重新下发/同步节点配置",
+        // Imported rules only go live after a manual re-sync (H6);
+        // needsSync lets the UI say so instead of implying success.
+        "needsSync": confirm_sensitive,
+        "notice": if confirm_sensitive { "导入完成，未自动同步 nft/内核；请检查 skippedSensitive 后手动重新下发/同步节点配置。管理员账号不从备份恢复。备份不含主密钥（数据目录 master.key / FLYX_MASTER_KEY）：若本机主密钥与备份来源不同，Gist、Cloudflare、GitHub 等加密凭据将无法解密，需在对应设置中重新填写。" } else { "预览完成，未写入任何数据；确认后以 confirmSensitive=true 重新导入才会生效。skippedSensitive 列出确认后将导入/仍跳过的敏感与危险项。" },
         "configsImported": configs_imported,
         "usersImported": users_imported,
         "nodesImported": nodes_imported,
@@ -1527,6 +3308,13 @@ pub async fn backup_import(
         "userTunnelsImported": user_tunnels_imported,
         "nodeKernelsImported": node_kernels_imported,
         "nodeInboundsImported": node_inbounds_imported,
+        // Frontend summary key for the 入站配置 type.
+        "inboundsImported": node_inbounds_imported,
+        "adminUsersSkipped": admin_users_skipped,
+        "subscriptionsImported": subscriptions_imported,
+        "remoteSourcesImported": remote_sources_imported,
+        "nodeGroupsImported": node_groups_imported,
+        "subscriptionTemplatesImported": subscription_templates_imported,
     }))
 }
 
@@ -1555,13 +3343,202 @@ mod tests {
             "admin_client_password",
             "global_client_password",
             "turnstile_secret_key",
+            "cloudflare_secret_key",
+            "github_oauth_secret",
+            "notify_telegram_bot_token",
+            "notify_webhook_url",
             "api_token",
+            "some_api_key",
         ] {
             assert!(is_sensitive_config_key(key), "{key}");
         }
-        for key in ["site_name", "app_name", "status_page_enabled", "captcha_enabled"] {
+        for key in ["site_name", "app_name", "status_page_enabled", "captcha_enabled", "cloudflare_site_key", "ip", "panel_domain"] {
             assert!(!is_sensitive_config_key(key), "{key}");
         }
+        // The public allowlist must never contain a sensitive key.
+        for key in PUBLIC_CONFIG_KEYS {
+            assert!(!is_sensitive_config_key(key), "public key {key} is sensitive");
+        }
+    }
+
+    #[test]
+    fn dangerous_and_importable_config_keys() {
+        for key in [
+            "admin_password_login_disabled", "notify_telegram_api_base",
+            "cf_access_enabled", "cf_access_team_domain", "cf_access_aud",
+            "fetch_allow_local", "panel_direct_url", "ip", "geodata_files",
+            "captcha_enabled", "status_page_enabled", "status_page_title",
+            "status_theme_src_default", "status_theme_selected",
+        ] {
+            assert!(is_dangerous_config_key(key), "{key}");
+            assert!(is_importable_config_key(key), "{key}");
+        }
+        for key in ["app_name", "notify_enabled", "monitor_retention_days"] {
+            assert!(!is_dangerous_config_key(key), "{key}");
+            assert!(is_importable_config_key(key), "{key}");
+        }
+        // Unknown and runtime-state keys never import.
+        for key in ["evil_key", "notify_daily_last_date", "notify_route_change_state",
+                    "notify_sent_node_expiry", "gist_backup_token"] {
+            assert!(!is_importable_config_key(key), "{key}");
+        }
+        // Retired GitHub-proxy keys: not dangerous, not importable,
+        // explicitly ignored so old backups/forms neither error nor
+        // re-store them.
+        for key in ["github_proxy_enabled", "github_proxy_url", " GitHub_Proxy_URL "] {
+            assert!(is_legacy_ignored_config_key(key), "{key}");
+            assert!(!is_dangerous_config_key(key), "{key}");
+            assert!(!is_importable_config_key(key), "{key}");
+        }
+        assert!(!is_legacy_ignored_config_key("panel_direct_url"));
+    }
+
+    #[test]
+    fn geodata_files_validation() {
+        let hash = "a".repeat(64);
+        let ok = format!(r#"[{{"name":"geoip.dat","url":"https://example.com/geoip.dat","sha256":"{hash}"}}]"#);
+        assert!(validate_geodata_files_value(&ok).is_ok());
+        assert!(validate_geodata_files_value("").is_ok());
+        for bad in [
+            format!(r#"[{{"name":"../geoip.dat","url":"https://example.com/g","sha256":"{hash}"}}]"#),
+            format!(r#"[{{"name":"config.json","url":"https://example.com/g","sha256":"{hash}"}}]"#),
+            format!(r#"[{{"name":"acme","url":"https://example.com/g","sha256":"{hash}"}}]"#),
+            format!(r#"[{{"name":"geoip.dat","url":"http://example.com/g","sha256":"{hash}"}}]"#),
+            format!(r#"[{{"name":"geoip.dat","url":"https://user:pw@example.com/g","sha256":"{hash}"}}]"#),
+            r#"[{"name":"geoip.dat","url":"https://example.com/g","sha256":"xyz"}]"#.to_string(),
+        ] {
+            assert!(validate_geodata_files_value(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn import_credential_strength() {
+        assert!(subscription_token_strong_enough("aB3dE5gH7jK9mN2pQ4"));
+        assert!(!subscription_token_strong_enough("a"));
+        assert!(!subscription_token_strong_enough("aaaaaaaaaaaaaaaa"));
+        assert!(password_hash_acceptable(&format!("$2b$12${}", "x".repeat(53))));
+        assert!(!password_hash_acceptable(&format!("$2b$31${}", "x".repeat(53))));
+        assert!(!password_hash_acceptable("5f4dcc3b5aa765d61d8327deb882cf99"));
+        assert!(!password_hash_acceptable("plaintext"));
+    }
+
+    #[test]
+    fn mask_covers_decryption_acme_pass_and_last_error() {
+        for key in ["decryption", "acmeDnsKey", "pass", "apiKey", "privateKey"] {
+            assert!(is_credential_json_key(key), "{key}");
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("remoteSources".into(), json!([{
+            "name": "r1", "url": "https://h/sub?token=abc",
+            "lastError": "fetch https://h/sub?token=abc failed",
+        }]));
+        payload.insert("nodeInbounds".into(), json!([{
+            "name": "in1",
+            "settings": "{\"decryption\":\"mlkem-secret\",\"accounts\":[{\"pass\":\"pw1\"}]}",
+            "security": "{\"acmeDnsKey\":\"cf-token\"}",
+            "extra": "{}",
+        }]));
+        mask_backup_secrets(&mut payload);
+        let text = Value::Object(payload).to_string();
+        for leaked in ["mlkem-secret", "pw1", "cf-token", "token=abc"] {
+            assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+        }
+    }
+
+    #[test]
+    fn config_values_masked_for_every_caller() {
+        assert_eq!(mask_config_value("github_oauth_secret", "enc2:abc"), SECRET_MASK);
+        assert_eq!(mask_config_value("cloudflare_secret_key", "plain"), SECRET_MASK);
+        assert_eq!(mask_config_value("notify_telegram_bot_token", "123:abc"), SECRET_MASK);
+        assert_eq!(mask_config_value("notify_webhook_url", "https://h/hook?t=1"), SECRET_MASK);
+        assert_eq!(mask_config_value("global_sub_token", "tok"), SECRET_MASK);
+        // Empty stays empty (not configured), non-sensitive untouched.
+        assert_eq!(mask_config_value("github_oauth_secret", ""), "");
+        assert_eq!(mask_config_value("app_name", "FLYX"), "FLYX");
+        assert_eq!(mask_config_value("cloudflare_site_key", "0x-site"), "0x-site");
+        // Saving the mask back keeps the stored secret; a real new
+        // value (or clearing) passes through.
+        assert_eq!(
+            mask_keep_existing("cloudflare_secret_key", SECRET_MASK, Some("old".into())).as_deref(),
+            Some("old")
+        );
+        assert_eq!(mask_keep_existing("cloudflare_secret_key", "new", Some("old".into())), None);
+        assert_eq!(mask_keep_existing("cloudflare_secret_key", "", Some("old".into())), None);
+        assert_eq!(mask_keep_existing("app_name", SECRET_MASK, Some("old".into())), None);
+    }
+
+    #[test]
+    fn plaintext_backup_masks_all_secret_fields() {
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "configs".into(),
+            json!({
+                "app_name": "FLYX",
+                "github_oauth_secret": "enc2:cipher",
+                "cloudflare_secret_key": "cf-secret",
+                "notify_telegram_bot_token": "123:abc",
+                "notify_webhook_url": "https://h/hook?t=1",
+                "global_sub_token": "sub-token",
+                "ip": "https://panel.example.com",
+            }),
+        );
+        payload.insert("users".into(), json!([{ "user": "alice", "pwd": "$2b$hash" }]));
+        payload.insert("nodes".into(), json!([{ "name": "n1", "secret": "node-secret" }]));
+        payload.insert(
+            "subscriptions".into(),
+            json!([{ "name": "s1", "token": "tok", "uuid": "uuid-1", "password": "pw" }]),
+        );
+        payload.insert(
+            "remoteSources".into(),
+            json!([{ "name": "r1", "url": "https://h/sub?token=x", "userinfo": "u:p" }]),
+        );
+        payload.insert(
+            "subscriptionTemplates".into(),
+            json!([{ "name": "t1", "sourceUrl": "https://h/t?token=x", "content": "keep" }]),
+        );
+        payload.insert(
+            "nodeInbounds".into(),
+            json!([{
+                "name": "in1",
+                "settings": "{\"clients\":[{\"id\":\"uuid-1\",\"password\":\"pw\"}],\"decryption\":\"none\"}",
+                "security": "{\"realitySettings\":{\"privateKey\":\"priv\",\"shortIds\":[\"abcd\"]}}",
+                "extra": "not-json-secret",
+            }]),
+        );
+        mask_backup_secrets(&mut payload);
+        let payload = Value::Object(payload);
+        let text = payload.to_string();
+        for leaked in [
+            "enc2:cipher", "cf-secret", "123:abc", "hook?t=1", "sub-token", "$2b$hash",
+            "node-secret", "uuid-1", "sub?token=x", "t?token=x", "abcd",
+            "not-json-secret",
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+        }
+        // Non-secret structure survives for restore.
+        assert_eq!(payload["configs"]["app_name"], "FLYX");
+        assert_eq!(payload["configs"]["ip"], "https://panel.example.com");
+        assert_eq!(payload["users"][0]["user"], "alice");
+        assert_eq!(payload["subscriptionTemplates"][0]["content"], "keep");
+        let settings: Value =
+            serde_json::from_str(payload["nodeInbounds"][0]["settings"].as_str().unwrap()).unwrap();
+        assert_eq!(settings["clients"][0]["id"], SECRET_MASK);
+        assert_eq!(settings["decryption"], SECRET_MASK);
+    }
+
+    #[test]
+    fn password_login_disable_rejected_without_alternative() {
+        let key = "admin_password_login_disabled";
+        // Turning it on is refused without an alternative login,
+        // allowed once a GitHub binding or passkey exists.
+        assert!(password_login_disable_rejected(key, "true", None, false));
+        assert!(password_login_disable_rejected(key, "1", Some("false"), false));
+        assert!(!password_login_disable_rejected(key, "true", None, true));
+        // Turning off, and re-saving an already-on value, stay allowed.
+        assert!(!password_login_disable_rejected(key, "false", Some("true"), false));
+        assert!(!password_login_disable_rejected(key, "true", Some("true"), false));
+        // Other keys unaffected.
+        assert!(!password_login_disable_rejected("captcha_enabled", "true", None, false));
     }
 
     #[test]
@@ -1592,5 +3569,99 @@ mod tests {
         assert!(target_is_private("[::1]:443"));
         assert!(!target_is_private("1.1.1.1:443"));
         assert!(!target_is_private("example.com:443"));
+        // Private-by-definition names and non-canonical IP encodings.
+        assert!(target_is_private("localhost:8080"));
+        assert!(target_is_private("db.internal:5432"));
+        assert!(target_is_private("metadata.google.internal:80"));
+        assert!(target_is_private("printer.local:9100"));
+        assert!(target_is_private("2130706433:8080"));
+        assert!(target_is_private("0x7f000001:8080"));
+        assert!(target_is_private("0177.0.0.1:8080"));
+        assert!(!target_is_private("8.8.8.8:53"));
+        assert!(!target_is_private("134744072:53")); // 8.8.8.8 as integer
+        // Kernel version charset.
+        assert!(kernel_version_valid("26.11.9"));
+        assert!(kernel_version_valid("v1.14.9"));
+        assert!(kernel_version_valid("5.0.1"));
+        assert!(kernel_version_valid("latest"));
+        assert!(kernel_version_valid("1.2.3-beta.1"));
+        assert!(!kernel_version_valid("../../etc/passwd"));
+        assert!(!kernel_version_valid("1.2.3/../../x"));
+        assert!(!kernel_version_valid("1.2.3?x=1"));
+        assert!(!kernel_version_valid("1.2.3#frag"));
+        assert!(!kernel_version_valid("1.2.3%2f..%2f"));
+        assert!(!kernel_version_valid("abc"));
+    }
+
+    #[test]
+    fn version_compare_semver() {
+        assert!(version_is_newer("4.0.1", "4.1.0"));
+        assert!(version_is_newer("4.0.1", "v4.0.2"));
+        assert!(!version_is_newer("4.0.1", "4.0.1"));
+        assert!(!version_is_newer("4.1.0", "4.0.9"));
+        assert!(version_is_newer("4.0.0-rust", "4.0.0"));
+        assert!(!version_is_newer("4.0.0", "4.0.0-beta"));
+        assert!(!version_is_newer("4.0.1", "not-a-version"));
+        assert_eq!(current_panel_version("4.0.0-rust"), env!("CARGO_PKG_VERSION"));
+        assert_eq!(current_panel_version(" 9.9.9 "), "9.9.9");
+    }
+
+    #[test]
+    fn backup_type_selection_full_legacy_includes_subscriptions() {
+        let legacy: Vec<String> = ["users", "nodes", "tunnels", "forwards", "configs", "inbounds"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(backup_type_selected(&legacy, "inbounds"));
+        assert!(backup_type_selected(&legacy, "subscriptions"));
+        assert!(backup_type_selected(&legacy, "remoteSources"));
+        assert!(backup_type_selected(&legacy, "nodeGroups"));
+        let only_inbounds = vec!["inbounds".to_string()];
+        assert!(backup_type_selected(&only_inbounds, "inbounds"));
+        assert!(!backup_type_selected(&only_inbounds, "subscriptions"));
+        assert!(backup_type_selected(&[], "subscriptions"));
+    }
+
+    #[test]
+    fn release_channel_normalization() {
+        assert_eq!(normalize_release_channel(""), Some(("stable", "stable")));
+        assert_eq!(normalize_release_channel("stable"), Some(("stable", "stable")));
+        assert_eq!(normalize_release_channel("dev"), Some(("dev", "dev")));
+        assert_eq!(
+            normalize_release_channel("prerelease"),
+            Some(("dev", "prerelease"))
+        );
+        assert_eq!(normalize_release_channel("nightly"), None);
+    }
+
+    #[test]
+    fn panel_releases_filtered_by_channel_and_sorted() {
+        let body = json!([
+            { "tag_name": "v4.1.0", "name": "FLYX v4.1.0", "published_at": "2026-12-16T00:00:00Z", "prerelease": false, "draft": false, "html_url": "https://example/4.1.0", "body": "notes" },
+            { "tag_name": "v4.2.0-beta.1", "name": "", "published_at": "", "prerelease": true, "draft": false },
+            { "tag_name": "v4.0.1", "name": "", "published_at": "", "prerelease": false, "draft": false },
+            { "tag_name": "v9.9.9", "prerelease": false, "draft": true },
+            { "tag_name": "not-a-version", "prerelease": false, "draft": false }
+        ]);
+        let stable = parse_panel_releases(&body, "stable");
+        assert_eq!(stable.len(), 2);
+        assert_eq!(stable[0]["version"], "4.1.0");
+        assert_eq!(stable[0]["channel"], "stable");
+        assert_eq!(stable[1]["version"], "4.0.1");
+
+        let dev = parse_panel_releases(&body, "dev");
+        assert_eq!(dev.len(), 3);
+        assert_eq!(dev[0]["version"], "4.2.0-beta.1");
+        assert_eq!(dev[0]["channel"], "dev");
+        assert_eq!(dev[0]["prerelease"], true);
+    }
+
+    #[test]
+    fn version_newer_comparison() {
+        assert!(version_is_newer("4.0.1", "4.1.0"));
+        assert!(!version_is_newer("4.1.0", "4.1.0"));
+        assert!(!version_is_newer("4.1.0", "4.1.0-beta.1"));
+        assert!(version_is_newer("4.1.0-beta.1", "4.1.0"));
+        assert!(!version_is_newer("4.1.0", "garbage"));
     }
 }

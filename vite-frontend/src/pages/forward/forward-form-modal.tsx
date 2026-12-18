@@ -224,13 +224,13 @@ export function ForwardFormModal({
                 </Select>
 
                 <Textarea
-                  description="格式: IP:端口 或 域名:端口，支持 [IPv6]:端口（当前仅支持单个落地目标）"
+                  description="格式: IP:端口 或 域名:端口，支持 [IPv6]:端口；每行一个，最多 8 个多目标"
                   errorMessage={errors.remoteAddr}
                   isInvalid={!!errors.remoteAddr}
                   label="落地地址"
-                  maxRows={3}
+                  maxRows={5}
                   minRows={2}
-                  placeholder="请输入单个落地地址，例如:&#10;192.168.1.100:10000 或 [2001:db8::10]:10086"
+                  placeholder="每行一个落地地址，例如:&#10;192.168.1.100:10000&#10;192.168.1.101:10000"
                   value={form.remoteAddr}
                   variant="bordered"
                   onChange={(e) =>
@@ -240,6 +240,30 @@ export function ForwardFormModal({
                     }))
                   }
                 />
+
+                {form.remoteAddr
+                  .split("\n")
+                  .map((a) => a.trim())
+                  .filter(Boolean).length > 1 && (
+                  <Select
+                    description="主备: 优先第一个，探测失败自动切换；轮询/随机: 新连接按内核 numgen 分发"
+                    label="多目标策略"
+                    selectedKeys={[form.strategy || "fifo"]}
+                    variant="bordered"
+                    onSelectionChange={(keys) => {
+                      const selectedKey = Array.from(keys)[0] as string;
+
+                      setForm((prev) => ({
+                        ...prev,
+                        strategy: selectedKey || "fifo",
+                      }));
+                    }}
+                  >
+                    <SelectItem key="fifo">主备</SelectItem>
+                    <SelectItem key="round">轮询</SelectItem>
+                    <SelectItem key="rand">随机</SelectItem>
+                  </Select>
+                )}
               </div>
             </ModalBody>
             <ModalFooter>

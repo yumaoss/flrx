@@ -122,7 +122,7 @@ export default function H5Layout({ children }: { children: React.ReactNode }) {
               ["/tunnel", "/forward"].includes(location.pathname)) ||
             (admin &&
               item.path === "/profile" &&
-              ["/config", "/panel-sharing", "/user"].includes(
+              ["/config", "/user"].includes(
                 location.pathname,
               ));
 

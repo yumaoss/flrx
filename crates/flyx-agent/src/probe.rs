@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
 static TRACEROUTE_AVAILABLE: OnceLock<bool> = OnceLock::new();
@@ -76,6 +75,7 @@ impl reqwest::dns::Resolve for PolicyDnsResolver {
 
 fn build_probe_http_client(panel_intent: bool, local_policy: bool) -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(30))
         .user_agent("flyx-agent/4.0")
         .dns_resolver(std::sync::Arc::new(PolicyDnsResolver {
@@ -247,14 +247,15 @@ pub async fn traceroute(req: TracerouteRequest) -> serde_json::Value {
         }
     };
 
-    let mut cmd = if has_traceroute_bin() {
-        let mut c = Command::new("traceroute");
-        c.args(traceroute_args(target_ip, max_hops, true));
-        c
-    } else {
-        let mut c = Command::new("tracepath");
-        c.args(traceroute_args(target_ip, max_hops, false));
-        c
+    let tool = if has_traceroute_bin() { "traceroute" } else { "tracepath" };
+    let mut cmd = match crate::privs::helper_tokio(tool) {
+        Ok(mut c) => {
+            c.args(traceroute_args(target_ip, max_hops, tool == "traceroute"));
+            c
+        }
+        Err(e) => {
+            return json!({ "success": false, "ip": ip, "hops": [], "route": "", "error": e.to_string() });
+        }
     };
     cmd.kill_on_drop(true);
 
@@ -321,7 +322,17 @@ pub async fn service_monitor_check(req: ServiceCheckRequest) -> serde_json::Valu
                 match resolve_validated(target, 0, req.allow_private, None).await {
                     Err(reason) => (false, reason),
                     Ok(addr) => {
-                        let mut cmd = Command::new("ping");
+                        let mut cmd = match crate::privs::helper_tokio("ping") {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return json!({
+                                    "serviceId": req.service_id,
+                                    "success": false,
+                                    "latencyMs": 0,
+                                    "errorMessage": e.to_string()
+                                });
+                            }
+                        };
                         cmd.args(ping_args(addr.ip())).kill_on_drop(true);
                         let out =
                             timeout(Duration::from_millis(timeout_ms + 1000), cmd.output()).await;

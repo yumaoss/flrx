@@ -1,7 +1,11 @@
-use axum::Json;
+use axum::{
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use flyx_common::api::ApiResponse;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub type ApiResult<T = Value> = Json<ApiResponse<T>>;
 
@@ -19,6 +23,165 @@ pub fn err_msg(msg: impl Into<String>) -> ApiResult<Value> {
 
 pub fn err_code(code: i32, msg: impl Into<String>) -> ApiResult<Value> {
     Json(ApiResponse::err(code, msg))
+}
+
+// ---------------------------------------------------------------------------
+// NDJSON diagnosis streaming (frontend: api/diagnosis-stream.ts)
+//
+// Wire format, one JSON object per line:
+//   {"type":"start","data":{...meta,"total":N,"items":[skeletons]},"ts":ms}
+//   {"type":"item","data":{"index":i,"result":{...},"progress":{...}},"ts":ms}
+//   {"type":"done","data":{"progress":{...},"timedOut":bool},"ts":ms}
+//   {"type":"error","data":{"code":c,"message":"..."},"ts":ms}
+// Validation failures before the stream starts are returned as a plain
+// HTTP error with a JSON {code,msg} body instead, so the frontend's
+// designed fallback to the non-streaming endpoint kicks in.
+// ---------------------------------------------------------------------------
+
+/// Progress counters shared by the stream events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosisProgress {
+    pub total: usize,
+    pub completed: usize,
+    pub success: usize,
+    pub failed: usize,
+}
+
+impl DiagnosisProgress {
+    pub fn to_json(&self, timed_out: bool) -> Value {
+        json!({
+            "total": self.total,
+            "completed": self.completed,
+            "success": self.success,
+            "failed": self.failed,
+            "timedOut": timed_out,
+        })
+    }
+}
+
+/// Emits diagnosis events to the NDJSON stream. With no sender attached
+/// (non-streaming endpoint) every emit is a no-op, so both endpoints run
+/// the exact same probe code.
+pub struct DiagnosisEmitter {
+    tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    progress: DiagnosisProgress,
+}
+
+impl DiagnosisEmitter {
+    pub fn detached() -> Self {
+        Self {
+            tx: None,
+            progress: DiagnosisProgress::default(),
+        }
+    }
+
+    pub fn attached(tx: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            tx: Some(tx),
+            progress: DiagnosisProgress::default(),
+        }
+    }
+
+    pub fn progress(&self) -> DiagnosisProgress {
+        self.progress
+    }
+
+    fn send(&self, event_type: &str, data: Value) {
+        if let Some(tx) = &self.tx {
+            let line = json!({
+                "type": event_type,
+                "data": data,
+                "ts": chrono::Utc::now().timestamp_millis(),
+            })
+            .to_string();
+            // A closed receiver means the client went away; probing
+            // continues harmlessly and the results are discarded.
+            let _ = tx.send(line);
+        }
+    }
+
+    /// Announce the plan: total step count plus skeleton items the UI
+    /// renders as "diagnosing" rows until each real item replaces one.
+    pub fn start(&mut self, total: usize, meta: Value, skeletons: Vec<Value>) {
+        self.progress.total = total;
+        let mut data = match meta {
+            Value::Object(map) => Value::Object(map),
+            _ => json!({}),
+        };
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("total".into(), json!(total));
+            obj.insert("items".into(), json!(skeletons));
+        }
+        self.send("start", data);
+    }
+
+    /// Record one finished probe and stream it with fresh progress.
+    pub fn item(&mut self, result: &Value) {
+        let index = self.progress.completed;
+        self.progress.completed += 1;
+        if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+            self.progress.success += 1;
+        } else {
+            self.progress.failed += 1;
+        }
+        let progress = self.progress.to_json(false);
+        self.send(
+            "item",
+            json!({ "index": index, "result": result, "progress": progress }),
+        );
+    }
+
+    pub fn done(&self, timed_out: bool) {
+        self.send(
+            "done",
+            json!({
+                "progress": self.progress.to_json(timed_out),
+                "timedOut": timed_out,
+            }),
+        );
+    }
+
+    pub fn error(&self, code: i32, message: &str) {
+        self.send("error", json!({ "code": code, "message": message }));
+    }
+}
+
+/// Turn the event channel into an NDJSON HTTP response. No buffering
+/// proxies may hold lines back, hence X-Accel-Buffering: no.
+pub fn ndjson_response(rx: tokio::sync::mpsc::UnboundedReceiver<String>) -> Response {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|line| {
+            (
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(format!("{line}\n"))),
+                rx,
+            )
+        })
+    });
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+/// Pre-stream validation failure: real HTTP status + JSON body so the
+/// frontend falls back to the non-streaming endpoint (which re-runs the
+/// same validation and surfaces the message through the normal envelope).
+pub fn diagnosis_stream_error(code: i32, msg: impl Into<String>) -> Response {
+    let status = match code {
+        401 => StatusCode::UNAUTHORIZED,
+        403 => StatusCode::FORBIDDEN,
+        404 => StatusCode::NOT_FOUND,
+        429 => StatusCode::TOO_MANY_REQUESTS,
+        -2 => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(ApiResponse::<Value>::err(code, msg))).into_response()
 }
 
 pub fn str_field(v: &Value, keys: &[&str]) -> String {
@@ -202,15 +365,29 @@ pub fn compute_flow_limit_bytes(flow_gb: i64, flow_mib: i64) -> i64 {
     }
 }
 
-pub use flyx_common::netsec::is_forbidden_ssrf_ip;
+pub use flyx_common::netsec::{fetch_target_ip_allowed, is_forbidden_ssrf_ip};
 
 pub async fn resolve_public_host_port(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    resolve_fetch_host_port(host, port, false).await
+}
+
+/// Resolve a panel-fetch target. `allow_local` is the admin's explicit
+/// `fetch_allow_local` opt-in for subscription/template/icon downloads:
+/// loopback/private targets become reachable, while metadata and other
+/// always-forbidden classes stay blocked (see netsec). Every DNS answer
+/// is checked and the returned address is pinned by the caller, so a
+/// rebinding answer cannot slip a second, unchecked address through.
+pub async fn resolve_fetch_host_port(
+    host: &str,
+    port: u16,
+    allow_local: bool,
+) -> Result<std::net::SocketAddr, String> {
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.is_empty() {
         return Err("目标主机不能为空".into());
     }
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
-        if is_forbidden_ssrf_ip(ip) {
+        if !fetch_target_ip_allowed(ip, allow_local) {
             return Err("禁止访问内网、回环或保留地址".into());
         }
         return Ok(std::net::SocketAddr::new(ip, port));
@@ -225,32 +402,69 @@ pub async fn resolve_public_host_port(host: &str, port: u16) -> Result<std::net:
     .await
     .map_err(|_| "解析目标主机超时".to_string())?
     .map_err(|e| format!("解析目标主机失败: {e}"))?;
-    let mut first_pub = None;
+    let mut first_allowed = None;
     for a in addrs {
-        if is_forbidden_ssrf_ip(a.ip()) {
+        if !fetch_target_ip_allowed(a.ip(), allow_local) {
             return Err("目标域名解析到内网或保留地址，已拒绝".into());
         }
-        if first_pub.is_none() {
-            first_pub = Some(a);
+        if first_allowed.is_none() {
+            first_allowed = Some(a);
         }
     }
-    first_pub.ok_or_else(|| "无法解析目标主机".into())
+    first_allowed.ok_or_else(|| "无法解析目标主机".into())
 }
 
 pub async fn validate_public_http_target(
     raw: &str,
 ) -> Result<(reqwest::Url, String, std::net::SocketAddr), String> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("URL 无效: {e}"))?;
+    validate_fetch_http_target(raw, false).await
+}
+
+/// Percent-encode one URL path segment. Beyond `urlencoding::encode`
+/// this also encodes `.`, so a spliced value like `..` or `../x`
+/// cannot traverse to a sibling API endpoint when the assembled URL
+/// is parsed/normalized. Use for every id/name interpolated into a
+/// request path (gist id, zone id, record id, ...).
+pub fn encode_url_path_segment(segment: &str) -> String {
+    urlencoding::encode(segment).replace('.', "%2E")
+}
+
+/// Shape checks applied to every panel fetch URL — the initial URL
+/// and, via `fetch_http_bytes`, every redirect hop. Embedded
+/// credentials are refused: they confuse host parsing
+/// (`https://expected@evil/`), leak into logs, and no legitimate
+/// subscription/template/icon source needs them. Custom ports stay
+/// allowed here (subscription sources and the `fetch_allow_local`
+/// Sub-Store opt-in routinely use them); the IP-class screen in
+/// `resolve_fetch_host_port` is the SSRF boundary, and fixed-host
+/// callers such as the Gist raw download apply their own
+/// default-port-only rule on top.
+fn validate_fetch_url_shape(url: &reqwest::Url) -> Result<(), String> {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return Err("仅支持 http/https 协议".into());
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL 不得包含用户名或密码".into());
+    }
+    if url.host_str().is_none() {
+        return Err("URL 缺少主机名".into());
+    }
+    Ok(())
+}
+
+pub async fn validate_fetch_http_target(
+    raw: &str,
+    allow_local: bool,
+) -> Result<(reqwest::Url, String, std::net::SocketAddr), String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("URL 无效: {e}"))?;
+    validate_fetch_url_shape(&url)?;
     let host = url
         .host_str()
         .ok_or_else(|| "URL 缺少主机名".to_string())?
         .to_string();
     let port = url.port_or_known_default().unwrap_or(80);
-    let addr = resolve_public_host_port(&host, port).await?;
+    let addr = resolve_fetch_host_port(&host, port, allow_local).await?;
     Ok((url, host, addr))
 }
 
@@ -265,6 +479,9 @@ fn build_pinned_public_client(
     user_agent: Option<&str>,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
+        // An env-configured proxy would resolve and dial outside the
+        // pinned, checked address below, voiding the SSRF screen.
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(
@@ -287,9 +504,20 @@ pub async fn fetch_public_http_bytes(
     user_agent: Option<&str>,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, reqwest::header::HeaderMap), String> {
+    fetch_http_bytes(raw_url, user_agent, max_bytes, false).await
+}
+
+/// Fetch with the admin `fetch_allow_local` opt-in applied to the
+/// initial URL and every redirect hop.
+pub async fn fetch_http_bytes(
+    raw_url: &str,
+    user_agent: Option<&str>,
+    max_bytes: usize,
+    allow_local: bool,
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap), String> {
     let mut current_url = raw_url.trim().to_string();
     for _hop in 0..=5 {
-        let (url, host, addr) = validate_public_http_target(&current_url).await?;
+        let (url, host, addr) = validate_fetch_http_target(&current_url, allow_local).await?;
         let client = build_pinned_public_client(&host, addr, user_agent)?;
         let mut resp = client
             .get(url.clone())
@@ -360,6 +588,13 @@ fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
             .unwrap_or(std::net::IpAddr::V6(v6)),
         other => other,
     }
+}
+
+/// Whether forwarded headers (X-Forwarded-For/Host/Proto) from this
+/// peer may be trusted: only a configured trusted proxy (loopback by
+/// default, i.e. a same-host reverse proxy) qualifies.
+pub fn peer_is_trusted_proxy(peer: Option<std::net::SocketAddr>) -> bool {
+    peer.is_some_and(|a| is_configured_trusted_proxy(normalize_ip(a.ip())))
 }
 
 fn is_configured_trusted_proxy(ip: std::net::IpAddr) -> bool {
@@ -438,6 +673,27 @@ pub fn billing_cycle_start_sec(reset_day: i64) -> i64 {
         .unwrap_or(0)
 }
 
+/// Effective traffic correction for the current billing cycle.
+/// `traffic_adjust_period` records the billing-cycle start (epoch
+/// seconds, as returned by billing_cycle_start_sec) the correction
+/// was entered for — the UI copy is "填服务商显示的本期用量", i.e. a
+/// current-period figure. Once the cycle rolls over the correction
+/// expires instead of being added forever. Legacy rows with period = 0 are
+/// stamped with the then-current cycle by the startup migration, so
+/// they expire at the next rollover too.
+pub fn effective_traffic_adjust(
+    adjust_up: i64,
+    adjust_down: i64,
+    adjust_period: i64,
+    cycle_start_sec: i64,
+) -> (i64, i64) {
+    if adjust_period == cycle_start_sec {
+        (adjust_up, adjust_down)
+    } else {
+        (0, 0)
+    }
+}
+
 pub fn traffic_range_since_sec(range: &str) -> i64 {
     let now_sec = chrono::Utc::now().timestamp();
     let secs = match range.trim().to_ascii_lowercase().as_str() {
@@ -475,5 +731,111 @@ mod tests {
 
         // Missing peer ignores XFF
         assert_eq!(extract_client_ip(&h, None), "127.0.0.1");
+    }
+
+    #[test]
+    fn diagnosis_emitter_wire_format_and_progress() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut emitter = DiagnosisEmitter::attached(tx);
+        emitter.start(
+            2,
+            serde_json::json!({ "tunnelName": "t1" }),
+            vec![serde_json::json!({ "description": "a", "diagnosing": true })],
+        );
+        emitter.item(&serde_json::json!({ "success": true, "description": "a" }));
+        emitter.item(&serde_json::json!({ "success": false, "description": "b" }));
+        emitter.done(false);
+        drop(emitter);
+
+        let mut events = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            events.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["type"], "start");
+        assert_eq!(events[0]["data"]["total"], 2);
+        assert_eq!(events[0]["data"]["tunnelName"], "t1");
+        assert_eq!(events[0]["data"]["items"][0]["diagnosing"], true);
+        assert_eq!(events[1]["type"], "item");
+        assert_eq!(events[1]["data"]["index"], 0);
+        assert_eq!(events[1]["data"]["progress"]["completed"], 1);
+        assert_eq!(events[1]["data"]["progress"]["success"], 1);
+        assert_eq!(events[2]["data"]["index"], 1);
+        assert_eq!(events[2]["data"]["progress"]["failed"], 1);
+        assert_eq!(events[3]["type"], "done");
+        assert_eq!(events[3]["data"]["progress"]["total"], 2);
+        assert_eq!(events[3]["data"]["timedOut"], false);
+        assert!(events.iter().all(|e| e["ts"].as_i64().unwrap_or(0) > 0));
+    }
+
+    #[test]
+    fn diagnosis_emitter_detached_is_noop_but_counts() {
+        let mut emitter = DiagnosisEmitter::detached();
+        emitter.start(1, serde_json::json!({}), vec![]);
+        emitter.item(&serde_json::json!({ "success": true }));
+        emitter.done(true);
+        assert_eq!(
+            emitter.progress(),
+            DiagnosisProgress {
+                total: 1,
+                completed: 1,
+                success: 1,
+                failed: 0
+            }
+        );
+    }
+
+    #[test]
+    fn diagnosis_stream_error_maps_http_status() {
+        assert_eq!(diagnosis_stream_error(403, "x").status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            diagnosis_stream_error(429, "x").status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            diagnosis_stream_error(-1, "x").status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            diagnosis_stream_error(-2, "x").status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn fetch_url_shape_rejects_userinfo_and_non_http() {
+        let shape = |u: &str| validate_fetch_url_shape(&reqwest::Url::parse(u).unwrap());
+        assert!(shape("https://example.com/sub").is_ok());
+        // Custom ports stay allowed for subscription/local sources;
+        // the resolved-IP screen is the boundary.
+        assert!(shape("https://example.com:8443/sub").is_ok());
+        assert!(shape("http://127.0.0.1:3001/sub").is_ok());
+        for bad in [
+            "https://user@example.com/sub",
+            "https://user:pass@example.com/sub",
+            "https://expected.example@evil.example/sub",
+            "ftp://example.com/sub",
+            "file:///etc/passwd",
+        ] {
+            assert!(shape(bad).is_err(), "expected {bad} to be refused");
+        }
+    }
+
+    #[test]
+    fn encode_url_path_segment_blocks_traversal() {
+        assert_eq!(encode_url_path_segment("abc123_-"), "abc123_-");
+        assert_eq!(encode_url_path_segment("a/b c"), "a%2Fb%20c");
+        assert_eq!(encode_url_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_url_path_segment("../zones/x"), "%2E%2E%2Fzones%2Fx");
+        assert_eq!(encode_url_path_segment("a?b#c"), "a%3Fb%23c");
+    }
+
+    #[test]
+    fn traffic_adjust_expires_after_cycle_rollover() {
+        let cycle = 1_700_000_000;
+        assert_eq!(effective_traffic_adjust(10, 20, cycle, cycle), (10, 20));
+        // Previous cycle / legacy unstamped: expired.
+        assert_eq!(effective_traffic_adjust(10, 20, cycle - 2_592_000, cycle), (0, 0));
+        assert_eq!(effective_traffic_adjust(10, 20, 0, cycle), (0, 0));
     }
 }

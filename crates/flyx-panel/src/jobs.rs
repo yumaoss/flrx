@@ -6,16 +6,18 @@ use crate::nft_sync::{
     capped_counter_delta, ingest_nft_counters, sat_add_sql, sync_node_nft_forwards,
     MAX_TELEMETRY_SAMPLES,
 };
-use crate::routes::monitor::run_service_check;
+use crate::routes::monitor::{configured_latency_targets, probe_single_node_latency, run_service_check};
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, Offset, Utc};
+use flyx_common::netsec::is_forbidden_ssrf_ip;
 use flyx_common::protocol::{KernelStatus, NftForwardCollectResponse};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::time::{interval, Duration};
 use tracing::warn;
@@ -66,7 +68,15 @@ pub fn register_ws_hooks(state: AppState) {
                 ingest_nft_counters(&tele_state, node_id, &nft);
             }
             if let Some(ks) = kernel_opt {
-                ingest_kernel_status(&tele_state, node_id, &ks);
+                // Event-triggered access reconcile: a telemetry frame
+                // that billed traffic or set an IP suspension may have
+                // crossed a quota / ban threshold. Revoking on the
+                // frame (throttled + single-flight) cuts the ban
+                // latency from up to a minute (60s tick) to roughly
+                // the agent telemetry interval plus one kernel sync.
+                if ingest_kernel_status(&tele_state, node_id, &ks) {
+                    spawn_reconcile_subscription_access(&tele_state, false);
+                }
             }
         },
     );
@@ -169,7 +179,10 @@ fn normalize_reported_ip(raw: &str) -> Option<String> {
     raw.trim().parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
 
-fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) {
+/// Returns true when the frame may have changed subscription access
+/// (billed user traffic or set an IP suspension), so the caller can
+/// reconcile immediately instead of waiting for the periodic tick.
+fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) -> bool {
     // M15: bound array sizes before touching the DB. A 4 MiB frame could
     // otherwise carry tens of thousands of samples / arbitrary keys.
     if ks.kernels.len() > 64
@@ -186,18 +199,27 @@ fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) {
             user_ips = ks.user_ips.len(),
             "dropping oversized kernel status telemetry"
         );
-        return;
+        return false;
+    }
+    if !ks.stats_error.is_empty() {
+        // Metering degradation (e.g. official sing-box without
+        // with_v2ray_api, stats API unreachable): traffic limits
+        // will not advance for this node until it clears.
+        warn!(node_id, stats_error = %ks.stats_error.chars().take(256).collect::<String>(), "kernel stats collection degraded");
     }
     let Ok(mut conn) = state.db.get() else {
-        return;
+        return false;
     };
     // M3: one Immediate transaction for the whole ingest. Previously each
     // statement autocommitted, so concurrent telemetry frames could read
     // the same baseline and double-bill, and a mid-way failure advanced
     // baselines without billing.
     match ingest_kernel_status_tx(&mut conn, node_id, ks) {
-        Ok(()) => {}
-        Err(err) => warn!(node_id, %err, "kernel status ingest rolled back"),
+        Ok(access_may_change) => access_may_change,
+        Err(err) => {
+            warn!(node_id, %err, "kernel status ingest rolled back");
+            false
+        }
     }
 }
 
@@ -205,7 +227,8 @@ fn ingest_kernel_status_tx(
     conn: &mut Connection,
     node_id: i64,
     ks: &KernelStatus,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
+    let mut access_may_change = false;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now = Utc::now().timestamp_millis();
 
@@ -368,6 +391,7 @@ fn ingest_kernel_status_tx(
             params![node_id, sub_id, dir, ks.epoch, bytes, now],
         )?;
         if delta > 0 {
+            access_may_change = true;
             let (up_delta, down_delta) = if dir == "up" { (delta, 0) } else { (0, delta) };
             tx.execute(
                 &format!(
@@ -425,21 +449,126 @@ fn ingest_kernel_status_tx(
                         "UPDATE subscription SET ip_suspended_until = MAX(ip_suspended_until, ?1), updated_time = ?2 WHERE id = ?3",
                         params![until, now, sub_id],
                     )?;
+                    access_may_change = true;
                 }
             }
         }
     }
-    tx.commit()
+    tx.commit()?;
+    Ok(access_may_change)
+}
+
+/// Minimum spacing between event-triggered access reconciles. Agent
+/// telemetry arrives every ~10s per node, so with many nodes frames
+/// land constantly; the reconcile itself is one subscription scan
+/// plus (only on transitions) a kernel sync, and 3s spacing keeps
+/// the scan rate bounded without adding meaningful ban latency.
+const RECONCILE_MIN_INTERVAL_MS: i64 = 3_000;
+static RECONCILE_LAST_START_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+static RECONCILE_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RECONCILE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Pure throttle decision for event-triggered reconciles: run when
+/// forced, when never run, or when the minimum interval elapsed.
+/// A backwards clock jump never wedges the throttle shut.
+fn reconcile_due(last_start_ms: i64, now_ms: i64, force: bool) -> bool {
+    force || last_start_ms <= 0 || now_ms < last_start_ms || now_ms - last_start_ms >= RECONCILE_MIN_INTERVAL_MS
+}
+
+/// Spawn `reconcile_subscription_access` single-flight: concurrent
+/// triggers coalesce into one extra round (dirty flag) instead of
+/// piling up syncs, and non-forced triggers inside the minimum
+/// interval are dropped because the running/next round or the 15s
+/// periodic tick observes the same DB state. `force` (monthly
+/// reset, periodic tick) bypasses the interval but not single-flight.
+fn spawn_reconcile_subscription_access(state: &AppState, force: bool) {
+    use std::sync::atomic::Ordering;
+    let now_ms = Utc::now().timestamp_millis();
+    if !reconcile_due(RECONCILE_LAST_START_MS.load(Ordering::SeqCst), now_ms, force) {
+        // A round started moments ago; its DB scan may predate this
+        // trigger's commit, so mark dirty for one follow-up round.
+        RECONCILE_DIRTY.store(true, Ordering::SeqCst);
+        if !RECONCILE_RUNNING.load(Ordering::SeqCst) {
+            // Nobody will consume the dirty flag (the last round
+            // already finished): fall through and run now.
+        } else {
+            return;
+        }
+    }
+    if RECONCILE_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        RECONCILE_DIRTY.store(true, Ordering::SeqCst);
+        return;
+    }
+    // The telemetry hook runs on a blocking thread; go through
+    // the runtime handle instead of tokio::spawn so a missing
+    // runtime context degrades to the 15s tick, never a panic.
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        RECONCILE_RUNNING.store(false, Ordering::SeqCst);
+        RECONCILE_DIRTY.store(true, Ordering::SeqCst);
+        return;
+    };
+    let st = state.clone();
+    handle.spawn(async move {
+        loop {
+            RECONCILE_DIRTY.store(false, Ordering::SeqCst);
+            RECONCILE_LAST_START_MS.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+            reconcile_subscription_access(&st).await;
+            if !RECONCILE_DIRTY.load(Ordering::SeqCst) {
+                break;
+            }
+            // Coalesced follow-up: respect the minimum interval
+            // instead of spinning on back-to-back telemetry.
+            tokio::time::sleep(Duration::from_millis(RECONCILE_MIN_INTERVAL_MS as u64)).await;
+        }
+        RECONCILE_RUNNING.store(false, Ordering::SeqCst);
+        // A trigger that raced the flag reset above set dirty but
+        // saw RUNNING=true and returned; pick it up here.
+        if RECONCILE_DIRTY.load(Ordering::SeqCst) {
+            spawn_reconcile_subscription_access(&st, true);
+        }
+    });
+}
+
+/// `monitor_retention_days`: monitor history retention, default 7,
+/// clamped to 1..=365 so a typo cannot wipe or unboundedly grow history.
+fn monitor_retention_days(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|d| d.clamp(1, 365))
+        .unwrap_or(7)
+}
+
+/// `monitor_tunnel_quality_interval_sec`: tunnel quality probe cadence,
+/// default 1s (matching the settings copy), clamped to 1..=3600. The
+/// quality semaphore skips ticks while a round is still running, so a
+/// 1s setting probes as fast as rounds complete rather than queueing.
+fn tunnel_quality_interval_sec(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|d| d.clamp(1, 3600) as u64)
+        .unwrap_or(1)
+}
+
+fn config_value(state: &AppState, key: &str) -> Option<String> {
+    state.db.get().ok().and_then(|c| get_config_value(&c, key))
 }
 
 pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
     tokio::spawn(async move {
+        let mut tick_1s = interval(Duration::from_secs(1));
+        let mut tick_10s = interval(Duration::from_secs(10));
         let mut tick_15s = interval(Duration::from_secs(15));
         let mut tick_30s = interval(Duration::from_secs(30));
         let mut tick_60s = interval(Duration::from_secs(60));
         let mut tick_1h = interval(Duration::from_secs(3600));
 
         // Skip initial immediate ticks so startup stays clean
+        tick_1s.tick().await;
+        tick_10s.tick().await;
         tick_15s.tick().await;
         tick_30s.tick().await;
         tick_60s.tick().await;
@@ -448,14 +577,23 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         let quality_sem = Arc::new(Semaphore::new(1));
         let monitor_sem = Arc::new(Semaphore::new(1));
         let remote_sem = Arc::new(Semaphore::new(1));
+        let region_sem = Arc::new(Semaphore::new(1));
+        let failover_sem = Arc::new(Semaphore::new(1));
+        let region_state: Arc<Mutex<RegionDetectState>> =
+            Arc::new(Mutex::new(RegionDetectState::default()));
         let monitor_last_checked: Arc<Mutex<HashMap<i64, i64>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        // Last tunnel-quality probe round start; None = probe on the
+        // first 1s tick after the startup round.
+        let mut last_quality_probe: Option<Instant> = None;
 
         {
             let init_state = state.clone();
             let q_sem = quality_sem.clone();
             let m_sem = monitor_sem.clone();
             let m_last = monitor_last_checked.clone();
+            let r_sem = region_sem.clone();
+            let r_state = region_state.clone();
             let mut init_sd = shutdown_rx.clone();
             tokio::spawn(async move {
                 tokio::select! {
@@ -470,11 +608,16 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                     return;
                 }
                 if let Ok(_p) = q_sem.try_acquire_owned() {
-                    sample_tunnel_quality_and_metrics(&init_state).await;
+                    sample_tunnel_quality_and_metrics(&init_state, true, true).await;
                 }
+                probe_latency_test_points(&init_state).await;
                 if let Ok(_p) = m_sem.try_acquire_owned() {
                     run_due_monitor_services(&init_state, &m_last).await;
                 }
+                if let Ok(_p) = r_sem.try_acquire_owned() {
+                    detect_node_regions(&init_state, &r_state).await;
+                }
+                crate::notify_events::evaluate_notify_events(&init_state).await;
             });
         }
 
@@ -485,6 +628,45 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         break;
                     }
                 }
+                _ = tick_1s.tick() => {
+                    let interval_sec = tunnel_quality_interval_sec(
+                        config_value(&state, "monitor_tunnel_quality_interval_sec").as_deref(),
+                    );
+                    let due = last_quality_probe
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(interval_sec));
+                    if due {
+                        if let Ok(permit) = quality_sem.clone().try_acquire_owned() {
+                            last_quality_probe = Some(Instant::now());
+                            let st = state.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                sample_tunnel_quality_and_metrics(&st, true, false).await;
+                            });
+                        }
+                    }
+                }
+                _ = tick_10s.tick() => {
+                    // Entry DNS failover checks on the 10s tick so a
+                    // configured check interval as low as 10s (and
+                    // next-round DNS drift reconciliation) is honored
+                    // instead of rounded up to 30s; per-tunnel interval
+                    // is respected inside. Single-flight: a slow round
+                    // (serial probes + CF calls) skips later ticks
+                    // instead of overlapping them.
+                    if let Ok(permit) = failover_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            crate::failover::evaluate_failovers(&st).await;
+                        });
+                    }
+                    // 10s cadence so the 90s node-offline threshold
+                    // is not rounded up to the minute tick.
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        crate::notify_events::evaluate_node_offline(&st).await;
+                    });
+                }
                 _ = tick_15s.tick() => {
                     if let Ok(permit) = monitor_sem.clone().try_acquire_owned() {
                         let st = state.clone();
@@ -494,21 +676,70 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                             run_due_monitor_services(&st, &last_map).await;
                         });
                     }
+                    // Expiry / IP-suspension-end transitions have no
+                    // event source; a 15s scan (single-flight, early
+                    // return when nothing transitioned) bounds their
+                    // revocation / reactivation latency well under
+                    // the old minute tick. Quota/IP bans additionally
+                    // reconcile on the telemetry frame itself.
+                    spawn_reconcile_subscription_access(&state, true);
                 }
                 _ = tick_30s.tick() => {
                     if let Ok(permit) = quality_sem.clone().try_acquire_owned() {
                         let st = state.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            sample_tunnel_quality_and_metrics(&st).await;
+                            sample_tunnel_quality_and_metrics(&st, false, true).await;
                         });
                     }
                 }
                 _ = tick_60s.tick() => {
+                    // Notification events (offline/inbound/latency/
+                    // kernel/expiry/quota/daily); spawned so serial
+                    // probing never delays the minute tick. The
+                    // evaluator self-guards against overlap.
+                    {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            crate::notify_events::evaluate_notify_events(&st).await;
+                        });
+                    }
+                    {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            crate::routes::kernel::probe_inbounds_periodic(&st).await;
+                        });
+                    }
+                    {
+                        // Latency test points (~60s cadence): feeds
+                        // node_latency_history for the monitor page,
+                        // status page and latency_bad notifications.
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            probe_latency_test_points(&st).await;
+                        });
+                    }
+                    {
+                        // Gist auto-backup due check (interval and
+                        // attempt time respected inside).
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            crate::gist_backup::evaluate_auto_backup(&st).await;
+                        });
+                    }
                     sample_uptime_and_resets(&state).await;
-                    // Expiry/quota/IP-suspension transitions revoke kernel
-                    // client credentials within a minute.
-                    reconcile_subscription_access(&state).await;
+                    // A monthly reset may reactivate quota-suspended
+                    // subscriptions; reconcile right after instead of
+                    // waiting for the next 15s tick.
+                    spawn_reconcile_subscription_access(&state, true);
+                    if let Ok(permit) = region_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        let rs = region_state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            detect_node_regions(&st, &rs).await;
+                        });
+                    }
                 }
                 _ = tick_1h.tick() => {
                     if let Ok(permit) = remote_sem.clone().try_acquire_owned() {
@@ -548,33 +779,151 @@ async fn sample_uptime_and_resets(state: &AppState) {
         );
     }
 
-    // Monthly flow reset check for users, user_tunnels & subscriptions
-    let today = Utc::now().date_naive();
-    let day = today.day() as i64;
-    let (ny, nm) = if today.month() == 12 {
-        (today.year() + 1, 1)
-    } else {
-        (today.year(), today.month() + 1)
-    };
-    let last_day_of_month = NaiveDate::from_ymd_opt(ny, nm, 1)
-        .and_then(|d| d.pred_opt())
-        .map(|d| d.day() as i64)
-        .unwrap_or(28);
-    let is_last_day = if day == last_day_of_month { 1 } else { 0 };
+    // Monthly flow reset for users, user_tunnels & subscriptions.
+    // The reset day is a calendar day in the panel timezone
+    // (`notify_timezone`, default UTC+8 — the same口径 as
+    // notifications), not UTC: previously the reset fired at
+    // 08:00 local for UTC+8 installs. Due-ness compares the last
+    // reset (or creation) against the current cycle start, so a
+    // panel that was down on the reset day still resets on the
+    // next tick instead of skipping the whole month, and a
+    // reset_day past month-end (e.g. 31 in February) clamps to
+    // the last day of the month.
     let now_ms = Utc::now().timestamp_millis();
-    let day_ago = now_ms - 86_400_000;
-    let _ = conn.execute(
-        "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE flow_reset_time > 0 AND (flow_reset_time = ?2 OR (?3 = 1 AND flow_reset_time > ?2)) AND flow_reset_at < ?4",
-        params![now_ms, day, is_last_day, day_ago],
-    );
-    let _ = conn.execute(
-        "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE flow_reset_time > 0 AND (flow_reset_time = ?2 OR (?3 = 1 AND flow_reset_time > ?2)) AND flow_reset_at < ?4",
-        params![now_ms, day, is_last_day, day_ago],
-    );
-    let _ = conn.execute(
-        "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_reset_time = ?1, traffic_since = ?1 WHERE reset_day > 0 AND (reset_day = ?2 OR (?3 = 1 AND reset_day > ?2)) AND traffic_reset_time < ?4",
-        params![now_ms, day, is_last_day, day_ago],
-    );
+    let tz_offset_secs =
+        parse_reset_tz_offset_secs(get_config_value(&conn, "notify_timezone").as_deref());
+    let reset_rows = |sql: &str| -> Vec<(i64, i64, i64)> {
+        conn.prepare(sql)
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    };
+    for (id, reset_day, baseline) in reset_rows(
+        "SELECT id, flow_reset_time, MAX(flow_reset_at, COALESCE(created_time, 0)) FROM \"user\" WHERE flow_reset_time > 0",
+    ) {
+        if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
+            let _ = conn.execute(
+                "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
+                params![now_ms, id],
+            );
+        }
+    }
+    for (id, reset_day, baseline) in reset_rows(
+        "SELECT id, flow_reset_time, flow_reset_at FROM user_tunnel WHERE flow_reset_time > 0",
+    ) {
+        if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
+            let _ = conn.execute(
+                "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
+                params![now_ms, id],
+            );
+        }
+    }
+    for (id, reset_day, baseline) in reset_rows(
+        "SELECT id, reset_day, MAX(traffic_reset_time, COALESCE(created_time, 0)) FROM subscription WHERE reset_day > 0",
+    ) {
+        if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
+            let _ = conn.execute(
+                "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_reset_time = ?1, traffic_since = ?1 WHERE id = ?2",
+                params![now_ms, id],
+            );
+        }
+    }
+}
+
+/// Fixed UTC offset (seconds) for monthly traffic resets, parsed
+/// from `notify_timezone` with the same accepted forms and the
+/// same UTC+8 default as `notify_events::parse_notify_tz` (kept
+/// local: that parser is private to the notify module). Anything
+/// unrecognized falls back to UTC+8 rather than guessing DST.
+fn parse_reset_tz_offset_secs(raw: Option<&str>) -> i64 {
+    const DEFAULT: i64 = 8 * 3600;
+    let Some(raw) = raw.map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+        return DEFAULT;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "local" | "server" | "system" => {
+            return chrono::Local::now().offset().local_minus_utc() as i64
+        }
+        "utc" | "gmt" | "z" => return 0,
+        "asia/shanghai" | "asia/chongqing" | "asia/hong_kong" | "asia/taipei"
+        | "asia/singapore" | "asia/kuala_lumpur" | "asia/manila" => return DEFAULT,
+        "asia/tokyo" | "asia/seoul" => return 9 * 3600,
+        _ => {}
+    }
+    let body = raw
+        .strip_prefix("UTC")
+        .or_else(|| raw.strip_prefix("utc"))
+        .or_else(|| raw.strip_prefix("GMT"))
+        .or_else(|| raw.strip_prefix("gmt"))
+        .unwrap_or(raw)
+        .trim();
+    let (sign, rest) = match body.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, body.strip_prefix('+').unwrap_or(body)),
+    };
+    let (hours, minutes) = match rest.split_once(':') {
+        Some((h, m)) => (h.parse::<i64>(), m.parse::<i64>()),
+        None if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) => {
+            (rest[..2].parse::<i64>(), rest[2..].parse::<i64>())
+        }
+        None => (rest.parse::<i64>(), Ok(0)),
+    };
+    if let (Ok(h), Ok(m)) = (hours, minutes) {
+        if (0..=14).contains(&h) && (0..60).contains(&m) && h * 60 + m <= 14 * 60 {
+            return sign * (h * 3600 + m * 60);
+        }
+    }
+    DEFAULT
+}
+
+/// Start (epoch ms) of the current monthly cycle for `reset_day`
+/// in the fixed-offset timezone: the most recent local date whose
+/// day is `min(reset_day, days_in_month)` at local midnight.
+/// `reset_day` is clamped to 1..=31; values <= 0 disable resets.
+fn monthly_cycle_start_ms(reset_day: i64, now_ms: i64, tz_offset_secs: i64) -> Option<i64> {
+    if reset_day <= 0 {
+        return None;
+    }
+    let target_day = reset_day.min(31) as u32;
+    let local_ms = now_ms.checked_add(tz_offset_secs.checked_mul(1000)?)?;
+    let today = chrono::DateTime::from_timestamp_millis(local_ms)?.date_naive();
+    let days_in_month = |y: i32, m: u32| -> u32 {
+        let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+        NaiveDate::from_ymd_opt(ny, nm, 1)
+            .and_then(|d| d.pred_opt())
+            .map(|d| d.day())
+            .unwrap_or(28)
+    };
+    let cur_eff = target_day.min(days_in_month(today.year(), today.month()));
+    let start_date = if today.day() >= cur_eff {
+        NaiveDate::from_ymd_opt(today.year(), today.month(), cur_eff)?
+    } else {
+        let (py, pm) = if today.month() == 1 {
+            (today.year() - 1, 12)
+        } else {
+            (today.year(), today.month() - 1)
+        };
+        let prev_eff = target_day.min(days_in_month(py, pm));
+        NaiveDate::from_ymd_opt(py, pm, prev_eff)?
+    };
+    let local_midnight_ms = start_date
+        .and_hms_opt(0, 0, 0)?
+        .and_utc()
+        .timestamp_millis();
+    local_midnight_ms.checked_sub(tz_offset_secs.checked_mul(1000)?)
+}
+
+/// A monthly reset is due when the baseline (last reset, or row
+/// creation for never-reset rows) predates the current cycle
+/// start. Rows created inside the current cycle wait for the
+/// next one; a reset stamped inside the cycle is not repeated.
+fn monthly_reset_due(reset_day: i64, baseline_ms: i64, now_ms: i64, tz_offset_secs: i64) -> bool {
+    monthly_cycle_start_ms(reset_day, now_ms, tz_offset_secs)
+        .is_some_and(|cycle_start| baseline_ms < cycle_start)
 }
 
 type DueMonitorService = (i64, String, String, i64, i64, i64, i64, i64);
@@ -643,7 +992,11 @@ async fn run_due_monitor_services(
     }
 }
 
-async fn sample_tunnel_quality_and_metrics(state: &AppState) {
+async fn sample_tunnel_quality_and_metrics(
+    state: &AppState,
+    probe_quality: bool,
+    record_metrics: bool,
+) {
     let (quality_enabled, tunnels) = {
         let Ok(conn) = state.db.get() else {
             return;
@@ -651,38 +1004,56 @@ async fn sample_tunnel_quality_and_metrics(state: &AppState) {
         let enabled = get_config_value(&conn, "monitor_tunnel_quality_enabled")
             .map(|v| v != "false")
             .unwrap_or(true);
-        let rows: Vec<(i64, String, i64, i64, i64, i64)> = conn
+        // Entry/exit follow chain order (entry 1, chain 2, exit 3).
+        let rows: Vec<(i64, String, i64, i64, i64, i64, i64)> = conn
             .prepare(
                 "SELECT t.id, COALESCE(t.probe_target_host, ''), COALESCE(t.probe_target_port, 0),
-                        COALESCE((SELECT ct.node_id FROM chain_tunnel ct WHERE ct.tunnel_id = t.id LIMIT 1), 0),
+                        COALESCE((SELECT ct.node_id FROM chain_tunnel ct WHERE ct.tunnel_id = t.id
+                                  ORDER BY CASE ct.chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 WHEN '3' THEN 3 ELSE 4 END,
+                                           COALESCE(ct.inx, 0), ct.id LIMIT 1), 0),
+                        COALESCE((SELECT ct.node_id FROM chain_tunnel ct WHERE ct.tunnel_id = t.id
+                                  ORDER BY CASE ct.chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 WHEN '3' THEN 3 ELSE 4 END DESC,
+                                           COALESCE(ct.inx, 0) DESC, ct.id DESC LIMIT 1), 0),
                         COALESCE((SELECT SUM(in_flow) FROM forward WHERE tunnel_id = t.id), 0),
                         COALESCE((SELECT SUM(out_flow) FROM forward WHERE tunnel_id = t.id), 0)
                  FROM tunnel t WHERE t.status = 1",
             )
             .ok()
             .and_then(|mut s| {
-                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
-                    .ok()
-                    .map(|it| it.flatten().collect())
+                s.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
         (enabled, rows)
     };
 
     let now = Utc::now().timestamp_millis();
-    for (tid, host, port, entry_nid, bin, bout) in tunnels {
+    for (tid, host, port, entry_nid, exit_nid, bin, bout) in tunnels {
         let mut avg_ms = 0.0;
-        if quality_enabled && entry_nid > 0 && state.ws.is_node_online(entry_nid).await {
+        if probe_quality && quality_enabled && exit_nid > 0 && state.ws.is_node_online(exit_nid).await {
             let probe_host = if host.trim().is_empty() {
                 "www.bing.com".to_string()
             } else {
                 host.trim().to_string()
             };
             let probe_port = if port > 0 && port <= 65535 { port as u16 } else { 443 };
+            // Exit -> target: probed directly from the exit node
+            // (does not traverse the tunnel; the UI labels it so).
             let (ok_flag, ms, loss, err_msg) = match state
                 .ws
                 .send_command(
-                    entry_nid,
+                    exit_nid,
                     "TcpPing",
                     json!({ "ip": probe_host, "port": probe_port, "count": 3, "timeout": 3000, "allowPrivate": true }),
                     Duration::from_secs(10),
@@ -701,21 +1072,547 @@ async fn sample_tunnel_quality_and_metrics(state: &AppState) {
                 Ok(r) => (false, 0.0, 100.0, r.message),
                 Err(e) => (false, 0.0, 100.0, e.to_string()),
             };
-            avg_ms = ms;
+            // Entry -> exit: measured hop aggregate (throttled,
+            // see probe_entry_exit).
+            let (entry_lat, entry_loss, entry_ok) =
+                probe_entry_exit(state, tid, entry_nid, exit_nid, now).await;
+            avg_ms = if ok_flag && entry_ok { entry_lat + ms } else { ms };
             if let Ok(conn) = state.db.get() {
                 let _ = conn.execute(
                     "INSERT INTO tunnel_quality (tunnel_id, entry_to_exit_latency, exit_to_bing_latency, entry_to_exit_loss, exit_to_bing_loss, probe_target_host, probe_target_port, success, error_message, timestamp)
-                     VALUES (?1, 0.0, ?2, 0.0, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![tid, ms, loss, probe_host, probe_port as i64, if ok_flag { 1 } else { 0 }, err_msg, now],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        tid,
+                        entry_lat,
+                        if ok_flag { ms } else { -1.0 },
+                        entry_loss,
+                        loss,
+                        probe_host,
+                        probe_port as i64,
+                        if ok_flag { 1 } else { 0 }, // success = exit probe; entry stored separately
+                        err_msg,
+                        now
+                    ],
                 );
             }
         }
-        if let Ok(conn) = state.db.get() {
-            let _ = conn.execute(
-                "INSERT INTO tunnel_metric (tunnel_id, node_id, timestamp, bytes_in, bytes_out, connections, errors, avg_latency_ms)
+        if record_metrics {
+            if let Ok(conn) = state.db.get() {
+                let _ = conn.execute(
+                    "INSERT INTO tunnel_metric (tunnel_id, node_id, timestamp, bytes_in, bytes_out, connections, errors, avg_latency_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6)",
-                params![tid, entry_nid, now, bin, bout, avg_ms],
-            );
+                    params![tid, entry_nid, now, bin, bout, avg_ms],
+                );
+            }
+        }
+    }
+}
+
+/// Latency test points: probe every online node that has configured
+/// points (~60s cadence from the minute tick). TcpPing count 3 /
+/// timeout 3000 inside probe_single_node_latency, written to
+/// node_latency_history for the monitor/status pages and the
+/// latency_bad notification. Only when the admin configured test
+/// points — the default Cloudflare/Google pool is never probed.
+/// Single-flight: a slow round skips the next tick.
+static LATENCY_PROBE_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+async fn probe_latency_test_points(state: &AppState) {
+    if LATENCY_PROBE_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let node_ids: Vec<i64> = match state.db.get() {
+        Ok(conn) => conn
+            .prepare("SELECT id FROM node ORDER BY inx ASC, id ASC")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get(0))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let mut probed_points = 0usize;
+    for node_id in node_ids {
+        if probed_points >= 200 {
+            break;
+        }
+        if !state.ws.is_node_online(node_id).await {
+            continue;
+        }
+        let Some(targets) = configured_latency_targets(state, node_id) else {
+            continue;
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        probed_points += targets.len();
+        probe_single_node_latency(state, node_id).await;
+    }
+    LATENCY_PROBE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Entry->exit hop aggregate for tunnel quality, measured by
+/// TcpPinging each chain hop from its from-node agent. Throttled
+/// per tunnel to one probe round per 30s (the quality tick can run
+/// every second); the cached aggregate is reused in between.
+/// Returns (latency_ms, loss_pct, ok); any failed/offline hop
+/// yields (-1, 100, false) rather than a partial sum.
+static ENTRY_PROBE_CACHE: std::sync::Mutex<Option<HashMap<i64, (i64, f64, f64, bool)>>> =
+    std::sync::Mutex::new(None);
+const ENTRY_PROBE_MIN_INTERVAL_MS: i64 = 30_000;
+
+async fn probe_entry_exit(
+    state: &AppState,
+    tunnel_id: i64,
+    entry_nid: i64,
+    exit_nid: i64,
+    now: i64,
+) -> (f64, f64, bool) {
+    if entry_nid > 0 && entry_nid == exit_nid {
+        // Single-node tunnel: entry and exit are the same node.
+        return (0.0, 0.0, true);
+    }
+    if entry_nid <= 0 || exit_nid <= 0 {
+        return (-1.0, 100.0, false);
+    }
+    {
+        let guard = ENTRY_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, lat, loss, ok)) = guard
+            .as_ref()
+            .and_then(|m| m.get(&tunnel_id))
+            .copied()
+        {
+            if now - ts < ENTRY_PROBE_MIN_INTERVAL_MS {
+                return (lat, loss, ok);
+            }
+        }
+    }
+    // Hop targets in forwarding order: (from_node, host, port).
+    let targets: Vec<(i64, String, u16)> = {
+        let Ok(conn) = state.db.get() else {
+            return (-1.0, 100.0, false);
+        };
+        let hops: Vec<(i64, String, i64)> = conn
+            .prepare(
+                "SELECT ct.node_id,
+                        COALESCE(ct.connect_ip, ''), COALESCE(n.server_ip, ''),
+                        COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, ''),
+                        COALESCE(ct.port, 0)
+                 FROM chain_tunnel ct JOIN node n ON n.id = ct.node_id
+                 WHERE ct.tunnel_id = ?1
+                 ORDER BY CASE ct.chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 WHEN '3' THEN 3 ELSE 4 END ASC,
+                          COALESCE(ct.inx, 0) ASC, ct.id ASC",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![tunnel_id], |r| {
+                    let explicit: String = r.get(1)?;
+                    let server_ip: String = r.get(2)?;
+                    let v4: String = r.get(3)?;
+                    let v6: String = r.get(4)?;
+                    let host = [explicit, v4, server_ip, v6]
+                        .into_iter()
+                        .map(|h| h.trim().to_string())
+                        .find(|h| !h.is_empty())
+                        .unwrap_or_default();
+                    Ok((r.get::<_, i64>(0)?, host, r.get::<_, i64>(5)?))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        hops.windows(2)
+            .filter(|pair| pair[0].0 != pair[1].0)
+            .map(|pair| {
+                let port = pair[1].2;
+                (
+                    pair[0].0,
+                    pair[1].1.clone(),
+                    if port > 0 && port <= 65535 {
+                        port as u16
+                    } else {
+                        443
+                    },
+                )
+            })
+            .collect()
+    };
+    let result = if targets.is_empty() {
+        (0.0, 0.0, true)
+    } else {
+        let mut latency = 0.0;
+        let mut survive = 1.0f64;
+        let mut complete = true;
+        for (from_nid, host, port) in &targets {
+            if host.trim().is_empty() || !state.ws.is_node_online(*from_nid).await {
+                complete = false;
+                break;
+            }
+            match state
+                .ws
+                .send_command(
+                    *from_nid,
+                    "TcpPing",
+                    json!({ "ip": host, "port": port, "count": 3, "timeout": 3000, "allowPrivate": true }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(r) if r.success => {
+                    let d = r.data.unwrap_or_else(|| json!({}));
+                    let ok = d.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !ok {
+                        complete = false;
+                        break;
+                    }
+                    latency += d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let loss = d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(100.0);
+                    survive *= 1.0 - loss.clamp(0.0, 100.0) / 100.0;
+                }
+                _ => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete {
+            (latency, (1.0 - survive) * 100.0, true)
+        } else {
+            (-1.0, 100.0, false)
+        }
+    };
+    {
+        let mut guard = ENTRY_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(tunnel_id, (now, result.0, result.1, result.2));
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Node region auto-detection (flag icons on the node list).
+//
+// Privacy: the only data sent out is the node's own public IP, to
+// ipapi.co over HTTPS, to map it to a country
+// code. No credentials, node names, or traffic data leave the panel.
+// Admins can disable this with config `region_detect_enabled=false`.
+// ---------------------------------------------------------------------------
+
+/// HTTP lookups per round; the rest wait for the next 60s tick.
+const REGION_DETECT_MAX_LOOKUPS: usize = 5;
+/// DNS resolutions per round, bounding round duration on domain nodes.
+const REGION_DETECT_MAX_RESOLVES: usize = 16;
+/// Failure backoff, and how often an already-detected domain node's
+/// DNS is re-checked for an IP change.
+const REGION_DETECT_RETRY_AFTER: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+struct RegionDetectState {
+    /// node_id -> last failed detection attempt.
+    failures: HashMap<i64, Instant>,
+    /// node_id -> last DNS re-check of an already-detected domain node.
+    domain_checked: HashMap<i64, Instant>,
+}
+
+fn region_detect_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("false" | "0" | "no" | "off")
+    )
+}
+
+/// Public, geolocatable address: not private/loopback/link-local/
+/// CGNAT/reserved (netsec list) and not a documentation range.
+fn is_public_ip(ip: IpAddr) -> bool {
+    if is_forbidden_ssrf_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !v4.is_documentation(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            !(s[0] == 0x2001 && s[1] == 0x0db8)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostCandidate {
+    Ip(IpAddr),
+    Domain(String),
+}
+
+fn host_candidate(raw: &str) -> Option<HostCandidate> {
+    let mut h = raw.trim();
+    if h.is_empty() {
+        return None;
+    }
+    if let Some(inner) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        h = inner;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return Some(HostCandidate::Ip(ip));
+    }
+    // Tolerate host:port stored in server_ip.
+    if let Some((host, port)) = h.rsplit_once(':') {
+        if !host.contains(':') && !host.is_empty() && port.parse::<u16>().is_ok() {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return Some(HostCandidate::Ip(ip));
+            }
+            return Some(HostCandidate::Domain(host.to_string()));
+        }
+    }
+    if h.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        Some(HostCandidate::Domain(h.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Detection sources in priority order: server_ip_v4, then server_ip.
+fn node_host_candidates(server_ip_v4: &str, server_ip: &str) -> Vec<HostCandidate> {
+    let mut out: Vec<HostCandidate> = Vec::new();
+    for raw in [server_ip_v4, server_ip] {
+        if let Some(c) = host_candidate(raw) {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// First public address among DNS answers. Unlike the SSRF guard this
+/// does not reject on a private sibling answer: the chosen IP is only
+/// sent to a geo lookup service, never connected to.
+fn pick_public_ip(addrs: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
+    addrs.into_iter().find(|ip| is_public_ip(*ip))
+}
+
+/// Normalize a region value to an uppercase alpha-2 country code;
+/// anything that is not exactly two ASCII letters yields "".
+fn country_code_of(region: &str) -> String {
+    let r = region.trim();
+    if r.len() == 2 && r.bytes().all(|b| b.is_ascii_alphabetic()) {
+        r.to_ascii_uppercase()
+    } else {
+        String::new()
+    }
+}
+
+fn parse_country_code(raw: &str) -> Option<String> {
+    let code = country_code_of(raw);
+    // "XX" is the providers' unknown-country placeholder, not a flag.
+    if code.is_empty() || code == "XX" {
+        None
+    } else {
+        Some(code)
+    }
+}
+
+fn region_lookup_needed(detected: &str, detected_from: &str, ip: IpAddr) -> bool {
+    detected.trim().is_empty() || detected_from.trim() != ip.to_string()
+}
+
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Option<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len() + chunk.len() > cap {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).ok()
+}
+
+async fn lookup_country_code(http: &reqwest::Client, ip: IpAddr) -> Option<String> {
+    // Primary: ipapi.co returns the bare two-letter code as plain text.
+    if let Ok(resp) = http
+        .get(format!("https://ipapi.co/{ip}/country/"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Some(body) = read_body_capped(resp, 4096).await {
+                if let Some(code) = parse_country_code(&body) {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fill `node.region_detected` for nodes that lack it or whose public
+/// IP changed since the last detection. Runs on the 60s tick (plus
+/// once shortly after startup), capped per round, never blocking the
+/// job loop: callers spawn it behind a semaphore.
+async fn detect_node_regions(state: &AppState, detect_state: &Mutex<RegionDetectState>) {
+    let (enabled, nodes) = {
+        let Ok(conn) = state.db.get() else {
+            return;
+        };
+        let enabled =
+            region_detect_enabled(get_config_value(&conn, "region_detect_enabled").as_deref());
+        let rows: Vec<(i64, String, String, String, String)> = conn
+            .prepare(
+                "SELECT id, COALESCE(server_ip_v4, ''), COALESCE(server_ip, ''),
+                        COALESCE(region_detected, ''), COALESCE(region_detected_from, '')
+                 FROM node ORDER BY inx ASC, id ASC",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        (enabled, rows)
+    };
+    if !enabled {
+        return;
+    }
+
+    let mut lookups = 0usize;
+    let mut resolves = 0usize;
+    'nodes: for (id, server_ip_v4, server_ip, detected, detected_from) in nodes {
+        if lookups >= REGION_DETECT_MAX_LOOKUPS {
+            break;
+        }
+        {
+            let ds = detect_state.lock().await;
+            if ds
+                .failures
+                .get(&id)
+                .is_some_and(|t| t.elapsed() < REGION_DETECT_RETRY_AFTER)
+            {
+                continue;
+            }
+        }
+        let candidates = node_host_candidates(&server_ip_v4, &server_ip);
+        let mut chosen: Option<IpAddr> = None;
+        let mut chosen_via_domain = false;
+        for cand in &candidates {
+            match cand {
+                HostCandidate::Ip(ip) => {
+                    if is_public_ip(*ip) {
+                        chosen = Some(*ip);
+                        break;
+                    }
+                    // Private/reserved literal: try the next source.
+                }
+                HostCandidate::Domain(host) => {
+                    // Already detected: re-resolving every minute just
+                    // to spot an IP change is wasteful; hourly is enough.
+                    if !detected.trim().is_empty() {
+                        let ds = detect_state.lock().await;
+                        if ds
+                            .domain_checked
+                            .get(&id)
+                            .is_some_and(|t| t.elapsed() < REGION_DETECT_RETRY_AFTER)
+                        {
+                            continue 'nodes;
+                        }
+                    }
+                    if resolves >= REGION_DETECT_MAX_RESOLVES {
+                        continue 'nodes;
+                    }
+                    resolves += 1;
+                    // Bound DNS like helpers::resolve_public_host_port:
+                    // lookup_host runs getaddrinfo on the blocking pool.
+                    let resolved = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        tokio::net::lookup_host((host.as_str(), 443u16)),
+                    )
+                    .await;
+                    match resolved {
+                        Ok(Ok(addrs)) => {
+                            if let Some(ip) = pick_public_ip(addrs.map(|a| a.ip())) {
+                                chosen = Some(ip);
+                                chosen_via_domain = true;
+                                break;
+                            }
+                            // Domain resolves only to private/reserved
+                            // addresses: try the next source.
+                        }
+                        _ => {
+                            // DNS failure/timeout: do not fall through
+                            // to a different source IP and flap the
+                            // recorded origin; back off instead.
+                            detect_state
+                                .lock()
+                                .await
+                                .failures
+                                .insert(id, Instant::now());
+                            continue 'nodes;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(ip) = chosen else {
+            // No public source IP (private-only node, empty fields):
+            // retry hourly rather than re-checking every minute.
+            if !candidates.is_empty() && detected.trim().is_empty() {
+                detect_state
+                    .lock()
+                    .await
+                    .failures
+                    .insert(id, Instant::now());
+            }
+            continue;
+        };
+        if !region_lookup_needed(&detected, &detected_from, ip) {
+            if chosen_via_domain {
+                detect_state
+                    .lock()
+                    .await
+                    .domain_checked
+                    .insert(id, Instant::now());
+            }
+            continue;
+        }
+        lookups += 1;
+        match lookup_country_code(&state.http, ip).await {
+            Some(code) => {
+                if let Ok(conn) = state.db.get() {
+                    let _ = conn.execute(
+                        "UPDATE node SET region_detected = ?1, region_detected_from = ?2
+                         WHERE id = ?3",
+                        params![code, ip.to_string(), id],
+                    );
+                }
+                let mut ds = detect_state.lock().await;
+                ds.failures.remove(&id);
+                if chosen_via_domain {
+                    ds.domain_checked.insert(id, Instant::now());
+                }
+            }
+            None => {
+                warn!(node_id = id, %ip, "region detection lookup failed");
+                detect_state
+                    .lock()
+                    .await
+                    .failures
+                    .insert(id, Instant::now());
+            }
         }
     }
 }
@@ -763,12 +1660,18 @@ fn prune_old_history(state: &AppState) {
     if let Ok(conn) = state.db.get() {
         let now = Utc::now().timestamp_millis();
         let now_sec = Utc::now().timestamp();
-        prune_table_chunked(&conn, "node_metric", "timestamp", now - 7 * 86_400_000);
+        // Monitor history follows the admin's monitor_retention_days
+        // (default 7, clamped 1..=365); billing/uptime/pull-log windows
+        // keep their own fixed horizons below.
+        let retention_ms = monitor_retention_days(
+            get_config_value(&conn, "monitor_retention_days").as_deref(),
+        ) * 86_400_000;
+        prune_table_chunked(&conn, "node_metric", "timestamp", now - retention_ms);
         prune_table_chunked(&conn, "subscription_pull_log", "created_time", now - 30 * 86_400_000);
-        prune_table_chunked(&conn, "monitor_result", "checked_at", now - 7 * 86_400_000);
-        prune_table_chunked(&conn, "tunnel_quality", "timestamp", now - 7 * 86_400_000);
-        prune_table_chunked(&conn, "tunnel_metric", "timestamp", now - 7 * 86_400_000);
-        prune_table_chunked(&conn, "node_latency_history", "checked_at", now - 7 * 86_400_000);
+        prune_table_chunked(&conn, "monitor_result", "checked_at", now - retention_ms);
+        prune_table_chunked(&conn, "tunnel_quality", "timestamp", now - retention_ms);
+        prune_table_chunked(&conn, "tunnel_metric", "timestamp", now - retention_ms);
+        prune_table_chunked(&conn, "node_latency_history", "checked_at", now - retention_ms);
         prune_table_chunked(&conn, "node_uptime", "bucket", now_sec - 35 * 86_400);
         prune_table_chunked(&conn, "node_traffic_sample", "bucket", now_sec - 180 * 86_400);
         prune_table_chunked(&conn, "subscription_traffic", "hour", now_sec - 180 * 86_400);
@@ -854,6 +1757,91 @@ mod tests {
     }
 
     #[test]
+    fn region_candidates_prefer_v4_and_dedupe() {
+        let ip = |s: &str| HostCandidate::Ip(s.parse().unwrap());
+        assert_eq!(
+            node_host_candidates("1.2.3.4", "example.com"),
+            vec![ip("1.2.3.4"), HostCandidate::Domain("example.com".into())]
+        );
+        assert_eq!(node_host_candidates("", "5.6.7.8"), vec![ip("5.6.7.8")]);
+        assert_eq!(node_host_candidates("1.2.3.4", "1.2.3.4"), vec![ip("1.2.3.4")]);
+        assert_eq!(node_host_candidates("  ", ""), vec![]);
+        // host:port and bracketed IPv6 forms are tolerated.
+        assert_eq!(node_host_candidates("", "1.2.3.4:8443"), vec![ip("1.2.3.4")]);
+        assert_eq!(
+            node_host_candidates("", "[2606:4700:4700::1111]"),
+            vec![ip("2606:4700:4700::1111")]
+        );
+        assert_eq!(node_host_candidates("", "not a host!"), vec![]);
+    }
+
+    #[test]
+    fn region_public_ip_skips_private_and_reserved() {
+        for public in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(is_public_ip(public.parse().unwrap()), "{public}");
+        }
+        for blocked in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "192.0.2.1",
+            "198.51.100.2",
+            "203.0.113.9",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "2001:db8::1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(!is_public_ip(blocked.parse().unwrap()), "{blocked}");
+        }
+        // DNS answers: first public wins, private siblings are skipped.
+        let addrs: Vec<IpAddr> = ["10.0.0.1", "192.168.1.1", "1.1.1.1", "8.8.8.8"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(pick_public_ip(addrs), Some("1.1.1.1".parse().unwrap()));
+        assert_eq!(pick_public_ip(["10.0.0.1".parse::<IpAddr>().unwrap()]), None);
+    }
+
+    #[test]
+    fn region_country_code_validation() {
+        assert_eq!(parse_country_code("HK"), Some("HK".into()));
+        assert_eq!(parse_country_code(" us\n"), Some("US".into()));
+        assert_eq!(parse_country_code("XX"), None);
+        assert_eq!(parse_country_code("USA"), None);
+        assert_eq!(parse_country_code("H1"), None);
+        assert_eq!(parse_country_code(""), None);
+        assert_eq!(parse_country_code("{\"error\":true}"), None);
+    }
+
+    #[test]
+    fn region_lookup_needed_rules() {
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        assert!(region_lookup_needed("", "", ip));
+        assert!(region_lookup_needed("", "1.2.3.4", ip));
+        assert!(!region_lookup_needed("HK", "1.2.3.4", ip));
+        assert!(region_lookup_needed("HK", "5.6.7.8", ip));
+        assert!(region_lookup_needed("HK", "", ip));
+    }
+
+    #[test]
+    fn region_detect_enabled_parsing() {
+        assert!(region_detect_enabled(None));
+        assert!(region_detect_enabled(Some("true")));
+        assert!(region_detect_enabled(Some("1")));
+        assert!(!region_detect_enabled(Some("false")));
+        assert!(!region_detect_enabled(Some(" FALSE ")));
+        assert!(!region_detect_enabled(Some("0")));
+        assert!(!region_detect_enabled(Some("off")));
+    }
+
+    #[test]
     fn reported_ip_must_parse_and_is_normalized() {
         assert_eq!(normalize_reported_ip(" 192.0.2.1 "), Some("192.0.2.1".into()));
         assert_eq!(
@@ -863,5 +1851,107 @@ mod tests {
         assert_eq!(normalize_reported_ip("not-an-ip"), None);
         assert_eq!(normalize_reported_ip(""), None);
         assert_eq!(normalize_reported_ip("192.0.2.1/32"), None);
+    }
+
+
+    #[test]
+    fn country_code_normalization() {
+        assert_eq!(country_code_of("de"), "DE");
+        assert_eq!(country_code_of(" DE "), "DE");
+        assert_eq!(country_code_of("Germany"), "");
+        assert_eq!(country_code_of(""), "");
+        assert_eq!(parse_country_code("xx"), None);
+        assert_eq!(parse_country_code("jp"), Some("JP".to_string()));
+    }
+
+    #[test]
+    fn monitor_config_parsing_clamps() {
+        assert_eq!(monitor_retention_days(None), 7);
+        assert_eq!(monitor_retention_days(Some("30")), 30);
+        assert_eq!(monitor_retention_days(Some("0")), 1);
+        assert_eq!(monitor_retention_days(Some("9999")), 365);
+        assert_eq!(monitor_retention_days(Some("junk")), 7);
+        assert_eq!(tunnel_quality_interval_sec(None), 1);
+        assert_eq!(tunnel_quality_interval_sec(Some("15")), 15);
+        assert_eq!(tunnel_quality_interval_sec(Some("0")), 1);
+        assert_eq!(tunnel_quality_interval_sec(Some("99999")), 3600);
+        assert_eq!(tunnel_quality_interval_sec(Some("junk")), 1);
+    }
+
+    #[test]
+    fn reconcile_throttle_decision() {
+        assert!(reconcile_due(0, 1_000, false));
+        assert!(!reconcile_due(1_000, 1_000 + RECONCILE_MIN_INTERVAL_MS - 1, false));
+        assert!(reconcile_due(1_000, 1_000 + RECONCILE_MIN_INTERVAL_MS, false));
+        assert!(reconcile_due(1_000, 1_001, true));
+        // Clock jumped backwards: never wedge shut.
+        assert!(reconcile_due(10_000, 5_000, false));
+    }
+
+    #[test]
+    fn monthly_reset_timezone_and_boundaries() {
+        // Epoch ms for a UTC instant.
+        let ms = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let plus8 = 8 * 3600;
+        // reset_day=1 at UTC+8: cycle starts 2026-12-31T16:00Z.
+        let now = ms("2026-12-31T16:30:00Z"); // 2027-01-01 00:30 +08
+        assert_eq!(
+            monthly_cycle_start_ms(1, now, plus8),
+            Some(ms("2026-12-31T16:00:00Z"))
+        );
+        // Just before local midnight the cycle is still December's.
+        let before = ms("2026-12-31T15:59:00Z");
+        assert_eq!(
+            monthly_cycle_start_ms(1, before, plus8),
+            Some(ms("2026-11-30T16:00:00Z"))
+        );
+        // UTC口径 (notify_timezone=UTC) starts at UTC midnight.
+        assert_eq!(
+            monthly_cycle_start_ms(1, now, 0),
+            Some(ms("2026-12-01T00:00:00Z"))
+        );
+        // reset_day=31 clamps to Feb 28 in a non-leap year, and the
+        // March cycle starts Mar 31 (not Mar 28).
+        let feb = ms("2027-02-28T12:00:00Z");
+        assert_eq!(
+            monthly_cycle_start_ms(31, feb, 0),
+            Some(ms("2027-02-28T00:00:00Z"))
+        );
+        let mar = ms("2027-03-30T12:00:00Z");
+        assert_eq!(
+            monthly_cycle_start_ms(31, mar, 0),
+            Some(ms("2027-02-28T00:00:00Z"))
+        );
+        // Leap year: reset_day=30 clamps to Feb 29.
+        let leap = ms("2028-02-29T12:00:00Z");
+        assert_eq!(
+            monthly_cycle_start_ms(30, leap, 0),
+            Some(ms("2028-02-29T00:00:00Z"))
+        );
+        // reset_day past 31 clamps; <= 0 disables.
+        assert_eq!(
+            monthly_cycle_start_ms(99, feb, 0),
+            monthly_cycle_start_ms(31, feb, 0)
+        );
+        assert_eq!(monthly_cycle_start_ms(0, feb, 0), None);
+        assert!(!monthly_reset_due(0, 0, feb, 0));
+        // Missed reset day (panel down on the 15th, back on the
+        // 20th): still due. Reset already stamped this cycle: not
+        // due again. Created inside the cycle: not due.
+        let on20th = ms("2027-03-20T00:00:00Z");
+        assert!(monthly_reset_due(15, ms("2027-02-15T00:00:00Z"), on20th, 0));
+        assert!(!monthly_reset_due(15, ms("2027-03-15T00:00:01Z"), on20th, 0));
+        assert!(!monthly_reset_due(15, ms("2027-03-18T00:00:00Z"), on20th, 0));
+        // Timezone parsing mirrors notify_timezone口径.
+        assert_eq!(parse_reset_tz_offset_secs(None), plus8);
+        assert_eq!(parse_reset_tz_offset_secs(Some("")), plus8);
+        assert_eq!(parse_reset_tz_offset_secs(Some("Asia/Shanghai")), plus8);
+        assert_eq!(parse_reset_tz_offset_secs(Some("UTC")), 0);
+        assert_eq!(parse_reset_tz_offset_secs(Some("UTC-5:30")), -(5 * 3600 + 1800));
+        assert_eq!(parse_reset_tz_offset_secs(Some("Mars/Olympus")), plus8);
     }
 }

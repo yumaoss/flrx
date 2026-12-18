@@ -1,6 +1,9 @@
 use crate::db::{get_config_value, set_config_value};
-use crate::kernel::share::derive_ss2022_user_psk;
-use crate::kernel::subscription::collect_subscription_nodes;
+use crate::kernel::share::{
+    derive_ss2022_user_psk, mieru_handshake_mode, mieru_multiplexing, settings_port_hopping,
+    snell_mode, ss_subscription_users_enabled,
+};
+use crate::kernel::subscription::{collect_subscription_nodes, TEMPLATE_CATEGORIES};
 use crate::kernel::{
     generate_ss2022_password, geo_data_specs, is_valid_ss2022_password, kernel_download_spec,
     ss2022_key_len, GEODATA_FILES_KEY, KERNEL_SHA256_OVERRIDES_KEY,
@@ -12,12 +15,17 @@ use flyx_common::crypto::{
     derive_reality_public_key, derive_wireguard_public_key, generate_reality_keypair,
     generate_reality_short_id, generate_wireguard_keypair, sha256_hex,
 };
+use flyx_common::netsec::{
+    is_always_forbidden_ip, is_forbidden_ssrf_ip, ALWAYS_FORBIDDEN_CIDRS,
+    PRIVATE_CIDRS as EGRESS_PRIVATE_CIDRS,
+};
 use flyx_common::protocol::{
     KernelApplyRequest, KernelFile, KernelPort, MuxConfig, MuxRoute, ProcessSpec,
+    STATS_PORT_RANGE_END, STATS_PORT_RANGE_START,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::time::Duration;
 use uuid::Uuid;
 
@@ -225,27 +233,53 @@ pub struct InboundRow {
     pub outbound_ip_strategy: String,
 }
 
+/// Normalize protocol/security/transport type casing at load time.
+/// Validation lowercases before checking, so a stored "TLS"/"VLESS"
+/// (backup import, manual DB edit, older frontend) passed validation
+/// but renderers matching exact lowercase silently emitted plaintext.
+pub(crate) fn normalize_type_fields(protocol: &str, transport: &mut Value, security: &mut Value) -> String {
+    for v in [transport, security] {
+        if let Some(t) = v.get_mut("type").and_then(|t| t.as_str().map(|x| x.to_string())) {
+            v["type"] = json!(t.trim().to_ascii_lowercase());
+        }
+        if let Some(cm) = v
+            .get_mut("certMode")
+            .and_then(|t| t.as_str().map(|x| x.to_string()))
+        {
+            v["certMode"] = json!(cm.trim().to_ascii_lowercase());
+        }
+    }
+    protocol.trim().to_ascii_lowercase()
+}
+
 pub fn load_kernel_inbounds(conn: &Connection, kernel_id: i64) -> Vec<InboundRow> {
     let mut stmt = match conn.prepare(
         "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, mux_port, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, rate_up_mbps, rate_down_mbps, outbound_id, split_rules, default_block, outbound_ip_strategy
-         FROM node_inbound WHERE kernel_id = ?1 AND source_id = 0 ORDER BY inx ASC, id ASC",
+         FROM node_inbound WHERE kernel_id = ?1 AND source_id = 0 AND COALESCE(external, 0) = 0 ORDER BY inx ASC, id ASC",
     ) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
     stmt.query_map(params![kernel_id], |r| {
+        let mut transport: Value =
+            serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_else(|_| json!({}));
+        let mut security: Value =
+            serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_else(|_| json!({}));
+        let protocol = normalize_type_fields(&r.get::<_, String>(4)?, &mut transport, &mut security);
         Ok(InboundRow {
             id: r.get(0)?,
             kernel_id: r.get(1)?,
             node_id: r.get(2)?,
             name: r.get(3)?,
-            protocol: r.get(4)?,
+            protocol,
             listen: r.get(5)?,
             port: r.get(6)?,
-            transport: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_else(|_| json!({})),
-            security: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_else(|_| json!({})),
+            transport,
+            security,
             settings: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_else(|_| json!({})),
-            extra: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_else(|_| json!({})),
+            extra: normalize_extra(
+                &serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_else(|_| json!({})),
+            ),
             mux_port: r.get(11)?,
             accept_proxy_protocol: r.get::<_, i32>(12)? != 0,
             relay_whitelist: r.get::<_, i32>(13)? != 0,
@@ -337,6 +371,22 @@ pub fn subscription_is_active(
         && ip_suspended_until <= now_ms
 }
 
+/// A subscription bound to a panel user is only active while that
+/// user exists, is enabled and is unexpired. Unbound subscriptions
+/// (user_id = 0, admin-issued share links) have no owner gate.
+pub fn subscription_owner_active(
+    user_id: i64,
+    owner_exists: bool,
+    owner_status: i32,
+    owner_exp_time: i64,
+    now_ms: i64,
+) -> bool {
+    user_id <= 0
+        || (owner_exists
+            && owner_status == 1
+            && (owner_exp_time <= 0 || owner_exp_time > now_ms))
+}
+
 /// Map inbound_id -> client credentials entitled to use it, computed from
 /// the same selector logic that renders subscription bodies, so what a
 /// subscription is shown is exactly what the kernel accepts.
@@ -355,7 +405,7 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
 
     // Admin (and global, when configured) may use every local inbound.
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT id FROM node_inbound WHERE source_id = 0 AND enabled = 1",
+        "SELECT id FROM node_inbound WHERE source_id = 0 AND COALESCE(external, 0) = 0 AND enabled = 1",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
             for ib_id in rows.flatten() {
@@ -368,11 +418,12 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
         }
     }
 
-    let subs: Vec<(i64, String, String, String, i32, String, String, String, i64, i32, i64, i64, i64, i64)> =
+    let subs: Vec<(i64, String, String, String, i32, String, String, String, i64, i32, i64, i64, i64, i64, i64, i32, i64, i32)> =
         conn.prepare(
-            "SELECT id, uuid, password, group_ids, source_all, inbound_ids, source_ids, options,
-                    expire_time, enabled, upload_bytes, download_bytes, traffic_limit, ip_suspended_until
-             FROM subscription ORDER BY id ASC",
+            "SELECT s.id, s.uuid, s.password, s.group_ids, s.source_all, s.inbound_ids, s.source_ids, s.options,
+                    s.expire_time, s.enabled, s.upload_bytes, s.download_bytes, s.traffic_limit, s.ip_suspended_until,
+                    s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
+             FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id ORDER BY s.id ASC",
         )
         .ok()
         .and_then(|mut stmt| {
@@ -380,7 +431,7 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
                 Ok((
                     r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
                     r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
-                    r.get(12)?, r.get(13)?,
+                    r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?,
                 ))
             })
             .ok()
@@ -389,33 +440,1908 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
         .unwrap_or_default();
 
     for (id, uuid, password, group_ids, source_all, inbound_ids, source_ids, options,
-         expire_time, enabled, upload, download, limit, ip_suspended_until) in subs
+         expire_time, enabled, upload, download, limit, ip_suspended_until,
+         user_id, owner_status, owner_exp, owner_exists) in subs
     {
         if uuid.trim().is_empty() || password.trim().is_empty() {
             continue;
         }
         if !subscription_is_active(
             enabled, expire_time, upload, download, limit, ip_suspended_until, now,
-        ) {
+        ) || !subscription_owner_active(user_id, owner_exists != 0, owner_status, owner_exp, now)
+        {
             continue;
         }
         let cred = ClientCred { subscription_id: id, uuid, password };
+        // collect emits one node per line (direct + each relay entry,
+        // and once per matching group), all sharing the inbound id:
+        // entitlement is per inbound, so push the credential once.
+        let mut seen_inbounds: HashSet<i64> = HashSet::new();
         for node in collect_subscription_nodes(
             conn, &group_ids, source_all != 0, &inbound_ids, &source_ids, &options,
         ) {
-            map.entry(node.id).or_default().push(cred.clone());
+            if seen_inbounds.insert(node.id) {
+                map.entry(node.id).or_default().push(cred.clone());
+            }
         }
     }
     map
 }
 
-fn clients_for<'a>(
-    map: &'a HashMap<i64, Vec<ClientCred>>,
-    ib: &InboundRow,
-) -> &'a [ClientCred] {
-    map.get(&ib.id).map(|v| v.as_slice()).unwrap_or(&[])
+/// Dedupe one inbound's client list for rendering.
+///
+/// Exact repeats of the same identity (admin/global/subscription)
+/// collapse to one entry. The same identity carrying a *different*
+/// credential keeps the first entry and warns: rendering both would
+/// duplicate the email/username the kernel keys stats and auth on.
+/// Different identities that share the protocol's auth key (same UUID
+/// on vless/vmess/tuic, same password on trojan/hysteria2/anytls/
+/// shadowsocks) are a real credential conflict: both stay rendered
+/// (never silently merged into one identity) and a warning names the
+/// labels so the conflict is diagnosable; the kernel attributes such
+/// traffic to whichever entry it matches first. Username-keyed
+/// protocols (socks/http/naive/mieru) authenticate by label, so a
+/// shared password there is not a conflict.
+fn dedupe_client_creds(ib: &InboundRow, creds: &[ClientCred]) -> Vec<ClientCred> {
+    let mut out: Vec<ClientCred> = Vec::with_capacity(creds.len());
+    for cred in creds {
+        if let Some(prev) = out
+            .iter()
+            .find(|c| c.subscription_id == cred.subscription_id)
+        {
+            if prev.uuid != cred.uuid || prev.password != cred.password {
+                tracing::warn!(
+                    inbound = ib.id,
+                    label = %cred.label(),
+                    "duplicate client identity with different credential; keeping first"
+                );
+            }
+            continue;
+        }
+        let auth_key = |c: &ClientCred| -> Option<String> {
+            let key = match ib.protocol.as_str() {
+                "vless" | "vmess" | "tuic" => c.uuid.as_str(),
+                "trojan" | "hysteria2" | "anytls" | "shadowsocks" => c.password.as_str(),
+                _ => return None,
+            };
+            (!key.is_empty()).then(|| key.to_string())
+        };
+        if let Some(key) = auth_key(cred) {
+            if let Some(prev) = out.iter().find(|c| auth_key(c).as_deref() == Some(key.as_str())) {
+                tracing::warn!(
+                    inbound = ib.id,
+                    protocol = %ib.protocol,
+                    first = %prev.label(),
+                    second = %cred.label(),
+                    "different client identities share the same protocol credential; \
+                     traffic attribution is ambiguous until one credential rotates"
+                );
+            }
+        }
+        out.push(cred.clone());
+    }
+    out
 }
 
+fn clients_for(
+    map: &HashMap<i64, Vec<ClientCred>>,
+    ib: &InboundRow,
+) -> Vec<ClientCred> {
+    map.get(&ib.id)
+        .map(|v| dedupe_client_creds(ib, v))
+        .unwrap_or_default()
+}
+
+/// Whether traffic through this inbound can be attributed to a single
+/// subscription and counted toward its traffic limit. Metering runs
+/// over the kernel stats API: xray policy statsUserUplink/Downlink
+/// (client email `sub-{id}`) and sing-box v2ray_api stats users
+/// (user name `sub-{id}`); the agent queries the loopback API and
+/// reports cumulative counters. Stats count every routed byte for
+/// the user, direct and chain egress alike. (The previous
+/// SO_MARK/nft scheme silently counted zero: SO_MARK needs
+/// CAP_NET_ADMIN, which the per-kernel uid deliberately lacks.)
+///
+/// Not metered (shared credential or no per-user identity):
+/// WireGuard (single peer), Snell/Mieru (no stats API), Shadowsocks
+/// with ssSubscriptionUsers off (shared password), sing-box legacy
+/// SS (no per-user users rendered), ShadowTLS (shared password).
+/// Admin (0) and global (-1) clients are never metered.
+/// Note: official sing-box builds lack `with_v2ray_api`; the agent
+/// strips the v2ray_api block for such binaries and reports the
+/// degradation instead of failing kernel startup, so sing-box
+/// metering needs a custom build.
+fn inbound_metered(kernel_type: &str, ib: &InboundRow) -> bool {
+    if ib.security.get("type").and_then(|v| v.as_str()) == Some("shadowtls") {
+        return false;
+    }
+    match ib.protocol.as_str() {
+        "wireguard" | "snell" | "mieru" => false,
+        "shadowsocks" => {
+            let method = ib
+                .settings
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            ss_subscription_users_enabled(&ib.settings, method)
+                && (kernel_type == "xray" || ss2022_key_len(method).is_some())
+        }
+        "vless" | "vmess" | "trojan" | "socks" | "http" => {
+            matches!(kernel_type, "xray" | "singbox")
+        }
+        "hysteria2" | "tuic" | "anytls" | "naive" => kernel_type == "singbox",
+        _ => false,
+    }
+}
+
+/// Subscription ids entitled to at least one metered inbound of this
+/// kernel, sorted and deduped. No id range limit: stats counters are
+/// keyed by the `sub-{id}` label, not a fixed-width mark.
+fn metered_user_ids(
+    kernel_type: &str,
+    inbounds: &[&InboundRow],
+    clients: &HashMap<i64, Vec<ClientCred>>,
+) -> Vec<i64> {
+    let mut ids: Vec<i64> = Vec::new();
+    for ib in inbounds {
+        if !inbound_metered(kernel_type, ib) {
+            continue;
+        }
+        for cred in clients_for(clients, ib) {
+            if cred.subscription_id > 0 && !ids.contains(&cred.subscription_id) {
+                ids.push(cred.subscription_id);
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids
+}
+
+/// Pick the loopback stats API port for one kernel on a node: first
+/// free port in the reserved range with the kernel's parity (xray
+/// even, sing-box odd) so the two kernels never collide, skipping
+/// every inbound/mux/forward port and port-hopping range on the
+/// node. Deterministic for a given node layout, so re-applies keep
+/// the same port (and apply hash) unless the layout changes.
+fn allocate_stats_port(conn: &Connection, node_id: i64, kernel_type: &str) -> Result<u16> {
+    let mut used: HashSet<i64> = HashSet::new();
+    let mut hop_ranges: Vec<(i64, i64)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT port, mux_port, settings FROM node_inbound WHERE node_id = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![node_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        }) {
+            for (port, mux_port, settings) in rows.flatten() {
+                used.insert(port);
+                if mux_port > 0 {
+                    used.insert(mux_port);
+                }
+                let settings: Value = serde_json::from_str(&settings).unwrap_or_else(|_| json!({}));
+                if let Ok(Some((from, to))) = settings_port_hopping(&settings) {
+                    hop_ranges.push((from as i64, to as i64));
+                }
+            }
+        }
+    }
+    for query in [
+        "SELECT port FROM forward_port WHERE node_id = ?1",
+        "SELECT port FROM node_port_mux WHERE node_id = ?1",
+    ] {
+        if let Ok(mut stmt) = conn.prepare(query) {
+            if let Ok(rows) = stmt.query_map(params![node_id], |r| r.get::<_, i64>(0)) {
+                for port in rows.flatten() {
+                    used.insert(port);
+                }
+            }
+        }
+    }
+    let parity = if kernel_type == "singbox" { 1 } else { 0 };
+    let mut port = STATS_PORT_RANGE_START + parity;
+    while port < STATS_PORT_RANGE_END {
+        let p = port as i64;
+        if !used.contains(&p) && !hop_ranges.iter().any(|(from, to)| p >= *from && p <= *to) {
+            return Ok(port);
+        }
+        port += 2;
+    }
+    Err(anyhow!(
+        "节点 {node_id} 的 stats API 端口段 {STATS_PORT_RANGE_START}-{STATS_PORT_RANGE_END} 已被入站/转发端口占满，无法计量，拒绝下发以免限额失效"
+    ))
+}
+
+// ---------- chained proxy: 入站分流 outbound ----------
+//
+// An inbound's default `outbound_id` and each split rule with
+// `action = "proxy"` name another inbound as the next hop. The source
+// kernel gets a real client outbound dialing that target inbound
+// (loopback when both live on the same node, the share address
+// otherwise) plus routing rules sending matched traffic into it.
+// Anything that cannot be expressed exactly — missing/disabled/self/
+// cyclic target, unsupported target protocol/transport/security,
+// unknown split category — is a render error, never a silent fallback
+// to direct.
+
+/// A potential chain target: any inbound in the DB (local or imported),
+/// with the addressing fields needed to dial it from another node.
+#[derive(Debug, Clone)]
+pub struct ChainTarget {
+    pub id: i64,
+    pub node_id: i64,
+    pub name: String,
+    pub protocol: String,
+    pub listen: String,
+    pub port: i64,
+    pub mux_port: i64,
+    pub transport: Value,
+    pub security: Value,
+    pub settings: Value,
+    pub extra: Value,
+    pub enabled: bool,
+    pub kernel_enabled: bool,
+    pub source_id: i64,
+    pub external: bool,
+    pub share_host: String,
+    pub share_port: i64,
+    pub server_ip: String,
+    pub server_ip_v4: String,
+    pub outbound_id: i64,
+    pub split_rules: Value,
+    pub default_block: bool,
+    pub accept_proxy_protocol: bool,
+}
+
+impl ChainTarget {
+    /// Panel-owned inbound rendered by our kernels. Imported/external
+    /// targets keep their upstream credential; the admin client must
+    /// never be presented to them.
+    pub fn is_local(&self) -> bool {
+        self.source_id == 0 && !self.external
+    }
+}
+
+pub struct ChainCtx {
+    targets: HashMap<i64, ChainTarget>,
+    admin: ClientCred,
+}
+
+impl ChainCtx {
+    pub fn load(conn: &Connection) -> Self {
+        Self {
+            targets: load_chain_targets(conn),
+            admin: admin_client_credential(conn),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_targets(targets: Vec<ChainTarget>, admin: ClientCred) -> Self {
+        Self {
+            targets: targets.into_iter().map(|t| (t.id, t)).collect(),
+            admin,
+        }
+    }
+}
+
+fn load_chain_targets(conn: &Connection) -> HashMap<i64, ChainTarget> {
+    let mut map = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT ib.id, ib.node_id, ib.name, ib.protocol, ib.listen, ib.port, ib.mux_port,
+                ib.transport, ib.security, ib.settings, ib.extra, ib.enabled,
+                COALESCE(k.enabled, 0), ib.source_id, ib.share_host, ib.share_port, COALESCE(ib.external, 0),
+                COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
+                ib.outbound_id, ib.split_rules, ib.default_block, ib.accept_proxy_protocol
+         FROM node_inbound ib
+         LEFT JOIN node n ON n.id = ib.node_id
+         LEFT JOIN node_kernel k ON k.id = ib.kernel_id",
+    ) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        let mut transport: Value =
+            serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_else(|_| json!({}));
+        let mut security: Value =
+            serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_else(|_| json!({}));
+        let protocol = normalize_type_fields(&r.get::<_, String>(3)?, &mut transport, &mut security);
+        Ok(ChainTarget {
+            id: r.get(0)?,
+            node_id: r.get(1)?,
+            name: r.get(2)?,
+            protocol,
+            listen: r.get(4)?,
+            port: r.get(5)?,
+            mux_port: r.get(6)?,
+            transport,
+            security,
+            settings: serde_json::from_str(&r.get::<_, String>(9)?)
+                .unwrap_or_else(|_| json!({})),
+            extra: serde_json::from_str(&r.get::<_, String>(10)?)
+                .unwrap_or_else(|_| json!({})),
+            enabled: r.get::<_, i32>(11)? != 0,
+            kernel_enabled: r.get::<_, i32>(12)? != 0,
+            source_id: r.get(13)?,
+            share_host: r.get(14)?,
+            share_port: r.get(15)?,
+            external: r.get::<_, i32>(16)? != 0,
+            server_ip: r.get(17)?,
+            server_ip_v4: r.get(18)?,
+            outbound_id: r.get(19)?,
+            split_rules: serde_json::from_str(&r.get::<_, String>(20)?)
+                .unwrap_or_else(|_| json!([])),
+            default_block: r.get::<_, i32>(21)? != 0,
+            accept_proxy_protocol: r.get::<_, i32>(22)? != 0,
+        })
+    }) else {
+        return map;
+    };
+    for t in rows.flatten() {
+        map.insert(t.id, t);
+    }
+    map
+}
+
+/// One parsed split rule. `action` is direct/block/proxy; proxy rules
+/// always carry a positive `outbound_id`.
+#[derive(Debug, Clone)]
+struct SplitRule {
+    categories: Vec<String>,
+    domains: Vec<String>,
+    ips: Vec<String>,
+    action: String,
+    outbound_id: i64,
+}
+
+fn split_str_list(ib_id: i64, rule: &Value, key: &str) -> Result<Vec<String>> {
+    match rule.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::new();
+            for v in arr {
+                let Some(s) = v.as_str() else {
+                    return Err(anyhow!(
+                        "入站 {ib_id} 分流规则字段 {key} 必须是字符串数组"
+                    ));
+                };
+                let s = s.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(anyhow!("入站 {ib_id} 分流规则字段 {key} 必须是数组")),
+    }
+}
+
+fn parse_split_rules(ib_id: i64, raw: &Value) -> Result<Vec<SplitRule>> {
+    let arr = match raw {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(a) => a,
+        _ => return Err(anyhow!("入站 {ib_id} split_rules 不是数组，无法渲染分流")),
+    };
+    let mut out = Vec::new();
+    for r in arr {
+        if !r.is_object() {
+            return Err(anyhow!("入站 {ib_id} 分流规则不是对象: {r}"));
+        }
+        let outbound_id = match r.get("outboundId") {
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+            Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+            _ => 0,
+        };
+        let action = match r.get("action").and_then(|v| v.as_str()) {
+            Some(a) => a.trim().to_ascii_lowercase(),
+            None if outbound_id > 0 => "proxy".to_string(),
+            None => "direct".to_string(),
+        };
+        if !matches!(action.as_str(), "direct" | "block" | "proxy") {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则 action 不合法: {action}（应为 direct/block/proxy）"
+            ));
+        }
+        if action == "proxy" && outbound_id <= 0 {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则 action=proxy 但未选择目标入站 (outboundId)"
+            ));
+        }
+        let rule = SplitRule {
+            categories: split_str_list(ib_id, r, "categories")?,
+            domains: split_str_list(ib_id, r, "domains")?,
+            ips: split_str_list(ib_id, r, "ips")?,
+            action,
+            outbound_id,
+        };
+        if rule.categories.is_empty() && rule.domains.is_empty() && rule.ips.is_empty() {
+            // An empty direct rule is a no-op the UI can leave behind;
+            // an empty block/proxy rule would silently not do what it
+            // says, so refuse it.
+            if rule.action == "direct" {
+                continue;
+            }
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则 action={} 但没有 categories/domains/ips 匹配条件",
+                rule.action
+            ));
+        }
+        out.push(rule);
+    }
+    Ok(out)
+}
+
+/// Frontend grouping for the split-category picker. Keys mirror
+/// TEMPLATE_CATEGORIES; `noncn` is excluded from the picker because it
+/// has no domain/geoip expansion (it means "everything else", which is
+/// the default outbound's job).
+fn split_category_group(key: &str) -> &'static str {
+    match key {
+        "private" | "ads" | "cn" | "noncn" => "基础",
+        "ai" | "github" | "google" | "microsoft" | "apple" | "telegram" => "服务",
+        "youtube" | "netflix" | "spotify" | "media" | "bilibili" => "媒体",
+        _ => "其他",
+    }
+}
+
+pub fn split_categories_json() -> Value {
+    json!(TEMPLATE_CATEGORIES
+        .iter()
+        .filter(|c| !c.domains.is_empty() || c.geoip.is_some())
+        .map(|c| json!({
+            "key": c.key,
+            "label": c.name,
+            "group": split_category_group(c.key),
+        }))
+        .collect::<Vec<_>>())
+}
+
+/// `private` split category expansion: RFC1918/ULA plus the
+/// always-forbidden ranges (loopback/link-local/CGNAT/metadata/...).
+/// The egress guard rules run before admin rules for the
+/// always-forbidden subset, so a `private -> direct` rule can never
+/// re-open metadata/loopback; RFC1918 egress additionally requires
+/// the agent-local allow_private_targets policy (nft egress guard).
+/// Xray parses ::ffff:a.b.c.d/N as an IPv4 CIDR and rejects prefix
+/// lengths >32, so mapped entries (whose IPv4 equivalents are already
+/// in the tables) must not reach xray routing rules.
+fn xray_cidrs(cidrs: &[&'static str]) -> Vec<&'static str> {
+    cidrs.iter().copied().filter(|c| !c.starts_with("::ffff:")).collect()
+}
+
+fn private_category_cidrs() -> Vec<&'static str> {
+    EGRESS_PRIVATE_CIDRS
+        .iter()
+        .chain(ALWAYS_FORBIDDEN_CIDRS.iter())
+        .copied()
+        .collect()
+}
+
+/// Expanded matchers for one rule. Domains keep xray-style prefixes
+/// (domain:/full:/keyword:/regexp:/geosite:); sing-box rendering
+/// converts the subset it can express. IPs are CIDRs or `geoip:xx`
+/// (xray only; sing-box expansion rejects non-private geoip).
+#[derive(Debug, Default)]
+struct Matchers {
+    domains: Vec<String>,
+    ips: Vec<String>,
+}
+
+fn expand_matchers(kernel_type: &str, ib_id: i64, rule: &SplitRule) -> Result<Matchers> {
+    let mut m = Matchers::default();
+    let push_geoip = |m: &mut Matchers, code: &str| -> Result<()> {
+        let code = code.trim().to_ascii_lowercase();
+        if code.is_empty() {
+            return Err(anyhow!("入站 {ib_id} 分流规则 geoip 代码为空"));
+        }
+        if code == "private" || code == "lan" {
+            for cidr in private_category_cidrs() {
+                if kernel_type == "xray" && cidr.starts_with("::ffff:") {
+                    continue;
+                }
+                m.ips.push(cidr.to_string());
+            }
+            return Ok(());
+        }
+        if kernel_type == "singbox" {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则 geoip:{code} 无法在 sing-box 中展开（无本地 geoip 库，且未启用远程 rule_set）；请改用域名匹配，或将该入站迁到 xray 内核"
+            ));
+        }
+        m.ips.push(format!("geoip:{code}"));
+        Ok(())
+    };
+    for key in &rule.categories {
+        let Some(cat) = TEMPLATE_CATEGORIES.iter().find(|c| c.key == key) else {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流规则引用了未知分类 categories={key}，请在分流设置中重新选择"
+            ));
+        };
+        if cat.domains.is_empty() && cat.geoip.is_none() {
+            return Err(anyhow!(
+                "入站 {ib_id} 分流分类 {}（{}）没有可展开的域名/geoip（其语义是其余流量），请改用默认出站表达",
+                cat.key, cat.name
+            ));
+        }
+        for d in cat.domains {
+            m.domains.push(format!("domain:{d}"));
+        }
+        if let Some(g) = cat.geoip {
+            push_geoip(&mut m, g)?;
+        }
+    }
+    for raw in &rule.domains {
+        let d = raw.trim();
+        if let Some(code) = d.strip_prefix("geoip:") {
+            push_geoip(&mut m, code)?;
+        } else if d.starts_with("geosite:") || d.starts_with("regexp:") {
+            if kernel_type == "singbox" {
+                return Err(anyhow!(
+                    "入站 {ib_id} 分流规则域名 {d} 无法在 sing-box 中表达（geosite/regexp 需 rule_set）；请改用域名后缀或分类"
+                ));
+            }
+            m.domains.push(d.to_string());
+        } else if d.starts_with("domain:") || d.starts_with("full:") || d.starts_with("keyword:") {
+            m.domains.push(d.to_string());
+        } else if d.contains(':') || d.contains(char::is_whitespace) || d.contains('/') {
+            return Err(anyhow!("入站 {ib_id} 分流规则域名不合法: {d}"));
+        } else {
+            m.domains.push(format!("domain:{}", d.strip_prefix("*.").unwrap_or(d)));
+        }
+    }
+    for raw in &rule.ips {
+        let ip = raw.trim();
+        if let Some(code) = ip.strip_prefix("geoip:") {
+            push_geoip(&mut m, code)?;
+        } else {
+            let cidr = normalize_cidr(ip).ok_or_else(|| {
+                anyhow!("入站 {ib_id} 分流规则 IP/CIDR 不合法: {ip}")
+            })?;
+            m.ips.push(cidr);
+        }
+    }
+    m.domains.sort();
+    m.domains.dedup();
+    m.ips.sort();
+    m.ips.dedup();
+    Ok(m)
+}
+
+/// Outbound references of a (potential intermediate) target, parsed
+/// with the same leniency `parse_split_rules` applies when that
+/// inbound itself renders (action case/whitespace-insensitive,
+/// missing action with an outboundId means proxy, outboundId may be
+/// a numeric string): anything the renderer would honor as a proxy
+/// hop must be visible to cycle detection, or a stored `"Proxy"` /
+/// `"outboundId": "2"` rule would evade it. Malformed matchers
+/// surface when that inbound's own kernel renders; here only the
+/// reference graph matters.
+fn chain_refs_of(t: &ChainTarget) -> Vec<i64> {
+    let mut refs = Vec::new();
+    if !t.default_block && t.outbound_id > 0 {
+        refs.push(t.outbound_id);
+    }
+    if let Some(rules) = t.split_rules.as_array() {
+        for r in rules {
+            let outbound_id = match r.get("outboundId") {
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+                Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+                _ => 0,
+            };
+            let is_proxy = match r.get("action").and_then(|v| v.as_str()) {
+                Some(a) => a.trim().eq_ignore_ascii_case("proxy"),
+                None => outbound_id > 0,
+            };
+            if is_proxy && outbound_id > 0 {
+                refs.push(outbound_id);
+            }
+        }
+    }
+    refs
+}
+
+/// Chain depth cap (hops from the source inbound, inclusive) and the
+/// total edge-examination budget for one cycle check. The budget is
+/// a backstop on top of visited-state memoization: a diamond-shaped
+/// split graph is linear with memoization, and anything still
+/// exceeding the budget is an explicit render error, never a hang.
+const MAX_CHAIN_DEPTH: usize = 16;
+const MAX_CHAIN_EDGE_VISITS: usize = 4096;
+
+fn check_chain_cycle(ctx: &ChainCtx, src_id: i64, target: &ChainTarget) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Visit {
+        Visiting,
+        Done,
+    }
+    fn dfs(
+        ctx: &ChainCtx,
+        src_id: i64,
+        cur: &ChainTarget,
+        path: &mut Vec<i64>,
+        state: &mut HashMap<i64, Visit>,
+        edge_visits: &mut usize,
+    ) -> Result<()> {
+        if path.len() > MAX_CHAIN_DEPTH {
+            return Err(anyhow!(
+                "入站 {src_id} 链式代理链路过深（>{} 跳，疑似成环）: {}",
+                MAX_CHAIN_DEPTH,
+                path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" -> ")
+            ));
+        }
+        for next_id in chain_refs_of(cur) {
+            *edge_visits += 1;
+            if *edge_visits > MAX_CHAIN_EDGE_VISITS {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理引用图过大（边访问超过 {MAX_CHAIN_EDGE_VISITS} 上限），拒绝渲染以防环路检测爆炸；请减少分流 proxy 引用"
+                ));
+            }
+            if next_id == src_id || path.contains(&next_id) {
+                let mut chain: Vec<String> =
+                    path.iter().map(|i| i.to_string()).collect();
+                chain.push(next_id.to_string());
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理成环: {}",
+                    chain.join(" -> ")
+                ));
+            }
+            let Some(next) = ctx.targets.get(&next_id) else {
+                return Err(anyhow!(
+                    "CHAIN_UNAVAILABLE: 入站 {src_id} 链式代理的中间入站 {} 引用的目标入站 {next_id} 不存在",
+                    cur.id
+                ));
+            };
+            if next.is_local() && (!next.enabled || !next.kernel_enabled) {
+                return Err(anyhow!(
+                    "CHAIN_UNAVAILABLE: 入站 {src_id} 链式代理的中间入站 {} 引用的目标入站 {next_id} 已禁用",
+                    cur.id
+                ));
+            }
+            // Memoize finished subgraphs: without this, a split graph
+            // where each hop references two next hops costs 2^depth
+            // path walks. A node already proven acyclic from another
+            // branch stays acyclic; only the depth heuristic is
+            // path-dependent, and it is checked on entry above.
+            if next.is_local() && state.get(&next_id) != Some(&Visit::Done) {
+                state.insert(next_id, Visit::Visiting);
+                path.push(next_id);
+                let r = dfs(ctx, src_id, next, path, state, edge_visits);
+                path.pop();
+                r?;
+                state.insert(next_id, Visit::Done);
+            }
+        }
+        Ok(())
+    }
+    if target.id == src_id {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理成环: {src_id} -> {}",
+            target.id
+        ));
+    }
+    let mut state = HashMap::from([(target.id, Visit::Visiting)]);
+    dfs(
+        ctx,
+        src_id,
+        target,
+        &mut vec![src_id, target.id],
+        &mut state,
+        &mut 0,
+    )
+}
+
+fn validate_chain_target<'a>(
+    ctx: &'a ChainCtx,
+    src_id: i64,
+    kernel_type: &str,
+    target_id: i64,
+) -> Result<&'a ChainTarget> {
+    if target_id == src_id {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标不能是自身（自引用）"
+        ));
+    }
+    let Some(t) = ctx.targets.get(&target_id) else {
+        return Err(anyhow!(
+            "CHAIN_UNAVAILABLE: 入站 {src_id} 链式代理目标入站 {target_id} 不存在（可能已被删除），请重新选择分流出站"
+        ));
+    };
+    if !t.enabled {
+        return Err(anyhow!(
+            "CHAIN_UNAVAILABLE: 入站 {src_id} 链式代理目标入站 {target_id}（{}）已禁用",
+            t.name
+        ));
+    }
+    if t.is_local() && !t.kernel_enabled {
+        return Err(anyhow!(
+            "CHAIN_UNAVAILABLE: 入站 {src_id} 链式代理目标入站 {target_id}（{}）所在内核已禁用",
+            t.name
+        ));
+    }
+    if t.accept_proxy_protocol {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id}（{}）启用了 PROXY protocol 接受，链式直连不会发送 PROXY 头，请改选目标或关闭该选项",
+            t.name
+        ));
+    }
+    let proto = t.protocol.trim().to_ascii_lowercase();
+    let supported: &[&str] = match kernel_type {
+        "xray" => &["vless", "vmess", "trojan", "shadowsocks", "socks", "http"],
+        "singbox" => &[
+            "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria2",
+            "tuic", "anytls", "naive",
+        ],
+        other => {
+            return Err(anyhow!(
+                "入站 {src_id} 内核 {other} 不支持链式代理分流"
+            ))
+        }
+    };
+    if !supported.contains(&proto.as_str()) {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} 协议 {proto} 不支持作为 {kernel_type} 出站（支持: {}）",
+            supported.join("/")
+        ));
+    }
+    let sec = t
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(sec.as_str(), "none" | "tls" | "reality" | "shadowtls" | "") {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} security={sec} 不支持"
+        ));
+    }
+    if sec == "shadowtls" && !(kernel_type == "singbox" && proto == "shadowsocks") {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} 为 ShadowTLS，仅 sing-box 源内核可链式连接"
+        ));
+    }
+    if matches!(proto.as_str(), "trojan" | "anytls" | "naive" | "hysteria2" | "tuic")
+        && !matches!(sec.as_str(), "tls" | "reality")
+    {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} 协议 {proto} 必须启用 TLS/Reality，当前 security={sec}"
+        ));
+    }
+    // Transport only applies to the stream protocols; hysteria2/tuic/
+    // anytls/naive carry their own.
+    if matches!(
+        proto.as_str(),
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http"
+    ) {
+        let net = t
+            .transport
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tcp")
+            .trim()
+            .to_ascii_lowercase();
+        let ok = match net.as_str() {
+            "tcp" | "ws" | "grpc" | "httpupgrade" | "" => true,
+            "xhttp" => kernel_type == "xray",
+            "http" => kernel_type == "singbox",
+            _ => false,
+        };
+        if !ok {
+            return Err(anyhow!(
+                "入站 {src_id} 链式代理目标入站 {target_id} transport={net} 无法由 {kernel_type} 出站表达"
+            ));
+        }
+    }
+    check_chain_cycle(ctx, src_id, t)?;
+    Ok(t)
+}
+
+/// Dial address for a chain target plus the name to use for
+/// SNI/Host. For imported/external targets `dial` is a pinned,
+/// SSRF-validated IP literal while `name` keeps the original
+/// hostname for TLS verification.
+struct ChainEndpoint {
+    dial: String,
+    port: i64,
+    name: String,
+}
+
+/// Where to dial the target: same node prefers loopback on the actual
+/// listen port (mux_port when behind the SNI mux, bypassing it);
+/// cross-node uses the share口径 share_host -> server_ip (-> v4) and
+/// share_port -> port. Imported targets use share_host/extra.server.
+///
+/// SSRF boundary: always-forbidden destinations (metadata/loopback/
+/// link-local/CGNAT/reserved) are rejected for every cross-node
+/// target. Imported/external targets additionally may not point at
+/// private/reserved addresses, and hostnames are resolved at render
+/// time, every answer validated, and the dial address pinned to a
+/// validated IP so DNS rebinding between render and dial cannot
+/// redirect the source kernel (presenting target credentials) into
+/// the node LAN. Panel-owned cross-node targets may use private
+/// node addresses (LAN nodes), still subject to the agent nft
+/// egress guard unless allow_private_targets is set there.
+/// Rejections carry the CHAIN_UNAVAILABLE marker: the outbound
+/// renders as block instead of keeping a stale previous outbound.
+fn target_endpoint(src_id: i64, src_node_id: i64, t: &ChainTarget) -> Result<ChainEndpoint> {
+    if t.is_local() && t.node_id == src_node_id {
+        let port = if t.mux_port > 0 { t.mux_port } else { t.port };
+        let host = if t.mux_port > 0 {
+            "127.0.0.1".to_string()
+        } else {
+            let listen = t.listen.trim();
+            match listen.parse::<std::net::IpAddr>() {
+                Ok(ip) if !ip.is_unspecified() => listen.to_string(),
+                _ if listen.is_empty() || listen == "::" || listen == "0.0.0.0" => {
+                    "127.0.0.1".to_string()
+                }
+                _ => listen.to_string(),
+            }
+        };
+        if !(1..=65535).contains(&port) {
+            return Err(anyhow!(
+                "入站 {src_id} 链式代理目标入站 {} 端口不合法: {port}",
+                t.id
+            ));
+        }
+        return Ok(ChainEndpoint { name: host.clone(), dial: host, port });
+    }
+    let extra_server = t
+        .extra
+        .get("server")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let host = [
+        t.share_host.trim().to_string(),
+        extra_server,
+        t.server_ip.trim().to_string(),
+        t.server_ip_v4.trim().to_string(),
+    ]
+    .into_iter()
+    .find(|h| !h.is_empty())
+    .ok_or_else(|| {
+        anyhow!(
+            "CHAIN_UNAVAILABLE: 入站 {src_id} 链式代理目标入站 {}（{}）没有可用地址（share_host/server_ip 均为空）",
+            t.id, t.name
+        )
+    })?;
+    let port = if t.share_port > 0 { t.share_port } else { t.port };
+    if !(1..=65535).contains(&port) {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {} 端口不合法: {port}",
+            t.id
+        ));
+    }
+    let imported = !t.is_local();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let reject = |why: &str| {
+        anyhow!(
+            "CHAIN_UNAVAILABLE: 入站 {src_id} 链式代理目标入站 {}（{}）地址 {host} {why}，已阻断该链式出站",
+            t.id, t.name
+        )
+    };
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        if is_always_forbidden_ip(ip) {
+            return Err(reject("为元数据/loopback/link-local/CGNAT 等永远禁止地址"));
+        }
+        if imported && is_forbidden_ssrf_ip(ip) {
+            return Err(reject("为私网/保留地址，导入/外部目标不允许指向节点内网"));
+        }
+        return Ok(ChainEndpoint { dial: host.clone(), name: host, port });
+    }
+    // Hostname: no userinfo/path/port smuggling.
+    if bare.is_empty()
+        || bare.contains(|c: char| c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | ':'))
+    {
+        return Err(reject("不是合法主机名"));
+    }
+    use std::net::ToSocketAddrs;
+    let resolved: Vec<std::net::IpAddr> = match (bare, port as u16).to_socket_addrs() {
+        Ok(iter) => {
+            let mut ips: Vec<std::net::IpAddr> = iter.map(|a| a.ip()).collect();
+            ips.sort();
+            ips.dedup();
+            ips
+        }
+        Err(_) => Vec::new(),
+    };
+    if resolved.iter().any(|ip| is_always_forbidden_ip(*ip)) {
+        return Err(reject("解析到元数据/loopback/link-local/CGNAT 等永远禁止地址"));
+    }
+    if imported {
+        if resolved.is_empty() {
+            return Err(reject("无法解析，导入/外部目标要求渲染时解析并钉扎地址"));
+        }
+        if resolved.iter().any(|ip| is_forbidden_ssrf_ip(*ip)) {
+            return Err(reject("解析到私网/保留地址，导入/外部目标不允许指向节点内网"));
+        }
+        // Pin to a validated answer (prefer IPv4 for reachability);
+        // the kernel dials the IP, TLS still verifies `name`.
+        let pinned = resolved
+            .iter()
+            .find(|ip| ip.is_ipv4())
+            .copied()
+            .unwrap_or(resolved[0]);
+        return Ok(ChainEndpoint { dial: pinned.to_string(), name: host, port });
+    }
+    // Panel-owned cross-node hostname: validated above when it
+    // resolves; keep the name for DDNS nodes. The agent nft egress
+    // guard still blocks always-forbidden (and private, unless
+    // allow_private_targets) destinations at dial time.
+    Ok(ChainEndpoint { dial: host.clone(), name: host, port })
+}
+
+struct TargetCred {
+    uuid: String,
+    password: String,
+    username: String,
+}
+
+/// Credential presented to the target. Local multi-user inbounds accept
+/// the panel admin client (rendered into every local inbound); imported
+/// inbounds keep their own single credential from settings.
+fn target_cred(ctx: &ChainCtx, t: &ChainTarget) -> TargetCred {
+    if !t.is_local() {
+        let username = ["username", "user"]
+            .iter()
+            .find_map(|k| t.settings.get(*k).and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("admin")
+            .to_string();
+        TargetCred {
+            uuid: t
+                .settings
+                .get("uuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            password: t
+                .settings
+                .get("password")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            username,
+        }
+    } else {
+        TargetCred {
+            uuid: ctx.admin.uuid.clone(),
+            password: ctx.admin.password.clone(),
+            username: ctx.admin.label(),
+        }
+    }
+}
+
+fn require_cred(src_id: i64, t: &ChainTarget, what: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {}（{}）缺少{what}凭据",
+            t.id, t.name
+        ));
+    }
+    Ok(())
+}
+
+/// Shadowsocks password to present: SS2022 multi-user form
+/// `serverPSK:userPSK(admin)` for local targets, the stored password
+/// verbatim for imported/legacy.
+fn target_ss_password(ctx: &ChainCtx, t: &ChainTarget) -> String {
+    let method = t.settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let server_pwd = t
+        .settings
+        .get("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if t.is_local() {
+        if let Some(key_len) = ss2022_key_len(method) {
+            return format!(
+                "{server_pwd}:{}",
+                derive_ss2022_user_psk(t.id, &ctx.admin.password, key_len)
+            );
+        }
+    }
+    server_pwd.to_string()
+}
+
+fn target_sni_or_host(src_id: i64, t: &ChainTarget, host: &str) -> Result<String> {
+    let sni = resolve_sni(&t.security).trim().to_string();
+    if !sni.is_empty() {
+        return Ok(sni);
+    }
+    if host.parse::<std::net::IpAddr>().is_err() {
+        return Ok(host.to_string());
+    }
+    let insecure = t
+        .security
+        .get("insecure")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if insecure {
+        return Ok(host.to_string());
+    }
+    Err(anyhow!(
+        "入站 {src_id} 链式代理目标入站 {}（{}）启用了 TLS/Reality 但未设置 SNI，且拨号地址 {host} 是 IP，无法校验证书；请为目标入站设置 SNI",
+        t.id, t.name
+    ))
+}
+
+fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value> {
+    let net = t
+        .transport
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp")
+        .trim()
+        .to_ascii_lowercase();
+    let net = if net.is_empty() { "tcp".to_string() } else { net };
+    let sec = t
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    let sec = if sec.is_empty() { "none".to_string() } else { sec };
+    let mut stream = json!({ "network": net, "security": sec });
+    let path = t
+        .transport
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    let thost = t.transport.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    match net.as_str() {
+        "ws" => {
+            let mut ws = json!({ "path": path });
+            if !thost.is_empty() {
+                ws["host"] = json!(thost);
+            }
+            stream["wsSettings"] = ws;
+        }
+        "grpc" => {
+            let sn = t
+                .transport
+                .get("serviceName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            stream["grpcSettings"] = json!({ "serviceName": sn });
+        }
+        "xhttp" => {
+            let mode = t
+                .transport
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto");
+            let mut xh = json!({ "path": path, "mode": mode });
+            if !thost.is_empty() {
+                xh["host"] = json!(thost);
+            }
+            stream["xhttpSettings"] = xh;
+        }
+        "httpupgrade" => {
+            let mut hu = json!({ "path": path });
+            if !thost.is_empty() {
+                hu["host"] = json!(thost);
+            }
+            stream["httpupgradeSettings"] = hu;
+        }
+        _ => {}
+    }
+    match sec.as_str() {
+        "tls" => {
+            let mut tls = json!({
+                "serverName": target_sni_or_host(src_id, t, host)?,
+                "fingerprint": "chrome",
+            });
+            if t.security
+                .get("insecure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                tls["allowInsecure"] = json!(true);
+            }
+            if let Some(alpn) = sec_str_array(&t.security, &["alpn"]) {
+                tls["alpn"] = json!(alpn);
+            }
+            stream["tlsSettings"] = tls;
+        }
+        "reality" => {
+            let public_key = sec_str(&t.security, &["realityPublicKey", "publicKey"]);
+            if public_key.is_empty() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）Reality 缺少 publicKey",
+                    t.id, t.name
+                ));
+            }
+            let short_id = sec_str_array(&t.security, &["realityShortIds", "shortIds"])
+                .and_then(|v| v.into_iter().next())
+                .unwrap_or_default();
+            stream["realitySettings"] = json!({
+                "serverName": target_sni_or_host(src_id, t, host)?,
+                "fingerprint": "chrome",
+                "publicKey": public_key,
+                "shortId": short_id,
+                "spiderX": "/",
+            });
+        }
+        _ => {}
+    }
+    Ok(stream)
+}
+
+fn xray_chain_outbound(
+    ctx: &ChainCtx,
+    src_id: i64,
+    src_node_id: i64,
+    t: &ChainTarget,
+) -> Result<Value> {
+    let ep = target_endpoint(src_id, src_node_id, t)?;
+    let (host, port) = (ep.dial.clone(), ep.port);
+    let cred = target_cred(ctx, t);
+    let proto = t.protocol.trim().to_ascii_lowercase();
+    let settings = match proto.as_str() {
+        "vless" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            let encryption = t
+                .settings
+                .get("encryption")
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("mlkem768x25519plus."))
+                .unwrap_or("none");
+            let flow = t.settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+            json!({ "vnext": [{
+                "address": host, "port": port,
+                "users": [{ "id": cred.uuid, "encryption": encryption, "flow": flow }],
+            }]})
+        }
+        "vmess" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            json!({ "vnext": [{
+                "address": host, "port": port,
+                "users": [{ "id": cred.uuid, "alterId": 0, "security": "auto" }],
+            }]})
+        }
+        "trojan" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            json!({ "servers": [{
+                "address": host, "port": port, "password": cred.password,
+            }]})
+        }
+        "shadowsocks" => {
+            let method = t
+                .settings
+                .get("method")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow!("入站 {src_id} 链式代理目标入站 {} Shadowsocks 缺少 method", t.id)
+                })?;
+            let password = target_ss_password(ctx, t);
+            require_cred(src_id, t, "密码", &password)?;
+            json!({ "servers": [{
+                "address": host, "port": port, "method": method, "password": password,
+            }]})
+        }
+        "socks" | "http" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            json!({ "servers": [{
+                "address": host, "port": port,
+                "users": [{ "user": cred.username, "pass": cred.password }],
+            }]})
+        }
+        other => return Err(anyhow!("链式目标协议 {other} 不被 xray 支持")),
+    };
+    Ok(json!({
+        "tag": format!("chain-{}", t.id),
+        "protocol": proto,
+        "settings": settings,
+        "streamSettings": xray_client_stream(src_id, t, &ep.name)?,
+    }))
+}
+
+fn singbox_client_tls(src_id: i64, t: &ChainTarget, host: &str) -> Result<Option<Value>> {
+    let sec = t
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    match sec.as_str() {
+        "tls" => {
+            let mut tls = json!({
+                "enabled": true,
+                "server_name": target_sni_or_host(src_id, t, host)?,
+            });
+            if t.security
+                .get("insecure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                tls["insecure"] = json!(true);
+            }
+            if let Some(alpn) = sec_str_array(&t.security, &["alpn"]) {
+                tls["alpn"] = json!(alpn);
+            } else if matches!(t.protocol.as_str(), "tuic" | "hysteria2") {
+                tls["alpn"] = json!(["h3"]);
+            }
+            Ok(Some(tls))
+        }
+        "reality" => {
+            let public_key = sec_str(&t.security, &["realityPublicKey", "publicKey"]);
+            if public_key.is_empty() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）Reality 缺少 publicKey",
+                    t.id, t.name
+                ));
+            }
+            let short_id = sec_str_array(&t.security, &["realityShortIds", "shortIds"])
+                .and_then(|v| v.into_iter().next())
+                .unwrap_or_default();
+            Ok(Some(json!({
+                "enabled": true,
+                "server_name": target_sni_or_host(src_id, t, host)?,
+                "utls": { "enabled": true, "fingerprint": "chrome" },
+                "reality": {
+                    "enabled": true,
+                    "public_key": public_key,
+                    "short_id": short_id,
+                },
+            })))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn singbox_client_transport(t: &ChainTarget) -> Option<Value> {
+    let net = t
+        .transport
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp")
+        .trim()
+        .to_ascii_lowercase();
+    let path = t
+        .transport
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    let thost = t.transport.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    match net.as_str() {
+        "ws" => {
+            let mut tr = json!({ "type": "ws", "path": path });
+            if !thost.is_empty() {
+                tr["headers"] = json!({ "Host": thost });
+            }
+            Some(tr)
+        }
+        "grpc" => {
+            let sn = t
+                .transport
+                .get("serviceName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Some(json!({ "type": "grpc", "service_name": sn }))
+        }
+        "httpupgrade" => {
+            let mut tr = json!({ "type": "httpupgrade", "path": path });
+            if !thost.is_empty() {
+                tr["host"] = json!(thost);
+            }
+            Some(tr)
+        }
+        "http" => {
+            let mut tr = json!({ "type": "http", "path": path });
+            if !thost.is_empty() {
+                tr["host"] = json!([thost]);
+            }
+            Some(tr)
+        }
+        _ => None,
+    }
+}
+
+fn singbox_chain_outbounds(
+    ctx: &ChainCtx,
+    src_id: i64,
+    src_node_id: i64,
+    t: &ChainTarget,
+) -> Result<Vec<Value>> {
+    let ep = target_endpoint(src_id, src_node_id, t)?;
+    let (host, port) = (ep.dial.clone(), ep.port);
+    let cred = target_cred(ctx, t);
+    let proto = t.protocol.trim().to_ascii_lowercase();
+    let tag = format!("chain-{}", t.id);
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), json!(proto));
+    obj.insert("tag".into(), json!(&tag));
+    obj.insert("server".into(), json!(&host));
+    obj.insert("server_port".into(), json!(port));
+    match proto.as_str() {
+        "vless" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            if let Some(enc) = t.settings.get("encryption").and_then(|v| v.as_str()) {
+                if enc.starts_with("mlkem768x25519plus.") {
+                    return Err(anyhow!(
+                        "入站 {src_id} 链式代理目标入站 {}（{}）启用了 VLESS Encryption，sing-box 出站不支持，请改用 xray 源内核或关闭目标 Encryption",
+                        t.id, t.name
+                    ));
+                }
+            }
+            obj.insert("uuid".into(), json!(cred.uuid));
+            let flow = t.settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+            let net = t
+                .transport
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp");
+            let sec = t
+                .security
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            if !flow.is_empty()
+                && (net.is_empty() || net == "tcp")
+                && (sec == "tls" || sec == "reality")
+            {
+                obj.insert("flow".into(), json!(flow));
+            }
+        }
+        "vmess" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            obj.insert("uuid".into(), json!(cred.uuid));
+            obj.insert("security".into(), json!("auto"));
+            obj.insert("alter_id".into(), json!(0));
+        }
+        "trojan" | "anytls" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("password".into(), json!(cred.password));
+        }
+        "hysteria2" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("password".into(), json!(cred.password));
+            if let Some(obfs_pwd) = t
+                .settings
+                .get("obfsPassword")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    "obfs".into(),
+                    json!({ "type": "salamander", "password": obfs_pwd }),
+                );
+            }
+        }
+        "tuic" => {
+            require_cred(src_id, t, "UUID", &cred.uuid)?;
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("uuid".into(), json!(cred.uuid));
+            obj.insert("password".into(), json!(cred.password));
+            obj.insert("congestion_control".into(), json!("bbr"));
+        }
+        "naive" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("username".into(), json!(cred.username));
+            obj.insert("password".into(), json!(cred.password));
+        }
+        "shadowsocks" => {
+            let method = t
+                .settings
+                .get("method")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow!("入站 {src_id} 链式代理目标入站 {} Shadowsocks 缺少 method", t.id)
+                })?;
+            let password = target_ss_password(ctx, t);
+            require_cred(src_id, t, "密码", &password)?;
+            obj.insert("method".into(), json!(method));
+            obj.insert("password".into(), json!(password));
+        }
+        "socks" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("version".into(), json!("5"));
+            obj.insert("username".into(), json!(cred.username));
+            obj.insert("password".into(), json!(cred.password));
+        }
+        "http" => {
+            require_cred(src_id, t, "密码", &cred.password)?;
+            obj.insert("username".into(), json!(cred.username));
+            obj.insert("password".into(), json!(cred.password));
+        }
+        other => return Err(anyhow!("链式目标协议 {other} 不被 sing-box 支持")),
+    }
+    if matches!(
+        proto.as_str(),
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http"
+    ) {
+        if let Some(tr) = singbox_client_transport(t) {
+            obj.insert("transport".into(), tr);
+        }
+    }
+    let sec = t
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    if sec == "shadowtls" {
+        // sing-box + Shadowsocks only (validate_chain_target): the SS
+        // outbound detours through a shadowtls client outbound.
+        let st_pwd = t
+            .security
+            .get("shadowTlsPassword")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        require_cred(src_id, t, "ShadowTLS 密码", st_pwd)?;
+        let st_tag = format!("chain-{}-st", t.id);
+        obj.insert("detour".into(), json!(&st_tag));
+        let shadow = json!({
+            "type": "shadowtls",
+            "tag": st_tag,
+            "server": host,
+            "server_port": port,
+            "version": 3,
+            "password": st_pwd,
+            "tls": {
+                "enabled": true,
+                "server_name": target_sni_or_host(src_id, t, &ep.name)?,
+            },
+        });
+        return Ok(vec![Value::Object(obj), shadow]);
+    }
+    if let Some(tls) = singbox_client_tls(src_id, t, &ep.name)? {
+        obj.insert("tls".into(), tls);
+    }
+    Ok(vec![Value::Object(obj)])
+}
+
+/// Validate every chain reference of the given inbounds and build the
+/// deduplicated client outbounds. Returns target_id -> outbound tag.
+/// `default_block` takes precedence over a default `outbound_id`
+/// (the UI keeps them exclusive); split proxy rules are always honored.
+fn collect_chain_outbounds(
+    kernel_type: &str,
+    inbounds: &[&InboundRow],
+    ctx: &ChainCtx,
+) -> Result<(HashMap<i64, String>, Vec<Value>)> {
+    let mut tags: HashMap<i64, String> = HashMap::new();
+    let mut outbounds: Vec<Value> = Vec::new();
+    for ib in inbounds {
+        let rules = parse_split_rules(ib.id, &ib.split_rules)?;
+        let mut ids: Vec<i64> = Vec::new();
+        if !ib.default_block && ib.outbound_id > 0 {
+            ids.push(ib.outbound_id);
+        }
+        for r in &rules {
+            if r.action == "proxy" {
+                ids.push(r.outbound_id);
+            }
+        }
+        for target_id in ids {
+            if tags.contains_key(&target_id) {
+                // The outbound is already built (or blocked) for an
+                // earlier inbound, but cycle detection is per source:
+                // this inbound may close a loop through the shared
+                // target that the first source did not. Re-check;
+                // CHAIN_UNAVAILABLE stays the already-rendered block.
+                if let Some(t) = ctx.targets.get(&target_id) {
+                    match check_chain_cycle(ctx, ib.id, t) {
+                        Ok(()) => {}
+                        Err(e) if e.to_string().starts_with("CHAIN_UNAVAILABLE:") => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                continue;
+            }
+            // A deleted/disabled/SSRF-rejected target renders as a
+            // block outbound (fail-closed) instead of failing the
+            // whole render, which would leave the previously applied
+            // config — with the stale chain outbound — running.
+            let built = (|| -> Result<Vec<Value>> {
+                let t = validate_chain_target(ctx, ib.id, kernel_type, target_id)?;
+                match kernel_type {
+                    "xray" => Ok(vec![xray_chain_outbound(ctx, ib.id, ib.node_id, t)?]),
+                    "singbox" => singbox_chain_outbounds(ctx, ib.id, ib.node_id, t),
+                    other => Err(anyhow!(
+                        "入站 {} 内核 {other} 不支持链式代理分流",
+                        ib.id
+                    )),
+                }
+            })();
+            match built {
+                Ok(built) => {
+                    tags.insert(target_id, format!("chain-{target_id}"));
+                    outbounds.extend(built);
+                }
+                Err(e) if e.to_string().starts_with("CHAIN_UNAVAILABLE:") => {
+                    tracing::warn!(
+                        inbound = ib.id,
+                        target = target_id,
+                        error = %e,
+                        "chain target unavailable; rendering block outbound"
+                    );
+                    if kernel_type == "singbox" {
+                        tags.insert(target_id, format!("chain-{target_id}"));
+                        outbounds.push(json!({
+                            "type": "block",
+                            "tag": format!("chain-{target_id}"),
+                        }));
+                    } else {
+                        tags.insert(target_id, "block".to_string());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok((tags, outbounds))
+}
+
+/// Snell/Mieru have no routing/outbound concept: any split or chain
+/// configuration on them is an explicit error instead of being
+/// silently ignored (traffic would go direct).
+fn reject_split_on_unsupported(kernel_type: &str, inbounds: &[&InboundRow]) -> Result<()> {
+    for ib in inbounds {
+        let rules = parse_split_rules(ib.id, &ib.split_rules)?;
+        if ib.outbound_id > 0 || ib.default_block || !rules.is_empty() {
+            return Err(anyhow!(
+                "入站 {} 内核 {kernel_type} 不支持入站分流/链式代理（outbound_id/default_block/split_rules 已配置），请清除分流设置或改用 xray/sing-box 入站",
+                ib.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+
+// ---------- advanced config (extra) deep merge ----------
+
+/// Normalize a stored `extra` value to a JSON object. The form sends
+/// the advanced config as a JSON *string*, and older rows stored it
+/// double-encoded (`"{\"sniffing\":...}"`); imported nodes store a
+/// plain object (`{"server": ...}`). Both shapes become the object.
+pub fn normalize_extra(value: &Value) -> Value {
+    match value {
+        Value::Object(_) => value.clone(),
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return json!({});
+            }
+            match serde_json::from_str::<Value>(text) {
+                Ok(v @ Value::Object(_)) => v,
+                // One more level of string encoding, just in case.
+                Ok(Value::String(inner)) => {
+                    serde_json::from_str::<Value>(inner.trim())
+                        .ok()
+                        .filter(|v| v.is_object())
+                        .unwrap_or_else(|| json!({}))
+                }
+                _ => json!({}),
+            }
+        }
+        _ => json!({}),
+    }
+}
+
+/// Keys inside `extra` that are panel-internal bookkeeping, not kernel
+/// config: imported-node address and the legacy hop range. They are
+/// consumed elsewhere and never merged into a kernel inbound.
+fn extra_internal_key(key: &str) -> bool {
+    matches!(key, "server" | "hopFrom" | "hopTo") || key.starts_with('_')
+}
+
+/// Paths (dot-joined) the advanced config may never override: inbound
+/// identity/addressing and every credential the panel renders. A
+/// conflict is an explicit error, never a silent win for either side.
+const EXTRA_PROTECTED_PATHS: &[&str] = &[
+    "tag", "listen", "port", "protocol", "type", "listen_port", "users", "detour",
+    "settings.clients", "settings.users", "settings.password", "settings.method",
+    "settings.decryption", "settings.secretKey", "settings.peers", "settings.accounts",
+    "settings.auth", "settings.fallbacks",
+    "streamSettings.network", "streamSettings.security",
+    "streamSettings.sockopt.acceptProxyProtocol",
+    "streamSettings.realitySettings.privateKey",
+    "streamSettings.tlsSettings.certificates",
+    "streamSettings.tlsSettings.serverName",
+    "streamSettings.tlsSettings.allowInsecure",
+    "sniffing.routeOnly",
+    "password", "method", "private_key", "peers", "transport.type",
+    "masquerade",
+    "tls.enabled", "tls.certificate", "tls.key", "tls.server_name",
+    "tls.certificate_path", "tls.key_path", "tls.acme", "tls.reality.private_key",
+    "tls.reality.handshake", "tls.insecure",
+];
+
+fn extra_path_protected(path: &str) -> bool {
+    EXTRA_PROTECTED_PATHS.iter().any(|p| {
+        path == *p || path.starts_with(&format!("{p}."))
+    })
+}
+
+/// Validate an advanced-config object at save time: shape, size, and
+/// no protected paths. Render re-checks the same way, so a legacy row
+/// that restates a managed field errors explicitly until it is edited
+/// (the field is shown in the form; deleting it fixes the inbound).
+pub fn validate_advanced_extra(extra: &Value) -> Result<(), String> {
+    let extra = normalize_extra(extra);
+    let Some(obj) = extra.as_object() else {
+        return Err("高级配置必须是 JSON 对象".into());
+    };
+    if extra.to_string().len() > 64 * 1024 {
+        return Err("高级配置过大（上限 64KB）".into());
+    }
+    fn walk(value: &Value, path: &str, depth: usize) -> Result<(), String> {
+        if depth > 8 {
+            return Err("高级配置嵌套过深".into());
+        }
+        if let Value::Object(map) = value {
+            for (k, v) in map {
+                let child = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                if path.is_empty() && extra_internal_key(k) {
+                    continue;
+                }
+                if extra_path_protected(&child) {
+                    return Err(format!(
+                        "高级配置不能覆盖关键字段 {child}（标签/监听/端口/协议/凭据由面板管理）"
+                    ));
+                }
+                walk(v, &child, depth + 1)?;
+            }
+        } else if let Value::Array(items) = value {
+            for item in items {
+                walk(item, path, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+    walk(&Value::Object(obj.clone()), "", 0)
+}
+
+fn deep_merge_extra(
+    ib_id: i64,
+    target: &mut Value,
+    extra: &Value,
+    path: &str,
+) -> Result<()> {
+    let (Some(target_obj), Some(extra_obj)) = (target.as_object_mut(), extra.as_object())
+    else {
+        return Ok(());
+    };
+    for (key, value) in extra_obj {
+        if path.is_empty() && extra_internal_key(key) {
+            continue;
+        }
+        let child = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        if extra_path_protected(&child) {
+            match target_obj.get(key) {
+                // Identical restatement of a managed value is harmless
+                // (old rows); anything else is a conflict to surface.
+                Some(existing) if existing == value => continue,
+                _ => {
+                    return Err(anyhow!(
+                        "入站 {ib_id} 高级配置不能覆盖关键字段 {child}（标签/监听/端口/协议/凭据由面板管理），请删除该字段"
+                    ))
+                }
+            }
+        }
+        match (target_obj.get_mut(key), value) {
+            (Some(existing), Value::Object(_)) if existing.is_object() => {
+                deep_merge_extra(ib_id, existing, value, &child)?;
+            }
+            _ => {
+                target_obj.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deep-merge the inbound's advanced config into its rendered kernel
+/// inbound object (xray / sing-box). Extra fields win over rendered
+/// defaults except protected identity/credential paths.
+fn merge_advanced_extra(ib: &InboundRow, target: &mut Value) -> Result<()> {
+    let extra = normalize_extra(&ib.extra);
+    if extra.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok(());
+    }
+    validate_advanced_extra(&extra).map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+    // Sniffing the panel turned on for domain split rules must stay
+    // on; turning it off via extra would silently break the rules.
+    if target.get("sniffing").is_some()
+        && extra
+            .get("sniffing")
+            .and_then(|v| v.get("enabled"))
+            .and_then(|v| v.as_bool())
+            == Some(false)
+    {
+        return Err(anyhow!(
+            "入站 {} 高级配置不能关闭 sniffing（分流规则依赖它提取域名）",
+            ib.id
+        ));
+    }
+    deep_merge_extra(ib.id, target, &extra, "")
+}
+
+/// Validate the formerly-cold settings fields against what the
+/// selected kernel/protocol can actually do. Unsupported or malformed
+/// values are explicit errors at save and at render, never stored
+/// and silently ignored.
+pub fn validate_inbound_settings(
+    kernel_type: &str,
+    protocol: &str,
+    settings: &Value,
+    extra: &Value,
+) -> Result<(), String> {
+    let proto = protocol.trim().to_ascii_lowercase();
+    let get_str = |key: &str| {
+        settings
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+
+    // backendPort has no UI and no kernel meaning; refuse it instead
+    // of persisting a number nothing reads. (The form no longer sends
+    // it, so editing an old inbound clears it.)
+    if let Some(v) = settings.get("backendPort") {
+        let nonzero = v.as_i64().is_some_and(|n| n != 0)
+            || v.as_str().is_some_and(|t| !t.trim().is_empty() && t.trim() != "0");
+        if nonzero {
+            return Err("backendPort 不受支持（无对应内核字段），请清空该字段".into());
+        }
+    }
+
+    // Hysteria2 port hopping: nft redirect on the agent + ports/mport
+    // in client configs. Only sing-box Hysteria2 has the client side.
+    let hopping = settings_port_hopping(settings)?;
+    if hopping.is_some() && proto != "hysteria2" {
+        return Err("端口跳跃仅支持 Hysteria2 入站".into());
+    }
+    if hopping.is_some() && kernel_type != "singbox" {
+        return Err("端口跳跃需要 sing-box 内核的 Hysteria2 入站".into());
+    }
+
+    // Hysteria2 masquerade: sing-box inbound field (URL string form).
+    let masquerade = get_str("masquerade");
+    if !masquerade.is_empty() {
+        if proto != "hysteria2" || kernel_type != "singbox" {
+            return Err("伪装网站仅支持 sing-box 内核的 Hysteria2 入站".into());
+        }
+        let lower = masquerade.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Err(
+                "伪装网站必须是 http:// 或 https:// 地址（file:// 本地文件伪装不受支持）"
+                    .into(),
+            );
+        }
+        if !get_str("obfsPassword").is_empty() {
+            return Err(
+                "Salamander 混淆与伪装网站不能同时启用（混淆后端口不再呈现 HTTP/3 网站）"
+                    .into(),
+            );
+        }
+    }
+
+    // Snell v6 shaping mode.
+    let snell_mode_raw = get_str("snellMode");
+    if !snell_mode_raw.is_empty() {
+        if proto != "snell" {
+            return Err("Snell 流量整形模式仅适用于 Snell 入站".into());
+        }
+        let version = settings
+            .get("snellVersion")
+            .and_then(|v| {
+                v.as_i64().or_else(|| {
+                    v.as_str()
+                        .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
+                })
+            })
+            .unwrap_or(5);
+        if version != 6 {
+            return Err("Snell 流量整形模式仅 v6 支持，请先把 Snell 版本改为 v6".into());
+        }
+        match snell_mode_raw.to_ascii_lowercase().as_str() {
+            "default" | "unshaped" => {}
+            "unsafe-raw" => {
+                return Err(
+                    "Snell unsafe-raw 模式无加密无认证，面板拒绝下发；请用 default 或 unshaped"
+                        .into(),
+                )
+            }
+            other => return Err(format!("Snell 流量整形模式无效: {other}")),
+        }
+    }
+    if proto == "snell" {
+        if let Some(v) = settings.get("snellVersion") {
+            let version = v.as_i64().or_else(|| {
+                v.as_str()
+                    .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
+            });
+            if let Some(version) = version {
+                if !matches!(version, 4 | 5 | 6) {
+                    return Err(format!("Snell 版本无效: {version}（支持 4/5/6）"));
+                }
+            }
+        }
+    }
+
+    // Mieru client knobs (multiplexing / handshake are client-side;
+    // they are rendered into share links and mihomo configs, and the
+    // MTU also into the mita server config).
+    if proto == "mieru" {
+        let mux = get_str("mieruMultiplexing");
+        if !mux.is_empty() && mieru_multiplexing(settings).is_none() {
+            return Err(format!("Mieru 多路复用级别无效: {mux}"));
+        }
+        let hs = get_str("mieruHandshakeMode");
+        if !hs.is_empty() && mieru_handshake_mode(settings).is_none() {
+            return Err(format!("Mieru 握手模式无效: {hs}"));
+        }
+        if let Some(mtu) = settings.get("mtu").and_then(|v| v.as_i64()) {
+            if mtu != 0 && !(1280..=1500).contains(&mtu) {
+                return Err("Mieru MTU 应在 1280-1500 之间".into());
+            }
+        }
+    } else if !get_str("mieruMultiplexing").is_empty()
+        || !get_str("mieruHandshakeMode").is_empty()
+    {
+        return Err("Mieru 多路复用/握手模式仅适用于 Mieru 入站".into());
+    }
+
+    // Shadowsocks per-subscription users.
+    if let Some(flag) = settings.get("ssSubscriptionUsers") {
+        let on = matches!(flag, Value::Bool(true))
+            || flag.as_i64().is_some_and(|n| n != 0);
+        if on && proto != "shadowsocks" {
+            return Err("订阅用户开关仅适用于 Shadowsocks 入站".into());
+        }
+        if on && proto == "shadowsocks" {
+            let method = get_str("method");
+            let is_2022 = crate::kernel::ss2022_key_len(&method).is_some();
+            if kernel_type == "singbox" && !is_2022 {
+                return Err(
+                    "sing-box 的传统 Shadowsocks 方法不支持订阅多用户（仅 2022 方法支持）；请改用 Xray 内核或关闭订阅用户开关"
+                        .into(),
+                );
+            }
+            if kernel_type != "xray" && kernel_type != "singbox" {
+                return Err("订阅多用户仅支持 Xray / sing-box 内核".into());
+            }
+        }
+    }
+
+    // Advanced config: only xray/sing-box inbounds have a JSON object
+    // to merge into. Snell/Mieru configs are generated line/field
+    // formats; refuse extra keys there instead of dropping them.
+    let extra_obj = normalize_extra(extra);
+    if let Some(obj) = extra_obj.as_object() {
+        let native_keys: Vec<&String> =
+            obj.keys().filter(|k| !extra_internal_key(k)).collect();
+        if !native_keys.is_empty() {
+            if matches!(kernel_type, "snell" | "mieru") {
+                return Err(format!(
+                    "高级配置 (JSON) 仅支持 Xray / sing-box 内核，{kernel_type} 入站的 {} 字段无处合并，请删除",
+                    native_keys[0]
+                ));
+            }
+            validate_advanced_extra(&extra_obj)?;
+        }
+    }
+    Ok(())
+}
 
 /// Reject dangerous or silently-downgrading kernel/protocol/transport/
 /// security combinations at render time instead of shipping a config that
@@ -442,6 +2368,14 @@ fn validate_inbound_combo(kernel_type: &str, ib: &InboundRow) -> Result<()> {
     if !known.contains(&proto.as_str()) {
         return Err(anyhow!(
             "入站 {} 协议 {proto} 不被内核 {kernel_type} 支持",
+            ib.id
+        ));
+    }
+    validate_inbound_settings(kernel_type, &proto, &ib.settings, &ib.extra)
+        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+    if proto == "hysteria2" && ib.mux_port > 0 {
+        return Err(anyhow!(
+            "入站 {} Hysteria2 是 QUIC/UDP 协议，不支持 SNI mux，请取消 mux 端口",
             ib.id
         ));
     }
@@ -553,7 +2487,11 @@ pub fn build_kernel_apply_request(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let (node_id, kernel_type, version, enabled) = krow;
-    let mirror = get_config_value(conn, "github_proxy_url").unwrap_or_default();
+    // Download URLs are always the official direct ones; there is no
+    // mirror/proxy rewriting. download_via_panel nodes instead get
+    // panel-cache tokens filled in at sync time (sync_node_kernel),
+    // which needs async panel-side downloads and so cannot happen in
+    // this synchronous render.
     let sha_overrides = get_config_value(conn, KERNEL_SHA256_OVERRIDES_KEY).unwrap_or_default();
     let geodata_config = get_config_value(conn, GEODATA_FILES_KEY).unwrap_or_default();
     // M20: an enabled kernel must have a pinned-hash download spec for
@@ -562,7 +2500,7 @@ pub fn build_kernel_apply_request(
     // A disabled kernel only needs the stop path, so it is exempt.
     let download = if enabled != 0 {
         Some(
-            kernel_download_spec(&kernel_type, &version, &mirror, &sha_overrides)
+            kernel_download_spec(&kernel_type, &version, &sha_overrides)
                 .map_err(|e| anyhow!(e))?,
         )
     } else {
@@ -584,18 +2522,34 @@ pub fn build_kernel_apply_request(
         let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
         let network = protocol_network(&ib.protocol);
         let allow = build_allow_list(conn, ib)?;
-        let hop_from = ib
+        let extra_obj = normalize_extra(&ib.extra);
+        let mut hop_from = ib
             .transport
             .get("hopFrom")
-            .or_else(|| ib.extra.get("hopFrom"))
+            .or_else(|| extra_obj.get("hopFrom"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u16;
-        let hop_to = ib
+        let mut hop_to = ib
             .transport
             .get("hopTo")
-            .or_else(|| ib.extra.get("hopTo"))
+            .or_else(|| extra_obj.get("hopTo"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u16;
+        // Hysteria2 port hopping: the agent nft-redirects the whole
+        // UDP range to the inbound port; clients learn the range via
+        // ports/mport in share links and subscriptions.
+        if let Some((from, to)) = settings_port_hopping(&ib.settings)
+            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+        {
+            if hop_from > 0 && (hop_from, hop_to) != (from, to) {
+                return Err(anyhow!(
+                    "入站 {} 端口跳跃与高级配置 hopFrom/hopTo 冲突（{}-{} vs {}-{}），请只保留一处",
+                    ib.id, from, to, hop_from, hop_to
+                ));
+            }
+            hop_from = from;
+            hop_to = to;
+        }
 
         ports.push(KernelPort {
             inbound_id: ib.id,
@@ -610,11 +2564,25 @@ pub fn build_kernel_apply_request(
     }
 
     let clients = clients_by_inbound(conn);
+    // Per-subscription metering over the kernel stats API. Only
+    // xray/singbox expose per-user counters; the stats port is
+    // allocated against every other port on the node.
+    let stats_users = if matches!(kernel_type.as_str(), "xray" | "singbox") {
+        metered_user_ids(&kernel_type, &active_inbounds, &clients)
+    } else {
+        Vec::new()
+    };
+    let stats_port = if stats_users.is_empty() {
+        0
+    } else {
+        allocate_stats_port(conn, node_id, &kernel_type)?
+    };
+    let chain = ChainCtx::load(conn);
     let (files, args, processes) = match kernel_type.as_str() {
-        "xray" => render_xray(&active_inbounds, &clients),
-        "singbox" => render_singbox(&active_inbounds, &clients),
-        "snell" => render_snell(&active_inbounds),
-        "mieru" => render_mieru(&active_inbounds, &clients),
+        "xray" => render_xray(&active_inbounds, &clients, &chain, stats_port)?,
+        "singbox" => render_singbox(&active_inbounds, &clients, &chain, stats_port)?,
+        "snell" => render_snell(&active_inbounds)?,
+        "mieru" => render_mieru(&active_inbounds, &clients)?,
         other => (
             vec![KernelFile {
                 name: "config.json".into(),
@@ -632,6 +2600,8 @@ pub fn build_kernel_apply_request(
         &args,
         &processes,
         &ports,
+        &stats_port,
+        &stats_users,
         enabled,
         &version,
         &download.as_ref().map(|d| &d.sha256),
@@ -649,7 +2619,8 @@ pub fn build_kernel_apply_request(
         enabled: enabled != 0
             && (!active_inbounds.is_empty() || matches!(kernel_type.as_str(), "xray" | "singbox")),
         ports,
-        user_marks: vec![],
+        stats_port,
+        stats_users,
         geo_data,
     };
     Ok((node_id, req))
@@ -684,18 +2655,47 @@ fn build_allow_list(conn: &Connection, ib: &InboundRow) -> Result<Option<Vec<Str
         Ok(())
     };
     if ib.relay_whitelist {
+        // Queried live from the DB on every render (no cache), with
+        // the same口径 as subscription relay entries: only enabled
+        // forwards count, so disabling/deleting a forward or relay,
+        // or a node IP change, is reflected on the next render
+        // instead of whitelisting a stale relay node forever.
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT n.server_ip FROM node_inbound_relay r
-             JOIN forward f ON f.id = r.forward_id
+            "SELECT COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
+                    COALESCE(n.server_ip_v6, '')
+             FROM node_inbound_relay r
+             JOIN forward f ON f.id = r.forward_id AND f.status = 1
              JOIN forward_port fp ON fp.forward_id = f.id
              JOIN node n ON n.id = fp.node_id
              WHERE r.inbound_id = ?1",
         ) {
-            if let Ok(rows) = stmt.query_map(params![ib.id], |r| r.get::<_, String>(0)) {
-                for ip in rows.flatten() {
-                    let t = ip.trim();
-                    if !t.is_empty() {
-                        push_validated(t, &mut cidrs)?;
+            if let Ok(rows) = stmt.query_map(params![ib.id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (server_ip, server_ip_v4, server_ip_v6) in rows.flatten() {
+                    // server_ip may hold a hostname while the literal
+                    // addresses live in server_ip_v4/v6: whitelist
+                    // every candidate that parses as an IP/CIDR. A
+                    // relay node with no parseable address at all is
+                    // an explicit error, not a silently loopback-only
+                    // whitelist that breaks the relay unnoticed.
+                    let mut found = false;
+                    for cand in [&server_ip, &server_ip_v4, &server_ip_v6] {
+                        let t = cand.trim().trim_start_matches('[').trim_end_matches(']');
+                        if normalize_cidr(t).is_some() {
+                            push_validated(t, &mut cidrs)?;
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return Err(anyhow!(
+                            "入站 {} 中转节点没有可用的 IP 地址（server_ip/server_ip_v4/server_ip_v6 均非 IP），无法生成中转白名单；请在服务器设置中填写 IP，或用额外放行补充中转机出口 IP",
+                            ib.id
+                        ));
                     }
                 }
             }
@@ -804,37 +2804,31 @@ fn xray_domain_strategy(strategy: &str) -> Option<&'static str> {
     }
 }
 
-fn format_xray_domain(raw: &str) -> String {
-    let d = raw.trim();
-    if d.starts_with("domain:")
-        || d.starts_with("full:")
-        || d.starts_with("regexp:")
-        || d.starts_with("geosite:")
-    {
-        d.to_string()
-    } else {
-        format!("domain:{d}")
+fn render_xray(
+    inbounds: &[&InboundRow],
+    clients: &HashMap<i64, Vec<ClientCred>>,
+    chain: &ChainCtx,
+    stats_port: u16,
+) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+    let (chain_tags, chain_outbounds) = collect_chain_outbounds("xray", inbounds, chain)?;
+    // Parse + expand split rules up front so category/matcher errors
+    // surface before any config is produced.
+    let mut per_ib_rules: Vec<Vec<(SplitRule, Matchers)>> = Vec::new();
+    for ib in inbounds {
+        let mut expanded = Vec::new();
+        for rule in parse_split_rules(ib.id, &ib.split_rules)? {
+            let matchers = expand_matchers("xray", ib.id, &rule)?;
+            expanded.push((rule, matchers));
+        }
+        per_ib_rules.push(expanded);
     }
-}
-
-fn str_list(val: Option<&Value>) -> Vec<String> {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>) -> (Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>) {
     let mut strategy_outbounds: Vec<String> = Vec::new();
     let mut routing_rules: Vec<Value> = Vec::new();
 
-    let xray_inbounds: Vec<Value> = inbounds
+    let mut xray_inbounds: Vec<Value> = inbounds
         .iter()
-        .map(|ib| {
+        .enumerate()
+        .map(|(idx, ib)| -> Result<Value> {
             let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
             let eff_listen = if ib.mux_port > 0 {
                 "127.0.0.1"
@@ -981,7 +2975,18 @@ fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>
                 "shadowsocks" => {
                     let method = ib.settings.get("method").and_then(|v| v.as_str()).unwrap_or("aes-256-gcm");
                     let server_pwd = ib.settings.get("password").and_then(|v| v.as_str()).unwrap_or("");
-                    if let Some(key_len) = ss2022_key_len(method) {
+                    // ssSubscriptionUsers switch: on renders one client
+                    // per entitled subscription (2022 derived PSK, or
+                    // the subscription password itself for legacy AEAD
+                    // methods, which Xray also supports multi-user);
+                    // off renders only the shared inbound password.
+                    if !ss_subscription_users_enabled(&ib.settings, method) {
+                        json!({
+                            "method": method,
+                            "password": server_pwd,
+                            "network": "tcp,udp",
+                        })
+                    } else if let Some(key_len) = ss2022_key_len(method) {
                         json!({
                             "method": method,
                             "password": server_pwd,
@@ -992,12 +2997,15 @@ fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>
                             })).collect::<Vec<_>>(),
                         })
                     } else {
-                        // Legacy methods have no multi-user form; the shared
-                        // password is rotated on subscription deactivation.
                         json!({
                             "method": method,
                             "password": server_pwd,
                             "network": "tcp,udp",
+                            "clients": creds.iter().map(|c| json!({
+                                "password": c.password,
+                                "email": c.label(),
+                                "method": method,
+                            })).collect::<Vec<_>>(),
                         })
                     }
                 }
@@ -1034,57 +3042,88 @@ fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>
                 "direct".to_string()
             };
 
-            if let Some(rules) = ib.split_rules.as_array() {
-                for r in rules {
-                    let domains: Vec<String> = str_list(r.get("domains"))
-                        .into_iter()
-                        .map(|d| format_xray_domain(&d))
-                        .collect();
-                    let ips: Vec<String> = str_list(r.get("ips"))
-                        .into_iter()
-                        .filter_map(|ip| normalize_cidr(&ip))
-                        .collect();
-                    if domains.is_empty() && ips.is_empty() {
-                        continue;
-                    }
-                    let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("direct");
-                    let out_tag = if action == "block" {
-                        "block"
-                    } else {
-                        direct_tag.as_str()
-                    };
-                    let mut rule = json!({
-                        "type": "field",
-                        "inboundTag": [&in_tag],
-                        "outboundTag": out_tag,
-                    });
-                    if !domains.is_empty() {
-                        rule["domain"] = json!(domains);
-                    }
-                    if !ips.is_empty() {
-                        rule["ip"] = json!(ips);
-                    }
-                    routing_rules.push(rule);
+            let mut needs_sniffing = false;
+            for (rule, matchers) in &per_ib_rules[idx] {
+                if !matchers.domains.is_empty() {
+                    needs_sniffing = true;
                 }
+                let out_tag: &str = match rule.action.as_str() {
+                    "block" => "block",
+                    "proxy" => chain_tags
+                        .get(&rule.outbound_id)
+                        .map(|t| t.as_str())
+                        .unwrap_or("direct"),
+                    _ => direct_tag.as_str(),
+                };
+                let mut routing_rule = json!({
+                    "type": "field",
+                    "inboundTag": [&in_tag],
+                    "outboundTag": out_tag,
+                });
+                if !matchers.domains.is_empty() {
+                    routing_rule["domain"] = json!(matchers.domains);
+                }
+                if !matchers.ips.is_empty() {
+                    routing_rule["ip"] = json!(matchers.ips);
+                }
+                routing_rules.push(routing_rule);
             }
+            // Egress SSRF guard (private tier): after explicit admin
+            // split rules (their intent), before the default outbound.
+            // RFC1918/ULA is blocked unless an admin rule above matched
+            // AND the agent-local allow_private_targets policy permits
+            // (agent nft egress guard is the final arbiter). The
+            // always-forbidden tier is a global rule ahead of every
+            // admin rule (cfg assembly) and cannot be re-opened.
+            routing_rules.push(json!({
+                "type": "field",
+                "inboundTag": [&in_tag],
+                "ip": xray_cidrs(EGRESS_PRIVATE_CIDRS),
+                "outboundTag": "block",
+            }));
+            // Unmatched traffic: default_block wins over a default
+            // chain outbound (UI keeps them exclusive); otherwise the
+            // chain target, else the (possibly strategy) direct.
             if ib.default_block {
                 routing_rules.push(json!({
                     "type": "field",
                     "inboundTag": [&in_tag],
                     "outboundTag": "block",
                 }));
-            } else if direct_tag != "direct" {
-                routing_rules.push(json!({
-                    "type": "field",
-                    "inboundTag": [&in_tag],
-                    "outboundTag": direct_tag,
-                }));
+            } else if ib.outbound_id > 0 {
+                if let Some(tag) = chain_tags.get(&ib.outbound_id) {
+                    routing_rules.push(json!({
+                        "type": "field",
+                        "inboundTag": [&in_tag],
+                        "outboundTag": tag,
+                    }));
+                }
+            } else {
+                if direct_tag != "direct" {
+                    routing_rules.push(json!({
+                        "type": "field",
+                        "inboundTag": [&in_tag],
+                        "outboundTag": direct_tag,
+                    }));
+                }
             }
 
             // WireGuard is its own UDP transport in Xray; a
             // streamSettings network of "udp" is rejected at startup
             // ("unknown transport protocol: udp") and kills the kernel.
-            if ib.protocol == "wireguard" {
+            // Domain split rules only match IP-destined traffic when
+            // sniffing extracts the domain; routeOnly keeps the
+            // original destination for dialing.
+            let sniffing = if needs_sniffing {
+                Some(json!({
+                    "enabled": true,
+                    "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": true,
+                }))
+            } else {
+                None
+            };
+            let mut obj = if ib.protocol == "wireguard" {
                 json!({
                     "tag": in_tag,
                     "listen": eff_listen,
@@ -1101,14 +3140,23 @@ fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>
                     "settings": settings,
                     "streamSettings": stream,
                 })
+            };
+            if let Some(sn) = sniffing {
+                obj["sniffing"] = sn;
             }
+            // Advanced config (extra) deep-merge: sniffing/sockopt and
+            // friends land here; identity/credential paths conflict
+            // loudly instead of being silently overridden.
+            merge_advanced_extra(ib, &mut obj)?;
+            Ok(obj)
         })
-        .collect();
+        .collect::<Result<Vec<Value>>>()?;
 
     let mut outbounds = vec![
         json!({ "tag": "direct", "protocol": "freedom" }),
         json!({ "tag": "block", "protocol": "blackhole" }),
     ];
+    outbounds.extend(chain_outbounds);
     for strat in strategy_outbounds {
         if let Some(ds) = xray_domain_strategy(&strat) {
             outbounds.push(json!({
@@ -1123,34 +3171,90 @@ fn render_xray(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>
         }
     }
 
+    // Per-user stats API (traffic metering): dokodemo-door inbound on
+    // loopback only, routed to the api outbound tag. The api routing
+    // rule must precede the always-forbidden egress guard below —
+    // the api destination is 127.0.0.1, which the guard would block.
+    // Only StatsService is exposed (no HandlerService: the agent
+    // must not be able to add users/inbounds through this port, and
+    // neither must any other local process that reaches it).
+    let mut all_rules: Vec<Value> = Vec::new();
+    if stats_port > 0 {
+        xray_inbounds.push(json!({
+            "tag": "api",
+            "listen": "127.0.0.1",
+            "port": stats_port,
+            "protocol": "dokodemo-door",
+            "settings": { "address": "127.0.0.1" },
+        }));
+        all_rules.push(json!({
+            "type": "field",
+            "inboundTag": ["api"],
+            "outboundTag": "api",
+        }));
+    }
     let mut cfg = json!({
         "log": { "loglevel": "warning" },
         "inbounds": xray_inbounds,
         "outbounds": outbounds,
     });
-    if !routing_rules.is_empty() {
-        cfg["routing"] = json!({
-            "domainStrategy": "AsIs",
-            "rules": routing_rules,
+    if stats_port > 0 {
+        cfg["api"] = json!({ "tag": "api", "services": ["StatsService"] });
+        cfg["stats"] = json!({});
+        cfg["policy"] = json!({
+            "levels": { "0": { "statsUserUplink": true, "statsUserDownlink": true } }
         });
     }
+    // Egress SSRF guard (always-forbidden tier) ahead of every admin
+    // rule: metadata/loopback/link-local/CGNAT/reserved destinations
+    // are blocked no matter what split rules say. IPOnDemand resolves
+    // domain destinations before IP rules are evaluated, so a domain
+    // rebinding to a forbidden address matches the guard; the IP
+    // guard also matches the original destination IP when sniffing
+    // (routeOnly) supplies a spoofed SNI/Host domain.
+    all_rules.push(json!({
+        "type": "field",
+        "ip": xray_cidrs(ALWAYS_FORBIDDEN_CIDRS),
+        "outboundTag": "block",
+    }));
+    all_rules.extend(routing_rules);
+    cfg["routing"] = json!({
+        "domainStrategy": "IPOnDemand",
+        "rules": all_rules,
+    });
 
-    (
+    Ok((
         vec![KernelFile {
             name: "config.json".into(),
             content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
         }],
         vec!["run".into(), "-c".into(), "config.json".into()],
         vec![],
-    )
+    ))
 }
 
-fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>) -> (Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>) {
+fn render_singbox(
+    inbounds: &[&InboundRow],
+    clients: &HashMap<i64, Vec<ClientCred>>,
+    chain: &ChainCtx,
+    stats_port: u16,
+) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+    let (chain_tags, chain_outbounds) = collect_chain_outbounds("singbox", inbounds, chain)?;
+    let mut per_ib_rules: Vec<Vec<(SplitRule, Matchers)>> = Vec::new();
+    for ib in inbounds {
+        let mut expanded = Vec::new();
+        for rule in parse_split_rules(ib.id, &ib.split_rules)? {
+            let matchers = expand_matchers("singbox", ib.id, &rule)?;
+            expanded.push((rule, matchers));
+        }
+        per_ib_rules.push(expanded);
+    }
     let mut route_rules: Vec<Value> = Vec::new();
 
     let sb_inbounds: Vec<Value> = inbounds
         .iter()
-        .flat_map(|ib| {
+        .enumerate()
+        .map(|(idx, ib)| -> Result<Vec<Value>> {
             let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
             let eff_listen = if ib.mux_port > 0 {
                 "127.0.0.1"
@@ -1179,6 +3283,11 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
                             json!({ "type": "salamander", "password": obfs_pwd }),
                         );
                     }
+                    // Masquerade: unauthenticated HTTP/3 visitors get
+                    // the configured site reverse-proxied by sing-box.
+                    if let Some(masq) = ib.settings.get("masquerade").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                        obj.insert("masquerade".into(), json!(masq));
+                    }
                 }
                 "tuic" => {
                     obj.insert(
@@ -1191,10 +3300,20 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
                     );
                     obj.insert("congestion_control".into(), json!("bbr"));
                 }
-                "anytls" | "trojan" | "naive" => {
+                "anytls" | "trojan" => {
                     obj.insert(
                         "users".into(),
                         json!(creds.iter().map(|c| json!({ "name": c.label(), "password": c.password })).collect::<Vec<_>>()),
+                    );
+                }
+                "naive" => {
+                    // sing-box naive inbound users key the login as
+                    // `username` (like socks/http), not `name` like
+                    // trojan/anytls; the client side already renders
+                    // `username` (subscription outbound + share URI).
+                    obj.insert(
+                        "users".into(),
+                        json!(creds.iter().map(|c| json!({ "username": c.label(), "password": c.password })).collect::<Vec<_>>()),
                     );
                 }
                 "vless" => {
@@ -1230,13 +3349,15 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
                         json!(ib.settings.get("password").and_then(|v| v.as_str()).unwrap_or("")),
                     );
                     if let Some(key_len) = ss2022_key_len(method) {
-                        obj.insert(
-                            "users".into(),
-                            json!(creds.iter().map(|c| json!({
-                                "name": c.label(),
-                                "password": derive_ss2022_user_psk(ib.id, &c.password, key_len),
-                            })).collect::<Vec<_>>()),
-                        );
+                        if ss_subscription_users_enabled(&ib.settings, method) {
+                            obj.insert(
+                                "users".into(),
+                                json!(creds.iter().map(|c| json!({
+                                    "name": c.label(),
+                                    "password": derive_ss2022_user_psk(ib.id, &c.password, key_len),
+                                })).collect::<Vec<_>>()),
+                            );
+                        }
                     }
                 }
                 "wireguard" => {
@@ -1368,6 +3489,17 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
                 obj.insert("tls".into(), tls);
             }
 
+            // Domain split rules need sniffing to match IP-destined
+            // traffic (SNI/Host extraction), before resolve/route.
+            if per_ib_rules[idx]
+                .iter()
+                .any(|(_, m)| !m.domains.is_empty())
+            {
+                route_rules.push(json!({
+                    "inbound": [&in_tag],
+                    "action": "sniff",
+                }));
+            }
             if matches!(
                 ib.outbound_ip_strategy.as_str(),
                 "ipv4_only" | "ipv6_only" | "prefer_ipv4" | "prefer_ipv6"
@@ -1379,61 +3511,90 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
                 }));
             }
 
-            if let Some(rules) = ib.split_rules.as_array() {
-                for r in rules {
-                    let mut exact_domains = Vec::new();
-                    let mut suffix_domains = Vec::new();
-                    for raw_d in str_list(r.get("domains")) {
-                        if let Some(x) = raw_d.strip_prefix("full:") {
-                            if !x.is_empty() {
-                                exact_domains.push(x.to_string());
-                            }
-                        } else if let Some(x) = raw_d.strip_prefix("domain:") {
-                            if !x.is_empty() {
-                                suffix_domains.push(x.to_string());
-                            }
-                        } else if !raw_d.contains(':') {
-                            suffix_domains.push(raw_d);
-                        }
+            for (rule, matchers) in &per_ib_rules[idx] {
+                let mut exact_domains = Vec::new();
+                let mut suffix_domains = Vec::new();
+                let mut keyword_domains = Vec::new();
+                for d in &matchers.domains {
+                    if let Some(x) = d.strip_prefix("full:") {
+                        exact_domains.push(x.to_string());
+                    } else if let Some(x) = d.strip_prefix("domain:") {
+                        suffix_domains.push(x.to_string());
+                    } else if let Some(x) = d.strip_prefix("keyword:") {
+                        keyword_domains.push(x.to_string());
                     }
-                    let ip_cidrs: Vec<String> = str_list(r.get("ips"))
-                        .into_iter()
-                        .filter_map(|ip| normalize_cidr(&ip))
-                        .collect();
-                    if exact_domains.is_empty() && suffix_domains.is_empty() && ip_cidrs.is_empty() {
-                        continue;
-                    }
-                    let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("direct");
-                    let mut rule = if action == "block" {
-                        json!({
-                            "inbound": [&in_tag],
-                            "action": "reject",
-                        })
-                    } else {
-                        json!({
-                            "inbound": [&in_tag],
-                            "action": "route",
-                            "outbound": "direct",
-                        })
-                    };
-                    if !exact_domains.is_empty() {
-                        rule["domain"] = json!(exact_domains);
-                    }
-                    if !suffix_domains.is_empty() {
-                        rule["domain_suffix"] = json!(suffix_domains);
-                    }
-                    if !ip_cidrs.is_empty() {
-                        rule["ip_cidr"] = json!(ip_cidrs);
-                    }
-                    route_rules.push(rule);
+                    // geosite:/regexp: are rejected in expand_matchers
+                    // for sing-box, so nothing else can appear here.
                 }
+                let mut route_rule = match rule.action.as_str() {
+                    "block" => json!({
+                        "inbound": [&in_tag],
+                        "action": "reject",
+                    }),
+                    "proxy" => json!({
+                        "inbound": [&in_tag],
+                        "action": "route",
+                        "outbound": chain_tags
+                            .get(&rule.outbound_id)
+                            .map(|t| t.as_str())
+                            .unwrap_or("direct"),
+                    }),
+                    _ => json!({
+                        "inbound": [&in_tag],
+                        "action": "route",
+                        "outbound": "direct",
+                    }),
+                };
+                if !exact_domains.is_empty() {
+                    route_rule["domain"] = json!(exact_domains);
+                }
+                if !suffix_domains.is_empty() {
+                    route_rule["domain_suffix"] = json!(suffix_domains);
+                }
+                if !keyword_domains.is_empty() {
+                    route_rule["domain_keyword"] = json!(keyword_domains);
+                }
+                if !matchers.ips.is_empty() {
+                    route_rule["ip_cidr"] = json!(matchers.ips);
+                }
+                route_rules.push(route_rule);
             }
 
+            // Egress SSRF guard (private tier): after explicit admin
+            // split rules, before the default outbound. RFC1918/ULA
+            // requires an admin rule above AND the agent-local
+            // allow_private_targets policy (agent nft egress guard).
+            route_rules.push(json!({
+                "inbound": [&in_tag],
+                "ip_cidr": EGRESS_PRIVATE_CIDRS,
+                "action": "reject",
+            }));
+            // Unmatched traffic: default_block wins over a default
+            // chain outbound; otherwise chain, else route final direct.
             if ib.default_block {
                 route_rules.push(json!({
                     "inbound": [&in_tag],
                     "action": "reject",
                 }));
+            } else if ib.outbound_id > 0 {
+                if let Some(tag) = chain_tags.get(&ib.outbound_id) {
+                    route_rules.push(json!({
+                        "inbound": [&in_tag],
+                        "action": "route",
+                        "outbound": tag,
+                    }));
+                }
+            }
+            // else: unmatched traffic falls to route.final = direct.
+
+            // Advanced config deep-merge into the main inbound
+            // (the ShadowTLS wrapper below is panel-managed).
+            {
+                let mut merged = Value::Object(std::mem::take(&mut obj));
+                merge_advanced_extra(ib, &mut merged)?;
+                if let Value::Object(map) = merged {
+                    obj = map;
+                }
             }
 
             // ShadowTLS: public shadowtls inbound detours to the
@@ -1461,37 +3622,74 @@ fn render_singbox(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCre
                     "handshake": { "server": handshake_host, "server_port": 443 },
                     "detour": in_tag,
                 });
-                return vec![shadow, Value::Object(obj)];
+                return Ok(vec![shadow, Value::Object(obj)]);
             }
-            vec![Value::Object(obj)]
+            Ok(vec![Value::Object(obj)])
         })
+        .collect::<Result<Vec<Vec<Value>>>>()?
+        .into_iter()
+        .flatten()
         .collect();
 
+    let mut sb_outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
+    sb_outbounds.extend(chain_outbounds);
     let mut cfg = json!({
         "log": { "level": "warn" },
         "inbounds": sb_inbounds,
-        "outbounds": [
-            { "type": "direct", "tag": "direct" }
-        ]
+        "outbounds": sb_outbounds
     });
-    if !route_rules.is_empty() {
-        cfg["route"] = json!({
-            "rules": route_rules,
-            "final": "direct",
+    if stats_port > 0 {
+        // Per-user stats API (traffic metering), loopback only.
+        // Official sing-box builds are compiled without
+        // with_v2ray_api and refuse this block at startup; the agent
+        // checks the binary's build tags before every start and
+        // strips the block (reporting the degradation) when the tag
+        // is absent, so official binaries keep serving traffic and
+        // only metering is lost. Clash API cannot substitute: its
+        // /connections metadata carries no user identity.
+        let users: Vec<String> = metered_user_ids("singbox", inbounds, clients)
+            .iter()
+            .map(|id| format!("sub-{id}"))
+            .collect();
+        cfg["experimental"] = json!({
+            "v2ray_api": {
+                "listen": format!("127.0.0.1:{stats_port}"),
+                "stats": { "enabled": true, "users": users },
+            }
         });
     }
+    // Egress SSRF guard (always-forbidden tier) ahead of sniff/admin
+    // rules: reject forbidden destination IPs outright, resolve
+    // domain destinations, then reject again so a domain rebinding
+    // to metadata/loopback/link-local/CGNAT cannot reach direct or a
+    // chain outbound. Sniffed SNI/Host (per-inbound sniff rules
+    // below) can only select among admin rules after this guard, so
+    // a spoofed SNI cannot re-open a forbidden destination IP.
+    let mut all_rules = vec![
+        json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" }),
+        json!({ "action": "resolve" }),
+        json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" }),
+    ];
+    all_rules.extend(route_rules);
+    cfg["route"] = json!({
+        "rules": all_rules,
+        "final": "direct",
+    });
 
-    (
+    Ok((
         vec![KernelFile {
             name: "config.json".into(),
             content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
         }],
         vec!["run".into(), "-c".into(), "config.json".into()],
         vec![],
-    )
+    ))
 }
 
-fn render_snell(inbounds: &[&InboundRow]) -> (Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>) {
+fn render_snell(
+    inbounds: &[&InboundRow],
+) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+    reject_split_on_unsupported("snell", inbounds)?;
     let mut files = Vec::new();
     let mut processes = Vec::new();
     for ib in inbounds {
@@ -1522,9 +3720,29 @@ fn render_snell(inbounds: &[&InboundRow]) -> (Vec<KernelFile>, Vec<String>, Vec<
             raw_listen
         };
         let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
-        let content = format!(
-            "[snell-server]\nlisten = {listen}:{eff_port}\npsk = {psk}\nipv6 = true\n"
+        let version = ib
+            .settings
+            .get("snellVersion")
+            .and_then(|v| {
+                v.as_i64().or_else(|| {
+                    v.as_str()
+                        .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
+                })
+            })
+            .unwrap_or(5);
+        let mut content = format!(
+            "[snell-server]\nlisten = {listen}:{eff_port}\npsk = {psk}\n"
         );
+        if version == 6 {
+            // v6 config dialect: dns-ip-preference replaces ipv6, and
+            // the shaping mode must match the client exactly.
+            content.push_str("dns-ip-preference = default\n");
+            if let Some(mode) = snell_mode(&ib.settings) {
+                content.push_str(&format!("mode = {mode}\n"));
+            }
+        } else {
+            content.push_str("ipv6 = true\n");
+        }
         files.push(KernelFile {
             name: fname.clone(),
             content,
@@ -1536,62 +3754,164 @@ fn render_snell(inbounds: &[&InboundRow]) -> (Vec<KernelFile>, Vec<String>, Vec<
             env: HashMap::new(),
         });
     }
-    (files, vec![], processes)
+    Ok((files, vec![], processes))
 }
 
-fn render_mieru(inbounds: &[&InboundRow], clients: &HashMap<i64, Vec<ClientCred>>) -> (Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>) {
-    let bindings: Vec<Value> = inbounds
-        .iter()
-        .map(|ib| {
-            let proto = ib
-                .transport
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tcp")
-                .to_ascii_uppercase();
-            json!({
-                "port": ib.port,
-                "protocol": proto,
-            })
-        })
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut users: Vec<Value> = Vec::new();
+fn render_mieru(
+    inbounds: &[&InboundRow],
+    clients: &HashMap<i64, Vec<ClientCred>>,
+) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+    reject_split_on_unsupported("mieru", inbounds)?;
+    // mita's `users` list is global to the process: one shared
+    // process with several portBindings lets a credential entitled
+    // to inbound A authenticate on inbound B's port too. Run one
+    // mita process per inbound (like snell), each with only that
+    // inbound's port and entitled users, so entitlements stay
+    // isolated per port. Per-inbound MTU also stops conflicting
+    // across inbounds. Each process needs its own RPC socket path:
+    // mita's default /run/mita/mita.sock would collide.
+    let mut files = Vec::new();
+    let mut processes = Vec::new();
     for ib in inbounds {
-        for c in clients_for(clients, ib) {
-            if seen.insert(c.subscription_id) {
-                users.push(json!({ "name": c.label(), "password": c.password }));
-            }
+        let proto = ib
+            .transport
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tcp")
+            .to_ascii_uppercase();
+        let users: Vec<Value> = clients_for(clients, ib)
+            .iter()
+            .map(|c| json!({ "name": c.label(), "password": c.password }))
+            .collect();
+        let mut cfg = json!({
+            "portBindings": [{ "port": ib.port, "protocol": proto }],
+            "users": users,
+            "loggingLevel": "WARN",
+        });
+        if let Some(mtu) = ib
+            .settings
+            .get("mtu")
+            .and_then(|v| v.as_i64())
+            .filter(|v| *v > 0)
+        {
+            cfg["mtu"] = json!(mtu);
         }
-    }
-    let cfg = json!({
-        "portBindings": bindings,
-        "users": users,
-        "loggingLevel": "WARN",
-    });
-    let mut env = HashMap::new();
-    env.insert("MITA_CONFIG_JSON_FILE".into(), "config.json".into());
-    env.insert("MITA_LOG_NO_TIMESTAMP".into(), "1".into());
-    (
-        vec![KernelFile {
-            name: "config.json".into(),
+        let fname = format!("mieru-{}.json", ib.id);
+        files.push(KernelFile {
+            name: fname.clone(),
             content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
-        }],
-        vec!["run".into()],
-        vec![ProcessSpec {
-            name: "mieru".into(),
+        });
+        let mut env = HashMap::new();
+        env.insert("MITA_CONFIG_JSON_FILE".into(), fname);
+        env.insert(
+            "MITA_UDS_PATH".into(),
+            format!("/run/mita/mita-{}.sock", ib.id),
+        );
+        env.insert("MITA_LOG_NO_TIMESTAMP".into(), "1".into());
+        processes.push(ProcessSpec {
+            name: format!("mieru-{}", ib.id),
             bin: String::new(),
             args: vec!["run".into()],
             env,
-        }],
-    )
+        });
+    }
+    Ok((files, vec!["run".into()], processes))
+}
+
+/// Expand a kernel download URL template for one arch: `{VERSION}`
+/// is the request version without a leading `v` (Snell `latest`
+/// templates already carry the pinned 5.0.1 and have no placeholder),
+/// `{ARCH}` is the mapped arch name keying `download.sha256`.
+fn expand_kernel_download_url(template: &str, version: &str, arch: &str) -> String {
+    let version = version.trim();
+    let version = version.strip_prefix('v').unwrap_or(version);
+    template
+        .replace("{VERSION}", version)
+        .replace("{ARCH}", arch)
+}
+
+/// For an enabled kernel on a `download_via_panel` node, ensure every
+/// file the agent will need (each arch of the kernel archive, each
+/// geodata file) is in the panel kernel cache and fill in the
+/// per-node download tokens. Other nodes are left untouched: empty
+/// tokens mean the agent downloads from the official URL directly.
+/// Tokens are deliberately not part of `req.hash` (computed at render
+/// time), so a re-sync with unchanged config is not churned by fresh
+/// token nonces.
+async fn fill_panel_download_tokens(
+    state: &AppState,
+    req: &mut KernelApplyRequest,
+    node_id: i64,
+) -> Result<()> {
+    if !req.enabled {
+        return Ok(());
+    }
+    let download_via_panel = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .is_some_and(|v| v != 0);
+    if !download_via_panel {
+        return Ok(());
+    }
+    let now = Utc::now().timestamp();
+    let version = req.version.clone();
+    if let Some(download) = req.download.as_mut() {
+        let template = download.url.clone();
+        // Sorted for a deterministic first failure across archs.
+        let mut archs: Vec<(String, String)> = download
+            .sha256
+            .iter()
+            .map(|(arch, sha)| (arch.clone(), sha.clone()))
+            .collect();
+        archs.sort();
+        for (arch, sha256) in archs {
+            let url = expand_kernel_download_url(&template, &version, &arch);
+            crate::kernel_cache::ensure_kernel_file_cached(state, &url, &sha256)
+                .await
+                .map_err(|e| {
+                    anyhow!("面板缓存内核文件失败（架构 {arch}），未下发指令: {e}")
+                })?;
+            let token = crate::kernel_cache::issue_kernel_file_token(
+                &state.jwt_secret,
+                node_id,
+                &sha256,
+                now,
+            );
+            download.panel_tokens.insert(arch, token);
+        }
+    }
+    for geo in req.geo_data.iter_mut() {
+        crate::kernel_cache::ensure_kernel_file_cached(state, &geo.url, &geo.sha256)
+            .await
+            .map_err(|e| {
+                anyhow!("面板缓存 geodata 文件 {} 失败，未下发指令: {e}", geo.name)
+            })?;
+        geo.panel_token = crate::kernel_cache::issue_kernel_file_token(
+            &state.jwt_secret,
+            node_id,
+            &geo.sha256,
+            now,
+        );
+    }
+    Ok(())
 }
 
 pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
     let (node_id, req) = {
         let conn = state.db.get()?;
         let heal_rows: Vec<(i64, String, String, String)> = conn
-            .prepare("SELECT id, protocol, settings, security FROM node_inbound WHERE kernel_id = ?1 AND source_id = 0")
+            .prepare("SELECT id, protocol, settings, security FROM node_inbound WHERE kernel_id = ?1 AND source_id = 0 AND COALESCE(external, 0) = 0")
             .ok()
             .and_then(|mut s| {
                 s.query_map(params![kernel_id], |r| {
@@ -1621,6 +3941,23 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
         }
         build_kernel_apply_request(&conn, kernel_id)?
     };
+    // download_via_panel nodes cannot reach the official download
+    // hosts: cache every kernel archive / geodata file on the panel
+    // first and hand the agent per-file panel tokens. Any cache
+    // failure is explicit, records last_error like a dispatch
+    // failure, and no command is sent (a token for a file the panel
+    // does not hold would strand the agent mid-apply).
+    let mut req = req;
+    if let Err(e) = fill_panel_download_tokens(state, &mut req, node_id).await {
+        let message = e.to_string();
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "UPDATE node_kernel SET status = 'error', last_error = ?1, updated_time = ?2 WHERE id = ?3",
+                params![message, Utc::now().timestamp_millis(), kernel_id],
+            );
+        }
+        return Err(e);
+    }
     let hash = req.hash.clone();
     let payload = serde_json::to_value(&req)?;
     let resp = state
@@ -1686,7 +4023,9 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
 
 /// Sync every kernel on every node. Used after subscription mutations so
 /// credential changes reach agents immediately instead of on next login.
-pub async fn sync_all_kernels(state: &AppState) {
+/// Returns true only when every kernel sync succeeded; callers that
+/// record applied state must not mark success on a partial failure.
+pub async fn sync_all_kernels(state: &AppState) -> bool {
     let kernel_ids: Vec<i64> = state
         .db
         .get()
@@ -1701,19 +4040,107 @@ pub async fn sync_all_kernels(state: &AppState) {
                 })
         })
         .unwrap_or_default();
+    let mut all_ok = true;
     for kid in kernel_ids {
         if let Err(err) = sync_node_kernel(state, kid).await {
+            all_ok = false;
             tracing::warn!(kernel_id = kid, %err, "sync kernel after subscription change failed");
+        }
+    }
+    all_ok
+}
+
+/// Inbound ids a selector (subscription or node group shape) reaches.
+pub fn selector_inbound_ids(
+    conn: &Connection,
+    group_ids: &str,
+    source_all: bool,
+    inbound_ids: &str,
+    source_ids: &str,
+    options: &str,
+) -> HashSet<i64> {
+    collect_subscription_nodes(conn, group_ids, source_all, inbound_ids, source_ids, options)
+        .into_iter()
+        .map(|n| n.id)
+        .collect()
+}
+
+/// Rotate shared credentials of single-credential local inbounds in
+/// `ids`: Snell, shared-password Shadowsocks, and ShadowTLS (whose
+/// password is shared by every client even though users are listed).
+/// External/imported inbounds are never touched — their credential
+/// belongs to the upstream operator.
+pub fn rotate_single_credential_inbound_ids(conn: &Connection, ids: &HashSet<i64>) {
+    if ids.is_empty() {
+        return;
+    }
+    let now = Utc::now().timestamp_millis();
+    for id in ids {
+        let local: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT protocol, settings, security FROM node_inbound
+                 WHERE id = ?1 AND source_id = 0 AND COALESCE(external, 0) = 0",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((protocol, settings_s, security_s)) = local else {
+            continue;
+        };
+        let mut settings: Value = serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
+        let mut security: Value = serde_json::from_str(&security_s).unwrap_or_else(|_| json!({}));
+        let mut changed = false;
+        match protocol.as_str() {
+            "snell" => {
+                if settings.is_object() {
+                    settings["password"] = json!(Uuid::new_v4().simple().to_string());
+                    changed = true;
+                }
+            }
+            "shadowsocks" => {
+                let method = settings
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !ss_subscription_users_enabled(&settings, &method) && settings.is_object() {
+                    // SS-2022 server PSKs are base64 keys of a fixed
+                    // length; generate the right form.
+                    let m = if method.is_empty() { "aes-256-gcm" } else { &method };
+                    settings["password"] = json!(generate_ss2022_password(m));
+                    changed = true;
+                }
+                // ShadowTLS wrapper password is shared by all clients
+                // regardless of the SS user mode.
+                if security.get("type").and_then(|v| v.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("shadowtls"))
+                    && security.is_object()
+                {
+                    security["shadowTlsPassword"] =
+                        json!(Uuid::new_v4().simple().to_string());
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+        if changed {
+            let _ = conn.execute(
+                "UPDATE node_inbound SET settings = ?1, security = ?2, updated_time = ?3 WHERE id = ?4",
+                params![settings.to_string(), security.to_string(), now, id],
+            );
         }
     }
 }
 
-/// Rotate the shared password of single-credential inbounds (Snell, legacy
-/// Shadowsocks) that a subscription could reach. Those protocols cannot
-/// carry per-subscription credentials, so rotation is what makes
-/// deactivation actually revoke previously distributed access; remaining
-/// subscribers pick up the new password on their next pull.
-fn rotate_single_credential_inbounds(conn: &Connection, subscription_id: i64) {
+/// Rotate single-credential inbounds a subscription could reach.
+/// Those protocols cannot carry per-subscription credentials, so
+/// rotation is what makes deactivation / deletion / reset / selector
+/// narrowing actually revoke previously distributed access; remaining
+/// subscribers pick up the new password on their next pull. Must be
+/// called while the subscription row still carries the OLD selector.
+pub fn rotate_single_credential_inbounds(conn: &Connection, subscription_id: i64) {
     let row: Option<(String, i32, String, String, String)> = conn
         .query_row(
             "SELECT group_ids, source_all, inbound_ids, source_ids, options FROM subscription WHERE id = ?1",
@@ -1726,86 +4153,71 @@ fn rotate_single_credential_inbounds(conn: &Connection, subscription_id: i64) {
     let Some((group_ids, source_all, inbound_ids, source_ids, options)) = row else {
         return;
     };
-    let now = Utc::now().timestamp_millis();
-    for node in collect_subscription_nodes(
-        conn, &group_ids, source_all != 0, &inbound_ids, &source_ids, &options,
-    ) {
-        let single_cred = match node.protocol.as_str() {
-            "snell" => true,
-            "shadowsocks" => {
-                let method = node.settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                ss2022_key_len(method).is_none()
-            }
-            _ => false,
-        };
-        if !single_cred {
-            continue;
-        }
-        // Only local inbounds are rendered by us; remote-source nodes keep
-        // whatever credential the upstream issued.
-        let local: Option<(String, String)> = conn
-            .query_row(
-                "SELECT protocol, settings FROM node_inbound WHERE id = ?1 AND source_id = 0",
-                params![node.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        if let Some((_proto, settings_s)) = local {
-            let mut settings: Value =
-                serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
-            if settings.is_object() {
-                settings["password"] = json!(Uuid::new_v4().simple().to_string());
-                let _ = conn.execute(
-                    "UPDATE node_inbound SET settings = ?1, updated_time = ?2 WHERE id = ?3",
-                    params![settings.to_string(), now, node.id],
-                );
-            }
-        }
+    let ids = selector_inbound_ids(conn, &group_ids, source_all != 0, &inbound_ids, &source_ids, &options);
+    rotate_single_credential_inbound_ids(conn, &ids);
+}
+
+/// Rotate the admin/global client credential pair. Returns the new
+/// credential. Caller must sync kernels afterwards.
+pub fn rotate_client_credential(conn: &Connection, prefix: &str) -> ClientCred {
+    let uuid = Uuid::new_v4().to_string();
+    let password = Uuid::new_v4().simple().to_string();
+    let _ = set_config_value(conn, &format!("{prefix}_client_uuid"), &uuid);
+    let _ = set_config_value(conn, &format!("{prefix}_client_password"), &password);
+    ClientCred {
+        subscription_id: if prefix == "admin" { 0 } else { -1 },
+        uuid,
+        password,
     }
 }
 
 /// Reconcile desired subscription activity with what kernels have applied.
 ///
 /// `applied_active`: 0 = inactive applied, 1 = active applied,
-/// 2 = revocation rotated but sync not yet confirmed. Runs periodically
-/// (expiry/quota/IP-suspension transitions) and after subscription
-/// mutations. On active->inactive it rotates single-credential inbound
-/// passwords, then syncs all kernels; multi-user credentials disappear
-/// from the rendered client lists by construction.
+/// 2 = transition claimed (revocation rotated when going inactive)
+/// but sync not yet confirmed. Runs periodically (expiry/quota/
+/// IP-suspension/owner transitions) and after subscription mutations.
+/// `applied_active` is only advanced to the desired state after every
+/// kernel sync succeeds; on failure it stays 2 and the next tick
+/// retries instead of believing the revocation landed.
 pub async fn reconcile_subscription_access(state: &AppState) {
     let now = Utc::now().timestamp_millis();
-    let transitions: Vec<(i64, bool, i32)> = {
+    let transitions: Vec<(i64, bool)> = {
         let Ok(conn) = state.db.get() else { return };
-        let rows: Vec<(i64, i32, i64, i64, i64, i64, i64, i32)> = conn
+        let rows: Vec<(i64, i32, i64, i64, i64, i64, i64, i32, i64, i32, i64, i32)> = conn
             .prepare(
-                "SELECT id, enabled, expire_time, upload_bytes, download_bytes,
-                        traffic_limit, ip_suspended_until, applied_active
-                 FROM subscription ORDER BY id ASC",
+                "SELECT s.id, s.enabled, s.expire_time, s.upload_bytes, s.download_bytes,
+                        s.traffic_limit, s.ip_suspended_until, s.applied_active,
+                        s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0),
+                        (u.id IS NOT NULL)
+                 FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id
+                 ORDER BY s.id ASC",
             )
             .ok()
             .and_then(|mut stmt| {
                 stmt.query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?))
                 })
                 .ok()
                 .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
         let mut out = Vec::new();
-        for (id, enabled, expire, up, down, limit, ip_susp, applied) in rows {
-            let desired = subscription_is_active(enabled, expire, up, down, limit, ip_susp, now);
+        for (id, enabled, expire, up, down, limit, ip_susp, applied, user_id, owner_status, owner_exp, owner_exists) in rows {
+            let desired = subscription_is_active(enabled, expire, up, down, limit, ip_susp, now)
+                && subscription_owner_active(user_id, owner_exists != 0, owner_status, owner_exp, now);
             let needs = (desired && applied != 1) || (!desired && applied != 0);
             if needs {
                 if !desired && applied == 1 {
                     rotate_single_credential_inbounds(&conn, id);
-                    let _ = conn.execute(
-                        "UPDATE subscription SET applied_active = 2 WHERE id = ?1",
-                        params![id],
-                    );
                 }
-                out.push((id, desired, applied));
+                // Claim the transition before syncing so a concurrent
+                // reconcile does not rotate twice; failure leaves 2.
+                let _ = conn.execute(
+                    "UPDATE subscription SET applied_active = 2 WHERE id = ?1",
+                    params![id],
+                );
+                out.push((id, desired));
             }
         }
         out
@@ -1813,14 +4225,19 @@ pub async fn reconcile_subscription_access(state: &AppState) {
     if transitions.is_empty() {
         return;
     }
-    sync_all_kernels(state).await;
-    // Mark applied only for kernels we could reach; offline nodes rebuild
-    // from the DB on reconnect, so recording the desired state is safe
-    // even if a node is currently down.
+    if !sync_all_kernels(state).await {
+        tracing::warn!(
+            count = transitions.len(),
+            "subscription access sync incomplete; applied_active left pending for retry"
+        );
+        return;
+    }
     if let Ok(conn) = state.db.get() {
-        for (id, desired, _applied) in transitions {
+        for (id, desired) in transitions {
+            // Only advance rows still claimed by this round; a newer
+            // mutation may have re-claimed or settled the row.
             let _ = conn.execute(
-                "UPDATE subscription SET applied_active = ?1 WHERE id = ?2",
+                "UPDATE subscription SET applied_active = ?1 WHERE id = ?2 AND applied_active = 2",
                 params![if desired { 1 } else { 0 }, id],
             );
         }
@@ -1890,6 +4307,35 @@ pub async fn sync_node_port_mux(state: &AppState, node_id: i64) -> Result<()> {
 mod tests {
     use super::*;
     use crate::kernel::{generate_ss2022_password, is_valid_ss2022_password};
+
+    #[test]
+    fn type_fields_normalized_lowercase() {
+        let mut tr = json!({ "type": " WS " });
+        let mut sec = json!({ "type": "TLS", "certMode": "ACME" });
+        let proto = normalize_type_fields(" VLESS ", &mut tr, &mut sec);
+        assert_eq!(proto, "vless");
+        assert_eq!(tr["type"], "ws");
+        assert_eq!(sec["type"], "tls");
+        assert_eq!(sec["certMode"], "acme");
+    }
+
+    // Default test renders carry no stats API; metering tests call
+    // the super:: fns with an explicit port.
+    fn render_xray(
+        inbounds: &[&InboundRow],
+        clients: &HashMap<i64, Vec<ClientCred>>,
+        chain: &ChainCtx,
+    ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+        super::render_xray(inbounds, clients, chain, 0)
+    }
+
+    fn render_singbox(
+        inbounds: &[&InboundRow],
+        clients: &HashMap<i64, Vec<ClientCred>>,
+        chain: &ChainCtx,
+    ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
+        super::render_singbox(inbounds, clients, chain, 0)
+    }
 
     fn sample_inbound(id: i64, protocol: &str) -> InboundRow {
         InboundRow {
@@ -1975,7 +4421,7 @@ mod tests {
             "alpn": ["h2"]
         });
 
-        let (files, _, _) = render_singbox(&[&ib1, &ib2], &HashMap::new());
+        let (files, _, _) = render_singbox(&[&ib1, &ib2], &HashMap::new(), &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert_eq!(cfg["inbounds"][0]["transport"]["type"], "ws");
         assert_eq!(cfg["inbounds"][0]["transport"]["headers"]["Host"], "cdn.example.com");
@@ -1984,15 +4430,17 @@ mod tests {
         assert_eq!(cfg["inbounds"][1]["transport"]["service_name"], "grpc-svc");
         assert_eq!(cfg["inbounds"][1]["tls"]["certificate_path"], "/etc/ssl/cert.pem");
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0]["action"], "resolve");
-        assert_eq!(rules[0]["strategy"], "prefer_ipv4");
-        assert_eq!(rules[1]["action"], "reject");
-        assert_eq!(rules[1]["domain"][0], "exact.example.com");
-        assert_eq!(rules[1]["domain_suffix"][0], "ads.example.com");
-        assert_eq!(rules[1]["ip_cidr"][0], "1.1.1.1/32");
-        assert_eq!(rules[2]["action"], "route");
-        assert_eq!(rules[2]["outbound"], "direct");
-        assert_eq!(rules[3]["action"], "reject");
+        assert_eq!(rules[0]["action"], "reject");
+        assert_eq!(rules[3]["action"], "sniff");
+        assert_eq!(rules[4]["action"], "resolve");
+        assert_eq!(rules[4]["strategy"], "prefer_ipv4");
+        assert_eq!(rules[5]["action"], "reject");
+        assert_eq!(rules[5]["domain"][0], "exact.example.com");
+        assert_eq!(rules[5]["domain_suffix"][0], "ads.example.com");
+        assert_eq!(rules[5]["ip_cidr"][0], "1.1.1.1/32");
+        assert_eq!(rules[6]["action"], "route");
+        assert_eq!(rules[6]["outbound"], "direct");
+        assert_eq!(rules[7]["action"], "reject");
         assert_eq!(cfg["route"]["final"], "direct");
     }
 
@@ -2024,7 +4472,7 @@ mod tests {
             "keyFile": "/etc/ssl/key.pem"
         });
 
-        let (files, _, _) = render_xray(&[&ib1, &ib2], &HashMap::new());
+        let (files, _, _) = render_xray(&[&ib1, &ib2], &HashMap::new(), &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert_eq!(cfg["inbounds"][0]["streamSettings"]["xhttpSettings"]["mode"], "packet-up");
         assert_eq!(cfg["inbounds"][0]["streamSettings"]["realitySettings"]["xver"], 1);
@@ -2032,8 +4480,14 @@ mod tests {
         assert_eq!(cfg["inbounds"][1]["streamSettings"]["tlsSettings"]["certificates"][0]["certificateFile"], "/etc/ssl/cert.pem");
         assert_eq!(cfg["outbounds"][2]["tag"], "direct-ipv4_only");
         assert_eq!(cfg["outbounds"][2]["streamSettings"]["sockopt"]["domainStrategy"], "UseIPv4");
+        // [0] always-forbidden egress guard, [1] admin block rule,
+        // [2] private egress guard, [3] strategy direct default.
+        assert_eq!(cfg["routing"]["domainStrategy"], "IPOnDemand");
         assert_eq!(cfg["routing"]["rules"][0]["outboundTag"], "block");
-        assert_eq!(cfg["routing"]["rules"][1]["outboundTag"], "direct-ipv4_only");
+        assert!(cfg["routing"]["rules"][0]["ip"].as_array().unwrap()
+            .iter().any(|c| c == "169.254.0.0/16"));
+        assert_eq!(cfg["routing"]["rules"][1]["outboundTag"], "block");
+        assert_eq!(cfg["routing"]["rules"][3]["outboundTag"], "direct-ipv4_only");
     }
 
     #[test]
@@ -2045,7 +4499,7 @@ mod tests {
             ClientCred { subscription_id: 0, uuid: "admin-uuid".into(), password: "admin-pw".into() },
             ClientCred { subscription_id: 42, uuid: "sub-uuid".into(), password: "sub-pw".into() },
         ]);
-        let (files, _, _) = render_xray(&[&ib], &clients);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         let rendered = cfg["inbounds"][0]["settings"]["clients"].as_array().unwrap();
         assert_eq!(rendered.len(), 2);
@@ -2062,11 +4516,91 @@ mod tests {
         clients.insert(9, vec![
             ClientCred { subscription_id: 3, uuid: "u".into(), password: "sub-pw".into() },
         ]);
-        let (files, _, _) = render_singbox(&[&ib], &clients);
+        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         let user_psk = cfg["inbounds"][0]["users"][0]["password"].as_str().unwrap();
         assert_eq!(user_psk, derive_ss2022_user_psk(9, "sub-pw", 16));
         assert_ne!(user_psk, "sub-pw");
+    }
+
+    #[test]
+    fn metering_stats_api_render() {
+        // Sub 70000 entitled to a vless inbound; admin/global must
+        // not be metered. No mark range limit anymore.
+        let ib = sample_inbound(7, "vless");
+        let mut clients = HashMap::new();
+        clients.insert(7, vec![
+            ClientCred { subscription_id: 0, uuid: "admin-uuid".into(), password: "admin-pw".into() },
+            ClientCred { subscription_id: -1, uuid: "global-uuid".into(), password: "global-pw".into() },
+            ClientCred { subscription_id: 70000, uuid: "sub-uuid".into(), password: "sub-pw".into() },
+        ]);
+        assert_eq!(metered_user_ids("xray", &[&ib], &clients), vec![70000]);
+
+        // xray: StatsService-only api on loopback, policy per-user
+        // stats, api routing rule ahead of the egress guard, and no
+        // marked direct-u outbounds anywhere.
+        let (files, _, _) = super::render_xray(&[&ib], &clients, &empty_chain(), 29100).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["api"]["services"], json!(["StatsService"]));
+        assert_eq!(cfg["policy"]["levels"]["0"]["statsUserUplink"], true);
+        assert_eq!(cfg["policy"]["levels"]["0"]["statsUserDownlink"], true);
+        let api_in = cfg["inbounds"].as_array().unwrap().iter()
+            .find(|i| i["tag"] == "api").unwrap();
+        assert_eq!(api_in["listen"], "127.0.0.1");
+        assert_eq!(api_in["port"], 29100);
+        assert_eq!(api_in["protocol"], "dokodemo-door");
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["inboundTag"], json!(["api"]));
+        assert_eq!(rules[0]["outboundTag"], "api");
+        assert_eq!(rules[1]["outboundTag"], "block");
+        assert!(!files[0].content.contains("direct-u"));
+        assert!(!files[0].content.contains("\"mark\""));
+
+        // No stats port -> no api surface at all.
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        assert!(!files[0].content.contains("StatsService"));
+
+        // sing-box: v2ray_api on loopback with only metered users.
+        let (files, _, _) = super::render_singbox(&[&ib], &clients, &empty_chain(), 29101).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["experimental"]["v2ray_api"]["listen"], "127.0.0.1:29101");
+        assert_eq!(cfg["experimental"]["v2ray_api"]["stats"]["enabled"], true);
+        assert_eq!(
+            cfg["experimental"]["v2ray_api"]["stats"]["users"],
+            json!(["sub-70000"])
+        );
+        assert!(!files[0].content.contains("direct-u"));
+        assert!(!files[0].content.contains("routing_mark"));
+
+        // Shared-credential protocols are not metered.
+        let wg = sample_inbound(8, "wireguard");
+        assert!(!inbound_metered("xray", &wg));
+        let mut ss = sample_inbound(9, "shadowsocks");
+        ss.settings = json!({ "method": "aes-256-gcm", "password": "pw", "ssSubscriptionUsers": false });
+        assert!(!inbound_metered("xray", &ss));
+        ss.settings = json!({ "method": "aes-256-gcm", "password": "pw", "ssSubscriptionUsers": true });
+        assert!(inbound_metered("xray", &ss));
+        assert!(!inbound_metered("singbox", &ss));
+    }
+
+    #[test]
+    fn allocate_stats_port_avoids_node_ports() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_inbound (node_id INTEGER, port INTEGER, mux_port INTEGER, settings TEXT);
+             CREATE TABLE forward_port (node_id INTEGER, port INTEGER);
+             CREATE TABLE node_port_mux (node_id INTEGER, port INTEGER);
+             INSERT INTO node_inbound VALUES (1, 29100, 0, '{}'), (1, 443, 29102, '{\"portHopping\":\"29104-29106\"}');
+             INSERT INTO forward_port VALUES (1, 29101);
+             INSERT INTO node_port_mux VALUES (1, 8443);",
+        )
+        .unwrap();
+        // xray parity even: 29100 inbound, 29102 mux, 29104-29106 hop.
+        assert_eq!(allocate_stats_port(&conn, 1, "xray").unwrap(), 29108);
+        // singbox parity odd: 29101 forward, 29105 hop range.
+        assert_eq!(allocate_stats_port(&conn, 1, "singbox").unwrap(), 29103);
+        // Other node unaffected.
+        assert_eq!(allocate_stats_port(&conn, 2, "xray").unwrap(), 29100);
     }
 
     #[test]
@@ -2134,5 +4668,867 @@ mod tests {
         assert!(ensure_inbound_credentials("tuic", &mut tuic_settings, &mut tuic_sec, None));
         assert!(!tuic_settings["uuid"].as_str().unwrap_or("").is_empty());
         assert!(!tuic_settings["password"].as_str().unwrap_or("").is_empty());
+    }
+
+    fn admin_cred() -> ClientCred {
+        ClientCred {
+            subscription_id: 0,
+            uuid: "admin-uuid".into(),
+            password: "admin-pw".into(),
+        }
+    }
+
+#[test]
+    fn egress_guards_and_chain_ssrf() {
+        // Admin explicitly allows private + a domain direct: always
+        // guard still first, private guard after admin rules.
+        let mut ib = sample_inbound(1, "vless");
+        ib.split_rules = json!([
+            { "categories": ["private"], "action": "direct" },
+            { "domains": ["example.com"], "action": "direct" }
+        ]);
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let has_ip = |r: &Value, cidr: &str| {
+            r["ip"].as_array().is_some_and(|a| a.iter().any(|c| c == cidr))
+        };
+        assert!(has_ip(&rules[0], "169.254.0.0/16") && has_ip(&rules[0], "100.64.0.0/10"));
+        assert_eq!(rules[0]["outboundTag"], "block");
+        let admin_private = rules.iter().position(|r| r["outboundTag"] == "direct" && has_ip(r, "10.0.0.0/8")).unwrap();
+        let private_guard = rules.iter().position(|r| r["outboundTag"] == "block" && has_ip(r, "10.0.0.0/8") && r.get("inboundTag").is_some()).unwrap();
+        assert!(private_guard > admin_private);
+
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["action"], "reject");
+        assert_eq!(rules[1]["action"], "resolve");
+        assert_eq!(rules[2]["action"], "reject");
+        assert!(rules.iter().any(|r| r["action"] == "reject"
+            && r["ip_cidr"].as_array().is_some_and(|a| a.iter().any(|c| c == "192.168.0.0/16"))));
+
+        // Imported chain target at metadata / loopback hostname /
+        // missing target: renders block, never the stale outbound.
+        for (server, external, source_id) in [
+            ("169.254.169.254", true, 5),
+            ("10.0.0.9", true, 5),
+            ("localhost", true, 5),
+        ] {
+            let mut ib = sample_inbound(1, "vless");
+            ib.outbound_id = 2;
+            let mut t = sample_target(2, "vless", 0);
+            t.server_ip = server.into();
+            t.external = external;
+            t.source_id = source_id;
+            t.settings = json!({ "uuid": "11111111-1111-1111-1111-111111111111" });
+            let chain = ChainCtx::from_targets(vec![t], admin_cred());
+            let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &chain).unwrap();
+            assert!(!files[0].content.contains(server) || server == "localhost" && !files[0].content.contains("chain-2"));
+            let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+            assert!(cfg["outbounds"].as_array().unwrap().iter().all(|o| o["tag"] != "chain-2"));
+        }
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 99;
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["routing"]["rules"].as_array().unwrap().iter()
+            .any(|r| r["outboundTag"] == "block"));
+
+        // Panel-owned cross-node private node address stays allowed
+        // at render (agent policy decides at dial time).
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 2;
+        let mut t = sample_target(2, "vless", 2);
+        t.server_ip = "192.168.1.5".into();
+        let chain = ChainCtx::from_targets(vec![t], admin_cred());
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &chain).unwrap();
+        assert!(files[0].content.contains("192.168.1.5"));
+    }
+
+    fn empty_chain() -> ChainCtx {
+        ChainCtx::from_targets(vec![], admin_cred())
+    }
+
+    fn sample_target(id: i64, protocol: &str, node_id: i64) -> ChainTarget {
+        ChainTarget {
+            id,
+            node_id,
+            name: format!("target-{id}"),
+            protocol: protocol.into(),
+            listen: "::".into(),
+            port: 20000 + id,
+            mux_port: 0,
+            transport: json!({ "type": "tcp" }),
+            security: json!({ "type": "none" }),
+            settings: json!({}),
+            extra: json!({}),
+            enabled: true,
+            kernel_enabled: true,
+            source_id: 0,
+            external: false,
+            share_host: String::new(),
+            share_port: 0,
+            server_ip: "203.0.113.7".into(),
+            server_ip_v4: String::new(),
+            outbound_id: 0,
+            split_rules: json!([]),
+            default_block: false,
+            accept_proxy_protocol: false,
+        }
+    }
+
+    fn expect_err<T>(r: Result<T>) -> String {
+        match r {
+            Ok(_) => panic!("expected Err"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn xray_chain_outbound_and_routing() {
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 2;
+        ib.split_rules = json!([
+            { "categories": ["ai"], "action": "proxy", "outboundId": 3 },
+            { "domains": ["ads.example.com"], "action": "block" },
+            { "categories": ["cn"], "action": "direct" }
+        ]);
+        // Same-node VLESS+Reality target: dialed via loopback with the
+        // admin client credential.
+        let mut t2 = sample_target(2, "vless", 1);
+        t2.port = 2443;
+        t2.settings = json!({ "flow": "xtls-rprx-vision" });
+        t2.security = json!({
+            "type": "reality", "sni": "www.microsoft.com",
+            "realityPublicKey": "pubkey", "realityShortIds": ["ab"]
+        });
+        // Cross-node Trojan+WS+TLS target: share_host/share_port口径.
+        let mut t3 = sample_target(3, "trojan", 2);
+        t3.port = 443;
+        t3.share_host = "203.0.113.9".into();
+        t3.share_port = 8443;
+        t3.transport = json!({ "type": "ws", "path": "/tj", "host": "cdn.example.com" });
+        t3.security = json!({ "type": "tls", "sni": "jp.example.com" });
+        let chain = ChainCtx::from_targets(vec![t2, t3], admin_cred());
+
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let chain2 = outbounds.iter().find(|o| o["tag"] == "chain-2").unwrap();
+        assert_eq!(chain2["protocol"], "vless");
+        assert_eq!(chain2["settings"]["vnext"][0]["address"], "127.0.0.1");
+        assert_eq!(chain2["settings"]["vnext"][0]["port"], 2443);
+        assert_eq!(chain2["settings"]["vnext"][0]["users"][0]["id"], "admin-uuid");
+        assert_eq!(chain2["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision");
+        assert_eq!(chain2["streamSettings"]["realitySettings"]["publicKey"], "pubkey");
+        assert_eq!(chain2["streamSettings"]["realitySettings"]["shortId"], "ab");
+        assert_eq!(chain2["streamSettings"]["realitySettings"]["serverName"], "www.microsoft.com");
+        let chain3 = outbounds.iter().find(|o| o["tag"] == "chain-3").unwrap();
+        assert_eq!(chain3["protocol"], "trojan");
+        assert_eq!(chain3["settings"]["servers"][0]["address"], "203.0.113.9");
+        assert_eq!(chain3["settings"]["servers"][0]["port"], 8443);
+        assert_eq!(chain3["settings"]["servers"][0]["password"], "admin-pw");
+        assert_eq!(chain3["streamSettings"]["wsSettings"]["path"], "/tj");
+        assert_eq!(chain3["streamSettings"]["wsSettings"]["host"], "cdn.example.com");
+        assert_eq!(chain3["streamSettings"]["tlsSettings"]["serverName"], "jp.example.com");
+
+        assert_eq!(cfg["inbounds"][0]["sniffing"]["enabled"], true);
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        // always-forbidden guard first, admin rules, private guard,
+        // then unmatched traffic to the default chain outbound.
+        assert_eq!(rules[0]["outboundTag"], "block");
+        assert!(rules.iter().any(|r| r["outboundTag"] == "chain-3"
+            && r["domain"].as_array().map(|d| d.iter().any(|x| x == "domain:openai.com")).unwrap_or(false)));
+        assert!(rules.iter().any(|r| r["outboundTag"] == "direct"
+            && r["ip"].as_array().map(|d| d.iter().any(|x| x == "geoip:cn")).unwrap_or(false)));
+        let last = rules.last().unwrap();
+        assert_eq!(last["outboundTag"], "chain-2");
+        assert!(last.get("domain").is_none() && last.get("ip").is_none());
+    }
+
+    #[test]
+    fn singbox_chain_outbound_and_routing() {
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 2;
+        ib.split_rules = json!([
+            { "categories": ["private"], "action": "direct" },
+            { "domains": ["example.org"], "action": "proxy", "outboundId": 3 }
+        ]);
+        // Cross-node Hysteria2 default target via server_ip.
+        let mut t2 = sample_target(2, "hysteria2", 2);
+        t2.server_ip = "198.51.100.9".into();
+        t2.port = 36712;
+        t2.settings = json!({ "obfsPassword": "obfs-pw" });
+        t2.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        // Same-node SS2022+ShadowTLS behind the SNI mux: dialed on the
+        // loopback mux port, detouring through a shadowtls outbound.
+        let mut t3 = sample_target(3, "shadowsocks", 1);
+        t3.port = 18388;
+        t3.mux_port = 28388;
+        t3.settings = json!({ "method": "2022-blake3-aes-128-gcm", "password": "server-psk" });
+        t3.security = json!({
+            "type": "shadowtls", "sni": "www.microsoft.com",
+            "shadowTlsPassword": "st-pw"
+        });
+        let chain = ChainCtx::from_targets(vec![t2, t3], admin_cred());
+
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let chain2 = outbounds.iter().find(|o| o["tag"] == "chain-2").unwrap();
+        assert_eq!(chain2["type"], "hysteria2");
+        assert_eq!(chain2["server"], "198.51.100.9");
+        assert_eq!(chain2["server_port"], 36712);
+        assert_eq!(chain2["password"], "admin-pw");
+        assert_eq!(chain2["obfs"]["password"], "obfs-pw");
+        assert_eq!(chain2["tls"]["server_name"], "hy.example.com");
+        assert_eq!(chain2["tls"]["alpn"][0], "h3");
+        let chain3 = outbounds.iter().find(|o| o["tag"] == "chain-3").unwrap();
+        assert_eq!(chain3["type"], "shadowsocks");
+        assert_eq!(chain3["server"], "127.0.0.1");
+        assert_eq!(chain3["server_port"], 28388);
+        assert_eq!(
+            chain3["password"],
+            json!(format!("server-psk:{}", derive_ss2022_user_psk(3, "admin-pw", 16)))
+        );
+        assert_eq!(chain3["detour"], "chain-3-st");
+        let st = outbounds.iter().find(|o| o["tag"] == "chain-3-st").unwrap();
+        assert_eq!(st["type"], "shadowtls");
+        assert_eq!(st["password"], "st-pw");
+        assert_eq!(st["tls"]["server_name"], "www.microsoft.com");
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["action"], "reject");
+        assert!(rules.iter().any(|r| r["action"] == "sniff"));
+        let direct_rule = rules.iter().find(|r| r["outbound"] == "direct" && r.get("ip_cidr").is_some()).unwrap();
+        assert!(direct_rule["ip_cidr"].as_array().unwrap().iter().any(|d| d == "192.168.0.0/16"));
+        assert!(direct_rule["domain_suffix"].as_array().unwrap().iter().any(|d| d == "lan"));
+        assert!(rules.iter().any(|r| r["outbound"] == "chain-3"));
+        assert!(rules.iter().any(|r| r["outbound"] == "chain-2"));
+        assert_eq!(cfg["route"]["final"], "direct");
+    }
+
+    #[test]
+    fn singbox_chain_tuic_anytls_naive() {
+        for proto in ["tuic", "anytls", "naive"] {
+            let mut ib = sample_inbound(1, "vless");
+            ib.outbound_id = 2;
+            let mut t = sample_target(2, proto, 2);
+            t.security = json!({ "type": "tls", "sni": "t.example.com" });
+            let chain = ChainCtx::from_targets(vec![t], admin_cred());
+            let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &chain).unwrap();
+            let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+            let ob = cfg["outbounds"].as_array().unwrap()
+                .iter().find(|o| o["tag"] == "chain-2").unwrap().clone();
+            assert_eq!(ob["type"], proto);
+            assert_eq!(ob["server"], "203.0.113.7");
+            assert_eq!(ob["password"], "admin-pw");
+            assert_eq!(ob["tls"]["server_name"], "t.example.com");
+            if proto == "tuic" {
+                assert_eq!(ob["uuid"], "admin-uuid");
+            }
+            if proto == "naive" {
+                assert_eq!(ob["username"], "admin");
+            }
+        }
+    }
+
+    #[test]
+    fn chain_target_errors_are_explicit() {
+        // Missing/disabled target renders a block outbound instead of
+        // failing the whole kernel or leaving a stale chain outbound.
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 99;
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "block"));
+
+        let mut t = sample_target(2, "vless", 1);
+        t.enabled = false;
+        ib.outbound_id = 2;
+        let chain = ChainCtx::from_targets(vec![t], admin_cred());
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "block"));
+
+        // Self reference.
+        ib.outbound_id = 1;
+        let chain = ChainCtx::from_targets(vec![sample_target(1, "vless", 1)], admin_cred());
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("自引用"), "{e}");
+
+        // Cycle A -> B -> A.
+        ib.outbound_id = 2;
+        let mut tb = sample_target(2, "vless", 1);
+        tb.outbound_id = 1;
+        let chain = ChainCtx::from_targets(vec![tb], admin_cred());
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("成环"), "{e}");
+
+        // Cycle B -> C -> B not involving the source.
+        let mut tb = sample_target(2, "vless", 1);
+        tb.outbound_id = 3;
+        let mut tc = sample_target(3, "vless", 1);
+        tc.outbound_id = 2;
+        let chain = ChainCtx::from_targets(vec![tb, tc], admin_cred());
+        let e = expect_err(render_singbox(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("成环"), "{e}");
+
+        // Unsupported target protocols per source kernel.
+        let chain = ChainCtx::from_targets(vec![sample_target(2, "snell", 1)], admin_cred());
+        let e = expect_err(render_singbox(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("不支持作为"), "{e}");
+        let mut th = sample_target(2, "hysteria2", 1);
+        th.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        let chain = ChainCtx::from_targets(vec![th], admin_cred());
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("不支持作为"), "{e}");
+
+        // Proxy rule without a target, unknown category, noncn, and
+        // sing-box geoip categories are errors, not silent direct.
+        let mut ib2 = sample_inbound(1, "vless");
+        ib2.split_rules = json!([{ "domains": ["a.com"], "action": "proxy" }]);
+        let e = expect_err(render_xray(&[&ib2], &HashMap::new(), &empty_chain()));
+        assert!(e.contains("outboundId"), "{e}");
+        ib2.split_rules = json!([{ "categories": ["nope"], "action": "direct" }]);
+        let e = expect_err(render_xray(&[&ib2], &HashMap::new(), &empty_chain()));
+        assert!(e.contains("未知分类"), "{e}");
+        ib2.split_rules = json!([{ "categories": ["noncn"], "action": "direct" }]);
+        let e = expect_err(render_xray(&[&ib2], &HashMap::new(), &empty_chain()));
+        assert!(e.contains("默认出站"), "{e}");
+        ib2.split_rules = json!([{ "categories": ["cn"], "action": "direct" }]);
+        let e = expect_err(render_singbox(&[&ib2], &HashMap::new(), &empty_chain()));
+        assert!(e.contains("geoip:cn"), "{e}");
+    }
+
+    #[test]
+    fn snell_mieru_split_config_rejected() {
+        let mut ib = sample_inbound(1, "snell");
+        ib.outbound_id = 2;
+        let e = expect_err(render_snell(&[&ib]));
+        assert!(e.contains("不支持入站分流"), "{e}");
+        ib.outbound_id = 0;
+        ib.split_rules = json!([{ "domains": ["a.com"], "action": "proxy", "outboundId": 2 }]);
+        assert!(render_snell(&[&ib]).is_err());
+        ib.split_rules = json!([]);
+        assert!(render_snell(&[&ib]).is_ok());
+
+        let mut ib = sample_inbound(1, "mieru");
+        ib.split_rules = json!([{ "categories": ["ads"], "action": "block" }]);
+        let e = expect_err(render_mieru(&[&ib], &HashMap::new()));
+        assert!(e.contains("不支持入站分流"), "{e}");
+        ib.split_rules = json!([]);
+        ib.default_block = true;
+        assert!(render_mieru(&[&ib], &HashMap::new()).is_err());
+        ib.default_block = false;
+        assert!(render_mieru(&[&ib], &HashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn split_categories_json_shape() {
+        let cats = split_categories_json();
+        let arr = cats.as_array().unwrap();
+        assert!(!arr.is_empty());
+        for c in arr {
+            assert!(!c["key"].as_str().unwrap_or("").is_empty());
+            assert!(!c["label"].as_str().unwrap_or("").is_empty());
+            assert!(!c["group"].as_str().unwrap_or("").is_empty());
+        }
+        let keys: Vec<&str> = arr.iter().map(|c| c["key"].as_str().unwrap()).collect();
+        assert!(keys.contains(&"ai") && keys.contains(&"cn") && keys.contains(&"private"));
+        assert!(!keys.contains(&"noncn"));
+    }
+
+    #[test]
+    fn advanced_extra_deep_merge_and_protected_paths() {
+        // xray: sniffing + sockopt land, managed fields stay.
+        let mut ib = sample_inbound(1, "vless");
+        ib.settings = json!({ "uuid": "u1" });
+        ib.transport = json!({ "type": "tcp" });
+        ib.security = json!({ "type": "none" });
+        ib.extra = json!({
+            "sniffing": { "enabled": true, "destOverride": ["http", "tls"] },
+            "streamSettings": { "sockopt": { "tcpFastOpen": true, "mark": 255 } },
+            "settings": { "flow": "xtls-rprx-vision" }
+        });
+        let clients: HashMap<i64, Vec<ClientCred>> = HashMap::new();
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let inbound = &cfg["inbounds"][0];
+        assert_eq!(inbound["sniffing"]["enabled"], true);
+        assert_eq!(inbound["streamSettings"]["sockopt"]["tcpFastOpen"], true);
+        assert_eq!(inbound["streamSettings"]["sockopt"]["mark"], 255);
+        assert_eq!(inbound["streamSettings"]["network"], "tcp");
+        assert_eq!(inbound["settings"]["flow"], "xtls-rprx-vision");
+        assert_eq!(inbound["tag"], "in-1");
+        assert_eq!(inbound["port"], ib.port);
+
+        // Double-encoded extra (legacy stored form) still merges.
+        ib.extra = json!(r#"{"sniffing":{"enabled":true}}"#);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["sniffing"]["enabled"], true);
+
+        // Protected paths conflict loudly.
+        for bad in [
+            json!({ "port": 9999 }),
+            json!({ "tag": "evil" }),
+            json!({ "settings": { "clients": [] } }),
+            json!({ "settings": { "auth": "noauth" } }),
+            json!({ "settings": { "fallbacks": [{ "dest": "127.0.0.1:6379" }] } }),
+            json!({ "sniffing": { "routeOnly": true } }),
+            json!({ "streamSettings": { "network": "ws" } }),
+            json!({ "streamSettings": { "tlsSettings": { "allowInsecure": true } } }),
+            json!({ "tls": { "enabled": false } }),
+            json!({ "tls": { "certificate": "x" } }),
+            json!({ "masquerade": "file:///etc" }),
+        ] {
+            ib.extra = bad;
+            assert!(
+                render_xray(&[&ib], &clients, &empty_chain()).is_err(),
+                "extra {} must be rejected",
+                ib.extra
+            );
+            assert!(validate_advanced_extra(&ib.extra).is_err());
+        }
+    }
+
+    #[test]
+    fn singbox_masquerade_and_extra_merge() {
+        let mut ib = sample_inbound(2, "hysteria2");
+        ib.settings = json!({
+            "password": "p1",
+            "masquerade": "https://www.bing.com",
+            "portHopping": "20000-30000"
+        });
+        ib.transport = json!({ "type": "quic" });
+        ib.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+        ib.extra = json!({ "up_mbps": 100, "down_mbps": 200 });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        let clients: HashMap<i64, Vec<ClientCred>> = HashMap::new();
+        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let inbound = &cfg["inbounds"][0];
+        assert_eq!(inbound["masquerade"], "https://www.bing.com");
+        assert_eq!(inbound["up_mbps"], 100);
+        assert_eq!(inbound["listen_port"], ib.port);
+
+        // masquerade + obfs conflict, file:// and bad hopping rejected.
+        ib.settings["obfsPassword"] = json!("obfspw");
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.settings = json!({ "password": "p1", "masquerade": "file:///etc" });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.settings = json!({ "password": "p1", "portHopping": "80-30000" });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.settings = json!({ "password": "p1", "backendPort": 8443 });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+    }
+
+    #[test]
+    fn ss_subscription_users_render_gate() {
+        let clients: HashMap<i64, Vec<ClientCred>> =
+            HashMap::from([(3, vec![admin_cred()])]);
+        // Legacy method + switch on: per-subscription clients rendered.
+        let mut ib = sample_inbound(3, "shadowsocks");
+        ib.settings = json!({
+            "method": "aes-256-gcm", "password": "shared",
+            "ssSubscriptionUsers": true
+        });
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let settings = &cfg["inbounds"][0]["settings"];
+        assert_eq!(settings["clients"][0]["password"], "admin-pw");
+        assert_eq!(settings["clients"][0]["email"], "admin");
+        // Switch off: shared password only, no clients.
+        ib.settings["ssSubscriptionUsers"] = json!(false);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["inbounds"][0]["settings"].get("clients").is_none());
+        // 2022 + switch off on sing-box: no users either.
+        let server_psk = generate_ss2022_password("2022-blake3-aes-128-gcm");
+        ib.settings = json!({
+            "method": "2022-blake3-aes-128-gcm", "password": server_psk,
+            "ssSubscriptionUsers": false
+        });
+        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["inbounds"][0].get("users").is_none());
+        // sing-box legacy + switch on is an explicit error.
+        ib.settings = json!({
+            "method": "aes-256-gcm", "password": "shared",
+            "ssSubscriptionUsers": true
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+    }
+
+    #[test]
+    fn snell_mode_and_mieru_mtu_render() {
+        let mut ib = sample_inbound(4, "snell");
+        ib.settings = json!({
+            "password": "psk-psk-psk-psk", "snellVersion": 6, "snellMode": "unshaped"
+        });
+        assert!(validate_inbound_combo("snell", &ib).is_ok());
+        let (files, _, _) = render_snell(&[&ib]).unwrap();
+        assert!(files[0].content.contains("mode = unshaped"), "{}", files[0].content);
+        assert!(files[0].content.contains("dns-ip-preference = default"));
+        // Mode on v5 and unsafe-raw are explicit errors.
+        ib.settings["snellVersion"] = json!(5);
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+        ib.settings["snellVersion"] = json!(6);
+        ib.settings["snellMode"] = json!("unsafe-raw");
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+        // Advanced JSON on snell has nowhere to merge.
+        ib.settings["snellMode"] = json!("unshaped");
+        ib.extra = json!({ "sniffing": { "enabled": true } });
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+
+        let mut m1 = sample_inbound(5, "mieru");
+        m1.settings = json!({
+            "password": "p1", "mtu": 1400,
+            "mieruMultiplexing": "MULTIPLEXING_HIGH",
+            "mieruHandshakeMode": "HANDSHAKE_NO_WAIT"
+        });
+        m1.transport = json!({ "type": "tcp" });
+        assert!(validate_inbound_combo("mieru", &m1).is_ok());
+        let clients: HashMap<i64, Vec<ClientCred>> = HashMap::new();
+        let (files, _, _) = render_mieru(&[&m1], &clients).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["mtu"], 1400);
+        // Per-inbound processes: differing MTU across inbounds on one
+        // kernel is fine, each process carries its own.
+        let mut m2 = sample_inbound(6, "mieru");
+        m2.settings = json!({ "password": "p2", "mtu": 1280 });
+        m2.transport = json!({ "type": "tcp" });
+        let (files, _, processes) = render_mieru(&[&m1, &m2], &clients).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(processes.len(), 2);
+        let cfg2: Value = serde_json::from_str(&files[1].content).unwrap();
+        assert_eq!(cfg2["mtu"], 1280);
+        // Invalid enum values error at validation.
+        m1.settings["mieruMultiplexing"] = json!("MULTIPLEXING_TURBO");
+        assert!(validate_inbound_combo("mieru", &m1).is_err());
+    }
+
+    #[test]
+    fn client_dedupe_exact_and_conflict_not_merged() {
+        let ib = sample_inbound(7, "vless");
+        let cred = |id: i64, uuid: &str, pw: &str| ClientCred {
+            subscription_id: id,
+            uuid: uuid.into(),
+            password: pw.into(),
+        };
+        let mut clients = HashMap::new();
+        clients.insert(7, vec![
+            cred(0, "admin-uuid", "admin-pw"),
+            cred(0, "admin-uuid", "admin-pw"), // exact repeat (relay lines)
+            cred(42, "shared-uuid", "pw-42"),
+            cred(42, "shared-uuid", "pw-42"), // exact repeat
+            cred(42, "other-uuid", "pw-x"),   // same identity, other cred
+            cred(43, "shared-uuid", "pw-43"), // different identity, same UUID
+        ]);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let rendered = cfg["inbounds"][0]["settings"]["clients"].as_array().unwrap();
+        // Exact repeats and the same-identity variant collapse; the
+        // cross-identity UUID conflict is kept, not silently merged.
+        let emails: Vec<&str> = rendered.iter().map(|c| c["email"].as_str().unwrap()).collect();
+        assert_eq!(emails, vec!["admin", "sub-42", "sub-43"]);
+        assert_eq!(rendered[1]["id"], "shared-uuid");
+
+        // Username-keyed protocols: shared password is not a conflict.
+        let ib = sample_inbound(8, "socks");
+        let mut clients = HashMap::new();
+        clients.insert(8, vec![cred(1, "u1", "same-pw"), cred(2, "u2", "same-pw")]);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(
+            cfg["inbounds"][0]["settings"]["accounts"].as_array().unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn singbox_naive_users_use_username_field() {
+        // sing-box naive inbound users are {username, password};
+        // trojan/anytls keep {name, password}.
+        for (proto, field) in [("naive", "username"), ("trojan", "name"), ("anytls", "name")] {
+            let mut ib = sample_inbound(9, proto);
+            ib.security = json!({ "type": "tls", "sni": "n.example.com" });
+            let mut clients = HashMap::new();
+            clients.insert(9, vec![ClientCred {
+                subscription_id: 42,
+                uuid: "u".into(),
+                password: "pw".into(),
+            }]);
+            let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+            let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+            let user = &cfg["inbounds"][0]["users"][0];
+            assert_eq!(user[field], "sub-42", "{proto}: {user}");
+            assert_eq!(user["password"], "pw");
+            let other = if field == "username" { "name" } else { "username" };
+            assert!(user.get(other).is_none(), "{proto}: {user}");
+        }
+    }
+
+    #[test]
+    fn chain_cycle_split_lenient_diamond_and_budget() {
+        // Stored split rules the renderer honors (action casing /
+        // whitespace, string outboundId, missing action) must also
+        // be visible to cycle detection.
+        for rules in [
+            json!([{ "domains": ["a.example.com"], "action": " Proxy ", "outboundId": "1" }]),
+            json!([{ "domains": ["a.example.com"], "outboundId": 1 }]),
+        ] {
+            let mut ib = sample_inbound(1, "vless");
+            ib.outbound_id = 2;
+            let mut t = sample_target(2, "vless", 1);
+            t.split_rules = rules;
+            let chain = ChainCtx::from_targets(vec![t], admin_cred());
+            let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+            assert!(e.contains("成环"), "{e}");
+        }
+
+        // Diamond split graph: 13 layers x 2, each referencing both
+        // nodes of the next layer. Memoized DFS is linear; naive
+        // path-walking is 2^12 walks per source.
+        let layers = 13i64;
+        let mut targets = Vec::new();
+        for l in 0..layers {
+            for k in 0..2i64 {
+                let id = 100 + l * 2 + k;
+                let mut t = sample_target(id, "vless", 1);
+                if l + 1 < layers {
+                    t.split_rules = json!([
+                        { "domains": ["a.example.com"], "action": "proxy", "outboundId": 100 + (l + 1) * 2 },
+                        { "domains": ["b.example.com"], "action": "proxy", "outboundId": 101 + (l + 1) * 2 },
+                    ]);
+                }
+                targets.push(t);
+            }
+        }
+        let mut ib = sample_inbound(1, "vless");
+        ib.split_rules = json!([
+            { "domains": ["a.example.com"], "action": "proxy", "outboundId": 100 },
+            { "domains": ["b.example.com"], "action": "proxy", "outboundId": 101 },
+        ]);
+        let chain = ChainCtx::from_targets(targets, admin_cred());
+        assert!(render_singbox(&[&ib], &HashMap::new(), &chain).is_ok());
+
+        // Edge-visit budget: 100 mids each referencing 100 leaves
+        // exceeds the cap and errors explicitly instead of hanging.
+        let proxy_rules = |ids: std::ops::Range<i64>| -> Value {
+            Value::Array(ids.map(|id| json!({
+                "domains": ["a.example.com"], "action": "proxy", "outboundId": id,
+            })).collect())
+        };
+        let mut targets = Vec::new();
+        let mut t2 = sample_target(2, "vless", 1);
+        t2.split_rules = proxy_rules(1000..1100);
+        targets.push(t2);
+        for mid in 1000..1100 {
+            let mut t = sample_target(mid, "vless", 1);
+            t.split_rules = proxy_rules(2000..2100);
+            targets.push(t);
+        }
+        for leaf in 2000..2100 {
+            targets.push(sample_target(leaf, "vless", 1));
+        }
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 2;
+        let chain = ChainCtx::from_targets(targets, admin_cred());
+        let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+        assert!(e.contains("上限"), "{e}");
+
+        // Shared target: the second source inbound closes a loop
+        // through an outbound already built for the first source.
+        let ib_a = {
+            let mut ib = sample_inbound(1, "vless");
+            ib.outbound_id = 2;
+            ib
+        };
+        let ib_b = {
+            let mut ib = sample_inbound(3, "vless");
+            ib.outbound_id = 2;
+            ib
+        };
+        let mut t2 = sample_target(2, "vless", 1);
+        t2.outbound_id = 3;
+        let t3 = sample_target(3, "vless", 1);
+        let chain = ChainCtx::from_targets(vec![t2, t3], admin_cred());
+        let e = expect_err(render_xray(&[&ib_a, &ib_b], &HashMap::new(), &chain));
+        assert!(e.contains("成环"), "{e}");
+    }
+
+    #[test]
+    fn relay_whitelist_reads_live_db_state() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT,
+               server_ip_v4 TEXT, server_ip_v6 TEXT);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER,
+               port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY,
+               inbound_id INTEGER, forward_id INTEGER);
+             INSERT INTO node VALUES (2, 'relay.example.com', '203.0.113.9', '');
+             INSERT INTO forward VALUES (10, 1);
+             INSERT INTO forward_port VALUES (10, 2, 31000, 0);
+             INSERT INTO node_inbound_relay VALUES (1, 5, 10);",
+        )
+        .unwrap();
+        let mut ib = sample_inbound(5, "vless");
+        ib.relay_whitelist = true;
+        // Hostname in server_ip, literal in server_ip_v4.
+        let allow = build_allow_list(&conn, &ib).unwrap().unwrap();
+        assert!(allow.iter().any(|c| c == "203.0.113.9/32"), "{allow:?}");
+        assert!(allow.iter().any(|c| c == "127.0.0.1/32"), "{allow:?}");
+        // Node IP change is picked up on the next render (no cache).
+        conn.execute("UPDATE node SET server_ip_v4 = '198.51.100.4'", []).unwrap();
+        let allow = build_allow_list(&conn, &ib).unwrap().unwrap();
+        assert!(allow.iter().any(|c| c == "198.51.100.4/32"), "{allow:?}");
+        assert!(!allow.iter().any(|c| c == "203.0.113.9/32"), "{allow:?}");
+        // Disabled forward no longer whitelists its node, matching
+        // the subscription relay-entry口径.
+        conn.execute("UPDATE forward SET status = 0", []).unwrap();
+        let allow = build_allow_list(&conn, &ib).unwrap().unwrap();
+        assert!(!allow.iter().any(|c| c == "198.51.100.4/32"), "{allow:?}");
+        // Enabled relay node with no parseable IP: explicit error.
+        conn.execute_batch(
+            "UPDATE forward SET status = 1;
+             UPDATE node SET server_ip_v4 = '';",
+        )
+        .unwrap();
+        let e = expect_err(build_allow_list(&conn, &ib));
+        assert!(e.contains("没有可用的 IP"), "{e}");
+    }
+
+    #[test]
+    fn mieru_users_isolated_per_inbound() {
+        let mut m1 = sample_inbound(5, "mieru");
+        m1.transport = json!({ "type": "tcp" });
+        let mut m2 = sample_inbound(6, "mieru");
+        m2.transport = json!({ "type": "udp" });
+        let cred = |id: i64, pw: &str| ClientCred {
+            subscription_id: id,
+            uuid: String::new(),
+            password: pw.into(),
+        };
+        let clients = HashMap::from([
+            (5, vec![cred(1, "pw-1")]),
+            (6, vec![cred(2, "pw-2"), cred(0, "admin-pw")]),
+        ]);
+        let (files, _, processes) = render_mieru(&[&m1, &m2], &clients).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(processes.len(), 2);
+        let cfg1: Value = serde_json::from_str(&files[0].content).unwrap();
+        let cfg2: Value = serde_json::from_str(&files[1].content).unwrap();
+        // Each process binds only its own port with only its own users:
+        // sub-1 cannot authenticate on inbound 6's port and vice versa.
+        assert_eq!(cfg1["portBindings"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg1["portBindings"][0]["port"], m1.port);
+        assert_eq!(cfg1["users"], json!([{ "name": "sub-1", "password": "pw-1" }]));
+        assert_eq!(cfg2["portBindings"][0]["port"], m2.port);
+        assert_eq!(cfg2["portBindings"][0]["protocol"], "UDP");
+        assert_eq!(cfg2["users"].as_array().unwrap().len(), 2);
+        assert!(!files[1].content.contains("sub-1"));
+        // Distinct config files and RPC sockets per process.
+        assert_ne!(files[0].name, files[1].name);
+        assert_ne!(processes[0].name, processes[1].name);
+        assert_ne!(
+            processes[0].env.get("MITA_UDS_PATH"),
+            processes[1].env.get("MITA_UDS_PATH")
+        );
+        assert_eq!(
+            processes[0].env.get("MITA_CONFIG_JSON_FILE"),
+            Some(&files[0].name)
+        );
+    }
+
+    #[test]
+    fn subscription_owner_gate() {
+        let now = 1_000_000;
+        assert!(subscription_owner_active(0, false, 0, 0, now));
+        assert!(subscription_owner_active(5, true, 1, 0, now));
+        assert!(subscription_owner_active(5, true, 1, now + 1, now));
+        assert!(!subscription_owner_active(5, false, 1, 0, now));
+        assert!(!subscription_owner_active(5, true, 0, 0, now));
+        assert!(!subscription_owner_active(5, true, 1, now, now));
+    }
+
+    #[test]
+    fn external_chain_target_keeps_upstream_credential() {
+        let mut t = sample_target(2, "vless", 0);
+        t.external = true;
+        t.settings = json!({ "uuid": "upstream-uuid" });
+        assert!(!t.is_local());
+        let chain = ChainCtx::from_targets(vec![t], admin_cred());
+        let cred = target_cred(&chain, chain.targets.get(&2).unwrap());
+        assert_eq!(cred.uuid, "upstream-uuid");
+        assert_ne!(cred.uuid, admin_cred().uuid);
+    }
+
+    #[test]
+    fn rotate_single_credential_skips_external_and_rotates_shadowtls() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_inbound (
+                id INTEGER PRIMARY KEY, protocol TEXT, settings TEXT,
+                security TEXT, source_id INTEGER DEFAULT 0,
+                external INTEGER DEFAULT 0, updated_time INTEGER DEFAULT 0
+            );
+            INSERT INTO node_inbound VALUES
+                (1, 'snell', '{\"password\":\"old-snell\"}', '{}', 0, 0, 0),
+                (2, 'snell', '{\"password\":\"upstream\"}', '{}', 0, 1, 0),
+                (3, 'shadowsocks',
+                 '{\"method\":\"aes-256-gcm\",\"password\":\"old-ss\",\"ssSubscriptionUsers\":true}',
+                 '{\"type\":\"shadowtls\",\"shadowTlsPassword\":\"old-st\"}', 0, 0, 0);",
+        )
+        .unwrap();
+        rotate_single_credential_inbound_ids(&conn, &HashSet::from([1, 2, 3]));
+        let get = |id: i64, col: &str| -> String {
+            conn.query_row(
+                &format!("SELECT {col} FROM node_inbound WHERE id = ?1"),
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!get(1, "settings").contains("old-snell"));
+        assert!(get(2, "settings").contains("upstream"));
+        // Per-user SS keeps its server PSK; ShadowTLS wrapper rotates.
+        assert!(get(3, "settings").contains("old-ss"));
+        assert!(!get(3, "security").contains("old-st"));
+    }
+
+    #[test]
+    fn kernel_download_url_expansion() {
+        assert_eq!(
+            expand_kernel_download_url(
+                "https://github.com/XTLS/Xray-core/releases/download/v{VERSION}/Xray-linux-{ARCH}.zip",
+                "v25.1.1",
+                "64"
+            ),
+            "https://github.com/XTLS/Xray-core/releases/download/v25.1.1/Xray-linux-64.zip"
+        );
+        assert_eq!(
+            expand_kernel_download_url(
+                "https://github.com/SagerNet/sing-box/releases/download/v{VERSION}/sing-box-{VERSION}-linux-{ARCH}-musl.tar.gz",
+                "1.14.9",
+                "arm64"
+            ),
+            "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-arm64-musl.tar.gz"
+        );
+        // Snell latest: the template already carries the pinned
+        // version, only {ARCH} expands.
+        assert_eq!(
+            expand_kernel_download_url(
+                "https://dl.nssurge.com/snell/snell-server-v5.0.1-linux-{ARCH}.zip",
+                "latest",
+                "aarch64"
+            ),
+            "https://dl.nssurge.com/snell/snell-server-v5.0.1-linux-aarch64.zip"
+        );
     }
 }

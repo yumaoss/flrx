@@ -1,0 +1,1729 @@
+//! Agent self-upgrade / rollback (node upgrade feature).
+//!
+//! Security model: the panel only sends a version string. The agent
+//! constructs the download URL itself from the fixed official repo
+//! (github.com/yumaoss/flrx), fetches `checksums.txt` from the same
+//! release, and refuses to install anything whose SHA-256 does not
+//! match the pinned checksum. No URL or mirror is accepted from the
+//! panel.
+//!
+//! Panel channel: agents that cannot reach GitHub (e.g. port 443
+//! blocked) may instead fetch the same release files from the panel
+//! itself, which caches them. The panel then also sends a
+//! short-lived download token and the bundle's pinned SHA-256, but
+//! still no URL: the endpoint is built from the agent's own panel
+//! config, redirects are refused outright (so the panel cannot
+//! bounce the agent to an external host), and `checksums.txt` from
+//! the panel must agree with the pinned hash before the bundle is
+//! even downloaded. The token never appears in logs or errors.
+//!
+//! Install strategy: back up the running binary to `<exe>.bak`, then
+//! atomically rename the verified new binary over `<exe>` and restart
+//! (systemd unit restart when running under systemd, otherwise exec
+//! self with the original arguments). The bundle download, checksum,
+//! tar extraction, and every install copy are streamed through temp
+//! files on disk: a 256 MiB bundle/binary is never held in memory,
+//! let alone copied several times over.
+//!
+//! Sandbox caveat: the shipped systemd unit runs the agent as the
+//! unprivileged `flyx-agent` user with `ProtectSystem=strict`, so
+//! `/usr/local/bin` is read-only inside the namespace and the atomic
+//! replace will fail there. In that case the verified binary is
+//! staged under `<data_dir>/upgrade/` and exec'd from there so the
+//! upgrade takes effect immediately; the response message says so
+//! explicitly because a later service restart would revert to the
+//! old binary until an operator installs the staged file (or the
+//! unit is adjusted to make the binary path writable).
+
+use anyhow::{anyhow, bail, Context, Result};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+use tracing::{info, warn};
+
+const RELEASE_REPO: &str = "yumaoss/flrx";
+const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_AGENT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CHECKSUMS_BYTES: u64 = 1024 * 1024;
+/// Backup/rollback copies of an already-installed binary may exceed
+/// the release cap; streaming keeps memory flat regardless.
+const MAX_BACKUP_BYTES: u64 = 1024 * 1024 * 1024;
+/// Cap on decompressed bytes scanned while looking for the agent
+/// entry, so a gzip bomb in a non-target entry cannot burn unbounded
+/// CPU (the bundle itself is already capped at 256 MiB compressed).
+const MAX_DECOMPRESSED_SCAN_BYTES: u64 = 1024 * 1024 * 1024;
+
+// Timeout alignment with the panel (routes/node.rs): the panel waits
+// 300s for the AgentUpgrade command response (120s for rollback,
+// which is local file work plus the 10s smoke test). The agent's
+// whole download+verify+install budget stays explicitly below the
+// panel's 300s so the panel hears the real outcome instead of a
+// command timeout while the agent keeps going.
+const PANEL_UPGRADE_TIMEOUT: Duration = Duration::from_secs(300);
+const AGENT_UPGRADE_BUDGET: Duration = Duration::from_secs(270);
+const CHECKSUMS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Reserved out of the budget for extraction, the smoke test, and
+/// the install copies after the bundle download finishes.
+const INSTALL_RESERVE: Duration = Duration::from_secs(30);
+const SMOKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bundle download timeout given time already spent (checksums):
+/// whatever remains of the agent budget after reserving install
+/// time. Worst case 30s checksums + 210s bundle + 30s install =
+/// 270s < the panel's 300s.
+fn bundle_download_timeout(elapsed: Duration) -> Result<Duration> {
+    AGENT_UPGRADE_BUDGET
+        .checked_sub(elapsed + INSTALL_RESERVE)
+        .filter(|t| *t >= Duration::from_secs(10))
+        .ok_or_else(|| {
+            anyhow!(
+                "升级总预算已耗尽（已用 {}s，上限 {}s，面板等待上限 {}s），已中止",
+                elapsed.as_secs(),
+                AGENT_UPGRADE_BUDGET.as_secs(),
+                PANEL_UPGRADE_TIMEOUT.as_secs()
+            )
+        })
+}
+
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
+fn staging_dir() -> PathBuf {
+    DATA_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("/var/lib/flyx-agent"))
+        .join("upgrade")
+}
+
+/// Validate and normalize a release version: `v4.1.0` / `4.1.0` /
+/// `4.1.0-rc.1` -> `4.1.0` / `4.1.0-rc.1`. Anything else (paths,
+/// URLs, shell metacharacters, `latest`) is rejected.
+pub fn normalize_version(raw: &str) -> Result<String> {
+    let v = raw.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        bail!("版本号格式无效: {raw}");
+    }
+    if let Some(pre) = pre {
+        if pre.is_empty()
+            || pre.len() > 32
+            || !pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            || pre.starts_with('.')
+            || pre.ends_with('.')
+            || pre.contains("..")
+        {
+            bail!("版本号格式无效: {raw}");
+        }
+        return Ok(format!("{core}-{pre}"));
+    }
+    Ok(core.to_string())
+}
+
+fn version_key(v: &str) -> ((u64, u64, u64), Option<Vec<String>>) {
+    let v = v.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let mut nums = [0u64; 3];
+    for (i, part) in core.split('.').take(3).enumerate() {
+        nums[i] = part.parse().unwrap_or(0);
+    }
+    (
+        (nums[0], nums[1], nums[2]),
+        pre.map(|p| p.split('.').map(|x| x.to_string()).collect()),
+    )
+}
+
+/// Semver-ish ordering (release > prerelease of same core).
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let (core_a, pre_a) = version_key(a);
+    let (core_b, pre_b) = version_key(b);
+    match core_a.cmp(&core_b) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    match (pre_a, pre_b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            for i in 0..pa.len().max(pb.len()) {
+                match (pa.get(i), pb.get(i)) {
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(x), Some(y)) => {
+                        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            _ => x.cmp(y),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    (None, None) => break,
+                }
+            }
+            Ordering::Equal
+        }
+    }
+}
+
+pub fn is_downgrade(target: &str, current: &str) -> bool {
+    compare_versions(target, current) == Ordering::Less
+}
+
+/// (EI_CLASS, EI_DATA, e_machine) from an ELF header.
+pub fn parse_elf_header(bytes: &[u8]) -> Result<(u8, u8, u16)> {
+    if bytes.len() < 20 || &bytes[..4] != b"\x7fELF" {
+        bail!("不是 ELF 可执行文件");
+    }
+    let class = bytes[4];
+    let data = bytes[5];
+    let machine = match data {
+        1 => u16::from_le_bytes([bytes[18], bytes[19]]),
+        2 => u16::from_be_bytes([bytes[18], bytes[19]]),
+        _ => bail!("ELF 字节序标识无效"),
+    };
+    let e_type = match data {
+        1 => u16::from_le_bytes([bytes[16], bytes[17]]),
+        _ => u16::from_be_bytes([bytes[16], bytes[17]]),
+    };
+    if e_type != 2 && e_type != 3 {
+        bail!("ELF 类型不是可执行文件/PIE（e_type={e_type}）");
+    }
+    Ok((class, data, machine))
+}
+
+fn host_elf_machine() -> Result<u16> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok(62),   // EM_X86_64
+        "aarch64" => Ok(183), // EM_AARCH64
+        other => bail!("不支持的架构 {other}，无官方发布包，请从源码构建"),
+    }
+}
+
+/// Candidate must be a 64-bit little-endian ELF for this host's
+/// architecture — a wrong-arch binary must never reach the replace
+/// step, where it would brick the agent on restart.
+pub fn validate_elf_for_host(bytes: &[u8]) -> Result<()> {
+    let (class, data, machine) = parse_elf_header(bytes)?;
+    let want = host_elf_machine()?;
+    if class != 2 || data != 1 || machine != want {
+        bail!(
+            "发布包中 flyx-agent 架构不匹配（class={class} data={data} machine={machine}，本机需要 64 位小端 machine={want}），拒绝安装"
+        );
+    }
+    Ok(())
+}
+
+/// Release asset architecture suffix for this host.
+pub fn release_arch() -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok("amd64"),
+        "aarch64" => Ok("arm64"),
+        other => bail!("不支持的架构 {other}，无官方发布包，请从源码构建"),
+    }
+}
+
+pub fn asset_name(arch: &str) -> String {
+    format!("flrx-linux-{arch}.tar.gz")
+}
+
+/// Official release download URL. Only ever built from a validated
+/// version + fixed repo; never from panel-supplied input.
+pub fn release_url(version: &str, file: &str) -> String {
+    format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/{file}")
+}
+
+/// Parse `checksums.txt` (`<sha256>  <filename>` per line, optional
+/// `*` binary marker / `./` prefix) and return the pinned hash for
+/// `asset`. Returns None when the asset is not listed.
+pub fn parse_checksum(text: &str, asset: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(hash), Some(name)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let name = name.trim_start_matches('*').trim_start_matches("./");
+        if name == asset
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Panel-channel upgrade download: fetch the release bundle and
+/// `checksums.txt` from the panel's cache instead of GitHub.
+/// `base_url` MUST come from the agent's own config
+/// (`AgentConfig::http_base_url`, same origin as the WS connection);
+/// only `token`/`sha256` are panel-supplied, and no panel-supplied
+/// URL is ever accepted.
+pub struct PanelDownload {
+    pub base_url: String,
+    pub token: String,
+    pub sha256: String,
+}
+
+// Manual Debug: the token is a credential and must never reach a log.
+impl std::fmt::Debug for PanelDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PanelDownload")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .field("sha256", &self.sha256)
+            .finish()
+    }
+}
+
+/// Validate a panel-pinned SHA-256: exactly 64 hex chars, returned
+/// lowercased. Anything else is rejected before any download.
+pub fn validate_sha256_hex(raw: &str) -> Result<String> {
+    let v = raw.trim();
+    if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("面板下发的 sha256 格式无效（须为 64 位十六进制），拒绝升级");
+    }
+    Ok(v.to_ascii_lowercase())
+}
+
+/// Validate the download token's charset. Tokens are expected to be
+/// URL-safe already; whitespace/control/non-ASCII is rejected, and
+/// anything outside the RFC 3986 unreserved set is percent-encoded
+/// when the URL is built, so a token can never break out of its
+/// query parameter.
+fn validate_panel_token(token: &str) -> Result<()> {
+    if token.is_empty() || token.len() > 1024 {
+        bail!("面板下发的下载令牌为空或过长，拒绝升级");
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("面板下发的下载令牌含非法字符，拒绝升级");
+    }
+    Ok(())
+}
+
+fn percent_encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Validate the panel base URL (agent's own config): http(s) origin
+/// with no query/fragment/userinfo, returned without trailing `/`.
+fn normalize_panel_base_url(raw: &str) -> Result<String> {
+    let base = raw.trim().trim_end_matches('/');
+    let rest = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .ok_or_else(|| anyhow!("面板地址不是 http(s) URL，无法走面板通道升级"))?;
+    if rest.is_empty()
+        || rest.bytes().any(|b| !b.is_ascii_graphic())
+        || rest.contains(['?', '#', '@'])
+    {
+        bail!("面板地址格式无效，无法走面板通道升级");
+    }
+    Ok(base.to_string())
+}
+
+/// Panel release endpoint for one file:
+/// `{base}/api/v1/open_api/agent/release/v{version}/{file}?token={token}`.
+/// `version` is normalized here so the `v` prefix is added exactly
+/// once; `file` is restricted to the two release files the agent
+/// ever fetches. The returned URL contains the token — never log it;
+/// use [`panel_release_label`] for messages.
+pub fn panel_release_url(base_url: &str, version: &str, file: &str, token: &str) -> Result<String> {
+    if file != "checksums.txt"
+        && file != asset_name("amd64")
+        && file != asset_name("arm64")
+    {
+        bail!("面板通道不允许下载文件 {file}");
+    }
+    validate_panel_token(token)?;
+    let base = normalize_panel_base_url(base_url)?;
+    let version = normalize_version(version)?;
+    Ok(format!(
+        "{base}/api/v1/open_api/agent/release/v{version}/{file}?token={}",
+        percent_encode_query_value(token)
+    ))
+}
+
+/// Token-free form of the panel endpoint, safe for logs/errors.
+fn panel_release_label(base_url: &str, version: &str, file: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    format!("{base}/api/v1/open_api/agent/release/v{version}/{file}?token=<redacted>")
+}
+
+/// Cross-check panel-served `checksums.txt` against the hash the
+/// panel pinned in the upgrade command. Both must agree: this stops
+/// a stale/poisoned panel cache (or a checksums file swapped
+/// independently of the command) from re-pinning a different bundle
+/// than the one the panel announced. Returns the expected bundle
+/// hash on success.
+pub fn verify_panel_checksum(
+    checksums_text: &str,
+    asset: &str,
+    panel_sha256: &str,
+) -> Result<String> {
+    let pinned = validate_sha256_hex(panel_sha256)?;
+    let listed = parse_checksum(checksums_text, asset).ok_or_else(|| {
+        anyhow!(
+            "面板通道 checksums.txt 不含 {asset}（面板缓存可能未就绪或架构不符），拒绝升级"
+        )
+    })?;
+    if listed != pinned {
+        bail!(
+            "面板通道哈希不一致：checksums.txt 中 {asset} 为 {listed}，面板下发 sha256 为 {pinned}，拒绝升级（请检查面板发布包缓存）"
+        );
+    }
+    Ok(pinned)
+}
+
+fn hex_digest(hasher: Sha256) -> String {
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Stream-copy at most `cap` bytes; one byte over the cap is an
+/// error. Memory stays flat regardless of the sizes involved.
+fn copy_capped(reader: &mut impl Read, writer: &mut impl Write, cap: u64) -> Result<u64> {
+    let copied = std::io::copy(&mut reader.take(cap + 1), writer)?;
+    if copied > cap {
+        bail!("文件超过大小上限 {cap} 字节");
+    }
+    Ok(copied)
+}
+
+/// Temp file removed on drop, including error paths.
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Create a uniquely-named file with O_EXCL (never follows a
+/// pre-planted symlink) under `dir`.
+fn create_unique_file(dir: &Path, prefix: &str, mode: u32) -> Result<(TempFileGuard, std::fs::File)> {
+    std::fs::create_dir_all(dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
+    #[cfg(not(unix))]
+    let _ = mode;
+    for _ in 0..16 {
+        let path = dir.join(format!("{prefix}{}", unique_suffix()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&path) {
+            Ok(file) => {
+                // OpenOptions mode is masked by umask; a hardened
+                // service umask (e.g. 0027) would leave the upgraded
+                // binary 0o750 and non-executable by the service user.
+                // Pin the exact mode the caller asked for.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(mode))
+                        .with_context(|| format!("设置临时文件权限失败: {}", path.display()))?;
+                }
+                return Ok((TempFileGuard(path), file));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("创建临时文件失败: {}", path.display()))
+            }
+        }
+    }
+    bail!("无法在 {} 创建唯一临时文件", dir.display())
+}
+
+/// `label` is what error messages show; it differs from `url` on
+/// the panel channel, where the URL carries the download token.
+/// reqwest errors are stripped of their URL for the same reason.
+async fn download_capped(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+    cap: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut resp = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "flyx-agent")
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("下载失败: {label}"))?;
+    if !resp.status().is_success() {
+        bail!("下载失败: {label} 返回 HTTP {}", resp.status());
+    }
+    if let Some(len) = resp.content_length() {
+        if len > cap {
+            bail!("下载文件过大（{len} 字节，上限 {cap}）: {label}");
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url())
+        .context("读取下载内容失败")?
+    {
+        if buf.len() as u64 + chunk.len() as u64 > cap {
+            bail!("下载文件超过大小上限 {cap} 字节: {label}");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Stream a download straight to `file`, hashing as bytes arrive;
+/// returns the SHA-256 hex digest. The bundle never enters memory.
+async fn download_to_file_capped(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+    cap: u64,
+    timeout: Duration,
+    file: &mut std::fs::File,
+) -> Result<String> {
+    let mut resp = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "flyx-agent")
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .with_context(|| format!("下载失败: {label}"))?;
+    if !resp.status().is_success() {
+        bail!("下载失败: {label} 返回 HTTP {}", resp.status());
+    }
+    if let Some(len) = resp.content_length() {
+        if len > cap {
+            bail!("下载文件过大（{len} 字节，上限 {cap}）: {label}");
+        }
+    }
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url())
+        .context("读取下载内容失败")?
+    {
+        total += chunk.len() as u64;
+        if total > cap {
+            bail!("下载文件超过大小上限 {cap} 字节: {label}");
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).context("写入下载临时文件失败")?;
+    }
+    file.sync_all().context("fsync 下载临时文件失败")?;
+    Ok(hex_digest(hasher))
+}
+
+/// ELF identity from the first bytes of a file (no whole-file read).
+fn read_elf_header_file(path: &Path) -> Result<(u8, u8, u16)> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开文件失败: {}", path.display()))?;
+    let mut head = Vec::with_capacity(64);
+    std::io::Read::by_ref(&mut file)
+        .take(64)
+        .read_to_end(&mut head)
+        .with_context(|| format!("读取文件头失败: {}", path.display()))?;
+    parse_elf_header(&head)
+}
+
+fn validate_elf_file_for_host(path: &Path) -> Result<()> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开文件失败: {}", path.display()))?;
+    let mut head = Vec::with_capacity(64);
+    std::io::Read::by_ref(&mut file)
+        .take(64)
+        .read_to_end(&mut head)
+        .with_context(|| format!("读取文件头失败: {}", path.display()))?;
+    validate_elf_for_host(&head)
+}
+
+/// Extract `flyx-agent` from the release bundle tar.gz on disk,
+/// streaming only that entry to a temp file in `dest_dir`. Only a
+/// regular file whose path ends with `target/release/flyx-agent`
+/// (bundle layout) or is exactly `flyx-agent` is accepted; links
+/// and oversized entries are rejected.
+fn extract_agent_binary_file(bundle_path: &Path, dest_dir: &Path) -> Result<TempFileGuard> {
+    let bundle = std::fs::File::open(bundle_path)
+        .with_context(|| format!("打开发布包失败: {}", bundle_path.display()))?;
+    let gz = flate2::read::GzDecoder::new(bundle);
+    let mut archive = tar::Archive::new(gz.take(MAX_DECOMPRESSED_SCAN_BYTES));
+    for entry in archive.entries().context("发布包解包失败")? {
+        let mut entry = entry.context("发布包条目读取失败")?;
+        let path = entry
+            .path()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let is_agent = path == "flyx-agent" || path.ends_with("/target/release/flyx-agent");
+        if !is_agent {
+            continue;
+        }
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            bail!("发布包中 flyx-agent 不是普通文件，拒绝安装");
+        }
+        if entry.size() > MAX_AGENT_BYTES {
+            bail!("发布包中 flyx-agent 过大，拒绝安装");
+        }
+        let (guard, mut file) = create_unique_file(dest_dir, ".candidate-", 0o755)?;
+        copy_capped(&mut entry, &mut file, MAX_AGENT_BYTES)
+            .context("读取发布包中 flyx-agent 失败")?;
+        file.sync_all().context("fsync 新版 agent 候选文件失败")?;
+        drop(file);
+        validate_elf_file_for_host(guard.path())
+            .map_err(|e| anyhow!("发布包中 flyx-agent 校验失败：{e}"))?;
+        return Ok(guard);
+    }
+    bail!("发布包中未找到 flyx-agent 二进制")
+}
+
+/// Sidecar next to a `.bak`: `<bak>.sha256` in `sha256sum -c`
+/// format plus the version that was running when the backup was
+/// taken. Rollback (and the watchdog) verify the hash before the
+/// backup is installed, so a corrupted/tampered `.bak` is refused
+/// instead of executed. Backups written by older agents have no
+/// sidecar and fall back to ELF + smoke-test checks only.
+fn bak_sidecar_path(bak: &Path) -> PathBuf {
+    let mut p = bak.as_os_str().to_owned();
+    p.push(".sha256");
+    PathBuf::from(p)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开文件失败: {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("读取文件失败: {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_digest(hasher))
+}
+
+/// Record hash+version for a freshly written backup. Best effort:
+/// failure to write the sidecar must not fail the upgrade, but it
+/// is logged because rollback then has no hash to verify.
+fn write_bak_sidecar(bak: &Path) {
+    let version = crate::config::AGENT_VERSION;
+    match sha256_file(bak) {
+        Ok(hash) => {
+            let name = bak
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let content = format!("{hash}  {name}\n# flyx-agent version {version}\n");
+            if let Err(e) = crate::config::write_file_atomic(&bak_sidecar_path(bak), content.as_bytes()) {
+                warn!(%e, bak = %bak.display(), "failed to write backup hash sidecar; rollback will rely on ELF/smoke checks");
+            }
+        }
+        Err(e) => warn!(%e, bak = %bak.display(), "failed to hash backup binary for sidecar"),
+    }
+}
+
+/// Verify a backup against its sidecar when one exists. Returns the
+/// recorded version (if any) for reporting/smoke-test matching.
+fn verify_bak_sidecar(bak: &Path) -> Result<Option<String>> {
+    let sidecar = bak_sidecar_path(bak);
+    let Ok(content) = std::fs::read_to_string(&sidecar) else {
+        warn!(bak = %bak.display(), "backup has no hash sidecar (written by an older agent); relying on ELF/smoke checks");
+        return Ok(None);
+    };
+    let mut expected_hash: Option<String> = None;
+    let mut version: Option<String> = None;
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("# flyx-agent version ") {
+            version = Some(v.trim().to_string());
+        } else if expected_hash.is_none() {
+            if let Some(hash) = line.split_whitespace().next() {
+                if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    expected_hash = Some(hash.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let Some(expected) = expected_hash else {
+        bail!("备份哈希侧车 {} 格式无效，拒绝回退", sidecar.display());
+    };
+    let actual = sha256_file(bak)?;
+    if actual != expected {
+        bail!(
+            "备份二进制哈希不符（期望 {expected}，实际 {actual}），.bak 可能已损坏或被篡改，拒绝回退"
+        );
+    }
+    Ok(version)
+}
+
+fn bak_path(exe: &Path) -> PathBuf {
+    let mut name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "flyx-agent".into());
+    name.push_str(".bak");
+    exe.with_file_name(name)
+}
+
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        nanos,
+        COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    )
+}
+
+/// Stream-copy `src` to a uniquely-named temp file in `dir`
+/// (O_EXCL, never follows a pre-planted symlink), fsync, atomically
+/// rename over `dir/file_name`, then fsync the directory so a crash
+/// cannot leave a torn binary behind.
+fn write_executable_atomic_from(
+    dir: &Path,
+    file_name: &str,
+    src: &Path,
+    cap: u64,
+) -> Result<PathBuf> {
+    let (tmp, mut file) =
+        create_unique_file(dir, &format!(".{file_name}.tmp-"), 0o755)?;
+    let mut source = std::fs::File::open(src)
+        .with_context(|| format!("打开源文件失败: {}", src.display()))?;
+    copy_capped(&mut source, &mut file, cap)
+        .with_context(|| format!("复制 {} 失败", src.display()))?;
+    file.sync_all()
+        .with_context(|| format!("fsync 失败: {}", tmp.path().display()))?;
+    drop(file);
+    let dest = dir.join(file_name);
+    std::fs::rename(tmp.path(), &dest)
+        .with_context(|| format!("原子替换失败: {}", dest.display()))?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(dest)
+}
+
+/// Stream-copy `src` into a fresh temp file in `dir` (used so the
+/// rollback source backup is never overwritten before it is read).
+fn stage_copy(src: &Path, dir: &Path, prefix: &str, cap: u64) -> Result<TempFileGuard> {
+    let (guard, mut file) = create_unique_file(dir, prefix, 0o755)?;
+    let mut source = std::fs::File::open(src)
+        .with_context(|| format!("打开源文件失败: {}", src.display()))?;
+    copy_capped(&mut source, &mut file, cap)
+        .with_context(|| format!("复制 {} 失败", src.display()))?;
+    file.sync_all()
+        .with_context(|| format!("fsync 失败: {}", guard.path().display()))?;
+    Ok(guard)
+}
+
+/// Run the candidate binary with `--version` before it replaces
+/// anything. A binary that cannot even start (wrong interpreter,
+/// missing libs, corrupt) is rejected while the old agent is still
+/// intact. When `expected` is known the reported version must match.
+fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
+    // The candidate is untrusted until installed: run it dropped to
+    // nobody with all capabilities cleared, NO_NEW_PRIVS, cleared
+    // environment and rlimits, so a malicious/poisoned binary cannot
+    // inherit the agent's ambient caps (CAP_SETUID -> root) or read
+    // the agent config. If nobody cannot traverse to the staged file
+    // (spawn permission error before any candidate code runs), retry
+    // as the agent uid but still with every capability cleared.
+    let spawn = |mode: crate::privs::ChildPrivs| {
+        let mut cmd = std::process::Command::new(path);
+        cmd.arg("--version")
+            .current_dir("/")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        crate::privs::clean_env_std(&mut cmd);
+        crate::privs::harden_std(&mut cmd, mode);
+        cmd.spawn()
+    };
+    let mut child = match spawn(crate::privs::ChildPrivs::Nobody) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            warn!(%e, "smoke test as nobody could not exec staged binary; retrying with caps cleared");
+            spawn(crate::privs::ChildPrivs::ClearCaps)
+                .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))
+        }
+    };
+    // Drain both pipes concurrently with a cap so a chatty candidate
+    // cannot deadlock on a full pipe buffer or exhaust memory.
+    let drain = |pipe: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < 64 * 1024 {
+                                let take = n.min(64 * 1024 - buf.len());
+                                buf.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
+            }
+            buf
+        })
+    };
+    let out_thread = drain(child.stdout.take());
+    let err_pipe = child.stderr.take();
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = err_pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < 64 * 1024 {
+                            let take = n.min(64 * 1024 - buf.len());
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + SMOKE_TIMEOUT;
+    let status = loop {
+        match child.try_wait().context("新版 agent 冒烟测试等待失败")? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!(
+                        "新版 agent --version 冒烟测试超时（{}s），拒绝安装",
+                        SMOKE_TIMEOUT.as_secs()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+    if !status.success() {
+        bail!(
+            "新版 agent --version 冒烟测试失败（退出码 {:?}）：{}",
+            status.code(),
+            text.trim().chars().take(200).collect::<String>()
+        );
+    }
+    if let Some(version) = expected {
+        if !text.contains(version) {
+            bail!(
+                "新版 agent 版本不符：期望 v{version}，--version 输出为「{}」，拒绝安装",
+                text.trim().chars().take(200).collect::<String>()
+            );
+        }
+    }
+    Ok(())
+}
+/// systemd unit this process runs under, if any (from cgroup).
+fn systemd_unit() -> Option<String> {
+    if !Path::new("/run/systemd/system").exists() {
+        return None;
+    }
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    for line in cgroup.lines() {
+        for part in line.rsplit(':').next().unwrap_or("").split('/') {
+            if part.ends_with(".service") && !part.contains("..") {
+                return Some(part.to_string());
+            }
+        }
+    }
+    None
+}
+
+const WATCHDOG_SCRIPT: &str = r#"
+mode="$1"; unit="$2"; target="$3"; bak="$4"; pid="$5"; shift 5
+restore_file() {
+  [ -f "$bak" ] || return 1
+  # Verify the hash sidecar recorded at backup time when present;
+  # a corrupted/tampered .bak must not be restored and executed.
+  if [ -f "$bak.sha256" ]; then
+    expected=$(awk 'NR==1 {print $1}' "$bak.sha256")
+    actual=$(sha256sum "$bak" 2>/dev/null | awk '{print $1}')
+    [ -n "$expected" ] && [ "$expected" = "$actual" ] || return 1
+  fi
+  tmp="$target.rollback.$$"
+  cp "$bak" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$target"
+}
+case "$mode" in
+  systemd)
+    ok=0; i=0
+    while [ $i -lt 15 ]; do
+      sleep 3; i=$((i+1))
+      state=$(systemctl is-active "$unit" 2>/dev/null)
+      if [ "$state" = "active" ]; then
+        ok=$((ok+1)); [ $ok -ge 3 ] && exit 0
+      elif [ "$state" = "failed" ]; then
+        restore_file && systemctl restart "$unit"
+        exit 0
+      else
+        ok=0
+      fi
+    done
+    if [ "$(systemctl is-active "$unit" 2>/dev/null)" != "active" ]; then
+      restore_file && systemctl restart "$unit"
+    fi
+    ;;
+  staged-systemd)
+    # Unit ExecStart still points at the old binary, so systemd's
+    # own restart already reverts; only fix the staged file so a
+    # later manual install does not install the bad build.
+    ok=0; i=0
+    while [ $i -lt 15 ]; do
+      sleep 3; i=$((i+1))
+      state=$(systemctl is-active "$unit" 2>/dev/null)
+      mainpid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null)
+      if [ -n "$mainpid" ] && [ "$mainpid" != "0" ] && [ "$mainpid" != "$pid" ]; then
+        # Unit restarted into the old binary: staged build crashed.
+        restore_file
+        exit 0
+      fi
+      if [ "$state" = "active" ]; then
+        ok=$((ok+1)); [ $ok -ge 3 ] && exit 0
+      elif [ "$state" = "failed" ]; then
+        restore_file
+        exit 0
+      else
+        ok=0
+      fi
+    done
+    ;;
+  exec)
+    i=0
+    while [ $i -lt 10 ]; do
+      sleep 2; i=$((i+1))
+      if ! kill -0 "$pid" 2>/dev/null; then
+        if restore_file; then
+          setsid "$target" "$@" >/dev/null 2>&1 &
+        fi
+        exit 0
+      fi
+    done
+    ;;
+esac
+exit 0
+"#;
+
+/// Spawn a detached watchdog that health-checks the restarted agent
+/// and restores `.bak` if the new binary does not stay up. Best
+/// effort: under systemd we try `systemd-run` so the watchdog
+/// escapes the unit cgroup (a plain child would be killed by the
+/// very restart it is watching); unprivileged agents may be denied,
+/// in which case we fall back to a setsid child.
+fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let pid = std::process::id().to_string();
+    let mut script_args: Vec<String> = vec![
+        "sh".into(),
+        mode.into(),
+        unit.into(),
+        target.to_string_lossy().into_owned(),
+        bak.to_string_lossy().into_owned(),
+        pid,
+    ];
+    script_args.extend(args);
+
+    if mode != "exec" {
+        let unit_name = format!("flyx-upgrade-watchdog-{}", unique_suffix());
+        let spawned = crate::privs::helper_std("systemd-run")
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "systemd-run not in trusted dirs"))
+            .and_then(|mut c| {
+                c.args(["--collect", "--quiet", &format!("--unit={unit_name}"), "/bin/sh", "-c", WATCHDOG_SCRIPT])
+                    .args(&script_args)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+            });
+        match spawned {
+            Ok(_) => {
+                info!("upgrade watchdog started via systemd-run ({mode})");
+                return;
+            }
+            Err(e) => warn!(%e, "systemd-run watchdog failed; falling back to setsid child"),
+        }
+    }
+    let mut cmd = std::process::Command::new("/bin/sh");
+    crate::privs::clean_env_std(&mut cmd);
+    crate::privs::harden_std(&mut cmd, crate::privs::ChildPrivs::Helper);
+    cmd.arg("-c")
+        .arg(WATCHDOG_SCRIPT)
+        .args(&script_args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                // New session: survives our exec/exit and terminal
+                // hangups. (Escaping the systemd cgroup needs
+                // systemd-run, attempted above.)
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    match cmd.spawn() {
+        Ok(_) => info!("upgrade watchdog started ({mode})"),
+        Err(e) => warn!(%e, "failed to spawn upgrade watchdog; relying on --version smoke test"),
+    }
+}
+
+/// Restart into `exec_path` after a short delay so the command
+/// response reaches the panel first. Under systemd with the binary
+/// replaced in place, ask systemd to restart the unit; otherwise
+/// exec the (possibly staged) binary with the original arguments.
+/// A watchdog is armed first and restores `bak` if the new binary
+/// fails its post-restart health check.
+fn schedule_restart(exec_path: PathBuf, in_place: bool, bak: PathBuf) {
+    let unit = systemd_unit();
+    let (mode, unit_name) = match (&unit, in_place) {
+        (Some(u), true) => ("systemd", u.clone()),
+        (Some(u), false) => ("staged-systemd", u.clone()),
+        (None, _) => ("exec", String::new()),
+    };
+    spawn_watchdog(mode, &unit_name, &exec_path, &bak);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        if in_place {
+            if let Some(unit) = unit {
+                info!(%unit, "restarting agent via systemd after upgrade");
+                let out = match crate::privs::helper_tokio("systemctl") {
+                    Ok(mut c) => c.args(["restart", &unit]).output().await,
+                    Err(e) => Err(std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string())),
+                };
+                match out {
+                    Ok(o) if o.status.success() => return,
+                    Ok(o) => warn!(
+                        "systemctl restart {unit} failed ({}), falling back to exec",
+                        o.status
+                    ),
+                    Err(e) => warn!(%e, "systemctl restart failed, falling back to exec"),
+                }
+            }
+        }
+        info!(path = %exec_path.display(), "exec-ing agent binary after upgrade");
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new(&exec_path).args(&args).exec();
+            warn!(%err, "exec of upgraded agent failed; exiting so the supervisor restarts us");
+        }
+        std::process::exit(0);
+    });
+}
+
+pub struct UpgradeOutcome {
+    pub version: String,
+    pub message: String,
+    pub staged: bool,
+}
+
+/// Download, verify and install `version`, then schedule a restart.
+/// The caller replies to the panel before the restart fires.
+pub async fn upgrade_agent(raw_version: &str) -> Result<UpgradeOutcome> {
+    upgrade_agent_with_options(raw_version, false, None).await
+}
+
+/// Downgrades require explicit confirmation (`allow_downgrade`),
+/// enforced here on the agent as well as in the panel: an old
+/// release may reintroduce fixed vulnerabilities.
+///
+/// `panel`: when present, checksums + bundle are fetched from the
+/// panel's release cache instead of GitHub (see [`PanelDownload`]).
+/// There is deliberately no fallback between channels: a panel
+/// channel failure is reported as such, never silently retried
+/// against GitHub (which is exactly what these agents cannot reach).
+pub async fn upgrade_agent_with_options(
+    raw_version: &str,
+    allow_downgrade: bool,
+    panel: Option<PanelDownload>,
+) -> Result<UpgradeOutcome> {
+    let version = normalize_version(raw_version)?;
+    let current = crate::config::AGENT_VERSION;
+    if is_downgrade(&version, current) && !allow_downgrade {
+        bail!(
+            "目标版本 v{version} 低于当前版本 v{current}，降级需要显式确认（allowDowngrade），已拒绝"
+        );
+    }
+    // Validate panel inputs up front (pinned hash format, token
+    // charset, base URL) so a malformed command fails before any
+    // network traffic. The pinned hash is normalized once here.
+    let panel = match panel {
+        Some(mut pd) => {
+            pd.sha256 = validate_sha256_hex(&pd.sha256)?;
+            pd.base_url = normalize_panel_base_url(&pd.base_url)?;
+            validate_panel_token(&pd.token)?;
+            Some(pd)
+        }
+        None => None,
+    };
+    let started = std::time::Instant::now();
+    let arch = release_arch()?;
+    let asset = asset_name(arch);
+    // Panel channel: no redirects at all — the panel must serve the
+    // file itself, never bounce the agent to an external host.
+    // GitHub channel: only official release hosts (see policy).
+    let redirect_policy = if panel.is_some() {
+        reqwest::redirect::Policy::none()
+    } else {
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error(anyhow!("下载重定向次数过多"));
+            }
+            let url = attempt.url();
+            let host_ok = url.scheme() == "https"
+                && url.host_str().is_some_and(|h| {
+                    matches!(
+                        h.to_ascii_lowercase().as_str(),
+                        "github.com"
+                            | "objects.githubusercontent.com"
+                            | "release-assets.githubusercontent.com"
+                    )
+                })
+                && url.username().is_empty()
+                && url.password().is_none();
+            if !host_ok {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "升级下载重定向到非官方主机，拒绝",
+                ));
+            }
+            attempt.follow()
+        })
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(AGENT_UPGRADE_BUDGET)
+        .redirect(redirect_policy)
+        .build()
+        .context("创建下载客户端失败")?;
+
+    // (url, token-free label) for one release file on the active
+    // channel. The label is the only form allowed in messages.
+    let file_endpoint = |file: &str| -> Result<(String, String)> {
+        match &panel {
+            Some(pd) => Ok((
+                panel_release_url(&pd.base_url, &version, file, &pd.token)?,
+                panel_release_label(&pd.base_url, &version, file),
+            )),
+            None => {
+                let url = release_url(&version, file);
+                Ok((url.clone(), url))
+            }
+        }
+    };
+    if panel.is_some() {
+        info!(%version, %asset, "agent upgrade via panel channel");
+    }
+
+    // Checksums first: a missing asset line (e.g. arm64 before an
+    // arm64 bundle exists) is an explicit error, never a fallback.
+    // On the panel channel checksums.txt must additionally agree
+    // with the hash pinned in the upgrade command.
+    let (sums_url, sums_label) = file_endpoint("checksums.txt")?;
+    // Inner errors carry only the token-free label, so embedding
+    // them keeps the HTTP status visible in the reported message.
+    let sums = match download_capped(
+        &client,
+        &sums_url,
+        &sums_label,
+        MAX_CHECKSUMS_BYTES,
+        CHECKSUMS_TIMEOUT,
+    )
+    .await
+    {
+        Ok(sums) => sums,
+        Err(e) if panel.is_some() => bail!(
+            "面板通道下载 v{version} 的 checksums.txt 失败：{e}；请检查面板发布包缓存是否就绪、下载令牌是否过期"
+        ),
+        Err(e) => {
+            return Err(
+                e.context(format!("获取 v{version} 的 checksums.txt 失败，该版本可能不存在"))
+            )
+        }
+    };
+    let sums_text = String::from_utf8_lossy(&sums);
+    let expected = match &panel {
+        Some(pd) => verify_panel_checksum(&sums_text, &asset, &pd.sha256)?,
+        None => parse_checksum(&sums_text, &asset).ok_or_else(|| {
+            anyhow!("v{version} 发布包不含 {asset}（{arch} 架构暂无官方发布包），无法升级")
+        })?,
+    };
+
+    // Stream the bundle to a staging temp file, hashing on the way;
+    // extract only the agent entry, also streamed to a temp file.
+    let dir = staging_dir();
+    let (bundle_guard, mut bundle_file) = create_unique_file(&dir, ".bundle-", 0o600)?;
+    let (bundle_url, bundle_label) = file_endpoint(&asset)?;
+    let bundle_result = download_to_file_capped(
+        &client,
+        &bundle_url,
+        &bundle_label,
+        MAX_BUNDLE_BYTES,
+        bundle_download_timeout(started.elapsed())?,
+        &mut bundle_file,
+    )
+    .await;
+    // Panel failures get an explicit channel hint; GitHub failures
+    // keep their original message (URL + HTTP status) untouched.
+    let actual = match (&panel, bundle_result) {
+        (Some(_), Err(e)) => bail!(
+            "面板通道下载 v{version} 发布包 {asset} 失败：{e}；请检查面板发布包缓存是否就绪、下载令牌是否过期"
+        ),
+        (_, result) => result?,
+    };
+    drop(bundle_file);
+    if actual != expected {
+        bail!("SHA-256 校验失败：期望 {expected}，实际 {actual}，拒绝安装");
+    }
+    let candidate = extract_agent_binary_file(bundle_guard.path(), &dir)?;
+    drop(bundle_guard);
+    install_binary_file(
+        candidate.path(),
+        &version,
+        Some(&version),
+        MAX_AGENT_BYTES,
+    )
+}
+
+/// Verify candidate ELF matches the running binary's ELF identity,
+/// then smoke-test the candidate file. Nothing is replaced until
+/// both pass.
+fn verify_candidate_file(candidate: &Path, exe: &Path, expected: Option<&str>) -> Result<()> {
+    validate_elf_file_for_host(candidate)?;
+    if let Ok(current) = read_elf_header_file(exe) {
+        let (class, data, machine) = read_elf_header_file(candidate)?;
+        if (class, data, machine) != current {
+            let (c_class, c_data, c_machine) = current;
+            bail!(
+                "新版 agent ELF 与当前二进制不一致（class={class} data={data} machine={machine}，当前 class={c_class} data={c_data} machine={c_machine}），拒绝安装"
+            );
+        }
+    }
+    smoke_test_binary(candidate, expected)
+}
+
+fn install_binary_file(
+    binary_path: &Path,
+    version: &str,
+    expected_version: Option<&str>,
+    max_candidate_bytes: u64,
+) -> Result<UpgradeOutcome> {
+    let exe = std::env::current_exe().context("无法确定当前 agent 二进制路径")?;
+    let exe_dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
+    let exe_name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "flyx-agent".into());
+
+    verify_candidate_file(binary_path, &exe, expected_version)?;
+
+    // Preferred: back up + atomically replace in place (all copies
+    // streamed file-to-file).
+    let in_place = (|| -> Result<PathBuf> {
+        let bak = bak_path(&exe);
+        let bak_written = write_executable_atomic_from(
+            &exe_dir,
+            &format!("{exe_name}.bak"),
+            &exe,
+            MAX_BACKUP_BYTES,
+        )
+        .with_context(|| format!("备份当前二进制失败: {}", bak.display()))?;
+        write_bak_sidecar(&bak_written);
+        write_executable_atomic_from(&exe_dir, &exe_name, binary_path, max_candidate_bytes)?;
+        Ok(bak_written)
+    })();
+
+    match in_place {
+        Ok(bak) => {
+            info!(%version, exe = %exe.display(), "agent upgraded in place");
+            schedule_restart(exe, true, bak);
+            Ok(UpgradeOutcome {
+                version: version.to_string(),
+                message: format!("已升级到 v{version}，agent 正在重启"),
+                staged: false,
+            })
+        }
+        Err(e) => {
+            // Read-only binary dir (systemd sandbox): stage under the
+            // data dir, keep the backup there too, and exec the staged
+            // binary so the upgrade applies now. Say plainly that a
+            // service restart reverts until it is installed in place.
+            warn!(%e, "in-place agent replace failed; staging upgrade in data dir");
+            let dir = staging_dir();
+            let mut staged_bak = dir.join(format!("{exe_name}.bak"));
+            if let Ok(written) = write_executable_atomic_from(
+                &dir,
+                &format!("{exe_name}.bak"),
+                &exe,
+                MAX_BACKUP_BYTES,
+            ) {
+                write_bak_sidecar(&written);
+                staged_bak = written;
+            }
+            let staged =
+                write_executable_atomic_from(&dir, &exe_name, binary_path, max_candidate_bytes)
+                    .context("暂存新版 agent 二进制失败")?;
+            schedule_restart(staged.clone(), false, staged_bak);
+            Ok(UpgradeOutcome {
+                version: version.to_string(),
+                message: format!(
+                    "已下载并校验 v{version}，但二进制目录只读（systemd 沙箱），已暂存到 {} 并立即运行新版；服务重启后会回到旧版，请将暂存文件安装到 {} 以持久化",
+                    staged.display(),
+                    exe.display()
+                ),
+                staged: true,
+            })
+        }
+    }
+}
+
+/// Roll back to `<exe>.bak` (or the staged backup), swapping current
+/// and backup so a second rollback toggles back.
+pub async fn rollback_agent() -> Result<UpgradeOutcome> {
+    let exe = std::env::current_exe().context("无法确定当前 agent 二进制路径")?;
+    let exe_name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "flyx-agent".into());
+    let bak = bak_path(&exe);
+    let staged_bak = staging_dir().join(format!("{exe_name}.bak"));
+    let backup_path = if bak.is_file() {
+        bak.clone()
+    } else if staged_bak.is_file() {
+        staged_bak
+    } else {
+        bail!(
+            "没有可回退的备份二进制（{} 不存在），请先升级一次或手动恢复",
+            bak.display()
+        );
+    };
+    validate_elf_file_for_host(&backup_path)
+        .map_err(|e| anyhow!("备份二进制校验失败，拒绝回退：{e}"))?;
+    // Hash-verify against the sidecar recorded at backup time; the
+    // recorded version is then also smoke-test matched below.
+    let recorded_version = verify_bak_sidecar(&backup_path)?;
+    // Copy the backup aside first (streamed): the install path
+    // overwrites `.bak` with the current binary, which must not
+    // destroy the rollback source before it is installed.
+    let candidate = stage_copy(
+        &backup_path,
+        &staging_dir(),
+        ".rollback-candidate-",
+        MAX_BACKUP_BYTES,
+    )
+    .context("暂存备份二进制失败")?;
+    // Reuse install path: it backs up the current binary first, so
+    // rollback is itself reversible, and smoke-tests the backup.
+    let mut outcome = install_binary_file(
+        candidate.path(),
+        "rollback",
+        recorded_version.as_deref(),
+        MAX_BACKUP_BYTES,
+    )?;
+    if let Some(v) = &recorded_version {
+        outcome.version = v.clone();
+    }
+    outcome.message = if outcome.staged {
+        "已回退到备份版本（暂存运行，服务重启后回到当前版本，请手动安装暂存文件以持久化），agent 正在重启".into()
+    } else {
+        "已回退到备份版本，agent 正在重启".into()
+    };
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_normalization() {
+        assert_eq!(normalize_version("v4.1.0").unwrap(), "4.1.0");
+        assert_eq!(normalize_version("4.1.0").unwrap(), "4.1.0");
+        assert_eq!(normalize_version(" v4.1.0-rc.1 ").unwrap(), "4.1.0-rc.1");
+        for bad in ["", "latest", "4.1", "4.1.0.1", "../4.1.0", "4.1.0;rm", "v4.1.x", "4.1.0-"] {
+            assert!(normalize_version(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn release_url_is_official_only() {
+        assert_eq!(
+            release_url("4.1.0", "flrx-linux-amd64.tar.gz"),
+            "https://github.com/yumaoss/flrx/releases/download/v4.1.0/flrx-linux-amd64.tar.gz"
+        );
+        assert_eq!(asset_name("amd64"), "flrx-linux-amd64.tar.gz");
+        assert_eq!(asset_name("arm64"), "flrx-linux-arm64.tar.gz");
+    }
+
+    #[test]
+    fn checksum_parsing() {
+        let text = "abc123  other.tar.gz\n\
+                    d7d09a548f227f1a2e87aa34abec0a46cc47f6e58d39a456ddcbd9c982adf4fb  flrx-linux-amd64.tar.gz\n\
+                    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA *flrx-linux-arm64.tar.gz\n";
+        assert_eq!(
+            parse_checksum(text, "flrx-linux-amd64.tar.gz").as_deref(),
+            Some("d7d09a548f227f1a2e87aa34abec0a46cc47f6e58d39a456ddcbd9c982adf4fb")
+        );
+        assert_eq!(
+            parse_checksum(text, "flrx-linux-arm64.tar.gz").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(parse_checksum(text, "missing.tar.gz"), None);
+        assert_eq!(parse_checksum("notahash  flrx-linux-amd64.tar.gz", "flrx-linux-amd64.tar.gz"), None);
+    }
+
+    #[test]
+    fn panel_release_url_building() {
+        // Version normalized, exactly one `v` prefix; trailing slash
+        // on the base tolerated.
+        assert_eq!(
+            panel_release_url(
+                "http://203.0.113.7:6365/",
+                "v4.1.0",
+                "checksums.txt",
+                "tok123"
+            )
+            .unwrap(),
+            "http://203.0.113.7:6365/api/v1/open_api/agent/release/v4.1.0/checksums.txt?token=tok123"
+        );
+        assert_eq!(
+            panel_release_url(
+                "https://panel.example.com",
+                "4.1.0-rc.1",
+                "flrx-linux-amd64.tar.gz",
+                "a-b_c.d~e"
+            )
+            .unwrap(),
+            "https://panel.example.com/api/v1/open_api/agent/release/v4.1.0-rc.1/flrx-linux-amd64.tar.gz?token=a-b_c.d~e"
+        );
+        // Token is percent-encoded: it cannot break out of the query.
+        let url = panel_release_url(
+            "http://panel:6365",
+            "4.1.0",
+            "checksums.txt",
+            "a&b=c+d/e",
+        )
+        .unwrap();
+        assert!(url.ends_with("?token=a%26b%3Dc%2Bd%2Fe"), "{url}");
+        // Only the two release files; no path traversal via file,
+        // version, or base URL.
+        for (base, version, file, token) in [
+            ("http://panel:6365", "4.1.0", "../secret", "tok"),
+            ("http://panel:6365", "4.1.0", "flrx-linux-amd64.tar.gz/../x", "tok"),
+            ("http://panel:6365", "../4.1.0", "checksums.txt", "tok"),
+            ("ftp://panel", "4.1.0", "checksums.txt", "tok"),
+            ("http://panel:6365?x=1", "4.1.0", "checksums.txt", "tok"),
+            ("http://user@panel:6365", "4.1.0", "checksums.txt", "tok"),
+            ("http://panel:6365", "4.1.0", "checksums.txt", ""),
+            ("http://panel:6365", "4.1.0", "checksums.txt", "has space"),
+            ("http://panel:6365", "4.1.0", "checksums.txt", "line\nbreak"),
+        ] {
+            assert!(
+                panel_release_url(base, version, file, token).is_err(),
+                "{base} {version} {file} {token:?}"
+            );
+        }
+        // Label never contains the token.
+        let label = panel_release_label("http://panel:6365/", "4.1.0", "checksums.txt");
+        assert_eq!(
+            label,
+            "http://panel:6365/api/v1/open_api/agent/release/v4.1.0/checksums.txt?token=<redacted>"
+        );
+        // Debug output redacts the token too.
+        let pd = PanelDownload {
+            base_url: "http://panel:6365".into(),
+            token: "supersecrettoken".into(),
+            sha256: "a".repeat(64),
+        };
+        assert!(!format!("{pd:?}").contains("supersecrettoken"));
+    }
+
+    #[test]
+    fn panel_sha256_format_validation() {
+        let good = "d7d09a548f227f1a2e87aa34abec0a46cc47f6e58d39a456ddcbd9c982adf4fb";
+        assert_eq!(validate_sha256_hex(good).unwrap(), good);
+        assert_eq!(validate_sha256_hex(&good.to_ascii_uppercase()).unwrap(), good);
+        for bad in [
+            String::new(),
+            "abc123".to_string(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "g".repeat(64),
+            format!("sha256:{good}"),
+        ] {
+            assert!(validate_sha256_hex(&bad).is_err(), "{bad:?}");
+        }
+        // Surrounding whitespace is trimmed before validation.
+        assert!(validate_sha256_hex(&format!(" {good} ")).is_ok());
+    }
+
+    #[test]
+    fn panel_checksum_must_match_pinned_hash() {
+        let asset = "flrx-linux-amd64.tar.gz";
+        let pinned = "d7d09a548f227f1a2e87aa34abec0a46cc47f6e58d39a456ddcbd9c982adf4fb";
+        let sums = format!("{pinned}  {asset}\n");
+        assert_eq!(verify_panel_checksum(&sums, asset, pinned).unwrap(), pinned);
+        // Uppercase pinned hash from the panel still matches.
+        assert!(verify_panel_checksum(&sums, asset, &pinned.to_ascii_uppercase()).is_ok());
+        // checksums.txt disagrees with the pinned hash: refuse.
+        let other = "a".repeat(64);
+        let err = verify_panel_checksum(&format!("{other}  {asset}\n"), asset, pinned)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("哈希不一致"), "{err}");
+        // Asset missing from panel checksums: refuse, no fallback.
+        assert!(verify_panel_checksum(&sums, "flrx-linux-arm64.tar.gz", pinned).is_err());
+        // Malformed pinned hash: refuse before trusting checksums.
+        assert!(verify_panel_checksum(&sums, asset, "not-a-hash").is_err());
+    }
+
+    fn elf_header(class: u8, data: u8, e_type: u16, machine: u16) -> Vec<u8> {
+        let mut b = vec![0u8; 64];
+        b[..4].copy_from_slice(b"\x7fELF");
+        b[4] = class;
+        b[5] = data;
+        b[16..18].copy_from_slice(&e_type.to_le_bytes());
+        b[18..20].copy_from_slice(&machine.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn elf_arch_validation() {
+        let host = host_elf_machine().unwrap();
+        assert!(validate_elf_for_host(&elf_header(2, 1, 3, host)).is_ok());
+        assert!(validate_elf_for_host(&elf_header(2, 1, 2, host)).is_ok());
+        // Wrong arch, 32-bit, big-endian, relocatable, non-ELF.
+        let other = if host == 62 { 183 } else { 62 };
+        assert!(validate_elf_for_host(&elf_header(2, 1, 3, other)).is_err());
+        assert!(validate_elf_for_host(&elf_header(1, 1, 3, host)).is_err());
+        assert!(validate_elf_for_host(&elf_header(2, 2, 3, host)).is_err());
+        assert!(validate_elf_for_host(&elf_header(2, 1, 1, host)).is_err());
+        assert!(validate_elf_for_host(b"#!/bin/sh\necho hi\n").is_err());
+        assert!(validate_elf_for_host(&[0x7f, b'E', b'L']).is_err());
+    }
+
+    #[test]
+    fn downgrade_detection() {
+        assert!(is_downgrade("4.0.0", "4.1.0"));
+        assert!(is_downgrade("4.1.0-rc.1", "4.1.0"));
+        assert!(is_downgrade("4.1.0-rc.1", "4.1.0-rc.2"));
+        assert!(!is_downgrade("4.1.0", "4.1.0"));
+        assert!(!is_downgrade("4.1.1", "4.1.0"));
+        assert!(!is_downgrade("4.2.0-rc.1", "4.1.0"));
+        assert_eq!(compare_versions("v4.1.0", "4.1.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn timeout_budget_stays_below_panel() {
+        // Panel waits 300s; agent budget is explicitly smaller.
+        assert!(AGENT_UPGRADE_BUDGET < PANEL_UPGRADE_TIMEOUT);
+        assert_eq!(
+            CHECKSUMS_TIMEOUT + INSTALL_RESERVE + bundle_download_timeout(CHECKSUMS_TIMEOUT).unwrap(),
+            AGENT_UPGRADE_BUDGET
+        );
+        assert_eq!(
+            bundle_download_timeout(Duration::ZERO).unwrap(),
+            Duration::from_secs(240)
+        );
+        // Budget exhausted: explicit error, no unbounded download.
+        assert!(bundle_download_timeout(Duration::from_secs(250)).is_err());
+        assert!(SMOKE_TIMEOUT <= INSTALL_RESERVE);
+    }
+
+    #[test]
+    fn copy_capped_enforces_limit() {
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(copy_capped(&mut &b"abc"[..], &mut out, 3).unwrap(), 3);
+        assert_eq!(out, b"abc");
+        let mut out: Vec<u8> = Vec::new();
+        assert!(copy_capped(&mut &b"abcd"[..], &mut out, 3).is_err());
+    }
+
+    fn temp_test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("flyx-upgrade-test-{}", unique_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_bundle(dir: &Path, entries: &[(&str, &[u8])]) -> PathBuf {
+        let bundle_path = dir.join("bundle.tar.gz");
+        let file = std::fs::File::create(&bundle_path).unwrap();
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        for (path, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, path, *data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+        bundle_path
+    }
+
+    #[test]
+    fn extract_streams_only_agent_entry_to_file() {
+        let dir = temp_test_dir();
+        let host = host_elf_machine().unwrap();
+        let mut agent = elf_header(2, 1, 3, host);
+        agent.extend_from_slice(b"payload");
+        let bundle = make_bundle(
+            &dir,
+            &[
+                ("flrx/target/release/flyx-panel", b"not the agent"),
+                ("flrx/target/release/flyx-agent", &agent),
+                ("flrx/README.md", b"docs"),
+            ],
+        );
+        let candidate = extract_agent_binary_file(&bundle, &dir).unwrap();
+        assert_eq!(std::fs::read(candidate.path()).unwrap(), agent);
+        let candidate_path = candidate.path().to_path_buf();
+        drop(candidate);
+        assert!(!candidate_path.exists(), "temp candidate cleaned up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_rejects_missing_and_non_elf_agent() {
+        let dir = temp_test_dir();
+        let bundle = make_bundle(&dir, &[("flrx/README.md", b"docs")]);
+        assert!(extract_agent_binary_file(&bundle, &dir).is_err());
+        let bundle = make_bundle(&dir, &[("flyx-agent", b"#!/bin/sh\necho hi\n")]);
+        assert!(extract_agent_binary_file(&bundle, &dir).is_err());
+        // Wrong-arch ELF is rejected at extraction, before install.
+        let other = if host_elf_machine().unwrap() == 62 { 183 } else { 62 };
+        let bundle = make_bundle(
+            &dir,
+            &[("flrx/target/release/flyx-agent", &elf_header(2, 1, 3, other))],
+        );
+        assert!(extract_agent_binary_file(&bundle, &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_install_copy_from_file() {
+        let dir = temp_test_dir();
+        let src = dir.join("candidate");
+        std::fs::write(&src, b"new-binary").unwrap();
+        std::fs::write(dir.join("flyx-agent"), b"old").unwrap();
+        let dest =
+            write_executable_atomic_from(&dir, "flyx-agent", &src, MAX_AGENT_BYTES).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        // Cap is enforced on the streamed copy.
+        assert!(write_executable_atomic_from(&dir, "flyx-agent", &src, 4).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bak_sidecar_hash_verification() {
+        let dir = temp_test_dir();
+        let bak = dir.join("flyx-agent.bak");
+        std::fs::write(&bak, b"old-binary-bytes").unwrap();
+        // No sidecar (older agent): allowed, no recorded version.
+        assert_eq!(verify_bak_sidecar(&bak).unwrap(), None);
+        write_bak_sidecar(&bak);
+        assert_eq!(
+            verify_bak_sidecar(&bak).unwrap().as_deref(),
+            Some(crate::config::AGENT_VERSION)
+        );
+        // Tampered backup is refused.
+        std::fs::write(&bak, b"evil-binary-bytes").unwrap();
+        assert!(verify_bak_sidecar(&bak).is_err());
+        // Malformed sidecar is refused, not ignored.
+        std::fs::write(bak_sidecar_path(&bak), "not-a-hash\n").unwrap();
+        assert!(verify_bak_sidecar(&bak).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

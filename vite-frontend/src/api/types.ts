@@ -18,6 +18,7 @@ export interface NodeApiItem {
   regionDetected?: string;
   expiryReminderDismissed?: number;
   syncError?: string;
+  downloadViaPanel?: boolean;
   [key: string]: unknown;
 }
 
@@ -156,6 +157,8 @@ export interface SystemUpgradeReleaseApiItem {
   publishedAt: string;
   prerelease: boolean;
   channel: "stable" | "dev";
+  releaseUrl?: string;
+  notes?: string;
 }
 
 export interface BatchOperationResult {
@@ -234,6 +237,7 @@ export interface NodeMutationPayload {
   group?: string;
   publicNote?: string;
   statusVisible?: boolean;
+  downloadViaPanel?: boolean;
   price?: number;
   currency?: string;
   trafficQuotaGb?: number;
@@ -346,6 +350,10 @@ export interface BackupImportResult {
   permissionsImported?: number;
   configsImported?: number;
   inboundsImported?: number;
+  needsSync?: boolean;
+  preview?: boolean;
+  notice?: string;
+  adminUsersSkipped?: number;
   skippedSensitive?: Array<{
     category?: string;
     identifier?: string;
@@ -444,10 +452,16 @@ export interface SystemUpgradeCapabilityApiData {
 
 export interface SystemUpgradeVersionApiData {
   currentVersion: string;
+  /** Empty until a check-updates result is cached server-side. */
   latestVersion: string;
   hasUpdate: boolean;
-  channel: "stable" | "dev";
+  /** False when latestVersion is unknown (never checked). */
+  updateKnown?: boolean;
+  checkedAt?: number;
+  channel: "stable" | "dev" | "prerelease";
   reason?: string;
+  releaseUrl?: string;
+  notes?: string;
   capability: SystemUpgradeCapabilityApiData;
 }
 
@@ -455,14 +469,6 @@ export interface SystemUpgradeCheckApiData extends SystemUpgradeVersionApiData {
   releases: SystemUpgradeReleaseApiItem[];
 }
 
-export interface SystemUpgradeRunApiData {
-  version: string;
-  channel: "stable" | "dev";
-  composeAsset: string;
-  helperContainer: string;
-  backendImageId: string;
-  message: string;
-}
 
 export interface MonitorNodeApiItem {
   id: number;
@@ -481,31 +487,6 @@ export interface MonitorTunnelApiItem {
   updatedTime: number;
 }
 
-export interface TunnelQualityHopApiItem {
-  fromNodeId: number;
-  fromNodeName: string;
-  toNodeId: number;
-  toNodeName: string;
-  latency: number;
-  loss: number;
-  targetIp?: string;
-  targetPort?: number;
-}
-
-export interface TunnelQualityCandidateHopApiItem
-  extends TunnelQualityHopApiItem {
-  fromRole: "entry" | "middle" | "exit";
-  toRole: "middle" | "exit" | "target";
-  hopIndex: number;
-  selected: boolean;
-  errorMessage?: string;
-}
-
-export interface TunnelQualityChainDetailsApiItem {
-  primaryPath?: TunnelQualityHopApiItem[];
-  candidateHops?: TunnelQualityCandidateHopApiItem[];
-}
-
 export interface TunnelQualityApiItem {
   tunnelId: number;
   entryToExitLatency: number;
@@ -517,7 +498,6 @@ export interface TunnelQualityApiItem {
   success: boolean;
   errorMessage?: string;
   timestamp: number;
-  chainDetails?: string;
 }
 
 // ---- 代理内核 / 入站 ----
@@ -610,7 +590,6 @@ export interface InboundSettings {
   snellMode?: string;
   masquerade?: string;
   obfsPassword?: string;
-  backendPort?: number;
   portHopping?: string;
   username?: string;
   decryption?: string;
@@ -800,6 +779,8 @@ export interface InboundApiItem {
   extra: string;
   shareAddressMode?: "auto" | "ipv4" | "ipv6" | "custom";
   shareAddress?: string;
+  /** Selected address family/custom host missing; shareAddress fell back. */
+  shareAddressFallback?: boolean;
   shareHost: string;
   sharePort?: number;
   muxPort?: number;
@@ -876,6 +857,9 @@ export interface InboundShareEntry {
   mihomo?: string;
   /** WireGuard client config (wg-quick format). */
   conf?: string;
+  shareAddressMode?: string;
+  /** Requested address family missing; host fell back to auto. */
+  shareAddressFallback?: boolean;
 }
 
 export interface InboundRelayApiItem {

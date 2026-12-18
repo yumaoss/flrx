@@ -1,9 +1,10 @@
 use crate::db::{get_config_value, set_config_value};
 use crate::routes::helpers::{
-    bool_field, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty, post_public_json,
+    bool_field, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty,
     resolve_public_host_port, str_field, ApiResult,
 };
 use crate::state::AppState;
+use std::collections::HashMap;
 use axum::{
     extract::{Path, Query, State},
     Json,
@@ -20,6 +21,275 @@ pub struct MetricsQuery {
     pub start: i64,
     #[serde(default)]
     pub end: i64,
+}
+
+
+/// Bucket width for chart windows: at most ~288 points, so a 24h
+/// window is returned complete (5-minute buckets) instead of being
+/// truncated by a row LIMIT to only the most recent hours.
+fn bucket_ms_for_window(start: i64, end: i64) -> i64 {
+    let window = (end - start).max(1);
+    if window <= 15 * 60_000 {
+        15_000
+    } else if window <= 3_600_000 {
+        30_000
+    } else if window <= 6 * 3_600_000 {
+        120_000
+    } else if window <= 24 * 3_600_000 {
+        300_000
+    } else {
+        // Round up to whole minutes while keeping <= ~288 buckets.
+        let raw = (window + 287) / 288;
+        ((raw + 59_999) / 60_000) * 60_000
+    }
+}
+
+fn bucket_start(ts: i64, start: i64, bucket_ms: i64) -> i64 {
+    start + ((ts - start).max(0) / bucket_ms) * bucket_ms
+}
+
+const QUALITY_FRESH_MS: i64 = 120_000;
+
+/// Latest tunnel quality from the probe rounds stored in
+/// tunnel_quality: entry->exit is the measured hop aggregate and
+/// exit->target the exit node's direct probe (jobs.rs; the exit
+/// probe does not traverse the tunnel and the UI labels it so).
+/// Stale or missing rows report -1/100 instead of a fake 0ms.
+fn tunnel_quality_latest_json(
+    conn: &rusqlite::Connection,
+    tunnel_id: i64,
+    probe_host: &str,
+    probe_port: i64,
+    now: i64,
+) -> Value {
+    let row: Option<(f64, f64, f64, f64, bool, String, i64)> = conn
+        .query_row(
+            "SELECT entry_to_exit_latency, exit_to_bing_latency,
+                    entry_to_exit_loss, exit_to_bing_loss,
+                    success, error_message, timestamp
+             FROM tunnel_quality WHERE tunnel_id = ?1
+             ORDER BY timestamp DESC LIMIT 1",
+            params![tunnel_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, i32>(4)? != 0,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let (entry_lat, exit_lat, entry_loss, exit_loss, success, error, ts) = match row {
+        Some((el, xl, elo, xlo, ok, err, ts)) if now - ts <= QUALITY_FRESH_MS => {
+            let entry_ok = el >= 0.0;
+            let mut errors = Vec::new();
+            if !entry_ok {
+                errors.push("入口→出口探测失败".to_string());
+            }
+            if !ok && !err.is_empty() {
+                errors.push(err);
+            }
+            (
+                el,
+                if ok { xl } else { -1.0 },
+                elo,
+                xlo,
+                entry_ok && ok,
+                errors.join("；"),
+                ts,
+            )
+        }
+        Some((_, _, _, _, _, _, ts)) => (
+            -1.0,
+            -1.0,
+            100.0,
+            100.0,
+            false,
+            "隧道质量探测已过期".to_string(),
+            ts,
+        ),
+        None => (
+            -1.0,
+            -1.0,
+            100.0,
+            100.0,
+            false,
+            "暂无隧道质量探测".to_string(),
+            0,
+        ),
+    };
+    json!({
+        "tunnelId": tunnel_id,
+        "entryToExitLatency": entry_lat,
+        "exitToBingLatency": exit_lat,
+        "entryToExitLoss": entry_loss,
+        "exitToBingLoss": exit_loss,
+        "probeTargetHost": if probe_host.trim().is_empty() { "www.bing.com" } else { probe_host.trim() },
+        "probeTargetPort": if probe_port > 0 { probe_port } else { 443 },
+        "success": success,
+        "errorMessage": error,
+        "timestamp": ts,
+    })
+}
+
+/// Bucketed tunnel-quality history over the full window, averaged
+/// per bucket from tunnel_quality probe rows. Failed probes
+/// (latency -1) count toward loss but not the latency average.
+fn tunnel_quality_history_json(
+    conn: &rusqlite::Connection,
+    tunnel_id: i64,
+    probe_host: &str,
+    probe_port: i64,
+    start: i64,
+    end: i64,
+) -> Vec<Value> {
+    let bucket_ms = bucket_ms_for_window(start, end);
+    // bucket -> (entry lat sum, entry ok n, entry loss sum,
+    //            exit lat sum, exit ok n, exit loss sum, total, last error)
+    let mut by_bucket: HashMap<i64, (f64, usize, f64, f64, usize, f64, usize, String)> =
+        HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT entry_to_exit_latency, exit_to_bing_latency,
+                entry_to_exit_loss, exit_to_bing_loss,
+                success, error_message, timestamp
+         FROM tunnel_quality
+         WHERE tunnel_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
+         ORDER BY timestamp ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![tunnel_id, start, end], |r| {
+            Ok((
+                r.get::<_, f64>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i32>(4)? != 0,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        }) {
+            for (el, xl, elo, xlo, ok, err, ts) in rows.flatten() {
+                let e = by_bucket
+                    .entry(bucket_start(ts, start, bucket_ms))
+                    .or_insert((0.0, 0, 0.0, 0.0, 0, 0.0, 0, String::new()));
+                if el >= 0.0 {
+                    e.0 += el;
+                    e.1 += 1;
+                }
+                e.2 += elo;
+                if ok && xl >= 0.0 {
+                    e.3 += xl;
+                    e.4 += 1;
+                }
+                e.5 += xlo;
+                e.6 += 1;
+                if !err.is_empty() {
+                    e.7 = err;
+                }
+            }
+        }
+    }
+    let mut buckets: Vec<i64> = by_bucket.keys().copied().collect();
+    buckets.sort_unstable();
+    buckets
+        .into_iter()
+        .map(|b| {
+            let (el_sum, el_n, elo_sum, xl_sum, xl_n, xlo_sum, total, err) = &by_bucket[&b];
+            let total = (*total).max(1) as f64;
+            let entry_ok = *el_n > 0;
+            let exit_ok = *xl_n > 0;
+            let mut errors = Vec::new();
+            if !entry_ok {
+                errors.push("入口→出口探测失败".to_string());
+            }
+            if !exit_ok && !err.is_empty() {
+                errors.push(err.clone());
+            }
+            json!({
+                "tunnelId": tunnel_id,
+                "entryToExitLatency": if entry_ok { el_sum / *el_n as f64 } else { -1.0 },
+                "exitToBingLatency": if exit_ok { xl_sum / *xl_n as f64 } else { -1.0 },
+                "entryToExitLoss": elo_sum / total,
+                "exitToBingLoss": xlo_sum / total,
+                "probeTargetHost": if probe_host.trim().is_empty() { "www.bing.com" } else { probe_host.trim() },
+                "probeTargetPort": if probe_port > 0 { probe_port } else { 443 },
+                "success": entry_ok && exit_ok,
+                "errorMessage": errors.join("；"),
+                "timestamp": b + bucket_ms / 2,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TunnelMetricRow {
+    ts: i64,
+    bytes_in: i64,
+    bytes_out: i64,
+    connections: i64,
+    errors: i64,
+    avg_latency_ms: f64,
+}
+
+/// tunnel_metric stores cumulative forward-flow snapshots; the chart
+/// wants per-bucket traffic. Convert snapshots to deltas (the first
+/// row may be a pre-window baseline) and sum deltas per bucket, so
+/// totals are the window's real traffic instead of snapshot sums.
+/// Counter resets (flow reset / rule recreated) count the new
+/// cumulative value as the delta since the reset.
+fn aggregate_tunnel_metric_deltas(
+    rows: &[TunnelMetricRow],
+    start: i64,
+    end: i64,
+    bucket_ms: i64,
+) -> Vec<Value> {
+    // bucket -> (in, out, conn sum, conn n, err delta, lat sum, lat n)
+    let mut buckets: HashMap<i64, (i64, i64, i64, usize, i64, f64, usize)> = HashMap::new();
+    let delta = |cur: i64, prev: i64| {
+        if cur >= prev {
+            cur - prev
+        } else {
+            cur.max(0)
+        }
+    };
+    for pair in rows.windows(2) {
+        let (prev, cur) = (&pair[0], &pair[1]);
+        if cur.ts < start || cur.ts > end {
+            continue;
+        }
+        let e = buckets
+            .entry(bucket_start(cur.ts, start, bucket_ms))
+            .or_insert((0, 0, 0, 0, 0, 0.0, 0));
+        e.0 += delta(cur.bytes_in, prev.bytes_in);
+        e.1 += delta(cur.bytes_out, prev.bytes_out);
+        e.2 += cur.connections;
+        e.3 += 1;
+        e.4 += delta(cur.errors, prev.errors);
+        if cur.avg_latency_ms > 0.0 {
+            e.5 += cur.avg_latency_ms;
+            e.6 += 1;
+        }
+    }
+    let mut keys: Vec<i64> = buckets.keys().copied().collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .map(|b| {
+            let (bin, bout, conn_sum, conn_n, errs, lat_sum, lat_n) = buckets[&b];
+            json!({
+                "timestamp": b + bucket_ms / 2,
+                "bytesIn": bin,
+                "bytesOut": bout,
+                "connections": if conn_n > 0 { conn_sum / conn_n as i64 } else { 0 },
+                "errors": errs,
+                "avgLatencyMs": if lat_n > 0 { lat_sum / lat_n as f64 } else { 0.0 },
+            })
+        })
+        .collect()
 }
 
 pub async fn monitor_nodes_list(State(state): State<AppState>) -> ApiResult {
@@ -96,18 +366,52 @@ pub async fn monitor_node_metrics(
     let now = Utc::now().timestamp_millis();
     let start = if q.start > 0 { q.start } else { now - 3_600_000 };
     let end = if q.end > 0 { q.end } else { now };
+    // Aggregate into time buckets covering the whole window (24h =
+    // 5-minute buckets); a raw LIMIT 500 silently dropped everything
+    // older than ~2h of the 15s-cadence samples.
+    let bucket_ms = bucket_ms_for_window(start, end);
     let Ok(mut stmt) = conn.prepare(
-        "SELECT id, node_id, timestamp, cpu_usage, memory_usage, disk_usage, net_in_bytes, net_out_bytes, net_in_speed, net_out_speed, load1, load5, load15, tcp_conns, udp_conns, uptime
-         FROM node_metric WHERE node_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3 ORDER BY timestamp DESC LIMIT 500",
+        "SELECT ?2 + ((timestamp - ?2) / ?4) * ?4 AS bucket,
+                AVG(cpu_usage), AVG(memory_usage), AVG(disk_usage),
+                MAX(net_in_bytes), MAX(net_out_bytes),
+                AVG(net_in_speed), AVG(net_out_speed),
+                AVG(load1), AVG(load5), AVG(load15),
+                AVG(tcp_conns), AVG(udp_conns), MAX(uptime)
+         FROM node_metric
+         WHERE node_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
+         GROUP BY bucket ORDER BY bucket ASC",
     ) else {
         return err_code(-2, "数据库错误");
     };
-    let mut items: Vec<Value> = stmt
-        .query_map(params![node_id, start, end], metric_row_to_json)
+    let items: Vec<Value> = stmt
+        .query_map(params![node_id, start, end, bucket_ms], |r| {
+            let bucket: i64 = r.get(0)?;
+            let in_bytes: i64 = r.get(4)?;
+            let out_bytes: i64 = r.get(5)?;
+            Ok(json!({
+                "id": bucket,
+                "nodeId": node_id,
+                "timestamp": bucket + bucket_ms / 2,
+                "cpuUsage": r.get::<_, f64>(1)?,
+                "memoryUsage": r.get::<_, f64>(2)?,
+                "diskUsage": r.get::<_, f64>(3)?,
+                "netInBytes": in_bytes,
+                "netOutBytes": out_bytes,
+                "bytesReceived": in_bytes,
+                "bytesTransmitted": out_bytes,
+                "netInSpeed": r.get::<_, f64>(6)?.round() as i64,
+                "netOutSpeed": r.get::<_, f64>(7)?.round() as i64,
+                "load1": r.get::<_, f64>(8)?,
+                "load5": r.get::<_, f64>(9)?,
+                "load15": r.get::<_, f64>(10)?,
+                "tcpConns": r.get::<_, f64>(11)?.round() as i64,
+                "udpConns": r.get::<_, f64>(12)?.round() as i64,
+                "uptime": r.get::<_, i64>(13)?,
+            }))
+        })
         .ok()
-        .map(|it| it.flatten().collect::<Vec<_>>())
+        .map(|it| it.flatten().collect())
         .unwrap_or_default();
-    items.reverse();
     ok(json!(items))
 }
 
@@ -166,19 +470,23 @@ pub async fn monitor_tunnels_quality(State(state): State<AppState>) -> ApiResult
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT q.tunnel_id, q.entry_to_exit_latency, q.exit_to_bing_latency, q.entry_to_exit_loss, q.exit_to_bing_loss, q.probe_target_host, q.probe_target_port, q.success, q.error_message, q.timestamp
-         FROM tunnel_quality q
-         INNER JOIN (SELECT tunnel_id, MAX(id) AS max_id FROM tunnel_quality GROUP BY tunnel_id) latest
-         ON q.id = latest.max_id",
-    ) else {
-        return err_code(-2, "数据库错误");
-    };
-    let list: Vec<Value> = stmt
-        .query_map([], tunnel_quality_row_to_json)
+    let tunnels: Vec<(i64, String, i64)> = conn
+        .prepare(
+            "SELECT id, COALESCE(probe_target_host, ''), COALESCE(probe_target_port, 0)
+             FROM tunnel WHERE status = 1 ORDER BY inx ASC, id ASC",
+        )
         .ok()
-        .map(|it| it.flatten().collect())
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+                .map(|it| it.flatten().collect())
+        })
         .unwrap_or_default();
+    let now = Utc::now().timestamp_millis();
+    let list: Vec<Value> = tunnels
+        .iter()
+        .map(|(tid, host, port)| tunnel_quality_latest_json(&conn, *tid, host, *port, now))
+        .collect();
     ok(json!(list))
 }
 
@@ -200,61 +508,71 @@ pub async fn monitor_tunnel_metrics(
     };
 
     if parts.get(1) == Some(&"quality") {
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT tunnel_id, entry_to_exit_latency, exit_to_bing_latency, entry_to_exit_loss, exit_to_bing_loss, probe_target_host, probe_target_port, success, error_message, timestamp
-             FROM tunnel_quality WHERE tunnel_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3 ORDER BY timestamp DESC LIMIT 500",
-        ) else {
-            return err_code(-2, "数据库错误");
-        };
-        let mut list: Vec<Value> = stmt
-            .query_map(params![tid, start, end], tunnel_quality_row_to_json)
+        let (host, port): (String, i64) = conn
+            .query_row(
+                "SELECT COALESCE(probe_target_host, ''), COALESCE(probe_target_port, 0)
+                 FROM tunnel WHERE id = ?1",
+                params![tid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
             .ok()
-            .map(|it| it.flatten().collect())
+            .flatten()
             .unwrap_or_default();
-        list.reverse();
-        return ok(json!(list));
+        return ok(json!(tunnel_quality_history_json(
+            &conn, tid, &host, port, start, end
+        )));
     }
 
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT id, tunnel_id, node_id, timestamp, bytes_in, bytes_out, connections, errors, avg_latency_ms
-         FROM tunnel_metric WHERE tunnel_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3 ORDER BY timestamp DESC LIMIT 500",
-    ) else {
-        return err_code(-2, "数据库错误");
-    };
-    let mut list: Vec<Value> = stmt
-        .query_map(params![tid, start, end], |r| {
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "tunnelId": r.get::<_, i64>(1)?,
-                "nodeId": r.get::<_, i64>(2)?,
-                "timestamp": r.get::<_, i64>(3)?,
-                "bytesIn": r.get::<_, i64>(4)?,
-                "bytesOut": r.get::<_, i64>(5)?,
-                "connections": r.get::<_, i64>(6)?,
-                "errors": r.get::<_, i64>(7)?,
-                "avgLatencyMs": r.get::<_, f64>(8)?,
-            }))
-        })
-        .ok()
-        .map(|it| it.flatten().collect())
-        .unwrap_or_default();
-    list.reverse();
+    // Cumulative snapshots (plus one pre-window baseline row) ->
+    // per-bucket deltas over the full window.
+    let bucket_ms = bucket_ms_for_window(start, end);
+    let mut rows: Vec<TunnelMetricRow> = Vec::new();
+    if let Ok(row) = conn.query_row(
+        "SELECT timestamp, bytes_in, bytes_out, connections, errors, avg_latency_ms
+         FROM tunnel_metric WHERE tunnel_id = ?1 AND timestamp < ?2
+         ORDER BY timestamp DESC LIMIT 1",
+        params![tid, start],
+        |r| {
+            Ok(TunnelMetricRow {
+                ts: r.get(0)?,
+                bytes_in: r.get(1)?,
+                bytes_out: r.get(2)?,
+                connections: r.get(3)?,
+                errors: r.get(4)?,
+                avg_latency_ms: r.get(5)?,
+            })
+        },
+    ) {
+        rows.push(row);
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT timestamp, bytes_in, bytes_out, connections, errors, avg_latency_ms
+         FROM tunnel_metric
+         WHERE tunnel_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
+         ORDER BY timestamp ASC",
+    ) {
+        if let Ok(mapped) = stmt.query_map(params![tid, start, end], |r| {
+            Ok(TunnelMetricRow {
+                ts: r.get(0)?,
+                bytes_in: r.get(1)?,
+                bytes_out: r.get(2)?,
+                connections: r.get(3)?,
+                errors: r.get(4)?,
+                avg_latency_ms: r.get(5)?,
+            })
+        }) {
+            rows.extend(mapped.flatten());
+        }
+    }
+    let mut list = aggregate_tunnel_metric_deltas(&rows, start, end, bucket_ms);
+    for item in &mut list {
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("tunnelId".into(), json!(tid));
+            obj.insert("nodeId".into(), json!(0));
+        }
+    }
     ok(json!(list))
-}
-
-fn tunnel_quality_row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(json!({
-        "tunnelId": r.get::<_, i64>(0)?,
-        "entryToExitLatency": r.get::<_, f64>(1)?,
-        "exitToBingLatency": r.get::<_, f64>(2)?,
-        "entryToExitLoss": r.get::<_, f64>(3)?,
-        "exitToBingLoss": r.get::<_, f64>(4)?,
-        "probeTargetHost": r.get::<_, String>(5)?,
-        "probeTargetPort": r.get::<_, i64>(6)?,
-        "success": r.get::<_, i32>(7)? != 0,
-        "errorMessage": r.get::<_, String>(8)?,
-        "timestamp": r.get::<_, i64>(9)?,
-    }))
 }
 
 pub async fn monitor_services_list(State(state): State<AppState>) -> ApiResult {
@@ -440,7 +758,19 @@ pub async fn run_service_check(
     let timeout_sec = timeout_sec.clamp(1, 60);
     let now = Utc::now().timestamp_millis();
     let (host_only, eff_port) = split_host_port_target(target, port);
-    let (success, latency_ms, err_msg_str) = if node_id > 0 && state.ws.is_node_online(node_id).await {
+    // A check pinned to a node must run on that node. When it is
+    // offline the result is explicitly unmeasured — never silently
+    // downgraded to a panel-side TCP connect (which for ICMP would
+    // also fake an ICMP result with a TCP probe to port 80).
+    let node_offline = node_id > 0 && !state.ws.is_node_online(node_id).await;
+    let (success, latency_ms, err_msg_str, status) = if node_offline {
+        (
+            false,
+            0.0,
+            "执行服务器离线，未测".to_string(),
+            "offline",
+        )
+    } else if node_id > 0 {
         match state
             .ws
             .send_command(
@@ -460,14 +790,16 @@ pub async fn run_service_check(
         {
             Ok(r) if r.success => {
                 let d = r.data.unwrap_or_else(|| json!({}));
+                let ok_flag = d.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
                 (
-                    d.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
+                    ok_flag,
                     d.get("latencyMs").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     d.get("errorMessage").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    if ok_flag { "ok" } else { "error" },
                 )
             }
-            Ok(r) => (false, 0.0, r.message),
-            Err(e) => (false, 0.0, e.to_string()),
+            Ok(r) => (false, 0.0, r.message, "error"),
+            Err(e) => (false, 0.0, e.to_string(), "error"),
         }
     } else {
         let start = std::time::Instant::now();
@@ -480,12 +812,12 @@ pub async fn run_service_check(
                 .await;
                 let ms = (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
                 match ok_res {
-                    Ok(Ok(_)) => (true, ms, String::new()),
-                    Ok(Err(e)) => (false, ms, e.to_string()),
-                    Err(_) => (false, ms, "连接超时".into()),
+                    Ok(Ok(_)) => (true, ms, String::new(), "ok"),
+                    Ok(Err(e)) => (false, ms, e.to_string(), "error"),
+                    Err(_) => (false, ms, "连接超时".into(), "error"),
                 }
             }
-            Err(e) => (false, 0.0, e),
+            Err(e) => (false, 0.0, e, "error"),
         }
     };
 
@@ -507,6 +839,7 @@ pub async fn run_service_check(
         "monitorId": service_id,
         "timestamp": now,
         "success": if success { 1 } else { 0 },
+        "status": status,
         "latencyMs": latency_ms,
         "statusCode": 0,
         "errorMessage": err_msg_str,
@@ -514,9 +847,10 @@ pub async fn run_service_check(
 }
 
 pub async fn monitor_services_limits() -> ApiResult {
+    // Real values: jobs.rs scans due services on a 15s tick and runs
+    // them serially; create/update clamp interval to >= 15s.
     ok(json!({
-        "checkerScanIntervalSec": 5,
-        "workerLimit": 20,
+        "checkerScanIntervalSec": 15,
         "minIntervalSec": 15,
         "defaultIntervalSec": 60,
         "minTimeoutSec": 1,
@@ -622,7 +956,7 @@ pub async fn node_latency_probe(State(state): State<AppState>, Json(req): Json<V
     ok(snapshot)
 }
 
-async fn probe_single_node_latency(state: &AppState, node_id: i64) -> Value {
+pub(crate) async fn probe_single_node_latency(state: &AppState, node_id: i64) -> Value {
     let targets = load_latency_targets(state, node_id);
     let mut points = Vec::new();
     let now = Utc::now().timestamp_millis();
@@ -679,18 +1013,30 @@ async fn probe_single_node_latency(state: &AppState, node_id: i64) -> Value {
     snapshot
 }
 
-fn load_latency_targets(state: &AppState, node_id: i64) -> Vec<Value> {
-    let default_pool = vec![
+fn default_latency_pool() -> Vec<Value> {
+    vec![
         json!({"name": "Cloudflare", "host": "1.1.1.1", "port": 443, "pinned": true}),
         json!({"name": "Google DNS", "host": "8.8.8.8", "port": 53, "pinned": true}),
-    ];
+    ]
+}
+
+fn load_latency_targets(state: &AppState, node_id: i64) -> Vec<Value> {
+    configured_latency_targets(state, node_id).unwrap_or_else(default_latency_pool)
+}
+
+/// Latency test points the admin actually configured (global pool
+/// and/or per-node selection); `None` when nothing is configured, so
+/// background probing doesn't surface the default
+/// Cloudflare/Google pool as if it were admin-chosen test points.
+pub(crate) fn configured_latency_targets(state: &AppState, node_id: i64) -> Option<Vec<Value>> {
+    let default_pool = default_latency_pool();
     let Ok(conn) = state.db.get() else {
-        return default_pool;
+        return None;
     };
-    let global_pool: Vec<Value> = get_config_value(&conn, "latency_targets")
+    let global_configured: Option<Vec<Value>> = get_config_value(&conn, "latency_targets")
         .and_then(|g| serde_json::from_str::<Vec<Value>>(&g).ok())
-        .filter(|arr| !arr.is_empty())
-        .unwrap_or(default_pool);
+        .filter(|arr| !arr.is_empty());
+    let global_pool: Vec<Value> = global_configured.clone().unwrap_or(default_pool);
 
     let node_targets: String = conn
         .query_row("SELECT latency_targets FROM node WHERE id = ?1", params![node_id], |r| r.get(0))
@@ -711,14 +1057,15 @@ fn load_latency_targets(state: &AppState, node_id: i64) -> Vec<Value> {
                         }
                     }
                 }
-                return resolved;
+                return Some(resolved);
             }
         }
     }
-    global_pool
-        .into_iter()
-        .filter(|g| g.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
-        .collect()
+    global_configured.map(|pool| {
+        pool.into_iter()
+            .filter(|g| g.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+            .collect()
+    })
 }
 
 pub async fn node_latency_targets(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -984,9 +1331,9 @@ pub async fn notify_test(State(state): State<AppState>, Json(req): Json<Value>) 
             return err_code(-2, "数据库错误");
         };
         let (t, from_db) = if req_token.is_empty() {
-            let db_tok = get_config_value(&conn, "notify_telegram_bot_token")
-                .or_else(|| get_config_value(&conn, "notify_telegram_token"))
-                .or_else(|| get_config_value(&conn, "notify_tg_bot_token"))
+            let db_tok = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_telegram_bot_token")
+                .or_else(|| crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_telegram_token"))
+                .or_else(|| crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_tg_bot_token"))
                 .unwrap_or_default();
             (db_tok, true)
         } else {
@@ -1015,7 +1362,7 @@ pub async fn notify_test(State(state): State<AppState>, Json(req): Json<Value>) 
         let wh = {
             let v = str_field(&req, &["webhookUrl", "url"]);
             if v.is_empty() {
-                get_config_value(&conn, "notify_webhook_url").unwrap_or_default()
+                crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "notify_webhook_url").unwrap_or_default()
             } else {
                 v
             }
@@ -1033,52 +1380,89 @@ pub async fn notify_test(State(state): State<AppState>, Json(req): Json<Value>) 
         if token.is_empty() || chat_id.is_empty() {
             return err_msg("Telegram Bot Token 和 Chat ID 不能为空");
         }
-        let valid_token = token
-            .split_once(':')
-            .map(|(id, secret)| {
-                !id.is_empty()
-                    && id.chars().all(|c| c.is_ascii_digit())
-                    && !secret.is_empty()
-                    && secret
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            })
-            .unwrap_or(false);
-        if !valid_token {
-            return err_msg("Telegram Bot Token 格式无效");
-        }
-        let clean_base = if api_base.trim().is_empty() {
-            "https://api.telegram.org".to_string()
-        } else {
-            api_base.trim().trim_end_matches('/').to_string()
-        };
-        if token_from_db && !clean_base.starts_with("https://") {
-            return err_msg("使用已保存的 Bot Token 时 Telegram API 地址必须为 HTTPS");
-        }
-        let api_url = format!("{clean_base}/bot{token}/sendMessage");
-        match post_public_json(
-            &api_url,
-            &json!({ "chat_id": chat_id, "text": "FLYX 通知测试成功" }),
+        match crate::notify::send_telegram(
+            &token,
+            &chat_id,
+            &api_base,
+            "FLYX 通知测试成功",
+            token_from_db,
         )
         .await
         {
             Ok(status) if status.is_success() => return ok_empty(),
             Ok(status) => return err_msg(format!("Telegram 返回状态 {status}")),
-            Err(e) => return err_msg(format!("Telegram API 请求失败: {e}")),
+            Err(e) => return err_msg(e),
         }
     }
 
     if webhook.is_empty() {
         return err_msg("Webhook URL 不能为空");
     }
-    match post_public_json(
-        &webhook,
-        &json!({ "event": "test", "message": "FLYX 通知测试成功", "ts": Utc::now().timestamp_millis() }),
-    )
-    .await
-    {
+    match crate::notify::send_webhook(&webhook, "test", "FLYX 通知测试成功").await {
         Ok(status) if status.is_success() => ok_empty(),
         Ok(status) => err_msg(format!("Webhook 返回状态 {status}")),
-        Err(e) => err_msg(format!("Webhook URL 被拒绝或发送失败: {e}")),
+        Err(e) => err_msg(e),
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_width_covers_full_window() {
+        let day = 24 * 3_600_000;
+        assert_eq!(bucket_ms_for_window(0, day), 300_000);
+        assert_eq!(bucket_ms_for_window(0, 6 * 3_600_000), 120_000);
+        assert_eq!(bucket_ms_for_window(0, 3_600_000), 30_000);
+        // 24h at 5min buckets = 288 points, no truncation.
+        assert_eq!(day / bucket_ms_for_window(0, day), 288);
+    }
+
+    #[test]
+    fn tunnel_quality_latest_reads_probe_rows() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tunnel_quality (
+                tunnel_id INTEGER, entry_to_exit_latency REAL,
+                exit_to_bing_latency REAL, entry_to_exit_loss REAL,
+                exit_to_bing_loss REAL, success INTEGER,
+                error_message TEXT, timestamp INTEGER);
+             INSERT INTO tunnel_quality VALUES (1, 40.0, 10.0, 0.0, 0.0, 1, '', 1000);",
+        )
+        .unwrap();
+        let v = tunnel_quality_latest_json(&conn, 1, "", 0, 2000);
+        assert_eq!(v["entryToExitLatency"], 40.0);
+        assert_eq!(v["exitToBingLatency"], 10.0);
+        assert_eq!(v["success"], true);
+        assert!(v.get("chainDetails").is_none());
+        // Stale rows must not read as live data.
+        let stale = tunnel_quality_latest_json(&conn, 1, "", 0, 1000 + QUALITY_FRESH_MS + 1);
+        assert_eq!(stale["entryToExitLatency"], -1.0);
+        assert_eq!(stale["success"], false);
+        // Missing tunnel: honest -1, not 0ms.
+        let none = tunnel_quality_latest_json(&conn, 99, "", 0, 2000);
+        assert_eq!(none["entryToExitLatency"], -1.0);
+    }
+
+    #[test]
+    fn tunnel_metric_deltas_use_baseline_and_handle_reset() {
+        let rows = vec![
+            TunnelMetricRow { ts: -60_000, bytes_in: 1000, bytes_out: 2000, connections: 0, errors: 5, avg_latency_ms: 0.0 },
+            TunnelMetricRow { ts: 0, bytes_in: 1600, bytes_out: 2600, connections: 2, errors: 6, avg_latency_ms: 20.0 },
+            TunnelMetricRow { ts: 60_000, bytes_in: 200, bytes_out: 300, connections: 4, errors: 1, avg_latency_ms: 40.0 },
+        ];
+        let out = aggregate_tunnel_metric_deltas(&rows, 0, 120_000, 60_000);
+        assert_eq!(out.len(), 2);
+        // First bucket delta vs pre-window baseline, not cumulative.
+        assert_eq!(out[0]["bytesIn"], 600);
+        assert_eq!(out[0]["bytesOut"], 600);
+        // Counter reset: delta is the new cumulative value.
+        assert_eq!(out[1]["bytesIn"], 200);
+        assert_eq!(out[1]["bytesOut"], 300);
+        // Frontend sums rows: total must equal real window traffic.
+        let total: i64 = out.iter().map(|v| v["bytesIn"].as_i64().unwrap()).sum();
+        assert_eq!(total, 800);
+    }
+
 }

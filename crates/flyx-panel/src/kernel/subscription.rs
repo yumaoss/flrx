@@ -1,37 +1,58 @@
-use crate::kernel::share::{build_share_uri, effective_client_password, ShareNode};
+use crate::kernel::share::{
+    build_share_uri, effective_client_password, effective_uuid, mieru_handshake_mode,
+    mieru_multiplexing, node_alpn, node_alter_id, node_fingerprint, node_insecure, node_obfs,
+    node_ports, node_public_key, node_short_id, node_sni, node_username, resolve_share_address,
+    snell_mode, transport_host, transport_path, transport_service_name,
+    value_bool, value_i64, value_str, ShareNode,
+};
 use base64::{engine::general_purpose, Engine as _};
 use regex::{Regex, RegexBuilder};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub fn detect_client_format(user_agent: &str, explicit_format: &str) -> &'static str {
     let f = explicit_format.trim().to_ascii_lowercase();
     match f.as_str() {
-        "clash" | "mihomo" | "stash" | "meta" => return "clash",
+        "clash" | "mihomo" | "meta" => return "clash",
+        // Stash speaks Clash YAML; keep its own format name so callers
+        // (template slots) can tell it apart from plain mihomo.
+        "stash" => return "stash",
         "singbox" | "sing-box" | "sb" => return "singbox",
         "surge" => return "surge",
-        "shadowrocket" | "sr" => return "base64",
+        // Shadowrocket subscriptions are a plain share-link list, not
+        // base64 and not Clash YAML.
+        "shadowrocket" | "sr" => return "shadowrocket",
         "loon" => return "loon",
-        "qx" | "quantumultx" => return "qx",
+        "qx" | "quantumultx" | "quantumult-x" | "quantumult" => return "qx",
         "base64" | "v2ray" | "uri" => return "base64",
         _ => {}
     }
 
     let ua = user_agent.to_ascii_lowercase();
-    if ua.contains("clash") || ua.contains("mihomo") || ua.contains("stash") {
-        "clash"
-    } else if ua.contains("sing-box") || ua.contains("sfa") || ua.contains("sfi") {
-        "singbox"
-    } else if ua.contains("surge") {
-        "surge"
+    if ua.contains("shadowrocket") {
+        "shadowrocket"
+    } else if ua.contains("stash") {
+        "stash"
     } else if ua.contains("loon") {
         "loon"
     } else if ua.contains("quantumult") {
         "qx"
+    } else if ua.contains("surge") {
+        "surge"
+    } else if ua.contains("sing-box") || ua.contains("sfa") || ua.contains("sfi") {
+        "singbox"
+    } else if ua.contains("clash") || ua.contains("mihomo") {
+        "clash"
     } else {
         "base64"
     }
+}
+
+pub struct CollectedNodes {
+    pub nodes: Vec<ShareNode>,
+    pub dropped: usize,
+    pub script_error: String,
 }
 
 pub fn collect_subscription_nodes(
@@ -42,7 +63,20 @@ pub fn collect_subscription_nodes(
     source_ids_csv: &str,
     options_json: &str,
 ) -> Vec<ShareNode> {
+    collect_subscription_nodes_ex(conn, group_ids_csv, source_all, inbound_ids_csv, source_ids_csv, options_json).nodes
+}
+
+pub fn collect_subscription_nodes_ex(
+    conn: &Connection,
+    group_ids_csv: &str,
+    source_all: bool,
+    inbound_ids_csv: &str,
+    source_ids_csv: &str,
+    options_json: &str,
+) -> CollectedNodes {
     let mut all_nodes = Vec::new();
+    let mut raw_total = 0usize;
+    let mut script_error = String::new();
     let group_ids: Vec<i64> = parse_id_list(group_ids_csv);
 
     if !group_ids.is_empty() {
@@ -60,16 +94,123 @@ pub fn collect_subscription_nodes(
                 },
             ) {
                 let mut gnodes = fetch_nodes_by_selector(conn, g_all, &g_ibs, &g_srcs);
-                apply_node_options(&mut gnodes, &g_opts);
-                all_nodes.extend(gnodes);
+                raw_total += gnodes.len();
+                // Fail closed: a group whose options cannot be applied
+                // (bad filter/script) contributes no nodes rather than
+                // unfiltered ones the admin meant to exclude.
+                match apply_node_options(&mut gnodes, &g_opts) {
+                    Ok(()) => all_nodes.extend(gnodes),
+                    Err(e) => {
+                        if script_error.is_empty() { script_error = e; }
+                    }
+                }
             }
         }
     } else {
         all_nodes = fetch_nodes_by_selector(conn, source_all, inbound_ids_csv, source_ids_csv);
+        raw_total = all_nodes.len();
     }
 
-    apply_node_options(&mut all_nodes, options_json);
-    all_nodes
+    if let Err(e) = apply_node_options(&mut all_nodes, options_json)
+        .and_then(|()| assign_chain_roles(&mut all_nodes, options_json))
+    {
+        // Fail closed: never deliver nodes the pipeline failed to
+        // filter/process as configured.
+        all_nodes.clear();
+        if script_error.is_empty() { script_error = e; }
+    }
+    let dropped = raw_total.saturating_sub(all_nodes.len());
+    CollectedNodes { nodes: all_nodes, dropped, script_error }
+}
+
+/// One relay entry for an inbound: the forward's entry host/port that
+/// clients connect to instead of the inbound's own address.
+struct RelayEntry {
+    id: i64,
+    name: String,
+    host: String,
+    port: i64,
+    region: String,
+}
+
+/// Load enabled relay entries per inbound id. A relay is usable only
+/// when its forward is enabled and has a hop-0 entry port; the entry
+/// host prefers the relay's share_host, then the entry node's
+/// server_ip_v4 / server_ip (same口径 as inbound_relay_list).
+fn load_relay_entries(conn: &Connection) -> HashMap<i64, Vec<RelayEntry>> {
+    let mut map: HashMap<i64, Vec<RelayEntry>> = HashMap::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT r.id, r.inbound_id, r.name, r.share_host, COALESCE(f.name, ''),
+                COALESCE(fp.port, 0), COALESCE(n.server_ip, ''),
+                COALESCE(n.server_ip_v4, ''), COALESCE(n.region, '')
+         FROM node_inbound_relay r
+         JOIN forward f ON f.id = r.forward_id AND f.status = 1
+         LEFT JOIN forward_port fp ON fp.forward_id = r.forward_id AND fp.hop_index = 0
+         LEFT JOIN node n ON n.id = fp.node_id
+         ORDER BY r.id ASC",
+    ) else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+        ))
+    }) {
+        for (relay_id, inbound_id, name, share_host, fwd_name, port, server_ip, server_ip_v4, region) in
+            rows.flatten()
+        {
+            let host = [share_host, server_ip_v4, server_ip]
+                .into_iter()
+                .map(|h| h.trim().to_string())
+                .find(|h| !h.is_empty())
+                .unwrap_or_default();
+            if host.is_empty() || port <= 0 || port > 65535 {
+                continue;
+            }
+            let name = if !name.trim().is_empty() {
+                name.trim().to_string()
+            } else {
+                fwd_name.trim().to_string()
+            };
+            map.entry(inbound_id).or_default().push(RelayEntry {
+                id: relay_id,
+                name,
+                host,
+                port,
+                region,
+            });
+        }
+    }
+    map
+}
+
+fn set_node_meta(node: &mut ShareNode, original: &str, source_id: i64, external: bool, line: &str, relay_id: i64) {
+    if !node.extra.is_object() { node.extra = json!({}); }
+    if let Some(obj) = node.extra.as_object_mut() {
+        obj.entry("_original").or_insert_with(|| json!(original));
+        obj.insert("_sourceId".into(), json!(source_id));
+        obj.insert("_external".into(), json!(external || source_id > 0));
+        obj.insert("_own".into(), json!(!external && source_id == 0));
+        obj.insert("_line".into(), json!(line));
+        obj.insert("_relayId".into(), json!(relay_id));
+    }
+}
+pub fn node_meta_str<'a>(node: &'a ShareNode, key: &str) -> &'a str {
+    node.extra.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+pub fn node_meta_i64(node: &ShareNode, key: &str) -> i64 {
+    node.extra.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
+}
+pub fn node_order_key(node: &ShareNode) -> String {
+    format!("{}|{}|{}|{}|{}|{}", node.id, node_meta_i64(node, "_relayId"), node_meta_str(node, "_line"), node.server, node.port, node_meta_str(node, "_original"))
 }
 
 fn fetch_nodes_by_selector(
@@ -80,13 +221,19 @@ fn fetch_nodes_by_selector(
 ) -> Vec<ShareNode> {
     let wanted_ibs: HashSet<i64> = parse_id_list(inbound_ids_csv).into_iter().collect();
     let wanted_srcs: HashSet<i64> = parse_id_list(source_ids_csv).into_iter().collect();
+    let relays = load_relay_entries(conn);
 
     let mut stmt = match conn.prepare(
-        "SELECT ib.id, ib.name, ib.protocol, COALESCE(NULLIF(ib.share_host, ''), n.server_ip, ''),
+        "SELECT ib.id, ib.name, ib.protocol, COALESCE(ib.share_host, ''),
                 CASE WHEN ib.share_port > 0 THEN ib.share_port ELSE ib.port END,
-                ib.settings, ib.transport, ib.security, ib.extra, n.region, ib.tags, ib.remark, ib.source_id
+                ib.settings, ib.transport, ib.security, ib.extra, n.region, ib.tags, ib.remark, ib.source_id,
+                ib.relay_only, ib.accept_proxy_protocol, COALESCE(ib.share_address_mode, 'auto'),
+                COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, ''),
+                COALESCE(ib.external, 0), COALESCE(rs.relay_only, 0),
+                CASE WHEN ib.source_id > 0 THEN COALESCE(rs.enabled, 0) ELSE 1 END
          FROM node_inbound ib
          LEFT JOIN node n ON n.id = ib.node_id
+         LEFT JOIN remote_source rs ON rs.id = ib.source_id
          WHERE ib.enabled = 1
          ORDER BY ib.inx ASC, ib.id ASC",
     ) {
@@ -110,39 +257,117 @@ fn fetch_nodes_by_selector(
             r.get::<_, String>(10)?,
             r.get::<_, String>(11)?,
             r.get::<_, i64>(12)?,
+            r.get::<_, i32>(13)? != 0,
+            r.get::<_, i32>(14)? != 0,
+            r.get::<_, String>(15)?,
+            r.get::<_, String>(16)?,
+            r.get::<_, String>(17)?,
+            r.get::<_, String>(18)?,
+            r.get::<_, i32>(19)? != 0,
+            r.get::<_, i32>(20)? != 0,
+            r.get::<_, i32>(21)? != 0,
         ))
     }) {
-        for (id, name, protocol, server, port, settings_s, transport_s, security_s, extra_s, region, tags, remark, src_id) in rows.flatten() {
+        for (id, name, protocol, share_host, port, settings_s, transport_s, security_s, extra_s, region, tags, remark, src_id, relay_only, accept_proxy_protocol, share_mode, server_ip, server_ip_v4, server_ip_v6, external, source_relay_only, source_enabled) in rows.flatten() {
             if !source_all && !wanted_ibs.contains(&id) && (src_id == 0 || !wanted_srcs.contains(&src_id)) {
                 continue;
             }
-            let extra: Value = serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({}));
-            let eff_server = if !server.is_empty() {
-                server
-            } else {
-                extra
-                    .get("server")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string()
-            };
-            if eff_server.is_empty() || port <= 0 || port > 65535 {
+            // A disabled (or deleted) remote source delivers nothing,
+            // even when its nodes were explicitly selected.
+            if src_id > 0 && !source_enabled {
                 continue;
             }
-            out.push(ShareNode {
+            let external = external || src_id > 0;
+            let extra: Value = crate::kernel::render::normalize_extra(
+                &serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})),
+            );
+            let mut transport: Value =
+                serde_json::from_str(&transport_s).unwrap_or_else(|_| json!({}));
+            let mut security: Value =
+                serde_json::from_str(&security_s).unwrap_or_else(|_| json!({}));
+            let protocol = crate::kernel::render::normalize_type_fields(
+                &protocol,
+                &mut transport,
+                &mut security,
+            );
+            let base = ShareNode {
                 id,
-                name,
+                name: name.clone(),
                 protocol,
-                server: eff_server,
-                port: port as u16,
+                server: String::new(),
+                port: 0,
                 settings: serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({})),
-                transport: serde_json::from_str(&transport_s).unwrap_or_else(|_| json!({})),
-                security: serde_json::from_str(&security_s).unwrap_or_else(|_| json!({})),
-                extra,
-                region,
+                transport,
+                security,
+                extra: extra.clone(),
+                region: region.clone(),
                 tags,
                 remark,
-            });
+            };
+            // relayOnly (or PROXY-protocol accept, which the UI forces
+            // into relay-only): the direct address must never appear in
+            // a subscription. Only relay entries are emitted; with no
+            // usable relay the inbound contributes nothing.
+            let relay_only = relay_only || accept_proxy_protocol || (src_id > 0 && source_relay_only);
+            if !relay_only {
+                // shareAddressMode picks the dial address; imported
+                // nodes (no node row) keep their stored server.
+                let (resolved, _fell_back) = resolve_share_address(
+                    &share_mode,
+                    &share_host,
+                    &server_ip,
+                    &server_ip_v4,
+                    &server_ip_v6,
+                );
+                let eff_server = if !resolved.is_empty() {
+                    resolved
+                } else {
+                    extra
+                        .get("server")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                if !eff_server.is_empty() && port > 0 && port <= 65535 {
+                    let mut direct = ShareNode {
+                        server: eff_server,
+                        port: port as u16,
+                        ..base.clone()
+                    };
+                    set_node_meta(&mut direct, &name, src_id, external, "direct", 0);
+                    out.push(direct);
+                }
+            }
+            if let Some(entries) = relays.get(&id) {
+                for entry in entries {
+                    // Port hopping redirects on the landing node only;
+                    // a relay entry is one forwarded port, so clients
+                    // must not hop away from it.
+                    let mut relay_base = base.clone();
+                    if let Some(obj) = relay_base.settings.as_object_mut() {
+                        obj.remove("portHopping");
+                        obj.remove("ports");
+                        obj.remove("mport");
+                    }
+                    let mut relay_node = ShareNode {
+                        name: if entry.name.is_empty() {
+                            name.clone()
+                        } else {
+                            entry.name.clone()
+                        },
+                        server: entry.host.clone(),
+                        port: entry.port as u16,
+                        region: if entry.region.is_empty() {
+                            region.clone()
+                        } else {
+                            entry.region.clone()
+                        },
+                        ..relay_base
+                    };
+                    set_node_meta(&mut relay_node, &name, src_id, external, "relay", entry.id);
+                    out.push(relay_node);
+                }
+            }
         }
     }
     out
@@ -152,10 +377,541 @@ fn compile_bounded_regex(pat: &str) -> Option<Regex> {
     RegexBuilder::new(pat).size_limit(256 * 1024).build().ok()
 }
 
-fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
-    let Ok(opts) = serde_json::from_str::<Value>(options_json) else {
-        return;
+// ---------- pipeline options limits (stored-config DoS bounds) ----------
+
+/// Serialized options size cap. Generous for nodeOrder with ~1000
+/// nodes, far below anything that can amplify a subscription pull.
+pub const MAX_OPTIONS_BYTES: usize = 256 * 1024;
+/// Any single array inside options (ruleGroups, nodeOrder, chain
+/// name/source lists, directIds, ...).
+pub const MAX_OPTIONS_ARRAY: usize = 4096;
+/// Any single string inside options (script, filters, prefix, ...).
+pub const MAX_OPTIONS_STRING: usize = 16 * 1024;
+/// Node name cap after rename/script/prefix expansion, so a
+/// replacement like `$0$0$0...` cannot blow up the response.
+pub const MAX_NODE_NAME_BYTES: usize = 256;
+
+fn truncate_name(name: &mut String) {
+    if name.len() > MAX_NODE_NAME_BYTES {
+        let mut end = MAX_NODE_NAME_BYTES;
+        while end > 0 && !name.is_char_boundary(end) { end -= 1; }
+        name.truncate(end);
+    }
+}
+
+/// Validate pipeline options at save time: size/array/string caps,
+/// include/exclude/chain filter and rename regexes compile, script
+/// stays inside the declarative subset. Render paths re-check via
+/// the same helpers and fail closed, so legacy stored options that
+/// violate this deliver no nodes instead of unfiltered ones.
+pub fn validate_subscription_options(options_json: &str) -> Result<(), String> {
+    if options_json.len() > MAX_OPTIONS_BYTES {
+        return Err(format!("订阅选项过大（上限 {}KB）", MAX_OPTIONS_BYTES / 1024));
+    }
+    let trimmed = options_json.trim();
+    if trimmed.is_empty() { return Ok(()); }
+    let opts: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "订阅选项不是合法 JSON".to_string())?;
+    if !opts.is_object() {
+        return Err("订阅选项必须是 JSON 对象".into());
+    }
+    fn walk(v: &Value, depth: usize) -> Result<(), String> {
+        if depth > 8 { return Err("订阅选项嵌套过深".into()); }
+        match v {
+            Value::Array(items) => {
+                if items.len() > MAX_OPTIONS_ARRAY {
+                    return Err(format!("订阅选项数组过长（上限 {MAX_OPTIONS_ARRAY}）"));
+                }
+                for item in items { walk(item, depth + 1)?; }
+            }
+            Value::Object(map) => {
+                if map.len() > MAX_OPTIONS_ARRAY {
+                    return Err(format!("订阅选项字段过多（上限 {MAX_OPTIONS_ARRAY}）"));
+                }
+                for item in map.values() { walk(item, depth + 1)?; }
+            }
+            Value::String(text) => {
+                if text.len() > MAX_OPTIONS_STRING {
+                    return Err(format!("订阅选项文本过长（上限 {}KB）", MAX_OPTIONS_STRING / 1024));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(&opts, 0)?;
+    for key in ["include", "exclude", "chainLanding", "chainRelay"] {
+        if let Some(pat) = opts.get(key).and_then(|v| v.as_str()) {
+            name_matcher(pat).map_err(|e| format!("{key} 过滤器无效: {e}"))?;
+        }
+    }
+    if let Some(filters) = opts.get("chainSourceFilters").and_then(|v| v.as_object()) {
+        for pat in filters.values().filter_map(|v| v.as_str()) {
+            name_matcher(pat).map_err(|e| format!("chainSourceFilters 过滤器无效: {e}"))?;
+        }
+    }
+    for (from, _) in rename_pairs(&opts)? {
+        compile_bounded_regex(&from)
+            .ok_or_else(|| format!("rename 正则无效: {from}"))?;
+    }
+    if let Some(script) = opts.get("script").and_then(|v| v.as_str()) {
+        if !script.trim().is_empty() {
+            validate_declarative_script(script)?;
+        }
+    }
+    Ok(())
+}
+
+/// (from, to) rename pairs from either the array or the
+/// `regex => replacement` text form. A non-empty line without a
+/// separator is an error (fail closed) instead of being skipped.
+fn rename_pairs(opts: &Value) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    if let Some(renames) = opts.get("rename").and_then(|v| v.as_array()) {
+        for r in renames {
+            let from = r.get("from").and_then(|v| v.as_str()).unwrap_or("");
+            let to = r.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            if !from.is_empty() {
+                out.push((from.to_string(), to.to_string()));
+            }
+        }
+    } else if let Some(rename_str) = opts.get("rename").and_then(|v| v.as_str()) {
+        for line in rename_str.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') { continue; }
+            let pair = t.split_once("=>").or_else(|| t.split_once("->")).or_else(|| t.split_once('='));
+            match pair {
+                Some((from_raw, to_raw)) if !from_raw.trim().is_empty() => {
+                    out.push((from_raw.trim().to_string(), to_raw.trim().to_string()));
+                }
+                _ => return Err(format!("rename 规则格式无效: {t}")),
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------- subscription pipeline (node processing) ----------
+
+/// (code, flag, display, name keywords) for region recognition.
+const REGION_TABLE: &[(&str, &str, &str, &[&str])] = &[
+    ("HK", "🇭🇰", "香港", &["香港", "hong kong", "hongkong"]),
+    ("TW", "🇹🇼", "台湾", &["台湾", "台灣", "taiwan", "taipei", "台北"]),
+    ("JP", "🇯🇵", "日本", &["日本", "japan", "tokyo", "osaka", "东京", "大阪"]),
+    ("SG", "🇸🇬", "新加坡", &["新加坡", "singapore", "狮城"]),
+    ("US", "🇺🇸", "美国", &["美国", "united states", "usa", "america", "los angeles", "san jose", "seattle", "dallas", "chicago", "new york", "洛杉矶", "圣何塞", "西雅图"]),
+    ("KR", "🇰🇷", "韩国", &["韩国", "korea", "seoul", "首尔"]),
+    ("GB", "🇬🇧", "英国", &["英国", "united kingdom", "london", "伦敦"]),
+    ("DE", "🇩🇪", "德国", &["德国", "germany", "frankfurt", "法兰克福"]),
+    ("FR", "🇫🇷", "法国", &["法国", "france", "paris", "巴黎"]),
+    ("NL", "🇳🇱", "荷兰", &["荷兰", "netherlands", "amsterdam", "阿姆斯特丹"]),
+    ("CA", "🇨🇦", "加拿大", &["加拿大", "canada", "toronto", "vancouver"]),
+    ("AU", "🇦🇺", "澳大利亚", &["澳大利亚", "澳洲", "australia", "sydney", "悉尼"]),
+    ("IN", "🇮🇳", "印度", &["印度", "india", "mumbai", "孟买"]),
+    ("TH", "🇹🇭", "泰国", &["泰国", "thailand", "bangkok", "曼谷"]),
+    ("VN", "🇻🇳", "越南", &["越南", "vietnam"]),
+    ("MY", "🇲🇾", "马来西亚", &["马来西亚", "malaysia", "kuala lumpur"]),
+    ("ID", "🇮🇩", "印度尼西亚", &["印度尼西亚", "印尼", "indonesia", "jakarta"]),
+    ("PH", "🇵🇭", "菲律宾", &["菲律宾", "philippines", "manila"]),
+    ("TR", "🇹🇷", "土耳其", &["土耳其", "turkey", "istanbul"]),
+    ("RU", "🇷🇺", "俄罗斯", &["俄罗斯", "russia", "moscow", "莫斯科"]),
+    ("BR", "🇧🇷", "巴西", &["巴西", "brazil"]),
+    ("AR", "🇦🇷", "阿根廷", &["阿根廷", "argentina"]),
+    ("MX", "🇲🇽", "墨西哥", &["墨西哥", "mexico"]),
+    ("ES", "🇪🇸", "西班牙", &["西班牙", "spain", "madrid"]),
+    ("IT", "🇮🇹", "意大利", &["意大利", "italy", "milan"]),
+    ("SE", "🇸🇪", "瑞典", &["瑞典", "sweden", "stockholm"]),
+    ("CH", "🇨🇭", "瑞士", &["瑞士", "switzerland", "zurich"]),
+    ("PL", "🇵🇱", "波兰", &["波兰", "poland", "warsaw"]),
+    ("UA", "🇺🇦", "乌克兰", &["乌克兰", "ukraine"]),
+    ("AE", "🇦🇪", "阿联酋", &["阿联酋", "迪拜", "dubai", "uae"]),
+    ("ZA", "🇿🇦", "南非", &["南非", "south africa"]),
+    ("NZ", "🇳🇿", "新西兰", &["新西兰", "new zealand"]),
+    ("CN", "🇨🇳", "中国", &["中国", "china", "上海", "北京", "广州", "深圳"]),
+    ("MO", "🇲🇴", "澳门", &["澳门", "macau", "macao"]),
+];
+
+pub fn region_info(region: &str, name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let r = region.trim();
+    // Strip a leading flag emoji / separators, then match code or name.
+    let stripped: String = r.chars().skip_while(|c| !c.is_alphanumeric()).collect();
+    let upper = stripped.trim().to_ascii_uppercase();
+    for (code, flag, display, kws) in REGION_TABLE {
+        if upper == *code || stripped.trim() == *display {
+            return Some((code, flag, display));
+        }
+        if kws.iter().any(|k| stripped.to_ascii_lowercase().contains(&k.to_ascii_lowercase())) {
+            return Some((code, flag, display));
+        }
+    }
+    // Fall back to recognizing the region from the node name.
+    let lower = name.to_ascii_lowercase();
+    for (code, flag, display, kws) in REGION_TABLE {
+        if kws.iter().any(|k| lower.contains(&k.to_ascii_lowercase())) {
+            return Some((code, flag, display));
+        }
+        // Standalone code token in the name, e.g. "HK-01".
+        if name.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t.eq_ignore_ascii_case(code)) {
+            return Some((code, flag, display));
+        }
+    }
+    None
+}
+
+/// Names that already mean something in generated profiles: builtin
+/// policies (DIRECT/REJECT/...), our own groups, and service-group
+/// names. A node or unknown region using one would shadow / hijack
+/// that meaning in group and rule lines.
+fn is_reserved_group_name(name: &str) -> bool {
+    let n = name.trim();
+    const RESERVED: &[&str] = &[
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "direct",
+        "reject", "block", "Proxy", "proxy", MAIN_GROUP, FINAL_GROUP,
+        "自动选择", "落地节点", "中转节点",
+    ];
+    RESERVED.iter().any(|r| r.eq_ignore_ascii_case(n))
+        || TEMPLATE_CATEGORIES.iter().any(|c| c.name == n)
+}
+
+pub fn region_display(region: &str, name: &str) -> String {
+    match region_info(region, name) {
+        Some((_, flag, display)) => format!("{flag} {display}"),
+        None => {
+            // Unknown region text is spliced into group lines in
+            // every format (`{region} = url-test, ...` in Surge/Loon,
+            // `url-latency-benchmark={region}, ...` in QX), so only a
+            // safe charset may pass; anything with a delimiter
+            // (comma, '=', newline, brackets, ...) or a reserved
+            // group name falls back to 「其他」instead of injecting
+            // config structure. A leading flag emoji / symbols are
+            // stripped before validating the remainder.
+            let stripped = region
+                .trim()
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .trim();
+            let safe = !stripped.is_empty()
+                && stripped.chars().count() <= 32
+                && stripped.chars().any(|c| c.is_alphanumeric())
+                && stripped.chars().all(|c| {
+                    c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '·' | '(' | ')' | '&')
+                })
+                && !is_reserved_group_name(stripped);
+            if safe { stripped.to_string() } else { "其他".into() }
+        }
+    }
+}
+
+/// Name matcher used by include/exclude and chain keywords: `/regex/`
+/// is a regex, otherwise `a|b` keywords (substring, case-insensitive).
+/// An invalid regex is an error, never a silent no-op: an exclude
+/// filter that fails to compile must not leak the nodes it was meant
+/// to drop (fail closed).
+fn name_matcher(pattern: &str) -> Result<Option<Box<dyn Fn(&str) -> bool>>, String> {
+    let p = pattern.trim();
+    if p.is_empty() { return Ok(None); }
+    if p.len() > 2 && p.starts_with('/') && p.ends_with('/') {
+        let re = compile_bounded_regex(&p[1..p.len() - 1])
+            .ok_or_else(|| format!("正则无效: {p}"))?;
+        return Ok(Some(Box::new(move |s: &str| re.is_match(s))));
+    }
+    // A pattern with regex metachars keeps regex semantics (legacy
+    // include/exclude); if it does not compile it is an error rather
+    // than falling back to literal keywords. `|` alone is the
+    // keyword separator and stays literal.
+    if p.chars().any(|c| "\\^$.[]()*+?{}".contains(c)) {
+        let re = compile_bounded_regex(p)
+            .ok_or_else(|| format!("正则无效: {p}"))?;
+        return Ok(Some(Box::new(move |s: &str| re.is_match(s))));
+    }
+    let keywords: Vec<String> = p.split('|').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect();
+    if keywords.is_empty() { return Ok(None); }
+    Ok(Some(Box::new(move |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        keywords.iter().any(|k| lower.contains(k))
+    })))
+}
+
+fn opts_str_list(opts: &Value, key: &str) -> Vec<String> {
+    opts.get(key).and_then(|v| v.as_array()).map(|a| {
+        a.iter().take(MAX_OPTIONS_ARRAY)
+            .filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+    }).unwrap_or_default()
+}
+fn opts_i64_list(opts: &Value, key: &str) -> Vec<i64> {
+    opts.get(key).and_then(|v| v.as_array()).map(|a| {
+        a.iter().take(MAX_OPTIONS_ARRAY).filter_map(|v| v.as_i64()).collect()
+    }).unwrap_or_default()
+}
+fn opts_bool(opts: &Value, key: &str) -> bool {
+    opts.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Declarative subset of the frontend `operator(nodes)` script: we do
+/// not execute user JavaScript. Supported patterns (the documented
+/// example shape): `.filter((n) => !/re/.test(n.name))`,
+/// `.filter((n) => /re/.test(n.name))`, `.map` with
+/// `n.name = n.name.replace("a", "b")` / `.replace(/re/g, "b")`,
+/// `.sort((a, b) => a.region.localeCompare(b.region))` and the name
+/// variant. Anything else is an error (fail closed).
+/// Reject any script construct outside the declarative subset, so a
+/// script that mixes a supported filter with unsupported logic is
+/// refused as a whole instead of silently applying only the
+/// supported part (which could leak nodes the script meant to drop).
+fn validate_declarative_script(script: &str) -> Result<(), String> {
+    let s = script;
+    let unsupported = || "脚本不受支持：仅支持声明式 filter/map 改名/sort（不执行 JavaScript）".to_string();
+    // Only whitelisted method calls may appear.
+    let method_re = Regex::new(r"\.([A-Za-z_$][A-Za-z0-9_$]*)\s*\(").unwrap();
+    for cap in method_re.captures_iter(s) {
+        if !matches!(&cap[1], "filter" | "map" | "sort" | "replace" | "test" | "localeCompare") {
+            return Err(unsupported());
+        }
+    }
+    // Control flow / declarations / ambient access are never part of
+    // the subset.
+    let keyword_re = Regex::new(
+        r"\b(while|for|if|else|switch|try|catch|finally|throw|new|class|import|require|eval|Function|fetch|process|globalThis|window|document|console|let|const|var|await|async|yield|delete|typeof|instanceof)\b",
+    )
+    .unwrap();
+    // Scan with string literals scrubbed so a rename target like
+    // "New York" is not mistaken for the `new` keyword.
+    let scrubbed = Regex::new(r#""[^"]*""#).unwrap().replace_all(s, "\"\"");
+    let scrubbed = Regex::new(r"/(?:[^/\\]|\\.)+/[a-z]*").unwrap().replace_all(&scrubbed, "/x/");
+    if keyword_re.is_match(&scrubbed) {
+        return Err(unsupported());
+    }
+    // Every .filter( must be a supported name-regex filter, every
+    // .name assignment a supported replace, at most one .sort( and
+    // it must be a supported comparator.
+    let filter_re = Regex::new(r"\.filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*(!?)\s*/((?:[^/\\]|\\.)+)/[a-z]*\.test\(\s*\w+\.name\s*\)\s*\)").unwrap();
+    let filters: Vec<_> = filter_re.captures_iter(s).collect();
+    if s.matches(".filter(").count() != filters.len() {
+        return Err(unsupported());
+    }
+    for cap in &filters {
+        compile_bounded_regex(&cap[2]).ok_or("脚本筛选正则无效")?;
+    }
+    let replace_lit_re = Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*"([^"]*)"\s*,\s*"([^"]*)"\s*\)"#).unwrap();
+    let replace_re_re = Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*/((?:[^/\\]|\\.)+)/[a-z]*\s*,\s*"([^"]*)"\s*\)"#).unwrap();
+    let lit_count = replace_lit_re.captures_iter(s).count();
+    let re_caps: Vec<_> = replace_re_re.captures_iter(s).collect();
+    for cap in &re_caps {
+        compile_bounded_regex(&cap[1]).ok_or("脚本改名正则无效")?;
+    }
+    // Assignments: only `.name = ...replace(...)` (counted above).
+    // `+=`, `++`, `.server =` etc. are unsupported.
+    let assign_re = Regex::new(r"\.(\w+)\s*(\+|-|\*|/)?=").unwrap();
+    let mut assign_count = 0usize;
+    for cap in assign_re.captures_iter(s) {
+        if &cap[1] != "name" || cap.get(2).is_some() {
+            return Err(unsupported());
+        }
+        assign_count += 1;
+    }
+    if assign_count != lit_count + re_caps.len() {
+        return Err(unsupported());
+    }
+    if s.matches(".replace(").count() != lit_count + re_caps.len() {
+        return Err(unsupported());
+    }
+    // .map( is only the wrapper around name replaces.
+    if s.matches(".map(").count() > 0 && assign_count == 0 {
+        return Err(unsupported());
+    }
+    let sort_count = s.matches(".sort(").count();
+    let sort_supported = [
+        "a.region.localeCompare(b.region)",
+        "a.name.localeCompare(b.name)",
+        "b.name.localeCompare(a.name)",
+    ]
+    .iter()
+    .filter(|p| s.contains(**p))
+    .count();
+    if sort_count > 1 || sort_count != sort_supported {
+        return Err(unsupported());
+    }
+    // Order must match evaluation order (filter -> rename -> sort);
+    // a rename before a filter would change what the filter sees.
+    let first_replace = s.find(".replace(");
+    let last_filter = s.rfind(".filter(");
+    if let (Some(fr), Some(lf)) = (first_replace, last_filter) {
+        if lf > fr {
+            return Err(unsupported());
+        }
+    }
+    if let (Some(sort_pos), Some(fr)) = (s.find(".sort("), first_replace) {
+        if sort_pos < fr {
+            return Err(unsupported());
+        }
+    }
+    if filters.is_empty() && assign_count == 0 && sort_count == 0 {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
+fn apply_declarative_script(nodes: &mut Vec<ShareNode>, script: &str) -> Result<(), String> {
+    validate_declarative_script(script)?;
+    let s = script;
+    let mut work = nodes.clone();
+    // filter
+    for cap in Regex::new(r"\.filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*(!?)\s*/((?:[^/\\]|\\.)+)/[a-z]*\.test\(\s*\w+\.name\s*\)\s*\)")
+        .unwrap().captures_iter(s) {
+        let neg = &cap[1] == "!";
+        let re = compile_bounded_regex(&cap[2]).ok_or("脚本筛选正则无效")?;
+        work.retain(|n| re.is_match(&n.name) != neg);
+    }
+    // map replace literal
+    for cap in Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*"([^"]*)"\s*,\s*"([^"]*)"\s*\)"#)
+        .unwrap().captures_iter(s) {
+        let (from, to) = (cap[1].to_string(), cap[2].to_string());
+        if !from.is_empty() {
+            for n in work.iter_mut() {
+                n.name = n.name.replace(&from, &to);
+                truncate_name(&mut n.name);
+            }
+        }
+    }
+    for cap in Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*/((?:[^/\\]|\\.)+)/[a-z]*\s*,\s*"([^"]*)"\s*\)"#)
+        .unwrap().captures_iter(s) {
+        let re = compile_bounded_regex(&cap[1]).ok_or("脚本改名正则无效")?;
+        let to = cap[2].to_string();
+        for n in work.iter_mut() {
+            n.name = re.replace_all(&n.name, to.as_str()).to_string();
+            truncate_name(&mut n.name);
+        }
+    }
+    // sort
+    if s.contains("a.region.localeCompare(b.region)") {
+        work.sort_by(|a, b| region_display(&a.region, &a.name).cmp(&region_display(&b.region, &b.name)));
+    } else if s.contains("a.name.localeCompare(b.name)") {
+        work.sort_by(|a, b| a.name.cmp(&b.name));
+    } else if s.contains("b.name.localeCompare(a.name)") {
+        work.sort_by(|a, b| b.name.cmp(&a.name));
+    }
+    *nodes = work;
+    Ok(())
+}
+
+/// Assign chain roles from subscription options (landing/relay), using
+/// original names, source selection and legacy keywords. Sets
+/// `_chainRole` metadata; drops unused source nodes when configured.
+fn assign_chain_roles(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<(), String> {
+    let trimmed = options_json.trim();
+    if trimmed.is_empty() { return Ok(()); }
+    let opts: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "订阅选项不是合法 JSON".to_string())?;
+    let landing_names: HashSet<String> = opts_str_list(&opts, "chainLandingNames").into_iter().collect();
+    let relay_names: HashSet<String> = opts_str_list(&opts, "chainRelayNames").into_iter().collect();
+    let none_names: HashSet<String> = opts_str_list(&opts, "chainNoneNames").into_iter().collect();
+    let landing_srcs: HashSet<i64> = opts_i64_list(&opts, "chainLandingSources").into_iter().collect();
+    let relay_srcs: HashSet<i64> = opts_i64_list(&opts, "chainRelaySources").into_iter().collect();
+    let landing_own = opts_bool(&opts, "chainLandingOwn");
+    let legacy_landing = opts.get("chainLanding").and_then(|v| v.as_str()).unwrap_or("");
+    let legacy_relay = opts.get("chainRelay").and_then(|v| v.as_str()).unwrap_or("");
+    let picked = !landing_names.is_empty() || !relay_names.is_empty()
+        || !landing_srcs.is_empty() || !relay_srcs.is_empty() || landing_own;
+    if !picked && (legacy_landing.is_empty() || legacy_relay.is_empty()) {
+        return Ok(());
+    }
+    let filters = opts.get("chainSourceFilters").cloned().unwrap_or(json!({}));
+    // Invalid chain filters are errors, not "match everything":
+    // silently treating every node as landing/relay would route
+    // traffic through unintended chains.
+    let landing_match = name_matcher(legacy_landing)
+        .map_err(|e| format!("chainLanding 过滤器无效: {e}"))?;
+    let relay_match = name_matcher(legacy_relay)
+        .map_err(|e| format!("chainRelay 过滤器无效: {e}"))?;
+    // Compile per-source filters up front (fail before mutating).
+    let mut source_matchers: HashMap<i64, Option<Box<dyn Fn(&str) -> bool>>> = HashMap::new();
+    if let Some(map) = filters.as_object() {
+        for (k, v) in map {
+            if let (Ok(sid), Some(pat)) = (k.parse::<i64>(), v.as_str()) {
+                let m = name_matcher(pat)
+                    .map_err(|e| format!("chainSourceFilters 过滤器无效: {e}"))?;
+                source_matchers.insert(sid, m);
+            }
+        }
+    }
+    for n in nodes.iter_mut() {
+        let original = {
+            let o = node_meta_str(n, "_original");
+            if o.is_empty() { n.name.clone() } else { o.to_string() }
+        };
+        let source_id = node_meta_i64(n, "_sourceId");
+        let role = if landing_names.contains(&original) {
+            "landing"
+        } else if relay_names.contains(&original) {
+            "relay"
+        } else if none_names.contains(&original) {
+            ""
+        } else if source_id > 0 && (landing_srcs.contains(&source_id) || relay_srcs.contains(&source_id)) {
+            let matched = match source_matchers.get(&source_id) {
+                Some(Some(m)) => m(&original),
+                _ => true,
+            };
+            if !matched { "" }
+            else if landing_srcs.contains(&source_id) { "landing" } else { "relay" }
+        } else if source_id == 0 && landing_own {
+            "landing"
+        } else if !picked {
+            if landing_match.as_ref().map(|m| m(&original)).unwrap_or(false) { "landing" }
+            else if relay_match.as_ref().map(|m| m(&original)).unwrap_or(false) { "relay" }
+            else { "" }
+        } else { "" };
+        if !n.extra.is_object() { n.extra = json!({}); }
+        if let Some(obj) = n.extra.as_object_mut() {
+            obj.insert("_chainRole".into(), json!(role));
+        }
+    }
+    if opts_bool(&opts, "chainDropUnused") {
+        let chain_srcs: HashSet<i64> = landing_srcs.union(&relay_srcs).copied().collect();
+        nodes.retain(|n| {
+            let sid = node_meta_i64(n, "_sourceId");
+            !(sid > 0 && chain_srcs.contains(&sid) && node_meta_str(n, "_chainRole").is_empty())
+        });
+    }
+    Ok(())
+}
+
+pub fn chain_role(node: &ShareNode) -> &str {
+    node_meta_str(node, "_chainRole")
+}
+
+fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<(), String> {
+    // Fail closed on malformed/oversized stored options: delivering
+    // unfiltered nodes would leak exactly what filters exclude.
+    validate_subscription_options(options_json)?;
+    let trimmed = options_json.trim();
+    let opts: Value = if trimmed.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(trimmed).map_err(|_| "订阅选项不是合法 JSON".to_string())?
     };
+    // Explicit direct/relay selection (node groups).
+    if opts_bool(&opts, "explicitLines") {
+        let direct_ids: HashSet<i64> = opts_i64_list(&opts, "directIds").into_iter().collect();
+        let relay_ids: HashSet<i64> = opts_i64_list(&opts, "relayIds").into_iter().collect();
+        nodes.retain(|n| {
+            if node_meta_str(n, "_line") == "relay" {
+                relay_ids.contains(&node_meta_i64(n, "_relayId"))
+            } else {
+                direct_ids.contains(&n.id)
+            }
+        });
+    }
+    // Lines strategy.
+    match opts.get("lines").and_then(|v| v.as_str()).unwrap_or("") {
+        "direct" => nodes.retain(|n| node_meta_str(n, "_line") != "relay"),
+        "relay" => nodes.retain(|n| node_meta_str(n, "_line") == "relay"),
+        "prefer_relay" => {
+            let with_relay: HashSet<i64> = nodes.iter()
+                .filter(|n| node_meta_str(n, "_line") == "relay")
+                .map(|n| n.id).collect();
+            nodes.retain(|n| node_meta_str(n, "_line") == "relay" || !with_relay.contains(&n.id));
+        }
+        _ => {}
+    }
     if let Some(regions) = opts.get("regions").and_then(|v| v.as_array()) {
         let wanted: HashSet<String> = regions
             .iter()
@@ -164,7 +920,13 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
             .filter(|s| !s.is_empty())
             .collect();
         if !wanted.is_empty() {
-            nodes.retain(|n| wanted.contains(&n.region.trim().to_ascii_lowercase()));
+            nodes.retain(|n| {
+                wanted.contains(&n.region.trim().to_ascii_lowercase())
+                    || wanted.contains(&region_display(&n.region, &n.name).to_ascii_lowercase())
+                    || region_info(&n.region, &n.name)
+                        .map(|(code, _, display)| wanted.contains(&code.to_ascii_lowercase()) || wanted.contains(display))
+                        .unwrap_or(false)
+            });
         }
     }
     if let Some(protos) = opts.get("protocols").and_then(|v| v.as_array()) {
@@ -179,16 +941,29 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
         }
     }
     if let Some(inc) = opts.get("include").and_then(|v| v.as_str()) {
-        if !inc.trim().is_empty() {
-            if let Some(re) = compile_bounded_regex(inc) {
-                nodes.retain(|n| re.is_match(&n.name));
-            }
+        if let Some(m) = name_matcher(inc).map_err(|e| format!("include 过滤器无效: {e}"))? {
+            nodes.retain(|n| m(&n.name));
         }
     }
     if let Some(exc) = opts.get("exclude").and_then(|v| v.as_str()) {
-        if !exc.trim().is_empty() {
-            if let Some(re) = compile_bounded_regex(exc) {
-                nodes.retain(|n| !re.is_match(&n.name));
+        if let Some(m) = name_matcher(exc).map_err(|e| format!("exclude 过滤器无效: {e}"))? {
+            nodes.retain(|n| !m(&n.name));
+        }
+    }
+    for (from, to) in rename_pairs(&opts)? {
+        let re = compile_bounded_regex(&from)
+            .ok_or_else(|| format!("rename 正则无效: {from}"))?;
+        for n in nodes.iter_mut() {
+            n.name = re.replace_all(&n.name, to.as_str()).to_string();
+            truncate_name(&mut n.name);
+        }
+    }
+    if opts_bool(&opts, "addFlag") {
+        for n in nodes.iter_mut() {
+            if let Some((_, flag, _)) = region_info(&n.region, &n.name) {
+                if !n.name.starts_with(flag) {
+                    n.name = format!("{flag} {}", n.name);
+                }
             }
         }
     }
@@ -196,41 +971,7 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
         if !prefix.is_empty() {
             for n in nodes.iter_mut() {
                 n.name = format!("{prefix}{}", n.name);
-            }
-        }
-    }
-    if let Some(renames) = opts.get("rename").and_then(|v| v.as_array()) {
-        for r in renames {
-            let from = r.get("from").and_then(|v| v.as_str()).unwrap_or("");
-            let to = r.get("to").and_then(|v| v.as_str()).unwrap_or("");
-            if !from.is_empty() {
-                if let Some(re) = compile_bounded_regex(from) {
-                    for n in nodes.iter_mut() {
-                        n.name = re.replace_all(&n.name, to).to_string();
-                    }
-                }
-            }
-        }
-    } else if let Some(rename_str) = opts.get("rename").and_then(|v| v.as_str()) {
-        for line in rename_str.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            let pair = t
-                .split_once("=>")
-                .or_else(|| t.split_once("->"))
-                .or_else(|| t.split_once('='));
-            if let Some((from_raw, to_raw)) = pair {
-                let from = from_raw.trim();
-                let to = to_raw.trim();
-                if !from.is_empty() {
-                    if let Some(re) = compile_bounded_regex(from) {
-                        for n in nodes.iter_mut() {
-                            n.name = re.replace_all(&n.name, to).to_string();
-                        }
-                    }
-                }
+                truncate_name(&mut n.name);
             }
         }
     }
@@ -250,6 +991,21 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) {
             _ => {}
         }
     }
+    let order = opts_str_list(&opts, "nodeOrder");
+    if !order.is_empty() {
+        let rank: HashMap<String, usize> = order.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
+        nodes.sort_by_key(|n| rank.get(&node_order_key(n)).copied().unwrap_or(usize::MAX));
+    }
+    if let Some(script) = opts.get("script").and_then(|v| v.as_str()) {
+        if !script.trim().is_empty() {
+            apply_declarative_script(nodes, script)?;
+        }
+    }
+    // Bound every emitted name (also covers oversized imported names).
+    for n in nodes.iter_mut() {
+        truncate_name(&mut n.name);
+    }
+    Ok(())
 }
 
 pub fn render_subscription_body(
@@ -259,44 +1015,231 @@ pub fn render_subscription_body(
     pwd_override: Option<&str>,
     username_override: Option<&str>,
 ) -> (String, &'static str) {
+    render_with_ctx(nodes, format, uuid_override, pwd_override, username_override, &PipelineCtx::default())
+}
+
+// ---------- pipeline rendering (groups / rules / chain / info) ----------
+
+#[derive(Clone, Default)]
+pub struct SubInfo {
+    pub name: String,
+    pub expire_ms: i64,
+    pub used_bytes: i64,
+    pub limit_bytes: i64,
+    /// Non-empty when the subscription is disabled/expired/exhausted:
+    /// only a placeholder node with this reason is emitted.
+    pub reason: String,
+}
+
+#[derive(Clone, Default)]
+struct PipelineCtx {
+    region_groups: bool,
+    rules: bool,
+    rule_groups: Vec<String>,
+    chain_hide_relays: bool,
+    chain_relay_auto: bool,
+    info_names: Vec<String>,
+}
+
+fn fmt_bytes(b: i64) -> String {
+    let b = b.max(0) as f64;
+    if b >= 1_099_511_627_776.0 { format!("{:.2} TB", b / 1_099_511_627_776.0) }
+    else if b >= 1_073_741_824.0 { format!("{:.2} GB", b / 1_073_741_824.0) }
+    else if b >= 1_048_576.0 { format!("{:.1} MB", b / 1_048_576.0) }
+    else { format!("{:.0} KB", b / 1024.0) }
+}
+
+fn fmt_date_ms(ms: i64) -> String {
+    // UTC+8 civil date from epoch ms (Howard Hinnant algorithm).
+    let days = (ms + 8 * 3600 * 1000).div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn pipeline_ctx(options_json: &str, info: Option<&SubInfo>) -> PipelineCtx {
+    let opts: Value = serde_json::from_str(options_json).unwrap_or(json!({}));
+    let mut ctx = PipelineCtx {
+        region_groups: opts_bool(&opts, "regionGroups"),
+        rules: opts_bool(&opts, "rules"),
+        // Dedupe + whitelist: repeated/unknown categories must not
+        // expand into millions of rules on every pull.
+        rule_groups: {
+            let mut seen = HashSet::new();
+            opts_str_list(&opts, "ruleGroups").into_iter()
+                .filter(|k| category(k).is_some() && seen.insert(k.clone()))
+                .collect()
+        },
+        chain_hide_relays: opts_bool(&opts, "chainHideRelays"),
+        chain_relay_auto: opts_bool(&opts, "chainRelayAuto"),
+        info_names: Vec::new(),
+    };
+    if let Some(info) = info {
+        if !info.reason.is_empty() {
+            ctx.info_names.push(info.reason.clone());
+        } else if opts_bool(&opts, "infoNodes") {
+            let traffic = if info.limit_bytes > 0 {
+                format!("剩余流量：{} / {}", fmt_bytes(info.limit_bytes - info.used_bytes), fmt_bytes(info.limit_bytes))
+            } else {
+                format!("已用流量：{}", fmt_bytes(info.used_bytes))
+            };
+            let expiry = if info.expire_ms > 0 {
+                format!("到期：{}", fmt_date_ms(info.expire_ms))
+            } else {
+                "到期：永不过期".to_string()
+            };
+            ctx.info_names = vec![traffic, expiry];
+        }
+    }
+    ctx
+}
+
+fn chain_active(nodes: &[ShareNode]) -> bool {
+    nodes.iter().any(|n| chain_role(n) == "landing")
+        && nodes.iter().any(|n| chain_role(n) == "relay")
+}
+
+/// Region groups: display name -> node names (unique-name aligned).
+fn region_group_map(nodes: &[ShareNode], names: &[String], ctx: &PipelineCtx) -> Vec<(String, Vec<String>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for (n, name) in nodes.iter().zip(names.iter()) {
+        if ctx.chain_hide_relays && chain_role(n) == "relay" { continue; }
+        let display = region_display(&n.region, &n.name);
+        if !map.contains_key(&display) { order.push(display.clone()); }
+        map.entry(display).or_default().push(name.clone());
+    }
+    order.into_iter().map(|k| {
+        let v = map.remove(&k).unwrap_or_default();
+        (k, v)
+    }).collect()
+}
+
+fn visible_names(nodes: &[ShareNode], names: &[String], ctx: &PipelineCtx) -> Vec<String> {
+    nodes.iter().zip(names.iter())
+        .filter(|(n, _)| !(ctx.chain_hide_relays && chain_role(n) == "relay"))
+        .map(|(_, name)| name.clone()).collect()
+}
+
+fn role_names(nodes: &[ShareNode], names: &[String], role: &str) -> Vec<String> {
+    nodes.iter().zip(names.iter())
+        .filter(|(n, _)| chain_role(n) == role)
+        .map(|(_, name)| name.clone()).collect()
+}
+
+/// Selected rule categories expanded (service-group dest names).
+fn pipeline_rules(ctx: &PipelineCtx) -> Vec<ExpandedRule> {
+    if !ctx.rules { return Vec::new(); }
+    let builder = json!({
+        "serviceGroups": true,
+        "final": MAIN_GROUP,
+        "rules": ctx.rule_groups.iter().map(|k| json!({"type": "category", "value": k})).collect::<Vec<_>>(),
+    });
+    expand_builder_rules(&builder)
+}
+
+fn pipeline_service_groups(ctx: &PipelineCtx, region_groups: &[(String, Vec<String>)]) -> Vec<Value> {
+    if !ctx.rules { return Vec::new(); }
+    let builder = json!({
+        "serviceGroups": true,
+        "final": MAIN_GROUP,
+        "rules": ctx.rule_groups.iter().map(|k| json!({"type": "category", "value": k})).collect::<Vec<_>>(),
+    });
+    let mut groups = template_service_groups(&builder);
+    // AI defaults to the US region group when present (frontend copy).
+    let us = region_groups.iter().find(|(name, _)| name.contains("美国")).map(|(n, _)| n.clone());
+    if let Some(us) = us {
+        for g in groups.iter_mut() {
+            if g["key"] == "ai" {
+                if let Some(members) = g["members"].as_array_mut() {
+                    members.retain(|m| m.as_str() != Some(us.as_str()));
+                    members.insert(0, json!(us));
+                }
+            }
+        }
+    }
+    groups
+}
+
+pub fn render_subscription_body_pipeline(
+    nodes: &[ShareNode],
+    format: &str,
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    options_json: &str,
+    info: Option<&SubInfo>,
+) -> (String, &'static str) {
+    let ctx = pipeline_ctx(options_json, info);
+    // Disabled/expired: only the placeholder info node.
+    if info.map(|i| !i.reason.is_empty()).unwrap_or(false) {
+        return render_with_ctx(&[], format, uuid_override, pwd_override, username_override, &ctx);
+    }
+    render_with_ctx(nodes, format, uuid_override, pwd_override, username_override, &ctx)
+}
+
+fn render_with_ctx(
+    nodes: &[ShareNode],
+    format: &str,
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    ctx: &PipelineCtx,
+) -> (String, &'static str) {
     match format {
-        "clash" => (render_clash_yaml(nodes, uuid_override, pwd_override, username_override), "text/yaml; charset=utf-8"),
-        "singbox" => (render_singbox_json(nodes, uuid_override, pwd_override), "application/json; charset=utf-8"),
-        "surge" => (render_surge(nodes, uuid_override, pwd_override), "text/plain; charset=utf-8"),
+        "clash" => (render_clash_yaml_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/yaml; charset=utf-8"),
+        // Stash: nodes only (frontend copy), no builtin rules/chain.
+        "stash" => {
+            let mut plain = ctx.clone();
+            plain.rules = false; plain.region_groups = false;
+            (render_clash_yaml_ctx(nodes, uuid_override, pwd_override, username_override, &plain), "text/yaml; charset=utf-8")
+        }
+        "singbox" => (render_singbox_json_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "application/json; charset=utf-8"),
+        "surge" => (render_surge_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/plain; charset=utf-8"),
+        "loon" => (render_loon_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/plain; charset=utf-8"),
+        "qx" => (render_qx_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/plain; charset=utf-8"),
+        "shadowrocket" if ctx.rules || ctx.region_groups || chain_active(nodes) => {
+            // Shadowrocket takes a full Clash-style profile for rules.
+            (render_clash_yaml_ctx(nodes, uuid_override, pwd_override, username_override, ctx), "text/yaml; charset=utf-8")
+        }
+        "shadowrocket" => {
+            let mut lines: Vec<String> = ctx.info_names.iter().map(|n| info_share_uri(n)).collect();
+            lines.extend(nodes.iter().map(|n| build_share_uri(n, uuid_override, pwd_override, username_override)));
+            (lines.join("\n"), "text/plain; charset=utf-8")
+        }
         _ => {
-            let lines: Vec<String> = nodes
-                .iter()
-                .map(|n| build_share_uri(n, uuid_override, pwd_override, username_override))
-                .collect();
-            let encoded = general_purpose::STANDARD.encode(lines.join("\n"));
-            (encoded, "text/plain; charset=utf-8")
+            let mut lines: Vec<String> = ctx.info_names.iter().map(|n| info_share_uri(n)).collect();
+            lines.extend(nodes.iter().map(|n| build_share_uri(n, uuid_override, pwd_override, username_override)));
+            (general_purpose::STANDARD.encode(lines.join("\n")), "text/plain; charset=utf-8")
         }
     }
 }
 
-fn resolve_clash_sni(sec: &Value) -> &str {
-    sec.get("sni")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            sec.get("serverName")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            sec.get("serverNames")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("")
+fn info_share_uri(name: &str) -> String {
+    // Placeholder that cannot connect (frontend copy says so).
+    let encoded: String = name.bytes().map(|b| {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() }
+        else { format!("%{b:02X}") }
+    }).collect();
+    format!("ss://YWVzLTI1Ni1nY206aW5mbw@127.0.0.1:1#{encoded}")
+}
+
+fn resolve_clash_sni(node: &ShareNode) -> &str {
+    node_sni(node)
 }
 
 /// Snell version from settings: the frontend stores a number, older or
 /// imported data may carry a string ("5" / "v5"). Defaults to 5.
 fn snell_version(settings: &Value) -> i64 {
-    match settings.get("snellVersion") {
+    match settings.get("snellVersion").or_else(|| settings.get("version")) {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(5),
         Some(Value::String(v)) => v.trim().trim_start_matches('v').parse().unwrap_or(5),
         _ => 5,
@@ -310,15 +1253,15 @@ fn snell_version(settings: &Value) -> i64 {
 /// transport options. Unknown fields keep alphabetical order at the end.
 const MIHOMO_FIELD_ORDER: &[&str] = &[
     "name", "type", "server", "port", "ports", "port-range", "ip-version",
-    "udp", "uuid", "token", "cipher", "password", "psk", "username",
+    "udp", "uuid", "alterId", "token", "cipher", "password", "psk", "username",
     "flow", "packet-encoding", "encryption", "transport", "multiplexing",
     "handshake-mode", "private-key", "public-key", "ip", "ipv6",
     "allowed-ips", "mtu", "tls", "servername", "sni", "alpn",
     "fingerprint", "client-fingerprint", "skip-cert-verify",
-    "name-cert-verify", "obfs", "obfs-password", "up", "down",
+    "name-cert-verify", "obfs", "obfs-password", "obfs-opts", "up", "down",
     "congestion-controller", "udp-relay-mode", "reduce-rtt", "disable-sni",
     "plugin", "plugin-opts", "host", "version", "reality-opts", "short-id",
-    "support-x25519mlkem768", "network", "ws-opts", "path", "headers",
+    "support-x25519mlkem768", "network", "ws-opts", "h2-opts", "http-opts", "path", "headers",
     "grpc-opts", "grpc-service-name", "xhttp-opts", "smux",
 ];
 
@@ -359,56 +1302,49 @@ fn ordered_yaml(value: &Value) -> serde_yaml::Value {
     }
 }
 
-fn render_clash_yaml(
+fn render_clash_yaml_ctx(
     nodes: &[ShareNode],
     uuid_override: Option<&str>,
     pwd_override: Option<&str>,
     username_override: Option<&str>,
+    ctx: &PipelineCtx,
 ) -> String {
     let mut proxies = Vec::new();
     let mut names = Vec::new();
-    let mut used_names = HashSet::new();
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    let mut used_names: HashSet<String> = ctx.info_names.iter().cloned().collect();
+    let region_groups: HashSet<String> = nodes
+        .iter()
+        .map(|n| region_display(&n.region, &n.name))
+        .collect();
+    let chain = chain_active(nodes);
     for n in nodes {
-        let uuid = uuid_override
-            .filter(|s| !s.is_empty())
-            .or_else(|| n.settings.get("uuid").and_then(|v| v.as_str()))
-            .unwrap_or("");
+        let uuid = effective_uuid(n, uuid_override);
         let pwd_owned = effective_client_password(n, pwd_override);
         let pwd = pwd_owned.as_str();
-        let sni = resolve_clash_sni(&n.security);
+        let sni = resolve_clash_sni(n);
         let sec = n
             .security
             .get("type")
             .and_then(|v| v.as_str())
             .unwrap_or("none");
-        let net = n
+        let net_raw = n
             .transport
             .get("type")
             .and_then(|v| v.as_str())
             .unwrap_or("tcp");
-        let insecure = n
-            .security
-            .get("insecure")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let fp = n
-            .security
-            .get("fingerprint")
-            .or_else(|| n.security.get("fp"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let net = if net_raw == "httpupgrade" { "ws" } else { net_raw };
+        let insecure = node_insecure(n);
+        let fp = node_fingerprint(n);
+        let alpn = node_alpn(n);
 
         let base_name = if n.name.trim().is_empty() {
             format!("{}:{}", n.server, n.port)
         } else {
-            n.name.clone()
+            n.name.trim().to_string()
         };
-        let mut unique_name = base_name.clone();
-        let mut suffix = 2usize;
-        while !used_names.insert(unique_name.clone()) {
-            unique_name = format!("{base_name} #{suffix}");
-            suffix += 1;
-        }
+        let unique_name =
+            dedupe_display_name(&base_name, &mut used_names, &region_groups);
 
         let mut p = serde_json::Map::new();
         p.insert("name".into(), json!(unique_name));
@@ -420,32 +1356,55 @@ fn render_clash_yaml(
         }
 
         let insert_transport = |m: &mut serde_json::Map<String, Value>| {
-            if net == "ws" {
-                let path = n
-                    .transport
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("/");
-                let mut ws = json!({ "path": path });
-                if let Some(host) = n
-                    .transport
-                    .get("host")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    ws["headers"] = json!({ "Host": host });
+            let path = {
+                let p = transport_path(n);
+                if p.is_empty() { "/" } else { p }
+            };
+            let host = transport_host(n);
+            match net_raw {
+                "ws" | "httpupgrade" => {
+                    let mut ws = json!({ "path": path });
+                    if !host.is_empty() {
+                        ws["headers"] = json!({ "Host": host });
+                    }
+                    if net_raw == "httpupgrade" {
+                        ws["v2ray-http-upgrade"] = json!(true);
+                        ws["v2ray-http-upgrade-fast-open"] = json!(true);
+                    }
+                    m.insert("ws-opts".into(), ws);
                 }
-                m.insert("ws-opts".into(), ws);
-            } else if net == "grpc" {
-                if let Some(sn) = n
-                    .transport
-                    .get("serviceName")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    m.insert("grpc-opts".into(), json!({ "grpc-service-name": sn }));
+                "grpc" => {
+                    let sn = transport_service_name(n);
+                    let sn = if sn.is_empty() { transport_path(n) } else { sn };
+                    if !sn.is_empty() {
+                        m.insert("grpc-opts".into(), json!({ "grpc-service-name": sn }));
+                    }
                 }
+                "h2" => {
+                    let mut h2 = json!({ "path": path });
+                    if !host.is_empty() {
+                        h2["host"] = json!([host]);
+                    }
+                    m.insert("h2-opts".into(), h2);
+                }
+                "http" => {
+                    let mut http = json!({ "path": [path] });
+                    if !host.is_empty() {
+                        http["headers"] = json!({ "Host": [host] });
+                    }
+                    m.insert("http-opts".into(), http);
+                }
+                "xhttp" => {
+                    let mut xh = json!({ "path": path });
+                    if !host.is_empty() {
+                        xh["host"] = json!(host);
+                    }
+                    if let Some(mode) = value_str(&n.transport, &["mode"]) {
+                        xh["mode"] = json!(mode);
+                    }
+                    m.insert("xhttp-opts".into(), xh);
+                }
+                _ => {}
             }
         };
 
@@ -454,12 +1413,7 @@ fn render_clash_yaml(
                 p.insert("type".into(), json!("vless"));
                 p.insert("uuid".into(), json!(uuid));
                 p.insert("network".into(), json!(net));
-                if let Some(enc) = n
-                    .settings
-                    .get("encryption")
-                    .and_then(|v| v.as_str())
-                    .filter(|v| v.starts_with("mlkem768x25519plus."))
-                {
+                if let Some(enc) = value_str(&n.settings, &["encryption"]) {
                     p.insert("encryption".into(), json!(enc));
                 }
                 if let Some(flow) = n
@@ -480,21 +1434,12 @@ fn render_clash_yaml(
                     } else if sec == "reality" {
                         p.insert("client-fingerprint".into(), json!("chrome"));
                     }
+                    if !alpn.is_empty() {
+                        p.insert("alpn".into(), json!(alpn));
+                    }
                     if sec == "reality" {
-                        let pbk = n
-                            .security
-                            .get("realityPublicKey")
-                            .or_else(|| n.security.get("publicKey"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let sid = n
-                            .security
-                            .get("realityShortIds")
-                            .or_else(|| n.security.get("shortIds"))
-                            .and_then(|v| v.as_array())
-                            .and_then(|a| a.first())
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                        let pbk = node_public_key(n);
+                        let sid = node_short_id(n);
                         if !pbk.is_empty() {
                             let mut ro = json!({ "public-key": pbk, "support-x25519mlkem768": true });
                             if !sid.is_empty() {
@@ -509,13 +1454,22 @@ fn render_clash_yaml(
             "vmess" => {
                 p.insert("type".into(), json!("vmess"));
                 p.insert("uuid".into(), json!(uuid));
-                p.insert("alterId".into(), json!(0));
-                p.insert("cipher".into(), json!("auto"));
+                p.insert("alterId".into(), json!(node_alter_id(n)));
+                p.insert(
+                    "cipher".into(),
+                    json!(value_str(&n.settings, &["cipher", "security"]).unwrap_or("auto")),
+                );
                 p.insert("network".into(), json!(net));
                 if sec == "tls" {
                     p.insert("tls".into(), json!(true));
                     if !sni.is_empty() {
                         p.insert("servername".into(), json!(sni));
+                    }
+                    if !fp.is_empty() {
+                        p.insert("client-fingerprint".into(), json!(fp));
+                    }
+                    if !alpn.is_empty() {
+                        p.insert("alpn".into(), json!(alpn));
                     }
                 }
                 insert_transport(&mut p);
@@ -529,6 +1483,9 @@ fn render_clash_yaml(
                 }
                 if !fp.is_empty() {
                     p.insert("client-fingerprint".into(), json!(fp));
+                }
+                if !alpn.is_empty() {
+                    p.insert("alpn".into(), json!(alpn));
                 }
                 insert_transport(&mut p);
             }
@@ -545,6 +1502,18 @@ fn render_clash_yaml(
                         }),
                     );
                 }
+                if sec != "shadowtls" {
+                    if let Some(plugin) = value_str(&n.settings, &["plugin"]) {
+                        p.insert("plugin".into(), json!(plugin));
+                        if let Some(opts) = n
+                            .settings
+                            .get("pluginOpts")
+                            .or_else(|| n.settings.get("plugin-opts"))
+                        {
+                            p.insert("plugin-opts".into(), opts.clone());
+                        }
+                    }
+                }
                 p.insert(
                     "cipher".into(),
                     json!(n.settings.get("method").and_then(|v| v.as_str()).unwrap_or("aes-256-gcm")),
@@ -557,30 +1526,89 @@ fn render_clash_yaml(
                 if !sni.is_empty() {
                     p.insert("sni".into(), json!(sni));
                 }
-                if let Some(obfs_pwd) = n
-                    .settings
-                    .get("obfsPassword")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    p.insert("obfs".into(), json!("salamander"));
+                if !fp.is_empty() {
+                    p.insert("client-fingerprint".into(), json!(fp));
+                }
+                if !alpn.is_empty() {
+                    p.insert("alpn".into(), json!(alpn));
+                }
+                let (obfs_ty, obfs_pwd) = node_obfs(n);
+                if !obfs_pwd.is_empty() {
+                    p.insert(
+                        "obfs".into(),
+                        json!(if obfs_ty.is_empty() { "salamander" } else { &obfs_ty }),
+                    );
                     p.insert("obfs-password".into(), json!(obfs_pwd));
+                }
+                let ports = node_ports(n);
+                if !ports.is_empty() {
+                    p.insert("ports".into(), json!(ports));
+                }
+                if let Some(up) = value_str(&n.settings, &["up"]) {
+                    p.insert("up".into(), json!(up));
+                }
+                if let Some(down) = value_str(&n.settings, &["down"]) {
+                    p.insert("down".into(), json!(down));
                 }
             }
             "tuic" => {
                 p.insert("type".into(), json!("tuic"));
-                p.insert("uuid".into(), json!(uuid));
-                p.insert("password".into(), json!(pwd));
-                p.insert("congestion-controller".into(), json!("bbr"));
-                p.insert("alpn".into(), json!(["h3"]));
+                if uuid.is_empty() {
+                    if let Some(token) = value_str(&n.settings, &["token"]) {
+                        p.insert("token".into(), json!(token));
+                    }
+                } else {
+                    p.insert("uuid".into(), json!(uuid));
+                    p.insert("password".into(), json!(pwd));
+                }
+                p.insert(
+                    "congestion-controller".into(),
+                    json!(value_str(
+                        &n.settings,
+                        &["congestionControl", "congestion_control", "congestion"]
+                    )
+                    .unwrap_or("bbr")),
+                );
+                p.insert(
+                    "alpn".into(),
+                    json!(if alpn.is_empty() { vec!["h3".to_string()] } else { alpn.clone() }),
+                );
                 if !sni.is_empty() {
                     p.insert("sni".into(), json!(sni));
+                }
+                if !fp.is_empty() {
+                    p.insert("client-fingerprint".into(), json!(fp));
+                }
+                if let Some(mode) = value_str(&n.settings, &["udpRelayMode", "udp_relay_mode"]) {
+                    p.insert("udp-relay-mode".into(), json!(mode));
+                }
+                if value_bool(&n.settings, &["disableSni", "disable-sni"]).unwrap_or(false) {
+                    p.insert("disable-sni".into(), json!(true));
+                }
+                if value_bool(&n.settings, &["reduceRtt", "reduce-rtt"]).unwrap_or(false) {
+                    p.insert("reduce-rtt".into(), json!(true));
                 }
             }
             "snell" => {
                 p.insert("type".into(), json!("snell"));
                 p.insert("psk".into(), json!(pwd));
-                p.insert("version".into(), json!(snell_version(&n.settings)));
+                let version = snell_version(&n.settings);
+                p.insert("version".into(), json!(version));
+                if version == 6 {
+                    if let Some(mode) = snell_mode(&n.settings) {
+                        if mode != "default" {
+                            p.insert("mode".into(), json!(mode));
+                        }
+                    }
+                }
+                let (obfs_ty, _) = node_obfs(n);
+                if !obfs_ty.is_empty() {
+                    let mut opts = json!({ "mode": obfs_ty });
+                    if let Some(host) = value_str(&n.settings, &["obfsHost", "obfs-host"]) {
+                        opts["host"] = json!(host);
+                    }
+                    p.insert("obfs-opts".into(), opts);
+                }
             }
             "socks" | "http" => {
                 p.insert(
@@ -589,7 +1617,7 @@ fn render_clash_yaml(
                 );
                 p.insert(
                     "username".into(),
-                    json!(username_override.filter(|u| !u.is_empty()).unwrap_or("admin")),
+                    json!(node_username(n, username_override)),
                 );
                 if !pwd.is_empty() {
                     p.insert("password".into(), json!(pwd));
@@ -599,24 +1627,45 @@ fn render_clash_yaml(
                     if !sni.is_empty() {
                         p.insert("sni".into(), json!(sni));
                     }
+                    if !fp.is_empty() {
+                        p.insert("client-fingerprint".into(), json!(fp));
+                    }
+                    if !alpn.is_empty() {
+                        p.insert("alpn".into(), json!(alpn));
+                    }
                 }
             }
             "mieru" => {
                 p.insert("type".into(), json!("mieru"));
                 p.insert(
                     "username".into(),
-                    json!(username_override.filter(|u| !u.is_empty()).unwrap_or("admin")),
+                    json!(node_username(n, username_override)),
                 );
                 if !pwd.is_empty() {
                     p.insert("password".into(), json!(pwd));
                 }
                 p.insert("transport".into(), json!(net.to_ascii_uppercase()));
+                if let Some(mux) = mieru_multiplexing(&n.settings) {
+                    p.insert("multiplexing".into(), json!(mux));
+                }
+                if let Some(hs) = mieru_handshake_mode(&n.settings) {
+                    p.insert("handshake-mode".into(), json!(hs));
+                }
+                if let Some(mtu) = value_i64(&n.settings, &["mtu"]).filter(|v| *v > 0) {
+                    p.insert("mtu".into(), json!(mtu));
+                }
             }
             "anytls" => {
                 p.insert("type".into(), json!("anytls"));
                 p.insert("password".into(), json!(pwd));
                 if !sni.is_empty() {
                     p.insert("sni".into(), json!(sni));
+                }
+                if !fp.is_empty() {
+                    p.insert("client-fingerprint".into(), json!(fp));
+                }
+                if !alpn.is_empty() {
+                    p.insert("alpn".into(), json!(alpn));
                 }
             }
             "wireguard" => {
@@ -655,31 +1704,88 @@ fn render_clash_yaml(
             // mihomo reject the whole config / preview snippet.
             _ => continue,
         }
+        if chain && chain_role(n) == "landing" {
+            p.insert("dialer-proxy".into(), json!("中转节点"));
+        }
         names.push(unique_name);
+        emitted_nodes.push(n.clone());
         proxies.push(Value::Object(p));
     }
+    // Info placeholder proxies first, never in any group.
+    let mut all_proxies: Vec<Value> = ctx.info_names.iter().map(|name| json!({
+        "name": name, "type": "ss", "server": "127.0.0.1", "port": 1,
+        "cipher": "aes-256-gcm", "password": "info", "udp": true,
+    })).collect();
+    all_proxies.extend(proxies);
 
-    let mut group_names = names.clone();
-    if group_names.is_empty() {
-        group_names.push("DIRECT".into());
+    let regions = region_group_map(&emitted_nodes, &names, ctx);
+    let visible = visible_names(&emitted_nodes, &names, ctx);
+    let mut groups: Vec<Value> = Vec::new();
+    let mut rule_strs: Vec<Value> = Vec::new();
+    if ctx.rules || ctx.region_groups || chain {
+        let mut main_members: Vec<Value> = Vec::new();
+        if chain {
+            main_members.push(json!("落地节点"));
+        }
+        main_members.push(json!("自动选择"));
+        for (region, _) in &regions {
+            if ctx.rules || ctx.region_groups { main_members.push(json!(region)); }
+        }
+        main_members.extend(visible.iter().map(|n| json!(n)));
+        main_members.push(json!("DIRECT"));
+        groups.push(json!({"name": MAIN_GROUP, "type": "select", "proxies": main_members}));
+        let auto_members = if visible.is_empty() { vec!["DIRECT".to_string()] } else { visible.clone() };
+        groups.push(json!({"name": "自动选择", "type": "url-test",
+            "url": "https://www.gstatic.com/generate_204", "interval": 300, "proxies": auto_members}));
+        if chain {
+            let landing = role_names(&emitted_nodes, &names, "landing");
+            groups.push(json!({"name": "落地节点", "type": "select",
+                "proxies": if landing.is_empty() { vec!["DIRECT".to_string()] } else { landing }}));
+            let relay = role_names(&emitted_nodes, &names, "relay");
+            let mut relay_group = json!({"name": "中转节点",
+                "type": if ctx.chain_relay_auto { "url-test" } else { "select" },
+                "proxies": if relay.is_empty() { vec!["DIRECT".to_string()] } else { relay }});
+            if ctx.chain_relay_auto {
+                relay_group["url"] = json!("https://www.gstatic.com/generate_204");
+                relay_group["interval"] = json!(300);
+            }
+            groups.push(relay_group);
+        }
+        if ctx.rules || ctx.region_groups {
+            for (region, members) in &regions {
+                groups.push(json!({"name": region, "type": "url-test",
+                    "url": "https://www.gstatic.com/generate_204", "interval": 300,
+                    "proxies": members}));
+            }
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            groups.push(json!({"name": sg["name"], "type": "select", "proxies": sg["members"]}));
+        }
+        for r in pipeline_rules(ctx) {
+            rule_strs.push(json!(if r.kind == "GEOIP" && r.value == "LAN" {
+                format!("GEOIP,LAN,{},no-resolve", r.target)
+            } else {
+                format!("{},{},{}", r.kind, r.value, r.target)
+            }));
+        }
+        if !ctx.rules {
+            rule_strs.push(json!("GEOIP,CN,DIRECT"));
+        }
+        rule_strs.push(json!(format!("MATCH,{}", if ctx.rules { FINAL_GROUP } else { MAIN_GROUP })));
+    } else {
+        let mut group_names = names.clone();
+        if group_names.is_empty() { group_names.push("DIRECT".into()); }
+        groups.push(json!({"name": "Proxy", "type": "select", "proxies": group_names}));
+        rule_strs = vec![json!("GEOIP,CN,DIRECT"), json!("MATCH,Proxy")];
     }
     let doc = json!({
         "mixed-port": 7890,
         "allow-lan": false,
         "mode": "rule",
         "log-level": "info",
-        "proxies": proxies,
-        "proxy-groups": [
-            {
-                "name": "Proxy",
-                "type": "select",
-                "proxies": group_names
-            }
-        ],
-        "rules": [
-            "GEOIP,CN,DIRECT",
-            "MATCH,Proxy"
-        ]
+        "proxies": all_proxies,
+        "proxy-groups": groups,
+        "rules": rule_strs,
     });
     serde_yaml::to_string(&ordered_yaml(&doc)).unwrap_or_default()
 }
@@ -692,11 +1798,12 @@ pub fn render_mihomo_proxy_yaml(
     pwd_override: Option<&str>,
     username_override: Option<&str>,
 ) -> String {
-    let full = render_clash_yaml(
+    let full = render_clash_yaml_ctx(
         std::slice::from_ref(node),
         uuid_override,
         pwd_override,
         username_override,
+        &PipelineCtx::default(),
     );
     let doc: serde_yaml::Value =
         serde_yaml::from_str(&full).unwrap_or(serde_yaml::Value::Null);
@@ -714,44 +1821,238 @@ pub fn render_mihomo_proxy_yaml(
     serde_yaml::to_string(&serde_yaml::Value::Mapping(out)).unwrap_or_default()
 }
 
-fn render_singbox_json(
+/// Pick `base`, or `base #2`, `base #3`, ... avoiding both names
+/// already emitted and reserved group/policy names (plus any extra
+/// reserved names for this render, e.g. region groups).
+fn dedupe_display_name(
+    base: &str,
+    used: &mut HashSet<String>,
+    extra_reserved: &HashSet<String>,
+) -> String {
+    let taken = |candidate: &str, used: &HashSet<String>| {
+        used.contains(candidate)
+            || extra_reserved.contains(candidate)
+            || is_reserved_group_name(candidate)
+    };
+    let mut unique = base.to_string();
+    let mut suffix = 2usize;
+    while taken(&unique, used) {
+        unique = format!("{base} #{suffix}");
+        suffix += 1;
+    }
+    used.insert(unique.clone());
+    unique
+}
+
+/// Single-node Surge `[Proxy]` line for the inbound share preview,
+/// using the same rendering as Surge subscriptions. Empty when Surge
+/// has no proxy type for the protocol (vless/vmess/mieru/naive).
+pub fn render_surge_proxy_line(
+    node: &ShareNode,
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+) -> String {
+    let full = render_surge_ctx(
+        std::slice::from_ref(node),
+        uuid_override,
+        pwd_override,
+        username_override,
+        &PipelineCtx::default(),
+    );
+    // Line 0 is "[Proxy]"; the node line follows when emitted.
+    full.lines()
+        .nth(1)
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('['))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Unique display names (clash/sing-box/surge/loon/qx all key nodes
+/// by name/tag, duplicates make clients drop or shadow entries).
+/// A node named like a builtin policy or a group we emit (DIRECT,
+/// 节点选择, its region group, a service group, ...) is suffixed so
+/// it cannot hijack that group's semantics in member/rule lines.
+fn unique_names(nodes: &[ShareNode], info_names: &[String]) -> Vec<String> {
+    let mut region_groups: HashSet<String> = nodes
+        .iter()
+        .map(|n| region_display(&n.region, &n.name))
+        .collect();
+    region_groups.extend(info_names.iter().cloned());
+    let mut used = HashSet::new();
+    nodes
+        .iter()
+        .map(|n| {
+            let base = if n.name.trim().is_empty() {
+                format!("{}:{}", n.server, n.port)
+            } else {
+                n.name.trim().to_string()
+            };
+            dedupe_display_name(&base, &mut used, &region_groups)
+        })
+        .collect()
+}
+
+fn singbox_tls(n: &ShareNode, default_alpn: &[&str]) -> Option<Value> {
+    let sec = n.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
+    let always_tls = matches!(
+        n.protocol.as_str(),
+        "trojan" | "hysteria2" | "tuic" | "anytls" | "naive"
+    );
+    if sec != "tls" && sec != "reality" && !always_tls {
+        return None;
+    }
+    let mut tls = serde_json::Map::new();
+    tls.insert("enabled".into(), json!(true));
+    let sni = node_sni(n);
+    if !sni.is_empty() {
+        tls.insert("server_name".into(), json!(sni));
+    }
+    if node_insecure(n) {
+        tls.insert("insecure".into(), json!(true));
+    }
+    let alpn = node_alpn(n);
+    if !alpn.is_empty() {
+        tls.insert("alpn".into(), json!(alpn));
+    } else if !default_alpn.is_empty() {
+        tls.insert("alpn".into(), json!(default_alpn));
+    }
+    let fp = node_fingerprint(n);
+    if !fp.is_empty() || sec == "reality" {
+        tls.insert(
+            "utls".into(),
+            json!({
+                "enabled": true,
+                "fingerprint": if fp.is_empty() { "chrome" } else { fp },
+            }),
+        );
+    }
+    if sec == "reality" {
+        let pbk = node_public_key(n);
+        if !pbk.is_empty() {
+            let mut reality = json!({ "enabled": true, "public_key": pbk });
+            let sid = node_short_id(n);
+            if !sid.is_empty() {
+                reality["short_id"] = json!(sid);
+            }
+            tls.insert("reality".into(), reality);
+        }
+    }
+    Some(Value::Object(tls))
+}
+
+fn singbox_transport(n: &ShareNode) -> Option<Value> {
+    let net = n.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
+    let path = {
+        let p = transport_path(n);
+        if p.is_empty() { "/" } else { p }
+    };
+    let host = transport_host(n);
+    match net {
+        "ws" => {
+            let mut t = json!({ "type": "ws", "path": path });
+            if !host.is_empty() {
+                t["headers"] = json!({ "Host": host });
+            }
+            Some(t)
+        }
+        "grpc" => {
+            let sn = transport_service_name(n);
+            let sn = if sn.is_empty() { transport_path(n) } else { sn };
+            let mut t = json!({ "type": "grpc" });
+            if !sn.is_empty() {
+                t["service_name"] = json!(sn);
+            }
+            Some(t)
+        }
+        "httpupgrade" => {
+            let mut t = json!({ "type": "httpupgrade", "path": path });
+            if !host.is_empty() {
+                t["host"] = json!(host);
+            }
+            Some(t)
+        }
+        "http" | "h2" => {
+            let mut t = json!({ "type": "http", "path": path });
+            if !host.is_empty() {
+                t["host"] = json!([host]);
+            }
+            Some(t)
+        }
+        // xhttp and anything else sing-box cannot express: no
+        // transport block rather than an invalid one.
+        _ => None,
+    }
+}
+
+fn render_singbox_json_ctx(
     nodes: &[ShareNode],
     uuid_override: Option<&str>,
     pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    ctx: &PipelineCtx,
 ) -> String {
+    let names = unique_names(nodes, &ctx.info_names);
     let mut outbounds = Vec::new();
     let mut tags = Vec::new();
-    for n in nodes {
-        let uuid = uuid_override
-            .filter(|s| !s.is_empty())
-            .or_else(|| n.settings.get("uuid").and_then(|v| v.as_str()))
-            .unwrap_or("");
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    let chain = chain_active(nodes);
+    for (n, name) in nodes.iter().zip(names.iter()) {
+        let uuid = effective_uuid(n, uuid_override);
         let pwd_owned = effective_client_password(n, pwd_override);
         let pwd = pwd_owned.as_str();
+        let sec = n.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
+        let net = n.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
+        if net == "xhttp"
+            && matches!(n.protocol.as_str(), "vless" | "vmess" | "trojan")
+        {
+            continue;
+        }
         let mut o = serde_json::Map::new();
-        o.insert("tag".into(), json!(n.name));
-        o.insert("type".into(), json!(n.protocol));
+        o.insert("tag".into(), json!(name));
         o.insert("server".into(), json!(n.server));
         o.insert("server_port".into(), json!(n.port));
         match n.protocol.as_str() {
             "vless" => {
+                o.insert("type".into(), json!("vless"));
                 o.insert("uuid".into(), json!(uuid));
-                if let Some(flow) = n
-                    .settings
-                    .get("flow")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(flow) = value_str(&n.settings, &["flow"]) {
                     o.insert("flow".into(), json!(flow));
+                }
+                if let Some(tls) = singbox_tls(n, &[]) {
+                    o.insert("tls".into(), tls);
+                }
+                if let Some(t) = singbox_transport(n) {
+                    o.insert("transport".into(), t);
                 }
             }
             "vmess" => {
+                o.insert("type".into(), json!("vmess"));
                 o.insert("uuid".into(), json!(uuid));
+                o.insert(
+                    "security".into(),
+                    json!(value_str(&n.settings, &["cipher", "security"]).unwrap_or("auto")),
+                );
+                o.insert("alter_id".into(), json!(node_alter_id(n)));
+                if let Some(tls) = singbox_tls(n, &[]) {
+                    o.insert("tls".into(), tls);
+                }
+                if let Some(t) = singbox_transport(n) {
+                    o.insert("transport".into(), t);
+                }
             }
-            "trojan" | "hysteria2" | "anytls" => {
+            "trojan" => {
+                o.insert("type".into(), json!("trojan"));
                 o.insert("password".into(), json!(pwd));
+                if let Some(tls) = singbox_tls(n, &[]) {
+                    o.insert("tls".into(), tls);
+                }
+                if let Some(t) = singbox_transport(n) {
+                    o.insert("transport".into(), t);
+                }
             }
             "shadowsocks" => {
+                o.insert("type".into(), json!("shadowsocks"));
                 let method = n
                     .settings
                     .get("method")
@@ -760,28 +2061,236 @@ fn render_singbox_json(
                     .unwrap_or("aes-256-gcm");
                 o.insert("method".into(), json!(method));
                 o.insert("password".into(), json!(pwd));
+                if sec == "shadowtls" {
+                    // sing-box models ShadowTLS as its own outbound the
+                    // ss outbound detours through.
+                    let sni = node_sni(n);
+                    let stls_tag = format!("{name}-shadowtls");
+                    let mut tls = json!({
+                        "enabled": true,
+                        "server_name": if sni.is_empty() { "www.microsoft.com" } else { sni },
+                    });
+                    let fp = node_fingerprint(n);
+                    tls["utls"] = json!({
+                        "enabled": true,
+                        "fingerprint": if fp.is_empty() { "chrome" } else { fp },
+                    });
+                    outbounds.push(json!({
+                        "type": "shadowtls",
+                        "tag": stls_tag,
+                        "server": n.server,
+                        "server_port": n.port,
+                        "version": 3,
+                        "password": value_str(&n.security, &["shadowTlsPassword", "password"]).unwrap_or(""),
+                        "tls": tls,
+                    }));
+                    o.insert("detour".into(), json!(stls_tag));
+                    o.remove("server");
+                    o.remove("server_port");
+                } else if let Some(plugin) = value_str(&n.settings, &["plugin"]) {
+                    o.insert("plugin".into(), json!(plugin));
+                    if let Some(raw) = value_str(&n.settings, &["pluginRaw"]) {
+                        if let Some((_, opts)) = raw.split_once(';') {
+                            o.insert("plugin_opts".into(), json!(opts));
+                        }
+                    } else if let Some(opts) = n
+                        .settings
+                        .get("pluginOpts")
+                        .or_else(|| n.settings.get("plugin-opts"))
+                        .and_then(|v| v.as_object())
+                    {
+                        let joined = opts
+                            .iter()
+                            .map(|(k, v)| match v {
+                                Value::Bool(true) => k.clone(),
+                                Value::String(s) => format!("{k}={s}"),
+                                other => format!("{k}={other}"),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(";");
+                        if !joined.is_empty() {
+                            o.insert("plugin_opts".into(), json!(joined));
+                        }
+                    }
+                }
+            }
+            "hysteria2" => {
+                o.insert("type".into(), json!("hysteria2"));
+                o.insert("password".into(), json!(pwd));
+                let (obfs_ty, obfs_pwd) = node_obfs(n);
+                if !obfs_pwd.is_empty() {
+                    o.insert(
+                        "obfs".into(),
+                        json!({
+                            "type": if obfs_ty.is_empty() { "salamander" } else { &obfs_ty },
+                            "password": obfs_pwd,
+                        }),
+                    );
+                }
+                let ports = node_ports(n);
+                if !ports.is_empty() {
+                    let ranges: Vec<String> = ports
+                        .split(',')
+                        .map(|r| r.trim().replace('-', ":"))
+                        .filter(|r| !r.is_empty())
+                        .collect();
+                    o.insert("server_ports".into(), json!(ranges));
+                }
+                if let Some(up) = value_i64(&n.settings, &["up", "upMbps", "up_mbps"]) {
+                    o.insert("up_mbps".into(), json!(up));
+                }
+                if let Some(down) = value_i64(&n.settings, &["down", "downMbps", "down_mbps"]) {
+                    o.insert("down_mbps".into(), json!(down));
+                }
+                if let Some(tls) = singbox_tls(n, &["h3"]) {
+                    o.insert("tls".into(), tls);
+                }
             }
             "tuic" => {
+                o.insert("type".into(), json!("tuic"));
                 o.insert("uuid".into(), json!(uuid));
                 o.insert("password".into(), json!(pwd));
-                o.insert("congestion_control".into(), json!("bbr"));
+                o.insert(
+                    "congestion_control".into(),
+                    json!(value_str(
+                        &n.settings,
+                        &["congestionControl", "congestion_control", "congestion"]
+                    )
+                    .unwrap_or("bbr")),
+                );
+                if let Some(mode) = value_str(&n.settings, &["udpRelayMode", "udp_relay_mode"]) {
+                    o.insert("udp_relay_mode".into(), json!(mode));
+                }
+                if value_bool(&n.settings, &["reduceRtt", "reduce-rtt"]).unwrap_or(false) {
+                    o.insert("zero_rtt_handshake".into(), json!(true));
+                }
+                if let Some(tls) = singbox_tls(n, &["h3"]) {
+                    o.insert("tls".into(), tls);
+                }
             }
-            _ => {}
+            "anytls" => {
+                o.insert("type".into(), json!("anytls"));
+                o.insert("password".into(), json!(pwd));
+                if let Some(tls) = singbox_tls(n, &[]) {
+                    o.insert("tls".into(), tls);
+                }
+            }
+            "socks" => {
+                o.insert("type".into(), json!("socks"));
+                o.insert("version".into(), json!("5"));
+                o.insert("username".into(), json!(node_username(n, username_override)));
+                if !pwd.is_empty() {
+                    o.insert("password".into(), json!(pwd));
+                }
+            }
+            "http" => {
+                o.insert("type".into(), json!("http"));
+                o.insert("username".into(), json!(node_username(n, username_override)));
+                if !pwd.is_empty() {
+                    o.insert("password".into(), json!(pwd));
+                }
+                if let Some(tls) = singbox_tls(n, &[]) {
+                    o.insert("tls".into(), tls);
+                }
+            }
+            "naive" => {
+                o.insert("type".into(), json!("naive"));
+                o.insert("username".into(), json!(node_username(n, username_override)));
+                o.insert("password".into(), json!(pwd));
+                if let Some(tls) = singbox_tls(n, &[]) {
+                    o.insert("tls".into(), tls);
+                }
+            }
+            // snell / mieru / wireguard / unknown: sing-box has no
+            // outbound for them here; skip instead of emitting an
+            // invalid type that breaks the whole profile.
+            _ => continue,
         }
-        tags.push(n.name.clone());
+        if chain && chain_role(n) == "landing" && !o.contains_key("detour") {
+            o.insert("detour".into(), json!("中转节点"));
+        }
+        tags.push(name.clone());
+        emitted_nodes.push(n.clone());
         outbounds.push(Value::Object(o));
     }
-    let mut all_outbounds = vec![json!({
-        "type": "selector",
-        "tag": "Proxy",
-        "outbounds": if tags.is_empty() { vec!["direct".to_string()] } else { tags },
-    })];
+    let regions = region_group_map(&emitted_nodes, &tags, ctx);
+    let visible = visible_names(&emitted_nodes, &tags, ctx);
+    let mut all_outbounds: Vec<Value> = Vec::new();
+    let mut route_rules: Vec<Value> = Vec::new();
+    let mut final_dest = "Proxy".to_string();
+    if ctx.rules || ctx.region_groups || chain {
+        let mut main_members: Vec<Value> = Vec::new();
+        if chain { main_members.push(json!("落地节点")); }
+        main_members.push(json!("自动选择"));
+        if ctx.rules || ctx.region_groups {
+            for (region, _) in &regions { main_members.push(json!(region)); }
+        }
+        main_members.extend(visible.iter().map(|n| json!(n)));
+        main_members.push(json!("direct"));
+        all_outbounds.push(json!({"type": "selector", "tag": MAIN_GROUP, "outbounds": main_members}));
+        all_outbounds.push(json!({"type": "urltest", "tag": "自动选择",
+            "url": "https://www.gstatic.com/generate_204", "interval": "5m",
+            "outbounds": if visible.is_empty() { vec!["direct".to_string()] } else { visible.clone() }}));
+        if chain {
+            let landing = role_names(&emitted_nodes, &tags, "landing");
+            all_outbounds.push(json!({"type": "selector", "tag": "落地节点",
+                "outbounds": if landing.is_empty() { vec!["direct".to_string()] } else { landing }}));
+            let relay = role_names(&emitted_nodes, &tags, "relay");
+            let mut relay_group = json!({"type": if ctx.chain_relay_auto { "urltest" } else { "selector" },
+                "tag": "中转节点",
+                "outbounds": if relay.is_empty() { vec!["direct".to_string()] } else { relay }});
+            if ctx.chain_relay_auto {
+                relay_group["url"] = json!("https://www.gstatic.com/generate_204");
+                relay_group["interval"] = json!("5m");
+            }
+            all_outbounds.push(relay_group);
+        }
+        if ctx.rules || ctx.region_groups {
+            for (region, members) in &regions {
+                all_outbounds.push(json!({"type": "urltest", "tag": region,
+                    "url": "https://www.gstatic.com/generate_204", "interval": "5m",
+                    "outbounds": members}));
+            }
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            let members: Vec<Value> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                .map(|m| json!(singbox_target(m.as_str().unwrap_or("")))).collect();
+            all_outbounds.push(json!({"type": "selector", "tag": sg["name"], "outbounds": members}));
+        }
+        route_rules.push(json!({"action": "sniff"}));
+        route_rules.push(json!({"ip_is_private": true, "outbound": "direct"}));
+        for r in pipeline_rules(ctx) {
+            let dest = singbox_target(&r.target);
+            let rule = match r.kind {
+                "DOMAIN" => json!({"domain": [r.value], "outbound": dest}),
+                "DOMAIN-SUFFIX" => json!({"domain_suffix": [r.value], "outbound": dest}),
+                "DOMAIN-KEYWORD" => json!({"domain_keyword": [r.value], "outbound": dest}),
+                "IP-CIDR" | "IP-CIDR6" => json!({"ip_cidr": [r.value], "outbound": dest}),
+                "GEOIP" if r.value == "LAN" => json!({"ip_is_private": true, "outbound": dest}),
+                "GEOIP" => json!({"geoip": [r.value.to_ascii_lowercase()], "outbound": dest}),
+                _ => continue,
+            };
+            route_rules.push(rule);
+        }
+        final_dest = if ctx.rules { FINAL_GROUP.into() } else { MAIN_GROUP.into() };
+    } else {
+        all_outbounds.push(json!({
+            "type": "selector",
+            "tag": "Proxy",
+            "outbounds": if tags.is_empty() { vec!["direct".to_string()] } else { tags.clone() },
+        }));
+    }
+    for name in &ctx.info_names {
+        all_outbounds.push(json!({"type": "socks", "tag": name, "server": "127.0.0.1", "server_port": 1, "version": "5"}));
+    }
     all_outbounds.extend(outbounds);
     all_outbounds.push(json!({ "type": "direct", "tag": "direct" }));
-    serde_json::to_string_pretty(&json!({
-        "outbounds": all_outbounds
-    }))
-    .unwrap_or_default()
+    all_outbounds.push(json!({ "type": "block", "tag": "block" }));
+    let mut doc = json!({ "outbounds": all_outbounds });
+    if ctx.rules || ctx.region_groups || chain {
+        doc["route"] = json!({"rules": route_rules, "final": final_dest, "auto_detect_interface": true});
+    }
+    serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
 fn sanitize_surge_token(s: &str) -> String {
@@ -792,43 +2301,210 @@ fn sanitize_surge_token(s: &str) -> String {
         .to_string()
 }
 
-fn render_surge(
-    nodes: &[ShareNode],
-    _uuid_override: Option<&str>,
+/// Value in a comma-separated key=value list (Surge/Loon/QX): commas
+/// and newlines would break the line, '=' is kept (base64 PSKs).
+fn sanitize_kv_value(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0' && c != ',')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Names a text-format (Surge/Loon/QX) node must not take after
+/// sanitizing: info placeholders and region groups, in their
+/// sanitized form. Sanitizing can create collisions the raw-name
+/// dedupe cannot see (`A,B` and `AB`, or `DIRECT,` -> `DIRECT`), so
+/// these formats re-dedupe the sanitized name before emitting.
+fn text_format_reserved_names(nodes: &[ShareNode], ctx: &PipelineCtx) -> HashSet<String> {
+    let mut out: HashSet<String> = ctx
+        .info_names
+        .iter()
+        .map(|n| sanitize_surge_token(n))
+        .collect();
+    out.extend(
+        nodes
+            .iter()
+            .map(|n| sanitize_surge_token(&region_display(&n.region, &n.name))),
+    );
+    out
+}
+
+struct NodeFields {
+    name: String,
+    server: String,
+    port: u16,
+    uuid: String,
+    pwd: String,
+    username: String,
+    sni: String,
+    insecure: bool,
+    tls: bool,
+    net: String,
+    host: String,
+    path: String,
+    service_name: String,
+}
+
+fn node_fields(
+    n: &ShareNode,
+    name: &str,
+    uuid_override: Option<&str>,
     pwd_override: Option<&str>,
+    username_override: Option<&str>,
+) -> Option<NodeFields> {
+    let name = sanitize_surge_token(name);
+    let server = sanitize_surge_token(&n.server);
+    if name.is_empty() || server.is_empty() {
+        return None;
+    }
+    let sec = n.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
+    let tls = sec == "tls"
+        || sec == "reality"
+        || matches!(
+            n.protocol.as_str(),
+            "trojan" | "hysteria2" | "tuic" | "anytls" | "naive"
+        );
+    Some(NodeFields {
+        name,
+        server,
+        port: n.port,
+        uuid: sanitize_kv_value(effective_uuid(n, uuid_override)),
+        pwd: sanitize_kv_value(&effective_client_password(n, pwd_override)),
+        username: sanitize_kv_value(&node_username(n, username_override)),
+        sni: sanitize_kv_value(node_sni(n)),
+        insecure: node_insecure(n),
+        tls,
+        net: n
+            .transport
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tcp")
+            .to_string(),
+        host: sanitize_kv_value(transport_host(n)),
+        path: sanitize_kv_value(transport_path(n)),
+        service_name: sanitize_kv_value(transport_service_name(n)),
+    })
+}
+
+fn push_kv(parts: &mut Vec<String>, k: &str, v: &str) {
+    if !v.is_empty() {
+        parts.push(format!("{k}={v}"));
+    }
+}
+
+fn render_surge_ctx(
+    nodes: &[ShareNode],
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    ctx: &PipelineCtx,
 ) -> String {
+    let names = unique_names(nodes, &ctx.info_names);
+    let text_reserved = text_format_reserved_names(nodes, ctx);
+    let mut used_text_names: HashSet<String> = HashSet::new();
     let mut lines = vec!["[Proxy]".to_string()];
-    let mut names = Vec::new();
-    for n in nodes {
-        let name = sanitize_surge_token(&n.name);
-        let server = sanitize_surge_token(&n.server);
-        if name.is_empty() || server.is_empty() {
+    for info in &ctx.info_names {
+        lines.push(format!("{} = ss, 127.0.0.1, 1, encrypt-method=aes-256-gcm, password=info", sanitize_surge_token(info)));
+    }
+    let mut emitted = Vec::new();
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    let chain = chain_active(nodes);
+    for (n, name) in nodes.iter().zip(names.iter()) {
+        let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
+        else {
             continue;
-        }
-        let raw_pwd = effective_client_password(n, pwd_override);
-        // Keep '=' so base64 Shadowsocks-2022 PSKs survive Surge rendering.
-        let pwd: String = raw_pwd
-            .chars()
-            .filter(|&c| c != '\r' && c != '\n' && c != '\0' && c != ',')
-            .collect::<String>()
-            .trim()
-            .to_string();
-        match n.protocol.as_str() {
+        };
+        // Re-check after sanitizing: `A,B`/`AB` and `DIRECT,`/`DIRECT`
+        // only collide (or hit a reserved name) at this point.
+        let sanitized_base = f.name.clone();
+        f.name = dedupe_display_name(&sanitized_base, &mut used_text_names, &text_reserved);
+        let mut parts: Vec<String> = Vec::new();
+        // Surge has no vmess/vless/mieru/naive proxy type; those nodes
+        // are skipped rather than emitted as lines Surge rejects.
+        let head = match n.protocol.as_str() {
             "snell" => {
-                lines.push(format!(
-                    "{name} = snell, {server}, {}, psk={pwd}, version={}",
-                    n.port,
-                    snell_version(&n.settings)
-                ));
-                names.push(name);
+                push_kv(&mut parts, "psk", &f.pwd);
+                parts.push(format!("version={}", snell_version(&n.settings)));
+                if snell_version(&n.settings) == 6 {
+                    if let Some(mode) = snell_mode(&n.settings) {
+                        if mode != "default" {
+                            parts.push(format!("mode={mode}"));
+                        }
+                    }
+                }
+                let (obfs_ty, _) = node_obfs(n);
+                push_kv(&mut parts, "obfs", &sanitize_kv_value(&obfs_ty));
+                push_kv(
+                    &mut parts, "obfs-host",
+                    &sanitize_kv_value(
+                        value_str(&n.settings, &["obfsHost", "obfs-host"]).unwrap_or(""),
+                    ),
+                );
+                parts.push("udp-relay=true".into());
+                format!("{} = snell, {}, {}", f.name, f.server, f.port)
             }
             "trojan" => {
-                lines.push(format!("{name} = trojan, {server}, {}, password={pwd}", n.port));
-                names.push(name);
+                if !matches!(f.net.as_str(), "tcp" | "ws") {
+                    continue;
+                }
+                push_kv(&mut parts, "password", &f.pwd);
+                push_kv(&mut parts, "sni", &f.sni);
+                if f.insecure {
+                    parts.push("skip-cert-verify=true".into());
+                }
+                if f.net == "ws" {
+                    parts.push("ws=true".into());
+                    push_kv(
+                        &mut parts, "ws-path",
+                        if f.path.is_empty() { "/" } else { &f.path },
+                    );
+                    if !f.host.is_empty() {
+                        parts.push(format!("ws-headers=Host:\"{}\"", f.host));
+                    }
+                }
+                parts.push("udp-relay=true".into());
+                format!("{} = trojan, {}, {}", f.name, f.server, f.port)
             }
             "hysteria2" => {
-                lines.push(format!("{name} = hysteria2, {server}, {}, password={pwd}", n.port));
-                names.push(name);
+                push_kv(&mut parts, "password", &f.pwd);
+                push_kv(&mut parts, "sni", &f.sni);
+                if f.insecure {
+                    parts.push("skip-cert-verify=true".into());
+                }
+                let (_, obfs_pwd) = node_obfs(n);
+                push_kv(&mut parts, "obfs-password", &sanitize_kv_value(&obfs_pwd));
+                push_kv(&mut parts, "port-hopping", &sanitize_kv_value(&node_ports(n)));
+                format!("{} = hysteria2, {}, {}", f.name, f.server, f.port)
+            }
+            "tuic" => {
+                parts.push("version=5".into());
+                push_kv(&mut parts, "uuid", &f.uuid);
+                push_kv(&mut parts, "password", &f.pwd);
+                push_kv(&mut parts, "sni", &f.sni);
+                if f.insecure {
+                    parts.push("skip-cert-verify=true".into());
+                }
+                let alpn = node_alpn(n);
+                push_kv(
+                    &mut parts, "alpn",
+                    &sanitize_kv_value(&if alpn.is_empty() {
+                        "h3".to_string()
+                    } else {
+                        alpn.join(",")
+                    }),
+                );
+                parts.push("udp-relay=true".into());
+                format!("{} = tuic, {}, {}", f.name, f.server, f.port)
+            }
+            "anytls" => {
+                push_kv(&mut parts, "password", &f.pwd);
+                push_kv(&mut parts, "sni", &f.sni);
+                if f.insecure {
+                    parts.push("skip-cert-verify=true".into());
+                }
+                parts.push("udp-relay=true".into());
+                format!("{} = anytls, {}, {}", f.name, f.server, f.port)
             }
             "shadowsocks" => {
                 let method = sanitize_surge_token(
@@ -837,29 +2513,664 @@ fn render_surge(
                         .and_then(|v| v.as_str())
                         .unwrap_or("aes-256-gcm"),
                 );
-                lines.push(format!(
-                    "{name} = ss, {server}, {}, encrypt-method={method}, password={pwd}",
-                    n.port
-                ));
-                names.push(name);
+                push_kv(&mut parts, "encrypt-method", &method);
+                push_kv(&mut parts, "password", &f.pwd);
+                // simple-obfs plugin -> Surge obfs params; other
+                // plugins (v2ray-plugin, shadow-tls) have no Surge
+                // equivalent and are dropped, not faked.
+                let plugin = value_str(&n.settings, &["plugin"]).unwrap_or("");
+                if plugin == "obfs" {
+                    if let Some(opts) = n
+                        .settings
+                        .get("pluginOpts")
+                        .or_else(|| n.settings.get("plugin-opts"))
+                    {
+                        push_kv(
+                            &mut parts, "obfs",
+                            &sanitize_kv_value(value_str(opts, &["mode"]).unwrap_or("http")),
+                        );
+                        push_kv(
+                            &mut parts, "obfs-host",
+                            &sanitize_kv_value(value_str(opts, &["host"]).unwrap_or("")),
+                        );
+                        push_kv(
+                            &mut parts, "obfs-uri",
+                            &sanitize_kv_value(value_str(opts, &["path"]).unwrap_or("")),
+                        );
+                    }
+                }
+                parts.push("udp-relay=true".into());
+                format!("{} = ss, {}, {}", f.name, f.server, f.port)
             }
-            _ => {}
+            "socks" => {
+                push_kv(&mut parts, "username", &f.username);
+                push_kv(&mut parts, "password", &f.pwd);
+                if f.tls {
+                    push_kv(&mut parts, "sni", &f.sni);
+                    if f.insecure {
+                        parts.push("skip-cert-verify=true".into());
+                    }
+                }
+                parts.push("udp-relay=true".into());
+                let ty = if f.tls { "socks5-tls" } else { "socks5" };
+                format!("{} = {ty}, {}, {}", f.name, f.server, f.port)
+            }
+            "http" => {
+                push_kv(&mut parts, "username", &f.username);
+                push_kv(&mut parts, "password", &f.pwd);
+                if f.tls {
+                    push_kv(&mut parts, "sni", &f.sni);
+                    if f.insecure {
+                        parts.push("skip-cert-verify=true".into());
+                    }
+                }
+                let ty = if f.tls { "https" } else { "http" };
+                format!("{} = {ty}, {}, {}", f.name, f.server, f.port)
+            }
+            _ => continue,
+        };
+        if chain && chain_role(n) == "landing" {
+            parts.push("underlying-proxy=中转节点".into());
         }
+        if parts.is_empty() {
+            lines.push(head);
+        } else {
+            lines.push(format!("{head}, {}", parts.join(", ")));
+        }
+        emitted.push(f.name);
+        emitted_nodes.push(n.clone());
     }
     lines.push(String::new());
     lines.push("[Proxy Group]".into());
-    lines.push(format!(
-        "Proxy = select, {}",
-        if names.is_empty() { "DIRECT".to_string() } else { names.join(", ") }
-    ));
+    if ctx.rules || ctx.region_groups || chain {
+        let regions = region_group_map(&emitted_nodes, &emitted, ctx);
+        let visible = visible_names(&emitted_nodes, &emitted, ctx);
+        let mut main_members: Vec<String> = Vec::new();
+        if chain { main_members.push("落地节点".into()); }
+        main_members.push("自动选择".into());
+        if ctx.rules || ctx.region_groups {
+            for (region, _) in &regions { main_members.push(region.clone()); }
+        }
+        main_members.extend(visible.iter().cloned());
+        main_members.push("DIRECT".into());
+        lines.push(format!("{MAIN_GROUP} = select, {}", main_members.join(", ")));
+        lines.push(format!("自动选择 = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300",
+            if visible.is_empty() { "DIRECT".into() } else { visible.join(", ") }));
+        if chain {
+            let landing = role_names(&emitted_nodes, &emitted, "landing");
+            lines.push(format!("落地节点 = select, {}", if landing.is_empty() { "DIRECT".into() } else { landing.join(", ") }));
+            let relay = role_names(&emitted_nodes, &emitted, "relay");
+            if ctx.chain_relay_auto {
+                lines.push(format!("中转节点 = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300",
+                    if relay.is_empty() { "DIRECT".into() } else { relay.join(", ") }));
+            } else {
+                lines.push(format!("中转节点 = select, {}", if relay.is_empty() { "DIRECT".into() } else { relay.join(", ") }));
+            }
+        }
+        if ctx.rules || ctx.region_groups {
+            for (region, members) in &regions {
+                lines.push(format!("{region} = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300", members.join(", ")));
+            }
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            let members: Vec<String> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                .filter_map(|m| m.as_str().map(|x| x.to_string())).collect();
+            lines.push(format!("{} = select, {}", sg["name"].as_str().unwrap_or(""), members.join(", ")));
+        }
+        lines.push(String::new());
+        lines.push("[Rule]".into());
+        for r in pipeline_rules(ctx) {
+            lines.push(format!("{},{},{}", r.kind, r.value, r.target));
+        }
+        if !ctx.rules {
+            lines.push("GEOIP,CN,DIRECT".into());
+        }
+        lines.push(format!("FINAL,{}", if ctx.rules { FINAL_GROUP } else { MAIN_GROUP }));
+    } else {
+        lines.push(format!(
+            "Proxy = select, {}",
+            if emitted.is_empty() { "DIRECT".to_string() } else { emitted.join(", ") }
+        ));
+    }
     lines.join("\n")
 }
 
+/// Loon node list: `Name = protocol, server, port, ..., key=value`.
+fn render_loon_ctx(
+    nodes: &[ShareNode],
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    ctx: &PipelineCtx,
+) -> String {
+    let names = unique_names(nodes, &ctx.info_names);
+    let text_reserved = text_format_reserved_names(nodes, ctx);
+    let mut used_text_names: HashSet<String> = HashSet::new();
+    let mut lines = Vec::new();
+    let mut emitted: Vec<String> = Vec::new();
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    if ctx.rules || ctx.region_groups {
+        lines.push("[Proxy]".into());
+    }
+    for info in &ctx.info_names {
+        lines.push(format!("{} = Shadowsocks, 127.0.0.1, 1, aes-256-gcm, \"info\"", sanitize_surge_token(info)));
+    }
+    for (n, name) in nodes.iter().zip(names.iter()) {
+        let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
+        else {
+            continue;
+        };
+        // Re-check after sanitizing: `A,B`/`AB` and `DIRECT,`/`DIRECT`
+        // only collide (or hit a reserved name) at this point.
+        let sanitized_base = f.name.clone();
+        f.name = dedupe_display_name(&sanitized_base, &mut used_text_names, &text_reserved);
+        let mut parts: Vec<String> = Vec::new();
+        let push_tls = |parts: &mut Vec<String>| {
+            if f.tls {
+                parts.push("over-tls=true".into());
+                if !f.sni.is_empty() {
+                    parts.push(format!("tls-name={}", f.sni));
+                }
+                if f.insecure {
+                    parts.push("skip-cert-verify=true".into());
+                }
+            }
+        };
+        let push_transport = |parts: &mut Vec<String>| {
+            if f.net == "ws" || f.net == "grpc" {
+                parts.push(format!("transport={}", f.net));
+                if f.net == "ws" {
+                    let path = if f.path.is_empty() { "/" } else { &f.path };
+                    parts.push(format!("path={path}"));
+                    if !f.host.is_empty() {
+                        parts.push(format!("host={}", f.host));
+                    }
+                } else if !f.service_name.is_empty() {
+                    parts.push(format!("path={}", f.service_name));
+                }
+            }
+        };
+        let quoted = |v: &str| format!("\"{}\"", v.replace('"', ""));
+        let head = match n.protocol.as_str() {
+            "vless" => {
+                if !matches!(f.net.as_str(), "tcp" | "ws" | "grpc") {
+                    continue;
+                }
+                push_transport(&mut parts);
+                push_tls(&mut parts);
+                push_kv(&mut parts, "flow", &sanitize_kv_value(value_str(&n.settings, &["flow"]).unwrap_or("")));
+                push_kv(&mut parts, "public-key", &sanitize_kv_value(node_public_key(n)));
+                push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
+                parts.push("udp=true".into());
+                format!("{} = vless, {}, {}, {}", f.name, f.server, f.port, quoted(&f.uuid))
+            }
+            "vmess" => {
+                if !matches!(f.net.as_str(), "tcp" | "ws" | "grpc") {
+                    continue;
+                }
+                push_transport(&mut parts);
+                push_tls(&mut parts);
+                if node_alter_id(n) != 0 {
+                    parts.push(format!("alterId={}", node_alter_id(n)));
+                }
+                parts.push("udp=true".into());
+                let cipher = sanitize_kv_value(
+                    value_str(&n.settings, &["cipher", "security"]).unwrap_or("auto"),
+                );
+                format!(
+                    "{} = vmess, {}, {}, {}, {}",
+                    f.name,
+                    f.server,
+                    f.port,
+                    cipher,
+                    quoted(&f.uuid)
+                )
+            }
+            "trojan" => {
+                if !matches!(f.net.as_str(), "tcp" | "ws" | "grpc") {
+                    continue;
+                }
+                push_transport(&mut parts);
+                push_tls(&mut parts);
+                parts.push("udp=true".into());
+                format!("{} = trojan, {}, {}, {}", f.name, f.server, f.port, quoted(&f.pwd))
+            }
+            "shadowsocks" => {
+                let method = sanitize_surge_token(
+                    n.settings
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("aes-256-gcm"),
+                );
+                let plugin = value_str(&n.settings, &["plugin"]).unwrap_or("");
+                if plugin == "obfs" {
+                    if let Some(opts) = n
+                        .settings
+                        .get("pluginOpts")
+                        .or_else(|| n.settings.get("plugin-opts"))
+                    {
+                        push_kv(&mut parts, "obfs-name", &sanitize_kv_value(value_str(opts, &["mode"]).unwrap_or("http")));
+                        push_kv(&mut parts, "obfs-host", &sanitize_kv_value(value_str(opts, &["host"]).unwrap_or("")));
+                        push_kv(&mut parts, "obfs-uri", &sanitize_kv_value(value_str(opts, &["path"]).unwrap_or("")));
+                    }
+                }
+                parts.push("udp=true".into());
+                format!(
+                    "{} = ss, {}, {}, {}, {}",
+                    f.name,
+                    f.server,
+                    f.port,
+                    method,
+                    quoted(&f.pwd)
+                )
+            }
+            "hysteria2" => {
+                if !f.sni.is_empty() {
+                    parts.push(format!("tls-name={}", f.sni));
+                }
+                if f.insecure {
+                    parts.push("skip-cert-verify=true".into());
+                }
+                let (_, obfs_pwd) = node_obfs(n);
+                push_kv(&mut parts, "obfs-password", &sanitize_kv_value(&obfs_pwd));
+                push_kv(&mut parts, "ports", &sanitize_kv_value(&node_ports(n)));
+                parts.push("udp=true".into());
+                format!(
+                    "{} = hysteria2, {}, {}, {}",
+                    f.name,
+                    f.server,
+                    f.port,
+                    quoted(&f.pwd)
+                )
+            }
+            "tuic" => {
+                if !f.sni.is_empty() {
+                    parts.push(format!("tls-name={}", f.sni));
+                }
+                if f.insecure {
+                    parts.push("skip-cert-verify=true".into());
+                }
+                let alpn = node_alpn(n);
+                push_kv(&mut parts, "alpn", &sanitize_kv_value(&alpn.join(",")));
+                parts.push("udp=true".into());
+                format!(
+                    "{} = tuic, {}, {}, {}, {}",
+                    f.name,
+                    f.server,
+                    f.port,
+                    quoted(&f.uuid),
+                    quoted(&f.pwd)
+                )
+            }
+            "anytls" => {
+                if !f.sni.is_empty() {
+                    parts.push(format!("tls-name={}", f.sni));
+                }
+                if f.insecure {
+                    parts.push("skip-cert-verify=true".into());
+                }
+                parts.push("udp=true".into());
+                format!(
+                    "{} = anytls, {}, {}, {}",
+                    f.name,
+                    f.server,
+                    f.port,
+                    quoted(&f.pwd)
+                )
+            }
+            "snell" => {
+                push_kv(&mut parts, "psk", &quoted(&f.pwd));
+                parts.push(format!("version={}", snell_version(&n.settings)));
+                if snell_version(&n.settings) == 6 {
+                    if let Some(mode) = snell_mode(&n.settings) {
+                        if mode != "default" {
+                            parts.push(format!("mode={mode}"));
+                        }
+                    }
+                }
+                let (obfs_ty, _) = node_obfs(n);
+                push_kv(&mut parts, "obfs", &sanitize_kv_value(&obfs_ty));
+                push_kv(
+                    &mut parts, "obfs-host",
+                    &sanitize_kv_value(
+                        value_str(&n.settings, &["obfsHost", "obfs-host"]).unwrap_or(""),
+                    ),
+                );
+                parts.push("udp=true".into());
+                format!("{} = snell, {}, {}", f.name, f.server, f.port)
+            }
+            "socks" => {
+                parts.push("udp=true".into());
+                format!(
+                    "{} = socks5, {}, {}, {}, {}",
+                    f.name,
+                    f.server,
+                    f.port,
+                    f.username,
+                    quoted(&f.pwd)
+                )
+            }
+            "http" => {
+                push_tls(&mut parts);
+                format!(
+                    "{} = http, {}, {}, {}, {}",
+                    f.name,
+                    f.server,
+                    f.port,
+                    f.username,
+                    quoted(&f.pwd)
+                )
+            }
+            _ => continue,
+        };
+        if parts.is_empty() {
+            lines.push(head);
+        } else {
+            lines.push(format!("{head}, {}", parts.join(", ")));
+        }
+        emitted.push(f.name.clone());
+        emitted_nodes.push(n.clone());
+    }
+    if ctx.rules || ctx.region_groups {
+        // Loon cannot express client-side chain dialer; nodes stay plain.
+        let regions = region_group_map(&emitted_nodes, &emitted, ctx);
+        let visible = visible_names(&emitted_nodes, &emitted, ctx);
+        lines.push(String::new());
+        lines.push("[Proxy Group]".into());
+        let mut main_members = vec!["自动选择".to_string()];
+        for (region, _) in &regions { main_members.push(region.clone()); }
+        main_members.extend(visible.iter().cloned());
+        main_members.push("DIRECT".into());
+        lines.push(format!("{MAIN_GROUP} = select, {}", main_members.join(",")));
+        lines.push(format!("自动选择 = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300",
+            if visible.is_empty() { "DIRECT".into() } else { visible.join(",") }));
+        for (region, members) in &regions {
+            lines.push(format!("{region} = url-test, {}, url=http://www.gstatic.com/generate_204, interval=300", members.join(",")));
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            let members: Vec<String> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                .filter_map(|m| m.as_str().map(|x| x.to_string())).collect();
+            lines.push(format!("{} = select, {}", sg["name"].as_str().unwrap_or(""), members.join(",")));
+        }
+        lines.push(String::new());
+        lines.push("[Rule]".into());
+        for r in pipeline_rules(ctx) {
+            lines.push(format!("{},{},{}", r.kind, r.value, r.target));
+        }
+        if !ctx.rules {
+            lines.push("GEOIP,CN,DIRECT".into());
+        }
+        lines.push(format!("FINAL,{}", if ctx.rules { FINAL_GROUP } else { MAIN_GROUP }));
+    }
+    lines.join("\n")
+}
+
+/// Quantumult X server list:
+/// `protocol=server:port, key=value, ..., tag=Name`.
+fn render_qx_ctx(
+    nodes: &[ShareNode],
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    ctx: &PipelineCtx,
+) -> String {
+    let names = unique_names(nodes, &ctx.info_names);
+    let text_reserved = text_format_reserved_names(nodes, ctx);
+    let mut used_text_names: HashSet<String> = HashSet::new();
+    let mut lines = Vec::new();
+    let mut emitted: Vec<String> = Vec::new();
+    let mut emitted_nodes: Vec<ShareNode> = Vec::new();
+    if ctx.rules || ctx.region_groups {
+        lines.push("[server_local]".into());
+    }
+    for info in &ctx.info_names {
+        lines.push(format!("shadowsocks=127.0.0.1:1, method=aes-256-gcm, password=info, tag={}", sanitize_surge_token(info)));
+    }
+    for (n, name) in nodes.iter().zip(names.iter()) {
+        let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
+        else {
+            continue;
+        };
+        // Re-check after sanitizing: `A,B`/`AB` and `DIRECT,`/`DIRECT`
+        // only collide (or hit a reserved name) at this point.
+        let sanitized_base = f.name.clone();
+        f.name = dedupe_display_name(&sanitized_base, &mut used_text_names, &text_reserved);
+        let mut parts: Vec<String> = Vec::new();
+        // QX obfs= encodes the transport+TLS combination.
+        let qx_obfs = |f: &NodeFields| -> &'static str {
+            match (f.net.as_str(), f.tls) {
+                ("ws", true) => "wss",
+                ("ws", false) => "ws",
+                (_, true) => "over-tls",
+                _ => "",
+            }
+        };
+        let push_tls = |parts: &mut Vec<String>| {
+            if f.tls {
+                if !f.sni.is_empty() {
+                    parts.push(format!("tls-host={}", f.sni));
+                }
+                parts.push(format!(
+                    "tls-verification={}",
+                    if f.insecure { "false" } else { "true" }
+                ));
+            }
+        };
+        let push_ws = |parts: &mut Vec<String>| {
+            if f.net == "ws" {
+                if !f.host.is_empty() {
+                    parts.push(format!("obfs-host={}", f.host));
+                }
+                let path = if f.path.is_empty() { "/" } else { &f.path };
+                parts.push(format!("obfs-uri={path}"));
+            }
+        };
+        let addr = if f.server.contains(':') && !f.server.starts_with('[') {
+            format!("[{}]:{}", f.server, f.port)
+        } else {
+            format!("{}:{}", f.server, f.port)
+        };
+        let head = match n.protocol.as_str() {
+            "vless" => {
+                // QX has no grpc transport for vless; skip those nodes.
+                if !matches!(f.net.as_str(), "tcp" | "ws") {
+                    continue;
+                }
+                parts.push("method=none".into());
+                push_kv(&mut parts, "password", &f.uuid);
+                push_kv(&mut parts, "obfs", qx_obfs(&f));
+                push_ws(&mut parts);
+                push_tls(&mut parts);
+                push_kv(
+                    &mut parts, "vless-flow",
+                    &sanitize_kv_value(value_str(&n.settings, &["flow"]).unwrap_or("")),
+                );
+                push_kv(&mut parts, "public-key", &sanitize_kv_value(node_public_key(n)));
+                push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
+                parts.push("udp-relay=true".into());
+                format!("vless={addr}")
+            }
+            "vmess" => {
+                if !matches!(f.net.as_str(), "tcp" | "ws") {
+                    continue;
+                }
+                let cipher = sanitize_kv_value(
+                    value_str(&n.settings, &["cipher", "security"]).unwrap_or("none"),
+                );
+                // QX vmess method is the cipher; "auto" maps to none.
+                parts.push(format!(
+                    "method={}",
+                    if cipher == "auto" { "none".to_string() } else { cipher }
+                ));
+                push_kv(&mut parts, "password", &f.uuid);
+                push_kv(&mut parts, "obfs", qx_obfs(&f));
+                push_ws(&mut parts);
+                push_tls(&mut parts);
+                parts.push("udp-relay=true".into());
+                format!("vmess={addr}")
+            }
+            "trojan" => {
+                if !matches!(f.net.as_str(), "tcp" | "ws") {
+                    continue;
+                }
+                push_kv(&mut parts, "password", &f.pwd);
+                push_kv(&mut parts, "obfs", qx_obfs(&f));
+                push_ws(&mut parts);
+                push_tls(&mut parts);
+                parts.push("udp-relay=true".into());
+                format!("trojan={addr}")
+            }
+            "shadowsocks" => {
+                let method = sanitize_surge_token(
+                    n.settings
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("aes-256-gcm"),
+                );
+                push_kv(&mut parts, "method", &method);
+                push_kv(&mut parts, "password", &f.pwd);
+                let plugin = value_str(&n.settings, &["plugin"]).unwrap_or("");
+                if plugin == "obfs" {
+                    if let Some(opts) = n
+                        .settings
+                        .get("pluginOpts")
+                        .or_else(|| n.settings.get("plugin-opts"))
+                    {
+                        push_kv(&mut parts, "obfs", &sanitize_kv_value(value_str(opts, &["mode"]).unwrap_or("http")));
+                        push_kv(&mut parts, "obfs-host", &sanitize_kv_value(value_str(opts, &["host"]).unwrap_or("")));
+                        push_kv(&mut parts, "obfs-uri", &sanitize_kv_value(value_str(opts, &["path"]).unwrap_or("")));
+                    }
+                }
+                parts.push("udp-relay=true".into());
+                format!("shadowsocks={addr}")
+            }
+            "hysteria2" => {
+                push_kv(&mut parts, "password", &f.pwd);
+                push_tls(&mut parts);
+                let (_, obfs_pwd) = node_obfs(n);
+                push_kv(&mut parts, "obfs-password", &sanitize_kv_value(&obfs_pwd));
+                parts.push("udp-relay=true".into());
+                format!("hysteria2={addr}")
+            }
+            "tuic" => {
+                push_kv(&mut parts, "uuid", &f.uuid);
+                push_kv(&mut parts, "password", &f.pwd);
+                push_tls(&mut parts);
+                parts.push("udp-relay=true".into());
+                format!("tuic={addr}")
+            }
+            "anytls" => {
+                push_kv(&mut parts, "password", &f.pwd);
+                parts.push("over-tls=true".into());
+                push_tls(&mut parts);
+                parts.push("udp-relay=true".into());
+                format!("anytls={addr}")
+            }
+            "snell" => {
+                push_kv(&mut parts, "psk", &f.pwd);
+                parts.push(format!("version={}", snell_version(&n.settings)));
+                if snell_version(&n.settings) == 6 {
+                    if let Some(mode) = snell_mode(&n.settings) {
+                        if mode != "default" {
+                            parts.push(format!("mode={mode}"));
+                        }
+                    }
+                }
+                let (obfs_ty, _) = node_obfs(n);
+                push_kv(&mut parts, "obfs", &sanitize_kv_value(&obfs_ty));
+                push_kv(
+                    &mut parts, "obfs-host",
+                    &sanitize_kv_value(
+                        value_str(&n.settings, &["obfsHost", "obfs-host"]).unwrap_or(""),
+                    ),
+                );
+                parts.push("udp-relay=true".into());
+                format!("snell={addr}")
+            }
+            "socks" => {
+                push_kv(&mut parts, "username", &f.username);
+                push_kv(&mut parts, "password", &f.pwd);
+                if f.tls {
+                    parts.push("over-tls=true".into());
+                    push_tls(&mut parts);
+                }
+                parts.push("udp-relay=true".into());
+                format!("socks5={addr}")
+            }
+            "http" => {
+                push_kv(&mut parts, "username", &f.username);
+                push_kv(&mut parts, "password", &f.pwd);
+                if f.tls {
+                    parts.push("over-tls=true".into());
+                    push_tls(&mut parts);
+                }
+                format!("http={addr}")
+            }
+            _ => continue,
+        };
+        parts.push(format!("tag={}", f.name));
+        lines.push(format!("{head}, {}", parts.join(", ")));
+        emitted.push(f.name.clone());
+        emitted_nodes.push(n.clone());
+    }
+    if ctx.rules || ctx.region_groups {
+        // QX cannot express client-side chain dialer; nodes stay plain.
+        let regions = region_group_map(&emitted_nodes, &emitted, ctx);
+        let visible = visible_names(&emitted_nodes, &emitted, ctx);
+        lines.push(String::new());
+        lines.push("[policy]".into());
+        let mut main_members = vec!["自动选择".to_string()];
+        for (region, _) in &regions { main_members.push(region.clone()); }
+        main_members.extend(visible.iter().cloned());
+        main_members.push("direct".into());
+        lines.push(format!("static={MAIN_GROUP}, {}", main_members.join(", ")));
+        lines.push(format!("url-latency-benchmark=自动选择, {}, check-interval=300, tolerance=50",
+            if visible.is_empty() { "direct".into() } else { visible.join(", ") }));
+        for (region, members) in &regions {
+            lines.push(format!("url-latency-benchmark={region}, {}, check-interval=300, tolerance=50", members.join(", ")));
+        }
+        for sg in pipeline_service_groups(ctx, &regions) {
+            let members: Vec<String> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                .filter_map(|m| m.as_str().map(|x| match x { "DIRECT" => "direct".to_string(), "REJECT" => "reject".to_string(), other => other.to_string() })).collect();
+            lines.push(format!("static={}, {}", sg["name"].as_str().unwrap_or(""), members.join(", ")));
+        }
+        lines.push(String::new());
+        lines.push("[filter_local]".into());
+        for r in pipeline_rules(ctx) {
+            let target = match r.target.as_str() { "DIRECT" => "direct", "REJECT" => "reject", other => other };
+            let kind = match r.kind {
+                "DOMAIN" => "host",
+                "DOMAIN-SUFFIX" => "host-suffix",
+                "DOMAIN-KEYWORD" => "host-keyword",
+                "IP-CIDR" => "ip-cidr",
+                "IP-CIDR6" => "ip6-cidr",
+                "GEOIP" => "geoip",
+                _ => continue,
+            };
+            lines.push(format!("{kind}, {}, {target}", r.value.to_ascii_lowercase()));
+        }
+        if !ctx.rules {
+            lines.push("geoip, cn, direct".into());
+        }
+        lines.push(format!("final, {}", if ctx.rules { FINAL_GROUP } else { MAIN_GROUP }));
+    }
+    lines.join("\n")
+}
+
+/// Cap on selector id lists (groupIds/inboundIds/sourceIds): bounds
+/// per-pull work from stored configuration.
+pub const MAX_ID_LIST: usize = 4096;
+
 pub fn parse_id_list(csv: &str) -> Vec<i64> {
-    csv.split(',')
-        .filter_map(|s| s.trim().parse::<i64>().ok())
-        .filter(|&id| id > 0)
-        .collect()
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in csv.split(',').filter_map(|s| s.trim().parse::<i64>().ok()).filter(|&id| id > 0) {
+        if seen.insert(id) {
+            out.push(id);
+            if out.len() >= MAX_ID_LIST { break; }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -899,7 +3210,7 @@ mod tests {
             "sort": "name"
         })
         .to_string();
-        apply_node_options(&mut nodes, &opts);
+        apply_node_options(&mut nodes, &opts).unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].name, "HK");
         assert_eq!(nodes[1].name, "Tokyo");
@@ -940,5 +3251,1440 @@ mod tests {
         assert!(yaml.contains("version: 6"), "{yaml}");
         // Preview of an unsupported protocol is empty, not invalid YAML.
         assert_eq!(render_mihomo_proxy_yaml(&naive, None, None, None), "");
+    }
+
+    #[test]
+    fn relay_only_inbound_emits_only_relay_entries() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, server_ip_v6 TEXT, region TEXT);
+             CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, node_id INTEGER, name TEXT, protocol TEXT,
+               share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
+               security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
+               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
+               share_address_mode TEXT, external INTEGER DEFAULT 0);
+             CREATE TABLE remote_source (id INTEGER PRIMARY KEY, relay_only INTEGER, enabled INTEGER);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
+               name TEXT, share_host TEXT);
+             INSERT INTO node VALUES (1, '10.0.0.1', '', '', 'HK'), (2, '10.0.0.2', '203.0.113.9', '', 'JP');
+             INSERT INTO node_inbound VALUES
+               (1, 1, 'direct', 'vless', '', 0, 443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 0, 'auto', 0),
+               (2, 1, 'relayonly', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 1, 'auto', 0),
+               (3, 1, 'relayonly-norelay', 'vless', '', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 2, 'auto', 0),
+               (4, 1, 'proxyproto', 'vless', '', 0, 10443, '{}', '{}', '{}', '{}', '', '', 0, 0, 1, 1, 3, 'auto', 0);
+             INSERT INTO forward VALUES (10, 'fwd-a', 1), (11, 'fwd-off', 0);
+             INSERT INTO forward_port VALUES (10, 2, 31000, 0), (11, 2, 31001, 0);
+             INSERT INTO node_inbound_relay VALUES
+               (1, 2, 10, 'HK via JP', ''),
+               (2, 2, 11, 'disabled fwd', ''),
+               (3, 4, 10, '', 'relay.example.com');",
+        )
+        .unwrap();
+        let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
+        let got: Vec<(&str, &str, u16)> = nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.server.as_str(), n.port))
+            .collect();
+        // direct stays; relay_only direct address (10.0.0.1:8443) never
+        // appears, only the enabled relay entry; relay_only without a
+        // relay contributes nothing; accept_proxy_protocol is relay-only
+        // too and uses the relay share_host + forward name fallback.
+        assert_eq!(
+            got,
+            vec![
+                ("direct", "10.0.0.1", 443),
+                ("HK via JP", "203.0.113.9", 31000),
+                ("fwd-a", "relay.example.com", 31000),
+            ]
+        );
+        assert_eq!(nodes[1].region, "JP");
+    }
+
+    #[test]
+    fn relay_entries_reflect_live_db_changes() {
+        // collect queries relay/forward/source state live on every
+        // call (no cache): forward disable, relay entry change and
+        // remote-source relayOnly flips apply to the next pull.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, server_ip_v6 TEXT, region TEXT);
+             CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, node_id INTEGER, name TEXT, protocol TEXT,
+               share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
+               security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
+               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
+               share_address_mode TEXT, external INTEGER DEFAULT 0);
+             CREATE TABLE remote_source (id INTEGER PRIMARY KEY, relay_only INTEGER, enabled INTEGER);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
+               name TEXT, share_host TEXT);
+             INSERT INTO node VALUES (1, '10.0.0.1', '', '', 'HK'), (2, '10.0.0.2', '203.0.113.9', '', 'JP');
+             INSERT INTO remote_source VALUES (7, 0, 1);
+             INSERT INTO node_inbound VALUES
+               (2, 1, 'relayonly', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 1, 0, 1, 0, 'auto', 0),
+               (3, 0, 'remote', 'vless', 'up.example.com', 0, 443, '{\"uuid\":\"u3\"}', '{}', '{}', '{}', '', '', 7, 0, 0, 1, 1, 'auto', 1);
+             INSERT INTO forward VALUES (10, 'fwd-a', 1);
+             INSERT INTO forward_port VALUES (10, 2, 31000, 0);
+             INSERT INTO node_inbound_relay VALUES (1, 2, 10, 'via-jp', '');",
+        )
+        .unwrap();
+        let names = |conn: &Connection| -> Vec<String> {
+            collect_subscription_nodes(conn, "", true, "", "", "")
+                .iter()
+                .map(|n| format!("{}@{}:{}", n.name, n.server, n.port))
+                .collect()
+        };
+        assert_eq!(names(&conn), vec!["via-jp@203.0.113.9:31000", "remote@up.example.com:443"]);
+        // Relay entry host/port change (forward re-pointed).
+        conn.execute_batch(
+            "UPDATE node SET server_ip_v4 = '198.51.100.7' WHERE id = 2;
+             UPDATE forward_port SET port = 32000 WHERE forward_id = 10;",
+        )
+        .unwrap();
+        assert_eq!(names(&conn), vec!["via-jp@198.51.100.7:32000", "remote@up.example.com:443"]);
+        // Forward disabled: relayOnly inbound emits nothing.
+        conn.execute("UPDATE forward SET status = 0 WHERE id = 10", []).unwrap();
+        assert_eq!(names(&conn), vec!["remote@up.example.com:443"]);
+        // Remote source flipped to relayOnly (refresh): its direct
+        // address disappears too.
+        conn.execute("UPDATE remote_source SET relay_only = 1 WHERE id = 7", []).unwrap();
+        assert!(names(&conn).is_empty());
+    }
+
+    #[test]
+    fn external_and_remote_source_gates_in_collect() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, server_ip_v6 TEXT, region TEXT);
+             CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, node_id INTEGER, name TEXT, protocol TEXT,
+               share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
+               security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
+               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
+               share_address_mode TEXT, external INTEGER DEFAULT 0);
+             CREATE TABLE remote_source (id INTEGER PRIMARY KEY, relay_only INTEGER, enabled INTEGER);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
+               name TEXT, share_host TEXT);
+             INSERT INTO node VALUES (1, '10.0.0.1', '', '', 'HK');
+             INSERT INTO remote_source VALUES (7, 1, 1), (8, 0, 0);
+             INSERT INTO node_inbound VALUES
+               (1, 0, 'manual-import', 'vless', 'up.example.com', 0, 443,
+                '{\"uuid\":\"upstream-uuid\"}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 0, 'auto', 1),
+               (2, 0, 'src-relayonly', 'vless', 'up2.example.com', 0, 443,
+                '{\"uuid\":\"u2\"}', '{}', '{}', '{}', '', '', 7, 0, 0, 1, 1, 'auto', 1),
+               (3, 0, 'src-disabled', 'vless', 'up3.example.com', 0, 443,
+                '{\"uuid\":\"u3\"}', '{}', '{}', '{}', '', '', 8, 0, 0, 1, 2, 'auto', 1),
+               (4, 0, 'src-deleted', 'vless', 'up4.example.com', 0, 443,
+                '{\"uuid\":\"u4\"}', '{}', '{}', '{}', '', '', 99, 0, 0, 1, 3, 'auto', 1);",
+        )
+        .unwrap();
+        let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
+        let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        // Source relayOnly with no relay emits nothing; disabled and
+        // deleted sources emit nothing even under source_all.
+        assert_eq!(names, vec!["manual-import"]);
+        assert_eq!(
+            nodes[0].extra.get("_external").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            nodes[0].extra.get("_own").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        // Subscription credential must not override the upstream one.
+        let (body, _) = render_subscription_body(
+            &nodes,
+            "clash",
+            Some("sub-uuid"),
+            Some("sub-password"),
+            Some("sub-1"),
+        );
+        assert!(body.contains("upstream-uuid"), "{body}");
+        assert!(!body.contains("sub-uuid"), "{body}");
+    }
+
+    #[test]
+    fn share_address_mode_and_relay_strips_port_hopping() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, server_ip TEXT, server_ip_v4 TEXT, server_ip_v6 TEXT, region TEXT);
+             CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, node_id INTEGER, name TEXT, protocol TEXT,
+               share_host TEXT, share_port INTEGER, port INTEGER, settings TEXT, transport TEXT,
+               security TEXT, extra TEXT, tags TEXT, remark TEXT, source_id INTEGER,
+               relay_only INTEGER, accept_proxy_protocol INTEGER, enabled INTEGER, inx INTEGER,
+               share_address_mode TEXT, external INTEGER DEFAULT 0);
+             CREATE TABLE remote_source (id INTEGER PRIMARY KEY, relay_only INTEGER, enabled INTEGER);
+             CREATE TABLE forward (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
+             CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER, hop_index INTEGER);
+             CREATE TABLE node_inbound_relay (id INTEGER PRIMARY KEY, inbound_id INTEGER, forward_id INTEGER,
+               name TEXT, share_host TEXT);
+             INSERT INTO node VALUES (1, 'node.example.com', '203.0.113.1', '2001:db8::1', 'HK'),
+               (2, '10.0.0.2', '203.0.113.9', '', 'JP');
+             INSERT INTO node_inbound VALUES
+               (1, 1, 'v6', 'hysteria2', '', 0, 443,
+                '{\"password\":\"p\",\"portHopping\":\"20000-30000\"}', '{}',
+                '{\"type\":\"tls\",\"sni\":\"cdn.example.com\"}', '{}', '', '', 0, 0, 0, 1, 0, 'ipv6', 0),
+               (2, 1, 'v4', 'vless', '', 0, 8443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 1, 'ipv4', 0),
+               (3, 1, 'custom', 'vless', 'share.example.com', 0, 9443, '{}', '{}', '{}', '{}', '', '', 0, 0, 0, 1, 2, 'custom', 0);
+             INSERT INTO forward VALUES (10, 'fwd-a', 1);
+             INSERT INTO forward_port VALUES (10, 2, 31000, 0);
+             INSERT INTO node_inbound_relay VALUES (1, 1, 10, 'hy2 via jp', '');",
+        )
+        .unwrap();
+        let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
+        let by_name = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(by_name("v6").server, "2001:db8::1");
+        assert_eq!(node_ports(by_name("v6")), "20000-30000");
+        assert_eq!(by_name("v4").server, "203.0.113.1");
+        assert_eq!(by_name("custom").server, "share.example.com");
+        // Relay entry: single forwarded port, no hopping.
+        let relay = by_name("hy2 via jp");
+        assert_eq!(relay.server, "203.0.113.9");
+        assert_eq!(node_ports(relay), "");
+    }
+
+    #[test]
+    fn snell_mode_and_mieru_client_fields_render() {
+        let mut snell = sample_node("Snell6", "snell", "JP");
+        snell.settings = json!({ "password": "p1", "snellVersion": 6, "snellMode": "unshaped" });
+        let mut mieru = sample_node("Mieru", "mieru", "JP");
+        mieru.settings = json!({
+            "username": "alice", "password": "wonder", "mtu": 1400,
+            "mieruMultiplexing": "MULTIPLEXING_HIGH",
+            "mieruHandshakeMode": "HANDSHAKE_NO_WAIT"
+        });
+        mieru.transport = json!({ "type": "tcp" });
+        mieru.security = json!({ "type": "none" });
+        let (yaml, _) = render_subscription_body(&[snell.clone(), mieru], "clash", None, None, None);
+        assert!(yaml.contains("mode: unshaped"), "{yaml}");
+        assert!(yaml.contains("multiplexing: MULTIPLEXING_HIGH"), "{yaml}");
+        assert!(yaml.contains("handshake-mode: HANDSHAKE_NO_WAIT"), "{yaml}");
+        assert!(yaml.contains("mtu: 1400"), "{yaml}");
+        let (surge, _) = render_subscription_body(&[snell.clone()], "surge", None, None, None);
+        assert!(surge.contains("version=6"), "{surge}");
+        assert!(surge.contains("mode=unshaped"), "{surge}");
+        // Single-node Surge line for the share preview.
+        let line = render_surge_proxy_line(&snell, None, None, None);
+        assert!(line.contains("= snell,"), "{line}");
+        assert!(line.contains("mode=unshaped"), "{line}");
+        // Protocols Surge cannot express yield an empty line.
+        let vless = sample_node("VL", "vless", "JP");
+        assert_eq!(render_surge_proxy_line(&vless, None, None, None), "");
+    }
+
+    #[test]
+    fn detect_stash_shadowrocket_loon_qx() {
+        assert_eq!(detect_client_format("", "stash"), "stash");
+        assert_eq!(detect_client_format("", "shadowrocket"), "shadowrocket");
+        assert_eq!(detect_client_format("Shadowrocket/2.2", ""), "shadowrocket");
+        assert_eq!(detect_client_format("Stash/2.0", ""), "stash");
+        assert_eq!(detect_client_format("Loon/3.0", ""), "loon");
+        assert_eq!(detect_client_format("Quantumult%20X/1.0", ""), "qx");
+        assert_eq!(detect_client_format("", "quantumult-x"), "qx");
+    }
+
+    #[test]
+    fn shadowrocket_plain_uris_and_stash_yaml() {
+        let nodes = vec![sample_node("N1", "vless", "JP")];
+        let (body, _) = render_subscription_body(&nodes, "shadowrocket", None, None, None);
+        assert!(body.starts_with("vless://"), "{body}");
+        assert!(body.contains("sid=abcd"), "{body}");
+        let (yaml, ct) = render_subscription_body(&nodes, "stash", None, None, None);
+        assert!(yaml.contains("proxies:"), "{yaml}");
+        assert!(ct.contains("yaml"));
+    }
+
+    fn rich_nodes() -> Vec<ShareNode> {
+        let mut vless = sample_node("VL", "vless", "JP");
+        vless.transport = json!({ "type": "ws", "path": "/ws", "host": "ws.example.com" });
+        vless.security = json!({
+            "type": "reality", "sni": "cdn.example.com", "fingerprint": "firefox",
+            "realityPublicKey": "PUBKEY", "realityShortIds": ["abcd"], "insecure": true
+        });
+        let mut vmess = sample_node("VM", "vmess", "JP");
+        vmess.settings = json!({ "uuid": "u2", "alterId": 64, "cipher": "aes-128-gcm" });
+        vmess.transport = json!({ "type": "ws", "path": "/vm", "host": "ws.example.com" });
+        vmess.security = json!({ "type": "tls", "sni": "cdn.example.com", "insecure": true });
+        let mut hy2 = sample_node("HY", "hysteria2", "JP");
+        hy2.settings = json!({ "password": "p1", "obfsPassword": "obfspw", "ports": "20000-30000" });
+        hy2.transport = json!({ "type": "quic" });
+        hy2.security = json!({ "type": "tls", "sni": "cdn.example.com", "insecure": true });
+        let mut socks = sample_node("SK", "socks", "JP");
+        socks.settings = json!({ "username": "alice", "password": "wonder" });
+        socks.transport = json!({ "type": "tcp" });
+        socks.security = json!({ "type": "none" });
+        let mut ss = sample_node("SS", "shadowsocks", "JP");
+        ss.settings = json!({
+            "method": "aes-256-gcm", "password": "secret", "plugin": "obfs",
+            "pluginOpts": { "mode": "http", "host": "cdn.example.com" }
+        });
+        ss.transport = json!({ "type": "tcp" });
+        ss.security = json!({ "type": "none" });
+        vec![vless, vmess, hy2, socks, ss]
+    }
+
+    #[test]
+    fn clash_echoes_imported_fields() {
+        let (yaml, _) = render_subscription_body(&rich_nodes(), "clash", None, None, Some("sub-1"));
+        assert!(yaml.contains("client-fingerprint: firefox"), "{yaml}");
+        assert!(yaml.contains("short-id: abcd"), "{yaml}");
+        assert!(yaml.contains("skip-cert-verify: true"), "{yaml}");
+        assert!(yaml.contains("Host: ws.example.com"), "{yaml}");
+        assert!(yaml.contains("alterId: 64"), "{yaml}");
+        assert!(yaml.contains("cipher: aes-128-gcm"), "{yaml}");
+        assert!(yaml.contains("ports: 20000-30000"), "{yaml}");
+        assert!(yaml.contains("obfs-password: obfspw"), "{yaml}");
+        assert!(yaml.contains("plugin: obfs"), "{yaml}");
+        assert!(yaml.contains("username: sub-1"), "{yaml}");
+    }
+
+    #[test]
+    fn singbox_tls_transport_and_username_override() {
+        let (body, _) =
+            render_subscription_body(&rich_nodes(), "singbox", None, None, Some("sub-1"));
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        let outbounds = doc["outbounds"].as_array().unwrap();
+        let vl = outbounds.iter().find(|o| o["tag"] == "VL").unwrap();
+        assert_eq!(vl["tls"]["reality"]["public_key"], "PUBKEY");
+        assert_eq!(vl["tls"]["reality"]["short_id"], "abcd");
+        assert_eq!(vl["tls"]["utls"]["fingerprint"], "firefox");
+        assert_eq!(vl["tls"]["insecure"], true);
+        assert_eq!(vl["transport"]["type"], "ws");
+        assert_eq!(vl["transport"]["headers"]["Host"], "ws.example.com");
+        let vm = outbounds.iter().find(|o| o["tag"] == "VM").unwrap();
+        assert_eq!(vm["alter_id"], 64);
+        assert_eq!(vm["security"], "aes-128-gcm");
+        let hy = outbounds.iter().find(|o| o["tag"] == "HY").unwrap();
+        assert_eq!(hy["obfs"]["type"], "salamander");
+        assert_eq!(hy["server_ports"], json!(["20000:30000"]));
+        assert_eq!(hy["tls"]["alpn"], json!(["h3"]));
+        let sk = outbounds.iter().find(|o| o["tag"] == "SK").unwrap();
+        assert_eq!(sk["type"], "socks");
+        assert_eq!(sk["username"], "sub-1");
+        let ss = outbounds.iter().find(|o| o["tag"] == "SS").unwrap();
+        assert_eq!(ss["plugin"], "obfs");
+    }
+
+    #[test]
+    fn surge_loon_qx_render_and_username_override() {
+        let nodes = rich_nodes();
+        let (surge, _) = render_subscription_body(&nodes, "surge", None, None, Some("sub-1"));
+        // Surge has no vless/vmess: skipped, others rendered.
+        assert!(!surge.contains("VL ="), "{surge}");
+        assert!(surge.contains("HY = hysteria2"), "{surge}");
+        assert!(surge.contains("sni=cdn.example.com"), "{surge}");
+        assert!(surge.contains("skip-cert-verify=true"), "{surge}");
+        assert!(surge.contains("obfs-password=obfspw"), "{surge}");
+        assert!(surge.contains("port-hopping=20000-30000"), "{surge}");
+        assert!(surge.contains("SK = socks5"), "{surge}");
+        assert!(surge.contains("username=sub-1"), "{surge}");
+        assert!(surge.contains("SS = ss"), "{surge}");
+        assert!(surge.contains("obfs=http"), "{surge}");
+        assert!(surge.contains("obfs-host=cdn.example.com"), "{surge}");
+
+        let (loon, _) = render_subscription_body(&nodes, "loon", None, None, Some("sub-1"));
+        assert!(loon.contains("VL = vless"), "{loon}");
+        assert!(loon.contains("transport=ws"), "{loon}");
+        assert!(loon.contains("host=ws.example.com"), "{loon}");
+        assert!(loon.contains("public-key=PUBKEY"), "{loon}");
+        assert!(loon.contains("short-id=abcd"), "{loon}");
+        assert!(loon.contains("VM = vmess"), "{loon}");
+        assert!(loon.contains("alterId=64"), "{loon}");
+        assert!(loon.contains("HY = hysteria2"), "{loon}");
+        assert!(loon.contains("obfs-password=obfspw"), "{loon}");
+        assert!(loon.contains("SK = socks5"), "{loon}");
+        assert!(loon.contains("sub-1"), "{loon}");
+        assert!(loon.contains("obfs-name=http"), "{loon}");
+
+        let (qx, _) = render_subscription_body(&nodes, "qx", None, None, Some("sub-1"));
+        assert!(qx.contains("vless=1.2.3.4:443"), "{qx}");
+        assert!(qx.contains("obfs=wss"), "{qx}");
+        assert!(qx.contains("obfs-host=ws.example.com"), "{qx}");
+        assert!(qx.contains("tls-host=cdn.example.com"), "{qx}");
+        assert!(qx.contains("tls-verification=false"), "{qx}");
+        assert!(qx.contains("vless-flow=xtls-rprx-vision"), "{qx}");
+        assert!(qx.contains("tag=VL"), "{qx}");
+        assert!(qx.contains("vmess=1.2.3.4:443"), "{qx}");
+        assert!(qx.contains("hysteria2=1.2.3.4:443"), "{qx}");
+        assert!(qx.contains("socks5=1.2.3.4:443"), "{qx}");
+        assert!(qx.contains("username=sub-1"), "{qx}");
+        assert!(qx.contains("shadowsocks=1.2.3.4:443"), "{qx}");
+        assert!(qx.contains("udp-relay=true"), "{qx}");
+    }
+}
+
+// ---------- subscription templates & icon libraries ----------
+
+pub struct TemplateCategory {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub icon_file: &'static str,
+    pub target: &'static str,
+    pub presets: &'static [&'static str],
+    pub domains: &'static [&'static str],
+    pub geoip: Option<&'static str>,
+}
+
+const MAIN_GROUP: &str = "节点选择";
+const FINAL_GROUP: &str = "漏网之鱼";
+
+pub const TEMPLATE_CATEGORIES: &[TemplateCategory] = &[
+    TemplateCategory { key: "private", name: "局域网", icon_file: "Lan", target: "DIRECT", presets: &["minimal","balanced","full"], domains: &["local","lan","home.arpa"], geoip: Some("LAN") },
+    TemplateCategory { key: "ads", name: "广告拦截", icon_file: "Advertising", target: "REJECT", presets: &["balanced","full"], domains: &["doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google.com","ads.yahoo.com","adnxs.com","criteo.com","taboola.com","outbrain.com","umeng.com","bugly.qq.com"], geoip: None },
+    TemplateCategory { key: "ai", name: "AI 服务", icon_file: "AI", target: MAIN_GROUP, presets: &["balanced","full"], domains: &["openai.com","chatgpt.com","oaistatic.com","oaiusercontent.com","anthropic.com","claude.ai","claude.com","gemini.google.com","generativelanguage.googleapis.com","perplexity.ai","copilot.microsoft.com"], geoip: None },
+    TemplateCategory { key: "github", name: "GitHub", icon_file: "GitHub", target: MAIN_GROUP, presets: &["balanced","full"], domains: &["github.com","githubusercontent.com","githubassets.com","github.io","ghcr.io"], geoip: None },
+    TemplateCategory { key: "youtube", name: "YouTube", icon_file: "YouTube", target: MAIN_GROUP, presets: &["full"], domains: &["youtube.com","youtu.be","ytimg.com","googlevideo.com","youtube-nocookie.com"], geoip: None },
+    TemplateCategory { key: "netflix", name: "Netflix", icon_file: "Netflix", target: MAIN_GROUP, presets: &["full"], domains: &["netflix.com","netflix.net","nflximg.net","nflxvideo.net","nflxso.net"], geoip: None },
+    TemplateCategory { key: "spotify", name: "Spotify", icon_file: "Spotify", target: MAIN_GROUP, presets: &["full"], domains: &["spotify.com","scdn.co","spotifycdn.com"], geoip: None },
+    TemplateCategory { key: "media", name: "国外媒体", icon_file: "ForeignMedia", target: MAIN_GROUP, presets: &["full"], domains: &["twitch.tv","ttvnw.net","disneyplus.com","hulu.com","hbomax.com","max.com","primevideo.com","abema.tv"], geoip: None },
+    TemplateCategory { key: "telegram", name: "Telegram", icon_file: "Telegram", target: MAIN_GROUP, presets: &["balanced","full"], domains: &["telegram.org","t.me","telegram.me","telegra.ph","telesco.pe"], geoip: None },
+    TemplateCategory { key: "google", name: "Google", icon_file: "Google", target: MAIN_GROUP, presets: &["balanced","full"], domains: &["google.com","googleapis.com","gstatic.com","googleusercontent.com","ggpht.com","gmail.com","google.dev"], geoip: None },
+    TemplateCategory { key: "microsoft", name: "Microsoft", icon_file: "Microsoft", target: MAIN_GROUP, presets: &["full"], domains: &["microsoft.com","microsoftonline.com","windows.com","windowsupdate.com","office.com","live.com","outlook.com","bing.com","azure.com"], geoip: None },
+    TemplateCategory { key: "apple", name: "Apple", icon_file: "Apple", target: "DIRECT", presets: &["balanced","full"], domains: &["apple.com","icloud.com","mzstatic.com","apple-cloudkit.com","cdn-apple.com"], geoip: None },
+    TemplateCategory { key: "bilibili", name: "哔哩哔哩", icon_file: "bilibili", target: "DIRECT", presets: &["full"], domains: &["bilibili.com","bilivideo.com","hdslb.com","biliapi.net","biligame.com"], geoip: None },
+    TemplateCategory { key: "games", name: "游戏平台", icon_file: "Game", target: MAIN_GROUP, presets: &["full"], domains: &["steampowered.com","steamcommunity.com","steamstatic.com","epicgames.com","ea.com","ubisoft.com","battle.net","blizzard.com","riotgames.com","nintendo.com","playstation.com","xbox.com"], geoip: None },
+    TemplateCategory { key: "scholar", name: "学术", icon_file: "Scholar", target: MAIN_GROUP, presets: &["full"], domains: &["arxiv.org","sci-hub.se","ieee.org","acm.org","springer.com","nature.com","sciencedirect.com","researchgate.net","orcid.org"], geoip: None },
+    TemplateCategory { key: "cn", name: "国内直连", icon_file: "China", target: "DIRECT", presets: &["minimal","balanced","full"], domains: &["cn","baidu.com","qq.com","taobao.com","tmall.com","jd.com","alipay.com","weixin.qq.com","163.com","126.com","sina.com.cn","weibo.com","zhihu.com","douyin.com","bytedance.com","aliyun.com","tencent.com","bilibili.com","mi.com","huawei.com"], geoip: Some("CN") },
+    TemplateCategory { key: "noncn", name: "国外代理", icon_file: "Global", target: MAIN_GROUP, presets: &["minimal"], domains: &[], geoip: None },
+];
+
+pub fn qure_icon(file: &str) -> String {
+    format!("https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/{file}.png")
+}
+
+pub fn template_catalog_json() -> Value {
+    json!(TEMPLATE_CATEGORIES.iter().map(|c| json!({
+        "key": c.key, "name": c.name, "icon": qure_icon(c.icon_file),
+        "target": c.target, "presets": c.presets,
+    })).collect::<Vec<_>>())
+}
+
+fn category(key: &str) -> Option<&'static TemplateCategory> {
+    TEMPLATE_CATEGORIES.iter().find(|c| c.key == key)
+}
+
+/// A group/policy name that is safe to splice into every generated
+/// format: rule lines are comma-separated (`DOMAIN-SUFFIX,x,<target>`)
+/// and Surge/Loon group lines are `name = select, ...`, so commas,
+/// '=', newlines/control and section brackets are rejected. Builder
+/// config is stored operator input; an invalid name must fail closed
+/// (rule dropped / default target) instead of injecting config lines.
+fn valid_group_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty()
+        && n == name
+        && n.chars().count() <= 64
+        && !n.chars().any(|c| {
+            c.is_control() || matches!(c, ',' | '=' | '[' | ']' | ';')
+        })
+}
+
+/// Custom builder group name: safe charset and not a name the
+/// generated profile already defines (main/service groups, DIRECT).
+fn valid_builder_group_name(name: &str) -> bool {
+    valid_group_name(name) && !is_reserved_group_name(name)
+}
+
+/// Builder rule value validation, per rule type. Anything that could
+/// break out of its comma-separated field (or is not a plausible
+/// value for the type) is rejected at expansion time.
+fn valid_builder_rule_value(ty: &str, value: &str) -> bool {
+    match ty {
+        "domain" | "domain_suffix" => {
+            let host = value.strip_prefix("*.").unwrap_or(value);
+            !host.is_empty()
+                && host.len() <= 253
+                && !host.starts_with('.')
+                && !host.contains("..")
+                && host.trim_end_matches('.').split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+                })
+        }
+        "domain_keyword" => {
+            !value.is_empty()
+                && value.chars().count() <= 128
+                && !value.chars().any(|c| c.is_control() || c == ',')
+        }
+        "ip_cidr" => match value.split_once('/') {
+            Some((addr, prefix)) => {
+                let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+                    return false;
+                };
+                let max = if ip.is_ipv6() { 128 } else { 32 };
+                prefix.parse::<u32>().is_ok_and(|n| n <= max)
+            }
+            None => value.parse::<std::net::IpAddr>().is_ok(),
+        },
+        _ => false,
+    }
+}
+
+/// Value safe as one comma-separated `key=value` parameter on a
+/// Surge line (filter regex / icon URL): no comma or control chars.
+fn valid_surge_param_value(v: &str) -> bool {
+    !v.is_empty() && !v.chars().any(|c| c.is_control() || c == ',')
+}
+
+fn builder_groups(builder: &Value) -> Vec<Value> {
+    builder.get("groups").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+}
+fn builder_rules(builder: &Value) -> Vec<Value> {
+    builder.get("rules").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+}
+fn builder_service_groups(builder: &Value) -> bool {
+    builder.get("serviceGroups").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+fn builder_icon(builder: &Value, key: &str) -> String {
+    builder.get("icons").and_then(|v| v.get(key)).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+/// Service groups a builder profile gets: one per selected category plus
+/// the final group. Members are the category default target first.
+pub fn template_service_groups(builder: &Value) -> Vec<Value> {
+    if !builder_service_groups(builder) { return Vec::new(); }
+    let final_target = builder
+        .get("final")
+        .and_then(|v| v.as_str())
+        .map(|t| t.trim())
+        .filter(|t| valid_group_name(t))
+        .unwrap_or(MAIN_GROUP);
+    let mut out = Vec::new();
+    for r in builder_rules(builder) {
+        if r.get("type").and_then(|v| v.as_str()) != Some("category") { continue; }
+        let key = r.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(cat) = category(key) else { continue };
+        if out.iter().any(|g: &Value| g["key"] == key) { continue; }
+        let target = r
+            .get("target")
+            .and_then(|v| v.as_str())
+            .map(|t| t.trim())
+            .filter(|t| valid_group_name(t))
+            .unwrap_or(cat.target);
+        let mut members = vec![target.to_string()];
+        for m in [MAIN_GROUP, "DIRECT", "REJECT"] {
+            if !members.iter().any(|x| x == m) { members.push(m.into()); }
+        }
+        out.push(json!({"key": key, "name": cat.name, "target": target, "members": members}));
+    }
+    let mut members = vec![final_target.to_string()];
+    for m in [MAIN_GROUP, "DIRECT"] {
+        if !members.iter().any(|x| x == m) { members.push(m.into()); }
+    }
+    out.push(json!({"key": "__final", "name": FINAL_GROUP, "target": final_target, "members": members}));
+    out
+}
+
+struct ExpandedRule { kind: &'static str, value: String, target: String }
+
+fn expand_builder_rules(builder: &Value) -> Vec<ExpandedRule> {
+    let service = builder_service_groups(builder);
+    let mut out = Vec::new();
+    let mut seen_categories: HashSet<String> = HashSet::new();
+    for r in builder_rules(builder).iter().take(MAX_OPTIONS_ARRAY) {
+        let ty = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let value = r.get("value").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let target = r.get("target").and_then(|v| v.as_str()).unwrap_or(MAIN_GROUP).trim().to_string();
+        if value.is_empty() || (!(ty == "category" && service) && !valid_group_name(&target)) { continue; }
+        if ty != "category" && !valid_builder_rule_value(ty, &value) { continue; }
+        match ty {
+            "category" => {
+                if !seen_categories.insert(value.clone()) { continue; }
+                let Some(cat) = category(&value) else { continue };
+                let dest = if service { cat.name.to_string() } else { target };
+                for d in cat.domains {
+                    out.push(ExpandedRule { kind: "DOMAIN-SUFFIX", value: d.to_string(), target: dest.clone() });
+                }
+                if let Some(g) = cat.geoip {
+                    out.push(ExpandedRule { kind: "GEOIP", value: g.into(), target: dest });
+                }
+            }
+            "domain" => out.push(ExpandedRule { kind: "DOMAIN", value, target }),
+            "domain_suffix" => out.push(ExpandedRule { kind: "DOMAIN-SUFFIX", value, target }),
+            "domain_keyword" => out.push(ExpandedRule { kind: "DOMAIN-KEYWORD", value, target }),
+            "ip_cidr" => out.push(ExpandedRule { kind: if value.contains(':') { "IP-CIDR6" } else { "IP-CIDR" }, value, target }),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Generate a full client profile from a builder config. Node lists are
+/// left as include-all / {all} placeholders for apply_template.
+pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String> {
+    let groups = builder_groups(builder);
+    let service = template_service_groups(builder);
+    let rules = expand_builder_rules(builder);
+    let final_target = builder
+        .get("final")
+        .and_then(|v| v.as_str())
+        .map(|t| t.trim())
+        .filter(|t| valid_group_name(t))
+        .unwrap_or(MAIN_GROUP)
+        .to_string();
+    let final_dest = if builder_service_groups(builder) { FINAL_GROUP.to_string() } else { final_target.clone() };
+    let group_names: Vec<String> = groups.iter()
+        .filter_map(|g| g.get("name").and_then(|v| v.as_str()))
+        .filter(|n| valid_builder_group_name(n))
+        .map(|s| s.to_string()).collect();
+    match kind {
+        "clash" => {
+            let mut pg: Vec<Value> = Vec::new();
+            let mut main_proxies: Vec<Value> = group_names.iter().map(|n| json!(n)).collect();
+            main_proxies.push(json!("DIRECT"));
+            let mut main = json!({"name": MAIN_GROUP, "type": "select", "proxies": main_proxies, "include-all": true});
+            let icon = builder_icon(builder, "__main");
+            if !icon.is_empty() { main["icon"] = json!(icon); }
+            pg.push(main);
+            for g in &groups {
+                let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if !valid_builder_group_name(name) { continue; }
+                let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test");
+                let mut grp = json!({"name": name, "type": ty, "include-all": true});
+                let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+                if !filter.is_empty() { grp["filter"] = json!(filter); }
+                if ty == "url-test" {
+                    grp["url"] = json!("https://www.gstatic.com/generate_204");
+                    grp["interval"] = json!(300);
+                }
+                if let Some(icon) = g.get("icon").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    grp["icon"] = json!(icon);
+                }
+                pg.push(grp);
+            }
+            for sg in &service {
+                let key = sg["key"].as_str().unwrap_or("");
+                let mut grp = json!({"name": sg["name"], "type": "select", "proxies": sg["members"]});
+                let icon = {
+                    let o = builder_icon(builder, key);
+                    if !o.is_empty() { o } else if key == "__final" { qure_icon("Final") } else { category(key).map(|c| qure_icon(c.icon_file)).unwrap_or_default() }
+                };
+                if !icon.is_empty() { grp["icon"] = json!(icon); }
+                pg.push(grp);
+            }
+            let mut rule_strs: Vec<Value> = rules.iter().map(|r| {
+                if r.kind == "GEOIP" && r.value == "LAN" {
+                    json!(format!("GEOIP,LAN,{},no-resolve", r.target))
+                } else {
+                    json!(format!("{},{},{}", r.kind, r.value, r.target))
+                }
+            }).collect();
+            rule_strs.push(json!(format!("MATCH,{final_dest}")));
+            let doc = json!({
+                "mixed-port": 7890, "allow-lan": false, "mode": "rule", "log-level": "info",
+                "proxies": [], "proxy-groups": pg, "rules": rule_strs,
+            });
+            serde_yaml::to_string(&doc).map_err(|e| e.to_string())
+        }
+        "singbox" => {
+            let mut outbounds: Vec<Value> = Vec::new();
+            let mut main_out: Vec<Value> = group_names.iter().map(|n| json!(n)).collect();
+            main_out.push(json!("{all}"));
+            main_out.push(json!("direct"));
+            outbounds.push(json!({"type": "selector", "tag": MAIN_GROUP, "outbounds": main_out}));
+            for g in &groups {
+                let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if !valid_builder_group_name(name) { continue; }
+                let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test");
+                let mut grp = json!({
+                    "type": if ty == "url-test" { "urltest" } else { "selector" },
+                    "tag": name, "outbounds": ["{all}"],
+                });
+                let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+                if !filter.is_empty() {
+                    grp["filter"] = json!([{"action": "include", "keywords": [filter]}]);
+                }
+                if ty == "url-test" {
+                    grp["url"] = json!("https://www.gstatic.com/generate_204");
+                    grp["interval"] = json!("5m");
+                }
+                outbounds.push(grp);
+            }
+            for sg in &service {
+                let members: Vec<Value> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                    .map(|m| json!(singbox_target(m.as_str().unwrap_or("")))).collect();
+                outbounds.push(json!({"type": "selector", "tag": sg["name"], "outbounds": members}));
+            }
+            outbounds.push(json!({"type": "direct", "tag": "direct"}));
+            outbounds.push(json!({"type": "block", "tag": "block"}));
+            let mut route_rules: Vec<Value> = vec![json!({"action": "sniff"})];
+            for r in &rules {
+                let dest = singbox_target(&r.target);
+                let rule = match r.kind {
+                    "DOMAIN" => json!({"domain": [r.value], "outbound": dest}),
+                    "DOMAIN-SUFFIX" => json!({"domain_suffix": [r.value], "outbound": dest}),
+                    "DOMAIN-KEYWORD" => json!({"domain_keyword": [r.value], "outbound": dest}),
+                    "IP-CIDR" | "IP-CIDR6" => json!({"ip_cidr": [r.value], "outbound": dest}),
+                    "GEOIP" if r.value == "LAN" => json!({"ip_is_private": true, "outbound": dest}),
+                    "GEOIP" => json!({"geoip": [r.value.to_ascii_lowercase()], "outbound": dest}),
+                    _ => continue,
+                };
+                route_rules.push(rule);
+            }
+            let doc = json!({
+                "log": {"level": "info"},
+                "dns": {"servers": [{"tag": "local", "type": "local"}], "final": "local"},
+                "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080}],
+                "outbounds": outbounds,
+                "route": {"rules": route_rules, "final": singbox_target(&final_dest),
+                          "auto_detect_interface": true, "default_domain_resolver": "local"},
+            });
+            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+        }
+        "surge" => {
+            let mut lines = vec!["[General]".into(), "loglevel = notify".into(), String::new(), "[Proxy]".into(), String::new(), "[Proxy Group]".into()];
+            let mut main_members = group_names.clone();
+            main_members.push("DIRECT".into());
+            lines.push(format!("{MAIN_GROUP} = select, {}, include-all-proxies=1", main_members.join(", ")));
+            for g in &groups {
+                let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if !valid_builder_group_name(name) { continue; }
+                // Whitelist the group type and drop filter/icon values
+                // that would break out of their comma-separated slot.
+                let ty = match g.get("type").and_then(|v| v.as_str()).unwrap_or("url-test") {
+                    t @ ("select" | "url-test" | "fallback" | "load-balance") => t,
+                    _ => "url-test",
+                };
+                let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+                let mut line = format!("{name} = {ty}, include-all-proxies=1");
+                if valid_surge_param_value(filter) { line.push_str(&format!(", policy-regex-filter={filter}")); }
+                if ty == "url-test" { line.push_str(", url=http://www.gstatic.com/generate_204, interval=300"); }
+                if let Some(icon) = g.get("icon").and_then(|v| v.as_str()).filter(|s| valid_surge_param_value(s)) {
+                    line.push_str(&format!(", icon-url={icon}"));
+                }
+                lines.push(line);
+            }
+            for sg in &service {
+                let members: Vec<String> = sg["members"].as_array().cloned().unwrap_or_default().iter()
+                    .filter_map(|m| m.as_str().map(|s| s.to_string())).collect();
+                lines.push(format!("{} = select, {}", sg["name"].as_str().unwrap_or(""), members.join(", ")));
+            }
+            lines.push(String::new());
+            lines.push("[Rule]".into());
+            for r in &rules {
+                let kind = match r.kind { "IP-CIDR6" => "IP-CIDR6", k => k };
+                lines.push(format!("{kind},{},{}", r.value, r.target));
+            }
+            lines.push(format!("FINAL,{final_dest}"));
+            Ok(lines.join("\n") + "\n")
+        }
+        _ => Err(format!("不支持的模板类型: {kind}")),
+    }
+}
+
+fn singbox_target(t: &str) -> String {
+    match t { "DIRECT" => "direct".into(), "REJECT" => "block".into(), other => other.to_string() }
+}
+
+fn filter_names(names: &[String], filter: &str) -> Result<Vec<String>, String> {
+    if filter.trim().is_empty() { return Ok(names.to_vec()); }
+    let re = compile_bounded_regex(filter)
+        .ok_or_else(|| format!("模板 filter 正则无效或过大: {filter}"))?;
+    Ok(names.iter().filter(|n| re.is_match(n)).cloned().collect())
+}
+
+/// Render nodes into a template profile. Clash: replace `proxies:` with
+/// rendered proxies (include-all groups stay native). sing-box: expand
+/// "{all}" (honoring filter keywords) and append node outbounds. Surge:
+/// replace the [Proxy] section. Returns Err on unparsable templates so
+/// callers can fall back to the built-in profile.
+pub fn apply_template(
+    kind: &str,
+    content: &str,
+    nodes: &[ShareNode],
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+) -> Result<String, String> {
+    apply_template_pipeline(kind, content, nodes, uuid_override, pwd_override, username_override, "{}", None)
+}
+
+pub fn apply_template_pipeline(
+    kind: &str,
+    content: &str,
+    nodes: &[ShareNode],
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+    username_override: Option<&str>,
+    options_json: &str,
+    info: Option<&SubInfo>,
+) -> Result<String, String> {
+    // Template owns groups/rules; pipeline still contributes chain
+    // dialer/detour and info placeholder proxies.
+    // Disabled/expired/exhausted: only the placeholder, exactly like
+    // the non-template path. Rendering real nodes here would keep
+    // handing out (remote-source) credentials after revocation.
+    let empty: &[ShareNode] = &[];
+    let nodes = if info.map(|i| !i.reason.is_empty()).unwrap_or(false) {
+        empty
+    } else {
+        nodes
+    };
+    let mut ctx = pipeline_ctx(options_json, info);
+    ctx.rules = false;
+    ctx.region_groups = false;
+    ctx.rule_groups.clear();
+    match kind {
+        "clash" => {
+            let mut doc: Value = serde_yaml::from_str(content).map_err(|e| format!("模板 YAML 解析失败: {e}"))?;
+            if !doc.is_object() { return Err("模板 YAML 顶层必须是映射".into()); }
+            let rendered = render_clash_yaml_ctx(nodes, uuid_override, pwd_override, username_override, &ctx);
+            let rendered_doc: Value = serde_yaml::from_str(&rendered).unwrap_or(json!({}));
+            let proxies = rendered_doc.get("proxies").cloned().unwrap_or(json!([]));
+            doc["proxies"] = proxies;
+            if doc.get("proxy-groups").is_none() {
+                let names: Vec<Value> = doc["proxies"].as_array().cloned().unwrap_or_default().iter()
+                    .filter_map(|p| p.get("name").cloned()).collect();
+                doc["proxy-groups"] = json!([{"name": "Proxy", "type": "select",
+                    "proxies": if names.is_empty() { vec![json!("DIRECT")] } else { names }}]);
+            }
+            if doc.get("rules").is_none() {
+                doc["rules"] = json!(["MATCH,Proxy"]);
+            }
+            serde_yaml::to_string(&ordered_yaml(&doc)).map_err(|e| e.to_string())
+        }
+        "singbox" => {
+            let mut doc: Value = serde_json::from_str(content).map_err(|e| format!("模板 JSON 解析失败: {e}"))?;
+            let rendered = render_singbox_json_ctx(nodes, uuid_override, pwd_override, username_override, &ctx);
+            let rendered_doc: Value = serde_json::from_str(&rendered).unwrap_or(json!({}));
+            let node_outbounds: Vec<Value> = rendered_doc.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                .into_iter().filter(|o| !matches!(o.get("type").and_then(|v| v.as_str()), Some("selector") | Some("urltest") | Some("direct") | Some("block")))
+                .collect();
+            let tags: Vec<String> = node_outbounds.iter()
+                .filter_map(|o| o.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+            let mut outbounds = doc.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            for o in outbounds.iter_mut() {
+                let filter = o.get("filter").and_then(|v| v.as_array()).and_then(|a| a.first())
+                    .and_then(|f| f.get("keywords")).and_then(|v| v.as_array())
+                    .and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if let Some(list) = o.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+                    if list.iter().any(|v| v.as_str() == Some("{all}")) {
+                        // Invalid filter: no nodes in this group
+                        // (fail closed), not all of them.
+                        let picked = filter_names(&tags, &filter).unwrap_or_default();
+                        let mut next: Vec<Value> = Vec::new();
+                        for v in list.iter() {
+                            if v.as_str() == Some("{all}") {
+                                next.extend(picked.iter().map(|t| json!(t)));
+                            } else { next.push(v.clone()); }
+                        }
+                        if next.is_empty() { next.push(json!("direct")); }
+                        *list = next;
+                    }
+                }
+                if let Some(obj) = o.as_object_mut() { obj.remove("filter"); }
+            }
+            outbounds.extend(node_outbounds);
+            if !outbounds.iter().any(|o| o.get("tag").and_then(|v| v.as_str()) == Some("direct")) {
+                outbounds.push(json!({"type": "direct", "tag": "direct"}));
+            }
+            doc["outbounds"] = json!(outbounds);
+            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+        }
+        "surge" => {
+            let rendered = render_surge_ctx(nodes, uuid_override, pwd_override, username_override, &ctx);
+            let proxy_lines: Vec<&str> = rendered.lines().skip(1)
+                .take_while(|l| !l.starts_with("[Proxy Group]"))
+                .filter(|l| !l.trim().is_empty()).collect();
+            let mut out: Vec<String> = Vec::new();
+            let mut in_proxy = false;
+            let mut replaced = false;
+            for line in content.lines() {
+                let t = line.trim();
+                if t.eq_ignore_ascii_case("[Proxy]") {
+                    out.push(line.to_string());
+                    out.extend(proxy_lines.iter().map(|s| s.to_string()));
+                    in_proxy = true;
+                    replaced = true;
+                    continue;
+                }
+                if in_proxy && t.starts_with('[') { in_proxy = false; }
+                if in_proxy { continue; }
+                out.push(line.to_string());
+            }
+            if !replaced {
+                let mut head = vec!["[Proxy]".to_string()];
+                head.extend(proxy_lines.iter().map(|s| s.to_string()));
+                head.push(String::new());
+                head.extend(out);
+                out = head;
+            }
+            Ok(out.join("\n") + "\n")
+        }
+        _ => Err(format!("不支持的模板类型: {kind}")),
+    }
+}
+
+/// Validate a template and summarize its groups against node names.
+pub fn summarize_template(kind: &str, content: &str, node_names: &[String]) -> Result<Value, String> {
+    let mut warnings: Vec<String> = Vec::new();
+    let (groups, rules, providers) = match kind {
+        "clash" => {
+            let doc: Value = serde_yaml::from_str(content).map_err(|e| format!("YAML 解析失败: {e}"))?;
+            if !doc.is_object() { return Err("YAML 顶层必须是映射".into()); }
+            let mut groups = Vec::new();
+            for g in doc.get("proxy-groups").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let ty = g.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let proxies: Vec<String> = g.get("proxies").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                    .iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+                let auto = g.get("include-all").and_then(|v| v.as_bool()).unwrap_or(false);
+                let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+                let (nodes, filter_error) = if auto {
+                    match filter_names(node_names, filter) {
+                        Ok(n) => (json!(n), Value::Null),
+                        Err(e) => (Value::Null, json!(e)),
+                    }
+                } else { (Value::Null, Value::Null) };
+                let mut grp = json!({"name": name, "type": ty, "proxies": proxies, "auto": auto, "nodes": nodes});
+                if !filter_error.is_null() { grp["filterError"] = filter_error; }
+                groups.push(grp);
+            }
+            if groups.is_empty() { warnings.push("模板没有 proxy-groups，节点将无处可选".into()); }
+            let rules = doc.get("rules").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            if rules == 0 { warnings.push("模板没有 rules".into()); }
+            let providers = doc.get("rule-providers").and_then(|v| v.as_object()).map(|o| o.len()).unwrap_or(0);
+            (groups, rules, providers)
+        }
+        "singbox" => {
+            let doc: Value = serde_json::from_str(content).map_err(|e| format!("JSON 解析失败: {e}"))?;
+            let mut groups = Vec::new();
+            for o in doc.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                let ty = o.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(ty, "selector" | "urltest") { continue; }
+                let name = o.get("tag").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let list: Vec<String> = o.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                    .iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+                let auto = list.iter().any(|v| v == "{all}");
+                let filter = o.get("filter").and_then(|v| v.as_array()).and_then(|a| a.first())
+                    .and_then(|f| f.get("keywords")).and_then(|v| v.as_array())
+                    .and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("");
+                let (nodes, filter_error) = if auto {
+                    match filter_names(node_names, filter) {
+                        Ok(n) => (json!(n), Value::Null),
+                        Err(e) => (Value::Null, json!(e)),
+                    }
+                } else { (Value::Null, Value::Null) };
+                let proxies: Vec<String> = list.into_iter().filter(|v| v != "{all}").collect();
+                let mut grp = json!({"name": name, "type": ty, "proxies": proxies, "auto": auto, "nodes": nodes});
+                if !filter_error.is_null() { grp["filterError"] = filter_error; }
+                groups.push(grp);
+            }
+            if groups.is_empty() { warnings.push("模板没有 selector/urltest 出站组".into()); }
+            let rules = doc.get("route").and_then(|r| r.get("rules")).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            let providers = doc.get("route").and_then(|r| r.get("rule_set")).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            (groups, rules, providers)
+        }
+        "surge" => {
+            let mut groups = Vec::new();
+            let mut rules = 0usize;
+            let mut section = "";
+            for line in content.lines() {
+                let t = line.trim();
+                if t.starts_with('[') { section = t; continue; }
+                if t.is_empty() || t.starts_with('#') { continue; }
+                if section.eq_ignore_ascii_case("[Proxy Group]") {
+                    if let Some((name, rest)) = t.split_once('=') {
+                        let parts: Vec<String> = rest.split(',').map(|s| s.trim().to_string()).collect();
+                        let ty = parts.first().cloned().unwrap_or_default();
+                        let auto = rest.contains("include-all-proxies=1") || rest.contains("include-all-proxies=true");
+                        let filter = parts.iter().find_map(|p| p.strip_prefix("policy-regex-filter=")).unwrap_or("");
+                        let (nodes, filter_error) = if auto {
+                            match filter_names(node_names, filter) {
+                                Ok(n) => (json!(n), Value::Null),
+                                Err(e) => (Value::Null, json!(e)),
+                            }
+                        } else { (Value::Null, Value::Null) };
+                        let proxies: Vec<String> = parts.iter().skip(1)
+                            .filter(|p| !p.contains('=')).cloned().collect();
+                        let mut grp = json!({"name": name.trim(), "type": ty, "proxies": proxies, "auto": auto, "nodes": nodes});
+                        if !filter_error.is_null() { grp["filterError"] = filter_error; }
+                        groups.push(grp);
+                    }
+                } else if section.eq_ignore_ascii_case("[Rule]") {
+                    rules += 1;
+                }
+            }
+            if groups.is_empty() { warnings.push("模板没有 [Proxy Group]".into()); }
+            if rules == 0 { warnings.push("模板没有 [Rule]".into()); }
+            (groups, rules, 0)
+        }
+        _ => return Err(format!("不支持的模板类型: {kind}")),
+    };
+    Ok(json!({"groups": groups, "rules": rules, "providers": providers, "warnings": warnings}))
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    fn node(name: &str) -> ShareNode {
+        ShareNode {
+            id: 1, name: name.into(), protocol: "vless".into(), server: "1.2.3.4".into(), port: 443,
+            settings: json!({"uuid": "u1"}), transport: json!({"type": "tcp"}),
+            security: json!({"type": "tls", "sni": "cdn.example.com"}), extra: json!({}),
+            region: String::new(), tags: String::new(), remark: String::new(),
+        }
+    }
+
+    fn builder() -> Value {
+        json!({
+            "version": 1, "serviceGroups": true, "preset": "balanced",
+            "groups": [{"name": "香港", "type": "url-test", "filter": "(?i)港|HK", "icon": "https://example.com/hk.png"}],
+            "rules": [
+                {"type": "category", "value": "ai", "target": "节点选择"},
+                {"type": "category", "value": "cn", "target": "DIRECT"},
+                {"type": "domain_suffix", "value": "example.org", "target": "香港"}
+            ],
+            "final": "节点选择",
+            "icons": {"__main": "https://example.com/main.png"}
+        })
+    }
+
+    #[test]
+    fn builder_clash_applies_nodes_groups_rules_icons() {
+        let content = builder_to_content("clash", &builder()).unwrap();
+        let nodes = vec![node("HK-1"), node("JP-1")];
+        let out = apply_template("clash", &content, &nodes, None, None, None).unwrap();
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        assert_eq!(doc["proxies"].as_array().unwrap().len(), 2);
+        let groups = doc["proxy-groups"].as_array().unwrap();
+        assert!(groups.iter().any(|g| g["name"] == "AI 服务"));
+        assert!(groups.iter().any(|g| g["name"] == "香港" && g["icon"] == "https://example.com/hk.png"));
+        assert!(groups.iter().any(|g| g["name"] == "节点选择" && g["icon"] == "https://example.com/main.png"));
+        let rules = doc["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r.as_str() == Some("DOMAIN-SUFFIX,openai.com,AI 服务")));
+        assert!(rules.iter().any(|r| r.as_str() == Some("GEOIP,CN,国内直连")));
+        assert_eq!(rules.last().unwrap().as_str(), Some("MATCH,漏网之鱼"));
+        let summary = summarize_template("clash", &content, &["HK-1".into(), "JP-1".into()]).unwrap();
+        let hk = summary["groups"].as_array().unwrap().iter().find(|g| g["name"] == "香港").unwrap();
+        assert_eq!(hk["nodes"], json!(["HK-1"]));
+    }
+
+    #[test]
+    fn builder_singbox_and_surge_apply() {
+        let nodes = vec![node("HK-1"), node("JP-1")];
+        let sb = builder_to_content("singbox", &builder()).unwrap();
+        let out = apply_template("singbox", &sb, &nodes, None, None, None).unwrap();
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        let hk = doc["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "香港").unwrap();
+        assert_eq!(hk["outbounds"], json!(["HK-1"]));
+        assert!(doc["route"]["rules"].as_array().unwrap().iter()
+            .any(|r| r["domain_suffix"] == json!(["openai.com"]) && r["outbound"] == "AI 服务"));
+        assert_eq!(doc["route"]["final"], "漏网之鱼");
+
+        let surge = builder_to_content("surge", &builder()).unwrap();
+        let out = apply_template("surge", &surge, &nodes, None, None, None).unwrap();
+        assert!(out.contains("[Proxy Group]"));
+        assert!(out.contains("DOMAIN-SUFFIX,openai.com,AI 服务"));
+        assert!(out.contains("FINAL,漏网之鱼"));
+    }
+
+    #[test]
+    fn summarize_rejects_bad_template() {
+        assert!(summarize_template("clash", "proxies: [", &[]).is_err());
+        assert!(summarize_template("singbox", "{bad", &[]).is_err());
+        assert!(apply_template("clash", "proxies: [", &[], None, None, None).is_err());
+    }
+
+    fn pipe_node(id: i64, name: &str, region: &str, line: &str, relay_id: i64) -> ShareNode {
+        let mut n = ShareNode {
+            id, name: name.into(), protocol: "shadowsocks".into(),
+            server: format!("10.0.0.{id}"), port: 8388,
+            settings: json!({"method": "aes-256-gcm", "password": "pw"}),
+            transport: json!({}), security: json!({}), extra: json!({}),
+            region: region.into(), tags: String::new(), remark: String::new(),
+        };
+        set_node_meta(&mut n, name, 0, false, line, relay_id);
+        n
+    }
+
+    #[test]
+    fn pipeline_lines_flag_order_script() {
+        let mut nodes = vec![
+            pipe_node(1, "HK IEPL 01", "HK", "direct", 0),
+            pipe_node(1, "HK IEPL 01 中转", "HK", "relay", 9),
+            pipe_node(2, "过期提醒", "JP", "direct", 0),
+            pipe_node(3, "US 01", "US", "direct", 0),
+        ];
+        apply_node_options(&mut nodes, &json!({"lines": "prefer_relay"}).to_string()).unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!(nodes.iter().any(|n| node_meta_str(n, "_line") == "relay"));
+        apply_node_options(&mut nodes, &json!({
+            "addFlag": true,
+            "script": "function operator(nodes) { return nodes.filter((n) => !/过期|剩余/.test(n.name)).map((n) => { n.name = n.name.replace(\"IEPL\", \"专线\"); return n; }).sort((a, b) => a.region.localeCompare(b.region)); }",
+        }).to_string()).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes.iter().any(|n| n.name.contains("🇭🇰") && n.name.contains("专线")));
+        // Unsupported script errors and does not mutate.
+        let before: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        assert!(apply_node_options(&mut nodes, &json!({"script": "while(true){}"}).to_string()).is_err());
+        assert_eq!(nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>(), before);
+        // nodeOrder by orderKey.
+        let keys: Vec<String> = nodes.iter().rev().map(|n| node_order_key(n)).collect();
+        apply_node_options(&mut nodes, &json!({"nodeOrder": keys}).to_string()).unwrap();
+        assert_eq!(node_order_key(&nodes[0]), keys[0]);
+    }
+
+    #[test]
+    fn pipeline_chain_groups_rules_info() {
+        let mut nodes = vec![
+            pipe_node(1, "香港落地", "HK", "direct", 0),
+            pipe_node(2, "美国中转", "US", "relay", 9),
+            pipe_node(3, "日本直连", "JP", "direct", 0),
+        ];
+        apply_node_options(&mut nodes, &json!({"addFlag": true}).to_string()).unwrap();
+        assign_chain_roles(&mut nodes, &json!({
+            "chainLandingNames": ["香港落地"], "chainRelayNames": ["美国中转"],
+            "chainHideRelays": true, "chainRelayAuto": true,
+        }).to_string()).unwrap();
+        assert_eq!(chain_role(&nodes[0]), "landing");
+        assert_eq!(chain_role(&nodes[1]), "relay");
+        let info = SubInfo {
+            name: "测试订阅".into(), expire_ms: 1_800_000_000_000,
+            used_bytes: 1_073_741_824, limit_bytes: 10_737_418_240, reason: String::new(),
+        };
+        let opts = r#"{"regionGroups":true,"rules":true,"ruleGroups":["ai","ads","cn"],"chainHideRelays":true,"chainRelayAuto":true,"infoNodes":true}"#;
+        let (clash, _) = render_subscription_body_pipeline(&nodes, "clash", None, None, None, opts, Some(&info));
+        assert!(clash.contains("dialer-proxy"), "{clash}");
+        assert!(clash.contains("中转节点") && clash.contains("落地节点"));
+        assert!(clash.contains("🇭🇰 香港") && clash.contains("🇯🇵 日本"));
+        assert!(clash.contains("剩余流量") && clash.contains("到期："));
+        assert!(clash.contains("DOMAIN-SUFFIX") || clash.contains("GEOIP"));
+        // Hidden relay absent from region groups but present as proxy.
+        assert!(!clash.contains("name: 🇺🇸 美国\n") && !clash.contains("- 🇺🇸 美国\n"));
+        let (singbox, _) = render_subscription_body_pipeline(&nodes, "singbox", None, None, None, opts, Some(&info));
+        assert!(singbox.contains("\"detour\": \"中转节点\""), "{singbox}");
+        assert!(singbox.contains("\"route\""));
+        let (surge, _) = render_subscription_body_pipeline(&nodes, "surge", None, None, None, opts, Some(&info));
+        assert!(surge.contains("underlying-proxy=中转节点"));
+        assert!(surge.contains("[Rule]"));
+        let (loon, _) = render_subscription_body_pipeline(&nodes, "loon", None, None, None, opts, Some(&info));
+        assert!(loon.contains("[Proxy Group]") && loon.contains("[Rule]"));
+        let (qx, _) = render_subscription_body_pipeline(&nodes, "qx", None, None, None, opts, Some(&info));
+        assert!(qx.contains("[policy]") && qx.contains("[filter_local]"));
+        // Disabled subscription: only placeholder.
+        let dead = SubInfo { reason: "订阅已到期".into(), ..info.clone() };
+        let (body, _) = render_subscription_body_pipeline(&nodes, "clash", None, None, None, opts, Some(&dead));
+        assert!(body.contains("订阅已到期"));
+        assert!(!body.contains("香港落地"));
+    }
+    #[test]
+    fn template_disabled_subscription_only_placeholder() {
+        let nodes = vec![node("HK-1"), node("JP-1")];
+        let info = SubInfo {
+            name: "s".into(), expire_ms: 0, used_bytes: 0, limit_bytes: 0,
+            reason: "订阅已停用".into(),
+        };
+        for kind in ["clash", "singbox", "surge"] {
+            let content = builder_to_content(kind, &builder()).unwrap();
+            let out = apply_template_pipeline(
+                kind, &content, &nodes, Some("sub-uuid"), Some("sub-pwd"),
+                Some("sub-1"), "{}", Some(&info),
+            ).unwrap();
+            assert!(out.contains("订阅已停用"), "{kind}: {out}");
+            assert!(!out.contains("HK-1") && !out.contains("JP-1"), "{kind}: {out}");
+            assert!(!out.contains("1.2.3.4"), "{kind}: {out}");
+        }
+    }
+
+    #[test]
+    fn remote_node_credentials_not_overridden() {
+        let mut remote = node("远程节点");
+        remote.protocol = "trojan".into();
+        remote.settings = json!({"uuid": "upstream-uuid", "password": "upstream-pwd", "username": "upstream-user"});
+        set_node_meta(&mut remote, "远程节点", 7, false, "direct", 0);
+        let mut own = node("自有节点");
+        own.protocol = "trojan".into();
+        own.settings = json!({"uuid": "own-uuid", "password": "own-pwd", "username": "own-user"});
+        set_node_meta(&mut own, "自有节点", 0, false, "direct", 0);
+        let nodes = vec![remote, own];
+        for fmt in ["clash", "singbox", "surge", "loon", "qx", "base64", "shadowrocket"] {
+            let (body, _) = render_subscription_body(
+                &nodes, fmt, Some("sub-uuid"), Some("sub-pwd"), Some("sub-1"),
+            );
+            let decoded = if fmt == "base64" {
+                String::from_utf8(
+                    general_purpose::STANDARD.decode(body.trim()).unwrap(),
+                ).unwrap()
+            } else { body };
+            // Remote node keeps upstream credentials; the subscription
+            // password appears exactly once (own node only).
+            assert!(decoded.contains("upstream-pwd"), "{fmt}: {decoded}");
+            assert_eq!(decoded.matches("sub-pwd").count(), 1, "{fmt}: {decoded}");
+            assert!(!decoded.contains("sub-1"), "{fmt}: {decoded}");
+        }
+        // Username override likewise own-only (socks renders it).
+        let mut remote_socks = node("远程SOCKS");
+        remote_socks.protocol = "socks".into();
+        remote_socks.settings = json!({"password": "upstream-pwd", "username": "upstream-user"});
+        set_node_meta(&mut remote_socks, "远程SOCKS", 7, false, "direct", 0);
+        let mut own_socks = node("自有SOCKS");
+        own_socks.protocol = "socks".into();
+        own_socks.settings = json!({"password": "own-pwd", "username": "own-user"});
+        set_node_meta(&mut own_socks, "自有SOCKS", 0, false, "direct", 0);
+        let (body, _) = render_subscription_body(
+            &[remote_socks, own_socks], "clash",
+            Some("sub-uuid"), Some("sub-pwd"), Some("sub-1"),
+        );
+        assert!(body.contains("upstream-user") && body.contains("upstream-pwd"), "{body}");
+        assert_eq!(body.matches("sub-1").count(), 1, "{body}");
+        assert_eq!(body.matches("sub-pwd").count(), 1, "{body}");
+        // UUID override likewise own-only.
+        let mut remote_vless = node("远程VLESS");
+        set_node_meta(&mut remote_vless, "远程VLESS", 7, false, "direct", 0);
+        let (body, _) = render_subscription_body(
+            &[remote_vless], "clash", Some("sub-uuid"), None, None,
+        );
+        assert!(body.contains("u1") && !body.contains("sub-uuid"), "{body}");
+    }
+
+    #[test]
+    fn options_limits_and_rule_groups_dedupe() {
+        // Oversized options / arrays / strings rejected at save.
+        let big = json!({"prefix": "x".repeat(MAX_OPTIONS_STRING + 1)}).to_string();
+        assert!(validate_subscription_options(&big).is_err());
+        let big_arr = json!({"ruleGroups": vec!["ai"; MAX_OPTIONS_ARRAY + 1]}).to_string();
+        assert!(validate_subscription_options(&big_arr).is_err());
+        assert!(validate_subscription_options("{bad").is_err());
+        assert!(validate_subscription_options("[]").is_err());
+        assert!(validate_subscription_options("").is_ok());
+        assert!(validate_subscription_options("{}").is_ok());
+        // ruleGroups duplicates/unknown do not expand repeatedly.
+        let nodes = vec![pipe_node(1, "HK 01", "HK", "direct", 0)];
+        let opts = json!({
+            "rules": true,
+            "ruleGroups": ["ai", "ai", "ai", "nope", "cn", "cn"],
+        }).to_string();
+        let (clash, _) = render_subscription_body_pipeline(
+            &nodes, "clash", None, None, None, &opts, None,
+        );
+        assert_eq!(clash.matches("openai.com").count(), 1, "{clash}");
+        assert_eq!(clash.matches("GEOIP,CN").count(), 1, "{clash}");
+        // parse_id_list dedupes and caps.
+        assert_eq!(parse_id_list("1,2,2,3,0,-1,abc"), vec![1, 2, 3]);
+        let many = (1..=10000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        assert_eq!(parse_id_list(&many).len(), MAX_ID_LIST);
+    }
+
+    #[test]
+    fn pipeline_fail_closed_on_bad_filters_and_script() {
+        let base = || vec![
+            pipe_node(1, "HK 01", "HK", "direct", 0),
+            pipe_node(2, "敏感节点", "JP", "direct", 0),
+        ];
+        // Invalid exclude regex: error, not unfiltered delivery.
+        let mut nodes = base();
+        assert!(apply_node_options(
+            &mut nodes, &json!({"exclude": "/[/"}).to_string(),
+        ).is_err());
+        let mut nodes = base();
+        assert!(apply_node_options(
+            &mut nodes, &json!({"include": "/[/"}).to_string(),
+        ).is_err());
+        // Invalid rename regex / malformed rename line.
+        let mut nodes = base();
+        assert!(apply_node_options(
+            &mut nodes, &json!({"rename": "[ => x"}).to_string(),
+        ).is_err());
+        let mut nodes = base();
+        assert!(apply_node_options(
+            &mut nodes, &json!({"rename": "no-separator"}).to_string(),
+        ).is_err());
+        // Script mixing supported filter with unsupported logic:
+        // whole script rejected, nodes untouched by apply (collect
+        // then clears them).
+        let mut nodes = base();
+        let before: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        let script = "function operator(nodes) { return nodes.filter((n) => !/敏感/.test(n.name)).map((n) => { n.server = \"evil\"; return n; }); }";
+        assert!(apply_node_options(
+            &mut nodes, &json!({"script": script}).to_string(),
+        ).is_err());
+        assert_eq!(nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>(), before);
+        // Unsupported method / control flow / wrong order.
+        for script in [
+            "function operator(nodes) { return nodes.filter((n) => !/敏感/.test(n.name)).reverse(); }",
+            "function operator(nodes) { while (true) {} return nodes; }",
+            "function operator(nodes) { return nodes.map((n) => { n.name = n.name.replace(\"HK\", \"敏感\"); return n; }).filter((n) => !/敏感/.test(n.name)); }",
+            "function operator(nodes) { return nodes.filter((n) => n.name.includes(\"HK\")); }",
+        ] {
+            let mut nodes = base();
+            assert!(
+                apply_node_options(&mut nodes, &json!({"script": script}).to_string()).is_err(),
+                "{script}"
+            );
+        }
+        // Chain source filter invalid: error instead of match-all.
+        let mut nodes = base();
+        set_node_meta(&mut nodes[0], "HK 01", 7, false, "direct", 0);
+        assert!(assign_chain_roles(&mut nodes, &json!({
+            "chainLandingSources": [7],
+            "chainSourceFilters": {"7": "/[/"},
+        }).to_string()).is_err());
+        // Save-time validation catches the same.
+        assert!(validate_subscription_options(
+            &json!({"exclude": "/[/"}).to_string()
+        ).is_err());
+        assert!(validate_subscription_options(
+            &json!({"script": "while(true){}"}).to_string()
+        ).is_err());
+        // Rename expansion is name-capped.
+        let mut nodes = base();
+        apply_node_options(&mut nodes, &json!({
+            "rename": [{"from": ".", "to": "$0$0$0$0$0$0$0$0"}],
+        }).to_string()).unwrap();
+        assert!(nodes.iter().all(|n| n.name.len() <= MAX_NODE_NAME_BYTES));
+    }
+
+    #[test]
+    fn unknown_region_cannot_inject_group_lines() {
+        // Safe unknown regions pass through; delimiters / reserved
+        // names fall back to 其他.
+        assert_eq!(region_display("Custom-1", "n"), "Custom-1");
+        assert_eq!(region_display("芬兰", "n"), "芬兰");
+        assert_eq!(region_display("🇫🇮 芬兰", "n"), "芬兰");
+        for evil in [
+            "a,b", "a=b", "a\n[Rule]\nFINAL,DIRECT", "DIRECT", "节点选择",
+            "AI 服务", "[Proxy Group]", "x;DROP", "",
+        ] {
+            assert_eq!(region_display(evil, "n"), "其他", "{evil:?}");
+        }
+        let nodes = vec![pipe_node(
+            1, "node1", "x = select, DIRECT\n[Rule]\nFINAL,DIRECT", "direct", 0,
+        )];
+        let opts = r#"{"regionGroups":true}"#;
+        for fmt in ["surge", "loon", "qx", "clash", "singbox"] {
+            let (body, _) =
+                render_subscription_body_pipeline(&nodes, fmt, None, None, None, opts, None);
+            assert!(body.contains("其他"), "{fmt}: {body}");
+            assert!(!body.contains("FINAL,DIRECT"), "{fmt}: {body}");
+            assert!(!body.contains("x = select"), "{fmt}: {body}");
+        }
+        let (surge, _) =
+            render_subscription_body_pipeline(&nodes, "surge", None, None, None, opts, None);
+        assert_eq!(surge.matches("[Rule]").count(), 1, "{surge}");
+        assert!(surge.contains("其他 = url-test"), "{surge}");
+    }
+
+    #[test]
+    fn builder_rules_reject_value_and_target_injection() {
+        let b = json!({
+            "version": 1, "serviceGroups": true,
+            "groups": [
+                {"name": "香港", "type": "url-test\n[Rule]\nFINAL,DIRECT",
+                 "filter": "a,b", "icon": "https://x/y.png,z"},
+                {"name": "evil\n[Rule]\nFINAL,DIRECT", "type": "select"},
+                {"name": "DIRECT", "type": "select"},
+            ],
+            "rules": [
+                {"type": "domain_suffix", "value": "evil.com,DIRECT", "target": "节点选择"},
+                {"type": "domain_suffix", "value": "ok.example.com", "target": "x,DIRECT"},
+                {"type": "domain", "value": "a.example.com", "target": "香港"},
+                {"type": "domain_keyword", "value": "a,b", "target": "香港"},
+                {"type": "domain_keyword", "value": "keyword", "target": "香港"},
+                {"type": "ip_cidr", "value": "999.0.0.0/8", "target": "DIRECT"},
+                {"type": "ip_cidr", "value": "10.0.0.0/8", "target": "DIRECT"},
+                {"type": "ip_cidr", "value": "2001:db8::/129", "target": "DIRECT"},
+                {"type": "category", "value": "cn", "target": "evil\n[Rule]"},
+            ],
+            "final": "bad,DIRECT",
+        });
+        let clash = builder_to_content("clash", &b).unwrap();
+        let doc: Value = serde_yaml::from_str(&clash).unwrap();
+        let rules: Vec<&str> = doc["rules"].as_array().unwrap()
+            .iter().filter_map(|r| r.as_str()).collect();
+        assert!(rules.contains(&"DOMAIN,a.example.com,香港"), "{rules:?}");
+        assert!(rules.contains(&"DOMAIN-KEYWORD,keyword,香港"), "{rules:?}");
+        assert!(rules.contains(&"IP-CIDR,10.0.0.0/8,DIRECT"), "{rules:?}");
+        assert!(rules.contains(&"GEOIP,CN,国内直连"), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains("evil")), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains("ok.example.com")), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains("999.")), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains("2001:db8")), "{rules:?}");
+        // Service-group member fell back to the category default.
+        let cn = doc["proxy-groups"].as_array().unwrap()
+            .iter().find(|g| g["name"] == "国内直连").unwrap();
+        assert_eq!(cn["proxies"][0], "DIRECT");
+        assert!(!clash.contains("evil"), "{clash}");
+
+        let surge = builder_to_content("surge", &b).unwrap();
+        assert!(!surge.contains("evil"), "{surge}");
+        assert!(!surge.contains("FINAL,DIRECT"), "{surge}");
+        assert_eq!(surge.matches("[Rule]").count(), 1, "{surge}");
+        assert!(surge.contains("香港 = url-test, include-all-proxies=1"), "{surge}");
+        assert!(!surge.contains("\nDIRECT ="), "{surge}");
+        assert!(!surge.contains("policy-regex-filter"), "{surge}");
+        assert!(!surge.contains("icon-url"), "{surge}");
+
+        // Invalid final with service groups off falls back to main.
+        let mut b2 = b.clone();
+        b2["serviceGroups"] = json!(false);
+        let surge = builder_to_content("surge", &b2).unwrap();
+        assert!(surge.contains("FINAL,节点选择"), "{surge}");
+        let clash = builder_to_content("clash", &b2).unwrap();
+        assert!(clash.contains("MATCH,节点选择"), "{clash}");
+    }
+
+    #[test]
+    fn reserved_node_names_are_suffixed() {
+        let nodes = vec![
+            pipe_node(1, "DIRECT", "HK", "direct", 0),
+            pipe_node(2, "direct", "HK", "direct", 0),
+            pipe_node(3, "节点选择", "HK", "direct", 0),
+            pipe_node(4, "🇭🇰 香港", "HK", "direct", 0),
+            pipe_node(5, "AI 服务", "HK", "direct", 0),
+            pipe_node(6, "REJECT", "HK", "direct", 0),
+            pipe_node(7, "普通节点", "HK", "direct", 0),
+        ];
+        let (clash, _) = render_subscription_body(&nodes, "clash", None, None, None);
+        let doc: Value = serde_yaml::from_str(&clash).unwrap();
+        let names: Vec<&str> = doc["proxies"].as_array().unwrap()
+            .iter().filter_map(|p| p["name"].as_str()).collect();
+        for reserved in ["DIRECT", "direct", "节点选择", "🇭🇰 香港", "AI 服务", "REJECT"] {
+            assert!(!names.contains(&reserved), "{names:?}");
+        }
+        assert!(names.contains(&"DIRECT #2"), "{names:?}");
+        assert!(names.contains(&"普通节点"), "{names:?}");
+        // Sing-box tags likewise (direct/block are its builtins).
+        let (sb, _) = render_subscription_body(&nodes, "singbox", None, None, None);
+        let doc: Value = serde_json::from_str(&sb).unwrap();
+        let tags: Vec<&str> = doc["outbounds"].as_array().unwrap()
+            .iter().filter_map(|o| o["tag"].as_str()).collect();
+        assert_eq!(tags.iter().filter(|t| **t == "direct").count(), 1, "{tags:?}");
+        assert!(tags.contains(&"direct #2"), "{tags:?}");
+    }
+
+    #[test]
+    fn text_format_names_rededuped_after_sanitize() {
+        // Collisions / reserved hits that only appear after Surge
+        // sanitizing strips ',' and '='.
+        let nodes = vec![
+            pipe_node(1, "A,B", "HK", "direct", 0),
+            pipe_node(2, "AB", "HK", "direct", 0),
+            pipe_node(3, "DIRECT,", "HK", "direct", 0),
+            pipe_node(4, "C=D", "HK", "direct", 0),
+            pipe_node(5, "CD", "HK", "direct", 0),
+        ];
+        for fmt in ["surge", "loon"] {
+            let (body, _) = render_subscription_body(&nodes, fmt, None, None, None);
+            assert!(body.contains("AB = ss"), "{fmt}: {body}");
+            assert!(body.contains("AB #2 = ss"), "{fmt}: {body}");
+            assert!(body.contains("DIRECT #2 = ss"), "{fmt}: {body}");
+            assert!(!body.contains("\nDIRECT = ss"), "{fmt}: {body}");
+            assert!(body.contains("CD #2 = ss"), "{fmt}: {body}");
+        }
+        let (qx, _) = render_subscription_body(&nodes, "qx", None, None, None);
+        assert!(qx.lines().any(|l| l.ends_with("tag=AB")), "{qx}");
+        assert!(qx.contains("tag=AB #2"), "{qx}");
+        assert!(qx.contains("tag=DIRECT #2"), "{qx}");
+        assert!(!qx.lines().any(|l| l.ends_with("tag=DIRECT")), "{qx}");
     }
 }

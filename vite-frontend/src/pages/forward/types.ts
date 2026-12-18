@@ -20,7 +20,6 @@ export interface Forward {
   inFlow: number;
   outFlow: number;
   serviceRunning: boolean;
-  federationShareFlow?: number;
   createdTime: string;
   updatedTime?: number;
   userName?: string;

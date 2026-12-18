@@ -39,7 +39,6 @@ import {
   getStorageSummary,
   getSystemUpgradeVersion,
   checkSystemUpgrade,
-  runSystemUpgrade,
 } from "@/api";
 import { AnimatedPage } from "@/components/animated-page";
 import { PageHeader } from "@/components/page-kit";
@@ -76,6 +75,7 @@ import {
   Field,
 } from "@/pages/config/section";
 import { GistBackup } from "@/pages/config/gist-backup";
+import { AuditLogCard } from "@/pages/config/audit-card";
 import { isAdmin } from "@/utils/auth";
 import { getCachedConfigs, configCache, updateSiteConfig } from "@/config/site";
 import { githubCallbackUrl } from "@/utils/github-login";
@@ -137,13 +137,6 @@ const CONFIG_ITEMS: ConfigItem[] = [
     placeholder: "请输入面板后端IP:PORT",
     description:
       "服务器连接面板用，格式 ip:port 或 域名:port；可套 CDN / HTTPS，通讯已加密",
-    type: "input",
-  },
-  {
-    key: "panel_domain",
-    label: "面板域名",
-    placeholder: "请输入面板域名",
-    description: "与其他面板联邦共享时用来验证身份",
     type: "input",
   },
   {
@@ -252,26 +245,45 @@ const CONFIG_ITEMS: ConfigItem[] = [
     key: "admin_password_login_disabled",
     label: "禁止密码登录",
     description:
-      "登录页不再显示账号密码，只能用 GitHub 或通行证密钥登录，密码泄露也进不来。需先在个人资料页绑定 GitHub。被锁在外面时，在面板服务器执行 docker compose exec backend /app/paneld enable-password-login 重新开启",
+      "登录页不再显示账号密码，只能用 GitHub 或通行证密钥登录，密码泄露也进不来。需先在个人资料页绑定 GitHub 或注册通行证密钥。被锁在外面时，在面板服务环境变量设置 FLYX_ALLOW_PASSWORD_LOGIN=1 后重启面板恢复",
     type: "switch",
     dependsOn: "github_login_enabled",
     dependsValue: "true",
   },
   {
-    key: "github_proxy_enabled",
-    label: "开启 GitHub 加速",
-    description: "服务器安装、升级和内核下载经代理，适合 GitHub 访问受限的地区",
+    key: "cf_access_enabled",
+    label: "启用 Cloudflare Zero Trust 登录保护",
+    description:
+      "面板经 cloudflared 域名访问时，在 Cloudflare Zero Trust 给 域名/login 建 Access 应用后开启：登录 API 必须带有效的 Cloudflare Access JWT（面板本地验签），绕过页面直打登录 API、或直连面板 IP:端口登录都会被拒绝。订阅、agent 通道和已登录会话不受影响。被锁在外面时，在面板服务环境变量设置 FLYX_DISABLE_CF_ACCESS=1 后重启面板恢复",
     type: "switch",
   },
   {
-    key: "github_proxy_url",
-    label: "加速地址",
-    placeholder: "https://gcode.hostcentral.cc",
+    key: "cf_access_team_domain",
+    label: "Cloudflare Access 团队域名",
+    placeholder: "myteam.cloudflareaccess.com",
     description:
-      "GitHub 下载加速代理地址。服务器在国内、面板在海外时选「面板中转」：服务器经面板下载，面板会缓存文件",
+      "Zero Trust 团队域名（只填团队名也可以）。CF 侧配置：Zero Trust → Access → Applications → Add an application → Self-hosted，域名填面板域名、Path 填 login，策略选邮箱/IdP 登录；面板从该域名拉取 JWKS 验签",
     type: "input",
-    dependsOn: "github_proxy_enabled",
+    dependsOn: "cf_access_enabled",
     dependsValue: "true",
+  },
+  {
+    key: "cf_access_aud",
+    label: "Cloudflare Access AUD Tag",
+    placeholder: "请输入 Audience (AUD) Tag",
+    description:
+      "Access 应用详情页的 Application Audience (AUD) Tag，把令牌绑定到这个应用；不是密钥",
+    type: "input",
+    dependsOn: "cf_access_enabled",
+    dependsValue: "true",
+  },
+  {
+    key: "panel_direct_url",
+    label: "面板直连地址",
+    placeholder: "http://面板IP:6365",
+    description:
+      "开启「下载走面板通道」的节点（多为封 443 的国内机器）经此地址从面板拉取 agent 升级/安装包、内核与 geodata，不用直连 GitHub；面板会先从 GitHub 下载、校验后缓存再直供。填面板的直连 IP:端口（不要套 CDN），防火墙只放行 agent 的 IP",
+    type: "input",
   },
   {
     key: "fetch_allow_local",
@@ -309,14 +321,15 @@ const getInitialConfigs = (): Record<string, string> => {
     TUNNEL_QUALITY_INTERVAL_CONFIG_KEY,
     "monitor_retention_days",
     "ip",
-    "panel_domain",
     "app_logo",
     "app_favicon",
     "app_bg_image",
     "app_bg_image_light",
     "app_bg_image_dark",
-    "github_proxy_enabled",
-    "github_proxy_url",
+    "panel_direct_url",
+    "cf_access_enabled",
+    "cf_access_team_domain",
+    "cf_access_aud",
     "fetch_allow_local",
     "hide_footer_brand",
   ];
@@ -398,8 +411,8 @@ const SEARCH_EXTRA: Array<[SectionKey, string, string?]> = [
   ["backup", "导入数据"],
   ["backup", "数据库占用"],
   ["backup", "上传到 GitHub Gist", "自动上传、加密密码"],
-  ["system", "面板自升级", "检查更新、立即升级"],
-  ["system", "目标版本", "更新通道"],
+  ["system", "检查更新", "最新版本、手动升级"],
+  ["system", "审计日志", "操作记录"],
 ];
 
 // 每个分组包含的配置项，用于判断分组是否有未保存的修改
@@ -408,7 +421,6 @@ const SECTION_CONFIG_KEYS: Partial<Record<SectionKey, string[]>> = {
   basic: [
     "app_name",
     "ip",
-    "panel_domain",
     "app_logo",
     "app_favicon",
     "hide_footer_brand",
@@ -427,14 +439,16 @@ const SECTION_CONFIG_KEYS: Partial<Record<SectionKey, string[]>> = {
     "github_oauth_client_id",
     "github_oauth_secret",
     "admin_password_login_disabled",
+    "cf_access_enabled",
+    "cf_access_team_domain",
+    "cf_access_aud",
     "fetch_allow_local",
   ],
   network: [
     "monitor_tunnel_quality_enabled",
     TUNNEL_QUALITY_INTERVAL_CONFIG_KEY,
     "monitor_retention_days",
-    "github_proxy_enabled",
-    "github_proxy_url",
+    "panel_direct_url",
   ],
 };
 
@@ -445,28 +459,6 @@ const describeBackground = (value?: string) => {
 
   return `纯色 ${value}`;
 };
-
-const DEFAULT_GITHUB_PROXY = "https://gcode.hostcentral.cc";
-
-/**
- * The panel's GitHub mirror as nodes reach it: 面板后端地址 (what nodes connect
- * to) plus /api/v1/open_api/gh. Without a scheme, port 443 or a page opened
- * over HTTPS on the same address means https.
- */
-function panelMirrorURL(ip: string): string {
-  const raw = ip.trim().replace(/\/+$/, "");
-
-  if (!raw) return "";
-  if (/^https?:\/\//i.test(raw)) return `${raw}/api/v1/open_api/gh`;
-  const port = raw.match(/:(\d+)$/)?.[1];
-  const pageHTTPS = window.location.protocol === "https:";
-  const https =
-    port === "443" ||
-    (port !== "80" && pageHTTPS && raw === window.location.host) ||
-    (!port && pageHTTPS);
-
-  return `${https ? "https" : "http"}://${raw}/api/v1/open_api/gh`;
-}
 
 export default function ConfigPage() {
   const { t: tr } = useI18n();
@@ -575,6 +567,7 @@ export default function ConfigPage() {
   const [skippedSensitive, setSkippedSensitive] = useState<
     Array<{ category?: string; identifier?: string; reason?: string }>
   >([]);
+  const [importPreview, setImportPreview] = useState(false);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
 
   const logoFileInputRef = useRef<HTMLInputElement>(null);
@@ -590,16 +583,12 @@ export default function ConfigPage() {
   const [systemUpgradeInfo, setSystemUpgradeInfo] =
     useState<SystemUpgradeVersionApiData | null>(null);
   const [systemUpgradeChecking, setSystemUpgradeChecking] = useState(false);
-  const [systemUpgradeExecuting, setSystemUpgradeExecuting] = useState(false);
   const [systemUpgradeLoading, setSystemUpgradeLoading] = useState(true);
-  const [systemUpgradeModalOpen, setSystemUpgradeModalOpen] = useState(false);
   const [systemUpgradeReleases, setSystemUpgradeReleases] = useState<
     SystemUpgradeReleaseApiItem[]
   >([]);
   const [systemUpgradeCheckedChannel, setSystemUpgradeCheckedChannel] =
     useState<UpdateReleaseChannel | null>(null);
-  const [systemUpgradeSelectedVersion, setSystemUpgradeSelectedVersion] =
-    useState("");
   const [previewLoadFailed, setPreviewLoadFailed] = useState<
     Partial<Record<BrandPreviewKey, boolean>>
   >({});
@@ -609,24 +598,6 @@ export default function ConfigPage() {
   const [storageSummary, setStorageSummary] = useState("加载中...");
   const systemUpgradeReleasesMatchChannel =
     systemUpgradeCheckedChannel === updateChannel;
-  const systemUpgradeHasConfirmedUpdate = Boolean(
-    systemUpgradeInfo?.hasUpdate &&
-      systemUpgradeReleasesMatchChannel &&
-      systemUpgradeReleases.length > 0,
-  );
-  const canTriggerSystemUpgrade = Boolean(
-    !systemUpgradeLoading &&
-      !systemUpgradeChecking &&
-      !systemUpgradeExecuting &&
-      systemUpgradeInfo?.capability.capable !== false,
-  );
-  const canOpenSystemUpgradeModal = Boolean(
-    systemUpgradeInfo?.capability.capable &&
-      systemUpgradeHasConfirmedUpdate &&
-      !systemUpgradeLoading &&
-      !systemUpgradeChecking &&
-      !systemUpgradeExecuting,
-  );
 
   // 权限检查
   useEffect(() => {
@@ -689,7 +660,7 @@ export default function ConfigPage() {
   const loadSystemUpgradeInfo = async (channel = updateChannel) => {
     setSystemUpgradeLoading(true);
     try {
-      const response = await getSystemUpgradeVersion();
+      const response = await getSystemUpgradeVersion(channel);
 
       if (response.code === 0 && response.data) {
         setSystemUpgradeInfo({
@@ -735,7 +706,6 @@ export default function ConfigPage() {
         setSystemUpgradeInfo(data);
         setSystemUpgradeReleases(data.releases || []);
         setSystemUpgradeCheckedChannel(channel);
-        setSystemUpgradeSelectedVersion("");
         if (data.latestVersion && !data.hasUpdate) {
           toast.success("当前已是最新版本");
 
@@ -747,9 +717,7 @@ export default function ConfigPage() {
             : "未获取到可用版本",
         );
 
-        return Boolean(
-          data.capability.capable && data.hasUpdate && data.releases?.length,
-        );
+        return Boolean(data.hasUpdate && data.releases?.length);
       } else {
         setSystemUpgradeReleases([]);
         setSystemUpgradeCheckedChannel(null);
@@ -764,39 +732,6 @@ export default function ConfigPage() {
     }
 
     return false;
-  };
-
-  const handleOpenSystemUpgradeModal = async () => {
-    if (!canOpenSystemUpgradeModal) {
-      const checked = await handleCheckSystemUpgrade();
-
-      if (!checked) {
-        return;
-      }
-    }
-    setSystemUpgradeModalOpen(true);
-  };
-
-  const handleConfirmSystemUpgrade = async () => {
-    setSystemUpgradeExecuting(true);
-    try {
-      const response = await runSystemUpgrade(
-        systemUpgradeSelectedVersion || undefined,
-        updateChannel,
-      );
-
-      if (response.code === 0 && response.data) {
-        setSystemUpgradeModalOpen(false);
-        setSystemUpgradeSelectedVersion("");
-        toast.success("升级已开始，约 1 分钟后刷新页面", { duration: 8000 });
-      } else {
-        toast.error(response.msg || "面板升级失败");
-      }
-    } catch {
-      toast.error("面板升级失败，请重试");
-    } finally {
-      setSystemUpgradeExecuting(false);
-    }
   };
 
   const handleConfigChange = (key: string, value: string) => {
@@ -1381,49 +1316,7 @@ export default function ConfigPage() {
         label={tr(item.label)}
       >
         {renderConfigItem(item)}
-        {item.key === "github_proxy_url" && renderGithubProxyPresets()}
       </Field>
-    );
-  };
-
-  // Quick picks for 加速地址: the panel's own mirror (built from 面板后端地址)
-  // or the public proxy.
-  const renderGithubProxyPresets = () => {
-    const mirror = panelMirrorURL(configs.ip || "");
-    const current = (configs.github_proxy_url || "").replace(/\/+$/, "");
-
-    return (
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        <Button
-          color={current === mirror && mirror ? "primary" : "default"}
-          size="sm"
-          variant={current === mirror && mirror ? "solid" : "bordered"}
-          onPress={() => {
-            if (!mirror) {
-              toast.error("请先填写面板后端地址");
-
-              return;
-            }
-            handleConfigChange("github_proxy_url", mirror);
-          }}
-        >
-          面板中转
-        </Button>
-        <Button
-          size="sm"
-          variant="bordered"
-          onPress={() =>
-            handleConfigChange("github_proxy_url", DEFAULT_GITHUB_PROXY)
-          }
-        >
-          公共加速站
-        </Button>
-        {mirror && (
-          <span className="break-all text-xs text-default-500">
-            面板中转地址：{mirror}
-          </span>
-        )}
-      </div>
     );
   };
 
@@ -1476,10 +1369,12 @@ export default function ConfigPage() {
       });
       if (response.code === 0) {
         const skipped = response.data?.skippedSensitive ?? [];
-        if (skipped.length > 0 && !confirmSensitive) {
+        if (!confirmSensitive && response.data?.preview) {
+          // True preview: nothing was written yet.
           setPendingImport(data);
           setSkippedSensitive(skipped);
-          toast("部分敏感项未导入，请确认后继续", { icon: "⚠️" });
+          setImportPreview(true);
+          toast("预览完成，未写入任何数据，请确认后导入", { icon: "⚠️" });
           return;
         }
         const summary = BACKUP_TYPE_OPTIONS.filter((option) =>
@@ -1502,10 +1397,32 @@ export default function ConfigPage() {
         toast.success(
           summary ? tr("导入成功：{summary}", { summary }) : tr("导入成功"),
         );
+        const adminSkipped = response.data?.adminUsersSkipped ?? 0;
+        const extras = [
+          skipped.length > 0
+            ? tr("跳过敏感项 {n} 项", { n: skipped.length })
+            : "",
+          adminSkipped > 0
+            ? tr("跳过管理员账号 {n} 个（不从备份恢复）", {
+                n: adminSkipped,
+              })
+            : "",
+        ]
+          .filter(Boolean)
+          .join(tr("、"));
+        if (extras) toast(extras, { icon: "⚠️", duration: 8000 });
+        if (response.data?.needsSync) {
+          toast(
+            response.data.notice ||
+              tr("导入未自动同步，请手动重新下发/同步节点配置"),
+            { icon: "⚠️", duration: 10000 },
+          );
+        }
         setImportTypes([]);
         setImportFileName("");
         setPendingImport(null);
         setSkippedSensitive([]);
+        setImportPreview(false);
         setImportPassword("");
       } else {
         toast.error("导入失败: " + response.msg);
@@ -1684,10 +1601,10 @@ export default function ConfigPage() {
     )}`,
     security: `${tr("启用验证码")} ${onOff("captcha_enabled")} · ${tr("GitHub 登录")} ${onOff(
       "github_login_enabled",
-    )} · ${tr("拉取订阅可访问内网地址")} ${onOff("fetch_allow_local", tr("允许"), tr("禁止"))}`,
+    )} · Zero Trust ${onOff("cf_access_enabled")} · ${tr("拉取订阅可访问内网地址")} ${onOff("fetch_allow_local", tr("允许"), tr("禁止"))}`,
     network: `${tunnelQualitySummary} · ${tr("监控数据保留天数")} ${
       configs.monitor_retention_days || 7
-    } · ${tr("开启 GitHub 加速")} ${onOff("github_proxy_enabled")}`,
+    }`,
     latency: latencySummary(configs),
     notify: notifySummary(configs),
     statuspage: statusPageSummary(configs),
@@ -1790,7 +1707,6 @@ export default function ConfigPage() {
           <ConfigCard title={tr("面板信息")}>
             {renderItem("app_name")}
             {renderItem("ip")}
-            {renderItem("panel_domain")}
           </ConfigCard>
           <ConfigCard title={tr("品牌与图标")}>
             {renderItem("app_logo")}
@@ -1847,6 +1763,11 @@ export default function ConfigPage() {
               {renderItem("fetch_allow_local")}
             </div>
           </ConfigCard>
+          <ConfigCard title={tr("Cloudflare Zero Trust")}>
+            {renderItem("cf_access_enabled")}
+            {renderItem("cf_access_team_domain")}
+            {renderItem("cf_access_aud")}
+          </ConfigCard>
           <ConfigCard title={tr("人机验证")}>
             {renderItem("captcha_enabled")}
             {renderItem("cloudflare_site_key")}
@@ -1866,9 +1787,8 @@ export default function ConfigPage() {
             {renderItem(TUNNEL_QUALITY_INTERVAL_CONFIG_KEY)}
             {renderItem("monitor_retention_days")}
           </ConfigCard>
-          <ConfigCard title={tr("下载与更新加速")}>
-            {renderItem("github_proxy_enabled")}
-            {renderItem("github_proxy_url")}
+          <ConfigCard title={tr("面板下载通道")}>
+            {renderItem("panel_direct_url")}
           </ConfigCard>
         </ConfigCardGrid>
       </ConfigSection>
@@ -2023,7 +1943,7 @@ export default function ConfigPage() {
             )}
           </ConfigCard>
 
-          <ConfigCard title={tr("面板自升级")}>
+          <ConfigCard title={tr("检查更新")}>
             {systemUpgradeLoading ? (
               <div className="flex items-center gap-2 text-sm text-default-500">
                 <Spinner size="sm" />
@@ -2031,89 +1951,101 @@ export default function ConfigPage() {
               </div>
             ) : (
               <>
-                {!systemUpgradeInfo?.capability.capable && (
-                  <div className="rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-warning-800 dark:border-warning-900/40 dark:bg-warning-950/30 dark:text-warning-200">
-                    <p className="text-xs font-medium">{tr("当前无法升级")}</p>
-                    <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
-                      {(systemUpgradeInfo?.capability.reasons?.length
-                        ? systemUpgradeInfo.capability.reasons
-                        : [tr("当前不可升级")]
-                      ).map((reason) => (
-                        <li key={reason}>{reason}</li>
+                <div className="rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-warning-800 dark:border-warning-900/40 dark:bg-warning-950/30 dark:text-warning-200">
+                  <p className="text-xs font-medium">{tr("手动升级")}</p>
+                  <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
+                    {(systemUpgradeInfo?.capability.reasons?.length
+                      ? systemUpgradeInfo.capability.reasons
+                      : [
+                          tr(
+                            "不支持面板内在线自升级：请下载新版发布包，校验 checksums.txt 后手动替换二进制与前端文件并重启服务",
+                          ),
+                        ]
+                    ).map((reason) => (
+                      <li key={reason}>{reason}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                {systemUpgradeInfo?.hasUpdate &&
+                  systemUpgradeInfo.latestVersion && (
+                    <p className="text-sm">
+                      {tr("可升级 {version}", {
+                        version: systemUpgradeInfo.latestVersion,
+                      })}
+                    </p>
+                  )}
+                {systemUpgradeInfo &&
+                  systemUpgradeInfo.updateKnown === false && (
+                    <p className="text-xs text-default-500">
+                      {tr("尚未检查更新，点击“检查更新”获取最新版本")}
+                    </p>
+                  )}
+
+                {systemUpgradeReleasesMatchChannel &&
+                  systemUpgradeReleases.length > 0 && (
+                    <ul className="space-y-1 text-sm">
+                      {systemUpgradeReleases.slice(0, 5).map((release) => (
+                        <li
+                          key={release.version}
+                          className="flex items-baseline justify-between gap-3"
+                        >
+                          <span className="min-w-0 truncate">
+                            {release.releaseUrl ? (
+                              <a
+                                className="text-primary hover:underline"
+                                href={release.releaseUrl}
+                                rel="noreferrer"
+                                target="_blank"
+                              >
+                                {release.name || release.version}
+                              </a>
+                            ) : (
+                              release.name || release.version
+                            )}
+                          </span>
+                          <span className="shrink-0 text-xs text-default-500">
+                            {release.publishedAt
+                              ? release.publishedAt.slice(0, 10)
+                              : "-"}
+                          </span>
+                        </li>
                       ))}
                     </ul>
-                  </div>
-                )}
-
-                <Field
-                  help={tr("留空则升级到当前通道的最新版本")}
-                  label={tr("目标版本")}
-                >
-                  <Select
-                    aria-label={tr("目标版本")}
-                    isDisabled={
-                      !systemUpgradeReleasesMatchChannel ||
-                      systemUpgradeReleases.length === 0 ||
-                      systemUpgradeExecuting
-                    }
-                    placeholder={
-                      systemUpgradeReleasesMatchChannel &&
-                      systemUpgradeReleases.length > 0
-                        ? tr("留空则升级到当前通道的最新版本")
-                        : tr("检查更新")
-                    }
-                    selectedKeys={
-                      systemUpgradeSelectedVersion
-                        ? [systemUpgradeSelectedVersion]
-                        : []
-                    }
-                    size="sm"
-                    variant="bordered"
-                    onSelectionChange={(keys) => {
-                      const selected = Array.from(keys)[0] as
-                        | string
-                        | undefined;
-
-                      setSystemUpgradeSelectedVersion(selected || "");
-                    }}
-                  >
-                    {(systemUpgradeReleasesMatchChannel
-                      ? systemUpgradeReleases
-                      : []
-                    ).map((release) => (
-                      <SelectItem
-                        key={release.version}
-                        description={release.publishedAt || "-"}
-                      >
-                        {release.name || release.version}
-                      </SelectItem>
-                    ))}
-                  </Select>
-                </Field>
+                  )}
               </>
             )}
 
             <div className="flex justify-end gap-2 border-t border-divider/70 pt-3">
+              {systemUpgradeInfo?.releaseUrl && (
+                <Button
+                  size="sm"
+                  variant="flat"
+                  onPress={() =>
+                    window.open(
+                      systemUpgradeInfo.releaseUrl,
+                      "_blank",
+                      "noreferrer",
+                    )
+                  }
+                >
+                  {tr("打开发布页")}
+                </Button>
+              )}
               <Button
+                color="primary"
                 isLoading={systemUpgradeChecking}
                 size="sm"
-                variant="flat"
                 onPress={handleCheckSystemUpgrade}
               >
                 {tr("检查更新")}
               </Button>
-              <Button
-                color="primary"
-                isDisabled={!canTriggerSystemUpgrade}
-                isLoading={systemUpgradeExecuting}
-                size="sm"
-                onPress={handleOpenSystemUpgradeModal}
-              >
-                {tr("立即升级")}
-              </Button>
             </div>
           </ConfigCard>
         </ConfigCardGrid>
+        <ConfigCard title={tr("审计日志")}>
+          <AuditLogCard />
+        </ConfigCard>
       </ConfigSection>
     </div>
   );
@@ -2312,6 +2244,7 @@ export default function ConfigPage() {
           if (!open) {
             setPendingImport(null);
             setSkippedSensitive([]);
+            setImportPreview(false);
           }
         }}
       >
@@ -2319,15 +2252,15 @@ export default function ConfigPage() {
           {(onClose) => (
             <>
               <ModalHeader>
-                {skippedSensitive.length > 0
-                  ? tr("确认导入敏感项")
+                {importPreview
+                  ? tr("确认导入")
                   : tr("输入备份密码")}
               </ModalHeader>
               <ModalBody>
-                {skippedSensitive.length > 0 ? (
+                {importPreview ? (
                   <div className="space-y-2 text-sm">
                     <p>
-                      {tr("以下敏感项尚未导入，确认后将写入面板（覆盖现有凭据）：")}
+                      {tr("预览未写入任何数据。确认后将导入并覆盖现有实体与凭据；以下敏感/危险项将一并处理：")}
                     </p>
                     <ul className="max-h-48 list-disc space-y-1 overflow-auto pl-5 text-xs">
                       {skippedSensitive.map((item, i) => (
@@ -2358,14 +2291,10 @@ export default function ConfigPage() {
                   isLoading={importing}
                   onPress={() =>
                     pendingImport &&
-                    runImport(
-                      pendingImport,
-                      importPassword,
-                      skippedSensitive.length > 0,
-                    )
+                    runImport(pendingImport, importPassword, importPreview)
                   }
                 >
-                  {skippedSensitive.length > 0 ? tr("确认导入") : tr("解密导入")}
+                  {importPreview ? tr("确认导入") : tr("解密导入")}
                 </Button>
               </ModalFooter>
             </>
@@ -2373,64 +2302,6 @@ export default function ConfigPage() {
         </ModalContent>
       </Modal>
 
-      <Modal
-        classNames={{
-          base: "!w-[calc(100%-32px)] !mx-auto sm:!w-full overflow-hidden",
-        }}
-        isOpen={systemUpgradeModalOpen}
-        onOpenChange={(open) => {
-          if (!systemUpgradeExecuting) {
-            setSystemUpgradeModalOpen(open);
-          }
-        }}
-      >
-        <ModalContent>
-          {(onClose) => (
-            <>
-              <ModalHeader>{tr("确认面板升级")}</ModalHeader>
-              <ModalBody>
-                <div className="space-y-3 text-sm text-default-700">
-                  <p>
-                    {tr(
-                      "升级过程需要访问 Docker Socket，并会在短时间内中断当前面板服务。",
-                    )}
-                  </p>
-                  <p>
-                    {tr(
-                      "请确认已经允许面板管理容器与宿主机 Docker 交互，并且可以接受升级期间的临时不可用。",
-                    )}
-                  </p>
-                  <div className="space-y-2 rounded-lg border border-warning-200 bg-warning-50 px-4 py-3 text-warning-800 dark:border-warning-900/40 dark:bg-warning-950/30 dark:text-warning-200">
-                    <p className="text-xs font-medium">{tr("升级前请确认")}</p>
-                    <ul className="list-disc space-y-1 pl-4 text-xs">
-                      <li>{tr("Docker Socket 可用且挂载权限正常。")}</li>
-                      <li>{tr("当前面板允许短暂停止和重启。")}</li>
-                      <li>{tr("已选择正确的更新通道与目标版本。")}</li>
-                    </ul>
-                  </div>
-                </div>
-              </ModalBody>
-              <ModalFooter>
-                <Button
-                  isDisabled={systemUpgradeExecuting}
-                  variant="light"
-                  onPress={onClose}
-                >
-                  {tr("取消")}
-                </Button>
-                <Button
-                  color="primary"
-                  isDisabled={systemUpgradeExecuting}
-                  isLoading={systemUpgradeExecuting}
-                  onPress={handleConfirmSystemUpgrade}
-                >
-                  {tr("升级")}
-                </Button>
-              </ModalFooter>
-            </>
-          )}
-        </ModalContent>
-      </Modal>
     </AnimatedPage>
   );
 }

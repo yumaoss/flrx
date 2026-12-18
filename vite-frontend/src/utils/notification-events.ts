@@ -15,9 +15,14 @@ export const NODE_NOTIFY_EVENTS = [
     description: "某个测试点连续 3 次（约 9 分钟）超过阈值才提醒，恢复时也通知",
   },
   {
+    key: "tunnel_failover",
+    label: "入口故障切换 / 恢复",
+    description: "入口连续探测失败切到备用入口、恢复切回时提醒，含冷却防抖不重复刷屏",
+  },
+  {
     key: "route_change",
     label: "回程线路变化",
-    description: "例如 CN2 GIA 变成 163，每天检测回程时对比",
+    description: "每天对每台在线服务器向国内目标做一次回程 traceroute，与上次成功路径对比，跳点变化（复测确认）时提醒；不识别 CN2/163 等线路商",
   },
   {
     key: "kernel_error",

@@ -98,8 +98,8 @@ const isStreamSupported = (): boolean => {
 
 const handleTokenExpired = () => {
   clearSession();
-  if (window.location.pathname !== "/") {
-    window.location.href = "/";
+  if (window.location.pathname !== "/login") {
+    window.location.href = "/login";
   }
 };
 
@@ -282,6 +282,21 @@ const runDiagnosisStream = async ({
           result,
           progress,
         });
+
+        return;
+      }
+
+      if (eventType === "error") {
+        const errorData =
+          parsed.data && typeof parsed.data === "object"
+            ? (parsed.data as RawObject)
+            : {};
+        const message =
+          typeof errorData.message === "string" && errorData.message.trim()
+            ? errorData.message
+            : "流式诊断失败";
+
+        onError?.(message);
 
         return;
       }

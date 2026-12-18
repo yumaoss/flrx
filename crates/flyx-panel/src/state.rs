@@ -1,4 +1,5 @@
 use crate::config::PanelConfig;
+use crate::master_key::MasterKey;
 use crate::db::DbPool;
 use crate::ws_hub::WsHub;
 use base64::{engine::general_purpose, Engine as _};
@@ -52,6 +53,9 @@ pub struct AppState {
     pub cfg: PanelConfig,
     pub db: DbPool,
     pub jwt_secret: String,
+    /// Master key for at-rest credential encryption; independent of
+    /// the JWT secret so rotating either does not orphan the other.
+    pub master_key: Arc<MasterKey>,
     pub ws: Arc<WsHub>,
     pub http: reqwest::Client,
     pub live_store: Arc<StatusLiveStore>,
@@ -65,6 +69,7 @@ pub struct AppState {
     pub syncing_nodes: Arc<std::sync::Mutex<HashSet<i64>>>,
     pub quota_checking_users: Arc<std::sync::Mutex<HashSet<i64>>>,
     pub agent_sha_cache: AgentShaCache,
+    pub cf_access_jwks: crate::cf_access::CfAccessJwksCacheHandle,
     pub public_status_cache: PublicStatusCache,
     pub csp: String,
 }
@@ -113,7 +118,7 @@ pub fn build_csp_header(frontend_dir: &Path, status_theme_dir: &Path) -> String 
     }
     script_src.push_str(" https://challenges.cloudflare.com https://challenges.fed.cloudflare.com https://challenges.cloudflare-cn.com https://challenges-staging.cloudflare.com");
     format!(
-        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' https: http: wss: ws:; frame-src https://challenges.cloudflare.com https://challenges.fed.cloudflare.com https://challenges.cloudflare-cn.com https://challenges-staging.cloudflare.com; worker-src 'self' blob:; manifest-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' https: http: wss: ws:; frame-src 'self' https://challenges.cloudflare.com https://challenges.fed.cloudflare.com https://challenges.cloudflare-cn.com https://challenges-staging.cloudflare.com; worker-src 'self' blob:; manifest-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
 }
 
@@ -140,14 +145,125 @@ impl Drop for ActiveIdGuard {
     }
 }
 
+/// DNS resolver for the shared HTTP client. Every connection the
+/// shared client makes — the initial request and each redirect hop
+/// reqwest follows internally — resolves through here, so a hostname
+/// that (re)binds to a loopback/private/link-local/metadata address
+/// is refused at connect time and the checked addresses are the ones
+/// actually dialed (no second, unchecked lookup). If *any* answer is
+/// forbidden the whole resolution fails, matching
+/// `routes::helpers::resolve_fetch_host_port`, so happy-eyeballs can
+/// never pick the private answer out of a mixed set.
+///
+/// All shared-client callers talk to fixed public endpoints (GitHub,
+/// Cloudflare, Turnstile, ipapi); admin-configured fetch URLs
+/// go through the pinned clients in `routes::helpers` instead, which
+/// is where the `fetch_allow_local` opt-in lives. IP-literal URLs
+/// bypass DNS entirely, so redirect hops to literals are screened by
+/// `shared_redirect_target_allowed` below.
+struct PublicOnlyResolver;
+
+fn filter_public_addrs(addrs: Vec<std::net::SocketAddr>) -> Result<Vec<std::net::SocketAddr>, String> {
+    if addrs.is_empty() {
+        return Err("DNS resolution returned no addresses".into());
+    }
+    if addrs
+        .iter()
+        .any(|a| flyx_common::netsec::is_forbidden_ssrf_ip(a.ip()))
+    {
+        return Err("target resolves to a private, loopback or reserved address".into());
+    }
+    Ok(addrs)
+}
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            // Bound resolution like helpers::resolve_fetch_host_port:
+            // getaddrinfo runs on the blocking pool and an unresponsive
+            // resolver must not pin request tasks indefinitely.
+            let addrs = tokio::time::timeout(
+                Duration::from_secs(4),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                "DNS resolution timed out".into()
+            })?
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            // Port 0 is replaced by reqwest with the scheme default
+            // (80/443), so one resolution serves both schemes.
+            let filtered = filter_public_addrs(addrs.collect())
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            Ok(Box::new(filtered.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Synchronous per-hop screen for redirects the shared client follows
+/// internally. DNS answers are re-checked by `PublicOnlyResolver` on
+/// every hop; this covers what DNS cannot see: scheme downgrade to
+/// non-HTTP, embedded credentials, non-default ports (every shared
+/// caller uses 80/443, so a redirect elsewhere is never legitimate),
+/// and IP literals (which skip the resolver).
+fn shared_redirect_target_allowed(url: &reqwest::Url) -> bool {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    // `Url::port()` is `None` for an absent or scheme-default port.
+    if url.port().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return !flyx_common::netsec::is_forbidden_ssrf_ip(ip);
+    }
+    let lower = bare.to_ascii_lowercase();
+    lower != "localhost" && !lower.ends_with(".localhost")
+}
+
+fn build_shared_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent("flyx-panel/4.0")
+        // An env-configured proxy would resolve (and could reach
+        // private targets) outside PublicOnlyResolver and would see
+        // bearer tokens; the shared client never uses one.
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnlyResolver))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if shared_redirect_target_allowed(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("redirect to a disallowed target")
+            }
+        }))
+        .build()
+        // Fail closed: falling back to a default client would silently
+        // drop the resolver/redirect screening above.
+        .expect("构造共享 HTTP 客户端失败")
+}
+
 impl AppState {
     pub fn new(cfg: PanelConfig, db: DbPool, jwt_secret: String) -> Self {
         let csp = build_csp_header(&cfg.frontend_dir, &cfg.builtin_status_theme_dir);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent("flyx-panel/4.0")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = build_shared_http_client();
+        // Hard-fail on master-key problems: silently downgrading to a
+        // JWT-derived or ephemeral key would orphan stored credentials.
+        let master_key = Arc::new(
+            MasterKey::load(&cfg.db_path)
+                .unwrap_or_else(|e| panic!("主密钥初始化失败: {e}")),
+        );
         let live_store = Arc::new(StatusLiveStore::default());
         let ws = Arc::new(WsHub::new(db.clone(), jwt_secret.clone(), live_store.clone()));
 
@@ -155,6 +271,7 @@ impl AppState {
             cfg,
             db,
             jwt_secret,
+            master_key,
             ws,
             http,
             live_store,
@@ -168,6 +285,7 @@ impl AppState {
             syncing_nodes: Arc::new(std::sync::Mutex::new(HashSet::new())),
             quota_checking_users: Arc::new(std::sync::Mutex::new(HashSet::new())),
             agent_sha_cache: Arc::new(RwLock::new(HashMap::new())),
+            cf_access_jwks: Arc::new(crate::cf_access::CfAccessJwksCache::default()),
             public_status_cache: Arc::new(RwLock::new(None)),
             csp,
         }
@@ -479,5 +597,61 @@ mod tests {
         assert!(csp.contains("script-src 'self'"));
         assert!(csp.contains("https://challenges.cloudflare.com"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_redirect_screen_blocks_ssrf_hops() {
+        let allowed = |u: &str| shared_redirect_target_allowed(&reqwest::Url::parse(u).unwrap());
+        assert!(allowed("https://api.github.com/repos/x/y"));
+        assert!(allowed("https://api.github.com:443/repos/x/y"));
+        assert!(allowed("http://ip-api.com/json/1.2.3.4"));
+        assert!(allowed("https://1.1.1.1/x"));
+        // Private / loopback / link-local / metadata literals skip DNS,
+        // so the redirect screen itself must refuse them.
+        for bad in [
+            "http://127.0.0.1/admin",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[fe80::1]/",
+            "http://[fd00:ec2::254]/",
+            "http://localhost/admin",
+            "http://foo.localhost/admin",
+            // Non-default ports and embedded credentials are never
+            // legitimate for the shared client's fixed public APIs.
+            "https://api.github.com:8443/repos",
+            "http://ip-api.com:8080/json",
+            "https://user:pass@api.github.com/repos",
+            "https://user@api.github.com/repos",
+            "ftp://api.github.com/repos",
+            "file:///etc/passwd",
+        ] {
+            assert!(!allowed(bad), "expected redirect to {bad} to be refused");
+        }
+    }
+
+    #[test]
+    fn public_addr_filter_rejects_any_forbidden_answer() {
+        let addr = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        assert!(filter_public_addrs(vec![addr("1.1.1.1:0")]).is_ok());
+        assert!(filter_public_addrs(vec![]).is_err());
+        for bad in [
+            "127.0.0.1:0",
+            "10.0.0.5:0",
+            "169.254.169.254:0",
+            "[::1]:0",
+            "[fe80::1]:0",
+        ] {
+            assert!(filter_public_addrs(vec![addr(bad)]).is_err(), "{bad}");
+            // A mixed public+private answer set fails as a whole so
+            // connection racing cannot select the private address.
+            assert!(
+                filter_public_addrs(vec![addr("1.1.1.1:0"), addr(bad)]).is_err(),
+                "mixed set with {bad}"
+            );
+        }
     }
 }

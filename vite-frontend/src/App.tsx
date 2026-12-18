@@ -46,7 +46,6 @@ const InboundPage = lazy(loadInbound);
 const RelayPage = lazy(loadRelay);
 const SubscriptionPage = lazy(loadSubscription);
 const ConfigPage = lazy(loadConfig);
-const PanelSharingPage = lazy(() => import("@/pages/panel-sharing"));
 const GithubCallbackPage = lazy(() => import("@/pages/github-callback"));
 const UserPage = lazy(() => import("@/pages/user"));
 const MySubscriptionPage = lazy(() => import("@/pages/my-subscription"));
@@ -106,7 +105,7 @@ const ProtectedRoute = ({
   const { pathname } = useLocation();
 
   if (!authenticated) {
-    return <Navigate replace to="/" />;
+    return <Navigate replace to="/login" />;
   }
   if (adminOnly && !isAdmin()) {
     return <Navigate replace to="/forward" />;
@@ -161,11 +160,17 @@ function App() {
     if (isLoggedIn()) preloadPages();
   }, [location.pathname]);
 
-  // 全局登录状态监听，当检测到未登录且不在首页时，跳转到首页
+  // 全局登录状态监听：未登录时跳 /login（GitHub 回调页除外，它自己
+  // 完成登录流程）。/login 是固定登录入口，可在 Cloudflare Zero
+  // Trust 里单独给 域名/login 建 Access 应用。
   useEffect(() => {
     const handleSessionUpdate = () => {
-      if (!isLoggedIn() && location.pathname !== "/") {
-        navigate("/", { replace: true });
+      if (
+        !isLoggedIn() &&
+        location.pathname !== "/login" &&
+        location.pathname !== "/github-callback"
+      ) {
+        navigate("/login", { replace: true });
       }
     };
 
@@ -244,7 +249,16 @@ function App() {
   // after the old one has animated out.
   return (
     <Routes location={location}>
-      <Route element={<LoginRoute />} path="/" />
+      <Route
+        element={
+          <Navigate
+            replace
+            to={isLoggedIn() ? defaultHomePath() : "/login"}
+          />
+        }
+        path="/"
+      />
+      <Route element={<LoginRoute />} path="/login" />
       <Route
         element={
           <Suspense fallback={<PageLoadingState message="正在加载..." />}>
@@ -359,15 +373,7 @@ function App() {
       />
       <Route
         element={
-          <ProtectedRoute adminOnly useSimpleLayout={true}>
-            <PanelSharingPage />
-          </ProtectedRoute>
-        }
-        path="/panel-sharing"
-      />
-      <Route
-        element={
-          <Navigate replace to={isLoggedIn() ? defaultHomePath() : "/"} />
+          <Navigate replace to={isLoggedIn() ? defaultHomePath() : "/login"} />
         }
         path="*"
       />

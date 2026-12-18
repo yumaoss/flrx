@@ -120,6 +120,13 @@ impl AesCrypto {
         Ok(Self { key })
     }
 
+    /// Direct key constructor for callers that already derived a
+    /// 32-byte key with a proper KDF (e.g. HKDF domain separation in
+    /// the panel master-key module).
+    pub fn from_key(key: [u8; 32]) -> Self {
+        Self { key }
+    }
+
     pub fn new_ws_v2(secret: &str) -> Result<Self> {
         if secret.is_empty() {
             bail!("secret is empty");
@@ -250,6 +257,9 @@ pub fn validate_token(token: &str, secret: &str) -> Option<JwtClaims> {
 
 pub fn parse_claims(token: &str, secret: &str) -> Result<JwtClaims> {
     let token = token.trim();
+    if token.len() > 4096 {
+        bail!("invalid token");
+    }
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         bail!("invalid token");
@@ -259,10 +269,25 @@ pub fn parse_claims(token: &str, secret: &str) -> Result<JwtClaims> {
     if !constant_time_eq(expected.as_bytes(), parts[2].as_bytes()) {
         bail!("invalid signature");
     }
+    // Header is checked even though verification is always HMAC-SHA256
+    // (no alg confusion is possible): a token claiming another alg or
+    // type was not issued by this panel.
+    let header_bytes = general_purpose::URL_SAFE_NO_PAD.decode(parts[0])?;
+    let header: TokenHeader = serde_json::from_slice(&header_bytes)?;
+    if header.alg != JWT_ALGORITHM || header.typ != "JWT" {
+        bail!("invalid token header");
+    }
     let payload_bytes = general_purpose::URL_SAFE_NO_PAD.decode(parts[1])?;
     let claims: JwtClaims = serde_json::from_slice(&payload_bytes)?;
-    if claims.exp <= Utc::now().timestamp() {
+    let now = Utc::now().timestamp();
+    if claims.exp <= now {
         bail!("token expired");
+    }
+    // Issued-in-the-future (beyond clock skew) or a lifetime longer
+    // than this panel ever issues: reject, so a leaked signing oracle
+    // for short tokens cannot mint a permanent one.
+    if claims.iat > now + 300 || claims.exp - claims.iat > JWT_EXPIRE_DAYS * 86_400 + 300 {
+        bail!("invalid token lifetime");
     }
     Ok(claims)
 }
@@ -719,6 +744,45 @@ mod tests {
         assert_eq!(claims.user, "admin_user");
         assert_eq!(claims.role_id, 0);
         assert!(validate_token(&token, "wrong-secret").is_none());
+    }
+
+    #[test]
+    fn jwt_header_and_lifetime_are_enforced() {
+        // Correctly signed but claiming alg=none: rejected.
+        let header = general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload = general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&JwtClaims {
+                sub: "1".into(),
+                iat: Utc::now().timestamp(),
+                iat_ms: Utc::now().timestamp_millis(),
+                exp: Utc::now().timestamp() + 3600,
+                user: "a".into(),
+                name: "a".into(),
+                role_id: 0,
+                token_version: 0,
+            })
+            .unwrap(),
+        );
+        let input = format!("{header}.{payload}");
+        let forged = format!("{input}.{}", sign_hmac(&input, "secret").unwrap());
+        assert!(validate_token(&forged, "secret").is_none());
+        // Over-long lifetime signed with the real secret: rejected.
+        let issued = Utc::now().timestamp_millis();
+        let token = generate_token_at(1, "a", 0, "secret", issued, 0).unwrap();
+        assert!(validate_token(&token, "secret").is_some());
+        let mut parts: Vec<&str> = token.split('.').collect();
+        let claims: JwtClaims =
+            serde_json::from_slice(&general_purpose::URL_SAFE_NO_PAD.decode(parts[1]).unwrap())
+                .unwrap();
+        let long = JwtClaims { exp: claims.iat + 365 * 86_400, ..claims };
+        let payload = general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&long).unwrap());
+        let input = format!("{}.{payload}", parts[0]);
+        parts[1] = &payload;
+        let forged = format!("{input}.{}", sign_hmac(&input, "secret").unwrap());
+        assert!(validate_token(&forged, "secret").is_none());
+        assert!(validate_token(&"x".repeat(5000), "secret").is_none());
     }
 
     #[test]

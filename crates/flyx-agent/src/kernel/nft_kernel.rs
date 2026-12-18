@@ -2,7 +2,8 @@ use crate::config::write_file_atomic;
 use crate::nft_forward::{NftCommandExecutor, SystemNftExecutor};
 use anyhow::{bail, Result};
 use flyx_common::crypto::sha256_hex;
-use flyx_common::protocol::{KernelCounter, KernelPort, UserCounter};
+use flyx_common::netsec::{ALWAYS_FORBIDDEN_CIDRS, PRIVATE_CIDRS};
+use flyx_common::protocol::{KernelCounter, KernelPort};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,10 +11,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tracing::warn;
 
 const KERNEL_NFT_TABLE: &str = "flyx_kernel";
-const USER_MARK_BASE: u32 = 0x4656_0000;
-pub const USER_MARK_MAX: i64 = 0xffff;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CounterRule {
@@ -40,6 +40,27 @@ struct RateLimit {
     down: i32,
 }
 
+/// Kernel egress SSRF guard: packets originated by a dedicated
+/// per-kernel uid may not reach always-forbidden destinations
+/// (metadata/loopback/link-local/CGNAT/reserved), nor RFC1918/ULA
+/// unless the agent-local allow_private_targets policy is on. This
+/// is the dial-time backstop for every kernel (incl. snell/mieru
+/// with no routing layer) and for DNS rebinding: whatever address
+/// the kernel resolved, the packet is dropped here. Loopback to
+/// local inbound ports (same-node chain) and DNS (53) is excepted.
+#[derive(Debug, Clone, Default)]
+pub struct EgressGuard {
+    pub uids: Vec<u32>,
+    pub allow_private: bool,
+    /// Loopback stats API ports (xray/sing-box metering). Input from
+    /// non-loopback sources to these ports is dropped as defense in
+    /// depth (kernels bind 127.0.0.1 only), and kernel replies from
+    /// these ports to loopback are excepted from the egress drop —
+    /// without the sport exception the guard would eat the agent's
+    /// own stats replies (dport is the agent's ephemeral port).
+    pub stats_ports: Vec<u16>,
+}
+
 #[derive(Debug, Clone)]
 struct HopRule {
     from: u16,
@@ -47,10 +68,115 @@ struct HopRule {
     port: u16,
 }
 
+/// Cumulative counter bookkeeping per (inbound, proto, dir), same
+/// settle-offset scheme as nft_forward: `offset` holds bytes from
+/// table incarnations flushed away by sync/remove, reported samples
+/// are offset + current raw, so they stay monotonic and the tail
+/// since the last panel collect is billed instead of lost on every
+/// kernel nft re-apply.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct KernelCounterState {
+    #[serde(default)]
+    offset: i64,
+    #[serde(default)]
+    last_raw: i64,
+}
+
+fn kernel_counter_key(inbound_id: i64, proto: &str, dir: &str) -> String {
+    format!("{inbound_id}|{proto}|{dir}")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct NftKernelState {
+    #[serde(default)]
     signature: String,
+    #[serde(default)]
     epoch: String,
+    #[serde(default)]
+    counters: BTreeMap<String, KernelCounterState>,
+}
+
+/// Fold captured pre-flush counters into offsets. Counters missing
+/// from the capture (table already gone, capture failed, reboot)
+/// settle their last reported raw value, so only the tail since the
+/// last collect is lost, never already-reported history.
+fn settle_kernel_counters(
+    counters: &mut BTreeMap<String, KernelCounterState>,
+    captured: &[KernelCounter],
+) {
+    let mut captured_keys = BTreeSet::new();
+    for c in captured {
+        let key = kernel_counter_key(c.inbound_id, &c.proto, &c.dir);
+        captured_keys.insert(key.clone());
+        let entry = counters.entry(key).or_default();
+        entry.offset = entry.offset.saturating_add(c.bytes.max(0));
+        entry.last_raw = 0;
+    }
+    for (key, entry) in counters.iter_mut() {
+        if !captured_keys.contains(key) && entry.last_raw > 0 {
+            entry.offset = entry.offset.saturating_add(entry.last_raw);
+            entry.last_raw = 0;
+        }
+    }
+}
+
+/// Merge raw table counters with settled offsets into monotonic
+/// samples, including settled-only samples for inbounds whose
+/// counters no longer exist (removed/cleared) so their final tail
+/// is reported. Returns (samples, state changed -> persist).
+fn merge_kernel_counters(
+    counters: &mut BTreeMap<String, KernelCounterState>,
+    raw: &[KernelCounter],
+) -> (Vec<KernelCounter>, bool) {
+    let mut changed = false;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for c in raw {
+        if c.inbound_id <= 0 || c.bytes < 0 {
+            warn!(inbound_id = c.inbound_id, bytes = c.bytes, "dropping malformed kernel counter");
+            continue;
+        }
+        let key = kernel_counter_key(c.inbound_id, &c.proto, &c.dir);
+        seen.insert(key.clone());
+        let entry = counters.entry(key).or_default();
+        if c.bytes < entry.last_raw {
+            // Reset outside our sync path (external flush, reboot):
+            // settle last seen raw so samples never go backwards.
+            entry.offset = entry.offset.saturating_add(entry.last_raw);
+            changed = true;
+        }
+        if entry.last_raw != c.bytes {
+            changed = true;
+        }
+        entry.last_raw = c.bytes;
+        out.push(KernelCounter {
+            inbound_id: c.inbound_id,
+            proto: c.proto.clone(),
+            dir: c.dir.clone(),
+            bytes: entry.offset.saturating_add(c.bytes),
+        });
+    }
+    for (key, entry) in counters.iter() {
+        let total = entry.offset.saturating_add(entry.last_raw);
+        if seen.contains(key) || total <= 0 {
+            continue;
+        }
+        let mut parts = key.split('|');
+        let (Some(id), Some(proto), Some(dir)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(inbound_id) = id.parse::<i64>() else {
+            continue;
+        };
+        out.push(KernelCounter {
+            inbound_id,
+            proto: proto.to_string(),
+            dir: dir.to_string(),
+            bytes: total,
+        });
+    }
+    (out, changed)
 }
 
 pub struct KernelNftManager {
@@ -79,10 +205,46 @@ impl KernelNftManager {
         }
     }
 
-    pub async fn sync(&self, ports: &[KernelPort], users: &[i64]) -> Result<()> {
+    pub async fn sync(&self, ports: &[KernelPort]) -> Result<()> {
+        self.sync_with_egress(ports, &EgressGuard::default()).await
+    }
+
+    fn persist_locked(&self, guard: &NftKernelState) -> Result<()> {
+        let json = serde_json::to_string(guard)
+            .map_err(|e| anyhow::anyhow!("序列化内核 nft 状态失败: {e}"))?;
+        write_file_atomic(&self.state_path, json.as_bytes())
+            .map_err(|e| anyhow::anyhow!("持久化内核 nft 状态失败: {e}"))
+    }
+
+    /// Raw counters currently in the table. Missing table = empty;
+    /// other failures are errors the caller surfaces (the tail since
+    /// the last collect may then be lost, but never silently).
+    async fn capture_raw_counters(&self) -> Result<Vec<KernelCounter>> {
+        match self
+            .executor
+            .run(None, &["list", "counters", "table", "inet", KERNEL_NFT_TABLE])
+            .await
+        {
+            Ok(raw) => Ok(parse_kernel_counter_listing(&raw)),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("No such file") || msg.contains("does not exist") {
+                    Ok(Vec::new())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    pub async fn sync_with_egress(
+        &self,
+        ports: &[KernelPort],
+        egress: &EgressGuard,
+    ) -> Result<()> {
         // Fail-closed: validate/render before touching nftables so an invalid
         // allow-list / network / hop can never silently degrade to "no guard".
-        let script = match render_kernel_nft_script(ports, users) {
+        let script = match render_kernel_nft_script_with_egress(ports, egress) {
             Ok(script) => script,
             Err(err) => {
                 *self.last_error.lock().await = err.to_string();
@@ -102,12 +264,26 @@ impl KernelNftManager {
             .run(None, &["list", "table", "inet", KERNEL_NFT_TABLE])
             .await
             .is_ok();
-        let has_rules = !ports.is_empty() || !users.is_empty();
+        let has_rules = !ports.is_empty() || !egress.uids.is_empty() || !egress.stats_ports.is_empty();
 
         if guard.signature == sig && (!has_rules || table_exists) {
             *self.last_error.lock().await = String::new();
             return Ok(());
         }
+
+        // The script deletes and recreates the table, zeroing every
+        // counter: capture first, settle into offsets after a
+        // successful apply, so traffic since the last panel collect
+        // is billed instead of vanishing on each re-apply. Capture
+        // failure does not block protection, but is explicit.
+        let mut warning = String::new();
+        let captured = self.capture_raw_counters().await.unwrap_or_else(|err| {
+            warn!(%err, "failed to capture kernel counters before sync; unreported tail may be lost");
+            warning = format!(
+                "内核 nft 同步前抓取计数失败，自上次上报以来的尾部流量可能少计: {err}"
+            );
+            Vec::new()
+        });
 
         if let Err(err) = self.executor.run(Some(&script), &["-f", "-"]).await {
             let msg = err.to_string();
@@ -115,54 +291,80 @@ impl KernelNftManager {
             return Err(err);
         }
 
-        *self.last_error.lock().await = String::new();
+        settle_kernel_counters(&mut guard.counters, &captured);
         guard.signature = sig;
         guard.epoch = random_epoch();
-        if let Ok(json) = serde_json::to_string(&*guard) {
-            let _ = write_file_atomic(&self.state_path, json.as_bytes());
+        if let Err(err) = self.persist_locked(&guard) {
+            warn!(%err, "failed to persist kernel nft counter offsets");
+            if warning.is_empty() {
+                warning = err.to_string();
+            }
         }
+        *self.last_error.lock().await = warning;
         Ok(())
     }
 
     pub async fn remove(&self) -> Result<()> {
         let mut guard = self.mu.lock().await;
+        // Settle the tail before deleting, and keep offsets/epoch:
+        // the next read_counters reports final totals instead of the
+        // clear silently discarding unreported traffic.
+        let mut warning = String::new();
+        let captured = self.capture_raw_counters().await.unwrap_or_else(|err| {
+            warn!(%err, "failed to capture kernel counters before remove; unreported tail may be lost");
+            warning = format!(
+                "内核 nft 清理前抓取计数失败，自上次上报以来的尾部流量可能少计: {err}"
+            );
+            Vec::new()
+        });
         if self
             .executor
             .run(None, &["list", "table", "inet", KERNEL_NFT_TABLE])
             .await
             .is_ok()
         {
-            let _ = self
+            if let Err(err) = self
                 .executor
                 .run(None, &["delete", "table", "inet", KERNEL_NFT_TABLE])
-                .await;
+                .await
+            {
+                *self.last_error.lock().await = err.to_string();
+                return Err(err);
+            }
         }
-        *guard = NftKernelState::default();
-        let _ = std::fs::remove_file(&self.state_path);
+        settle_kernel_counters(&mut guard.counters, &captured);
+        guard.signature.clear();
+        if let Err(err) = self.persist_locked(&guard) {
+            warn!(%err, "failed to persist kernel nft counter offsets");
+            if warning.is_empty() {
+                warning = err.to_string();
+            }
+        }
+        *self.last_error.lock().await = warning;
         Ok(())
     }
 
-    pub async fn read_counters(&self) -> (Vec<KernelCounter>, Vec<UserCounter>, String, bool, String) {
-        let epoch = self.mu.lock().await.epoch.clone();
+    pub async fn read_counters(&self) -> (Vec<KernelCounter>, String, bool, String) {
+        // Hold mu across capture+merge so a concurrent sync settle
+        // cannot interleave and double-count or lose a tail.
+        let mut guard = self.mu.lock().await;
+        let epoch = guard.epoch.clone();
         let last_err = self.last_error.lock().await.clone();
-        match self
-            .executor
-            .run(None, &["list", "counters", "table", "inet", KERNEL_NFT_TABLE])
-            .await
-        {
+        match self.capture_raw_counters().await {
             Ok(raw) => {
-                let (counters, users) = parse_kernel_counter_listing(&raw);
-                (counters, users, epoch, true, String::new())
+                let (counters, changed) = merge_kernel_counters(&mut guard.counters, &raw);
+                if changed {
+                    if let Err(err) = self.persist_locked(&guard) {
+                        warn!(%err, "failed to persist kernel nft counter state");
+                    }
+                }
+                (counters, epoch, true, last_err)
             }
             Err(err) => {
-                let msg = err.to_string();
-                if msg.starts_with("nft:")
-                    && (msg.contains("No such file") || msg.contains("does not exist"))
-                {
-                    (Vec::new(), Vec::new(), epoch, true, last_err)
-                } else {
-                    (Vec::new(), Vec::new(), epoch, false, msg)
-                }
+                // Still report settled totals: the panel can bill the
+                // known tail even while the table is unreadable.
+                let (counters, _) = merge_kernel_counters(&mut guard.counters, &[]);
+                (counters, epoch, false, err.to_string())
             }
         }
     }
@@ -358,8 +560,24 @@ pub fn validate_kernel_ports(ports: &[KernelPort]) -> Result<()> {
 /// whole ephemeral space.
 const MAX_HOP_SPAN: u32 = 16_384;
 
-pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<String> {
+pub fn render_kernel_nft_script(ports: &[KernelPort]) -> Result<String> {
+    render_kernel_nft_script_with_egress(ports, &EgressGuard::default())
+}
+
+pub fn render_kernel_nft_script_with_egress(
+    ports: &[KernelPort],
+    egress: &EgressGuard,
+) -> Result<String> {
     validate_kernel_ports(ports)?;
+    // Egress guard identity must be explicit: uid 0 would guard root
+    // processes (incl. the agent itself), and stats port 0 is not a
+    // port — neither may be silently filtered into a weaker guard.
+    if egress.uids.contains(&0) {
+        bail!("内核出口守卫 uid 不能为 0（root），拒绝生成守卫规则");
+    }
+    if egress.stats_ports.contains(&0) {
+        bail!("内核 stats 端口不能为 0，拒绝生成守卫规则");
+    }
 
     let mut rules_set = BTreeSet::new();
     let mut guards: BTreeMap<(i64, u16), AllowGuard> = BTreeMap::new();
@@ -369,7 +587,13 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
     for p in ports {
         // Entries without protection and without a valid identity carry no
         // rules at all; protected entries were already rejected above.
+        // The skip is explicit in the log, never silent.
         if p.inbound_id <= 0 || p.port == 0 {
+            warn!(
+                inbound_id = p.inbound_id,
+                port = p.port,
+                "skipping kernel port entry with invalid identity (no counters/protection rendered)"
+            );
             continue;
         }
         for proto in parse_network(p)? {
@@ -409,13 +633,9 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
     }
     hops.sort_by_key(|h| h.from);
 
-    let mut sorted_users: Vec<i64> = users
-        .iter()
-        .copied()
-        .filter(|&id| id > 0 && id <= USER_MARK_MAX)
-        .collect();
-    sorted_users.sort_unstable();
-    sorted_users.dedup();
+    let mut stats_ports: Vec<u16> = egress.stats_ports.clone();
+    stats_ports.sort_unstable();
+    stats_ports.dedup();
 
     let rules: Vec<CounterRule> = rules_set.into_iter().collect();
     let mut counter_decls: BTreeSet<(i64, String)> = BTreeSet::new();
@@ -426,7 +646,7 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
     let mut b = String::new();
     b.push_str(&format!("table inet {KERNEL_NFT_TABLE} {{}}\n"));
     b.push_str(&format!("delete table inet {KERNEL_NFT_TABLE}\n"));
-    if rules.is_empty() && sorted_users.is_empty() {
+    if rules.is_empty() && stats_ports.is_empty() && egress.uids.is_empty() {
         return Ok(b);
     }
 
@@ -434,10 +654,6 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
     for (inbound_id, proto) in &counter_decls {
         b.push_str(&format!("\tcounter in_{inbound_id}_{proto} {{}}\n"));
         b.push_str(&format!("\tcounter out_{inbound_id}_{proto} {{}}\n"));
-    }
-    for id in &sorted_users {
-        b.push_str(&format!("\tcounter uup_{id} {{}}\n"));
-        b.push_str(&format!("\tcounter udown_{id} {{}}\n"));
     }
     for ((id, port), lim) in &limits {
         if lim.up > 0 {
@@ -457,8 +673,40 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
         write_set(&mut b, &format!("allow4_{id}_{port}"), "ipv4_addr", &g.v4);
         write_set(&mut b, &format!("allow6_{id}_{port}"), "ipv6_addr", &g.v6);
     }
+    if !egress.uids.is_empty() {
+        let split = |cidrs: &[&str]| -> (Vec<String>, Vec<String>) {
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
+            for c in cidrs {
+                if c.contains(':') {
+                    v6.push(c.to_string());
+                } else {
+                    v4.push(c.to_string());
+                }
+            }
+            (v4, v6)
+        };
+        let (always4, always6) = split(ALWAYS_FORBIDDEN_CIDRS);
+        write_set(&mut b, "egress_always4", "ipv4_addr", &always4);
+        write_set(&mut b, "egress_always6", "ipv6_addr", &always6);
+        if !egress.allow_private {
+            let (priv4, priv6) = split(PRIVATE_CIDRS);
+            write_set(&mut b, "egress_private4", "ipv4_addr", &priv4);
+            write_set(&mut b, "egress_private6", "ipv6_addr", &priv6);
+        }
+    }
 
     b.push_str("\tchain input {\n\t\ttype filter hook input priority -150; policy accept;\n");
+    // Stats API ports are loopback-only by bind; drop anything else
+    // reaching them in case a kernel config ever binds wider.
+    for port in &stats_ports {
+        b.push_str(&format!(
+            "\t\tmeta nfproto ipv4 tcp dport {port} ip saddr != 127.0.0.0/8 drop\n"
+        ));
+        b.push_str(&format!(
+            "\t\tmeta nfproto ipv6 tcp dport {port} ip6 saddr != ::1 drop\n"
+        ));
+    }
     for r in &rules {
         if guards.contains_key(&(r.inbound_id, r.port)) {
             b.push_str(&format!(
@@ -491,15 +739,61 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
             r.name("in")
         ));
     }
-    for id in &sorted_users {
-        let mark = USER_MARK_BASE | (*id as u32);
-        b.push_str(&format!(
-            "\t\tct mark 0x{mark:08x} counter name udown_{id}\n"
-        ));
-    }
     b.push_str("\t}\n");
 
     b.push_str("\tchain output {\n\t\ttype filter hook output priority -150; policy accept;\n");
+    if !egress.uids.is_empty() {
+        // Loopback exceptions first: same-node chain dials local
+        // inbound ports, and kernels may use a stub resolver on
+        // loopback:53. Everything else forbidden/private is dropped
+        // at dial time regardless of kernel routing config.
+        let mut local_ports: Vec<u16> = rules.iter().map(|r| r.port).collect();
+        local_ports.extend(stats_ports.iter().copied());
+        local_ports.push(53);
+        local_ports.sort_unstable();
+        local_ports.dedup();
+        let port_set = local_ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut uids = egress.uids.clone();
+        uids.sort_unstable();
+        uids.dedup();
+        for uid in &uids {
+            for proto in ["tcp", "udp"] {
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} dport {{ {port_set} }} accept\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} dport {{ {port_set} }} accept\n"
+                ));
+                // Replies from a listening local port (inbound/stats)
+                // to a loopback client: dport is the client's
+                // ephemeral port, so match on sport instead.
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} sport {{ {port_set} }} accept\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} sport {{ {port_set} }} accept\n"
+                ));
+            }
+            b.push_str(&format!(
+                "\t\tmeta skuid {uid} ip daddr @egress_always4 drop\n"
+            ));
+            b.push_str(&format!(
+                "\t\tmeta skuid {uid} ip6 daddr @egress_always6 drop\n"
+            ));
+            if !egress.allow_private {
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr @egress_private4 drop\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr @egress_private6 drop\n"
+                ));
+            }
+        }
+    }
     for r in &rules {
         if limits
             .get(&(r.inbound_id, r.port))
@@ -518,12 +812,6 @@ pub fn render_kernel_nft_script(ports: &[KernelPort], users: &[i64]) -> Result<S
             r.proto,
             r.port,
             r.name("out")
-        ));
-    }
-    for id in &sorted_users {
-        let mark = USER_MARK_BASE | (*id as u32);
-        b.push_str(&format!(
-            "\t\tmeta mark 0x{mark:08x} ct mark set meta mark counter name uup_{id}\n"
         ));
     }
     b.push_str("\t}\n");
@@ -593,9 +881,8 @@ fn normalize_cidr(raw: &str) -> Option<(IpAddr, u8)> {
     }
 }
 
-pub fn parse_kernel_counter_listing(raw: &str) -> (Vec<KernelCounter>, Vec<UserCounter>) {
+pub fn parse_kernel_counter_listing(raw: &str) -> Vec<KernelCounter> {
     let mut counters = Vec::new();
-    let mut users = Vec::new();
     let mut cur_counter = String::new();
 
     for line in raw.lines() {
@@ -610,26 +897,36 @@ pub fn parse_kernel_counter_listing(raw: &str) -> (Vec<KernelCounter>, Vec<UserC
             for i in 0..fields.len().saturating_sub(1) {
                 if fields[i] == "bytes" {
                     let val_str = fields[i + 1].trim_end_matches('}');
-                    if let Ok(bytes) = val_str.parse::<i64>() {
-                        let parts: Vec<&str> = cur_counter.split('_').collect();
-                        if parts.len() == 2 && (parts[0] == "uup" || parts[0] == "udown") {
-                            if let Ok(id) = parts[1].parse::<i64>() {
-                                users.push(UserCounter {
-                                    id,
-                                    dir: parts[0][1..].to_string(),
-                                    bytes,
-                                });
-                            }
-                        } else if parts.len() == 3 && (parts[0] == "in" || parts[0] == "out") {
-                            if let Ok(inbound_id) = parts[1].parse::<i64>() {
-                                counters.push(KernelCounter {
-                                    inbound_id,
-                                    proto: parts[2].to_string(),
-                                    dir: parts[0].to_string(),
-                                    bytes,
-                                });
+                    match val_str.parse::<i64>() {
+                        Ok(bytes) => {
+                            let parts: Vec<&str> = cur_counter.split('_').collect();
+                            let parsed = if parts.len() == 3
+                                && (parts[0] == "in" || parts[0] == "out")
+                            {
+                                parts[1].parse::<i64>().ok().map(|inbound_id| {
+                                    KernelCounter {
+                                        inbound_id,
+                                        proto: parts[2].to_string(),
+                                        dir: parts[0].to_string(),
+                                        bytes,
+                                    }
+                                })
+                            } else {
+                                None
+                            };
+                            match parsed {
+                                Some(c) => counters.push(c),
+                                None => warn!(
+                                    counter = %cur_counter,
+                                    "dropping kernel counter with malformed name"
+                                ),
                             }
                         }
+                        Err(_) => warn!(
+                            counter = %cur_counter,
+                            value = %val_str,
+                            "dropping kernel counter with unparsable bytes value"
+                        ),
                     }
                     cur_counter.clear();
                     break;
@@ -640,7 +937,7 @@ pub fn parse_kernel_counter_listing(raw: &str) -> (Vec<KernelCounter>, Vec<UserC
             cur_counter.clear();
         }
     }
-    (counters, users)
+    counters
 }
 
 fn random_epoch() -> String {
@@ -665,22 +962,21 @@ mod tests {
             limit_up_mbps: 100,
             limit_down_mbps: 200,
         }];
-        let script = render_kernel_nft_script(&ports, &[5]).unwrap();
+        let script = render_kernel_nft_script(&ports).unwrap();
         assert!(script.contains("counter in_7_tcp {}"));
         assert!(script.contains("counter out_7_udp {}"));
-        assert!(script.contains("counter uup_5 {}"));
+        // Per-user metering moved to the kernel stats API; the old
+        // SO_MARK counters must be gone.
+        assert!(!script.contains("uup_"));
+        assert!(!script.contains("ct mark"));
         assert!(script.contains("limit rl_up_7"));
         assert!(script.contains("udp dport 20000-30000 redirect to :8443"));
 
-        let listing = "table inet flyx_kernel {\n\tcounter in_7_tcp {\n\t\tpackets 3 bytes 1200\n\t}\n\tcounter uup_5 {\n\t\tpackets 1 bytes 500\n\t}\n}\n";
-        let (c, u) = parse_kernel_counter_listing(listing);
+        let listing = "table inet flyx_kernel {\n\tcounter in_7_tcp {\n\t\tpackets 3 bytes 1200\n\t}\n}\n";
+        let c = parse_kernel_counter_listing(listing);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].inbound_id, 7);
         assert_eq!(c[0].bytes, 1200);
-        assert_eq!(u.len(), 1);
-        assert_eq!(u[0].id, 5);
-        assert_eq!(u[0].dir, "up");
-        assert_eq!(u[0].bytes, 500);
     }
 
     fn base_port() -> KernelPort {
@@ -706,14 +1002,14 @@ mod tests {
         third.inbound_id = 10;
         third.port = 9443;
         let ports = vec![first, second, third];
-        let script = render_kernel_nft_script(&ports, &[]).unwrap();
+        let script = render_kernel_nft_script(&ports).unwrap();
         assert_eq!(script.matches("counter in_9_tcp {}").count(), 1);
         assert!(script.contains("192.168.1.0/24"));
         assert!(!script.contains("allow4_10"));
         assert!(!script.contains("ip saddr != @allow4_10 drop"));
 
         let single_line = "table inet flyx_kernel {\n\tcounter in_9_tcp { packets 2 bytes 4096 }\n}\n";
-        let (c, _) = parse_kernel_counter_listing(single_line);
+        let c = parse_kernel_counter_listing(single_line);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].inbound_id, 9);
         assert_eq!(c[0].bytes, 4096);
@@ -724,17 +1020,17 @@ mod tests {
         // Empty allow-list must not degrade to "no guard".
         let mut p = base_port();
         p.allow = Some(vec![]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         // All entries unparsable.
         let mut p = base_port();
         p.allow = Some(vec!["not-an-ip".into(), "999.1.1.1/32".into()]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         // One bad entry among valid ones rejects the whole sync.
         let mut p = base_port();
         p.allow = Some(vec!["1.2.3.4/32".into(), "bogus".into()]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         // Empty allow on a sibling entry rejects even if another entry of the
         // same inbound has a valid allow-list.
@@ -743,7 +1039,7 @@ mod tests {
         let mut bad = base_port();
         bad.port = 8444;
         bad.allow = Some(vec![]);
-        assert!(render_kernel_nft_script(&[good, bad], &[]).is_err());
+        assert!(render_kernel_nft_script(&[good, bad]).is_err());
     }
 
     #[test]
@@ -752,14 +1048,14 @@ mod tests {
             let mut p = base_port();
             p.allow = Some(vec![cidr.into()]);
             assert!(
-                render_kernel_nft_script(&[p], &[]).is_err(),
+                render_kernel_nft_script(&[p]).is_err(),
                 "expected {cidr} to be rejected"
             );
         }
         // Narrow prefixes still render.
         let mut p = base_port();
         p.allow = Some(vec!["0.0.0.0/1".into(), "::1/128".into()]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_ok());
+        assert!(render_kernel_nft_script(&[p]).is_ok());
     }
 
     #[test]
@@ -768,13 +1064,13 @@ mod tests {
             let mut p = base_port();
             p.network = network.into();
             assert!(
-                render_kernel_nft_script(&[p], &[]).is_err(),
+                render_kernel_nft_script(&[p]).is_err(),
                 "expected network {network:?} to be rejected"
             );
         }
         let mut p = base_port();
         p.network = "TCP, udp".into();
-        let script = render_kernel_nft_script(&[p], &[]).unwrap();
+        let script = render_kernel_nft_script(&[p]).unwrap();
         assert!(script.contains("counter in_9_tcp {}"));
         assert!(script.contains("counter in_9_udp {}"));
     }
@@ -784,23 +1080,23 @@ mod tests {
         let mut p = base_port();
         p.inbound_id = 0;
         p.allow = Some(vec!["1.2.3.4/32".into()]);
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         let mut p = base_port();
         p.port = 0;
         p.limit_up_mbps = 100;
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         let mut p = base_port();
         p.inbound_id = -1;
         p.hop_from = 20000;
         p.hop_to = 30000;
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
 
         // Unprotected entry with invalid identity is still just skipped.
         let mut p = base_port();
         p.inbound_id = 0;
-        let script = render_kernel_nft_script(&[p], &[]).unwrap();
+        let script = render_kernel_nft_script(&[p]).unwrap();
         assert!(!script.contains("counter in_0_tcp"));
     }
 
@@ -827,7 +1123,7 @@ mod tests {
         dup.inbound_id = 1;
         dup.port = 8443;
         dup.allow = Some(vec!["203.0.113.0/24".into()]);
-        let script = render_kernel_nft_script(&[p, dup], &[]).unwrap();
+        let script = render_kernel_nft_script(&[p, dup]).unwrap();
         assert!(script.contains("allow4_1_8443"));
         assert!(!script.contains("allow4_1_443"));
     }
@@ -839,13 +1135,13 @@ mod tests {
             p.hop_from = from;
             p.hop_to = to;
             assert!(
-                render_kernel_nft_script(&[p], &[]).is_err(),
+                render_kernel_nft_script(&[p]).is_err(),
                 "expected hop {from}-{to} to be rejected"
             );
         }
         let mut p = base_port();
         p.limit_down_mbps = -1;
-        assert!(render_kernel_nft_script(&[p], &[]).is_err());
+        assert!(render_kernel_nft_script(&[p]).is_err());
     }
 
     #[test]
@@ -879,6 +1175,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn egress_guard_script() {
+        let guard = EgressGuard { uids: vec![61100], allow_private: false, stats_ports: vec![29100] };
+        let script = render_kernel_nft_script_with_egress(&[], &guard).unwrap();
+        assert!(script.contains("169.254.0.0/16"));
+        assert!(script.contains("100.64.0.0/10"));
+        assert!(script.contains("meta skuid 61100 ip daddr @egress_always4 drop"));
+        assert!(script.contains("meta skuid 61100 ip6 daddr @egress_always6 drop"));
+        assert!(script.contains("@egress_private4"));
+        assert!(script.find("127.0.0.0/8").unwrap() < script.find("@egress_always4 drop").unwrap());
+        // Stats port: non-loopback input dropped, kernel replies
+        // from the stats port excepted from the egress drop.
+        assert!(script.contains("tcp dport 29100 ip saddr != 127.0.0.0/8 drop"));
+        assert!(script.contains("tcp sport { 53, 29100 } accept"));
+        let open = EgressGuard { uids: vec![61100], allow_private: true, stats_ports: vec![] };
+        let script = render_kernel_nft_script_with_egress(&[], &open).unwrap();
+        assert!(!script.contains("egress_private"));
+        assert!(script.contains("@egress_always4 drop"));
+        let script = render_kernel_nft_script(&[]).unwrap();
+        assert!(!script.contains("egress_"));
+    }
+
     #[tokio::test]
     async fn sync_rejects_invalid_allow_without_calling_nft() {
         let dir = std::env::temp_dir().join(format!(
@@ -893,15 +1211,146 @@ mod tests {
 
         let mut p = base_port();
         p.allow = Some(vec![]);
-        let err = mgr.sync(&[p], &[]).await.unwrap_err();
+        let err = mgr.sync(&[p]).await.unwrap_err();
         assert!(err.to_string().contains("白名单"), "unexpected error: {err}");
 
         // Valid input reaches the executor and surfaces its failure.
         let mut p = base_port();
         p.allow = Some(vec!["1.2.3.4/32".into()]);
-        let err = mgr.sync(&[p], &[]).await.unwrap_err();
+        let err = mgr.sync(&[p]).await.unwrap_err();
         assert!(err.to_string().contains("nftables 不可用"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn egress_guard_identity_validated() {
+        let bad_uid = EgressGuard { uids: vec![0], allow_private: false, stats_ports: vec![] };
+        assert!(render_kernel_nft_script_with_egress(&[], &bad_uid).is_err());
+        let bad_port = EgressGuard { uids: vec![61100], allow_private: false, stats_ports: vec![0] };
+        assert!(render_kernel_nft_script_with_egress(&[], &bad_port).is_err());
+    }
+
+    #[test]
+    fn merge_and_settle_kernel_counters_monotonic() {
+        let raw = |bytes: i64| {
+            vec![KernelCounter {
+                inbound_id: 7,
+                proto: "tcp".into(),
+                dir: "in".into(),
+                bytes,
+            }]
+        };
+        let mut counters = BTreeMap::new();
+        let (samples, changed) = merge_kernel_counters(&mut counters, &raw(1000));
+        assert_eq!(samples[0].bytes, 1000);
+        assert!(changed);
+        // Re-apply flush: settle captured 1200, raw restarts at 50.
+        settle_kernel_counters(&mut counters, &raw(1200));
+        let (samples, _) = merge_kernel_counters(&mut counters, &raw(50));
+        assert_eq!(samples[0].bytes, 1250);
+        // Counter vanishes (remove): settled-only total still emitted.
+        settle_kernel_counters(&mut counters, &raw(80));
+        let (samples, _) = merge_kernel_counters(&mut counters, &[]);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].bytes, 1280);
+        // Capture missing entirely: last_raw settles, history kept.
+        let mut counters = BTreeMap::new();
+        let _ = merge_kernel_counters(&mut counters, &raw(500));
+        settle_kernel_counters(&mut counters, &[]);
+        let (samples, _) = merge_kernel_counters(&mut counters, &[]);
+        assert_eq!(samples[0].bytes, 500);
+    }
+
+    struct CounterExecutor {
+        bytes: std::sync::Mutex<i64>,
+        table: std::sync::Mutex<bool>,
+    }
+    impl NftCommandExecutor for CounterExecutor {
+        fn run<'a>(
+            &'a self,
+            _stdin: Option<&'a str>,
+            args: &'a [&'a str],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>,
+        > {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            Box::pin(async move {
+                match args.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
+                    ["list", "tables"] => Ok(String::new()),
+                    ["list", "table", "inet", "flyx_kernel"] => {
+                        if *self.table.lock().unwrap() {
+                            Ok(String::new())
+                        } else {
+                            bail!("Error: No such file or directory")
+                        }
+                    }
+                    ["list", "counters", "table", "inet", "flyx_kernel"] => {
+                        if !*self.table.lock().unwrap() {
+                            bail!("Error: No such file or directory");
+                        }
+                        let bytes = *self.bytes.lock().unwrap();
+                        Ok(format!(
+                            "table inet flyx_kernel {{\n\tcounter in_9_tcp {{\n\t\tpackets 1 bytes {bytes}\n\t}}\n}}\n"
+                        ))
+                    }
+                    ["delete", "table", "inet", "flyx_kernel"] => {
+                        *self.table.lock().unwrap() = false;
+                        Ok(String::new())
+                    }
+                    ["-f", "-"] => {
+                        *self.table.lock().unwrap() = true;
+                        Ok(String::new())
+                    }
+                    other => bail!("unexpected nft args: {other:?}"),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_and_remove_settle_counter_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-nft-kernel-settle-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exec = Arc::new(CounterExecutor {
+            bytes: std::sync::Mutex::new(0),
+            table: std::sync::Mutex::new(false),
+        });
+        let mgr = KernelNftManager::with_executor(&dir, exec.clone());
+        mgr.sync(&[base_port()]).await.unwrap();
+        *exec.bytes.lock().unwrap() = 1000;
+        let (counters, _, available, _) = mgr.read_counters().await;
+        assert!(available);
+        assert_eq!(counters[0].bytes, 1000);
+
+        // Config change re-applies (table recreated, raw restarts):
+        // tail 1000->1200 settles, new raw 50 reports 1250.
+        *exec.bytes.lock().unwrap() = 1200;
+        let mut changed = base_port();
+        changed.port = 8444;
+        mgr.sync(&[changed]).await.unwrap();
+        *exec.bytes.lock().unwrap() = 50;
+        let (counters, _, _, _) = mgr.read_counters().await;
+        assert_eq!(counters[0].bytes, 1250);
+
+        // Remove settles the final tail; read still reports it.
+        *exec.bytes.lock().unwrap() = 80;
+        mgr.remove().await.unwrap();
+        let (counters, _, available, _) = mgr.read_counters().await;
+        assert!(available);
+        assert_eq!(counters.len(), 1);
+        assert_eq!(counters[0].bytes, 1280);
+
+        // Restart: persisted offsets survive.
+        let mgr2 = KernelNftManager::with_executor(&dir, exec.clone());
+        let (counters, _, _, _) = mgr2.read_counters().await;
+        assert_eq!(counters[0].bytes, 1280);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

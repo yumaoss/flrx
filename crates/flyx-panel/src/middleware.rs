@@ -24,7 +24,7 @@ pub struct SessionToken(pub String);
 
 pub(crate) const SESSION_COOKIE_NAME: &str = "flyx_session";
 
-pub(crate) fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
     for value in headers.get_all("cookie") {
         let Ok(raw) = value.to_str() else {
             continue;
@@ -33,12 +33,16 @@ pub(crate) fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
             let mut kv = part.trim().splitn(2, '=');
             let name = kv.next().unwrap_or("");
             let value = kv.next().unwrap_or("");
-            if name == SESSION_COOKIE_NAME && !value.is_empty() {
+            if name == cookie_name && !value.is_empty() {
                 return Some(value.to_string());
             }
         }
     }
     None
+}
+
+pub(crate) fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
+    extract_cookie(headers, SESSION_COOKIE_NAME)
 }
 
 /// Rejects cross-site browser mutations that authenticate with the session
@@ -91,12 +95,24 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .unwrap_or("");
-        let forwarded_host = headers
-            .get("x-forwarded-host")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
+        // Forwarded host/proto are only honoured from a trusted
+        // proxy peer; a direct client must not be able to make its
+        // Origin appear same-site by spoofing them.
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0);
+        let trusted_peer = crate::routes::helpers::peer_is_trusted_proxy(peer);
+        let forwarded_host = if trusted_peer {
+            headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
 
         let origin_host = origin
             .strip_prefix("https://")
@@ -106,12 +122,16 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
         if expected.is_empty() || !origin_host.eq_ignore_ascii_case(expected) {
             return true;
         }
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty());
+        let proto = if trusted_peer {
+            headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
         if let Some(proto) = proto {
             let origin_scheme = if origin.starts_with("https://") {
                 "https"
@@ -170,6 +190,18 @@ pub async fn jwt_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+
+    // Cloudflare Zero Trust Access: when enabled, the login APIs
+    // require a valid Access JWT even though they skip panel-session
+    // auth below. This is what stops direct calls to the login APIs
+    // (including over the panel's direct IP:port) from bypassing the
+    // Access application that guards the /login page. No-op when the
+    // feature is disabled.
+    if crate::cf_access::cf_access_protected_path(&path) {
+        if let Err(msg) = crate::cf_access::verify_request(&state, req.headers()).await {
+            return Json(ApiResponse::<serde_json::Value>::err(403, msg)).into_response();
+        }
+    }
 
     if !path.starts_with("/api/") || should_skip(&path) {
         return next.run(req).await;
@@ -305,7 +337,11 @@ fn should_skip(path: &str) -> bool {
         || path == "/api/v1/user/login"
         || path == "/api/v1/user/login/methods"
         || path == "/api/v1/user/passkey/status"
+        || path == "/api/v1/user/passkey/login/begin"
+        || path == "/api/v1/user/passkey/login/finish"
         || path == "/api/v1/user/github/status"
+        || path == "/api/v1/user/github/login/begin"
+        || path == "/api/v1/user/github/login/finish"
         || path == "/api/v1/public/config/get"
         || path == "/api/v1/public/status"
         || path == "/api/v1/public/status/history"

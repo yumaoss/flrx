@@ -4,11 +4,11 @@ import { memo } from "react";
 import { LatencyCell, probePoints } from "@/components/latency-cell";
 import { t, useI18n } from "@/i18n";
 import { getConnectionStatusMeta } from "@/pages/node/display";
-import { formatFlow, formatSpeed, formatUptime } from "@/pages/node/format";
+import { formatSpeed, formatUptime } from "@/pages/node/format";
 import { getNodeExpiryMeta, SortableItem } from "@/pages/node/helpers";
 import { type NodeRowActions } from "@/pages/node/node-row";
 import { nodeRegionFlag } from "@/pages/node/region";
-import { type Node, type RemoteUsageNode } from "@/pages/node/types";
+import { type Node } from "@/pages/node/types";
 import { Checkbox } from "@/shadcn-bridge/heroui/checkbox";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 
@@ -118,7 +118,7 @@ export function nodeNeedsAttention(
 }
 
 function withRegionFlag(node: Node): string {
-  const flag = nodeRegionFlag(node.region || node.regionDetected || "");
+  const flag = nodeRegionFlag(node.region || "") || nodeRegionFlag(node.regionDetected || "");
 
   if (!flag || /^\s*[\u{1F1E6}-\u{1F1FF}]/u.test(node.name)) return node.name;
 
@@ -172,7 +172,6 @@ interface NodeCardProps {
   progress?: { stage: string; percent: number; message: string };
   month?: [number, number];
   biz?: NodeBizCount;
-  remoteUsage?: RemoteUsageNode;
   selected: boolean;
   probing: boolean;
   selectMode: boolean;
@@ -185,7 +184,6 @@ const NodeCardBody = memo(function NodeCardBody({
   progress,
   month,
   biz,
-  remoteUsage,
   selected,
   probing,
   selectMode,
@@ -290,6 +288,16 @@ const NodeCardBody = memo(function NodeCardBody({
                 {t("远程")}
               </Chip>
             )}
+            {node.downloadViaPanel && (
+              <Chip
+                color="primary"
+                size="sm"
+                title={t("agent 升级/安装、内核与 geodata 经面板缓存拉取")}
+                variant="flat"
+              >
+                {t("面板通道")}
+              </Chip>
+            )}
             {sortable && listeners && (
               <span
                 className="cursor-grab touch-none p-0.5 text-default-300 transition-opacity hover:text-default-500 active:cursor-grabbing sm:opacity-0 sm:group-hover:opacity-100"
@@ -312,21 +320,10 @@ const NodeCardBody = memo(function NodeCardBody({
         </div>
       </div>
 
-      {/* Resource bars or remote usage */}
+      {/* Resource bars or remote address */}
       {isRemote ? (
         <div className="rounded-lg bg-default-50 px-2.5 py-2 text-xs text-default-500 dark:bg-default-100/40">
-          {remoteUsage ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 tabular-nums">
-              <span>
-                {t("流量")} {formatFlow(remoteUsage.currentFlow)}
-              </span>
-              <span>
-                {t("绑定")} {remoteUsage.activeBindingNum}
-              </span>
-            </div>
-          ) : (
-            <span className="truncate">{node.remoteUrl || "-"}</span>
-          )}
+          <span className="truncate">{node.remoteUrl || "-"}</span>
         </div>
       ) : (
         <div className="space-y-2.5">

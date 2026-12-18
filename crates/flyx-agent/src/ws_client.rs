@@ -2,14 +2,15 @@ use crate::config::{validate_ws_url, AgentConfig, AGENT_VERSION};
 use crate::kernel::KernelManager;
 use crate::metrics::MetricsCollector;
 use crate::nft_forward::NftForwardManager;
-use crate::{probe, tune};
+use crate::{probe, tune, upgrade};
 use chrono::Utc;
 use flyx_common::crypto::{
     ws_aad, ws_auth_key_id, ws_auth_mac, AesCrypto, ReplayGuard, WS_DIR_AGENT_TO_PANEL,
     WS_DIR_PANEL_TO_AGENT,
 };
 use flyx_common::protocol::{
-    CommandResponse, EncryptedMessage, KernelApplyRequest, KernelControlRequest, MuxConfig,
+    AgentUpgradeRequest, CommandResponse, EncryptedMessage, KernelApplyRequest,
+    KernelControlRequest, MuxConfig,
     NftBlockRequest, NftForwardPlan, PingRequest, ServiceCheckRequest, SystemInfo,
     TracerouteRequest, TuneApplyRequest, WsCommand,
 };
@@ -45,7 +46,7 @@ async fn collect_metrics_blocking(
 }
 
 fn load_replay_guard(path: &Path) -> ReplayGuard {
-    let mut guard = ReplayGuard::new(4096);
+    let mut guard = ReplayGuard::new(REPLAY_GUARD_CAPACITY);
     let Ok(raw) = std::fs::read_to_string(path) else {
         return guard;
     };
@@ -69,29 +70,106 @@ fn load_replay_guard(path: &Path) -> ReplayGuard {
     guard
 }
 
+/// Append-only replay journal. The previous implementation rewrote
+/// the whole nonce set (up to 4096 lines, ~100 KiB) with fsync on
+/// every panel message — pure write amplification on the data-dir
+/// filesystem. Now each accepted nonce is one 25-byte append +
+/// sync_data (same durability: a crash cannot resurrect a replay
+/// window), and the file is compacted back to the live set only
+/// once it grows past twice the guard capacity.
 struct ReplayPersister {
     path: PathBuf,
-    mu: Mutex<()>,
+    mu: Mutex<ReplayJournalState>,
 }
+
+struct ReplayJournalState {
+    /// Lines currently in the journal file (approx; counted at open
+    /// and incremented per append).
+    lines: usize,
+    /// Nonces already journaled, in order, so save() can append
+    /// only the delta since the last call.
+    journaled: std::collections::VecDeque<[u8; 12]>,
+}
+
+const REPLAY_GUARD_CAPACITY: usize = 4096;
+const REPLAY_COMPACT_LINES: usize = REPLAY_GUARD_CAPACITY * 2;
 
 impl ReplayPersister {
     fn new(path: PathBuf) -> Self {
+        let lines = std::fs::read_to_string(&path)
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0);
         Self {
             path,
-            mu: Mutex::new(()),
+            mu: Mutex::new(ReplayJournalState {
+                lines,
+                journaled: std::collections::VecDeque::new(),
+            }),
         }
     }
 
     async fn save(&self, guard: &Mutex<ReplayGuard>) {
-        let _persist_guard = self.mu.lock().await;
+        let mut state = self.mu.lock().await;
         let nonces = guard.lock().await.export_nonces();
+        // Delta = nonces after the last journaled one. The guard is
+        // a FIFO capped at REPLAY_GUARD_CAPACITY, so the journaled
+        // tail is a prefix of `nonces` unless eviction raced ahead;
+        // in that case fall back to appending everything not seen.
+        let delta: Vec<[u8; 12]> = match state.journaled.back() {
+            Some(last) => match nonces.iter().rposition(|n| n == last) {
+                Some(pos) => nonces[pos + 1..].to_vec(),
+                None => nonces
+                    .iter()
+                    .copied()
+                    .filter(|n| !state.journaled.contains(n))
+                    .collect(),
+            },
+            None => nonces.clone(),
+        };
+        if delta.is_empty() && state.lines < REPLAY_COMPACT_LINES {
+            return;
+        }
+        if state.lines + delta.len() >= REPLAY_COMPACT_LINES {
+            // Compact: rewrite with exactly the live set.
+            let mut out = String::new();
+            for nonce in &nonces {
+                out.push_str(&hex::encode(nonce));
+                out.push('\n');
+            }
+            match crate::config::write_file_atomic(&self.path, out.as_bytes()) {
+                Ok(()) => {
+                    state.lines = nonces.len();
+                    state.journaled = nonces.into_iter().collect();
+                }
+                Err(e) => warn!(%e, "failed to compact agent replay journal"),
+            }
+            return;
+        }
+        use std::io::Write;
         let mut out = String::new();
-        for nonce in &nonces {
+        for nonce in &delta {
             out.push_str(&hex::encode(nonce));
             out.push('\n');
         }
-        if let Err(e) = crate::config::write_file_atomic(&self.path, out.as_bytes()) {
-            warn!(%e, "failed to persist agent replay guard");
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut f| {
+                f.write_all(out.as_bytes())?;
+                f.sync_data()
+            });
+        match appended {
+            Ok(()) => {
+                state.lines += delta.len();
+                for nonce in delta {
+                    state.journaled.push_back(nonce);
+                    while state.journaled.len() > REPLAY_GUARD_CAPACITY {
+                        state.journaled.pop_front();
+                    }
+                }
+            }
+            Err(e) => warn!(%e, "failed to persist agent replay guard"),
         }
     }
 }
@@ -100,18 +178,35 @@ async fn fetch_ws_challenge(cfg: &AgentConfig) -> Option<String> {
     let base = cfg.http_base_url().ok()?;
     let url = format!("{base}/api/v1/open_api/agent/challenge");
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .user_agent("flyx-agent/4.0")
         .build()
         .ok()?;
-    let resp = timeout(Duration::from_secs(15), client.get(&url).send())
+    let mut resp = timeout(Duration::from_secs(15), client.get(&url).send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    // Capped streamed read: the challenge body is tiny; anything
+    // larger is not our panel.
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > 16 * 1024 {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    let body: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     if body.get("code").and_then(|v| v.as_i64()) != Some(0) {
         return None;
     }
@@ -141,7 +236,8 @@ enum CommandClass {
 
 fn classify_command(cmd_type: &str) -> CommandClass {
     match cmd_type {
-        "NftForwardApply" | "NftForwardSetBlocked" | "NftForwardClear" | "UninstallAgent" => {
+        "NftForwardApply" | "NftForwardSetBlocked" | "NftForwardClear" | "UninstallAgent"
+        | "AgentUpgrade" | "AgentRollback" => {
             CommandClass::ControlNft
         }
         "KernelApply" | "KernelControl" | "KernelMuxApply" => CommandClass::ControlKernel,
@@ -155,7 +251,8 @@ fn classify_command(cmd_type: &str) -> CommandClass {
 fn command_timeout(cmd_type: &str) -> Duration {
     match cmd_type {
         "ping" => Duration::from_secs(5),
-        "KernelApply" => Duration::from_secs(600),
+        "KernelApply" | "AgentUpgrade" => Duration::from_secs(600),
+        "AgentRollback" => Duration::from_secs(120),
         "KernelControl" => Duration::from_secs(120),
         "NftForwardApply" | "KernelMuxApply" => Duration::from_secs(60),
         "Traceroute" => Duration::from_secs(120),
@@ -235,6 +332,12 @@ pub async fn run_agent(
         }
     };
 
+    upgrade::set_data_dir(cfg.data_dir.clone());
+    // Panel-channel upgrade endpoint base, derived from the agent's
+    // own config (same origin as the WS connection) — never from a
+    // panel-supplied URL. None only if the scheme config is invalid,
+    // in which case a panelDownload command is refused explicitly.
+    let panel_http_base: Option<Arc<str>> = cfg.http_base_url().ok().map(Arc::from);
     let metrics = Arc::new(std::sync::Mutex::new(MetricsCollector::new()));
 
     // Separate background supervisor and DNS refresh tasks so slow DNS never stalls kernel supervision
@@ -394,6 +497,7 @@ pub async fn run_agent(
                         crypto.clone(),
                         out_tx.clone(),
                         conn_alive.clone(),
+                        panel_http_base.clone(),
                     );
                 }
 
@@ -513,7 +617,7 @@ pub async fn run_agent(
                                         CommandClass::Probe => {
                                             match probe_sem.clone().try_acquire_owned() {
                                                 Ok(permit) => {
-                                                    spawn_probe(cmd, permit, nft.clone(), kernel.clone(), metrics.clone(), crypto.clone(), out_tx.clone());
+                                                    spawn_probe(cmd, permit, nft.clone(), kernel.clone(), metrics.clone(), crypto.clone(), out_tx.clone(), panel_http_base.clone());
                                                 }
                                                 Err(_) => {
                                                     // Shed load with an explicit
@@ -664,13 +768,19 @@ fn spawn_probe(
     metrics: Arc<std::sync::Mutex<MetricsCollector>>,
     crypto: Arc<AesCrypto>,
     out_tx: mpsc::Sender<Message>,
+    panel_http_base: Option<Arc<str>>,
 ) {
     tokio::spawn(async move {
         let _permit = permit;
         let req_id = cmd.request_id.clone();
         let limit = command_timeout(&cmd.r#type);
         let cmd_type = cmd.r#type.clone();
-        match run_probe_with_timeout(dispatch_command(cmd, &nft, &kernel, &metrics), limit).await {
+        match run_probe_with_timeout(
+            dispatch_command(cmd, &nft, &kernel, &metrics, panel_http_base.as_deref()),
+            limit,
+        )
+        .await
+        {
             Some(resp) => reply_response(&crypto, &out_tx, resp, req_id).await,
             None => {
                 warn!(cmd = %cmd_type, "probe command timed out");
@@ -694,6 +804,7 @@ fn spawn_control_lane(
     crypto: Arc<AesCrypto>,
     out_tx: mpsc::Sender<Message>,
     conn_alive: Arc<AtomicBool>,
+    panel_http_base: Option<Arc<str>>,
 ) {
     tokio::spawn(async move {
         let mut last_seq = 0u64;
@@ -717,7 +828,7 @@ fn spawn_control_lane(
             let timeout_req_id = req_id.clone();
             let timeout_cmd_type = cmd_type.clone();
             let (resp, timed_out) = run_control_with_timeout(
-                dispatch_command(cmd, &nft, &kernel, &metrics),
+                dispatch_command(cmd, &nft, &kernel, &metrics, panel_http_base.as_deref()),
                 limit,
                 move || {
                     warn!(cmd = %timeout_cmd_type, "control command exceeded timeout; operation continues to completion");
@@ -749,6 +860,7 @@ async fn dispatch_command(
     nft: &NftForwardManager,
     kernel: &KernelManager,
     metrics: &Arc<std::sync::Mutex<MetricsCollector>>,
+    panel_http_base: Option<&str>,
 ) -> CommandResponse {
     let cmd_type = cmd.r#type.as_str();
     match cmd_type {
@@ -866,16 +978,60 @@ async fn dispatch_command(
             Err(e) => err_resp("TuneRestoreResponse", e, cmd.request_id),
         },
         "TuneCancel" => ok_resp("TuneCancelResponse", "ok", None, cmd.request_id),
+        "AgentUpgrade" => match serde_json::from_value::<AgentUpgradeRequest>(cmd.data) {
+            Ok(req) => {
+                // Panel channel: base URL from the agent's own config
+                // only; the panel supplies just token + pinned hash.
+                let panel = match (req.panel_download, panel_http_base) {
+                    (Some(pd), Some(base)) => Some(upgrade::PanelDownload {
+                        base_url: base.to_string(),
+                        token: pd.token,
+                        sha256: pd.sha256,
+                    }),
+                    (Some(_), None) => {
+                        return err_resp(
+                            "AgentUpgradeResponse",
+                            "面板要求走面板通道升级，但 agent 无法从自身配置推导面板 HTTP 地址（scheme 配置无效），已拒绝",
+                            cmd.request_id,
+                        )
+                    }
+                    (None, _) => None,
+                };
+                match upgrade::upgrade_agent_with_options(&req.version, req.allow_downgrade, panel)
+                    .await
+                {
+                    Ok(out) => ok_resp(
+                        "AgentUpgradeResponse",
+                        out.message,
+                        Some(json!({ "version": out.version, "staged": out.staged })),
+                        cmd.request_id,
+                    ),
+                    Err(e) => err_resp("AgentUpgradeResponse", e.to_string(), cmd.request_id),
+                }
+            }
+            Err(e) => err_resp("AgentUpgradeResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "AgentRollback" => match upgrade::rollback_agent().await {
+            Ok(out) => ok_resp(
+                "AgentRollbackResponse",
+                out.message,
+                Some(json!({ "staged": out.staged })),
+                cmd.request_id,
+            ),
+            Err(e) => err_resp("AgentRollbackResponse", e.to_string(), cmd.request_id),
+        },
         "UninstallAgent" => {
             let _ = nft.clear().await;
             kernel.clear_nft().await;
             kernel.stop_all().await;
             tokio::spawn(async {
                 sleep(Duration::from_millis(500)).await;
-                let _ = tokio::process::Command::new("systemctl")
-                    .args(["disable", "--now", "flyx-agent"])
-                    .output()
-                    .await;
+                if let Ok(mut c) = crate::privs::helper_tokio("systemctl") {
+                    let _ = c
+                        .args(["disable", "--now", "flyx-agent"])
+                        .output()
+                        .await;
+                }
                 std::process::exit(0);
             });
             ok_resp("UninstallAgentResponse", "正在卸载 agent", None, cmd.request_id)
@@ -1033,6 +1189,21 @@ mod tests {
         persister.save(&guard).await;
         let loaded = load_replay_guard(&path);
         assert!(loaded.export_nonces().contains(&[7u8; 12]));
+
+        // Append-only: a second save with one new nonce adds exactly
+        // one line, and a no-op save adds none.
+        assert!(guard
+            .lock()
+            .await
+            .check_and_record(Utc::now().timestamp_millis(), [8u8; 12])
+            .is_ok());
+        persister.save(&guard).await;
+        persister.save(&guard).await;
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), 2, "journal must append deltas only: {raw}");
+        let loaded = load_replay_guard(&path);
+        assert!(loaded.export_nonces().contains(&[7u8; 12]));
+        assert!(loaded.export_nonces().contains(&[8u8; 12]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

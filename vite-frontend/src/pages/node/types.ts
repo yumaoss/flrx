@@ -33,6 +33,8 @@ export interface Node {
   trafficResetDay?: number;
   /** Shown on the public status page. */
   statusVisible?: boolean;
+  /** Agent 升级 / 内核下载经面板拉取（国内机器封 443 时用）。 */
+  downloadViaPanel?: boolean;
   expiryReminderDismissed?: number;
   ip: string;
   serverIp: string;
@@ -84,6 +86,7 @@ export interface NodeForm {
   group: string;
   publicNote: string;
   statusVisible: boolean;
+  downloadViaPanel: boolean;
   /** Typed values; "" is none. */
   price: string;
   currency: string;
@@ -123,33 +126,6 @@ export interface NodeForm {
 }
 
 export type NodeTab = "local" | "remote";
-
-export interface RemoteUsageBinding {
-  bindingId: number;
-  tunnelId: number;
-  tunnelName: string;
-  chainType: number;
-  hopInx: number;
-  allocatedPort: number;
-  resourceKey: string;
-  remoteBindingId: string;
-  updatedTime: number;
-}
-
-export interface RemoteUsageNode {
-  nodeId: number;
-  nodeName: string;
-  remoteUrl: string;
-  shareId: number;
-  portRangeStart: number;
-  portRangeEnd: number;
-  maxBandwidth: number;
-  currentFlow: number;
-  usedPorts: number[];
-  bindings: RemoteUsageBinding[];
-  activeBindingNum: number;
-  syncError?: string;
-}
 
 export type NodeExpiryState =
   | "permanent"

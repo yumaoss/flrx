@@ -162,6 +162,12 @@ export function SubIPActivity({
         </div>
       )}
 
+      <div className="rounded-lg border border-warning-300/70 bg-warning-50/70 px-3 py-2.5 text-xs text-warning-700 dark:border-warning-500/30 dark:bg-warning-500/10 dark:text-warning-400">
+        {t(
+          "在线 IP 统计暂不支持：内核不提供 per-user 源 IP，设置在线 IP 上限不会自动开启追踪，也不会触发超限暂停/停用。下方订阅拉取 IP 记录可用。",
+        )}
+      </div>
+
       {/* Compact 2-column summary strip */}
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-divider bg-divider">
         <div className="bg-background px-3 py-2.5">
@@ -242,15 +248,11 @@ export function SubIPActivity({
           </div>
         ) : onlineIps.length === 0 ? (
           <div className="rounded-lg border border-divider bg-default-50/40 px-3 py-4 text-center text-xs text-default-400 dark:bg-default-100/15">
-            <p>{t("暂无在线 IP")}</p>
+            <p>{t("暂无在线 IP 数据")}</p>
             <p className="mt-1 text-[11px] text-default-400/80">
-              {maxOnlineIps > 0
-                ? t(
-                    "需节点 flyx-agent 升级至最新版本；中转场景请启用 PROXY Protocol",
-                  )
-                : t(
-                    "Xray 节点默认统计；sing-box 节点设置在线 IP 上限后自动开启追踪",
-                  )}
+              {t(
+                "在线 IP 统计暂不支持（内核不提供 per-user 源 IP），此处恒为空，不代表没有连接",
+              )}
             </p>
           </div>
         ) : (

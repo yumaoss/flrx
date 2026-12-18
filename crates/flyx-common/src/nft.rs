@@ -1,5 +1,8 @@
 use crate::crypto::sha256_hex;
-use crate::protocol::{NftCounterSample, NftForwardPlan, NftForwardRule};
+use crate::protocol::{
+    normalized_strategy, NftCounterSample, NftForwardPlan, NftForwardRule, STRATEGY_FIFO,
+    STRATEGY_RAND, STRATEGY_ROUND,
+};
 use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -31,6 +34,35 @@ pub const QUOTA_TABLE_SCRIPT: &str = r#"table inet flyx_quota {
 /// alone would allow ~20k rules; 4096 is far above realistic per-node
 /// forward counts while keeping render/DNS work bounded.
 pub const MAX_NFT_FORWARD_RULES: usize = 4096;
+
+/// Upper bound on landing targets per forward (multi-target strategy).
+pub const MAX_FORWARD_TARGETS: usize = 8;
+
+/// Is `raw` a valid egress selector: an IP literal (SNAT source) or an
+/// interface name the agent resolves to that interface's primary IP?
+pub fn valid_egress_selector(raw: &str) -> bool {
+    let v = raw.trim();
+    if v.is_empty() {
+        return true;
+    }
+    if v.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    v.len() <= 15
+        && v != "."
+        && v != ".."
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Parse a node listen address: Ok(None) = wildcard (accept any local
+/// address), Ok(Some(ip)) = restrict to that destination address.
+pub fn parse_listen_addr(raw: &str) -> Result<Option<IpAddr>> {
+    match bind_key(raw) {
+        Some(v) => Ok(v),
+        None => bail!("监听地址不合法: {raw}（应为 IP 或 [::] / 0.0.0.0 通配）"),
+    }
+}
 
 /// Normalize a protocol list. Empty/invalid input yields an empty vec —
 /// never silently widen to tcp+udp (M14). Callers that accept external
@@ -66,6 +98,11 @@ pub fn validate_forward_plan(plan: &NftForwardPlan) -> Result<()> {
             MAX_NFT_FORWARD_RULES
         );
     }
+    if !valid_egress_selector(&plan.egress) {
+        bail!("出口网卡/IP 不合法: {}", plan.egress);
+    }
+    parse_listen_addr(&plan.tcp_listen_addr)?;
+    parse_listen_addr(&plan.udp_listen_addr)?;
     let mut seen_ids = BTreeSet::new();
     // (in_port, protocol) -> binds already claimed; wildcard overlaps all.
     let mut claimed: BTreeMap<(u16, String), Vec<Option<IpAddr>>> = BTreeMap::new();
@@ -84,6 +121,23 @@ pub fn validate_forward_plan(plan: &NftForwardPlan) -> Result<()> {
         }
         if rule.target_host.trim().is_empty() {
             bail!("转发 {} 目标主机不能为空", rule.forward_id);
+        }
+        if rule.targets.len() > MAX_FORWARD_TARGETS {
+            bail!(
+                "转发 {} 落地目标数量 {} 超过上限 {}",
+                rule.forward_id,
+                rule.targets.len(),
+                MAX_FORWARD_TARGETS
+            );
+        }
+        for t in &rule.targets {
+            if t.host.trim().is_empty() || t.port == 0 {
+                bail!("转发 {} 落地目标不合法: {}:{}", rule.forward_id, t.host, t.port);
+            }
+        }
+        let strat = rule.strategy.trim().to_ascii_lowercase();
+        if !strat.is_empty() && ![STRATEGY_FIFO, STRATEGY_ROUND, STRATEGY_RAND].contains(&strat.as_str()) {
+            bail!("转发 {} 策略不合法: {}", rule.forward_id, rule.strategy);
         }
         let protos = normalized_protocols(&rule.protocols);
         if protos.is_empty() {
@@ -125,14 +179,21 @@ pub fn validate_forward_plan(plan: &NftForwardPlan) -> Result<()> {
 
 pub fn rule_hash(rule: &NftForwardRule) -> String {
     let protos = normalized_protocols(&rule.protocols);
+    let targets = rule
+        .effective_targets()
+        .iter()
+        .map(|t| format!("{}:{}", t.host.trim(), t.port))
+        .collect::<Vec<_>>()
+        .join(",");
     let raw = format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         rule.forward_id,
         rule.in_port,
         rule.bind_ip.trim(),
-        rule.target_host.trim(),
-        rule.target_port,
-        protos.join(",")
+        targets,
+        normalized_strategy(&rule.strategy),
+        protos.join(","),
+        rule.paused
     );
     sha256_hex(raw.as_bytes())
 }
@@ -173,94 +234,219 @@ fn parse_target_ip(host: &str) -> Option<IpAddr> {
         .ok()
 }
 
-fn rule_is_applicable(rule: &NftForwardRule) -> Option<(IpAddr, &'static str, String)> {
-    let target_ip = parse_target_ip(&rule.target_host)?;
-    let target_family = match target_ip {
+/// Resolved (IP-literal) targets of a rule, deduped, order preserved.
+/// Targets whose host is not an IP literal are dropped here; the agent
+/// resolves domain targets to IPs before rendering.
+fn resolved_targets(rule: &NftForwardRule) -> Vec<(IpAddr, u16)> {
+    let mut out: Vec<(IpAddr, u16)> = Vec::new();
+    for t in rule.effective_targets() {
+        if let Some(ip) = parse_target_ip(&t.host) {
+            if !out.contains(&(ip, t.port)) {
+                out.push((ip, t.port));
+            }
+        }
+    }
+    out
+}
+
+fn family_of(ip: IpAddr) -> &'static str {
+    match ip {
         IpAddr::V4(_) => "ip",
         IpAddr::V6(_) => "ip6",
-    };
-    let b = rule
-        .bind_ip
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let bind_match = if b.is_empty() || b == "0.0.0.0" || b == "::" {
-        match target_ip {
-            IpAddr::V4(_) => "meta nfproto ipv4 fib daddr type local ".to_string(),
-            IpAddr::V6(_) => "meta nfproto ipv6 fib daddr type local ".to_string(),
-        }
+    }
+}
+
+/// Destination-address match for one (rule, protocol, target family):
+/// the per-forward bind_ip intersected with the node-level listen
+/// address for that protocol. None = this combination cannot match
+/// (cross-family or conflicting specific addresses), skip rendering it.
+fn daddr_match(
+    plan: &NftForwardPlan,
+    rule: &NftForwardRule,
+    proto: &str,
+    target_v6: bool,
+) -> Option<String> {
+    let bind = bind_key(&rule.bind_ip)?;
+    let listen_raw = if proto == "udp" {
+        &plan.udp_listen_addr
     } else {
-        let bind_ip = b.parse::<IpAddr>().ok()?;
-        match (bind_ip, target_ip) {
-            (IpAddr::V4(v4), IpAddr::V4(_)) => format!("ip daddr {v4} "),
-            (IpAddr::V6(v6), IpAddr::V6(_)) => format!("ip6 daddr {v6} "),
-            // Skip cross-family bind_ip vs target_host to keep atomic nft script valid
-            _ => return None,
-        }
+        &plan.tcp_listen_addr
     };
-    Some((target_ip, target_family, bind_match))
+    let listen = bind_key(listen_raw)?;
+    let specific = match (bind, listen) {
+        (Some(b), Some(l)) => {
+            if b != l {
+                return None;
+            }
+            Some(b)
+        }
+        (Some(b), None) => Some(b),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    };
+    match specific {
+        Some(ip) => {
+            if ip.is_ipv6() != target_v6 {
+                return None;
+            }
+            Some(format!("{} daddr {ip} ", family_of(ip)))
+        }
+        None => Some(if target_v6 {
+            "meta nfproto ipv6 fib daddr type local ".to_string()
+        } else {
+            "meta nfproto ipv4 fib daddr type local ".to_string()
+        }),
+    }
+}
+
+/// Specific original-destination address for counter isolation, if the
+/// rule/protocol is pinned to one (bind_ip or node listen address).
+fn orig_daddr_match(plan: &NftForwardPlan, rule: &NftForwardRule, proto: &str) -> String {
+    let listen_raw = if proto == "udp" {
+        &plan.udp_listen_addr
+    } else {
+        &plan.tcp_listen_addr
+    };
+    let specific = match (bind_key(&rule.bind_ip), bind_key(listen_raw)) {
+        (Some(Some(b)), _) => Some(b),
+        (_, Some(Some(l))) => Some(l),
+        _ => None,
+    };
+    match specific {
+        Some(ip) => format!("ct original {} daddr {ip} ", family_of(ip)),
+        None => String::new(),
+    }
+}
+
+fn dnat_target_expr(strategy: &str, group: &[(IpAddr, u16)]) -> String {
+    let fmt_one = |(ip, port): &(IpAddr, u16)| match ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    if group.len() <= 1 || strategy == STRATEGY_FIFO {
+        // 主备: the agent health-probes and collapses the resolved rule
+        // to the chosen target; rendering takes the first of the group.
+        return fmt_one(&group[0]);
+    }
+    // 轮询 / 随机: kernel numgen picks per new flow (conntrack pins the
+    // choice for the flow's lifetime). Map values are addr . port
+    // concatenations so targets may use different ports.
+    let gen = if strategy == STRATEGY_RAND { "random" } else { "inc" };
+    let entries: Vec<String> = group
+        .iter()
+        .enumerate()
+        .map(|(i, (ip, port))| format!("{i} : {ip} . {port}"))
+        .collect();
+    format!(
+        "numgen {gen} mod {} map {{ {} }}",
+        group.len(),
+        entries.join(", ")
+    )
 }
 
 pub fn render_forward_table(plan: &NftForwardPlan) -> String {
     let rules = sorted_rules(&plan.rules);
-    let mut active_rules = Vec::new();
+    // (rule, resolved targets); paused rules render no DNAT/counters
+    // (M14) — their port is dropped via the quota table instead.
+    let mut active_rules: Vec<(&NftForwardRule, Vec<(IpAddr, u16)>)> = Vec::new();
     for rule in &rules {
-        // Paused rules render no DNAT and no counters (M14); their port is
-        // still dropped via the quota table so a local service on that
-        // port is not exposed. Existing conntrack flows are cleaned up by
-        // the agent on apply.
         if rule.paused {
             continue;
         }
-        if let Some((target_ip, family, bind_match)) = rule_is_applicable(rule) {
-            active_rules.push((rule, target_ip, family, bind_match));
+        let targets = resolved_targets(rule);
+        if !targets.is_empty() {
+            active_rules.push((rule, targets));
         }
     }
 
     let mut out = String::new();
     out.push_str("table inet flyx {\n");
 
-    // Prerouting DNAT chain
+    // Prerouting DNAT chain. Multi-target rules render one DNAT rule
+    // per (protocol, address family): numgen maps cannot mix families.
     out.push_str("  chain prerouting {\n");
     out.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
-    for (rule, target_ip, family, bind_match) in &active_rules {
-        let target = match target_ip {
-            IpAddr::V4(v4) => format!("{v4}:{}", rule.target_port),
-            IpAddr::V6(v6) => format!("[{v6}]:{}", rule.target_port),
-        };
+    for (rule, targets) in &active_rules {
+        let strategy = normalized_strategy(&rule.strategy);
         for proto in normalized_protocols(&rule.protocols) {
-            let comment = counter_comment(
-                rule.forward_id,
-                COUNTER_DIR_DNAT,
-                &proto,
-                &plan.generation,
-            );
-            out.push_str(&format!(
-                "    {bind_match}{proto} dport {} counter ct mark set {FLYX_DNAT_MARK} dnat {family} to {target} comment \"{comment}\"\n",
-                rule.in_port
-            ));
+            for target_v6 in [false, true] {
+                let group: Vec<(IpAddr, u16)> = targets
+                    .iter()
+                    .copied()
+                    .filter(|(ip, _)| ip.is_ipv6() == target_v6)
+                    .collect();
+                if group.is_empty() {
+                    continue;
+                }
+                let Some(bind_match) = daddr_match(plan, rule, &proto, target_v6) else {
+                    continue;
+                };
+                let family = if target_v6 { "ip6" } else { "ip" };
+                let comment = counter_comment(
+                    rule.forward_id,
+                    COUNTER_DIR_DNAT,
+                    &proto,
+                    &plan.generation,
+                );
+                out.push_str(&format!(
+                    "    {bind_match}{proto} dport {} counter ct mark set {FLYX_DNAT_MARK} dnat {family} to {} comment \"{comment}\"\n",
+                    rule.in_port,
+                    dnat_target_expr(strategy, &group)
+                ));
+            }
         }
     }
     out.push_str("  }\n\n");
 
-    // Postrouting masquerade chain
+    // Postrouting: masquerade by default; a node egress IP SNATs its
+    // family to that source address (multi-IP egress selection). The
+    // agent rewrites an interface-name egress to the interface's
+    // primary IP before rendering, so a non-IP value here means no
+    // SNAT was resolved.
     out.push_str("  chain postrouting {\n");
     out.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
     if !active_rules.is_empty() {
-        out.push_str(&format!(
-            "    ct status dnat ct mark {FLYX_DNAT_MARK} masquerade comment \"flyx masquerade\"\n"
-        ));
+        let egress_ip = parse_target_ip(&plan.egress);
+        match egress_ip {
+            None => {
+                out.push_str(&format!(
+                    "    ct status dnat ct mark {FLYX_DNAT_MARK} masquerade comment \"flyx masquerade\"\n"
+                ));
+            }
+            Some(egress) => {
+                for target_v6 in [false, true] {
+                    let present = active_rules
+                        .iter()
+                        .any(|(_, ts)| ts.iter().any(|(ip, _)| ip.is_ipv6() == target_v6));
+                    if !present {
+                        continue;
+                    }
+                    let nfproto = if target_v6 { "ipv6" } else { "ipv4" };
+                    if egress.is_ipv6() == target_v6 {
+                        out.push_str(&format!(
+                            "    meta nfproto {nfproto} ct status dnat ct mark {FLYX_DNAT_MARK} snat {} to {egress} comment \"flyx snat\"\n",
+                            family_of(egress)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    meta nfproto {nfproto} ct status dnat ct mark {FLYX_DNAT_MARK} masquerade comment \"flyx masquerade\"\n"
+                        ));
+                    }
+                }
+            }
+        }
     }
     out.push_str("  }\n\n");
 
     // Counter chains. The forward chain sees transit traffic; DNAT to a
-    // local address is delivered via input and answered via output, so the
-    // same counters are mirrored there (M1) and aggregated on parse.
+    // local address is delivered via input and answered via output, so
+    // the same counters are mirrored there (M1) and aggregated on
+    // parse. Multi-target rules get one counter rule per target with
+    // the same comment, so parse-side aggregation sums every target
+    // into the forward's single billing sample; billing semantics are unchanged.
     // `ct mark` restricts counting to flows our DNAT created, and a
-    // specific bind adds the original destination address so two rules
-    // sharing a port on different binds cannot cross-count. Wildcard-bind
-    // rules are sole owners of their port/proto (validate_forward_plan
-    // rejects overlaps), so no daddr match is needed for them.
+    // specific bind/listen address adds the original destination so
+    // rules sharing a port cannot cross-count.
     for (chain, hook) in [
         ("forward", "type filter hook forward priority filter; policy accept;"),
         ("input", "type filter hook input priority filter; policy accept;"),
@@ -268,36 +454,40 @@ pub fn render_forward_table(plan: &NftForwardPlan) -> String {
     ] {
         out.push_str(&format!("  chain {chain} {{\n"));
         out.push_str(&format!("    {hook}\n"));
-        for (rule, target_ip, family, _) in &active_rules {
-            let target_host = target_ip.to_string();
-            let orig_daddr = match bind_key(&rule.bind_ip) {
-                Some(Some(bind)) => format!("ct original {family} daddr {bind} "),
-                _ => String::new(),
-            };
+        for (rule, targets) in &active_rules {
             for proto in normalized_protocols(&rule.protocols) {
-                if chain != "output" {
-                    let to_comment = counter_comment(
-                        rule.forward_id,
-                        COUNTER_DIR_TO_TARGET,
-                        &proto,
-                        &plan.generation,
-                    );
-                    out.push_str(&format!(
-                        "    meta l4proto {proto} ct mark {FLYX_DNAT_MARK} {orig_daddr}ct original proto-dst {} {family} daddr {target_host} {proto} dport {} counter comment \"{to_comment}\"\n",
-                        rule.in_port, rule.target_port
-                    ));
-                }
-                if chain != "input" {
-                    let from_comment = counter_comment(
-                        rule.forward_id,
-                        COUNTER_DIR_FROM_TARGET,
-                        &proto,
-                        &plan.generation,
-                    );
-                    out.push_str(&format!(
-                        "    meta l4proto {proto} ct mark {FLYX_DNAT_MARK} {orig_daddr}ct original proto-dst {} {family} saddr {target_host} {proto} sport {} counter comment \"{from_comment}\"\n",
-                        rule.in_port, rule.target_port
-                    ));
+                let orig_daddr = orig_daddr_match(plan, rule, &proto);
+                for (target_ip, target_port) in targets {
+                    // No DNAT was rendered for this family combination
+                    // (cross-family bind/listen), so no counter either.
+                    if daddr_match(plan, rule, &proto, target_ip.is_ipv6()).is_none() {
+                        continue;
+                    }
+                    let family = family_of(*target_ip);
+                    if chain != "output" {
+                        let to_comment = counter_comment(
+                            rule.forward_id,
+                            COUNTER_DIR_TO_TARGET,
+                            &proto,
+                            &plan.generation,
+                        );
+                        out.push_str(&format!(
+                            "    meta l4proto {proto} ct mark {FLYX_DNAT_MARK} {orig_daddr}ct original proto-dst {} {family} daddr {target_ip} {proto} dport {target_port} counter comment \"{to_comment}\"\n",
+                            rule.in_port
+                        ));
+                    }
+                    if chain != "input" {
+                        let from_comment = counter_comment(
+                            rule.forward_id,
+                            COUNTER_DIR_FROM_TARGET,
+                            &proto,
+                            &plan.generation,
+                        );
+                        out.push_str(&format!(
+                            "    meta l4proto {proto} ct mark {FLYX_DNAT_MARK} {orig_daddr}ct original proto-dst {} {family} saddr {target_ip} {proto} sport {target_port} counter comment \"{from_comment}\"\n",
+                            rule.in_port
+                        ));
+                    }
                 }
             }
         }
@@ -393,6 +583,30 @@ pub fn parse_single_target(raw: &str) -> Result<(String, u16)> {
         bail!("目标端口必须在 1-65535 之间");
     }
     Ok((host.to_string(), port))
+}
+
+/// Parse a multi-target landing address list ("host:port,host:port",
+/// newline separators also accepted) as stored in forward.remote_addr.
+/// Deduped, order preserved, capped at MAX_FORWARD_TARGETS.
+pub fn parse_multi_target(raw: &str) -> Result<Vec<(String, u16)>> {
+    let mut out: Vec<(String, u16)> = Vec::new();
+    for part in raw.split([',', '\n', ';']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let target = parse_single_target(part)?;
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    if out.is_empty() {
+        bail!("目标地址不能为空");
+    }
+    if out.len() > MAX_FORWARD_TARGETS {
+        bail!("落地目标数量超过上限 {MAX_FORWARD_TARGETS}");
+    }
+    Ok(out)
 }
 
 pub fn parse_counter_comment(comment: &str) -> Option<(i64, String, String, String)> {
@@ -539,6 +753,8 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: false,
                     allow_private_target: true,
+                    targets: Vec::new(),
+                    strategy: String::new(),
                 },
                 NftForwardRule {
                     forward_id: 2,
@@ -549,6 +765,8 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: false,
                     allow_private_target: true,
+                    targets: Vec::new(),
+                    strategy: String::new(),
                 },
                 NftForwardRule {
                     forward_id: 1,
@@ -559,8 +777,11 @@ mod tests {
                     protocols: vec!["udp".into(), "tcp".into()],
                     paused: false,
                     allow_private_target: true,
+                    targets: Vec::new(),
+                    strategy: String::new(),
                 },
             ],
+            ..Default::default()
         };
         let rendered = render_forward_table(&plan);
         assert!(rendered.contains("meta nfproto ipv4 fib daddr type local tcp dport 1000 counter ct mark set 0x464c5958 dnat ip to 10.0.0.2:2000"));
@@ -588,6 +809,8 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: true,
                     allow_private_target: true,
+                    targets: Vec::new(),
+                    strategy: String::new(),
                 },
                 NftForwardRule {
                     forward_id: 11,
@@ -598,8 +821,11 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: false,
                     allow_private_target: true,
+                    targets: Vec::new(),
+                    strategy: String::new(),
                 },
             ],
+            ..Default::default()
         };
         let script = render_atomic_apply_with_quota_script(&plan);
         let flush_idx = script.find("flush table inet flyx_quota").expect("flush quota table missing");
@@ -657,6 +883,8 @@ mod tests {
             protocols: vec!["tcp".into()],
             paused: false,
             allow_private_target: true,
+            targets: Vec::new(),
+            strategy: String::new(),
         }
     }
 
@@ -666,6 +894,7 @@ mod tests {
             generation: "g".into(),
             node_id: 1,
             rules,
+            ..Default::default()
         };
         assert!(validate_forward_plan(&plan(vec![valid_rule(1, 1000)])).is_ok());
         assert!(validate_forward_plan(&plan(vec![])).is_ok());
@@ -707,8 +936,108 @@ mod tests {
         let rules: Vec<NftForwardRule> = (0..=MAX_NFT_FORWARD_RULES as i64)
             .map(|i| valid_rule(i + 1, 1000 + (i % 60000) as u16))
             .collect();
-        let plan = NftForwardPlan { generation: "g".into(), node_id: 1, rules };
+        let plan = NftForwardPlan { generation: "g".into(), node_id: 1, rules, ..Default::default() };
         assert!(validate_forward_plan(&plan).is_err());
+    }
+
+    #[test]
+    fn render_multi_target_strategies() {
+        use crate::protocol::NftTarget;
+        let mut rule = valid_rule(1, 10001);
+        rule.target_host = "10.0.0.2".into();
+        rule.target_port = 443;
+        rule.targets = vec![
+            NftTarget { host: "10.0.0.2".into(), port: 443 },
+            NftTarget { host: "10.0.0.3".into(), port: 8443 },
+        ];
+        rule.protocols = vec!["tcp".into()];
+
+        rule.strategy = "round".into();
+        let plan = NftForwardPlan { generation: "g".into(), node_id: 1, rules: vec![rule.clone()], ..Default::default() };
+        let rendered = render_forward_table(&plan);
+        assert!(rendered.contains("dnat ip to numgen inc mod 2 map { 0 : 10.0.0.2 . 443, 1 : 10.0.0.3 . 8443 }"), "{rendered}");
+        // One counter rule per target, same comment -> aggregated billing.
+        assert_eq!(rendered.matches("ip daddr 10.0.0.2 tcp dport 443 counter").count(), 2);
+        assert_eq!(rendered.matches("ip daddr 10.0.0.3 tcp dport 8443 counter").count(), 2);
+
+        rule.strategy = "rand".into();
+        let plan = NftForwardPlan { generation: "g".into(), node_id: 1, rules: vec![rule.clone()], ..Default::default() };
+        assert!(render_forward_table(&plan).contains("numgen random mod 2 map"));
+
+        // 主备 renders the first (agent-chosen) target only.
+        rule.strategy = "fifo".into();
+        let plan = NftForwardPlan { generation: "g".into(), node_id: 1, rules: vec![rule], ..Default::default() };
+        let rendered = render_forward_table(&plan);
+        assert!(rendered.contains("dnat ip to 10.0.0.2:443"));
+        assert!(!rendered.contains("numgen"));
+    }
+
+    #[test]
+    fn render_listen_addr_and_egress_snat() {
+        let mut rule = valid_rule(1, 10001);
+        rule.protocols = vec!["tcp".into(), "udp".into()];
+        let plan = NftForwardPlan {
+            generation: "g".into(),
+            node_id: 1,
+            rules: vec![rule],
+            egress: "203.0.113.9".into(),
+            tcp_listen_addr: "192.0.2.10".into(),
+            udp_listen_addr: "[::]".into(),
+        };
+        let rendered = render_forward_table(&plan);
+        // TCP pinned to the listen address, UDP wildcard.
+        assert!(rendered.contains("ip daddr 192.0.2.10 tcp dport 10001"), "{rendered}");
+        assert!(rendered.contains("meta nfproto ipv4 fib daddr type local udp dport 10001"));
+        // Egress IP SNATs instead of masquerade.
+        assert!(rendered.contains("snat ip to 203.0.113.9"));
+        assert!(!rendered.contains("masquerade"));
+    }
+
+    #[test]
+    fn validate_targets_strategy_egress_listen() {
+        use crate::protocol::NftTarget;
+        let plan = |rules: Vec<NftForwardRule>| NftForwardPlan {
+            generation: "g".into(), node_id: 1, rules, ..Default::default()
+        };
+        let mut r = valid_rule(1, 1000);
+        r.targets = (0..=MAX_FORWARD_TARGETS)
+            .map(|i| NftTarget { host: format!("10.0.0.{i}"), port: 443 })
+            .collect();
+        assert!(validate_forward_plan(&plan(vec![r.clone()])).is_err());
+        r.targets.truncate(2);
+        r.strategy = "bogus".into();
+        assert!(validate_forward_plan(&plan(vec![r.clone()])).is_err());
+        r.strategy = "round".into();
+        assert!(validate_forward_plan(&plan(vec![r.clone()])).is_ok());
+
+        let mut p = plan(vec![r]);
+        p.egress = "eth0; rm -rf".into();
+        assert!(validate_forward_plan(&p).is_err());
+        p.egress = "eth0".into();
+        assert!(validate_forward_plan(&p).is_ok());
+        p.tcp_listen_addr = "not-an-ip".into();
+        assert!(validate_forward_plan(&p).is_err());
+        p.tcp_listen_addr = "[::]".into();
+        assert!(validate_forward_plan(&p).is_ok());
+    }
+
+    #[test]
+    fn parse_multi_targets() {
+        assert_eq!(
+            parse_multi_target("1.2.3.4:443, example.com:8443\n1.2.3.4:443").unwrap(),
+            vec![("1.2.3.4".to_string(), 443), ("example.com".to_string(), 8443)]
+        );
+        assert_eq!(
+            parse_multi_target("[2001:db8::1]:443").unwrap(),
+            vec![("2001:db8::1".to_string(), 443)]
+        );
+        assert!(parse_multi_target("").is_err());
+        assert!(parse_multi_target("1.2.3.4:443,bad host:80").is_err());
+        let many = (0..=MAX_FORWARD_TARGETS)
+            .map(|i| format!("10.0.0.{i}:443"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_multi_target(&many).is_err());
     }
 
     #[test]

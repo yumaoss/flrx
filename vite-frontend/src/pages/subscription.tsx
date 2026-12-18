@@ -61,6 +61,7 @@ import {
   previewSubscription,
   resetSubscription,
   resetSubscriptionTraffic,
+  rotateClientCredential,
   saveSubscription,
 } from "@/api";
 import { AnimatedPage } from "@/components/animated-page";
@@ -734,7 +735,7 @@ function Editor({
                 </div>
                 <p className="text-xs text-default-500">
                   上传 +
-                  下载合计，用完自动断开；在服务器上按用户统计，仅支持多用户协议
+                  下载合计，用完自动断开。仅统计多用户协议（VLESS/VMess/Trojan/Hysteria2/TUIC/AnyTLS/Naive/SOCKS/HTTP 及开启订阅用户的 Shadowsocks）的流量（含链式中转）；WireGuard、Snell、Mieru、共享密码 Shadowsocks 不计入限额。sing-box 内核需 with_v2ray_api 自定义构建才计量，官方构建不计入
                 </p>
               </div>
             </Section>
@@ -766,7 +767,7 @@ function Editor({
             >
               <div className="space-y-1">
                 <label className="text-sm font-medium" htmlFor="sub-max-ip">
-                  {t("同时在线 IP 上限")}
+                  {t("同时在线 IP 上限（暂不支持）")}
                 </label>
                 <QuickPickRow
                   picks={[
@@ -781,7 +782,8 @@ function Editor({
                   ]}
                 >
                   <input
-                    className="block h-10 w-full rounded-lg border border-divider bg-background px-2 pr-9 text-sm"
+                    className="block h-10 w-full rounded-lg border border-divider bg-background px-2 pr-9 text-sm opacity-60"
+                    disabled
                     id="sub-max-ip"
                     inputMode="numeric"
                     placeholder={t("不限")}
@@ -798,7 +800,7 @@ function Editor({
                 </QuickPickRow>
                 <p className="text-xs text-default-500">
                   {t(
-                    "跨所有服务器合并统计（IPv6 按 /64 合并），连续 2 个采集周期超限后触发处理，避免切换网络误杀",
+                    "在线 IP 统计暂不支持：内核不提供 per-user 源 IP，设置上限不会自动开启追踪，也不会触发超限处理。24 小时拉取 IP 限制可用。",
                   )}
                 </p>
               </div>
@@ -1468,6 +1470,19 @@ function Editor({
                       拖动节点左侧的手柄，保存后只调整这条订阅里的节点顺序。
                     </p>
                   )}
+                  {preview.scriptError && (
+                    <p className="rounded-lg bg-danger-50 px-3 py-2 text-xs text-danger dark:bg-danger-500/10">
+                      {preview.scriptError}；订阅会先不经过脚本输出
+                    </p>
+                  )}
+                  {preview.warnings?.map((w) => (
+                    <p
+                      key={w}
+                      className="rounded-lg bg-warning-50 px-3 py-2 text-xs text-warning-700 dark:bg-warning-500/10 dark:text-warning"
+                    >
+                      {w}
+                    </p>
+                  ))}
                   {preview.inactiveRelays &&
                     preview.inactiveRelays.length > 0 && (
                       <p className="text-xs text-warning">
@@ -2354,6 +2369,42 @@ export default function SubscriptionPage() {
         search={query}
         onSearch={setQuery}
       >
+        <ToolbarButton
+          onPress={() => {
+            if (
+              window.confirm(
+                tr(
+                  "轮换管理员凭据？已分发的管理员节点配置将立即失效，需重新复制分享链接。",
+                ),
+              )
+            ) {
+              void rotateClientCredential("admin").then((res) => {
+                if (res.code !== 0) toast.error(res.msg || tr("操作失败"));
+                else toast.success(tr("管理员凭据已轮换"));
+              });
+            }
+          }}
+        >
+          {tr("轮换管理员凭据")}
+        </ToolbarButton>
+        <ToolbarButton
+          onPress={() => {
+            if (
+              window.confirm(
+                tr(
+                  "轮换全局凭据？已分发的全局订阅节点配置将立即失效，需重新拉取订阅。",
+                ),
+              )
+            ) {
+              void rotateClientCredential("global").then((res) => {
+                if (res.code !== 0) toast.error(res.msg || tr("操作失败"));
+                else toast.success(tr("全局凭据已轮换"));
+              });
+            }
+          }}
+        >
+          {tr("轮换全局凭据")}
+        </ToolbarButton>
         <ToolbarButton onPress={() => setTemplatesOpen(true)}>
           <LayoutTemplate className="h-3.5 w-3.5" />
           {tr("模板")}

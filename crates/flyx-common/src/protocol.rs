@@ -78,6 +78,9 @@ pub struct SystemInfo {
     pub host: Option<HostFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_version: Option<String>,
+    /// Default-route interface name (e.g. "eth0"); empty when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nic: String,
 }
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -114,14 +117,47 @@ pub struct CommandResponse {
 
 // ─── Agent Kernel-Mode nftables Forwarding Protocol ───────────────────
 
+/// One landing target of a (possibly multi-target) forward rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NftTarget {
+    pub host: String,
+    pub port: u16,
+}
+
+/// Multi-target selection strategy values stored in
+/// `NftForwardRule::strategy` / `forward.strategy`.
+pub const STRATEGY_FIFO: &str = "fifo"; // 主备: first healthy target
+pub const STRATEGY_ROUND: &str = "round"; // 轮询: numgen inc
+pub const STRATEGY_RAND: &str = "rand"; // 随机: numgen random
+
+/// Normalize a strategy string; unknown/empty values mean 主备 (fifo),
+/// matching the historical DB default.
+pub fn normalized_strategy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        STRATEGY_ROUND => STRATEGY_ROUND,
+        STRATEGY_RAND => STRATEGY_RAND,
+        _ => STRATEGY_FIFO,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NftForwardRule {
     pub forward_id: i64,
     pub in_port: u16,
     #[serde(default)]
     pub bind_ip: String,
+    /// First target, kept for wire compatibility with older agents.
     pub target_host: String,
     pub target_port: u16,
+    /// All landing targets when the forward has more than one
+    /// (empty = single target in target_host/target_port). Newer
+    /// agents resolve/render every entry; older agents ignore this
+    /// field and keep forwarding to the first target only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<NftTarget>,
+    /// Multi-target strategy: fifo | round | rand (see constants).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub strategy: String,
     #[serde(default = "default_protocols")]
     pub protocols: Vec<String>,
     #[serde(default)]
@@ -131,6 +167,21 @@ pub struct NftForwardRule {
     /// authorized; metadata/loopback/link-local are always rejected.
     #[serde(default)]
     pub allow_private_target: bool,
+}
+
+impl NftForwardRule {
+    /// Effective target list: `targets` when populated, otherwise the
+    /// legacy single target_host/target_port pair.
+    pub fn effective_targets(&self) -> Vec<NftTarget> {
+        if self.targets.is_empty() {
+            vec![NftTarget {
+                host: self.target_host.clone(),
+                port: self.target_port,
+            }]
+        } else {
+            self.targets.clone()
+        }
+    }
 }
 
 fn default_protocols() -> Vec<String> {
@@ -145,6 +196,20 @@ pub struct NftForwardPlan {
     pub node_id: i64,
     #[serde(default)]
     pub rules: Vec<NftForwardRule>,
+    /// Node egress selection (`node.interface_name`): an IP literal
+    /// SNATs forwarded traffic to that source address; an interface
+    /// name is resolved by the agent to that interface's primary IP
+    /// and SNATs to it. Empty = masquerade (historical behavior).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub egress: String,
+    /// Node TCP listen address (`node.tcp_listen_addr`): a specific IP
+    /// restricts TCP DNAT to packets addressed to it; wildcard forms
+    /// ("", "[::]", "0.0.0.0", "::") accept any local address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tcp_listen_addr: String,
+    /// Node UDP listen address; same semantics as tcp_listen_addr.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub udp_listen_addr: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,11 +247,13 @@ pub struct GitHubReleaseSpec {
     #[serde(default)]
     pub tag: String,
     pub asset: String,
-    #[serde(default)]
-    pub proxy: String,
+    // The old `proxy` mirror/relay field is gone: restricted-network
+    // downloads go through the panel file cache instead (see
+    // `KernelDownload::panel_tokens`). An old panel still sending
+    // `proxy` is tolerated — serde ignores unknown fields.
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct KernelDownload {
     pub url: String,
     #[serde(rename = "checksumUrl", default)]
@@ -200,6 +267,41 @@ pub struct KernelDownload {
     pub sha256: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GitHubReleaseSpec>,
+    /// Panel file-cache download tokens, keyed by the *mapped* arch
+    /// name (the `arch_map` value for this host, same key space as
+    /// `sha256`). When an entry exists for the host's mapped arch,
+    /// the agent fetches the archive from its own configured panel
+    /// origin — `GET {panel}/api/v1/open_api/kernel/file/{sha256}
+    /// ?token=...` — instead of the GitHub/official URL, and never
+    /// falls back to direct download on failure. The pinned
+    /// `sha256` for that arch is both the cache key and the
+    /// verification hash. Tokens are short-lived credentials.
+    /// Absent on old panels (agent downloads directly).
+    #[serde(rename = "panelTokens", default, skip_serializing_if = "HashMap::is_empty")]
+    pub panel_tokens: HashMap<String, String>,
+}
+
+// Manual Debug: panel tokens are credentials and must never reach a
+// log. Arch keys are shown (they identify which entries exist);
+// values are redacted.
+impl std::fmt::Debug for KernelDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut panel_arches: Vec<&String> = self.panel_tokens.keys().collect();
+        panel_arches.sort();
+        f.debug_struct("KernelDownload")
+            .field("url", &self.url)
+            .field("checksum_url", &self.checksum_url)
+            .field("archive", &self.archive)
+            .field("bin_name", &self.bin_name)
+            .field("arch_map", &self.arch_map)
+            .field("sha256", &self.sha256)
+            .field("github", &self.github)
+            .field(
+                "panel_tokens",
+                &format!("{{arches: {panel_arches:?}, tokens: <redacted>}}"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -227,7 +329,7 @@ pub struct KernelFile {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct GeoFile {
     pub name: String,
     pub url: String,
@@ -235,6 +337,34 @@ pub struct GeoFile {
     /// without a valid hash. Default keeps old panels compatible.
     #[serde(default)]
     pub sha256: String,
+    /// Panel file-cache download token. When non-empty the agent
+    /// fetches the file from its own configured panel origin —
+    /// `GET {panel}/api/v1/open_api/kernel/file/{sha256}?token=...`
+    /// — instead of `url` (which may then be empty: panel cache
+    /// direct supply), and never falls back to the URL on failure.
+    /// Short-lived credential. Absent on old panels.
+    #[serde(rename = "panelToken", default, skip_serializing_if = "String::is_empty")]
+    pub panel_token: String,
+}
+
+// Manual Debug: the panel token is a credential and must never
+// reach a log.
+impl std::fmt::Debug for GeoFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeoFile")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("sha256", &self.sha256)
+            .field(
+                "panel_token",
+                &if self.panel_token.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -253,6 +383,24 @@ pub struct KernelPort {
     pub limit_up_mbps: i32,
     #[serde(rename = "limitDownMbps", default)]
     pub limit_down_mbps: i32,
+}
+
+/// Per-subscription traffic metering runs over each kernel's own
+/// stats API (xray StatsService / sing-box v2ray_api), queried by the
+/// agent on loopback. The previous SO_MARK/routing_mark + nft counter
+/// scheme never counted: kernels run under a dedicated uid with only
+/// CAP_NET_BIND_SERVICE, and SO_MARK requires CAP_NET_ADMIN, which a
+/// kernel must never hold (it could rewrite the nft guard itself).
+/// The panel picks a loopback stats port per kernel (avoiding every
+/// inbound/forward/mux port on the node) and lists the subscription
+/// ids to meter; the agent queries `user>>>sub-{id}>>>traffic>>>*`
+/// counters, settles kernel-restart resets into monotonic totals,
+/// and reports them as UserCounter samples.
+pub const STATS_PORT_RANGE_START: u16 = 29100;
+pub const STATS_PORT_RANGE_END: u16 = 29200;
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -275,8 +423,14 @@ pub struct KernelApplyRequest {
     pub enabled: bool,
     #[serde(default)]
     pub ports: Vec<KernelPort>,
-    #[serde(rename = "userMarks", default, skip_serializing_if = "Vec::is_empty")]
-    pub user_marks: Vec<i64>,
+    /// Loopback stats API port rendered into the kernel config
+    /// (0 = no stats API, e.g. snell/mieru or no metered users).
+    #[serde(rename = "statsPort", default, skip_serializing_if = "is_zero_u16")]
+    pub stats_port: u16,
+    /// Subscription ids whose per-user stats counters the agent
+    /// collects from this kernel.
+    #[serde(rename = "statsUsers", default, skip_serializing_if = "Vec::is_empty")]
+    pub stats_users: Vec<i64>,
     #[serde(rename = "geoData", default, skip_serializing_if = "Vec::is_empty")]
     pub geo_data: Vec<GeoFile>,
 }
@@ -381,6 +535,11 @@ pub struct KernelStatus {
     pub counters: Vec<KernelCounter>,
     #[serde(default)]
     pub users: Vec<UserCounter>,
+    /// Why per-user stats collection failed/degraded this round
+    /// (empty = healthy or nothing to meter). Surfaced so a broken
+    /// metering chain is visible instead of silently billing zero.
+    #[serde(rename = "statsError", default, skip_serializing_if = "String::is_empty")]
+    pub stats_error: String,
     #[serde(rename = "userIps", default)]
     pub user_ips: Vec<UserOnlineIp>,
     #[serde(default)]
@@ -443,10 +602,144 @@ pub struct ServiceCheckRequest {
     pub allow_private: bool,
 }
 
+/// Panel-channel release download (for agents that cannot reach
+/// GitHub, e.g. port 443 blocked): the panel has cached the release
+/// bundle + checksums.txt and issues a short-lived token for
+/// `GET {panel}/api/v1/open_api/agent/release/v{version}/{file}?token=…`.
+/// Only the token and the bundle's pinned SHA-256 cross the wire —
+/// never a URL: the agent builds the endpoint from its own panel
+/// config, refuses redirects, and requires checksums.txt to agree
+/// with `sha256` before installing anything.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct PanelDownloadRequest {
+    /// Short-lived download token for the panel release endpoint.
+    #[serde(default)]
+    pub token: String,
+    /// Expected SHA-256 (64 hex) of the release bundle for the
+    /// agent's architecture, as pinned by the panel from the
+    /// official checksums.txt.
+    #[serde(default)]
+    pub sha256: String,
+}
+
+// Manual Debug: the token is a credential and must never reach a log.
+impl std::fmt::Debug for PanelDownloadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PanelDownloadRequest")
+            .field("token", &"<redacted>")
+            .field("sha256", &self.sha256)
+            .finish()
+    }
+}
+
+/// Panel -> agent: upgrade the agent binary to a published release.
+/// Only the version crosses the wire; the agent constructs the
+/// official GitHub release URL itself and verifies checksums.txt,
+/// so a compromised panel cannot point the agent at arbitrary code.
+/// When `panel_download` is present the bundle is instead fetched
+/// from the panel itself (see [`PanelDownloadRequest`]); the base
+/// URL still comes from the agent's own config, never the panel.
+/// Absent on old panels (agent uses GitHub); ignored by old agents.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentUpgradeRequest {
+    #[serde(default)]
+    pub version: String,
+    /// Explicit admin confirmation for installing an older release.
+    #[serde(default, rename = "allowDowngrade")]
+    pub allow_downgrade: bool,
+    #[serde(default, rename = "panelDownload", skip_serializing_if = "Option::is_none")]
+    pub panel_download: Option<PanelDownloadRequest>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TuneApplyRequest {
     #[serde(default)]
     pub profile: String,
     #[serde(default)]
     pub sysctl: HashMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_upgrade_panel_download_compat() {
+        // Old panel: no panelDownload field -> None (GitHub channel).
+        let req: AgentUpgradeRequest =
+            serde_json::from_str(r#"{"version":"4.1.0","allowDowngrade":true}"#).unwrap();
+        assert!(req.panel_download.is_none());
+        // New panel: panelDownload parsed.
+        let req: AgentUpgradeRequest = serde_json::from_str(
+            r#"{"version":"4.1.0","panelDownload":{"token":"abc123","sha256":"d7d09a548f227f1a2e87aa34abec0a46cc47f6e58d39a456ddcbd9c982adf4fb"}}"#,
+        )
+        .unwrap();
+        let pd = req.panel_download.unwrap();
+        assert_eq!(pd.token, "abc123");
+        assert_eq!(pd.sha256.len(), 64);
+        // Serializing without panel download omits the field, so an
+        // old agent sees exactly the old wire shape.
+        let wire = serde_json::to_string(&AgentUpgradeRequest {
+            version: "4.1.0".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!wire.contains("panelDownload"), "{wire}");
+    }
+
+    #[test]
+    fn kernel_download_panel_tokens_compat() {
+        // Old panel: no panelTokens, and the removed github.proxy
+        // mirror field is still sent — both must parse (unknown
+        // fields are ignored), with no panel channel selected.
+        let dl: KernelDownload = serde_json::from_str(
+            r#"{"url":"https://github.com/a/b/releases/download/v1/x.zip","archive":"zip","binName":"xray","sha256":{"amd64":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"github":{"repo":"a/b","tag":"v1","asset":"x.zip","proxy":"https://panel.example.com/api/v1/open_api/gh/"}}"#,
+        )
+        .unwrap();
+        assert!(dl.panel_tokens.is_empty());
+        assert_eq!(dl.github.as_ref().unwrap().repo, "a/b");
+        // Re-serializing drops the dead proxy field and omits the
+        // empty panelTokens, so the wire shape stays minimal.
+        let wire = serde_json::to_string(&dl).unwrap();
+        assert!(!wire.contains("proxy"), "{wire}");
+        assert!(!wire.contains("panelTokens"), "{wire}");
+
+        // New panel: panelTokens keyed by mapped arch.
+        let dl: KernelDownload = serde_json::from_str(
+            r#"{"url":"","archive":"zip","binName":"xray","archMap":{"amd64":"64"},"sha256":{"64":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"panelTokens":{"64":"tok-secret-1","arm64-v8a":"tok-secret-2"}}"#,
+        )
+        .unwrap();
+        assert_eq!(dl.panel_tokens.get("64").map(String::as_str), Some("tok-secret-1"));
+        assert_eq!(dl.panel_tokens.len(), 2);
+        let wire = serde_json::to_string(&dl).unwrap();
+        assert!(wire.contains("\"panelTokens\""), "{wire}");
+        // Debug never leaks token values, only arch keys.
+        let dbg = format!("{dl:?}");
+        assert!(!dbg.contains("tok-secret"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+    }
+
+    #[test]
+    fn geo_file_panel_token_compat() {
+        // Old panel: no panelToken field.
+        let geo: GeoFile = serde_json::from_str(
+            r#"{"name":"geoip.dat","url":"https://github.com/a/b/geoip.dat","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+        )
+        .unwrap();
+        assert!(geo.panel_token.is_empty());
+        let wire = serde_json::to_string(&geo).unwrap();
+        assert!(!wire.contains("panelToken"), "{wire}");
+
+        // New panel: cache-direct supply, url may be empty.
+        let geo: GeoFile = serde_json::from_str(
+            r#"{"name":"geoip.dat","url":"","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","panelToken":"geo-tok-secret"}"#,
+        )
+        .unwrap();
+        assert_eq!(geo.panel_token, "geo-tok-secret");
+        let wire = serde_json::to_string(&geo).unwrap();
+        assert!(wire.contains("\"panelToken\":\"geo-tok-secret\""), "{wire}");
+        let dbg = format!("{geo:?}");
+        assert!(!dbg.contains("geo-tok-secret"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+    }
 }

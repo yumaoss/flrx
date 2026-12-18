@@ -31,6 +31,31 @@ pub fn derive_ss2022_user_psk(inbound_id: i64, client_password: &str, key_len: u
     general_purpose::STANDARD.encode(&digest[..key_len.min(digest.len())])
 }
 
+/// True for nodes imported from a remote subscription source
+/// (`_sourceId > 0`, set by collect). Per-subscription credential
+/// overrides must never be applied to them: the client would present
+/// this subscription's uuid/password/username to the upstream
+/// operator (leaking a credential that is valid on our own nodes)
+/// and authentication there would fail anyway. Nodes without the
+/// metadata (admin preview, tests) are own nodes.
+pub(crate) fn node_is_remote(node: &ShareNode) -> bool {
+    // `_external` covers manual imports and keepNodes survivors whose
+    // source_id was zeroed; `_sourceId > 0` covers remote-source rows.
+    node.extra.get("_external").and_then(|v| v.as_bool()).unwrap_or(false)
+        || node.extra.get("_sourceId").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+}
+
+/// UUID a client should present: per-subscription override for own
+/// nodes only, otherwise the node's own stored uuid.
+pub(crate) fn effective_uuid<'a>(node: &'a ShareNode, uuid_override: Option<&'a str>) -> &'a str {
+    if !node_is_remote(node) {
+        if let Some(u) = uuid_override.filter(|s| !s.is_empty()) {
+            return u;
+        }
+    }
+    node.settings.get("uuid").and_then(|v| v.as_str()).unwrap_or("")
+}
+
 /// Password a client should present for this node.
 ///
 /// Multi-user protocols use the per-subscription password. Single-credential
@@ -45,7 +70,11 @@ pub fn effective_client_password(node: &ShareNode, pwd_override: Option<&str>) -
         .get("password")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let client_pwd = pwd_override.filter(|s| !s.is_empty());
+    let client_pwd = if node_is_remote(node) {
+        None
+    } else {
+        pwd_override.filter(|s| !s.is_empty())
+    };
     match node.protocol.as_str() {
         "snell" | "wireguard" => inbound_pwd.to_string(),
         "shadowsocks" => {
@@ -54,15 +83,473 @@ pub fn effective_client_password(node: &ShareNode, pwd_override: Option<&str>) -
                 .get("method")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if !ss_subscription_users_enabled(&node.settings, method) {
+                // Switch off: one shared inbound password for everyone;
+                // revocation rotates it (see render::reconcile).
+                return inbound_pwd.to_string();
+            }
             match (crate::kernel::ss2022_key_len(method), client_pwd) {
                 (Some(key_len), Some(cp)) => format!(
                     "{inbound_pwd}:{}",
                     derive_ss2022_user_psk(node.id, cp, key_len)
                 ),
+                // Legacy AEAD methods on Xray carry per-user passwords
+                // in the inbound client list, so the subscription
+                // password itself is the client credential.
+                (None, Some(cp)) => cp.to_string(),
                 _ => inbound_pwd.to_string(),
             }
         }
         _ => client_pwd.unwrap_or(inbound_pwd).to_string(),
+    }
+}
+
+
+/// Whether this Shadowsocks inbound renders per-subscription users.
+///
+/// The `ssSubscriptionUsers` switch is explicit when present. When it
+/// is absent (inbounds created before the switch existed, imported
+/// nodes) the historical behaviour is kept: SS-2022 multi-user on,
+/// legacy methods shared-password. The frontend now always sends the
+/// boolean for Xray Shadowsocks, and defaults the form from the same
+/// rule, so editing a legacy inbound does not silently flip it.
+pub fn ss_subscription_users_enabled(settings: &Value, method: &str) -> bool {
+    match settings.get("ssSubscriptionUsers") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(v)) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => crate::kernel::ss2022_key_len(method).is_some(),
+    }
+}
+
+/// Parse a Hysteria2 port-hopping range ("20000-30000" / "20000:30000").
+/// Bounds mirror the agent's nft validation: start >= 1024 (never the
+/// reserved range), end <= 65535, span <= 16384 ports.
+pub fn parse_port_hopping(raw: &str) -> Result<Option<(u16, u16)>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = raw.split(['-', ':']);
+    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!(
+            "端口跳跃格式应为 起始-结束（例如 20000-30000），当前: {raw}"
+        ));
+    };
+    let parse = |v: &str| -> Result<u32, String> {
+        v.trim()
+            .parse::<u32>()
+            .map_err(|_| format!("端口跳跃格式应为 起始-结束（例如 20000-30000），当前: {raw}"))
+    };
+    let (from, to) = (parse(a)?, parse(b)?);
+    if from < 1024 || to > 65535 || from >= to {
+        return Err(format!(
+            "端口跳跃范围非法: {raw}（需 1024 <= 起始 < 结束 <= 65535）"
+        ));
+    }
+    if to - from > 16_384 {
+        return Err(format!(
+            "端口跳跃范围 {raw} 过宽（上限 16384 个端口）"
+        ));
+    }
+    Ok(Some((from as u16, to as u16)))
+}
+
+/// Resolve the address clients should dial for an inbound, honouring
+/// `shareAddressMode`:
+/// - `custom`: the admin-entered share host;
+/// - `ipv4` / `ipv6`: the node's address of that family (falling back
+///   to `server_ip` when it already is that family);
+/// - `auto` (default): share host, then the node's main address.
+/// Returns `(address, fell_back)`: when the requested family/custom
+/// host is missing the auto address is used and `fell_back` is true
+/// so callers can label it instead of silently serving another
+/// address than the admin selected.
+pub fn resolve_share_address(
+    mode: &str,
+    share_host: &str,
+    server_ip: &str,
+    server_ip_v4: &str,
+    server_ip_v6: &str,
+) -> (String, bool) {
+    let clean = |v: &str| v.trim().trim_matches(['[', ']']).to_string();
+    let (share_host, server_ip, v4, v6) = (
+        clean(share_host),
+        clean(server_ip),
+        clean(server_ip_v4),
+        clean(server_ip_v6),
+    );
+    let auto = [share_host.clone(), server_ip.clone(), v4.clone(), v6.clone()]
+        .into_iter()
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    let is_v4 = |v: &str| v.parse::<std::net::Ipv4Addr>().is_ok();
+    let is_v6 = |v: &str| v.parse::<std::net::Ipv6Addr>().is_ok();
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "custom" => {
+            if share_host.is_empty() {
+                (auto, true)
+            } else {
+                (share_host, false)
+            }
+        }
+        "ipv4" => {
+            if !v4.is_empty() {
+                (v4, false)
+            } else if is_v4(&server_ip) {
+                (server_ip, false)
+            } else {
+                (auto, true)
+            }
+        }
+        "ipv6" => {
+            if !v6.is_empty() {
+                (v6, false)
+            } else if is_v6(&server_ip) {
+                (server_ip, false)
+            } else {
+                (auto, true)
+            }
+        }
+        _ => (auto, false),
+    }
+}
+
+/// Port-hopping range configured on a native inbound's settings
+/// (`portHopping`), validated. Imported nodes use `ports`/`mport`
+/// client fields instead and are not re-validated here.
+pub fn settings_port_hopping(settings: &Value) -> Result<Option<(u16, u16)>, String> {
+    match settings.get("portHopping") {
+        Some(Value::String(v)) => parse_port_hopping(v),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err("端口跳跃必须是起始-结束字符串".into()),
+    }
+}
+
+/// Snell v6 traffic-shaping mode from settings, when set and valid.
+/// Only meaningful with snellVersion 6; callers gate on the version.
+pub fn snell_mode(settings: &Value) -> Option<&'static str> {
+    match settings
+        .get("snellMode")
+        .or_else(|| settings.get("mode"))
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("default") => Some("default"),
+        Some("unshaped") => Some("unshaped"),
+        Some("unsafe-raw") => Some("unsafe-raw"),
+        _ => None,
+    }
+}
+
+/// Mieru client multiplexing level (client-side only; mita has no
+/// such server setting), validated against the known enum.
+pub fn mieru_multiplexing(settings: &Value) -> Option<&'static str> {
+    match settings
+        .get("mieruMultiplexing")
+        .or_else(|| settings.get("multiplexing"))
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("MULTIPLEXING_OFF") => Some("MULTIPLEXING_OFF"),
+        Some("MULTIPLEXING_LOW") => Some("MULTIPLEXING_LOW"),
+        Some("MULTIPLEXING_MIDDLE") => Some("MULTIPLEXING_MIDDLE"),
+        Some("MULTIPLEXING_HIGH") => Some("MULTIPLEXING_HIGH"),
+        _ => None,
+    }
+}
+
+/// Mieru client handshake mode (client-side only), validated.
+pub fn mieru_handshake_mode(settings: &Value) -> Option<&'static str> {
+    match settings
+        .get("mieruHandshakeMode")
+        .or_else(|| settings.get("handshakeMode"))
+        .or_else(|| settings.get("handshake-mode"))
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("HANDSHAKE_STANDARD") => Some("HANDSHAKE_STANDARD"),
+        Some("HANDSHAKE_NO_WAIT") => Some("HANDSHAKE_NO_WAIT"),
+        _ => None,
+    }
+}
+
+// ---------- shared field accessors ----------
+//
+// Imported nodes keep client-side fields (fingerprint, short-id,
+// insecure, obfs/plugin, port hopping, alterId, ws host, ...) in the
+// same settings/transport/security JSON the panel stores for native
+// inbounds, under the canonical keys used below. Renderers in
+// subscription.rs read through these accessors so every alias an
+// importer may have produced is honoured in one place.
+
+pub(crate) fn value_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|k| v.get(k).and_then(|x| x.as_str()))
+        .find(|s| !s.is_empty())
+}
+
+pub(crate) fn value_bool(v: &Value, keys: &[&str]) -> Option<bool> {
+    for k in keys {
+        match v.get(k) {
+            Some(Value::Bool(b)) => return Some(*b),
+            Some(Value::Number(n)) => return Some(n.as_i64().unwrap_or(0) != 0),
+            Some(Value::String(s)) => {
+                return Some(matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ))
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) fn value_i64(v: &Value, keys: &[&str]) -> Option<i64> {
+    for k in keys {
+        match v.get(k) {
+            Some(Value::Number(n)) => {
+                if let Some(i) = n.as_i64() {
+                    return Some(i);
+                }
+            }
+            Some(Value::String(s)) => {
+                if let Ok(i) = s.trim().trim_start_matches('v').parse::<i64>() {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// String list from an array value or a comma-separated string.
+pub(crate) fn value_str_list(v: &Value, keys: &[&str]) -> Vec<String> {
+    for k in keys {
+        match v.get(k) {
+            Some(Value::Array(items)) => {
+                let out: Vec<String> = items
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                return s
+                    .split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+pub(crate) fn node_sni(node: &ShareNode) -> &str {
+    value_str(&node.security, &["sni", "serverName", "servername", "tlsHost"])
+        .or_else(|| {
+            node.security
+                .get("serverNames")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+}
+
+pub(crate) fn node_fingerprint(node: &ShareNode) -> &str {
+    value_str(
+        &node.security,
+        &["fingerprint", "fp", "clientFingerprint", "client-fingerprint"],
+    )
+    .unwrap_or("")
+}
+
+pub(crate) fn node_insecure(node: &ShareNode) -> bool {
+    value_bool(
+        &node.security,
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow-insecure",
+            "skipCertVerify",
+            "skip-cert-verify",
+        ],
+    )
+    .unwrap_or(false)
+}
+
+pub(crate) fn node_alpn(node: &ShareNode) -> Vec<String> {
+    let mut out = value_str_list(&node.security, &["alpn"]);
+    if out.is_empty() {
+        out = value_str_list(&node.settings, &["alpn"]);
+    }
+    out
+}
+
+pub(crate) fn node_public_key(node: &ShareNode) -> &str {
+    value_str(
+        &node.security,
+        &["realityPublicKey", "publicKey", "public-key", "pbk"],
+    )
+    .unwrap_or("")
+}
+
+pub(crate) fn node_short_id(node: &ShareNode) -> &str {
+    value_str(&node.security, &["shortId", "short-id", "sid"])
+        .or_else(|| {
+            ["realityShortIds", "shortIds"]
+                .iter()
+                .filter_map(|k| node.security.get(k).and_then(|v| v.as_array()))
+                .filter_map(|a| a.first().and_then(|v| v.as_str()))
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+}
+
+pub(crate) fn node_alter_id(node: &ShareNode) -> i64 {
+    value_i64(&node.settings, &["alterId", "aid"]).unwrap_or(0)
+}
+
+/// Username for socks/http/mieru/naive: the per-subscription override
+/// wins (native inbounds authenticate the client label), then the
+/// username an imported node carried, then the native admin label.
+pub(crate) fn node_username(node: &ShareNode, username_override: Option<&str>) -> String {
+    if !node_is_remote(node) {
+        if let Some(u) = username_override.filter(|u| !u.is_empty()) {
+            return u.to_string();
+        }
+    }
+    value_str(&node.settings, &["username", "user"])
+        .unwrap_or("admin")
+        .to_string()
+}
+
+/// Port-hopping range ("20000-30000" / "20000,30000-31000"), from
+/// whichever alias the importer stored.
+pub(crate) fn node_ports(node: &ShareNode) -> String {
+    if let Some(s) = value_str(
+        &node.settings,
+        &["ports", "mport", "portRange", "port-range", "portHopping"],
+    ) {
+        // Clients expect "20000-30000"; the form also accepts a colon.
+        return s.trim().replace(':', "-");
+    }
+    match node.settings.get("ports") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => String::new(),
+    }
+}
+
+/// (obfs type, obfs password) for hysteria2 / snell style obfuscation.
+pub(crate) fn node_obfs(node: &ShareNode) -> (String, String) {
+    let ty = value_str(&node.settings, &["obfs"])
+        .or_else(|| {
+            node.settings
+                .get("obfs")
+                .and_then(|o| o.get("type"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("")
+        .to_string();
+    let pwd = value_str(&node.settings, &["obfsPassword", "obfs-password"])
+        .or_else(|| {
+            node.settings
+                .get("obfs")
+                .and_then(|o| o.get("password"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("")
+        .to_string();
+    (ty, pwd)
+}
+
+pub(crate) fn transport_host(node: &ShareNode) -> &str {
+    value_str(&node.transport, &["host", "wsHost", "ws-host"])
+        .or_else(|| {
+            node.transport
+                .get("headers")
+                .and_then(|h| h.get("Host").or_else(|| h.get("host")))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+}
+
+pub(crate) fn transport_path(node: &ShareNode) -> &str {
+    value_str(&node.transport, &["path"]).unwrap_or("")
+}
+
+pub(crate) fn transport_service_name(node: &ShareNode) -> &str {
+    value_str(
+        &node.transport,
+        &["serviceName", "service-name", "grpcServiceName"],
+    )
+    .unwrap_or("")
+}
+
+fn push_param(params: &mut Vec<String>, key: &str, value: &str) {
+    if !value.is_empty() {
+        params.push(format!("{key}={}", urlencoding::encode(value)));
+    }
+}
+
+/// sni / fp / insecure / alpn (+ reality pbk/sid) query params shared
+/// by the TLS-bearing share links. A stored fingerprint is echoed
+/// as-is; reality without one keeps the historical chrome default.
+fn push_tls_params(params: &mut Vec<String>, node: &ShareNode, sec_type: &str) {
+    push_param(params, "sni", node_sni(node));
+    let fp = node_fingerprint(node);
+    if !fp.is_empty() {
+        push_param(params, "fp", fp);
+    } else if sec_type == "reality" {
+        params.push("fp=chrome".into());
+    }
+    if sec_type == "reality" {
+        push_param(params, "pbk", node_public_key(node));
+        push_param(params, "sid", node_short_id(node));
+    }
+    if node_insecure(node) {
+        params.push("insecure=1".into());
+    }
+    let alpn = node_alpn(node);
+    if !alpn.is_empty() {
+        push_param(params, "alpn", &alpn.join(","));
+    }
+}
+
+fn push_transport_params(params: &mut Vec<String>, node: &ShareNode, net_type: &str) {
+    match net_type {
+        "ws" | "httpupgrade" | "xhttp" | "h2" | "http" => {
+            push_param(params, "host", transport_host(node));
+            let path = transport_path(node);
+            push_param(params, "path", if path.is_empty() { "/" } else { path });
+        }
+        "grpc" => {
+            let sn = transport_service_name(node);
+            let sn = if sn.is_empty() { transport_path(node) } else { sn };
+            push_param(params, "serviceName", sn);
+        }
+        _ => {}
     }
 }
 
@@ -73,10 +560,7 @@ pub fn build_share_uri(
     username_override: Option<&str>,
 ) -> String {
     let name_enc = urlencoding::encode(&node.name);
-    let uuid = uuid_override
-        .filter(|s| !s.is_empty())
-        .or_else(|| node.settings.get("uuid").and_then(|v| v.as_str()))
-        .unwrap_or("");
+    let uuid = effective_uuid(node, uuid_override);
     let password_owned = effective_client_password(node, pwd_override);
     let password = password_owned.as_str();
     let host = format_host(&node.server);
@@ -91,25 +575,7 @@ pub fn build_share_uri(
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("tcp");
-    let sni = node
-        .security
-        .get("sni")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            node.security
-                .get("serverName")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            node.security
-                .get("serverNames")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-        })
-        .unwrap_or("");
+    let sni = node_sni(node);
 
     match node.protocol.as_str() {
         "vless" => {
@@ -117,60 +583,16 @@ pub fn build_share_uri(
                 format!("type={}", urlencoding::encode(net_type)),
                 format!("security={}", urlencoding::encode(sec_type)),
             ];
-            if let Some(enc) = node.settings.get("encryption").and_then(|v| v.as_str()) {
-                if enc.starts_with("mlkem768x25519plus.") {
-                    params.push(format!("encryption={}", urlencoding::encode(enc)));
-                }
+            if let Some(enc) = value_str(&node.settings, &["encryption"]) {
+                params.push(format!("encryption={}", urlencoding::encode(enc)));
             }
-            if let Some(flow) = node.settings.get("flow").and_then(|v| v.as_str()) {
-                if !flow.is_empty() {
-                    params.push(format!("flow={}", urlencoding::encode(flow)));
-                }
-            }
-            if !sni.is_empty() {
-                params.push(format!("sni={}", urlencoding::encode(sni)));
-            }
-            if sec_type == "reality" {
-                if let Some(pbk) = node
-                    .security
-                    .get("realityPublicKey")
-                    .or_else(|| node.security.get("publicKey"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    params.push(format!("pbk={}", urlencoding::encode(pbk)));
-                }
-                if let Some(sid) = node
-                    .security
-                    .get("realityShortIds")
-                    .or_else(|| node.security.get("shortIds"))
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                {
-                    if !sid.is_empty() {
-                        params.push(format!("sid={}", urlencoding::encode(sid)));
-                    }
-                }
-                params.push("fp=chrome".into());
-            }
-            if net_type == "ws" {
-                let path = node
-                    .transport
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("/");
-                params.push(format!("path={}", urlencoding::encode(path)));
-            } else if net_type == "grpc" {
-                let sn = node
-                    .transport
-                    .get("serviceName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !sn.is_empty() {
-                    params.push(format!("serviceName={}", urlencoding::encode(sn)));
-                }
-            }
+            push_param(
+                &mut params,
+                "flow",
+                value_str(&node.settings, &["flow"]).unwrap_or(""),
+            );
+            push_tls_params(&mut params, node, sec_type);
+            push_transport_params(&mut params, node, net_type);
             format!(
                 "vless://{}@{host}:{port}?{}#{name_enc}",
                 urlencoding::encode(uuid),
@@ -178,20 +600,45 @@ pub fn build_share_uri(
             )
         }
         "vmess" => {
-            let obj = json!({
+            let path = if net_type == "grpc" {
+                let sn = transport_service_name(node);
+                if sn.is_empty() { transport_path(node) } else { sn }
+            } else {
+                let p = transport_path(node);
+                if p.is_empty() { "/" } else { p }
+            };
+            let mut obj = json!({
                 "v": "2",
                 "ps": node.name,
-                "add": strip_crlf(&node.server),
+                // JSON value, not URI authority: keep the bare host
+                // (no IPv6 brackets), control chars stripped.
+                "add": strip_crlf(&node.server)
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| strip_crlf(&node.server)),
                 "port": port.to_string(),
                 "id": uuid,
-                "aid": "0",
+                "aid": node_alter_id(node).to_string(),
+                "scy": value_str(&node.settings, &["cipher", "security"]).unwrap_or("auto"),
                 "net": net_type,
-                "type": "none",
-                "host": node.transport.get("host").and_then(|v| v.as_str()).unwrap_or(""),
-                "path": node.transport.get("path").and_then(|v| v.as_str()).unwrap_or("/"),
+                "type": value_str(&node.transport, &["headerType"]).unwrap_or("none"),
+                "host": transport_host(node),
+                "path": path,
                 "tls": if sec_type == "tls" { "tls" } else { "" },
                 "sni": sni,
             });
+            let fp = node_fingerprint(node);
+            if !fp.is_empty() {
+                obj["fp"] = json!(fp);
+            }
+            if node_insecure(node) {
+                obj["allowInsecure"] = json!(true);
+            }
+            let alpn = node_alpn(node);
+            if !alpn.is_empty() {
+                obj["alpn"] = json!(alpn.join(","));
+            }
             let b64 = general_purpose::STANDARD.encode(obj.to_string());
             format!("vmess://{b64}")
         }
@@ -200,9 +647,8 @@ pub fn build_share_uri(
                 format!("type={}", urlencoding::encode(net_type)),
                 format!("security={}", urlencoding::encode(sec_type)),
             ];
-            if !sni.is_empty() {
-                params.push(format!("sni={}", urlencoding::encode(sni)));
-            }
+            push_tls_params(&mut params, node, sec_type);
+            push_transport_params(&mut params, node, net_type);
             format!(
                 "trojan://{}@{host}:{port}?{}#{name_enc}",
                 urlencoding::encode(password),
@@ -216,21 +662,30 @@ pub fn build_share_uri(
                 .and_then(|v| v.as_str())
                 .unwrap_or("aes-256-gcm");
             let userinfo = general_purpose::URL_SAFE_NO_PAD.encode(format!("{method}:{password}"));
-            format!("ss://{userinfo}@{host}:{port}#{name_enc}")
+            let mut params = Vec::new();
+            if let Some(plugin) = ss_plugin_string(node) {
+                push_param(&mut params, "plugin", &plugin);
+            }
+            let q = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            format!("ss://{userinfo}@{host}:{port}{q}#{name_enc}")
         }
         "hysteria2" => {
             let mut params = Vec::new();
-            if !sni.is_empty() {
-                params.push(format!("sni={}", urlencoding::encode(sni)));
+            push_tls_params(&mut params, node, "tls");
+            let (obfs_ty, obfs_pwd) = node_obfs(node);
+            if !obfs_pwd.is_empty() {
+                push_param(
+                    &mut params,
+                    "obfs",
+                    if obfs_ty.is_empty() { "salamander" } else { &obfs_ty },
+                );
+                push_param(&mut params, "obfs-password", &obfs_pwd);
             }
-            if node
-                .security
-                .get("insecure")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                params.push("insecure=1".into());
-            }
+            push_param(&mut params, "mport", &node_ports(node));
             let q = if params.is_empty() {
                 String::new()
             } else {
@@ -242,9 +697,23 @@ pub fn build_share_uri(
             )
         }
         "tuic" => {
-            let mut params = vec!["congestion_control=bbr".to_string()];
-            if !sni.is_empty() {
-                params.push(format!("sni={}", urlencoding::encode(sni)));
+            let congestion = value_str(
+                &node.settings,
+                &["congestionControl", "congestion_control", "congestion"],
+            )
+            .unwrap_or("bbr");
+            let mut params = vec![format!(
+                "congestion_control={}",
+                urlencoding::encode(congestion)
+            )];
+            push_tls_params(&mut params, node, "tls");
+            push_param(
+                &mut params,
+                "udp_relay_mode",
+                value_str(&node.settings, &["udpRelayMode", "udp_relay_mode"]).unwrap_or(""),
+            );
+            if value_bool(&node.settings, &["disableSni", "disable-sni"]).unwrap_or(false) {
+                params.push("disable_sni=1".into());
             }
             format!(
                 "tuic://{}:{}@{host}:{port}?{}#{name_enc}",
@@ -255,9 +724,7 @@ pub fn build_share_uri(
         }
         "anytls" => {
             let mut params = Vec::new();
-            if !sni.is_empty() {
-                params.push(format!("sni={}", urlencoding::encode(sni)));
-            }
+            push_tls_params(&mut params, node, "tls");
             let q = if params.is_empty() {
                 String::new()
             } else {
@@ -269,31 +736,112 @@ pub fn build_share_uri(
             )
         }
         "snell" => {
-            let ver = match node.settings.get("snellVersion") {
-                Some(Value::Number(n)) => n.as_i64().unwrap_or(5),
-                Some(Value::String(v)) => {
-                    v.trim().trim_start_matches('v').parse().unwrap_or(5)
+            let ver = value_i64(&node.settings, &["snellVersion", "version"]).unwrap_or(5);
+            let mut params = vec![format!("version={ver}")];
+            if ver == 6 {
+                if let Some(mode) = snell_mode(&node.settings) {
+                    if mode != "default" {
+                        push_param(&mut params, "mode", mode);
+                    }
                 }
-                _ => 5,
-            };
+            }
+            let (obfs_ty, _) = node_obfs(node);
+            push_param(&mut params, "obfs", &obfs_ty);
+            push_param(
+                &mut params,
+                "obfs-host",
+                value_str(&node.settings, &["obfsHost", "obfs-host"])
+                    .unwrap_or_else(|| transport_host(node)),
+            );
             format!(
-                "snell://{}@{host}:{port}?version={ver}#{name_enc}",
-                urlencoding::encode(password)
+                "snell://{}@{host}:{port}?{}#{name_enc}",
+                urlencoding::encode(password),
+                params.join("&")
             )
         }
-        "socks" | "http" | "mieru" => {
+        "socks" | "http" | "mieru" | "naive" => {
             // Kernel accounts are per-client labels (admin/global/sub-N),
-            // not the inbound settings username.
-            let user = username_override.filter(|u| !u.is_empty()).unwrap_or("admin");
-            let scheme = if node.protocol == "socks" { "socks5" } else { node.protocol.as_str() };
+            // not the inbound settings username; an imported node with
+            // no override keeps the username it was imported with.
+            let user = node_username(node, username_override);
+            let scheme = match node.protocol.as_str() {
+                "socks" => "socks5",
+                "http" if sec_type == "tls" => "https",
+                "naive" => "naive+https",
+                other => other,
+            };
+            let mut params = Vec::new();
+            if sec_type == "tls" || node.protocol == "naive" {
+                push_tls_params(&mut params, node, "tls");
+            }
+            if node.protocol == "mieru" {
+                // Client-side mieru knobs ride the link so official /
+                // mihomo clients pick them up; defaults are omitted.
+                if let Some(mux) = mieru_multiplexing(&node.settings) {
+                    if mux != "MULTIPLEXING_LOW" {
+                        push_param(&mut params, "multiplexing", mux);
+                    }
+                }
+                if let Some(hs) = mieru_handshake_mode(&node.settings) {
+                    if hs != "HANDSHAKE_STANDARD" {
+                        push_param(&mut params, "handshake-mode", hs);
+                    }
+                }
+                if let Some(mtu) = value_i64(&node.settings, &["mtu"]).filter(|v| *v > 0) {
+                    push_param(&mut params, "mtu", &mtu.to_string());
+                }
+            }
+            let q = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
             format!(
-                "{scheme}://{}:{}@{host}:{port}#{name_enc}",
-                urlencoding::encode(user),
+                "{scheme}://{}:{}@{host}:{port}{q}#{name_enc}",
+                urlencoding::encode(&user),
                 urlencoding::encode(password)
             )
         }
         _ => format!("{}://{host}:{port}#{name_enc}", urlencoding::encode(&node.protocol)),
     }
+}
+
+/// SIP003 plugin string for an ss share link: the raw string an
+/// importer preserved, else rebuilt from plugin + pluginOpts, else
+/// synthesized for a native ShadowTLS security block.
+fn ss_plugin_string(node: &ShareNode) -> Option<String> {
+    if let Some(raw) = value_str(&node.settings, &["pluginRaw"]) {
+        return Some(raw.to_string());
+    }
+    if let Some(plugin) = value_str(&node.settings, &["plugin"]) {
+        let mut parts = vec![plugin.to_string()];
+        if let Some(opts) = node
+            .settings
+            .get("pluginOpts")
+            .or_else(|| node.settings.get("plugin-opts"))
+            .and_then(|v| v.as_object())
+        {
+            for (k, v) in opts {
+                match v {
+                    Value::Bool(true) => parts.push(k.clone()),
+                    Value::Bool(false) | Value::Null => {}
+                    Value::String(s) if !s.is_empty() => parts.push(format!("{k}={s}")),
+                    other => parts.push(format!("{k}={other}")),
+                }
+            }
+        }
+        return Some(parts.join(";"));
+    }
+    let sec_type = node.security.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if sec_type == "shadowtls" {
+        let host = {
+            let sni = node_sni(node);
+            if sni.is_empty() { "www.microsoft.com" } else { sni }
+        };
+        let pwd = value_str(&node.security, &["shadowTlsPassword", "password"]).unwrap_or("");
+        return Some(format!("shadow-tls;host={host};password={pwd};version=3"));
+    }
+    None
 }
 
 pub fn parse_import_text(raw: &str) -> Vec<ShareNode> {
@@ -306,9 +854,17 @@ pub fn parse_import_text(raw: &str) -> Vec<ShareNode> {
     if trimmed.starts_with('{') {
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
             if let Some(outbounds) = val.get("outbounds").and_then(|v| v.as_array()) {
+                let by_tag: std::collections::HashMap<String, Value> = outbounds
+                    .iter()
+                    .filter_map(|o| {
+                        o.get("tag")
+                            .and_then(|v| v.as_str())
+                            .map(|t| (t.to_string(), o.clone()))
+                    })
+                    .collect();
                 return outbounds
                     .iter()
-                    .filter_map(parse_singbox_outbound)
+                    .filter_map(|o| parse_singbox_outbound_with_detours(o, &by_tag))
                     .collect();
             }
         }
@@ -343,48 +899,251 @@ pub fn parse_import_text(raw: &str) -> Vec<ShareNode> {
         .collect()
 }
 
+fn qget<'a>(q: &'a std::collections::HashMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|k| q.get(*k).map(|v| v.as_str()))
+        .find(|v| !v.is_empty())
+}
+
+fn qbool(q: &std::collections::HashMap<String, String>, keys: &[&str]) -> Option<bool> {
+    qget(q, keys).map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn insert_str(map: &mut serde_json::Map<String, Value>, key: &str, value: Option<&str>) {
+    if let Some(v) = value.filter(|v| !v.is_empty()) {
+        map.insert(key.into(), json!(v));
+    }
+}
+
+/// Parse a SIP003 plugin string ("obfs-local;obfs=http;obfs-host=x",
+/// "v2ray-plugin;mode=websocket;host=x;tls") into the clash-style
+/// plugin name + plugin-opts map. Returns None for shadow-tls, which
+/// is modelled as a security block instead.
+fn parse_plugin_string(raw: &str) -> Option<(String, serde_json::Map<String, Value>)> {
+    let mut parts = raw.split(';');
+    let name = parts.next()?.trim().to_ascii_lowercase();
+    let mut opts = serde_json::Map::new();
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('=') {
+            Some((k, v)) => {
+                let v = urlencoding::decode(v)
+                    .map(|s| s.into_owned())
+                    .unwrap_or_else(|_| v.to_string());
+                opts.insert(k.trim().into(), json!(v));
+            }
+            None => {
+                opts.insert(part.into(), json!(true));
+            }
+        }
+    }
+    match name.as_str() {
+        "shadow-tls" | "shadowtls" => None,
+        "obfs-local" | "simple-obfs" | "obfs" => {
+            // clash/mihomo spell it plugin: obfs, plugin-opts: {mode, host}
+            let mut out = serde_json::Map::new();
+            if let Some(mode) = opts.get("obfs").cloned() {
+                out.insert("mode".into(), mode);
+            }
+            if let Some(host) = opts.get("obfs-host").cloned() {
+                out.insert("host".into(), host);
+            }
+            if let Some(uri) = opts.get("obfs-uri").cloned() {
+                out.insert("path".into(), uri);
+            }
+            Some(("obfs".into(), out))
+        }
+        other => Some((other.to_string(), opts)),
+    }
+}
+
+fn is_shadow_tls_plugin(raw: &str) -> bool {
+    let name = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(name.as_str(), "shadow-tls" | "shadowtls")
+}
+
+/// Fill transport/security maps from share-link query params shared by
+/// vless/vmess/trojan (and, for the TLS half, the other protocols).
+fn fill_transport_security(
+    q: &std::collections::HashMap<String, String>,
+    default_net: &str,
+    default_sec: &str,
+    transport: &mut serde_json::Map<String, Value>,
+    security: &mut serde_json::Map<String, Value>,
+) {
+    let net = qget(q, &["type", "net", "network", "transport"]).unwrap_or(default_net);
+    transport.insert("type".into(), json!(net));
+    insert_str(
+        transport,
+        "host",
+        qget(q, &["host", "wsHost", "ws-host", "obfs-host"]),
+    );
+    insert_str(transport, "path", qget(q, &["path", "obfs-uri"]));
+    let service = qget(q, &["serviceName", "service-name", "grpc-service-name"])
+        .or_else(|| {
+            if net == "grpc" {
+                qget(q, &["path"])
+            } else {
+                None
+            }
+        });
+    insert_str(transport, "serviceName", service);
+    insert_str(transport, "headerType", qget(q, &["headerType"]));
+
+    let mut sec = qget(q, &["security"]).unwrap_or(default_sec).to_string();
+    if sec == "none" && qget(q, &["pbk", "public-key", "publicKey"]).is_some() {
+        sec = "reality".into();
+    }
+    if sec == "none"
+        && (qbool(q, &["tls"]).unwrap_or(false)
+            || qget(q, &["tls"]).is_some_and(|v| v == "tls"))
+    {
+        sec = "tls".into();
+    }
+    security.insert("type".into(), json!(sec));
+    insert_str(
+        security,
+        "sni",
+        qget(q, &["sni", "servername", "serverName", "peer", "tls-host", "tls-name"]),
+    );
+    insert_str(
+        security,
+        "fingerprint",
+        qget(q, &["fp", "fingerprint", "client-fingerprint", "clientFingerprint"]),
+    );
+    insert_str(
+        security,
+        "publicKey",
+        qget(q, &["pbk", "public-key", "publicKey"]),
+    );
+    if let Some(sid) = qget(q, &["sid", "short-id", "shortId"]) {
+        security.insert("shortId".into(), json!(sid));
+        security.insert("realityShortIds".into(), json!([sid]));
+    }
+    let insecure = qbool(
+        q,
+        &[
+            "insecure",
+            "allowInsecure",
+            "allow-insecure",
+            "skip-cert-verify",
+            "skipCertVerify",
+        ],
+    )
+    .or_else(|| qbool(q, &["tls-verification"]).map(|v| !v));
+    if let Some(v) = insecure {
+        security.insert("insecure".into(), json!(v));
+    }
+    if let Some(alpn) = qget(q, &["alpn"]) {
+        let list: Vec<&str> = alpn.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).collect();
+        if !list.is_empty() {
+            security.insert("alpn".into(), json!(list));
+        }
+    }
+}
+
 pub fn parse_share_link(link: &str) -> Option<ShareNode> {
     if let Some(rest) = link.strip_prefix("vmess://") {
-        let decoded = general_purpose::STANDARD
-            .decode(rest.trim())
-            .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(rest.trim()))
-            .ok()?;
-        let obj: Value = serde_json::from_slice(&decoded).ok()?;
-        let server = obj.get("add")?.as_str()?.to_string();
-        let port = obj
-            .get("port")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))? as u16;
-        let name = obj
-            .get("ps")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&server)
-            .to_string();
-        let uuid = obj.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let net = obj.get("net").and_then(|v| v.as_str()).unwrap_or("tcp");
-        let tls = obj.get("tls").and_then(|v| v.as_str()).unwrap_or("");
-        return Some(ShareNode {
-            id: 0,
-            name,
-            protocol: "vmess".into(),
-            server,
-            port,
-            settings: json!({ "uuid": uuid }),
-            transport: json!({ "type": net, "path": obj.get("path").and_then(|v| v.as_str()).unwrap_or("/") }),
-            security: json!({ "type": if tls == "tls" { "tls" } else { "none" }, "serverName": obj.get("sni").and_then(|v| v.as_str()).unwrap_or("") }),
-            extra: json!({}),
-            region: String::new(),
-            tags: String::new(),
-            remark: String::new(),
-        });
+        let rest = rest.split('#').next().unwrap_or(rest).trim();
+        // URL-style vmess (vmess://uuid@host:port?...) falls through to
+        // the generic parser below; only base64 JSON is handled here.
+        if !rest.contains('@') {
+            let decoded = general_purpose::STANDARD
+                .decode(rest)
+                .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(rest))
+                .ok()?;
+            let obj: Value = serde_json::from_slice(&decoded).ok()?;
+            let server = obj.get("add")?.as_str()?.to_string();
+            let port = obj
+                .get("port")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))? as u16;
+            let name = obj
+                .get("ps")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&server)
+                .to_string();
+            let net = obj.get("net").and_then(|v| v.as_str()).unwrap_or("tcp");
+            let tls = obj.get("tls").and_then(|v| v.as_str()).unwrap_or("");
+            let mut settings = serde_json::Map::new();
+            settings.insert(
+                "uuid".into(),
+                json!(obj.get("id").and_then(|v| v.as_str()).unwrap_or("")),
+            );
+            if let Some(aid) = value_i64(&obj, &["aid", "alterId"]) {
+                settings.insert("alterId".into(), json!(aid));
+            }
+            insert_str(&mut settings, "cipher", value_str(&obj, &["scy", "cipher"]));
+            let mut transport = serde_json::Map::new();
+            transport.insert("type".into(), json!(net));
+            insert_str(&mut transport, "host", value_str(&obj, &["host", "wsHost"]));
+            insert_str(&mut transport, "path", value_str(&obj, &["path"]));
+            if net == "grpc" {
+                insert_str(
+                    &mut transport,
+                    "serviceName",
+                    value_str(&obj, &["serviceName", "path"]),
+                );
+            }
+            insert_str(&mut transport, "headerType", value_str(&obj, &["type"]));
+            let mut security = serde_json::Map::new();
+            security.insert(
+                "type".into(),
+                json!(if tls == "tls" { "tls" } else { "none" }),
+            );
+            insert_str(&mut security, "sni", value_str(&obj, &["sni", "serverName"]));
+            insert_str(
+                &mut security,
+                "fingerprint",
+                value_str(&obj, &["fp", "fingerprint"]),
+            );
+            if let Some(v) = value_bool(&obj, &["allowInsecure", "insecure", "skip-cert-verify"]) {
+                security.insert("insecure".into(), json!(v));
+            }
+            let alpn = value_str_list(&obj, &["alpn"]);
+            if !alpn.is_empty() {
+                security.insert("alpn".into(), json!(alpn));
+            }
+            return Some(ShareNode {
+                id: 0,
+                name,
+                protocol: "vmess".into(),
+                server,
+                port,
+                settings: Value::Object(settings),
+                transport: Value::Object(transport),
+                security: Value::Object(security),
+                extra: json!({}),
+                region: String::new(),
+                tags: String::new(),
+                remark: String::new(),
+            });
+        }
     }
 
-    let normalized = link
-        .replace("hy2://", "hysteria2://")
-        .replace("shadowsocks://", "ss://");
+    let normalized = if let Some(rest) = link.strip_prefix("hy2://") {
+        format!("hysteria2://{rest}")
+    } else if let Some(rest) = link.strip_prefix("shadowsocks://") {
+        format!("ss://{rest}")
+    } else {
+        link.to_string()
+    };
     let url = Url::parse(&normalized).ok()?;
     let scheme = url.scheme().to_ascii_lowercase();
     let server = url.host_str()?.to_string();
-    let port = url.port().unwrap_or(443);
+    let port = url.port().unwrap_or(match scheme.as_str() {
+        "http" => 80,
+        "socks" | "socks5" => 1080,
+        _ => 443,
+    });
     let name = url
         .fragment()
         .map(|f| urlencoding::decode(f).map(|s| s.into_owned()).unwrap_or_else(|_| f.to_string()))
@@ -395,47 +1154,97 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
     for (k, v) in url.query_pairs() {
         qmap.insert(k.to_string(), v.to_string());
     }
+    let user = urlencoding::decode(url.username())
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| url.username().to_string());
+    let pass = url
+        .password()
+        .map(|p| {
+            urlencoding::decode(p)
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| p.to_string())
+        })
+        .unwrap_or_default();
+
+    let node = |protocol: &str,
+                settings: serde_json::Map<String, Value>,
+                transport: serde_json::Map<String, Value>,
+                security: serde_json::Map<String, Value>| ShareNode {
+        id: 0,
+        name: name.clone(),
+        protocol: protocol.into(),
+        server: server.clone(),
+        port,
+        settings: Value::Object(settings),
+        transport: Value::Object(transport),
+        security: Value::Object(security),
+        extra: json!({}),
+        region: String::new(),
+        tags: String::new(),
+        remark: String::new(),
+    };
 
     match scheme.as_str() {
-        "vless" | "trojan" | "hysteria2" | "anytls" => {
-            let user = urlencoding::decode(url.username()).unwrap_or_default().to_string();
-            let settings = if scheme == "vless" {
-                json!({ "uuid": user, "flow": qmap.get("flow").cloned().unwrap_or_default() })
-            } else {
-                json!({ "password": user })
+        "vless" | "vmess" | "trojan" | "hysteria2" | "anytls" => {
+            let mut settings = serde_json::Map::new();
+            match scheme.as_str() {
+                "vless" => {
+                    settings.insert("uuid".into(), json!(user));
+                    insert_str(&mut settings, "flow", qget(&qmap, &["flow"]));
+                    insert_str(&mut settings, "encryption", qget(&qmap, &["encryption"]));
+                }
+                "vmess" => {
+                    settings.insert("uuid".into(), json!(user));
+                    if let Some(aid) = qget(&qmap, &["alterId", "aid"])
+                        .and_then(|v| v.parse::<i64>().ok())
+                    {
+                        settings.insert("alterId".into(), json!(aid));
+                    }
+                    insert_str(
+                        &mut settings,
+                        "cipher",
+                        qget(&qmap, &["scy", "cipher", "encryption"]),
+                    );
+                }
+                _ => {
+                    settings.insert("password".into(), json!(user));
+                }
+            }
+            if scheme == "hysteria2" {
+                insert_str(&mut settings, "obfs", qget(&qmap, &["obfs"]));
+                insert_str(
+                    &mut settings,
+                    "obfsPassword",
+                    qget(&qmap, &["obfs-password", "obfsPassword"]),
+                );
+                insert_str(
+                    &mut settings,
+                    "ports",
+                    qget(&qmap, &["mport", "ports", "port-hopping", "portHopping"]),
+                );
+                insert_str(&mut settings, "up", qget(&qmap, &["up", "upmbps"]));
+                insert_str(&mut settings, "down", qget(&qmap, &["down", "downmbps"]));
+            }
+            let (default_net, default_sec) = match scheme.as_str() {
+                "hysteria2" => ("quic", "tls"),
+                "vless" | "vmess" => ("tcp", "none"),
+                _ => ("tcp", "tls"),
             };
-            let net = qmap.get("type").cloned().unwrap_or_else(|| {
-                if scheme == "hysteria2" { "quic".into() } else { "tcp".into() }
-            });
-            let sec = qmap.get("security").cloned().unwrap_or_else(|| {
-                if scheme == "vless" { "none".into() } else { "tls".into() }
-            });
-            Some(ShareNode {
-                id: 0,
-                name,
-                protocol: scheme,
-                server,
-                port,
-                settings,
-                transport: json!({ "type": net, "path": qmap.get("path").cloned().unwrap_or_default() }),
-                security: json!({
-                    "type": sec,
-                    "serverName": qmap.get("sni").cloned().unwrap_or_default(),
-                    "publicKey": qmap.get("pbk").cloned().unwrap_or_default(),
-                }),
-                extra: json!({}),
-                region: String::new(),
-                tags: String::new(),
-                remark: String::new(),
-            })
+            let mut transport = serde_json::Map::new();
+            let mut security = serde_json::Map::new();
+            fill_transport_security(
+                &qmap,
+                default_net,
+                default_sec,
+                &mut transport,
+                &mut security,
+            );
+            Some(node(&scheme, settings, transport, security))
         }
         "ss" => {
             let raw_user = url.username();
-            let (method, password) = if let Some(raw_pass) = url.password() {
-                (
-                    urlencoding::decode(raw_user).unwrap_or_default().to_string(),
-                    urlencoding::decode(raw_pass).unwrap_or_default().to_string(),
-                )
+            let (method, password) = if url.password().is_some() {
+                (user.clone(), pass.clone())
             } else if let Ok(bytes) = general_purpose::URL_SAFE_NO_PAD
                 .decode(raw_user)
                 .or_else(|_| general_purpose::STANDARD.decode(raw_user))
@@ -445,43 +1254,161 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     .map(|(m, p)| (m.to_string(), p.to_string()))
                     .unwrap_or(("aes-256-gcm".into(), dec))
             } else {
-                (
-                    urlencoding::decode(raw_user).unwrap_or_default().to_string(),
-                    String::new(),
-                )
+                (user.clone(), String::new())
             };
-            Some(ShareNode {
-                id: 0,
-                name,
-                protocol: "shadowsocks".into(),
-                server,
-                port,
-                settings: json!({ "method": method, "password": password }),
-                transport: json!({ "type": "tcp" }),
-                security: json!({ "type": "none" }),
-                extra: json!({}),
-                region: String::new(),
-                tags: String::new(),
-                remark: String::new(),
-            })
+            let mut settings = serde_json::Map::new();
+            settings.insert("method".into(), json!(method));
+            settings.insert("password".into(), json!(password));
+            let mut security = serde_json::Map::new();
+            security.insert("type".into(), json!("none"));
+            if let Some(plugin_raw) = qget(&qmap, &["plugin"]) {
+                if is_shadow_tls_plugin(plugin_raw) {
+                    let mut opts = serde_json::Map::new();
+                    for part in plugin_raw.split(';').skip(1) {
+                        if let Some((k, v)) = part.split_once('=') {
+                            opts.insert(k.trim().into(), json!(v.trim()));
+                        }
+                    }
+                    security.insert("type".into(), json!("shadowtls"));
+                    insert_str(
+                        &mut security,
+                        "sni",
+                        opts.get("host").and_then(|v| v.as_str()),
+                    );
+                    insert_str(
+                        &mut security,
+                        "shadowTlsPassword",
+                        opts.get("password").and_then(|v| v.as_str()),
+                    );
+                } else if let Some((plugin, opts)) = parse_plugin_string(plugin_raw) {
+                    settings.insert("plugin".into(), json!(plugin));
+                    settings.insert("pluginOpts".into(), Value::Object(opts));
+                    settings.insert("pluginRaw".into(), json!(plugin_raw));
+                }
+            } else if let Some(obfs) = qget(&qmap, &["obfs"]) {
+                // ss://...?obfs=http&obfs-host=x style simple-obfs links.
+                settings.insert("plugin".into(), json!("obfs"));
+                let mut opts = serde_json::Map::new();
+                opts.insert("mode".into(), json!(obfs));
+                insert_str(&mut opts, "host", qget(&qmap, &["obfs-host", "host"]));
+                insert_str(&mut opts, "path", qget(&qmap, &["obfs-uri", "path"]));
+                settings.insert("pluginOpts".into(), Value::Object(opts));
+            }
+            let mut transport = serde_json::Map::new();
+            transport.insert("type".into(), json!("tcp"));
+            Some(node("shadowsocks", settings, transport, security))
         }
         "tuic" => {
-            let uuid = urlencoding::decode(url.username()).unwrap_or_default().to_string();
-            let password = urlencoding::decode(url.password().unwrap_or("")).unwrap_or_default().to_string();
-            Some(ShareNode {
-                id: 0,
-                name,
-                protocol: "tuic".into(),
-                server,
-                port,
-                settings: json!({ "uuid": uuid, "password": password }),
-                transport: json!({ "type": "quic" }),
-                security: json!({ "type": "tls", "serverName": qmap.get("sni").cloned().unwrap_or_default() }),
-                extra: json!({}),
-                region: String::new(),
-                tags: String::new(),
-                remark: String::new(),
-            })
+            let mut settings = serde_json::Map::new();
+            if pass.is_empty() && !user.is_empty() {
+                // Token-style tuic link.
+                settings.insert("token".into(), json!(user));
+                settings.insert("password".into(), json!(user));
+                settings.insert("uuid".into(), json!(""));
+            } else {
+                settings.insert("uuid".into(), json!(user));
+                settings.insert("password".into(), json!(pass));
+            }
+            insert_str(
+                &mut settings,
+                "congestionControl",
+                qget(&qmap, &["congestion_control", "congestionControl", "congestion"]),
+            );
+            insert_str(
+                &mut settings,
+                "udpRelayMode",
+                qget(&qmap, &["udp_relay_mode", "udpRelayMode"]),
+            );
+            if let Some(v) = qbool(&qmap, &["disable_sni", "disable-sni"]) {
+                settings.insert("disableSni".into(), json!(v));
+            }
+            if let Some(v) = qbool(&qmap, &["reduce_rtt", "reduce-rtt", "zero_rtt"]) {
+                settings.insert("reduceRtt".into(), json!(v));
+            }
+            let mut transport = serde_json::Map::new();
+            let mut security = serde_json::Map::new();
+            fill_transport_security(&qmap, "quic", "tls", &mut transport, &mut security);
+            Some(node("tuic", settings, transport, security))
+        }
+        "snell" => {
+            let psk = if !user.is_empty() {
+                user.clone()
+            } else {
+                qget(&qmap, &["psk", "password"]).unwrap_or("").to_string()
+            };
+            let mut settings = serde_json::Map::new();
+            settings.insert("password".into(), json!(psk));
+            if let Some(v) = qget(&qmap, &["version", "snellVersion"])
+                .and_then(|v| v.trim_start_matches('v').parse::<i64>().ok())
+            {
+                settings.insert("snellVersion".into(), json!(v));
+            }
+            insert_str(&mut settings, "obfs", qget(&qmap, &["obfs"]));
+            insert_str(
+                &mut settings,
+                "obfsHost",
+                qget(&qmap, &["obfs-host", "obfsHost", "host"]),
+            );
+            insert_str(&mut settings, "snellMode", qget(&qmap, &["mode", "snellMode"]));
+            let mut transport = serde_json::Map::new();
+            transport.insert("type".into(), json!("tcp"));
+            let mut security = serde_json::Map::new();
+            security.insert("type".into(), json!("none"));
+            Some(node("snell", settings, transport, security))
+        }
+        "socks" | "socks5" | "http" | "https" | "naive" | "naive+https" | "mieru" => {
+            let protocol = match scheme.as_str() {
+                "socks" | "socks5" => "socks",
+                "http" | "https" => "http",
+                "naive" | "naive+https" => "naive",
+                other => other,
+            };
+            let (mut username, mut password) = (user.clone(), pass.clone());
+            if password.is_empty() && username.len() >= 8 {
+                // socks://base64(user:pass)@host form.
+                if let Ok(bytes) = general_purpose::URL_SAFE_NO_PAD
+                    .decode(&username)
+                    .or_else(|_| general_purpose::STANDARD.decode(&username))
+                {
+                    if let Ok(dec) = String::from_utf8(bytes) {
+                        if let Some((u, p)) = dec.split_once(':') {
+                            username = u.to_string();
+                            password = p.to_string();
+                        }
+                    }
+                }
+            }
+            let mut settings = serde_json::Map::new();
+            insert_str(
+                &mut settings,
+                "username",
+                qget(&qmap, &["username", "user"]).or(Some(username.as_str())),
+            );
+            settings.insert("password".into(), json!(password));
+            if protocol == "mieru" {
+                insert_str(
+                    &mut settings,
+                    "mieruMultiplexing",
+                    qget(&qmap, &["multiplexing", "mieruMultiplexing"]),
+                );
+                insert_str(
+                    &mut settings,
+                    "mieruHandshakeMode",
+                    qget(&qmap, &["handshake-mode", "handshakeMode", "mieruHandshakeMode"]),
+                );
+                if let Some(mtu) = qget(&qmap, &["mtu"]).and_then(|v| v.parse::<i64>().ok()) {
+                    settings.insert("mtu".into(), json!(mtu));
+                }
+            }
+            let default_sec = if matches!(scheme.as_str(), "https" | "naive" | "naive+https") {
+                "tls"
+            } else {
+                "none"
+            };
+            let mut transport = serde_json::Map::new();
+            let mut security = serde_json::Map::new();
+            fill_transport_security(&qmap, "tcp", default_sec, &mut transport, &mut security);
+            Some(node(protocol, settings, transport, security))
         }
         _ => None,
     }
@@ -489,31 +1416,238 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
 
 fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
     let typ = p.get("type")?.as_str()?.to_ascii_lowercase();
-    let name = p.get("name")?.as_str()?.to_string();
     let server = p.get("server")?.as_str()?.to_string();
-    let port = p.get("port")?.as_u64()? as u16;
+    let port = value_i64(p, &["port"])? as u16;
+    let name = p
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{server}:{port}"));
     let protocol = match typ.as_str() {
         "ss" => "shadowsocks",
         "hy2" => "hysteria2",
+        "socks5" | "socks" => "socks",
+        "https" => "http",
         other => other,
     }
     .to_string();
+
+    let mut settings = serde_json::Map::new();
+    insert_str(&mut settings, "uuid", value_str(p, &["uuid"]));
+    insert_str(
+        &mut settings,
+        "password",
+        value_str(p, &["password", "psk", "token"]),
+    );
+    insert_str(&mut settings, "token", value_str(p, &["token"]));
+    insert_str(&mut settings, "method", value_str(p, &["cipher", "method"]));
+    if settings.get("method").is_none() && protocol == "shadowsocks" {
+        settings.insert("method".into(), json!("aes-256-gcm"));
+    }
+    insert_str(&mut settings, "cipher", value_str(p, &["cipher"]));
+    insert_str(&mut settings, "username", value_str(p, &["username", "user"]));
+    insert_str(&mut settings, "flow", value_str(p, &["flow"]));
+    insert_str(&mut settings, "encryption", value_str(p, &["encryption"]));
+    if let Some(aid) = value_i64(p, &["alterId", "alter-id", "aid"]) {
+        settings.insert("alterId".into(), json!(aid));
+    }
+    insert_str(&mut settings, "obfs", value_str(p, &["obfs"]));
+    insert_str(
+        &mut settings,
+        "obfsPassword",
+        value_str(p, &["obfs-password", "obfsPassword"]),
+    );
+    insert_str(
+        &mut settings,
+        "ports",
+        value_str(p, &["ports", "mport", "port-range", "portRange"]),
+    );
+    insert_str(
+        &mut settings,
+        "congestionControl",
+        value_str(p, &["congestion-controller", "congestionControl"]),
+    );
+    insert_str(
+        &mut settings,
+        "udpRelayMode",
+        value_str(p, &["udp-relay-mode", "udpRelayMode"]),
+    );
+    if let Some(v) = value_bool(p, &["disable-sni", "disableSni"]) {
+        settings.insert("disableSni".into(), json!(v));
+    }
+    if let Some(v) = value_bool(p, &["reduce-rtt", "reduceRtt"]) {
+        settings.insert("reduceRtt".into(), json!(v));
+    }
+    for key in ["up", "down", "ports"] {
+        if settings.get(key).is_none() {
+            if let Some(v) = value_i64(p, &[key]) {
+                settings.insert(key.into(), json!(v.to_string()));
+            }
+        }
+    }
+    if protocol == "wireguard" {
+        insert_str(&mut settings, "peerPrivateKey", value_str(p, &["private-key", "privateKey"]));
+        insert_str(&mut settings, "publicKey", value_str(p, &["public-key", "publicKey"]));
+        insert_str(&mut settings, "peerAddress", value_str(p, &["ip", "peerAddress"]));
+        if let Some(mtu) = value_i64(p, &["mtu"]) {
+            settings.insert("mtu".into(), json!(mtu));
+        }
+    }
+    if protocol == "snell" {
+        if let Some(v) = value_i64(p, &["version", "snellVersion"]) {
+            settings.insert("snellVersion".into(), json!(v));
+        }
+        insert_str(&mut settings, "snellMode", value_str(p, &["mode", "snellMode"]));
+        if let Some(opts) = p.get("obfs-opts") {
+            insert_str(&mut settings, "obfs", value_str(opts, &["mode", "obfs"]));
+            insert_str(&mut settings, "obfsHost", value_str(opts, &["host"]));
+        }
+    }
+    if protocol == "mieru" {
+        insert_str(
+            &mut settings,
+            "mieruMultiplexing",
+            value_str(p, &["multiplexing", "mieruMultiplexing"]),
+        );
+        insert_str(
+            &mut settings,
+            "mieruHandshakeMode",
+            value_str(p, &["handshake-mode", "handshakeMode", "mieruHandshakeMode"]),
+        );
+        if let Some(mtu) = value_i64(p, &["mtu"]) {
+            settings.insert("mtu".into(), json!(mtu));
+        }
+    }
+    if let Some(v) = value_bool(p, &["udp"]) {
+        settings.insert("udp".into(), json!(v));
+    }
+
+    let mut security = serde_json::Map::new();
+    let reality = p.get("reality-opts");
+    let sec_type = if reality.is_some() {
+        "reality"
+    } else if value_bool(p, &["tls"]).unwrap_or(false)
+        || typ == "https"
+        || matches!(protocol.as_str(), "trojan" | "hysteria2" | "tuic" | "anytls" | "naive")
+    {
+        "tls"
+    } else {
+        "none"
+    };
+    security.insert("type".into(), json!(sec_type));
+    insert_str(
+        &mut security,
+        "sni",
+        value_str(p, &["servername", "sni", "serverName"]),
+    );
+    insert_str(
+        &mut security,
+        "fingerprint",
+        value_str(p, &["client-fingerprint", "fingerprint", "fp"]),
+    );
+    if let Some(v) = value_bool(p, &["skip-cert-verify", "insecure"]) {
+        security.insert("insecure".into(), json!(v));
+    }
+    let alpn = value_str_list(p, &["alpn"]);
+    if !alpn.is_empty() {
+        security.insert("alpn".into(), json!(alpn));
+    }
+    if let Some(ro) = reality {
+        insert_str(&mut security, "publicKey", value_str(ro, &["public-key", "publicKey"]));
+        if let Some(sid) = value_str(ro, &["short-id", "shortId"]) {
+            security.insert("shortId".into(), json!(sid));
+            security.insert("realityShortIds".into(), json!([sid]));
+        }
+    }
+
+    // ss plugin: shadow-tls becomes a security block, the rest is
+    // kept verbatim for clash/share round-trips.
+    if let Some(plugin) = value_str(p, &["plugin"]) {
+        let opts = p.get("plugin-opts").cloned().unwrap_or_else(|| json!({}));
+        if matches!(plugin, "shadow-tls" | "shadowtls") {
+            security.insert("type".into(), json!("shadowtls"));
+            insert_str(&mut security, "sni", value_str(&opts, &["host"]));
+            insert_str(
+                &mut security,
+                "shadowTlsPassword",
+                value_str(&opts, &["password"]),
+            );
+        } else {
+            settings.insert("plugin".into(), json!(plugin));
+            settings.insert("pluginOpts".into(), opts);
+        }
+    }
+
+    let net = value_str(p, &["network", "transport"])
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if matches!(protocol.as_str(), "hysteria2" | "tuic") {
+                "quic".into()
+            } else {
+                "tcp".into()
+            }
+        });
+    let mut transport = serde_json::Map::new();
+    transport.insert("type".into(), json!(net));
+    let ws_opts = p.get("ws-opts");
+    let grpc_opts = p.get("grpc-opts");
+    let h2_opts = p.get("h2-opts");
+    let http_opts = p.get("http-opts");
+    let xhttp_opts = p.get("xhttp-opts");
+    let host = ws_opts
+        .and_then(|o| o.get("headers"))
+        .and_then(|h| value_str(h, &["Host", "host"]))
+        .or_else(|| value_str(p, &["host", "wsHost"]));
+    // h2/http host may be a list; take its first entry.
+    let host_owned = match net.as_str() {
+        "h2" => h2_opts.and_then(|o| value_str_list(o, &["host"]).into_iter().next()),
+        "http" => http_opts.and_then(|o| {
+            value_str_list(o, &["host"]).into_iter().next().or_else(|| {
+                o.get("headers")
+                    .and_then(|h| value_str_list(h, &["Host", "host"]).into_iter().next())
+            })
+        }),
+        "xhttp" => xhttp_opts.and_then(|o| value_str(o, &["host"]).map(|s| s.to_string())),
+        _ => None,
+    };
+    insert_str(
+        &mut transport,
+        "host",
+        host_owned.as_deref().or(host).filter(|s| !s.is_empty()),
+    );
+    let path = ws_opts
+        .and_then(|o| value_str(o, &["path"]))
+        .or_else(|| h2_opts.and_then(|o| value_str(o, &["path"])))
+        .or_else(|| xhttp_opts.and_then(|o| value_str(o, &["path"])))
+        .or_else(|| value_str(p, &["path"]));
+    let path_owned = if net == "http" {
+        http_opts.and_then(|o| value_str_list(o, &["path"]).into_iter().next())
+    } else {
+        None
+    };
+    insert_str(
+        &mut transport,
+        "path",
+        path_owned.as_deref().or(path).filter(|s| !s.is_empty()),
+    );
+    insert_str(
+        &mut transport,
+        "serviceName",
+        grpc_opts
+            .and_then(|o| value_str(o, &["grpc-service-name", "serviceName"]))
+            .or_else(|| value_str(p, &["serviceName", "grpc-service-name"])),
+    );
+
     Some(ShareNode {
         id: 0,
         name,
         protocol,
         server,
         port,
-        settings: json!({
-            "uuid": p.get("uuid").and_then(|v| v.as_str()).unwrap_or(""),
-            "password": p.get("password").and_then(|v| v.as_str()).unwrap_or(""),
-            "method": p.get("cipher").and_then(|v| v.as_str()).unwrap_or("aes-256-gcm"),
-        }),
-        transport: json!({ "type": p.get("network").and_then(|v| v.as_str()).unwrap_or("tcp") }),
-        security: json!({
-            "type": if p.get("tls").and_then(|v| v.as_bool()).unwrap_or(false) { "tls" } else { "none" },
-            "serverName": p.get("servername").or_else(|| p.get("sni")).and_then(|v| v.as_str()).unwrap_or("")
-        }),
+        settings: Value::Object(settings),
+        transport: Value::Object(transport),
+        security: Value::Object(security),
         extra: json!({}),
         region: String::new(),
         tags: String::new(),
@@ -521,31 +1655,204 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
     })
 }
 
+#[allow(dead_code)]
 fn parse_singbox_outbound(p: &Value) -> Option<ShareNode> {
+    parse_singbox_outbound_with_detours(p, &std::collections::HashMap::new())
+}
+
+fn parse_singbox_outbound_with_detours(
+    p: &Value,
+    by_tag: &std::collections::HashMap<String, Value>,
+) -> Option<ShareNode> {
     let typ = p.get("type")?.as_str()?.to_ascii_lowercase();
-    if matches!(typ.as_str(), "direct" | "block" | "dns" | "selector" | "urltest") {
+    if matches!(
+        typ.as_str(),
+        "direct" | "block" | "dns" | "selector" | "urltest" | "shadowtls" | "wireguard"
+    ) {
         return None;
     }
-    let server = p.get("server")?.as_str()?.to_string();
-    let port = p.get("server_port")?.as_u64()? as u16;
+    // An ss outbound detouring through a shadowtls outbound: the
+    // reachable server/port/SNI live on the shadowtls half.
+    let detour = p
+        .get("detour")
+        .and_then(|v| v.as_str())
+        .and_then(|tag| by_tag.get(tag))
+        .filter(|d| d.get("type").and_then(|v| v.as_str()) == Some("shadowtls"));
+    let server = detour
+        .and_then(|d| d.get("server").and_then(|v| v.as_str()))
+        .or_else(|| p.get("server").and_then(|v| v.as_str()))?
+        .to_string();
+    let port = detour
+        .and_then(|d| value_i64(d, &["server_port"]))
+        .or_else(|| value_i64(p, &["server_port"]))? as u16;
     let name = p
         .get("tag")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .unwrap_or(&server)
         .to_string();
+    let protocol = match typ.as_str() {
+        "hy2" => "hysteria2",
+        other => other,
+    }
+    .to_string();
+
+    let mut settings = serde_json::Map::new();
+    insert_str(&mut settings, "uuid", value_str(p, &["uuid"]));
+    insert_str(&mut settings, "password", value_str(p, &["password"]));
+    insert_str(&mut settings, "method", value_str(p, &["method"]));
+    if settings.get("method").is_none() && protocol == "shadowsocks" {
+        settings.insert("method".into(), json!("aes-256-gcm"));
+    }
+    insert_str(&mut settings, "cipher", value_str(p, &["security", "cipher"]));
+    insert_str(&mut settings, "username", value_str(p, &["username", "user"]));
+    insert_str(&mut settings, "flow", value_str(p, &["flow"]));
+    if let Some(aid) = value_i64(p, &["alter_id", "alterId"]) {
+        settings.insert("alterId".into(), json!(aid));
+    }
+    if let Some(obfs) = p.get("obfs") {
+        insert_str(&mut settings, "obfs", value_str(obfs, &["type"]));
+        insert_str(&mut settings, "obfsPassword", value_str(obfs, &["password"]));
+    }
+    let server_ports = value_str_list(p, &["server_ports", "serverPorts"]);
+    if !server_ports.is_empty() {
+        // sing-box ranges use "20000:30000"; the canonical form is "-".
+        settings.insert(
+            "ports".into(),
+            json!(server_ports
+                .iter()
+                .map(|r| r.replace(':', "-"))
+                .collect::<Vec<_>>()
+                .join(",")),
+        );
+    }
+    if let Some(v) = value_i64(p, &["up_mbps"]) {
+        settings.insert("up".into(), json!(v.to_string()));
+    }
+    if let Some(v) = value_i64(p, &["down_mbps"]) {
+        settings.insert("down".into(), json!(v.to_string()));
+    }
+    insert_str(
+        &mut settings,
+        "congestionControl",
+        value_str(p, &["congestion_control", "congestionControl"]),
+    );
+    insert_str(
+        &mut settings,
+        "udpRelayMode",
+        value_str(p, &["udp_relay_mode", "udpRelayMode"]),
+    );
+    if let Some(v) = value_bool(p, &["zero_rtt_handshake", "zero_rtt"]) {
+        settings.insert("reduceRtt".into(), json!(v));
+    }
+    if let Some(plugin) = value_str(p, &["plugin"]) {
+        if let Some((name, opts)) = parse_plugin_string(&format!(
+            "{plugin};{}",
+            value_str(p, &["plugin_opts", "pluginOpts"]).unwrap_or("")
+        )) {
+            settings.insert("plugin".into(), json!(name));
+            settings.insert("pluginOpts".into(), Value::Object(opts));
+        }
+        let raw = match value_str(p, &["plugin_opts", "pluginOpts"]) {
+            Some(opts) => format!("{plugin};{opts}"),
+            None => plugin.to_string(),
+        };
+        insert_str(&mut settings, "pluginRaw", Some(&raw));
+    }
+
+    let tls = detour.and_then(|d| d.get("tls")).or_else(|| p.get("tls"));
+    let mut security = serde_json::Map::new();
+    let reality = tls.and_then(|t| t.get("reality"));
+    let tls_enabled = tls
+        .and_then(|t| value_bool(t, &["enabled"]))
+        .unwrap_or(tls.is_some());
+    let sec_type = if detour.is_some() {
+        "shadowtls"
+    } else if reality
+        .and_then(|r| value_bool(r, &["enabled"]))
+        .unwrap_or(reality.is_some())
+    {
+        "reality"
+    } else if tls_enabled
+        && (tls.is_some()
+            || matches!(
+                protocol.as_str(),
+                "trojan" | "hysteria2" | "tuic" | "anytls" | "naive"
+            ))
+    {
+        "tls"
+    } else {
+        "none"
+    };
+    security.insert("type".into(), json!(sec_type));
+    if let Some(t) = tls {
+        insert_str(&mut security, "sni", value_str(t, &["server_name", "sni"]));
+        if let Some(v) = value_bool(t, &["insecure"]) {
+            security.insert("insecure".into(), json!(v));
+        }
+        let alpn = value_str_list(t, &["alpn"]);
+        if !alpn.is_empty() {
+            security.insert("alpn".into(), json!(alpn));
+        }
+        if let Some(utls) = t.get("utls") {
+            insert_str(
+                &mut security,
+                "fingerprint",
+                value_str(utls, &["fingerprint", "fp"]),
+            );
+        }
+        if let Some(r) = reality {
+            insert_str(&mut security, "publicKey", value_str(r, &["public_key", "publicKey"]));
+            if let Some(sid) = value_str(r, &["short_id", "shortId"]) {
+                security.insert("shortId".into(), json!(sid));
+                security.insert("realityShortIds".into(), json!([sid]));
+            }
+        }
+    }
+    if let Some(d) = detour {
+        insert_str(
+            &mut security,
+            "shadowTlsPassword",
+            value_str(d, &["password"]),
+        );
+    }
+
+    let tr = p.get("transport");
+    let mut transport = serde_json::Map::new();
+    let net = tr
+        .and_then(|t| value_str(t, &["type"]))
+        .unwrap_or(if matches!(protocol.as_str(), "hysteria2" | "tuic") {
+            "quic"
+        } else {
+            "tcp"
+        });
+    transport.insert("type".into(), json!(net));
+    if let Some(t) = tr {
+        insert_str(&mut transport, "path", value_str(t, &["path"]));
+        let host = value_str(t, &["host"])
+            .or_else(|| {
+                t.get("headers")
+                    .and_then(|h| value_str(h, &["Host", "host"]))
+            })
+            .map(|s| s.to_string())
+            .or_else(|| value_str_list(t, &["host"]).into_iter().next());
+        insert_str(&mut transport, "host", host.as_deref());
+        insert_str(
+            &mut transport,
+            "serviceName",
+            value_str(t, &["service_name", "serviceName"]),
+        );
+    }
+
     Some(ShareNode {
         id: 0,
         name,
-        protocol: typ,
+        protocol,
         server,
         port,
-        settings: json!({
-            "uuid": p.get("uuid").and_then(|v| v.as_str()).unwrap_or(""),
-            "password": p.get("password").and_then(|v| v.as_str()).unwrap_or(""),
-            "method": p.get("method").and_then(|v| v.as_str()).unwrap_or("aes-256-gcm"),
-        }),
-        transport: json!({ "type": "tcp" }),
-        security: json!({ "type": "none" }),
+        settings: Value::Object(settings),
+        transport: Value::Object(transport),
+        security: Value::Object(security),
         extra: json!({}),
         region: String::new(),
         tags: String::new(),
@@ -561,14 +1868,80 @@ fn strip_crlf(s: &str) -> String {
         .to_string()
 }
 
+/// Host for the authority part of a share URI. The stored server is
+/// operator/importer-controlled, so it must never be spliced in raw:
+/// an `@`, `/`, `?`, `#`, space or stray `:` would let it rewrite the
+/// authority (point the link at a different host) or break the line.
+/// - IP literals: IPv6 bracketed (zone id percent-encoded), IPv4 plain.
+/// - Plain ASCII hostnames pass through unchanged.
+/// - IDN names are punycoded via the URL parser's IDNA handling.
+/// - Anything else is percent-encoded byte-wise, so delimiters lose
+///   their syntactic meaning instead of injecting structure.
 fn format_host(host: &str) -> String {
     let clean = strip_crlf(host);
-    let t = clean.trim_start_matches('[').trim_end_matches(']');
-    if t.contains(':') {
-        format!("[{t}]")
-    } else {
-        t.to_string()
+    let t = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean.as_str())
+        .trim();
+    if t.is_empty() {
+        return String::new();
     }
+    // IPv6, optionally with a zone id (`fe80::1%eth0` -> `%25eth0`).
+    let (addr_part, zone) = match t.split_once('%') {
+        Some((a, z)) if a.contains(':') => (a, Some(z)),
+        _ => (t, None),
+    };
+    if let Ok(ip) = addr_part.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V6(v6) => match zone {
+                Some(z) if !z.is_empty() => {
+                    format!("[{v6}%25{}]", urlencoding::encode(z))
+                }
+                _ => format!("[{v6}]"),
+            },
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+        };
+    }
+    let is_hostname = !t.starts_with('.')
+        && !t.contains("..")
+        && t.trim_end_matches('.').split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    if is_hostname {
+        return t.to_string();
+    }
+    // IDN: only hand the URL parser a bare name (no delimiters it
+    // could reinterpret); it returns the punycode form.
+    if !t.chars().any(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !"-._".contains(c))
+        && t.chars().any(|c| !c.is_ascii())
+    {
+        if let Ok(url) = Url::parse(&format!("http://{t}/")) {
+            if let Some(h) = url.host_str() {
+                if !h.is_empty() {
+                    return h.to_string();
+                }
+            }
+        }
+    }
+    // Fallback: percent-encode everything outside the reg-name-safe
+    // set. In particular `@ / ? # : [ ]` and whitespace/control are
+    // encoded, never structural.
+    let mut out = String::with_capacity(t.len());
+    for b in t.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -585,5 +1958,354 @@ mod tests {
         assert_eq!(items[0].settings["password"], "BASE64KEY123456==");
         assert_eq!(items[1].settings["method"], "aes-256-gcm");
         assert_eq!(items[1].settings["password"], "my-secret");
+    }
+    #[test]
+    fn vless_reality_fields_round_trip() {
+        let link = "vless://uuid-1@example.com:443?type=ws&security=reality&encryption=none&flow=xtls-rprx-vision&sni=cdn.example.com&fp=firefox&pbk=PUBKEY&sid=abcd&host=ws.example.com&path=%2Fws&alpn=h2%2Chttp%2F1.1#node";
+        let items = parse_import_text(link);
+        assert_eq!(items.len(), 1);
+        let n = &items[0];
+        assert_eq!(n.settings["flow"], "xtls-rprx-vision");
+        assert_eq!(n.settings["encryption"], "none");
+        assert_eq!(n.transport["host"], "ws.example.com");
+        assert_eq!(n.transport["path"], "/ws");
+        assert_eq!(n.security["fingerprint"], "firefox");
+        assert_eq!(n.security["shortId"], "abcd");
+        assert_eq!(n.security["publicKey"], "PUBKEY");
+        assert_eq!(n.security["alpn"], json!(["h2", "http/1.1"]));
+        let uri = build_share_uri(n, None, None, None);
+        // Stored fingerprint is echoed, not overwritten with chrome.
+        assert!(uri.contains("fp=firefox"), "{uri}");
+        assert!(uri.contains("sid=abcd"), "{uri}");
+        assert!(uri.contains("pbk=PUBKEY"), "{uri}");
+        assert!(uri.contains("host=ws.example.com"), "{uri}");
+        assert!(uri.contains("encryption=none"), "{uri}");
+    }
+
+    #[test]
+    fn vmess_aid_host_scy_fp_insecure_round_trip() {
+        let obj = json!({
+            "v": "2", "ps": "vm", "add": "example.com", "port": "443",
+            "id": "uuid-2", "aid": "64", "scy": "aes-128-gcm", "net": "ws",
+            "type": "none", "host": "ws.example.com", "path": "/vm",
+            "tls": "tls", "sni": "cdn.example.com", "fp": "safari",
+            "allowInsecure": true
+        });
+        let link = format!(
+            "vmess://{}",
+            general_purpose::STANDARD.encode(obj.to_string())
+        );
+        let items = parse_import_text(&link);
+        assert_eq!(items.len(), 1);
+        let n = &items[0];
+        assert_eq!(n.settings["alterId"], 64);
+        assert_eq!(n.settings["cipher"], "aes-128-gcm");
+        assert_eq!(n.transport["host"], "ws.example.com");
+        assert_eq!(n.security["fingerprint"], "safari");
+        assert_eq!(n.security["insecure"], true);
+        let uri = build_share_uri(n, None, None, None);
+        let decoded = general_purpose::STANDARD
+            .decode(uri.strip_prefix("vmess://").unwrap())
+            .unwrap();
+        let back: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(back["aid"], "64");
+        assert_eq!(back["scy"], "aes-128-gcm");
+        assert_eq!(back["host"], "ws.example.com");
+        assert_eq!(back["fp"], "safari");
+        assert_eq!(back["allowInsecure"], true);
+    }
+
+    #[test]
+    fn ss_plugin_obfs_and_socks_http_schemes() {
+        let items = parse_import_text(
+            "ss://aes-256-gcm:secret@example.com:8388?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com#ss-obfs\n\
+             socks5://alice:wonder@example.com:1080#s5\n\
+             socks://bob:builder@example.com:1081#socks\n\
+             https://carol:pw@example.com:8443?sni=cdn.example.com&insecure=1#https-proxy\n\
+             http://dave:pw@example.com:8080#http-proxy",
+        );
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].settings["plugin"], "obfs");
+        assert_eq!(items[0].settings["pluginOpts"]["mode"], "http");
+        assert_eq!(items[0].settings["pluginOpts"]["host"], "cdn.example.com");
+        let uri = build_share_uri(&items[0], None, None, None);
+        assert!(uri.contains("plugin=obfs-local"), "{uri}");
+        assert_eq!(items[1].protocol, "socks");
+        assert_eq!(items[1].settings["username"], "alice");
+        assert_eq!(items[2].protocol, "socks");
+        assert_eq!(items[2].settings["username"], "bob");
+        assert_eq!(items[3].protocol, "http");
+        assert_eq!(items[3].security["type"], "tls");
+        assert_eq!(items[3].security["insecure"], true);
+        let uri = build_share_uri(&items[3], None, None, None);
+        assert!(uri.starts_with("https://carol:pw@"), "{uri}");
+        assert!(uri.contains("insecure=1"), "{uri}");
+        // Username override wins over the imported username.
+        let uri = build_share_uri(&items[1], None, None, Some("sub-1"));
+        assert!(uri.starts_with("socks5://sub-1:"), "{uri}");
+        let uri = build_share_uri(&items[1], None, None, None);
+        assert!(uri.starts_with("socks5://alice:"), "{uri}");
+    }
+
+    #[test]
+    fn hy2_obfs_mport_tuic_and_trojan_ws_fields() {
+        let items = parse_import_text(
+            "hysteria2://pw@example.com:443?sni=cdn.example.com&insecure=1&obfs=salamander&obfs-password=obfspw&mport=20000-30000#hy2\n\
+             tuic://uuid-3:pw@example.com:443?sni=cdn.example.com&congestion_control=cubic&udp_relay_mode=native&alpn=h3&fp=chrome#tuic\n\
+             trojan://pw@example.com:443?type=ws&security=tls&sni=cdn.example.com&host=ws.example.com&path=%2Ftj&fp=ios&allowInsecure=1#tj",
+        );
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].settings["obfsPassword"], "obfspw");
+        assert_eq!(items[0].settings["ports"], "20000-30000");
+        let uri = build_share_uri(&items[0], None, None, None);
+        assert!(uri.contains("obfs=salamander"), "{uri}");
+        assert!(uri.contains("obfs-password=obfspw"), "{uri}");
+        assert!(uri.contains("mport=20000-30000"), "{uri}");
+        assert!(uri.contains("insecure=1"), "{uri}");
+        assert_eq!(items[1].settings["congestionControl"], "cubic");
+        assert_eq!(items[1].settings["udpRelayMode"], "native");
+        let uri = build_share_uri(&items[1], None, None, None);
+        assert!(uri.contains("congestion_control=cubic"), "{uri}");
+        assert!(uri.contains("fp=chrome"), "{uri}");
+        assert_eq!(items[2].transport["host"], "ws.example.com");
+        assert_eq!(items[2].security["insecure"], true);
+        let uri = build_share_uri(&items[2], None, None, None);
+        assert!(uri.contains("host=ws.example.com"), "{uri}");
+        assert!(uri.contains("fp=ios"), "{uri}");
+    }
+
+    #[test]
+    fn clash_and_singbox_import_keep_fields() {
+        let clash = r#"
+proxies:
+  - name: clash-vless
+    type: vless
+    server: example.com
+    port: 443
+    uuid: uuid-4
+    flow: xtls-rprx-vision
+    network: ws
+    tls: true
+    servername: cdn.example.com
+    client-fingerprint: firefox
+    skip-cert-verify: true
+    alpn: [h2]
+    reality-opts:
+      public-key: PUBKEY
+      short-id: abcd
+    ws-opts:
+      path: /ws
+      headers:
+        Host: ws.example.com
+  - name: clash-hy2
+    type: hysteria2
+    server: example.com
+    port: 8443
+    password: pw
+    sni: cdn.example.com
+    obfs: salamander
+    obfs-password: obfspw
+    ports: 20000-30000
+  - name: clash-ss
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+    plugin: obfs
+    plugin-opts:
+      mode: http
+      host: cdn.example.com
+  - name: clash-socks
+    type: socks5
+    server: example.com
+    port: 1080
+    username: alice
+    password: wonder
+"#;
+        let items = parse_import_text(clash);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].security["type"], "reality");
+        assert_eq!(items[0].security["fingerprint"], "firefox");
+        assert_eq!(items[0].security["insecure"], true);
+        assert_eq!(items[0].security["shortId"], "abcd");
+        assert_eq!(items[0].transport["host"], "ws.example.com");
+        assert_eq!(items[1].settings["ports"], "20000-30000");
+        assert_eq!(items[1].settings["obfsPassword"], "obfspw");
+        assert_eq!(items[2].settings["plugin"], "obfs");
+        assert_eq!(items[2].settings["pluginOpts"]["host"], "cdn.example.com");
+        assert_eq!(items[3].protocol, "socks");
+        assert_eq!(items[3].settings["username"], "alice");
+
+        let singbox = json!({
+            "outbounds": [
+                {
+                    "type": "vless", "tag": "sb-vless", "server": "example.com",
+                    "server_port": 443, "uuid": "uuid-5", "flow": "xtls-rprx-vision",
+                    "tls": {
+                        "enabled": true, "server_name": "cdn.example.com",
+                        "insecure": true, "alpn": ["h2"],
+                        "utls": {"enabled": true, "fingerprint": "safari"},
+                        "reality": {"enabled": true, "public_key": "PUBKEY", "short_id": "abcd"}
+                    },
+                    "transport": {"type": "ws", "path": "/ws", "headers": {"Host": "ws.example.com"}}
+                },
+                {
+                    "type": "hysteria2", "tag": "sb-hy2", "server": "example.com",
+                    "server_port": 8443, "password": "pw",
+                    "obfs": {"type": "salamander", "password": "obfspw"},
+                    "server_ports": ["20000:30000"],
+                    "tls": {"enabled": true, "server_name": "cdn.example.com", "insecure": true}
+                },
+                {
+                    "type": "socks", "tag": "sb-socks", "server": "example.com",
+                    "server_port": 1080, "username": "alice", "password": "wonder"
+                },
+                {"type": "direct", "tag": "direct"}
+            ]
+        })
+        .to_string();
+        let items = parse_import_text(&singbox);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].security["type"], "reality");
+        assert_eq!(items[0].security["fingerprint"], "safari");
+        assert_eq!(items[0].security["shortId"], "abcd");
+        assert_eq!(items[0].transport["host"], "ws.example.com");
+        assert_eq!(items[1].settings["ports"], "20000-30000");
+        assert_eq!(items[1].settings["obfsPassword"], "obfspw");
+        assert_eq!(items[2].settings["username"], "alice");
+    }
+
+    #[test]
+    fn share_uri_host_encoding() {
+        // IPv6 bracketed, with or without stored brackets; zone encoded.
+        assert_eq!(format_host("::1"), "[::1]");
+        assert_eq!(format_host("[2001:db8::1]"), "[2001:db8::1]");
+        assert_eq!(format_host("fe80::1%eth0"), "[fe80::1%25eth0]");
+        assert_eq!(format_host("1.2.3.4"), "1.2.3.4");
+        assert_eq!(format_host("cdn.example.com"), "cdn.example.com");
+        // IDN punycoded.
+        assert_eq!(format_host("münchen.de"), "xn--mnchen-3ya.de");
+        // Authority delimiters lose their meaning.
+        assert_eq!(format_host("evil.com@attacker.com"), "evil.com%40attacker.com");
+        assert_eq!(format_host("a b.com"), "a%20b.com");
+        assert_eq!(format_host("a/b?c#d"), "a%2Fb%3Fc%23d");
+        assert_eq!(format_host("example.com:evil"), "example.com%3Aevil");
+        assert_eq!(format_host("x\r\ny.com"), "xy.com");
+        // Every protocol URI goes through format_host: a hostile
+        // server cannot move the authority in any of them.
+        for proto in [
+            "vless", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls",
+            "snell", "socks", "http", "mieru", "naive", "unknownproto",
+        ] {
+            let n = ShareNode {
+                id: 1,
+                name: "n".into(),
+                protocol: proto.into(),
+                server: "evil.com@attacker.com".into(),
+                port: 443,
+                settings: json!({"uuid": "u", "password": "p", "username": "user"}),
+                transport: json!({"type": "tcp"}),
+                security: json!({"type": "tls"}),
+                extra: json!({}),
+                region: String::new(),
+                tags: String::new(),
+                remark: String::new(),
+            };
+            let uri = build_share_uri(&n, None, None, None);
+            assert!(
+                uri.contains("@evil.com%40attacker.com:443")
+                    || uri.contains("://evil.com%40attacker.com:443"),
+                "{proto}: {uri}"
+            );
+            assert!(!uri.contains("@attacker.com"), "{proto}: {uri}");
+        }
+        // IPv6 server in a real URI.
+        let mut n = parse_import_text("trojan://pw@[2001:db8::2]:443#v6")
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(build_share_uri(&n, None, None, None).contains("@[2001:db8::2]:443"));
+        n.server = "::1".into();
+        assert!(build_share_uri(&n, None, None, None).contains("@[::1]:443"));
+    }
+
+    #[test]
+    fn port_hopping_parse_and_node_ports() {
+        assert_eq!(parse_port_hopping("").unwrap(), None);
+        assert_eq!(parse_port_hopping("20000-30000").unwrap(), Some((20000, 30000)));
+        assert_eq!(parse_port_hopping("20000:30000").unwrap(), Some((20000, 30000)));
+        assert!(parse_port_hopping("80-30000").is_err());
+        assert!(parse_port_hopping("30000-20000").is_err());
+        assert!(parse_port_hopping("20000-60000").is_err()); // span cap
+        assert!(parse_port_hopping("abc").is_err());
+        assert!(parse_port_hopping("20000-30000-40000").is_err());
+        // Native inbound settings feed share links / mihomo ports.
+        let mut n = parse_import_text("hysteria2://pw@1.2.3.4:443?sni=cdn.example.com#hy")
+            .into_iter()
+            .next()
+            .unwrap();
+        n.settings["portHopping"] = json!("20000:30000");
+        assert_eq!(node_ports(&n), "20000-30000");
+        let uri = build_share_uri(&n, None, Some("subpw"), None);
+        assert!(uri.contains("mport=20000-30000"), "{uri}");
+    }
+
+    #[test]
+    fn share_address_mode_resolution() {
+        let (addr, fb) = resolve_share_address("ipv6", "", "node.example.com", "203.0.113.1", "2001:db8::1");
+        assert_eq!((addr.as_str(), fb), ("2001:db8::1", false));
+        let (addr, fb) = resolve_share_address("ipv4", "", "node.example.com", "203.0.113.1", "2001:db8::1");
+        assert_eq!((addr.as_str(), fb), ("203.0.113.1", false));
+        // Missing family falls back and says so.
+        let (addr, fb) = resolve_share_address("ipv6", "", "203.0.113.1", "203.0.113.1", "");
+        assert_eq!((addr.as_str(), fb), ("203.0.113.1", true));
+        // server_ip already of the requested family counts.
+        let (addr, fb) = resolve_share_address("ipv6", "", "2001:db8::9", "", "");
+        assert_eq!((addr.as_str(), fb), ("2001:db8::9", false));
+        let (addr, fb) = resolve_share_address("custom", "share.example.com", "1.2.3.4", "", "");
+        assert_eq!((addr.as_str(), fb), ("share.example.com", false));
+        let (addr, fb) = resolve_share_address("custom", "", "1.2.3.4", "", "");
+        assert_eq!((addr.as_str(), fb), ("1.2.3.4", true));
+        let (addr, fb) = resolve_share_address("auto", "", "node.example.com", "203.0.113.1", "");
+        assert_eq!((addr.as_str(), fb), ("node.example.com", false));
+    }
+
+    #[test]
+    fn ss_subscription_users_switch_controls_password() {
+        let mk = |settings: Value| ShareNode {
+            id: 7,
+            name: "ss".into(),
+            protocol: "shadowsocks".into(),
+            server: "1.2.3.4".into(),
+            port: 443,
+            settings,
+            transport: json!({ "type": "tcp" }),
+            security: json!({ "type": "none" }),
+            extra: json!({}),
+            region: String::new(),
+            tags: String::new(),
+            remark: String::new(),
+        };
+        // Legacy method, switch on: subscription password is the credential.
+        let n = mk(json!({ "method": "aes-256-gcm", "password": "shared", "ssSubscriptionUsers": true }));
+        assert_eq!(effective_client_password(&n, Some("subpw")), "subpw");
+        // Switch off: shared password for everyone.
+        let n = mk(json!({ "method": "aes-256-gcm", "password": "shared", "ssSubscriptionUsers": false }));
+        assert_eq!(effective_client_password(&n, Some("subpw")), "shared");
+        // Absent flag keeps historical behaviour: legacy shared...
+        let n = mk(json!({ "method": "aes-256-gcm", "password": "shared" }));
+        assert_eq!(effective_client_password(&n, Some("subpw")), "shared");
+        // ...2022 multi-user server:user form...
+        let server_psk = crate::kernel::generate_ss2022_password("2022-blake3-aes-128-gcm");
+        let n = mk(json!({ "method": "2022-blake3-aes-128-gcm", "password": server_psk }));
+        let eff = effective_client_password(&n, Some("subpw"));
+        assert!(eff.starts_with(&format!("{server_psk}:")), "{eff}");
+        // ...unless explicitly switched off.
+        let n = mk(json!({
+            "method": "2022-blake3-aes-128-gcm", "password": server_psk,
+            "ssSubscriptionUsers": false
+        }));
+        assert_eq!(effective_client_password(&n, Some("subpw")), server_psk);
     }
 }

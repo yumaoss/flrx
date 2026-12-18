@@ -25,7 +25,15 @@ import { Chip } from "@/shadcn-bridge/heroui/chip";
 import { Spinner } from "@/shadcn-bridge/heroui/spinner";
 import { Select, SelectItem } from "@/shadcn-bridge/heroui/select";
 import { Switch } from "@/shadcn-bridge/heroui/switch";
-import { type ReleaseChannel } from "@/api";
+import toast from "react-hot-toast";
+
+import {
+  getAgentCacheStatus,
+  refreshAgentCache,
+  type AgentCacheItem,
+  type ReleaseChannel,
+} from "@/api";
+import { formatFlow } from "@/pages/node/format";
 
 export interface InstallCommands {
   script: string;
@@ -403,6 +411,128 @@ export function InstallCommandModal({
   );
 }
 
+/** cachedAt as a date; the panel may send epoch seconds, ms or a string. */
+function formatCachedAt(cachedAt: string | number): string {
+  const ms =
+    typeof cachedAt === "number"
+      ? cachedAt < 1e12
+        ? cachedAt * 1000
+        : cachedAt
+      : Date.parse(cachedAt);
+
+  return Number.isFinite(ms) && ms > 0
+    ? new Date(ms).toLocaleString()
+    : String(cachedAt);
+}
+
+/**
+ * 发布包缓存：开启「下载走面板通道」的节点从面板拉升级包，
+ * 面板要先把发布包缓存下来。选了版本就缓存所选版本，没选缓存最新版。
+ */
+function AgentCacheSection({
+  open,
+  selectedVersion,
+}: {
+  open: boolean;
+  selectedVersion: string;
+}) {
+  const { t } = useI18n();
+  const [items, setItems] = useState<AgentCacheItem[] | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const load = async () => {
+    try {
+      const res = await getAgentCacheStatus();
+
+      if (res.code === 0) {
+        setItems(res.data?.items ?? []);
+        setLoadFailed(false);
+      } else {
+        setLoadFailed(true);
+      }
+    } catch {
+      setLoadFailed(true);
+    }
+  };
+
+  useEffect(() => {
+    if (open) void load();
+    // Refetch on each open; load itself is stable enough for this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      const res = await refreshAgentCache(selectedVersion || undefined);
+
+      if (res.code === 0) {
+        toast.success(t("发布包已缓存到面板"));
+        if (res.data?.items) {
+          setItems(res.data.items);
+          setLoadFailed(false);
+        } else {
+          await load();
+        }
+      } else {
+        toast.error(res.msg || t("缓存发布包失败"));
+      }
+    } catch {
+      toast.error(t("缓存发布包失败"));
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2 rounded-xl border border-divider px-3.5 py-3">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm font-medium">{t("面板发布包缓存")}</p>
+        <Button
+          isLoading={refreshing}
+          size="sm"
+          variant="flat"
+          onPress={handleRefresh}
+        >
+          {refreshing ? t("缓存中...") : t("缓存最新发布包")}
+        </Button>
+      </div>
+      <p className="text-xs text-default-500">
+        {t(
+          "开启「下载走面板通道」的节点从面板拉升级包；选了版本时缓存所选版本，没选缓存最新版",
+        )}
+      </p>
+      {items === null && !loadFailed ? (
+        <p className="text-xs text-default-400">{t("读取缓存状态...")}</p>
+      ) : loadFailed && !items?.length ? (
+        <p className="text-xs text-danger">{t("读取缓存状态失败")}</p>
+      ) : items && items.length > 0 ? (
+        <ul className="space-y-1 text-xs text-default-600">
+          {items.map((item) => (
+            <li
+              key={item.version}
+              className="flex flex-wrap items-baseline gap-x-2"
+            >
+              <span className="font-medium text-foreground">
+                {t("已缓存")} {item.version}
+              </span>
+              <span>{formatFlow(item.size)}</span>
+              <span className="text-default-400">
+                {formatCachedAt(item.cachedAt)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-xs text-default-400">
+          {t("尚未缓存发布包，面板通道节点升级前请先缓存")}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export interface UpgradeNodeModalProps {
   handleConfirmUpgrade: () => Promise<void>;
   releases: {
@@ -459,54 +589,60 @@ export function UpgradeNodeModal({
               </h2>
             </ModalHeader>
             <ModalBody>
-              {releasesLoading ? (
-                <div className="flex justify-center py-8">
-                  <Spinner size="lg" />
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  <Select
-                    label={t("选择版本")}
-                    placeholder={t("留空则使用最新版本")}
-                    selectedKeys={selectedVersion ? [selectedVersion] : []}
-                    onSelectionChange={(keys) => {
-                      const selected = Array.from(keys)[0] as string;
+              <div className="space-y-4">
+                {releasesLoading ? (
+                  <div className="flex justify-center py-8">
+                    <Spinner size="lg" />
+                  </div>
+                ) : (
+                  <>
+                    <Select
+                      label={t("选择版本")}
+                      placeholder={t("留空则使用最新版本")}
+                      selectedKeys={selectedVersion ? [selectedVersion] : []}
+                      onSelectionChange={(keys) => {
+                        const selected = Array.from(keys)[0] as string;
 
-                      setSelectedVersion(selected || "");
-                    }}
-                  >
-                    {releases.map((r) => (
-                      <SelectItem key={r.version} textValue={r.version}>
-                        <div className="flex items-center justify-between">
-                          <span>{r.version}</span>
-                          <span className="text-xs text-default-400">
-                            {r.publishedAt
-                              ? new Date(r.publishedAt).toLocaleDateString()
-                              : ""}
-                            {r.channel === "dev" && (
-                              <Chip
-                                className="ml-1 shrink-0 whitespace-nowrap"
-                                color="warning"
-                                size="sm"
-                                variant="flat"
-                              >
-                                {t("测试")}
-                              </Chip>
-                            )}
-                          </span>
-                        </div>
-                      </SelectItem>
-                    ))}
-                  </Select>
-                  <p className="text-sm text-default-500">
-                    {selectedVersion
-                      ? t("将升级到版本 {version}", {
-                          version: selectedVersion,
-                        })
-                      : t("未选择版本，将自动使用最新版")}
-                  </p>
-                </div>
-              )}
+                        setSelectedVersion(selected || "");
+                      }}
+                    >
+                      {releases.map((r) => (
+                        <SelectItem key={r.version} textValue={r.version}>
+                          <div className="flex items-center justify-between">
+                            <span>{r.version}</span>
+                            <span className="text-xs text-default-400">
+                              {r.publishedAt
+                                ? new Date(r.publishedAt).toLocaleDateString()
+                                : ""}
+                              {r.channel === "dev" && (
+                                <Chip
+                                  className="ml-1 shrink-0 whitespace-nowrap"
+                                  color="warning"
+                                  size="sm"
+                                  variant="flat"
+                                >
+                                  {t("测试")}
+                                </Chip>
+                              )}
+                            </span>
+                          </div>
+                        </SelectItem>
+                      ))}
+                    </Select>
+                    <p className="text-sm text-default-500">
+                      {selectedVersion
+                        ? t("将升级到版本 {version}", {
+                            version: selectedVersion,
+                          })
+                        : t("未选择版本，将自动使用最新版")}
+                    </p>
+                  </>
+                )}
+                <AgentCacheSection
+                  open={upgradeModalOpen}
+                  selectedVersion={selectedVersion}
+                />
+              </div>
             </ModalBody>
             <ModalFooter>
               <Button variant="light" onPress={onClose}>

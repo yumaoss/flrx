@@ -216,9 +216,49 @@ export function NotifySettings({
         </Field>
       </div>
 
-      {selected.includes("daily_report") && (
+      {selected.includes("route_change") && (
         <Field
-          help="按面板服务器的时区（安装脚本默认 Asia/Shanghai），0–23 点"
+          help="每天从每台服务器向该目标 traceroute 一次并对比路径；留空默认 223.5.5.5。服务器离线或探测失败时跳过并记录，次日重试"
+          label="回程线路探测目标"
+        >
+          <Input
+            aria-label="回程线路探测目标"
+            classNames={{
+              input: "text-sm",
+              inputWrapper: changedClass("notify_route_change_target"),
+            }}
+            placeholder="223.5.5.5"
+            size="sm"
+            value={configs.notify_route_change_target ?? ""}
+            variant="bordered"
+            onChange={(e) =>
+              onChange("notify_route_change_target", e.target.value)
+            }
+          />
+        </Field>
+      )}
+
+      {selected.includes("daily_report") && (
+        <>
+        <Field
+          help="留空默认 UTC+8；可填 UTC+9、UTC-5:30、Asia/Shanghai，或 local 使用面板服务器时区"
+          label="通知时区"
+        >
+          <Input
+            aria-label="通知时区"
+            classNames={{
+              input: "text-sm",
+              inputWrapper: changedClass("notify_timezone"),
+            }}
+            placeholder="UTC+8"
+            size="sm"
+            value={configs.notify_timezone ?? ""}
+            variant="bordered"
+            onChange={(e) => onChange("notify_timezone", e.target.value)}
+          />
+        </Field>
+        <Field
+          help="按上面的通知时区计算，0–23 点；每天到点后发送一次"
           label="每日汇总发送时间"
         >
           <Input
@@ -238,6 +278,7 @@ export function NotifySettings({
             onChange={(e) => onChange("notify_daily_hour", e.target.value)}
           />
         </Field>
+        </>
       )}
 
       <div className="flex items-center justify-between gap-3 border-t border-divider pt-3">

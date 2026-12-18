@@ -33,6 +33,43 @@ impl r2d2::CustomizeConnection<Connection, rusqlite::Error> for SqliteCustomizer
     }
 }
 
+
+/// Tighten data-directory / DB file permissions: the DB holds node
+/// secrets, subscription credentials and inbound private keys, so
+/// group/other must not read it even if the service umask or a
+/// restore left it 0644. Best-effort with a warning (a read-only
+/// mount must not prevent startup), except the files are re-checked
+/// on every start. WAL/SHM sidecars carry the same data.
+fn tighten_db_permissions(db_path: &Path, db_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut targets: Vec<(std::path::PathBuf, u32)> = Vec::new();
+        if db_dir != Path::new(".") && !db_dir.as_os_str().is_empty() {
+            targets.push((db_dir.to_path_buf(), 0o700));
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_owned();
+            p.push(suffix);
+            targets.push((std::path::PathBuf::from(p), 0o600));
+        }
+        for (path, want) in targets {
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(want)) {
+                    Ok(()) => tracing::warn!(path = %path.display(), mode = format!("{mode:o}"), "tightened data file permissions"),
+                    Err(e) => tracing::warn!(path = %path.display(), error = %e, "could not tighten data file permissions; chmod manually"),
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (db_path, db_dir);
+    }
+}
+
 pub fn init_pool(db_path: &Path, configured_jwt_secret: &str) -> Result<(DbPool, String)> {
     let db_dir = db_path
         .parent()
@@ -45,20 +82,38 @@ pub fn init_pool(db_path: &Path, configured_jwt_secret: &str) -> Result<(DbPool,
     let manager = SqliteConnectionManager::file(db_path);
     let pool = Pool::builder()
         .max_size(16)
+        // db.get() blocks the calling async worker; fail fast instead
+        // of pinning workers for r2d2's 30s default under contention.
+        .connection_timeout(std::time::Duration::from_secs(5))
         .connection_customizer(Box::new(SqliteCustomizer))
         .build(manager)?;
 
     let conn = pool.get()?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    tighten_db_permissions(db_path, &db_dir);
     migrate_schema(&conn)?;
     let jwt_secret = seed_defaults(&conn, configured_jwt_secret, AdminSeed::File { db_dir })?;
     Ok((pool, jwt_secret))
 }
 
 pub fn init_memory_pool(configured_jwt_secret: &str) -> Result<(DbPool, String)> {
-    let manager = SqliteConnectionManager::memory();
+    // Shared-cache in-memory DB so the test pool can hold several
+    // connections like production (16). A size-1 pool self-deadlocks
+    // whenever a handler/job legitimately needs a second connection
+    // while holding one, which production never sees.
+    let uri = format!(
+        "file:flyx-test-{}?mode=memory&cache=shared",
+        Uuid::new_v4().simple()
+    );
+    let manager = SqliteConnectionManager::file(uri).with_flags(
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+    );
     let pool = Pool::builder()
-        .max_size(1)
+        .max_size(4)
+        .connection_timeout(std::time::Duration::from_secs(5))
         .connection_customizer(Box::new(SqliteCustomizer))
         .build(manager)?;
     let conn = pool.get()?;
@@ -142,7 +197,8 @@ CREATE TABLE IF NOT EXISTS node (
     traffic_adjust_up INTEGER NOT NULL DEFAULT 0,
     traffic_adjust_down INTEGER NOT NULL DEFAULT 0,
     traffic_adjust_period INTEGER NOT NULL DEFAULT 0,
-    key_id TEXT NOT NULL DEFAULT ''
+    key_id TEXT NOT NULL DEFAULT '',
+    download_via_panel INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tunnel (
@@ -324,6 +380,21 @@ CREATE TABLE IF NOT EXISTS vite_config (
     time INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS gist_backup_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    token_enc TEXT NOT NULL DEFAULT '',
+    password_enc TEXT NOT NULL DEFAULT '',
+    gist_id TEXT NOT NULL DEFAULT '',
+    gist_url TEXT NOT NULL DEFAULT '',
+    interval_hours INTEGER NOT NULL DEFAULT 0,
+    secret_version INTEGER NOT NULL DEFAULT 0,
+    last_at INTEGER NOT NULL DEFAULT 0,
+    last_upload INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_content_hash TEXT NOT NULL DEFAULT '',
+    updated_time INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS announcement (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     content TEXT NOT NULL,
@@ -376,6 +447,7 @@ CREATE TABLE IF NOT EXISTS node_inbound (
     created_time INTEGER NOT NULL,
     updated_time INTEGER NOT NULL,
     source_id INTEGER NOT NULL DEFAULT 0,
+    external INTEGER NOT NULL DEFAULT 0,
     source_order INTEGER NOT NULL DEFAULT 0,
     imported_name TEXT NOT NULL DEFAULT '',
     outbound_id INTEGER NOT NULL DEFAULT 0,
@@ -413,6 +485,16 @@ CREATE TABLE IF NOT EXISTS node_inbound_counter (
     bytes INTEGER NOT NULL DEFAULT 0,
     updated_time INTEGER NOT NULL,
     UNIQUE(inbound_id, protocol, direction)
+);
+
+CREATE TABLE IF NOT EXISTS inbound_probe_result (
+    inbound_id INTEGER PRIMARY KEY,
+    ok INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    latency_ms REAL,
+    loss_pct REAL,
+    error TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS node_inbound_relay (
@@ -577,7 +659,9 @@ CREATE TABLE IF NOT EXISTS node_metric (
     load15 REAL NOT NULL DEFAULT 0,
     tcp_conns INTEGER NOT NULL DEFAULT 0,
     udp_conns INTEGER NOT NULL DEFAULT 0,
-    uptime INTEGER NOT NULL DEFAULT 0
+    uptime INTEGER NOT NULL DEFAULT 0,
+    swap_usage REAL NOT NULL DEFAULT 0,
+    process_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS node_latency_history (
@@ -645,6 +729,20 @@ CREATE TABLE IF NOT EXISTS tunnel_quality (
     timestamp INTEGER NOT NULL
 );
 
+-- Legacy topology segment samples: table kept so existing databases
+-- upgrade in place; nothing reads or writes it anymore.
+CREATE TABLE IF NOT EXISTS link_measurement (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    link_key TEXT NOT NULL,
+    tunnel_id INTEGER NOT NULL DEFAULT 0,
+    from_node_id INTEGER NOT NULL DEFAULT 0,
+    to_label TEXT NOT NULL DEFAULT '',
+    latency_ms REAL NOT NULL DEFAULT 0,
+    loss_pct REAL NOT NULL DEFAULT 0,
+    success INTEGER NOT NULL DEFAULT 1,
+    timestamp INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tunnel_metric (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     tunnel_id INTEGER NOT NULL,
@@ -657,6 +755,24 @@ CREATE TABLE IF NOT EXISTS tunnel_metric (
     avg_latency_ms REAL NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS user_github (
+    user_id INTEGER PRIMARY KEY,
+    github_id INTEGER NOT NULL UNIQUE,
+    login TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_passkey (
+    credential_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    public_key BLOB NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    transports TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp INTEGER NOT NULL,
@@ -665,6 +781,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
     action TEXT NOT NULL,
     ip TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS login_lockout (
+    key_hash TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    locked_until_ms INTEGER NOT NULL DEFAULT 0,
+    last_failure_ms INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ws_handshake_replay (
@@ -692,6 +815,8 @@ CREATE INDEX IF NOT EXISTS idx_sub_pull_log_sub_ts ON subscription_pull_log(subs
 CREATE INDEX IF NOT EXISTS idx_forward_user ON forward(user_id);
 CREATE INDEX IF NOT EXISTS idx_forward_tunnel ON forward(tunnel_id);
 CREATE INDEX IF NOT EXISTS idx_tunnel_quality_tid_ts ON tunnel_quality(tunnel_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_link_measurement_key_ts ON link_measurement(link_key, timestamp);
+CREATE INDEX IF NOT EXISTS idx_link_measurement_ts ON link_measurement(timestamp);
 CREATE INDEX IF NOT EXISTS idx_tunnel_metric_tid_ts ON tunnel_metric(tunnel_id, timestamp);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_forward_port_node_port ON forward_port(node_id, port);
 CREATE INDEX IF NOT EXISTS idx_node_metric_ts ON node_metric(timestamp);
@@ -716,9 +841,131 @@ CREATE INDEX IF NOT EXISTS idx_monitor_result_sid_id ON monitor_result(service_i
         "#,
     )?;
     ensure_forward_port_columns(conn)?;
+    ensure_node_metric_columns(conn)?;
+    ensure_failover_columns(conn)?;
     ensure_node_columns(conn)?;
+    stamp_legacy_traffic_adjust(conn)?;
     ensure_user_columns(conn)?;
+    ensure_inbound_external_column(conn)?;
     repair_invalid_ss2022_inbounds(conn)?;
+    Ok(())
+}
+
+/// Swap/process columns for the status-page history; pre-existing
+/// rows keep the 0 default and average in as 0.
+/// Traffic corrections entered before period tracking have
+/// traffic_adjust_period = 0. Stamp them with the current billing
+/// cycle so they keep applying this period and expire at the next
+/// rollover (see routes::helpers::effective_traffic_adjust).
+/// Idempotent: only unstamped non-zero corrections are touched.
+fn stamp_legacy_traffic_adjust(conn: &Connection) -> Result<()> {
+    use chrono::Datelike;
+    let rows: Vec<(i64, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, COALESCE(traffic_reset_day, 0) FROM node
+             WHERE COALESCE(traffic_adjust_period, 0) = 0
+               AND (COALESCE(traffic_adjust_up, 0) != 0
+                    OR COALESCE(traffic_adjust_down, 0) != 0)",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+            .flatten()
+            .collect();
+        rows
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // Same cycle-start computation as routes::helpers::
+    // billing_cycle_start_sec (kept local to avoid a db -> routes dep).
+    let cycle_start = |reset_day: i64| -> i64 {
+        let today = Utc::now().date_naive();
+        let target_day = if reset_day <= 0 {
+            1
+        } else {
+            reset_day.min(31) as u32
+        };
+        let days_in_month = |y: i32, m: u32| -> u32 {
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            chrono::NaiveDate::from_ymd_opt(ny, nm, 1)
+                .and_then(|d| d.pred_opt())
+                .map(|d| d.day())
+                .unwrap_or(28)
+        };
+        let cur_eff = target_day.min(days_in_month(today.year(), today.month()));
+        let start_date = if today.day() >= cur_eff {
+            chrono::NaiveDate::from_ymd_opt(today.year(), today.month(), cur_eff)
+                .unwrap_or(today)
+        } else {
+            let (py, pm) = if today.month() == 1 {
+                (today.year() - 1, 12)
+            } else {
+                (today.year(), today.month() - 1)
+            };
+            let prev_eff = target_day.min(days_in_month(py, pm));
+            chrono::NaiveDate::from_ymd_opt(py, pm, prev_eff).unwrap_or(today)
+        };
+        start_date
+            .and_hms_opt(0, 0, 0)
+            .map(|dt| dt.and_utc().timestamp())
+            .unwrap_or(0)
+    };
+    for (id, reset_day) in rows {
+        conn.execute(
+            "UPDATE node SET traffic_adjust_period = ?1 WHERE id = ?2",
+            params![cycle_start(reset_day), id],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_node_metric_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_metric)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    for (name, ddl) in [
+        ("swap_usage", "REAL NOT NULL DEFAULT 0"),
+        ("process_count", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(
+                &format!("ALTER TABLE node_metric ADD COLUMN {name} {ddl}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_failover_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tunnel_entry_failover)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    for (name, ddl) in [
+        ("backup_node_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("check_interval_sec", "INTEGER NOT NULL DEFAULT 30"),
+        ("fail_threshold", "INTEGER NOT NULL DEFAULT 2"),
+        ("recover_threshold", "INTEGER NOT NULL DEFAULT 2"),
+        ("active_node_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("active_ip", "TEXT NOT NULL DEFAULT ''"),
+        ("fail_streak", "INTEGER NOT NULL DEFAULT 0"),
+        ("recover_streak", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_check_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_switch_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_error", "TEXT NOT NULL DEFAULT ''"),
+        ("entries_json", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(
+                &format!("ALTER TABLE tunnel_entry_failover ADD COLUMN {name} {ddl}"),
+                [],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -746,6 +993,12 @@ fn ensure_node_columns(conn: &Connection) -> Result<()> {
     if !cols.iter().any(|c| c == "key_id") {
         conn.execute(
             "ALTER TABLE node ADD COLUMN key_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "download_via_panel") {
+        conn.execute(
+            "ALTER TABLE node ADD COLUMN download_via_panel INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -790,9 +1043,37 @@ fn ensure_forward_port_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// External (imported / remote-source) inbounds must never be treated
+/// as panel-owned: per-subscription/admin credentials must not be
+/// presented to their upstream operator, and revocation rotation must
+/// not rewrite their stored credential. Historically manual imports
+/// landed with source_id = 0 (indistinguishable from local inbounds);
+/// they are exactly the kernel_id = 0 AND node_id = 0 rows. Remote
+/// rows (source_id > 0) are external by definition, including after
+/// a keepNodes source deletion zeroes source_id (the flag persists).
+fn ensure_inbound_external_column(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_inbound)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !cols.iter().any(|c| c == "external") {
+        conn.execute(
+            "ALTER TABLE node_inbound ADD COLUMN external INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    conn.execute(
+        "UPDATE node_inbound SET external = 1
+         WHERE external = 0 AND (source_id > 0 OR (kernel_id = 0 AND node_id = 0))",
+        [],
+    )?;
+    Ok(())
+}
+
 fn repair_invalid_ss2022_inbounds(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare(
-        "SELECT id, settings FROM node_inbound WHERE protocol = 'shadowsocks' AND source_id = 0",
+        "SELECT id, settings FROM node_inbound WHERE protocol = 'shadowsocks' AND source_id = 0 AND external = 0",
     )?;
     let rows: Vec<(i64, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -864,6 +1145,11 @@ fn seed_defaults(conn: &Connection, configured_jwt_secret: &str, admin_seed: Adm
                 opts.mode(0o600);
             }
             if let Ok(mut f) = opts.open(&pwd_file) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
                 let _ = writeln!(f, "username: admin_user\npassword: {init_pwd}");
                 tracing::warn!(
                     path = %pwd_file.display(),
@@ -878,7 +1164,7 @@ fn seed_defaults(conn: &Connection, configured_jwt_secret: &str, admin_seed: Adm
         ("captcha_enabled", "false"),
         ("captcha_type", "turnstile"),
         ("status_page_enabled", "false"),
-        ("status_page_title", "FLYX 节点状态"),
+        ("status_page_title", ""),
         ("status_theme_selected", "default"),
     ];
     for (k, v) in default_configs {
@@ -965,4 +1251,69 @@ pub fn set_config_value(conn: &Connection, key: &str, value: &str) -> Result<()>
         params![key, value, now],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_metric_columns_migrate_old_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_metric (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id INTEGER NOT NULL,
+                timestamp INTEGER NOT NULL,
+                cpu_usage REAL NOT NULL DEFAULT 0
+            );
+            INSERT INTO node_metric (node_id, timestamp, cpu_usage) VALUES (1, 1000, 42.0);",
+        )
+        .unwrap();
+        ensure_node_metric_columns(&conn).unwrap();
+        // Idempotent on an already-migrated table.
+        ensure_node_metric_columns(&conn).unwrap();
+        let (swap, procs): (f64, i64) = conn
+            .query_row(
+                "SELECT swap_usage, process_count FROM node_metric WHERE node_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((swap, procs), (0.0, 0));
+        conn.execute(
+            "INSERT INTO node_metric (node_id, timestamp, swap_usage, process_count)
+             VALUES (1, 2000, 25.5, 123)",
+            [],
+        )
+        .unwrap();
+        let avg_swap: f64 = conn
+            .query_row("SELECT AVG(swap_usage) FROM node_metric", [], |r| r.get(0))
+            .unwrap();
+        assert!((avg_swap - 12.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn node_download_via_panel_column_migrates_old_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                secret TEXT NOT NULL UNIQUE,
+                key_id TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO node (name, secret, key_id) VALUES ('n1', 's1', 'k1');",
+        )
+        .unwrap();
+        ensure_node_columns(&conn).unwrap();
+        // Idempotent on an already-migrated table.
+        ensure_node_columns(&conn).unwrap();
+        let via: i64 = conn
+            .query_row("SELECT download_via_panel FROM node WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(via, 0);
+    }
 }
