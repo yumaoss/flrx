@@ -3177,7 +3177,7 @@ mod tests {
         assert!(is_status_theme_path("/status/assets/app.js"));
         assert!(is_status_theme_path("/status-preview/demo/"));
         assert!(!is_status_theme_path("/statuspage"));
-        assert!(!is_status_theme_path("/assets/index.html"));
+        assert!(!is_status_theme_path("/linkscope/index.html"));
         assert!(!is_status_theme_path("/api/v1/public/status"));
         assert!(is_public_status_api_path("/api/v1/public/status"));
         assert!(is_public_status_api_path("/api/v1/public/status/theme-config"));

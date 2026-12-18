@@ -15,6 +15,11 @@ export const NODE_NOTIFY_EVENTS = [
     description: "某个测试点连续 3 次（约 9 分钟）超过阈值才提醒，恢复时也通知",
   },
   {
+    key: "link_anomaly",
+    label: "拓扑链路异常 / 恢复",
+    description: "分段探测连续 3 轮异常（约 30 秒）才提醒，恢复时也通知，30 分钟内不重复；链路任一端服务器单独关闭则不提醒",
+  },
+  {
     key: "tunnel_failover",
     label: "入口故障切换 / 恢复",
     description: "入口连续探测失败切到备用入口、恢复切回时提醒，含冷却防抖不重复刷屏",

@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v4.2.0-rc (2026-12-19)
+
+- rc 分支合并 main v4.1.7 + 安全修复（TOTP fail-closed、确认限流、日志脱敏、恢复码熵）并保留拓扑功能（linkscope 前端、拓扑采样、link_anomaly 通知、隧道分段质量）；慢接口聚合、probe null、自升级等 main 修复一并保留
+
 
 - 面板内在线升级：设置页检查更新后点升级按钮升级面板自身——确认已发布 Release、官方包 checksums SHA-256 校验、安全解包与 `--version` 冒烟后由 root systemd path-unit helper 应用（固定路径白名单、备份、健康检查失败自动回滚）；降级需二次确认；旧版本首次启用需以 root 重跑一次 `install-panel.sh` 安装触发单元
 

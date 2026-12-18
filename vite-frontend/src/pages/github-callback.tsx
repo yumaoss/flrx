@@ -53,7 +53,7 @@ export default function GithubCallbackPage() {
           res.data.requirePasswordChange
             ? "/change-password"
             : res.data.role_id === 0
-              ? "/dashboard"
+              ? "/topology"
               : "/forward",
           { replace: true },
         );

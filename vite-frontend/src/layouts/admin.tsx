@@ -15,6 +15,7 @@ import {
   Sun,
   UserRound,
   Users,
+  Waypoints,
 } from "lucide-react";
 
 import { BrandLogo } from "@/components/brand-logo";
@@ -76,6 +77,11 @@ export default function AdminLayout({
           path: "/relay",
           label: t("中转"),
           icon: <Link2 className="h-4 w-4" strokeWidth={1.75} />,
+        },
+        {
+          path: "/topology",
+          label: t("拓扑"),
+          icon: <Waypoints className="h-4 w-4" strokeWidth={1.75} />,
         },
         {
           path: "/subscription",
@@ -415,11 +421,19 @@ export default function AdminLayout({
 
         <main
           ref={mainRef}
-          className="admin-canvas flex-1 overflow-y-auto desktop-scrollbar"
+          className={`admin-canvas flex-1 ${
+            location.pathname === "/topology"
+              ? "overflow-hidden"
+              : "overflow-y-auto desktop-scrollbar"
+          }`}
         >
           <div
             key={location.pathname}
-            className="desktop-page-enter mx-auto min-h-full w-full max-w-6xl"
+            className={`desktop-page-enter w-full ${
+              location.pathname === "/topology"
+                ? "h-full"
+                : "mx-auto min-h-full max-w-6xl"
+            }`}
           >
             {children}
           </div>

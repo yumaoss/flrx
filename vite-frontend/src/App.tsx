@@ -37,6 +37,7 @@ const loadConfig = () => import("@/pages/config");
 
 const DashboardPage = lazy(loadDashboard);
 const MonitorPage = lazy(() => import("@/pages/monitor"));
+const TopologyPage = lazy(() => import("@/pages/topology"));
 const ForwardPage = lazy(() => import("@/pages/forward"));
 const TunnelPage = lazy(() => import("@/pages/tunnel"));
 // 节点 hosts the 内核 tab.
@@ -87,7 +88,7 @@ function preloadPages() {
   }, 2000);
 }
 
-const defaultHomePath = () => (isAdmin() ? "/dashboard" : "/forward");
+const defaultHomePath = () => (isAdmin() ? "/topology" : "/forward");
 
 const ProtectedRoute = ({
   children,
@@ -290,6 +291,14 @@ function App() {
           </ProtectedRoute>
         }
         path="/monitor"
+      />
+      <Route
+        element={
+          <ProtectedRoute adminOnly skipLayout>
+            <TopologyPage />
+          </ProtectedRoute>
+        }
+        path="/topology"
       />
       <Route
         element={
