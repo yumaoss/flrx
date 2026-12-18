@@ -178,12 +178,15 @@ export const unbindGithub = (password: string) =>
 // 节点CRUD操作 - 全部使用POST请求
 export const createNode = (data: NodeMutationPayload) =>
   Network.post("/node/create", data);
-export const getNodeList = () => Network.post<NodeApiItem[]>("/node/list");
+export const getNodeList = (signal?: AbortSignal) =>
+  Network.post<NodeApiItem[]>("/node/list", {}, { signal });
 /** Each node's traffic in its current period (from its reset day, panel time zone), corrected: id → [in, out]. */
-export const getNodeMonthTraffic = () =>
-  Network.post<Record<string, [number, number]>>("/node/traffic/month", {
-    tzOffset: -new Date().getTimezoneOffset(),
-  });
+export const getNodeMonthTraffic = (signal?: AbortSignal) =>
+  Network.post<Record<string, [number, number]>>(
+    "/node/traffic/month",
+    { tzOffset: -new Date().getTimezoneOffset() },
+    { signal },
+  );
 /** Historical traffic (hour/day/month) for one server (nodeId > 0) or all servers (nodeId = 0). */
 export const getNodeTrafficHistory = (nodeId: number, range: SubTrafficRange) =>
   Network.post<SubTraffic>("/node/traffic/history", {
@@ -957,8 +960,10 @@ export const getMonitorNodes = () =>
 // 代理内核 / 入站（节点服务）
 export const getKernelCapabilities = () =>
   Network.post<KernelCapabilitiesApiData>("/kernel/capabilities");
-export const getKernelList = (nodeId?: number) =>
-  Network.post<KernelApiItem[]>("/kernel/list", nodeId ? { nodeId } : {});
+export const getKernelList = (nodeId?: number, signal?: AbortSignal) =>
+  Network.post<KernelApiItem[]>("/kernel/list", nodeId ? { nodeId } : {}, {
+    signal,
+  });
 export const getKernelVersions = (kernelType: string) =>
   Network.post<
     { version: string; prerelease: boolean; publishedAt?: string }[]
@@ -982,8 +987,8 @@ export const getNodePortMuxList = () =>
   Network.post<NodePortMuxApiData[]>("/node/port-mux/list");
 export const saveNodePortMux = (data: NodePortMuxSavePayload) =>
   Network.post<NodePortMuxApiData>("/node/port-mux/save", data);
-export const getInboundList = () =>
-  Network.post<InboundApiItem[]>("/inbound/list");
+export const getInboundList = (signal?: AbortSignal) =>
+  Network.post<InboundApiItem[]>("/inbound/list", {}, { signal });
 export const createInbound = (data: InboundMutationPayload) =>
   Network.post<{ id: number }>("/inbound/create", data, {
     timeout: 120 * 1000,
@@ -1265,12 +1270,12 @@ export interface SubPreviewItem {
   /** A self-built node. */
   own?: boolean;
 }
-export const getSubscriptions = () =>
+export const getSubscriptions = (signal?: AbortSignal) =>
   Network.post<{
     items: SubscriptionItem[];
     regions: string[];
     ruleGroups: SubRuleGroup[];
-  }>("/subscription/list");
+  }>("/subscription/list", {}, { signal });
 export const saveSubscription = (data: SubscriptionDraft) =>
   Network.post<SubscriptionItem>("/subscription/save", data);
 export const deleteSubscription = (id: number) =>
@@ -1593,8 +1598,12 @@ export const rotateClientCredential = (target: "admin" | "global") =>
     "/inbound/credential/rotate",
     { target },
   );
-export const getInboundRelays = (inboundId: number) =>
-  Network.post<InboundRelayApiItem[]>("/inbound/relay/list", { inboundId });
+export const getInboundRelays = (inboundId: number, signal?: AbortSignal) =>
+  Network.post<InboundRelayApiItem[]>(
+    "/inbound/relay/list",
+    { inboundId },
+    { signal },
+  );
 /** Measures relay lines (all when ids is empty) and their entry nodes now. */
 export const probeInboundRelays = (ids: number[] = []) =>
   Network.post<Record<string, RelayLatency>>(

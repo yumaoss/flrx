@@ -53,6 +53,24 @@ interface ApiResponse<T = unknown> {
 
 interface RequestOptions {
   timeout?: number;
+  /** Cancelling resolves `{code: -2, msg: "", data: null}` — not an error. */
+  signal?: AbortSignal;
+}
+
+/** Caller cancelled via AbortSignal (page switch / superseded load).
+ * Axios timeouts are ECONNABORTED and must not land here. */
+function isRequestAborted(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (axios.isCancel(error)) return true;
+
+  return (
+    error instanceof Error &&
+    (error.name === "CanceledError" || error.name === "AbortError")
+  );
+}
+
+function abortedResponse<T>(): ApiResponse<T> {
+  return { code: -2, msg: "", data: null as T };
 }
 
 // 处理token失效的逻辑
@@ -83,6 +101,11 @@ const Network = {
     options: RequestOptions = {},
   ): Promise<ApiResponse<T>> {
     return new Promise(function (resolve) {
+      if (options.signal?.aborted) {
+        resolve(abortedResponse<T>());
+
+        return;
+      }
       // 如果baseURL是默认值且是WebView环境，说明没有设置面板地址
       if (baseURL === "") {
         resolve({ code: -1, msg: " - 请先设置面板地址", data: null as T });
@@ -94,6 +117,7 @@ const Network = {
         .get(path, {
           params: data,
           timeout: options.timeout ?? 30000,
+          signal: options.signal,
           withCredentials: true,
         })
         .then(function (response: AxiosResponse<ApiResponse<T>>) {
@@ -105,6 +129,12 @@ const Network = {
           resolve(response.data);
         })
         .catch(function (error: unknown) {
+          if (isRequestAborted(error, options.signal)) {
+            resolve(abortedResponse<T>());
+
+            return;
+          }
+
           const errorMessage = extractApiErrorMessage(error);
 
           // 检查是否是401错误（token失效）
@@ -135,6 +165,11 @@ const Network = {
     options: RequestOptions = {},
   ): Promise<ApiResponse<T>> {
     return new Promise(function (resolve) {
+      if (options.signal?.aborted) {
+        resolve(abortedResponse<T>());
+
+        return;
+      }
       // 如果baseURL是默认值且是WebView环境，说明没有设置面板地址
       if (baseURL === "") {
         resolve({ code: -1, msg: " - 请先设置面板地址", data: null as T });
@@ -145,6 +180,7 @@ const Network = {
       axios
         .post(path, data, {
           timeout: options.timeout ?? 30000,
+          signal: options.signal,
           withCredentials: true,
           headers: {
             "Content-Type": "application/json",
@@ -159,6 +195,12 @@ const Network = {
           resolve(response.data);
         })
         .catch(function (error: unknown) {
+          if (isRequestAborted(error, options.signal)) {
+            resolve(abortedResponse<T>());
+
+            return;
+          }
+
           const errorMessage = extractApiErrorMessage(error);
 
           // 检查是否是401错误（token失效）

@@ -288,11 +288,23 @@ pub fn build_router(state: AppState) -> Router {
     router.with_state(state)
 }
 
+/// Requests slower than this get a warn log so page-switch stalls
+/// are visible in the panel log instead of only as frontend timeouts.
+const SLOW_REQUEST_THRESHOLD_MS: u64 = 1_000;
+
+fn is_slow_request(elapsed: std::time::Duration) -> bool {
+    elapsed > std::time::Duration::from_millis(SLOW_REQUEST_THRESHOLD_MS)
+}
+
 async fn security_headers_middleware(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
+    let started = std::time::Instant::now();
+    let method = req.method().clone();
+    // Path only, never the query string: subscription/WS URLs carry
+    // tokens there and must not land in logs.
     let path = req.uri().path().to_string();
     let is_api = path.starts_with("/api/");
     // Status themes (builtin included) run in a sandboxed opaque
@@ -302,6 +314,16 @@ async fn security_headers_middleware(
     let is_status_theme = status::is_status_theme_path(&path);
     let is_public_status_api = status::is_public_status_api_path(&path);
     let mut resp = next.run(req).await;
+    let elapsed = started.elapsed();
+    if is_slow_request(elapsed) {
+        tracing::warn!(
+            method = %method,
+            path = %path,
+            status = resp.status().as_u16(),
+            elapsed_ms = elapsed.as_millis() as u64,
+            "slow request"
+        );
+    }
     let headers = resp.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -434,5 +456,20 @@ async fn serve_frontend_asset(state: &AppState, rel_path: &str) -> axum::respons
                 .to_vec(),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_slow_request;
+    use std::time::Duration;
+
+    #[test]
+    fn slow_request_threshold_is_strictly_over_one_second() {
+        assert!(!is_slow_request(Duration::ZERO));
+        assert!(!is_slow_request(Duration::from_millis(999)));
+        assert!(!is_slow_request(Duration::from_millis(1_000)));
+        assert!(is_slow_request(Duration::from_millis(1_001)));
+        assert!(is_slow_request(Duration::from_secs(30)));
     }
 }

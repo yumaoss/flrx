@@ -38,6 +38,21 @@ pub async fn kernel_capabilities() -> ApiResult {
     ok(capabilities_json())
 }
 
+/// inboundCount comes from one GROUP BY subquery joined in, not a
+/// COUNT(*) per kernel row (N+1 on the kernel page).
+const KERNEL_LIST_SQL_ALL: &str =
+    "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time, COALESCE(ib.cnt, 0)
+     FROM node_kernel k
+     LEFT JOIN node n ON n.id = k.node_id
+     LEFT JOIN (SELECT kernel_id, COUNT(*) AS cnt FROM node_inbound GROUP BY kernel_id) ib ON ib.kernel_id = k.id
+     ORDER BY k.node_id ASC, k.id ASC";
+const KERNEL_LIST_SQL_BY_NODE: &str =
+    "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time, COALESCE(ib.cnt, 0)
+     FROM node_kernel k
+     LEFT JOIN node n ON n.id = k.node_id
+     LEFT JOIN (SELECT kernel_id, COUNT(*) AS cnt FROM node_inbound GROUP BY kernel_id) ib ON ib.kernel_id = k.id
+     WHERE k.node_id = ?1 ORDER BY k.id ASC";
+
 pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let node_id = i64_field(&req, &["nodeId"], 0);
     let rows_with_counts: Vec<(Value, i64)> = {
@@ -45,11 +60,9 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
             return err_code(-2, "数据库错误");
         };
         let sql = if node_id > 0 {
-            "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time
-             FROM node_kernel k LEFT JOIN node n ON n.id = k.node_id WHERE k.node_id = ?1 ORDER BY k.id ASC"
+            KERNEL_LIST_SQL_BY_NODE
         } else {
-            "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time
-             FROM node_kernel k LEFT JOIN node n ON n.id = k.node_id ORDER BY k.node_id ASC, k.id ASC"
+            KERNEL_LIST_SQL_ALL
         };
 
         let Ok(mut stmt) = conn.prepare(sql) else {
@@ -68,9 +81,10 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
             let app_hash: String = r.get(10)?;
             let enabled: bool = r.get::<_, i32>(11)? != 0;
             let updated: i64 = r.get(12)?;
+            let ib_count: i64 = r.get(13)?;
             Ok((
                 kid, nid, nname, ktype, ver, inst_ver, db_status, last_err, cfg_hash, app_hash,
-                enabled, updated,
+                enabled, updated, ib_count,
             ))
         };
 
@@ -82,10 +96,7 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
 
         raw_rows
             .into_iter()
-            .map(|(kid, nid, nname, ktype, ver, inst_ver, db_status, last_err, cfg_hash, app_hash, enabled, updated)| {
-                let ib_count: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM node_inbound WHERE kernel_id = ?1", params![kid], |r| r.get(0))
-                    .unwrap_or(0);
+            .map(|(kid, nid, nname, ktype, ver, inst_ver, db_status, last_err, cfg_hash, app_hash, enabled, updated, ib_count)| {
                 let item = json!({
                     "id": kid,
                     "nodeId": nid,
@@ -3162,5 +3173,48 @@ mod tests {
         assert_eq!(parse_host_port("[2001:db8::1]:443"), ("2001:db8::1".into(), 443));
         assert_eq!(parse_host_port("example.com"), ("example.com".into(), 443));
         assert_eq!(parse_host_port("2001:db8::1"), ("2001:db8::1".into(), 443));
+    }
+
+    #[test]
+    fn kernel_list_sql_counts_inbounds_in_one_query() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, name TEXT, status INTEGER);
+             CREATE TABLE node_kernel (id INTEGER PRIMARY KEY, node_id INTEGER,
+                kernel_type TEXT, version TEXT, installed_version TEXT, status TEXT,
+                last_error TEXT, config_hash TEXT, applied_hash TEXT,
+                enabled INTEGER, updated_time INTEGER);
+             CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, kernel_id INTEGER);
+             INSERT INTO node VALUES (1, 'n1', 1), (2, 'n2', 0);
+             INSERT INTO node_kernel VALUES
+                (10, 1, 'xray', '1', '1', 'running', '', 'h', 'h', 1, 100),
+                (11, 1, 'sing-box', '1', '1', 'running', '', 'h', 'h', 1, 100),
+                (12, 2, 'xray', '1', '1', 'running', '', 'h', 'h', 1, 100);
+             INSERT INTO node_inbound (kernel_id) VALUES (10), (10), (12);",
+        )
+        .unwrap();
+        let counts = |sql: &str, node_id: Option<i64>| -> Vec<(i64, i64)> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let mapper = |r: &rusqlite::Row<'_>| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(13)?))
+            };
+            match node_id {
+                Some(id) => stmt
+                    .query_map(rusqlite::params![id], mapper)
+                    .unwrap()
+                    .flatten()
+                    .collect(),
+                None => stmt.query_map([], mapper).unwrap().flatten().collect(),
+            }
+        };
+        // Kernel with no inbounds reports 0, not a missing row.
+        assert_eq!(
+            counts(KERNEL_LIST_SQL_ALL, None),
+            vec![(10, 2), (11, 0), (12, 1)]
+        );
+        assert_eq!(
+            counts(KERNEL_LIST_SQL_BY_NODE, Some(1)),
+            vec![(10, 2), (11, 0)]
+        );
     }
 }

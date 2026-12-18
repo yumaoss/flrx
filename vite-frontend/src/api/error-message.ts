@@ -24,6 +24,9 @@ const MAX_BATCH_FAILURES_IN_TOAST = 3;
 /** The request got no answer: the connection dropped or never came up. */
 export const NETWORK_LOST = "网络连接中断";
 
+/** Axios gave up waiting (its English "timeout of …ms exceeded"). */
+export const REQUEST_TIMEOUT = "请求超时，请稍后重试";
+
 export const isUnauthorizedError = (error: unknown): boolean => {
   return axios.isAxiosError(error) && error.response?.status === 401;
 };
@@ -46,6 +49,12 @@ export const extractApiErrorMessage = (
   fallback = "网络请求失败",
 ): string => {
   if (axios.isAxiosError(error)) {
+    if (
+      error.code === "ECONNABORTED" ||
+      /timeout of \d+ms exceeded/i.test(error.message)
+    ) {
+      return REQUEST_TIMEOUT;
+    }
     if (!error.response && error.code === "ERR_NETWORK") {
       return NETWORK_LOST;
     }

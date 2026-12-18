@@ -839,6 +839,8 @@ CREATE INDEX IF NOT EXISTS idx_tunnel_metric_ts ON tunnel_metric(timestamp);
 CREATE INDEX IF NOT EXISTS idx_node_latency_hist_ts ON node_latency_history(checked_at);
 CREATE INDEX IF NOT EXISTS idx_node_uptime_bucket ON node_uptime(bucket);
 CREATE INDEX IF NOT EXISTS idx_node_traffic_sample_bucket ON node_traffic_sample(bucket);
+CREATE INDEX IF NOT EXISTS idx_node_traffic_sample_node_bucket ON node_traffic_sample(node_id, bucket);
+CREATE INDEX IF NOT EXISTS idx_node_latency_hist_node_point_ts ON node_latency_history(node_id, point_name, checked_at);
 CREATE INDEX IF NOT EXISTS idx_sub_traffic_hour ON subscription_traffic(hour);
 CREATE INDEX IF NOT EXISTS idx_stats_flow_created_ts ON statistics_flow(created_time);
 CREATE INDEX IF NOT EXISTS idx_stats_flow_user_time ON statistics_flow(user_id, time);
@@ -1326,5 +1328,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(via, 0);
+    }
+
+    #[test]
+    fn migrate_schema_creates_traffic_and_latency_indexes() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_schema(&conn).unwrap();
+        // Startup migration runs on every boot: must stay idempotent.
+        migrate_schema(&conn).unwrap();
+        for index in [
+            "idx_node_traffic_sample_node_bucket",
+            "idx_node_latency_hist_node_point_ts",
+        ] {
+            let found: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "{index}");
+        }
     }
 }

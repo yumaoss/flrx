@@ -50,41 +50,33 @@ fn bucket_start(ts: i64, start: i64, bucket_ms: i64) -> i64 {
 
 const QUALITY_FRESH_MS: i64 = 120_000;
 
-/// Latest tunnel quality from the probe rounds stored in
+/// Latest tunnel quality row from the probe rounds stored in
 /// tunnel_quality: entry->exit is the measured hop aggregate and
 /// exit->target the exit node's direct probe (jobs.rs; the exit
 /// probe does not traverse the tunnel and the UI labels it so).
-/// Stale or missing rows report -1/100 instead of a fake 0ms.
-fn tunnel_quality_latest_json(
-    conn: &rusqlite::Connection,
+type TunnelQualityRow = (f64, f64, f64, f64, bool, String, i64);
+
+fn tunnel_quality_row(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<TunnelQualityRow> {
+    Ok((
+        r.get(offset)?,
+        r.get(offset + 1)?,
+        r.get(offset + 2)?,
+        r.get(offset + 3)?,
+        r.get::<_, i32>(offset + 4)? != 0,
+        r.get(offset + 5)?,
+        r.get(offset + 6)?,
+    ))
+}
+
+/// Render one tunnel's latest quality row. Stale or missing rows
+/// report -1/100 instead of a fake 0ms.
+fn tunnel_quality_json(
     tunnel_id: i64,
     probe_host: &str,
     probe_port: i64,
     now: i64,
+    row: Option<TunnelQualityRow>,
 ) -> Value {
-    let row: Option<(f64, f64, f64, f64, bool, String, i64)> = conn
-        .query_row(
-            "SELECT entry_to_exit_latency, exit_to_bing_latency,
-                    entry_to_exit_loss, exit_to_bing_loss,
-                    success, error_message, timestamp
-             FROM tunnel_quality WHERE tunnel_id = ?1
-             ORDER BY timestamp DESC LIMIT 1",
-            params![tunnel_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get::<_, i32>(4)? != 0,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten();
     let (entry_lat, exit_lat, entry_loss, exit_loss, success, error, ts) = match row {
         Some((el, xl, elo, xlo, ok, err, ts)) if now - ts <= QUALITY_FRESH_MS => {
             let entry_ok = el >= 0.0;
@@ -136,6 +128,70 @@ fn tunnel_quality_latest_json(
         "errorMessage": error,
         "timestamp": ts,
     })
+}
+
+/// Single-tunnel form, kept for tests; the list endpoint uses the
+/// batch query below.
+#[cfg(test)]
+fn tunnel_quality_latest_json(
+    conn: &rusqlite::Connection,
+    tunnel_id: i64,
+    probe_host: &str,
+    probe_port: i64,
+    now: i64,
+) -> Value {
+    let row: Option<TunnelQualityRow> = conn
+        .query_row(
+            "SELECT entry_to_exit_latency, exit_to_bing_latency,
+                    entry_to_exit_loss, exit_to_bing_loss,
+                    success, error_message, timestamp
+             FROM tunnel_quality WHERE tunnel_id = ?1
+             ORDER BY timestamp DESC LIMIT 1",
+            params![tunnel_id],
+            |r| tunnel_quality_row(r, 0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    tunnel_quality_json(tunnel_id, probe_host, probe_port, now, row)
+}
+
+/// Latest quality row per tunnel in one query (dashboard list),
+/// instead of one query per tunnel.
+fn tunnel_quality_latest_batch(
+    conn: &rusqlite::Connection,
+    tunnel_ids: &[i64],
+) -> HashMap<i64, TunnelQualityRow> {
+    let mut map = HashMap::new();
+    if tunnel_ids.is_empty() {
+        return map;
+    }
+    let placeholders = (1..=tunnel_ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // SQLite bare-column rule: with a single MAX() aggregate, the
+    // other columns come from the row holding that maximum, so this
+    // returns the latest row per tunnel in one index-ordered pass
+    // (idx_tunnel_quality_tid_ts).
+    let sql = format!(
+        "SELECT tunnel_id, entry_to_exit_latency, exit_to_bing_latency,
+                entry_to_exit_loss, exit_to_bing_loss,
+                success, error_message, MAX(timestamp)
+         FROM tunnel_quality
+         WHERE tunnel_id IN ({placeholders})
+         GROUP BY tunnel_id"
+    );
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(tunnel_ids.iter()), |r| {
+            Ok((r.get::<_, i64>(0)?, tunnel_quality_row(r, 1)?))
+        }) {
+            for (tid, row) in rows.flatten() {
+                map.insert(tid, row);
+            }
+        }
+    }
+    map
 }
 
 /// Bucketed tunnel-quality history over the full window, averaged
@@ -293,10 +349,11 @@ fn aggregate_tunnel_metric_deltas(
 }
 
 pub async fn monitor_nodes_list(State(state): State<AppState>) -> ApiResult {
+    // Await first: never hold a pooled DB connection across an await.
+    let online_ids = state.ws.online_node_ids().await;
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let online_ids = state.ws.online_node_ids().await;
     let Ok(mut stmt) = conn.prepare(
         "SELECT id, name, server_ip, region, region_detected, host_os, host_arch FROM node ORDER BY inx ASC, id ASC",
     ) else {
@@ -483,9 +540,11 @@ pub async fn monitor_tunnels_quality(State(state): State<AppState>) -> ApiResult
         })
         .unwrap_or_default();
     let now = Utc::now().timestamp_millis();
+    let tunnel_ids: Vec<i64> = tunnels.iter().map(|(tid, _, _)| *tid).collect();
+    let mut latest = tunnel_quality_latest_batch(&conn, &tunnel_ids);
     let list: Vec<Value> = tunnels
         .iter()
-        .map(|(tid, host, port)| tunnel_quality_latest_json(&conn, *tid, host, *port, now))
+        .map(|(tid, host, port)| tunnel_quality_json(*tid, host, *port, now, latest.remove(tid)))
         .collect();
     ok(json!(list))
 }
@@ -1024,25 +1083,17 @@ fn load_latency_targets(state: &AppState, node_id: i64) -> Vec<Value> {
     configured_latency_targets(state, node_id).unwrap_or_else(default_latency_pool)
 }
 
-/// Latency test points the admin actually configured (global pool
-/// and/or per-node selection); `None` when nothing is configured, so
-/// background probing doesn't surface the default
-/// Cloudflare/Google pool as if it were admin-chosen test points.
-pub(crate) fn configured_latency_targets(state: &AppState, node_id: i64) -> Option<Vec<Value>> {
+/// Resolve one node's configured latency points from the global pool
+/// config and the node's raw `latency_targets` JSON. Pure so the
+/// single-node and batch paths share exactly one implementation.
+fn resolve_latency_targets(
+    global_configured: Option<&[Value]>,
+    node_targets_raw: &str,
+) -> Option<Vec<Value>> {
     let default_pool = default_latency_pool();
-    let Ok(conn) = state.db.get() else {
-        return None;
-    };
-    let global_configured: Option<Vec<Value>> = get_config_value(&conn, "latency_targets")
-        .and_then(|g| serde_json::from_str::<Vec<Value>>(&g).ok())
-        .filter(|arr| !arr.is_empty());
-    let global_pool: Vec<Value> = global_configured.clone().unwrap_or(default_pool);
-
-    let node_targets: String = conn
-        .query_row("SELECT latency_targets FROM node WHERE id = ?1", params![node_id], |r| r.get(0))
-        .unwrap_or_default();
-    if !node_targets.trim().is_empty() {
-        if let Ok(v) = serde_json::from_str::<Value>(&node_targets) {
+    let global_pool: &[Value] = global_configured.unwrap_or(&default_pool);
+    if !node_targets_raw.trim().is_empty() {
+        if let Ok(v) = serde_json::from_str::<Value>(node_targets_raw) {
             if let Some(arr) = v.get("points").and_then(|x| x.as_array()) {
                 let mut resolved = Vec::new();
                 for entry in arr {
@@ -1062,10 +1113,50 @@ pub(crate) fn configured_latency_targets(state: &AppState, node_id: i64) -> Opti
         }
     }
     global_configured.map(|pool| {
-        pool.into_iter()
+        pool.iter()
             .filter(|g| g.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+            .cloned()
             .collect()
     })
+}
+
+fn global_latency_pool(conn: &rusqlite::Connection) -> Option<Vec<Value>> {
+    get_config_value(conn, "latency_targets")
+        .and_then(|g| serde_json::from_str::<Vec<Value>>(&g).ok())
+        .filter(|arr| !arr.is_empty())
+}
+
+/// Latency test points the admin actually configured (global pool
+/// and/or per-node selection); `None` when nothing is configured, so
+/// background probing doesn't surface the default
+/// Cloudflare/Google pool as if it were admin-chosen test points.
+pub(crate) fn configured_latency_targets(state: &AppState, node_id: i64) -> Option<Vec<Value>> {
+    let Ok(conn) = state.db.get() else {
+        return None;
+    };
+    let global_configured = global_latency_pool(&conn);
+    let node_targets: String = conn
+        .query_row("SELECT latency_targets FROM node WHERE id = ?1", params![node_id], |r| r.get(0))
+        .unwrap_or_default();
+    resolve_latency_targets(global_configured.as_deref(), &node_targets)
+}
+
+/// Batch form for list endpoints: one global-config read on the
+/// caller's connection resolves every node, instead of opening a
+/// fresh connection (and re-reading the config) per node. Nodes with
+/// nothing configured are absent from the map.
+pub(crate) fn configured_latency_targets_batch(
+    conn: &rusqlite::Connection,
+    nodes: &[(i64, String)],
+) -> HashMap<i64, Vec<Value>> {
+    let global_configured = global_latency_pool(conn);
+    let mut map = HashMap::new();
+    for (node_id, raw) in nodes {
+        if let Some(targets) = resolve_latency_targets(global_configured.as_deref(), raw) {
+            map.insert(*node_id, targets);
+        }
+    }
+    map
 }
 
 pub async fn node_latency_targets(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1465,4 +1556,61 @@ mod tests {
         assert_eq!(total, 800);
     }
 
+    #[test]
+    fn tunnel_quality_batch_picks_latest_per_tunnel() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tunnel_quality (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, tunnel_id INTEGER,
+                entry_to_exit_latency REAL, exit_to_bing_latency REAL,
+                entry_to_exit_loss REAL, exit_to_bing_loss REAL,
+                success INTEGER, error_message TEXT, timestamp INTEGER);
+             INSERT INTO tunnel_quality (tunnel_id, entry_to_exit_latency, exit_to_bing_latency,
+                entry_to_exit_loss, exit_to_bing_loss, success, error_message, timestamp)
+             VALUES (1, 90.0, 10.0, 0.0, 0.0, 1, '', 1000),
+                    (1, 40.0, 12.0, 0.0, 0.0, 1, '', 2000),
+                    (2, 55.0, 9.0, 0.0, 0.0, 1, '', 1500);",
+        )
+        .unwrap();
+        let map = tunnel_quality_latest_batch(&conn, &[1, 2, 3]);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&1].0, 40.0);
+        assert_eq!(map[&1].6, 2000);
+        assert_eq!(map[&2].0, 55.0);
+        assert!(tunnel_quality_latest_batch(&conn, &[]).is_empty());
+    }
+
+    #[test]
+    fn resolve_latency_targets_matches_single_node_semantics() {
+        let global = vec![
+            json!({"name": "A", "host": "1.1.1.1", "pinned": true}),
+            json!({"name": "B", "host": "8.8.8.8", "enabled": false}),
+        ];
+        // No per-node selection: enabled global points only.
+        let got = resolve_latency_targets(Some(&global), "").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["name"], "A");
+        // Nothing configured anywhere: None (no default pool leak).
+        assert!(resolve_latency_targets(None, "").is_none());
+        // Per-node names resolve against the pool (disabled included,
+        // matching the original per-node path); objects pass through;
+        // unknown names drop.
+        let raw = r#"{"points": ["B", {"name": "Custom", "pinned": true}, "Nope"]}"#;
+        let got = resolve_latency_targets(Some(&global), raw).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["name"], "B");
+        assert_eq!(got[1]["name"], "Custom");
+        // Per-node selection without a global pool resolves names
+        // against the default pool.
+        let got = resolve_latency_targets(None, r#"{"points": ["Cloudflare"]}"#).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["name"], "Cloudflare");
+        // Explicit empty selection stays empty (not the global pool).
+        assert_eq!(
+            resolve_latency_targets(Some(&global), r#"{"points": []}"#).unwrap().len(),
+            0
+        );
+        // Garbage per-node JSON falls back to the global pool.
+        assert_eq!(resolve_latency_targets(Some(&global), "not json").unwrap().len(), 1);
+    }
 }

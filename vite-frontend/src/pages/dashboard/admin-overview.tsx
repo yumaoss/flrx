@@ -326,24 +326,35 @@ export function AdminOverview() {
     Record<string, [number, number]>
   >(PAGE, "monthTraffic", {});
 
-  const loadPending = useRef(0);
+  // A new load cancels the previous batch instead of stacking six more
+  // requests on top of it; leaving the page cancels whatever is in flight.
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent ?? false;
 
-    if (silent && loadPending.current > 0) return;
-    loadPending.current += 1;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
+    const { signal } = controller;
+
     if (!silent) setRefreshing(true);
     try {
       const [n, k, i, r, s, m] = await Promise.all([
-        getNodeList().catch(() => null),
-        getKernelList().catch(() => null),
-        getInboundList().catch(() => null),
-        getInboundRelays(0).catch(() => null),
-        getSubscriptions().catch(() => null),
-        getNodeMonthTraffic().catch(() => null),
+        getNodeList(signal).catch(() => null),
+        getKernelList(undefined, signal).catch(() => null),
+        getInboundList(signal).catch(() => null),
+        getInboundRelays(0, signal).catch(() => null),
+        getSubscriptions(signal).catch(() => null),
+        getNodeMonthTraffic(signal).catch(() => null),
       ]);
 
+      // Superseded or unmounted: cancelled results (code -2) must not
+      // overwrite the newer load's data.
+      if (seq !== loadSeqRef.current || signal.aborted) return;
       if (n?.code === 0) setNodes(n.data ?? []);
       if (k?.code === 0) setKernels(k.data ?? []);
       if (i?.code === 0) setInbounds(i.data ?? []);
@@ -352,15 +363,28 @@ export function AdminOverview() {
       if (m?.code === 0 && m.data) setMonthTraffic(m.data);
       markPageCached(PAGE);
     } finally {
-      loadPending.current -= 1;
-      setLoading(false);
-      if (!silent) setRefreshing(false);
+      // Only the latest load owns the loading flags; an aborted older
+      // load finishing late must not clear the newer one's spinner.
+      if (seq === loadSeqRef.current) {
+        loadAbortRef.current = null;
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void load({ silent: pageCached(PAGE) });
   }, [load]);
+
+  useEffect(
+    () => () => {
+      loadSeqRef.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    },
+    [],
+  );
   useVisiblePolling(
     useCallback(() => load({ silent: true }), [load]),
     30_000,

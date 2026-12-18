@@ -7,7 +7,7 @@ use crate::routes::helpers::{
     i64_field, i64_vec_field, ok, ok_empty, opt_str_field, random_token_hex, str_field,
     traffic_range_since_sec, ApiResult,
 };
-use crate::routes::monitor::configured_latency_targets;
+use crate::routes::monitor::configured_latency_targets_batch;
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Extension, Query, State},
@@ -20,46 +20,30 @@ use tracing::info;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use tokio::time::Duration;
 
 
-/// Rebuild the {ok, checkedAt, points} latency snapshot from the
-/// latest persisted sample per configured test point.
-fn latency_snapshot_from_history(state: &AppState, node_id: i64) -> Option<Value> {
-    let targets = configured_latency_targets(state, node_id)?;
-    if targets.is_empty() {
-        return None;
-    }
-    let conn = state.db.get().ok()?;
+/// One persisted latency sample: (latency_ms, loss_pct, ok, checked_at).
+type LatencySample = (f64, f64, bool, i64);
+
+/// Build the {ok, checkedAt, points} snapshot for one node from its
+/// configured targets (order preserved) and latest sample per point
+/// name. Points without a sample are omitted, as before.
+fn build_latency_snapshot(
+    targets: &[Value],
+    samples: &HashMap<String, LatencySample>,
+) -> Option<Value> {
     let mut points = Vec::new();
     let mut checked_at = 0i64;
-    for t in &targets {
+    for t in targets {
         let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
         if name.is_empty() {
             continue;
         }
         let pinned = t.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-        let row: Option<(f64, f64, bool, i64)> = conn
-            .query_row(
-                "SELECT latency_ms, loss_pct, ok, checked_at
-                 FROM node_latency_history
-                 WHERE node_id = ?1 AND point_name = ?2
-                 ORDER BY checked_at DESC LIMIT 1",
-                params![node_id, name],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get::<_, i32>(2)? != 0,
-                        r.get(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .ok()
-            .flatten();
-        if let Some((lat, loss, ok_flag, ts)) = row {
-            checked_at = checked_at.max(ts);
+        if let Some((lat, loss, ok_flag, ts)) = samples.get(name) {
+            checked_at = checked_at.max(*ts);
             points.push(json!({
                 "name": name,
                 "ok": ok_flag,
@@ -79,8 +63,97 @@ fn latency_snapshot_from_history(state: &AppState, node_id: i64) -> Option<Value
     }))
 }
 
+/// Rebuild latency snapshots for every cache-miss node in one pass:
+/// one pooled connection, one global-config read, and one query for
+/// the latest persisted sample per (node, point) — instead of a
+/// fresh connection plus one query per point per node, which made
+/// node_list crawl after a panel restart (cold latency cache).
+/// `misses` is (node_id, raw latency_targets JSON from the node row).
+fn latency_snapshots_from_history(
+    state: &AppState,
+    misses: &[(i64, String)],
+) -> HashMap<i64, Value> {
+    let mut out = HashMap::new();
+    if misses.is_empty() {
+        return out;
+    }
+    let Ok(conn) = state.db.get() else {
+        return out;
+    };
+    let targets_by_node = configured_latency_targets_batch(&conn, misses);
+    let node_ids: Vec<i64> = targets_by_node
+        .iter()
+        .filter(|(_, targets)| !targets.is_empty())
+        .map(|(id, _)| *id)
+        .collect();
+    if node_ids.is_empty() {
+        return out;
+    }
+    let samples_by_node = latest_latency_samples(&conn, &node_ids);
+    for (node_id, targets) in &targets_by_node {
+        if targets.is_empty() {
+            continue;
+        }
+        let empty = HashMap::new();
+        let samples = samples_by_node.get(node_id).unwrap_or(&empty);
+        if let Some(snapshot) = build_latency_snapshot(targets, samples) {
+            out.insert(*node_id, snapshot);
+        }
+    }
+    out
+}
+
+/// Latest persisted sample per (node, point) for `node_ids`, in one
+/// query. SQLite bare-column rule: with a single MAX() aggregate the
+/// other columns come from the row holding that maximum, so each
+/// GROUP BY bucket yields its newest sample; the
+/// (node_id, point_name, checked_at) index serves the grouping.
+fn latest_latency_samples(
+    conn: &rusqlite::Connection,
+    node_ids: &[i64],
+) -> HashMap<i64, HashMap<String, LatencySample>> {
+    let mut samples_by_node: HashMap<i64, HashMap<String, LatencySample>> = HashMap::new();
+    if node_ids.is_empty() {
+        return samples_by_node;
+    }
+    let placeholders = (1..=node_ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT node_id, point_name, latency_ms, loss_pct, ok, MAX(checked_at)
+         FROM node_latency_history
+         WHERE node_id IN ({placeholders})
+         GROUP BY node_id, point_name"
+    );
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(node_ids.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                (
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, i32>(4)? != 0,
+                    r.get::<_, i64>(5)?,
+                ),
+            ))
+        }) {
+            for (node_id, point_name, sample) in rows.flatten() {
+                samples_by_node
+                    .entry(node_id)
+                    .or_default()
+                    .insert(point_name, sample);
+            }
+        }
+    }
+    samples_by_node
+}
+
 pub async fn node_list(State(state): State<AppState>) -> ApiResult {
-    let mut items: Vec<Value> = {
+    // (item, raw latency_targets) pairs: the raw column feeds the
+    // batched history-snapshot rebuild below without re-querying.
+    let mut items: Vec<(Value, String)> = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -98,7 +171,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 .ok()
                 .filter(|v| v.get("points").and_then(|p| p.as_array()).is_some())
                 .unwrap_or(Value::Null);
-            Ok(json!({
+            Ok((json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
                 "remark": r.get::<_, Option<String>>(2)?,
@@ -146,7 +219,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "http": 0,
                 "tls": 0,
                 "socks": 0,
-            }))
+            }), latency_targets_raw))
         }) {
             Ok(r) => r,
             Err(e) => return err_code(-2, e.to_string()),
@@ -154,24 +227,44 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
         rows.flatten().collect()
     };
     let online_ids = state.ws.online_node_ids().await;
-    let latency_cache = state.latency_cache.read().await;
-    for item in &mut items {
-        let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-        let online = online_ids.contains(&id);
-        // Cache miss (e.g. panel restart): rebuild the snapshot from
-        // persisted node_latency_history instead of showing nothing
-        // until the next probe round.
-        let latency = latency_cache
-            .get(&id)
-            .cloned()
-            .or_else(|| latency_snapshot_from_history(&state, id));
-        if let Some(obj) = item.as_object_mut() {
-            obj.insert("status".into(), json!(if online { 1 } else { 0 }));
-            if let Some(lat) = latency {
-                obj.insert("latency".into(), lat);
+    // Clone cache hits and drop the read guard before any DB work, so
+    // probe rounds writing the cache never wait on this list call.
+    let mut latency_by_node: HashMap<i64, Value> = {
+        let latency_cache = state.latency_cache.read().await;
+        items
+            .iter()
+            .filter_map(|(item, _)| {
+                let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                latency_cache.get(&id).cloned().map(|lat| (id, lat))
+            })
+            .collect()
+    };
+    // Cache misses (e.g. panel restart): rebuild snapshots from
+    // persisted node_latency_history in one batched pass instead of
+    // showing nothing until the next probe round.
+    let misses: Vec<(i64, String)> = items
+        .iter()
+        .filter_map(|(item, raw)| {
+            let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            (!latency_by_node.contains_key(&id)).then(|| (id, raw.clone()))
+        })
+        .collect();
+    latency_by_node.extend(latency_snapshots_from_history(&state, &misses));
+
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|(mut item, _)| {
+            let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let online = online_ids.contains(&id);
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("status".into(), json!(if online { 1 } else { 0 }));
+                if let Some(lat) = latency_by_node.remove(&id) {
+                    obj.insert("latency".into(), lat);
+                }
             }
-        }
-    }
+            item
+        })
+        .collect();
     ok(json!(items))
 }
 
@@ -1522,11 +1615,47 @@ pub async fn node_nftables_clear(
     }
 }
 
+/// Sum per-(node, bucket) traffic samples into each node's current
+/// billing cycle. Nodes have different reset days, so the cycle
+/// window differs per node: `nodes` carries (node_id, cycle_start_sec,
+/// adjust_up, adjust_down, adjust_period) and samples before a node's
+/// own cycle start are excluded for that node only. Pure for tests.
+fn aggregate_month_traffic(
+    nodes: &[(i64, i64, i64, i64, i64)],
+    samples: &[(i64, i64, i64, i64)],
+) -> serde_json::Map<String, Value> {
+    let mut sums: HashMap<i64, (i64, i64)> = HashMap::new();
+    let cycle_start: HashMap<i64, i64> =
+        nodes.iter().map(|(nid, since, ..)| (*nid, *since)).collect();
+    for (nid, bucket, in_bytes, out_bytes) in samples {
+        let Some(since) = cycle_start.get(nid) else {
+            continue;
+        };
+        if bucket < since {
+            continue;
+        }
+        let entry = sums.entry(*nid).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(*in_bytes);
+        entry.1 = entry.1.saturating_add(*out_bytes);
+    }
+    let mut map = serde_json::Map::new();
+    for (nid, since, adj_up, adj_down, adj_period) in nodes {
+        let (adj_up, adj_down) =
+            effective_traffic_adjust(*adj_up, *adj_down, *adj_period, *since);
+        let (inf, outf) = sums.get(nid).copied().unwrap_or((0, 0));
+        let eff_in = inf.saturating_add(adj_down).max(0);
+        let eff_out = outf.saturating_add(adj_up).max(0);
+        if eff_in > 0 || eff_out > 0 {
+            map.insert(nid.to_string(), json!([eff_in, eff_out]));
+        }
+    }
+    map
+}
+
 pub async fn node_traffic_month(State(state): State<AppState>) -> ApiResult {
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let mut map = serde_json::Map::new();
     let node_rows: Vec<(i64, i64, i64, i64, i64)> = conn
         .prepare(
             "SELECT id, traffic_reset_day, traffic_adjust_up, traffic_adjust_down,
@@ -1541,24 +1670,35 @@ pub async fn node_traffic_month(State(state): State<AppState>) -> ApiResult {
             .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
-
-    for (nid, reset_day, adj_up, adj_down, adj_period) in node_rows {
-        let since = billing_cycle_start_sec(reset_day);
-        let (adj_up, adj_down) = effective_traffic_adjust(adj_up, adj_down, adj_period, since);
-        let (inf, outf): (i64, i64) = conn
-            .query_row(
-                "SELECT COALESCE(SUM(in_bytes), 0), COALESCE(SUM(out_bytes), 0) FROM node_traffic_sample WHERE node_id = ?1 AND bucket >= ?2",
-                params![nid, since],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0, 0));
-        let eff_in = inf.saturating_add(adj_down).max(0);
-        let eff_out = outf.saturating_add(adj_up).max(0);
-        if eff_in > 0 || eff_out > 0 {
-            map.insert(nid.to_string(), json!([eff_in, eff_out]));
-        }
+    if node_rows.is_empty() {
+        return ok(json!({}));
     }
-    ok(Value::Object(map))
+    // One GROUP BY scan from the earliest cycle start across nodes
+    // (idx_node_traffic_sample_node_bucket), instead of one SUM scan
+    // per node; per-node windows are applied in Rust above.
+    let nodes: Vec<(i64, i64, i64, i64, i64)> = node_rows
+        .into_iter()
+        .map(|(nid, reset_day, adj_up, adj_down, adj_period)| {
+            (nid, billing_cycle_start_sec(reset_day), adj_up, adj_down, adj_period)
+        })
+        .collect();
+    let min_since = nodes.iter().map(|(_, since, ..)| *since).min().unwrap_or(0);
+    let samples: Vec<(i64, i64, i64, i64)> = conn
+        .prepare(
+            "SELECT node_id, bucket, SUM(in_bytes), SUM(out_bytes)
+             FROM node_traffic_sample WHERE bucket >= ?1
+             GROUP BY node_id, bucket",
+        )
+        .ok()
+        .and_then(|mut s| {
+            s.query_map(params![min_since], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+    ok(Value::Object(aggregate_month_traffic(&nodes, &samples)))
 }
 
 pub async fn node_traffic_history(
@@ -2205,5 +2345,82 @@ mod upgrade_tests {
         assert!(!is_version_downgrade("4.2.0", "v4.1.0"));
         assert!(!is_version_downgrade("4.0.0", ""));
         assert!(!is_version_downgrade("4.0.0", "unknown"));
+    }
+
+    #[test]
+    fn month_traffic_respects_per_node_cycle_and_adjust() {
+        // Node 1 cycle starts at 1000, node 2 at 2000.
+        let nodes = vec![
+            (1, 1000, 0, 0, 0),
+            (2, 2000, 50, 30, 2000), // adjust stamped for this cycle
+            (3, 1000, 999, 999, 500), // stale adjust: expired
+            (4, 1000, 0, 0, 0),      // no samples: omitted
+        ];
+        let samples = vec![
+            (1, 900, 10, 10),   // before node 1 cycle: excluded
+            (1, 1000, 100, 200),
+            (1, 1500, 1, 2),
+            (2, 1500, 1000, 1000), // before node 2 cycle: excluded
+            (2, 2000, 10, 20),
+            (3, 1000, 5, 6),
+            (99, 3000, 7, 7), // unknown node: ignored
+        ];
+        let map = aggregate_month_traffic(&nodes, &samples);
+        assert_eq!(map["1"], json!([101, 202]));
+        // in += adjust_down (30), out += adjust_up (50).
+        assert_eq!(map["2"], json!([40, 70]));
+        assert_eq!(map["3"], json!([5, 6]));
+        assert!(!map.contains_key("4"));
+        assert!(!map.contains_key("99"));
+    }
+
+    #[test]
+    fn latency_snapshot_keeps_target_order_and_skips_missing() {
+        let targets = vec![
+            json!({"name": "B", "pinned": true}),
+            json!({"name": "A"}),
+            json!({"name": "Missing"}),
+            json!({"name": ""}),
+        ];
+        let mut samples = HashMap::new();
+        samples.insert("A".to_string(), (10.0, 0.0, true, 5000));
+        samples.insert("B".to_string(), (20.0, 100.0, false, 6000));
+        let snap = build_latency_snapshot(&targets, &samples).unwrap();
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["checkedAt"], 6000);
+        let points = snap["points"].as_array().unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0]["name"], "B");
+        assert_eq!(points[0]["pinned"], true);
+        assert_eq!(points[0]["ok"], false);
+        assert_eq!(points[1]["name"], "A");
+        assert_eq!(points[1]["latencyMs"], 10.0);
+        // No samples at all: no snapshot (field omitted upstream).
+        assert!(build_latency_snapshot(&targets, &HashMap::new()).is_none());
+        assert!(build_latency_snapshot(&[], &samples).is_none());
+    }
+
+    #[test]
+    fn latest_latency_samples_picks_newest_per_node_point() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_latency_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, node_id INTEGER,
+                point_name TEXT, latency_ms REAL, loss_pct REAL,
+                ok INTEGER, checked_at INTEGER);
+             INSERT INTO node_latency_history (node_id, point_name, latency_ms, loss_pct, ok, checked_at)
+             VALUES (1, 'A', 90.0, 0.0, 1, 1000),
+                    (1, 'A', 12.0, 0.0, 1, 3000),
+                    (1, 'B', 0.0, 100.0, 0, 2000),
+                    (2, 'A', 33.0, 0.0, 1, 1500),
+                    (3, 'A', 44.0, 0.0, 1, 4000);",
+        )
+        .unwrap();
+        let map = latest_latency_samples(&conn, &[1, 2]);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&1]["A"], (12.0, 0.0, true, 3000));
+        assert_eq!(map[&1]["B"], (0.0, 100.0, false, 2000));
+        assert_eq!(map[&2]["A"].0, 33.0);
+        assert!(latest_latency_samples(&conn, &[]).is_empty());
     }
 }

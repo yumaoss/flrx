@@ -430,7 +430,8 @@ export default function InboundPage() {
 
             return new Set([...prev].filter((id) => alive.has(id)));
           });
-        } else if (!silent) {
+        } else if (!silent && inboundRes.code !== -2) {
+          // Code -2 is a cancelled request, not a failure — never toast it.
           toast.error(inboundRes.msg || "获取入站列表失败");
         }
       } catch {

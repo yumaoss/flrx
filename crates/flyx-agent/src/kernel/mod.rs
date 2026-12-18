@@ -63,7 +63,7 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 mod kernel_privs {
     use super::*;
     use std::collections::HashSet;
-    use std::os::unix::fs::{chown, PermissionsExt};
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
     use std::sync::OnceLock;
 
     const PR_SET_KEEPCAPS: libc::c_int = 8;
@@ -265,10 +265,66 @@ mod kernel_privs {
     /// (documented residual until M7 dedicated users). Any failure is
     /// an error: starting with wrong ownership would either break the
     /// kernel or leak its config.
+    /// Ownership state of one kernel-dir path. `Agent` is the desired
+    /// state (agent-owned, kernel group read/execute). `Kernel` is a
+    /// pre-existing state from an earlier deployment that handed the
+    /// path to the kernel uid: an unprivileged agent without
+    /// CAP_CHOWN can neither chown nor chmod it back, and the kernel
+    /// can already read/execute it, so it is accepted as-is (same
+    ///口径 as the ACME writable dir) instead of failing every start.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PathOwnership {
+        Agent,
+        Kernel,
+        Foreign,
+    }
+
+    pub fn classify_ownership(
+        uid: u32,
+        gid: u32,
+        euid: u32,
+        ids: Option<(u32, u32)>,
+    ) -> PathOwnership {
+        match ids {
+            Some((kernel_uid, kernel_gid)) => {
+                if uid == euid && gid == kernel_gid {
+                    PathOwnership::Agent
+                } else if uid == kernel_uid && gid == kernel_gid {
+                    PathOwnership::Kernel
+                } else {
+                    PathOwnership::Foreign
+                }
+            }
+            None => {
+                if uid == euid {
+                    PathOwnership::Agent
+                } else {
+                    PathOwnership::Foreign
+                }
+            }
+        }
+    }
+
+    /// A mode is acceptable without chmod when it grants nothing
+    /// beyond `desired` (and no setuid/setgid/sticky bits). Used for
+    /// kernel-owned paths the agent cannot chmod.
+    pub fn mode_within(current: u32, desired: u32) -> bool {
+        let current = current & 0o7777;
+        current & 0o7000 == 0 && current & !desired == 0
+    }
+
     pub fn prepare_permissions(dir: &Path, ids: Option<(u32, u32)>) -> Result<()> {
         for ancestor in dir.ancestors().skip(1).take(2) {
             if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
                 if meta.is_dir() && !meta.file_type().is_symlink() {
+                    let mode = meta.permissions().mode() & 0o7777;
+                    // Already traverse-only (or stricter but still
+                    // traversable by others, no group/other write):
+                    // skip chmod — a non-root agent may not own the
+                    // ancestor and cannot chmod it at all.
+                    if mode == 0o711 || (mode & 0o001 != 0 && mode & 0o022 == 0 && mode & 0o7000 == 0) {
+                        continue;
+                    }
                     std::fs::set_permissions(
                         ancestor,
                         std::fs::Permissions::from_mode(0o711),
@@ -284,37 +340,105 @@ mod kernel_privs {
 
     fn walk_permissions(path: &Path, ids: Option<(u32, u32)>) -> Result<()> {
         let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            // Fail closed: a link inside the kernel dir could point
+            // the kernel (or a later chown/chmod) outside it. Kernel
+            // archives are extracted without links, so a symlink here
+            // is tampering or a bad restore.
+            bail!(
+                "内核路径 {} 是符号链接，拒绝启动内核；请检查并移除后重试",
+                path.display()
+            );
+        }
         // sing-box ACME data dir is owned/written by the kernel uid;
         // resetting ownership/modes here would break cert renewal.
         if path.file_name().is_some_and(|n| n == "acme") && meta.is_dir() {
             return Ok(());
         }
-        if meta.file_type().is_symlink() {
-            return Ok(());
-        }
-        if let Some((_uid, gid)) = ids {
-            // Owner stays the agent (root or the M7 service user) so it
-            // can rewrite config on the next apply; the kernel only gets
-            // group read/execute via its dedicated gid.
-            let owner = unsafe { libc::geteuid() };
-            chown(path, Some(owner), Some(gid))
-                .with_context(|| format!("chown 内核路径失败: {}", path.display()))?;
-        }
-        if meta.is_dir() {
-            let mode = if ids.is_some() { 0o750 } else { 0o700 };
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-            for entry in std::fs::read_dir(path)? {
-                walk_permissions(&entry?.path(), ids)?;
-            }
+        let desired_mode = if meta.is_dir() {
+            if ids.is_some() { 0o750 } else { 0o700 }
         } else if meta.is_file() {
             let executable = meta.permissions().mode() & 0o111 != 0;
-            let mode = match (ids.is_some(), executable) {
+            match (ids.is_some(), executable) {
                 (true, true) => 0o750,
                 (true, false) => 0o640,
                 (false, true) => 0o700,
                 (false, false) => 0o600,
-            };
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+            }
+        } else {
+            return Ok(());
+        };
+        let euid = unsafe { libc::geteuid() };
+        match classify_ownership(meta.uid(), meta.gid(), euid, ids) {
+            PathOwnership::Agent => {
+                // Ownership already correct: do not chown again. A
+                // non-root agent without CAP_CHOWN (older unit) gets
+                // EPERM even for a no-op chown to the same owner/gid,
+                // which used to fail every kernel start.
+                if meta.permissions().mode() & 0o7777 != desired_mode {
+                    std::fs::set_permissions(
+                        path,
+                        std::fs::Permissions::from_mode(desired_mode),
+                    )
+                    .with_context(|| {
+                        format!("设置内核路径权限失败: {}", path.display())
+                    })?;
+                }
+            }
+            PathOwnership::Kernel => {
+                if !mode_within(meta.permissions().mode(), desired_mode) {
+                    bail!(
+                        "内核路径 {} 已归内核用户所有但权限 {:o} 过宽，且 agent 无权修正；请以 root 执行 chown/chmod 后重试",
+                        path.display(),
+                        meta.permissions().mode() & 0o7777
+                    );
+                }
+                // Accepted as-is; still walk children we can read so
+                // agent-owned files inside get normalized. An
+                // unreadable kernel-owned dir (750, kernel group) is
+                // accepted whole — the kernel can read it, which is
+                // what starting needs.
+                if meta.is_dir() {
+                    match std::fs::read_dir(path) {
+                        Ok(entries) => {
+                            for entry in entries {
+                                walk_permissions(&entry?.path(), ids)?;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            warn!(
+                                path = %path.display(),
+                                "kernel dir owned by kernel uid and not readable by agent; accepting as-is"
+                            );
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                return Ok(());
+            }
+            PathOwnership::Foreign => {
+                if let Some((_uid, gid)) = ids {
+                    // Owner stays the agent (root or the M7 service
+                    // user) so it can rewrite config on the next
+                    // apply; the kernel only gets group read/execute
+                    // via its dedicated gid.
+                    chown(path, Some(euid), Some(gid)).with_context(|| {
+                        format!("chown 内核路径失败: {}", path.display())
+                    })?;
+                }
+                std::fs::set_permissions(
+                    path,
+                    std::fs::Permissions::from_mode(desired_mode),
+                )
+                .with_context(|| {
+                    format!("设置内核路径权限失败: {}", path.display())
+                })?;
+            }
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                walk_permissions(&entry?.path(), ids)?;
+            }
         }
         Ok(())
     }
@@ -580,6 +704,61 @@ mod kernel_privs_tests {
         uniq.dedup();
         assert_eq!(ids.len(), uniq.len());
     }
+
+    #[test]
+    fn ownership_classification_accepts_agent_and_kernel_owned() {
+        let ids = Some((61101, 61101));
+        // Desired: agent-owned, kernel group.
+        assert_eq!(classify_ownership(1000, 61101, 1000, ids), PathOwnership::Agent);
+        // Pre-existing kernel-owned path: accepted, no re-chown.
+        assert_eq!(classify_ownership(61101, 61101, 1000, ids), PathOwnership::Kernel);
+        // Root-owned legacy or wrong group: must be fixed by chown.
+        assert_eq!(classify_ownership(0, 0, 1000, ids), PathOwnership::Foreign);
+        assert_eq!(classify_ownership(1000, 1000, 1000, ids), PathOwnership::Foreign);
+        // AsAgent: only own files are fine.
+        assert_eq!(classify_ownership(1000, 1000, 1000, None), PathOwnership::Agent);
+        assert_eq!(classify_ownership(61101, 61101, 1000, None), PathOwnership::Foreign);
+    }
+
+    #[test]
+    fn mode_within_rejects_broader_and_special_bits() {
+        assert!(mode_within(0o750, 0o750));
+        assert!(mode_within(0o700, 0o750));
+        assert!(mode_within(0o640, 0o640));
+        assert!(!mode_within(0o755, 0o750));
+        assert!(!mode_within(0o777, 0o750));
+        assert!(!mode_within(0o4750, 0o750));
+        assert!(!mode_within(0o2750, 0o750));
+    }
+
+    #[test]
+    fn prepare_permissions_idempotent_and_symlink_fail_closed() {
+        use std::os::unix::fs::MetadataExt;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "flyx-kernel-perm-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let kdir = root.join("kernels").join("singbox");
+        std::fs::create_dir_all(&kdir).unwrap();
+        std::fs::write(kdir.join("config.json"), b"{}").unwrap();
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        // ids with gid == own group: first run normalizes, second run
+        // must succeed without any chown (already-correct ownership).
+        prepare_permissions(&kdir, Some((euid, egid))).unwrap();
+        prepare_permissions(&kdir, Some((euid, egid))).unwrap();
+        let meta = std::fs::symlink_metadata(&kdir).unwrap();
+        assert_eq!(meta.uid(), euid);
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o750);
+        // Symlink inside the kernel dir fails closed.
+        std::os::unix::fs::symlink("/etc/passwd", kdir.join("evil")).unwrap();
+        assert!(prepare_permissions(&kdir, Some((euid, egid))).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -592,6 +771,11 @@ mod kernel_privs {
 
     pub fn prepare_permissions(_dir: &Path, _ids: Option<(u32, u32)>) -> Result<()> {
         Ok(())
+    }
+
+    pub fn mode_within(current: u32, desired: u32) -> bool {
+        let current = current & 0o7777;
+        current & 0o7000 == 0 && current & !desired == 0
     }
 
     pub fn configure_child(cmd: &mut Command, _ids: Option<(u32, u32)>) {
@@ -2372,9 +2556,15 @@ fn ensure_kernel_writable_dir(
         }
     }
     use std::os::unix::fs::PermissionsExt;
-    if meta.permissions().mode() & 0o7777 != mode {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
-            .with_context(|| format!("设置 {} 权限失败", dir.display()))?;
+    let current_mode = meta.permissions().mode() & 0o7777;
+    if current_mode != mode {
+        // Kernel-owned with a mode no broader than desired: the
+        // agent cannot chmod it and does not need to.
+        let kernel_owned = ids.is_some_and(|(uid, gid)| meta.uid() == uid && meta.gid() == gid);
+        if !(kernel_owned && kernel_privs::mode_within(current_mode, mode)) {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("设置 {} 权限失败", dir.display()))?;
+        }
     }
     Ok(())
 }

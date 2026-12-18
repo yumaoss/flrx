@@ -1767,7 +1767,8 @@ export default function SubscriptionPage() {
         setRegions(subRes.data.regions ?? []);
         setRuleGroups(subRes.data.ruleGroups ?? []);
         markPageCached(PAGE);
-      } else {
+      } else if (subRes.code !== -2) {
+        // Code -2 is a cancelled request, not a failure — never toast it.
         toast.error(subRes.msg || "加载订阅失败");
       }
       if (inRes.code === 0) setInbounds(inRes.data ?? []);

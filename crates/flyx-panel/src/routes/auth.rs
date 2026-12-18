@@ -22,7 +22,7 @@ use tracing::{info, warn};
 use flyx_common::crypto::{generate_token_at, hash_password, verify_password, JWT_EXPIRE_DAYS};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const DUMMY_BCRYPT_HASH: &str = "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW";
@@ -720,6 +720,48 @@ pub async fn update_password(
     ok_empty()
 }
 
+/// Per-user aggregates for `user_list`, fetched with three whole-table
+/// queries (forward counts via GROUP BY; tunnel/subscription id lists
+/// grouped in Rust) instead of three queries per user (N+1).
+fn user_list_aggregates(
+    conn: &rusqlite::Connection,
+) -> (
+    HashMap<i64, i64>,
+    HashMap<i64, Vec<i64>>,
+    HashMap<i64, Vec<i64>>,
+) {
+    let mut forward_counts: HashMap<i64, i64> = HashMap::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT user_id, COUNT(*) FROM forward GROUP BY user_id")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+        {
+            for (uid, count) in rows.flatten() {
+                forward_counts.insert(uid, count);
+            }
+        }
+    }
+    let mut ids_by_user = |sql: &str| -> HashMap<i64, Vec<i64>> {
+        let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(sql) {
+            if let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            {
+                for (uid, id) in rows.flatten() {
+                    map.entry(uid).or_default().push(id);
+                }
+            }
+        }
+        map
+    };
+    let tunnel_ids = ids_by_user(
+        "SELECT user_id, tunnel_id FROM user_tunnel ORDER BY user_id ASC, tunnel_id ASC",
+    );
+    let subscription_ids =
+        ids_by_user("SELECT user_id, id FROM subscription ORDER BY user_id ASC, id ASC");
+    (forward_counts, tunnel_ids, subscription_ids)
+}
+
 pub async fn user_list(State(state): State<AppState>) -> ApiResult {
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
@@ -753,32 +795,14 @@ pub async fn user_list(State(state): State<AppState>) -> ApiResult {
         Ok(r) => r,
         Err(e) => return err_code(-2, e.to_string()),
     };
+    // Collect first so the statement borrow ends before the aggregate
+    // queries run on the same connection.
+    let users: Vec<_> = rows.flatten().collect();
+    drop(stmt);
+    let (forward_counts, tunnel_ids, subscription_ids) = user_list_aggregates(&conn);
 
-    let mut out = Vec::new();
-    for row in rows.flatten() {
-        let (id, user, role_id, status, exp_time, flow, flow_mib, in_flow, out_flow, reset_time, num, created_time) = row;
-        let forward_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM forward WHERE user_id = ?1", params![id], |r| r.get(0))
-            .unwrap_or(0);
-        let tunnel_ids: Vec<i64> = conn
-            .prepare("SELECT tunnel_id FROM user_tunnel WHERE user_id = ?1")
-            .ok()
-            .and_then(|mut s| {
-                s.query_map(params![id], |r| r.get(0))
-                    .ok()
-                    .map(|it| it.flatten().collect())
-            })
-            .unwrap_or_default();
-        let subscription_ids: Vec<i64> = conn
-            .prepare("SELECT id FROM subscription WHERE user_id = ?1")
-            .ok()
-            .and_then(|mut s| {
-                s.query_map(params![id], |r| r.get(0))
-                    .ok()
-                    .map(|it| it.flatten().collect())
-            })
-            .unwrap_or_default();
-
+    let mut out = Vec::with_capacity(users.len());
+    for (id, user, role_id, status, exp_time, flow, flow_mib, in_flow, out_flow, reset_time, num, created_time) in users {
         let flow_limit_bytes = compute_flow_limit_bytes(flow, flow_mib);
         let over_quota = flow_limit_bytes > 0 && (in_flow.saturating_add(out_flow)) >= flow_limit_bytes;
         let expired = exp_time > 0 && exp_time <= now;
@@ -796,9 +820,9 @@ pub async fn user_list(State(state): State<AppState>) -> ApiResult {
             "outFlow": out_flow,
             "flowResetTime": reset_time,
             "num": num,
-            "forwardCount": forward_count,
-            "tunnelIds": tunnel_ids,
-            "subscriptionIds": subscription_ids,
+            "forwardCount": forward_counts.get(&id).copied().unwrap_or(0),
+            "tunnelIds": tunnel_ids.get(&id).cloned().unwrap_or_default(),
+            "subscriptionIds": subscription_ids.get(&id).cloned().unwrap_or_default(),
             "createdTime": created_time,
             "overQuota": over_quota,
             "expired": expired,
@@ -1619,7 +1643,7 @@ mod tests {
     use super::{
         admin_password_login_blocked, clear_login_lockout, is_weak_password,
         lockout_duration_secs, login_locked_remaining_secs, password_policy_error,
-        record_login_failure, LOCKOUT_THRESHOLD,
+        record_login_failure, user_list_aggregates, LOCKOUT_THRESHOLD,
     };
 
     #[test]
@@ -1716,5 +1740,29 @@ mod tests {
         assert!(password_policy_error("short", None).is_some());
         assert!(password_policy_error("password123", None).is_some());
         assert!(password_policy_error("a-strong-passphrase-42", None).is_none());
+    }
+
+    #[test]
+    fn user_list_aggregates_group_by_user() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE forward (id INTEGER PRIMARY KEY, user_id INTEGER);
+             CREATE TABLE user_tunnel (user_id INTEGER, tunnel_id INTEGER);
+             CREATE TABLE subscription (id INTEGER PRIMARY KEY, user_id INTEGER);
+             INSERT INTO forward (user_id) VALUES (1), (1), (2);
+             INSERT INTO user_tunnel VALUES (1, 30), (1, 10), (2, 20);
+             INSERT INTO subscription (id, user_id) VALUES (7, 1), (5, 1), (9, 3);",
+        )
+        .unwrap();
+        let (counts, tunnels, subs) = user_list_aggregates(&conn);
+        assert_eq!(counts.get(&1), Some(&2));
+        assert_eq!(counts.get(&2), Some(&1));
+        assert_eq!(counts.get(&3), None);
+        // Id lists come back sorted, grouped per user.
+        assert_eq!(tunnels.get(&1), Some(&vec![10, 30]));
+        assert_eq!(tunnels.get(&2), Some(&vec![20]));
+        assert_eq!(subs.get(&1), Some(&vec![5, 7]));
+        assert_eq!(subs.get(&3), Some(&vec![9]));
+        assert!(tunnels.get(&3).is_none());
     }
 }

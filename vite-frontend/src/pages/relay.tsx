@@ -172,8 +172,12 @@ function LinesView() {
           });
         }
         if (inRes.code === 0 && relRes.code === 0) markPageCached(LINES_PAGE);
-        if (!silent && (inRes.code !== 0 || relRes.code !== 0))
-          toast.error(inRes.msg || relRes.msg || t("加载失败"));
+        // Code -2 is a cancelled request, not a failure — never toast it.
+        const failed = [inRes, relRes].find(
+          (res) => res.code !== 0 && res.code !== -2,
+        );
+
+        if (!silent && failed) toast.error(failed.msg || t("加载失败"));
       } catch {
         if (!silent) toast.error(t("加载失败"));
       } finally {

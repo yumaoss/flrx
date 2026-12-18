@@ -503,7 +503,8 @@ export default function NodePage({
             ),
           );
         }
-      } else {
+      } else if (res.code !== -2) {
+        // Code -2 is a cancelled request, not a failure — never toast it.
         if (!silent) {
           toast.error(res.msg || "加载服务器列表失败");
         }
