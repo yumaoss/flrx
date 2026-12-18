@@ -13,13 +13,15 @@
 
 use crate::db::record_audit;
 use crate::master_key::MasterKey;
-use crate::middleware::AuthUser;
+use crate::middleware::{build_session_cookie, request_is_secure, AuthUser};
 use crate::routes::helpers::{err_code, err_msg, i64_field, ok, str_field, ApiResult};
 use crate::state::AppState;
 use axum::extract::{Extension, State};
+use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use flyx_common::crypto::{constant_time_eq, sha256_hex, verify_password};
+use flyx_common::crypto::{constant_time_eq, generate_token_at, sha256_hex, verify_password};
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -133,13 +135,24 @@ fn recovery_hash(user_id: i64, code: &str) -> String {
     sha256_hex(format!("flyx-totp-recovery-v1:{user_id}:{normalized}").as_bytes())
 }
 
+/// 10 random bytes = 80 bits of entropy per code, rendered as
+/// 16 base32 chars in 4 groups. Old 10-char codes keep verifying:
+/// `recovery_hash` normalization is format-agnostic.
+const RECOVERY_CODE_BYTES: usize = 10;
+
 fn generate_recovery_codes() -> Vec<String> {
     (0..RECOVERY_CODE_COUNT)
         .map(|_| {
-            let mut raw = [0u8; 6];
+            let mut raw = [0u8; RECOVERY_CODE_BYTES];
             rand::thread_rng().fill_bytes(&mut raw);
-            let encoded = base32_encode(&raw); // 10 chars
-            format!("{}-{}", &encoded[..5], &encoded[5..10])
+            let encoded = base32_encode(&raw); // 16 chars
+            format!(
+                "{}-{}-{}-{}",
+                &encoded[0..4],
+                &encoded[4..8],
+                &encoded[8..12],
+                &encoded[12..16]
+            )
         })
         .collect()
 }
@@ -170,30 +183,47 @@ pub struct TotpRow {
     pub recovery_hashes: Vec<String>,
 }
 
-pub fn load_totp(conn: &rusqlite::Connection, user_id: i64) -> Option<TotpRow> {
-    conn.query_row(
-        "SELECT enabled, secret_enc, pending_secret_enc, pending_expires_at, last_used_step, recovery_hashes
-         FROM user_totp WHERE user_id = ?1",
-        params![user_id],
-        |r| {
-            let hashes: String = r.get(5)?;
-            Ok(TotpRow {
-                enabled: r.get::<_, i64>(0)? != 0,
-                secret_enc: r.get(1)?,
-                pending_secret_enc: r.get(2)?,
-                pending_expires_at: r.get(3)?,
-                last_used_step: r.get(4)?,
-                recovery_hashes: serde_json::from_str(&hashes).unwrap_or_default(),
-            })
-        },
-    )
-    .optional()
-    .ok()
-    .flatten()
+/// Load the TOTP row. `Ok(None)` means no row (2FA never set up);
+/// any query/decode failure is `Err` so callers fail closed instead
+/// of treating a DB error as "2FA disabled" (M1).
+pub fn load_totp(conn: &rusqlite::Connection, user_id: i64) -> Result<Option<TotpRow>, String> {
+    let row = conn
+        .query_row(
+            "SELECT enabled, secret_enc, pending_secret_enc, pending_expires_at, last_used_step, recovery_hashes
+             FROM user_totp WHERE user_id = ?1",
+            params![user_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? != 0,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("查询两步验证状态失败: {e}"))?;
+    match row {
+        None => Ok(None),
+        Some((enabled, secret_enc, pending_secret_enc, pending_expires_at, last_used_step, hashes)) => {
+            let recovery_hashes: Vec<String> = serde_json::from_str(&hashes)
+                .map_err(|e| format!("两步验证恢复码数据损坏: {e}"))?;
+            Ok(Some(TotpRow {
+                enabled,
+                secret_enc,
+                pending_secret_enc,
+                pending_expires_at,
+                last_used_step,
+                recovery_hashes,
+            }))
+        }
+    }
 }
 
-pub fn totp_enabled(conn: &rusqlite::Connection, user_id: i64) -> bool {
-    load_totp(conn, user_id).map(|r| r.enabled).unwrap_or(false)
+pub fn totp_enabled(conn: &rusqlite::Connection, user_id: i64) -> Result<bool, String> {
+    Ok(load_totp(conn, user_id)?.map(|r| r.enabled).unwrap_or(false))
 }
 
 /// Verify a TOTP or recovery code and consume it (replay guard for
@@ -207,7 +237,7 @@ pub fn verify_and_consume(
     code: &str,
     now_ms: i64,
 ) -> Result<bool, String> {
-    let Some(row) = load_totp(conn, user_id) else {
+    let Some(row) = load_totp(conn, user_id)? else {
         return Ok(false);
     };
     if !row.enabled {
@@ -325,7 +355,10 @@ pub async fn totp_status(State(state): State<AppState>, Extension(auth): Extensi
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let row = load_totp(&conn, auth.user_id);
+    let row = match load_totp(&conn, auth.user_id) {
+        Ok(row) => row,
+        Err(e) => return err_code(-2, e),
+    };
     ok(json!({
         "enabled": row.as_ref().map(|r| r.enabled).unwrap_or(false),
         "recoveryRemaining": row.map(|r| r.recovery_hashes.len()).unwrap_or(0),
@@ -355,7 +388,11 @@ pub async fn totp_setup_begin(
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        if totp_enabled(&conn, auth.user_id) {
+        let enabled = match totp_enabled(&conn, auth.user_id) {
+            Ok(v) => v,
+            Err(e) => return err_code(-2, e),
+        };
+        if enabled {
             let code = str_field(&req, &["code"]);
             match verify_and_consume(&conn, &state.master_key, &state.jwt_secret, auth.user_id, &code, now) {
                 Ok(true) => {}
@@ -405,52 +442,116 @@ pub async fn totp_setup_begin(
 pub async fn totp_setup_confirm(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
+    headers: HeaderMap,
     Json(req): Json<Value>,
-) -> ApiResult {
+) -> Response {
+    // M2: confirm shares the login lockout bucket with the other
+    // 2FA management handlers; guessing the pending code is capped.
+    if let Some(remaining) = totp_attempt_locked(&state, &auth.username) {
+        return err_code(429, format!("尝试次数过多，请 {remaining} 秒后再试")).into_response();
+    }
     let code = str_field(&req, &["code"]);
     let now = Utc::now().timestamp_millis();
-    let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
+    let Ok(mut conn) = state.db.get() else {
+        return err_code(-2, "数据库错误").into_response();
     };
-    let Some(row) = load_totp(&conn, auth.user_id) else {
-        return err_msg("请先开始设置两步验证");
+    let row = match load_totp(&conn, auth.user_id) {
+        Ok(Some(row)) => row,
+        Ok(None) => return err_msg("请先开始设置两步验证").into_response(),
+        Err(e) => return err_code(-2, e).into_response(),
     };
     if row.pending_secret_enc.is_empty() || row.pending_expires_at < now {
-        return err_msg("设置已过期，请重新开始");
+        return err_msg("设置已过期，请重新开始").into_response();
     }
     let secret_b32 = match decrypt_secret(&state.master_key, &state.jwt_secret, auth.user_id, &row.pending_secret_enc) {
         Ok(Some(s)) => s,
-        _ => return err_code(-2, "两步验证密钥无法解密，请重新开始"),
+        _ => return err_code(-2, "两步验证密钥无法解密，请重新开始").into_response(),
     };
     let Some(secret) = base32_decode(&secret_b32) else {
-        return err_code(-2, "两步验证密钥损坏，请重新开始");
+        return err_code(-2, "两步验证密钥损坏，请重新开始").into_response();
     };
     let Some(step) = match_totp_step(&secret, &code, now.div_euclid(1000)) else {
-        return err_msg("验证码不正确，请核对验证器时间后重试");
+        drop(conn);
+        record_totp_failure(&state, &auth.username);
+        return err_msg("验证码不正确，请核对验证器时间后重试").into_response();
     };
     let recovery = generate_recovery_codes();
     let hashes: Vec<String> = recovery.iter().map(|c| recovery_hash(auth.user_id, c)).collect();
-    let res = conn.execute(
-        "UPDATE user_totp SET enabled = 1, secret_enc = pending_secret_enc,
-            pending_secret_enc = '', pending_expires_at = 0,
-            last_used_step = ?1, recovery_hashes = ?2, updated_at = ?3
-         WHERE user_id = ?4 AND pending_secret_enc = ?5",
-        params![
-            step,
-            serde_json::to_string(&hashes).unwrap_or_else(|_| "[]".into()),
-            now,
-            auth.user_id,
-            row.pending_secret_enc
-        ],
-    );
-    match res {
-        Ok(1) => {
-            drop(conn);
-            audit(&state, &auth, "totp.enable", "");
-            ok(json!({ "enabled": true, "recoveryCodes": recovery }))
+    // Enable + bump token_version atomically: every other session
+    // dies, and this session is re-issued below with the new version
+    // so the user binding 2FA is not logged out mid-flow.
+    let new_token_version = {
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(_) => return err_code(-2, "数据库错误").into_response(),
+        };
+        let changed = tx.execute(
+            "UPDATE user_totp SET enabled = 1, secret_enc = pending_secret_enc,
+                pending_secret_enc = '', pending_expires_at = 0,
+                last_used_step = ?1, recovery_hashes = ?2, updated_at = ?3
+             WHERE user_id = ?4 AND pending_secret_enc = ?5",
+            params![
+                step,
+                serde_json::to_string(&hashes).unwrap_or_else(|_| "[]".into()),
+                now,
+                auth.user_id,
+                row.pending_secret_enc
+            ],
+        );
+        match changed {
+            Ok(1) => {}
+            Ok(_) => return err_msg("设置状态已变化，请重新开始").into_response(),
+            Err(_) => return err_code(-2, "保存两步验证设置失败").into_response(),
         }
-        _ => err_msg("设置状态已变化，请重新开始"),
+        if tx
+            .execute(
+                "UPDATE \"user\" SET token_version = token_version + 1, updated_time = ?1 WHERE id = ?2",
+                params![now, auth.user_id],
+            )
+            .is_err()
+        {
+            return err_code(-2, "保存两步验证设置失败").into_response();
+        }
+        let version: Result<i64, _> = tx.query_row(
+            "SELECT token_version FROM \"user\" WHERE id = ?1",
+            params![auth.user_id],
+            |r| r.get(0),
+        );
+        let Ok(version) = version else {
+            return err_code(-2, "数据库错误").into_response();
+        };
+        if tx.commit().is_err() {
+            return err_code(-2, "保存两步验证设置失败").into_response();
+        }
+        version
+    };
+    drop(conn);
+    clear_totp_failures(&state, &auth.username);
+    audit(&state, &auth, "totp.enable", "");
+    // Re-issue this session at the new token_version (cookie for the
+    // browser, token field for Authorization-header clients).
+    let token = generate_token_at(
+        auth.user_id,
+        &auth.username,
+        auth.role_id,
+        &state.jwt_secret,
+        now,
+        new_token_version,
+    )
+    .unwrap_or_default();
+    let mut resp = ok(json!({
+        "enabled": true,
+        "recoveryCodes": recovery,
+        "token": token,
+    }))
+    .into_response();
+    if !token.is_empty() {
+        let cookie = build_session_cookie(&token, request_is_secure(&headers));
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            resp.headers_mut().append(header::SET_COOKIE, value);
+        }
     }
+    resp
 }
 
 pub async fn totp_disable(
@@ -471,8 +572,10 @@ pub async fn totp_disable(
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    if !totp_enabled(&conn, auth.user_id) {
-        return err_msg("两步验证未启用");
+    match totp_enabled(&conn, auth.user_id) {
+        Ok(true) => {}
+        Ok(false) => return err_msg("两步验证未启用"),
+        Err(e) => return err_code(-2, e),
     }
     match verify_and_consume(&conn, &state.master_key, &state.jwt_secret, auth.user_id, &code, now) {
         Ok(true) => {}
@@ -508,8 +611,10 @@ pub async fn totp_recovery_regenerate(
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    if !totp_enabled(&conn, auth.user_id) {
-        return err_msg("两步验证未启用");
+    match totp_enabled(&conn, auth.user_id) {
+        Ok(true) => {}
+        Ok(false) => return err_msg("两步验证未启用"),
+        Err(e) => return err_code(-2, e),
     }
     match verify_and_consume(&conn, &state.master_key, &state.jwt_secret, auth.user_id, &code, now) {
         Ok(true) => {}
@@ -634,6 +739,48 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn load_totp_distinguishes_missing_row_from_error() {
+        // No row -> Ok(None): 2FA simply not set up.
+        let conn = test_conn();
+        assert!(load_totp(&conn, 1).unwrap().is_none());
+        assert!(!totp_enabled(&conn, 1).unwrap());
+        // Missing table (query error) -> Err, never "disabled" (M1).
+        let bare = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(load_totp(&bare, 1).is_err());
+        assert!(totp_enabled(&bare, 1).is_err());
+        let master = MasterKey::from_bytes([7u8; 32], "test");
+        assert!(verify_and_consume(&bare, &master, "jwt", 1, "123456", 0).is_err());
+        // Corrupt recovery_hashes JSON -> Err, not silently empty.
+        conn.execute(
+            "INSERT INTO user_totp VALUES (2, 1, 'x', '', 0, -1, 'not-json', 0, 0)",
+            [],
+        )
+        .unwrap();
+        assert!(load_totp(&conn, 2).is_err());
+        assert!(totp_enabled(&conn, 2).is_err());
+    }
+
+    #[test]
+    fn recovery_codes_have_at_least_80_bits() {
+        assert!(RECOVERY_CODE_BYTES * 8 >= 80);
+        let codes = generate_recovery_codes();
+        assert_eq!(codes.len(), RECOVERY_CODE_COUNT);
+        for code in &codes {
+            let clean: String = code.chars().filter(|c| *c != '-').collect();
+            assert_eq!(clean.len(), 16, "16 base32 chars = 80 bits: {code}");
+            assert_eq!(base32_decode(&clean).unwrap().len(), RECOVERY_CODE_BYTES);
+            assert_eq!(code.matches('-').count(), 3);
+        }
+        // Hash stays domain-separated per user; old 10-char codes
+        // still hash/verify through the same normalization.
+        assert_ne!(recovery_hash(1, &codes[0]), recovery_hash(2, &codes[0]));
+        assert_eq!(
+            recovery_hash(42, "ABCDE-23456"),
+            recovery_hash(42, "abcde23456")
+        );
     }
 
     #[test]

@@ -401,11 +401,21 @@ pub async fn login(
     // A wrong code counts toward the login lockout like a bad password.
     {
         let totp_code = str_field(&req, &["totpCode", "twoFactorCode", "recoveryCode"]);
-        let enabled = state
-            .db
-            .get()
-            .map(|conn| crate::totp::totp_enabled(&conn, user_id))
-            .unwrap_or(false);
+        // Fail closed (M1): a DB/connection error must never read as
+        // "2FA disabled" and let a password-only login through.
+        let enabled = match state.db.get() {
+            Ok(conn) => match crate::totp::totp_enabled(&conn, user_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    state.release_login_attempt(&client_ip, &user_rl_key).await;
+                    return err_code(-2, e).into_response();
+                }
+            },
+            Err(_) => {
+                state.release_login_attempt(&client_ip, &user_rl_key).await;
+                return err_code(-2, "数据库错误").into_response();
+            }
+        };
         if enabled {
             if totp_code.trim().is_empty() {
                 state.release_login_attempt(&client_ip, &user_rl_key).await;

@@ -298,6 +298,32 @@ fn is_slow_request(elapsed: std::time::Duration) -> bool {
     elapsed > std::time::Duration::from_millis(SLOW_REQUEST_THRESHOLD_MS)
 }
 
+/// Mask token-bearing path segments before logging (M5). Query
+/// strings are already excluded; the subscription token lives in
+/// the path itself (`/api/v1/open_api/sub/{token}`) and must never
+/// land in logs. Swept token-in-path routes: subscription token
+/// (secret) and status-preview short id (masked defensively).
+/// Other parameterized routes carry only ids/versions/hashes.
+fn redact_path_for_log(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/api/v1/open_api/sub/") {
+        if !rest.is_empty() {
+            return "/api/v1/open_api/sub/***".to_string();
+        }
+        return path.to_string();
+    }
+    if let Some(rest) = path.strip_prefix("/status-preview/") {
+        if !rest.is_empty() {
+            let tail = rest.split_once('/').map(|(_, t)| t).unwrap_or("");
+            return if tail.is_empty() {
+                "/status-preview/***".to_string()
+            } else {
+                format!("/status-preview/***/{tail}")
+            };
+        }
+    }
+    path.to_string()
+}
+
 async fn security_headers_middleware(
     State(state): State<AppState>,
     req: Request,
@@ -306,8 +332,11 @@ async fn security_headers_middleware(
     let started = std::time::Instant::now();
     let method = req.method().clone();
     // Path only, never the query string: subscription/WS URLs carry
-    // tokens there and must not land in logs.
+    // tokens there and must not land in logs. The subscription token
+    // is in the path itself, so the logged copy is redacted (M5);
+    // routing/CSP checks below keep using the real path.
     let path = req.uri().path().to_string();
+    let log_path = redact_path_for_log(&path);
     let is_api = path.starts_with("/api/");
     // Status themes (builtin included) run in a sandboxed opaque
     // origin so theme scripts can never act with the admin's session;
@@ -320,7 +349,7 @@ async fn security_headers_middleware(
     if is_slow_request(elapsed) {
         tracing::warn!(
             method = %method,
-            path = %path,
+            path = %log_path,
             status = resp.status().as_u16(),
             elapsed_ms = elapsed.as_millis() as u64,
             "slow request"
@@ -463,7 +492,7 @@ async fn serve_frontend_asset(state: &AppState, rel_path: &str) -> axum::respons
 
 #[cfg(test)]
 mod tests {
-    use super::is_slow_request;
+    use super::{is_slow_request, redact_path_for_log};
     use std::time::Duration;
 
     #[test]
@@ -473,5 +502,29 @@ mod tests {
         assert!(!is_slow_request(Duration::from_millis(1_000)));
         assert!(is_slow_request(Duration::from_millis(1_001)));
         assert!(is_slow_request(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn slow_log_path_redacts_subscription_token() {
+        assert_eq!(
+            redact_path_for_log("/api/v1/open_api/sub/abc123secrettoken"),
+            "/api/v1/open_api/sub/***"
+        );
+        assert_eq!(
+            redact_path_for_log("/api/v1/open_api/sub/abc123/extra"),
+            "/api/v1/open_api/sub/***"
+        );
+        assert_eq!(
+            redact_path_for_log("/status-preview/shortid/assets/app.js"),
+            "/status-preview/***/assets/app.js"
+        );
+        assert_eq!(redact_path_for_log("/status-preview/shortid"), "/status-preview/***");
+        // Non-token paths are logged verbatim for diagnosability.
+        assert_eq!(redact_path_for_log("/api/v1/user/list"), "/api/v1/user/list");
+        assert_eq!(
+            redact_path_for_log("/api/v1/open_api/kernel/file/deadbeef"),
+            "/api/v1/open_api/kernel/file/deadbeef"
+        );
+        assert_eq!(redact_path_for_log("/api/v1/open_api/sub/"), "/api/v1/open_api/sub/");
     }
 }
