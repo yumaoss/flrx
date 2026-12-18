@@ -1244,7 +1244,7 @@ fn backup_type_selected(types: &[String], name: &str) -> bool {
 ///口径 without reading docs: encrypted backups carry secret values,
 /// plaintext backups mask them and restoring one requires re-filling.
 const BACKUP_SECRET_NOTICE_ENCRYPTED: &str =
-    "加密备份包含 secret 明文值（配置 secret、节点 secret、订阅凭据、用户密码哈希、入站凭据等），请妥善保管备份口令；Gist 令牌/备份密码、Cloudflare 故障转移令牌、通行证与 GitHub 绑定不在备份内，恢复后需重新填写/绑定";
+    "加密备份包含 secret 明文值（配置 secret、节点 secret、订阅凭据、用户密码哈希、入站凭据等），请妥善保管备份口令；Gist 令牌/备份密码、Cloudflare 故障转移令牌、通行证与 GitHub 绑定不在备份内，两步验证 secret 在加密备份内（管理员两步验证不从备份恢复），恢复后需重新填写/绑定";
 const BACKUP_SECRET_NOTICE_MASKED: &str =
     "明文备份已掩码全部 secret（配置 secret、节点 secret、订阅 token/uuid/password、用户密码哈希、远程源 URL、入站凭据等显示为 ********）；恢复后这些 secret 需重新填写/重置，如需完整恢复请改用加密备份导出";
 
@@ -1343,12 +1343,13 @@ fn mask_backup_secrets(payload: &mut serde_json::Map<String, Value>) {
             }
         }
     }
-    let row_fields: [(&str, &[&str]); 5] = [
+    let row_fields: [(&str, &[&str]); 6] = [
         ("users", &["pwd"]),
         ("nodes", &["secret"]),
         ("subscriptions", &["token", "uuid", "password"]),
         ("remoteSources", &["url", "userinfo"]),
         ("subscriptionTemplates", &["sourceUrl"]),
+        ("userTotp", &["secret", "recoveryHashes"]),
     ];
     for (table, fields) in row_fields {
         if let Some(rows) = payload.get_mut(table).and_then(|v| v.as_array_mut()) {
@@ -1600,6 +1601,41 @@ async fn backup_export_inner(
         }));
     }
 
+    if has("users") {
+        // TOTP: encrypted backups carry the decrypted secret (import
+        // re-encrypts under the restoring panel's master key) plus
+        // recovery-code hashes; plaintext backups mask both via
+        // mask_backup_secrets. Admin rows are exported but never
+        // imported (admin accounts are not restored from backups).
+        let mut rows = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT user_id, secret_enc, recovery_hashes FROM user_totp WHERE enabled = 1",
+        ) {
+            if let Ok(mapped) = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            }) {
+                for (uid, enc, hashes) in mapped.flatten() {
+                    let secret = if include_secrets {
+                        state
+                            .master_key
+                            .decrypt(&state.jwt_secret, "totp-secret", format!("user-totp:{uid}").as_bytes(), &enc)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(enc)
+                    } else {
+                        enc
+                    };
+                    rows.push(json!({
+                        "userId": uid,
+                        "secret": secret,
+                        "recoveryHashes": hashes,
+                    }));
+                }
+            }
+        }
+        payload.insert("userTotp".into(), json!(rows));
+    }
+
     if has("users") || has("tunnels") || has("userTunnels") {
         payload.insert("userTunnels".into(), dump_table(&conn, "SELECT id, user_id, tunnel_id, speed_id, num, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, exp_time, status FROM user_tunnel", |r| {
             Ok(json!({
@@ -1801,6 +1837,9 @@ async fn backup_export_inner(
     }
     if non_empty("nodes") {
         sensitive_categories.push("node_secrets");
+    }
+    if non_empty("userTotp") {
+        sensitive_categories.push("user_totp_secrets");
     }
     if non_empty("nodeInbounds") {
         sensitive_categories.push("inbound_credentials_and_private_keys");
@@ -2235,6 +2274,77 @@ pub async fn backup_import(
                             users_imported += 1;
                         }
                     }
+                }
+            }
+        }
+
+        if has("users") {
+            if let Some(rows) = req.get("userTotp").and_then(|v| v.as_array()) {
+                for row in rows {
+                    let uid = row.get("userId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let secret = row.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if uid <= 0 || secret.is_empty() {
+                        continue;
+                    }
+                    if secret == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "user_totp_secret",
+                            &format!("userId={uid}"),
+                            "明文备份中两步验证 secret 已掩码，未导入；恢复后请重新开启两步验证（完整恢复请用加密备份）",
+                        ));
+                        continue;
+                    }
+                    if !confirm_sensitive {
+                        skipped_sensitive.push(skipped_entry(
+                            "user_totp_secret",
+                            &format!("userId={uid}"),
+                            "未确认：两步验证 secret 未导入",
+                        ));
+                        continue;
+                    }
+                    // Admin 2FA is never restored (admin accounts are
+                    // not restored from backups at all).
+                    let role: Option<i32> = tx
+                        .query_row("SELECT role_id FROM \"user\" WHERE id = ?1", params![uid], |r| r.get(0))
+                        .ok();
+                    match role {
+                        None => continue,
+                        Some(0) => {
+                            skipped_sensitive.push(skipped_entry(
+                                "user_totp_secret",
+                                &format!("userId={uid}"),
+                                "管理员两步验证不从备份恢复，请重新开启",
+                            ));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let Some(raw) = crate::totp::base32_decode(secret) else {
+                        continue;
+                    };
+                    if raw.len() < 16 {
+                        continue;
+                    }
+                    let hashes_raw = row
+                        .get("recoveryHashes")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("[]");
+                    let hashes: Vec<String> = serde_json::from_str::<Vec<String>>(hashes_raw)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .collect();
+                    let Ok(enc) = crate::totp::encrypt_secret(&state.master_key, uid, secret) else {
+                        continue;
+                    };
+                    let _ = tx.execute(
+                        "INSERT INTO user_totp (user_id, enabled, secret_enc, pending_secret_enc, pending_expires_at, last_used_step, recovery_hashes, created_at, updated_at)
+                         VALUES (?1, 1, ?2, '', 0, -1, ?3, ?4, ?4)
+                         ON CONFLICT(user_id) DO UPDATE SET enabled = 1, secret_enc = excluded.secret_enc,
+                            pending_secret_enc = '', pending_expires_at = 0,
+                            recovery_hashes = excluded.recovery_hashes, updated_at = excluded.updated_at",
+                        params![uid, enc, serde_json::to_string(&hashes).unwrap_or_else(|_| "[]".into()), now],
+                    );
                 }
             }
         }

@@ -773,6 +773,18 @@ CREATE TABLE IF NOT EXISTS user_passkey (
     last_used_at INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS user_totp (
+    user_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    secret_enc TEXT NOT NULL DEFAULT '',
+    pending_secret_enc TEXT NOT NULL DEFAULT '',
+    pending_expires_at INTEGER NOT NULL DEFAULT 0,
+    last_used_step INTEGER NOT NULL DEFAULT -1,
+    recovery_hashes TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp INTEGER NOT NULL,

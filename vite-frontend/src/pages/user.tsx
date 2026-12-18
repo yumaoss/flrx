@@ -11,6 +11,7 @@ import {
   getTunnelList,
   getUserList,
   resetUserFlow,
+  adminResetTotp,
   updateUser,
   type SubscriptionItem,
   type UserApiItem,
@@ -266,6 +267,22 @@ export default function UserPage() {
     }
   };
 
+  const handleResetTotp = async (u: UserApiItem) => {
+    try {
+      const res = await adminResetTotp(u.id);
+
+      if (res.code !== 0) {
+        toast.error(res.msg || t("重置两步验证失败"));
+
+        return;
+      }
+      toast.success(t("已重置该用户两步验证，其登录会话已失效"));
+      setSheetUser(null);
+    } catch {
+      toast.error(t("重置两步验证失败"));
+    }
+  };
+
   const handleToggleStatus = async (u: UserApiItem) => {
     const nextStatus = u.status === 1 ? 0 : 1;
 
@@ -426,6 +443,13 @@ export default function UserPage() {
                   label: t("重置流量"),
                   onPress: () => {
                     void handleResetFlow(sheetUser);
+                  },
+                },
+                {
+                  key: "reset-totp",
+                  label: t("重置两步验证"),
+                  onPress: () => {
+                    void handleResetTotp(sheetUser);
                   },
                 },
                 {

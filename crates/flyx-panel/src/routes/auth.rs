@@ -142,7 +142,7 @@ fn lockout_duration_secs(failures: u32) -> i64 {
 }
 
 /// Remaining lock time in seconds for this account+IP, if locked.
-fn login_locked_remaining_secs(
+pub(crate) fn login_locked_remaining_secs(
     conn: &rusqlite::Connection,
     username: &str,
     ip: &str,
@@ -162,7 +162,7 @@ fn login_locked_remaining_secs(
     }
 }
 
-fn record_login_failure(conn: &rusqlite::Connection, username: &str, ip: &str, now_ms: i64) {
+pub(crate) fn record_login_failure(conn: &rusqlite::Connection, username: &str, ip: &str, now_ms: i64) {
     // Bound the table: drop decayed, unlocked rows; if still full of
     // active rows, evict the stalest unlocked one.
     let count: i64 = conn
@@ -207,7 +207,7 @@ fn record_login_failure(conn: &rusqlite::Connection, username: &str, ip: &str, n
     );
 }
 
-fn clear_login_lockout(conn: &rusqlite::Connection, username: &str, ip: &str) {
+pub(crate) fn clear_login_lockout(conn: &rusqlite::Connection, username: &str, ip: &str) {
     let _ = conn.execute(
         "DELETE FROM login_lockout WHERE key_hash = ?1",
         params![lockout_key_hash(username, ip)],
@@ -393,6 +393,54 @@ pub async fn login(
         warn!(username = %username, ip = %client_ip, "login blocked: disabled account");
         audit_event(&state, 0, &username, "login.blocked", &client_ip, "disabled_account");
         return err_msg("账号已被禁用").into_response();
+    }
+
+    // TOTP 2FA gates password login only (Passkey/GitHub are strong
+    // auth and do not stack it). Same-request code: password correct
+    // but no code -> requires2fa, no token issued, no failure recorded.
+    // A wrong code counts toward the login lockout like a bad password.
+    {
+        let totp_code = str_field(&req, &["totpCode", "twoFactorCode", "recoveryCode"]);
+        let enabled = state
+            .db
+            .get()
+            .map(|conn| crate::totp::totp_enabled(&conn, user_id))
+            .unwrap_or(false);
+        if enabled {
+            if totp_code.trim().is_empty() {
+                state.release_login_attempt(&client_ip, &user_rl_key).await;
+                return ok(json!({ "requires2fa": true })).into_response();
+            }
+            let verified = state.db.get().map(|conn| {
+                crate::totp::verify_and_consume(
+                    &conn,
+                    &state.master_key,
+                    &state.jwt_secret,
+                    user_id,
+                    &totp_code,
+                    Utc::now().timestamp_millis(),
+                )
+            });
+            match verified {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    if let Ok(conn) = state.db.get() {
+                        record_login_failure(&conn, &username, &client_ip, Utc::now().timestamp_millis());
+                    }
+                    warn!(username = %username, ip = %client_ip, "login failed: invalid totp code");
+                    audit_event(&state, user_id, &username, "login.failed", &client_ip, "invalid_totp");
+                    return err_msg("两步验证码不正确").into_response();
+                }
+                Ok(Err(e)) => {
+                    state.release_login_attempt(&client_ip, &user_rl_key).await;
+                    return err_code(-2, e).into_response();
+                }
+                Err(_) => {
+                    state.release_login_attempt(&client_ip, &user_rl_key).await;
+                    return err_code(-2, "数据库错误").into_response();
+                }
+            }
+        }
     }
     if needs_upgrade {
         let pwd_for_hash = password.clone();
@@ -1152,6 +1200,9 @@ pub async fn user_delete(
         );
         let _ = tx.execute("DELETE FROM statistics_flow WHERE user_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM user_group_user WHERE user_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM user_totp WHERE user_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM user_passkey WHERE user_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM user_github WHERE user_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM forward WHERE user_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM user_tunnel WHERE user_id = ?1", params![id]);
         let _ = tx.execute("UPDATE subscription SET enabled = 0, user_id = 0, updated_time = ?2 WHERE user_id = ?1",

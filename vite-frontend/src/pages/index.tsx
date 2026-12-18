@@ -54,6 +54,8 @@ export default function IndexPage() {
   const [passwordAllowed, setPasswordAllowed] = useState<boolean | null>(null);
   const [userPasswordAllowed, setUserPasswordAllowed] = useState(false);
   const [showUserPasswordForm, setShowUserPasswordForm] = useState(false);
+  const [need2fa, setNeed2fa] = useState(false);
+  const [totpCode, setTotpCode] = useState("");
   const navigate = useNavigate();
   const isWebView = useWebViewMode();
 
@@ -190,9 +192,17 @@ export default function IndexPage() {
         username: form.username.trim(),
         password: form.password,
         captchaId: finalCaptchaId,
+        totpCode: totpCode.trim() || undefined,
       };
 
       const response = await login(loginData);
+
+      if (response.code === 0 && response.data?.requires2fa) {
+        setNeed2fa(true);
+        toast(t("请输入两步验证码"));
+
+        return;
+      }
 
       if (response.code !== 0) {
         toast.error(response.msg || t("登录失败"));
@@ -349,6 +359,25 @@ export default function IndexPage() {
                       }
                       onKeyDown={handleKeyPress}
                     />
+
+                    {need2fa && (
+                      <Input
+                        autoComplete="one-time-code"
+                        autoFocus
+                        classNames={{
+                          inputWrapper:
+                            "bg-background border border-input h-10 rounded-lg",
+                          input: "text-sm font-medium",
+                        }}
+                        isDisabled={loading}
+                        label={t("两步验证码")}
+                        placeholder={t("6 位验证码或恢复码")}
+                        value={totpCode}
+                        variant="bordered"
+                        onChange={(e) => setTotpCode(e.target.value)}
+                        onKeyDown={handleKeyPress}
+                      />
+                    )}
 
                     <Button
                       className="mt-1 h-10 rounded-lg bg-primary text-primary-foreground font-medium"

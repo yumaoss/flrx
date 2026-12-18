@@ -6,6 +6,7 @@ import {
   Fingerprint,
   Github,
   KeyRound,
+  ShieldCheck,
   Languages,
   LogOut,
   Settings,
@@ -31,6 +32,7 @@ import { VersionFooter } from "@/components/version-footer";
 import {
   getGithubInfo,
   getPasskeyStatus,
+  getTotpStatus,
   listPasskeys,
   updatePassword,
   type GithubInfo,
@@ -40,6 +42,7 @@ import { safeLogout } from "@/utils/logout";
 import { getSessionName } from "@/utils/session";
 import { PasskeyModal } from "@/components/passkey-manager";
 import { GithubBindingModal } from "@/components/github-binding";
+import { TotpModal } from "@/components/totp-manager";
 import { PageHeader } from "@/components/page-kit";
 import { useH5Mode } from "@/hooks/useH5Mode";
 
@@ -194,7 +197,11 @@ export default function ProfilePage() {
   const [passkeys, setPasskeys] = useState<PasskeyItem[] | null>(null);
   const passkeyCount = passkeys?.length ?? cached.passkeyCount;
   const [github, setGithub] = useState<GithubInfo | null>(cached.github);
-  const [openLogin, setOpenLogin] = useState<"passkey" | "github" | null>(null);
+  const [openLogin, setOpenLogin] = useState<"passkey" | "github" | "totp" | null>(null);
+  const [totp, setTotp] = useState<{ enabled: boolean; recoveryRemaining: number }>({
+    enabled: false,
+    recoveryRemaining: 0,
+  });
   // The app's WebView can't do passkeys or come back from GitHub.
   const webView = isWebViewFunc();
 
@@ -219,9 +226,17 @@ export default function ProfilePage() {
 
   const admin = isAdmin();
 
+  const loadTotp = () =>
+    getTotpStatus()
+      .then((res) => {
+        if (res.code === 0) setTotp(res.data);
+      })
+      .catch(() => undefined);
+
   useEffect(() => {
     // 获取用户信息
     setUsername(getSessionName() || (admin ? "Admin" : "User"));
+    void loadTotp();
     if (!admin) return;
     void loadGithub();
     if (
@@ -353,6 +368,15 @@ export default function ProfilePage() {
       icon: KeyRound,
       onPress: onOpen,
     },
+    {
+      key: "totp",
+      label: t("两步验证"),
+      description: t("密码登录时再输验证器验证码，扫码添加"),
+      status: totp.enabled ? t("已启用") : t("未启用"),
+      active: totp.enabled,
+      icon: ShieldCheck,
+      onPress: () => setOpenLogin("totp"),
+    },
     ...(passkeyEnabled && !webView
       ? [
           {
@@ -465,6 +489,13 @@ export default function ProfilePage() {
         isOpen={openLogin === "passkey"}
         items={passkeys ?? []}
         onChanged={() => void loadPasskeys()}
+        onClose={() => setOpenLogin(null)}
+      />
+      <TotpModal
+        enabled={totp.enabled}
+        isOpen={openLogin === "totp"}
+        recoveryRemaining={totp.recoveryRemaining}
+        onChanged={() => void loadTotp()}
         onClose={() => setOpenLogin(null)}
       />
       <GithubBindingModal

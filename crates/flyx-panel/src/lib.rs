@@ -16,6 +16,7 @@ pub mod notify;
 pub mod notify_events;
 pub mod routes;
 pub mod state;
+pub mod totp;
 pub mod ws_hub;
 
 use axum::Router;

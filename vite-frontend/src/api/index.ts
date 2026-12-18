@@ -58,11 +58,13 @@ export type ReleaseChannel = "stable" | "dev";
 // 登陆相关接口
 export interface LoginData {
   username: string;
+  totpCode?: string;
   password: string;
   captchaId: string;
 }
 
 export interface LoginResponse {
+  requires2fa?: boolean;
   token: string;
   role_id: number;
   name: string;
@@ -143,6 +145,33 @@ export const beginGithubBind = (redirectUri: string, password: string) =>
   });
 export const finishGithubBind = (code: string, state: string) =>
   Network.post<{ login: string }>("/user/github/bind/finish", { code, state });
+export interface TotpStatus {
+  enabled: boolean;
+  recoveryRemaining: number;
+}
+
+export const getTotpStatus = () =>
+  Network.post<TotpStatus>("/user/totp/status");
+export const beginTotpSetup = (password: string) =>
+  Network.post<{ secret: string; otpauthUrl: string; expiresAt: number }>(
+    "/user/totp/setup/begin",
+    { password },
+  );
+export const confirmTotpSetup = (code: string) =>
+  Network.post<{ enabled: boolean; recoveryCodes: string[] }>(
+    "/user/totp/setup/confirm",
+    { code },
+  );
+export const disableTotp = (password: string, code: string) =>
+  Network.post("/user/totp/disable", { password, code });
+export const regenerateTotpRecovery = (password: string, code: string) =>
+  Network.post<{ recoveryCodes: string[] }>("/user/totp/recovery/regenerate", {
+    password,
+    code,
+  });
+export const adminResetTotp = (userId: number) =>
+  Network.post("/user/totp/admin/reset", { userId });
+
 export const unbindGithub = (password: string) =>
   Network.post("/user/github/unbind", { password });
 
