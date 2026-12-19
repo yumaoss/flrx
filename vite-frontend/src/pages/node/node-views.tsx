@@ -8,7 +8,7 @@ import { formatSpeed, formatUptime } from "@/pages/node/format";
 import { getNodeExpiryMeta, SortableItem } from "@/pages/node/helpers";
 import { type NodeRowActions } from "@/pages/node/node-row";
 import { nodeRegionFlag } from "@/pages/node/region";
-import { type Node } from "@/pages/node/types";
+import { type Node, type NodeUpgradeProgress } from "@/pages/node/types";
 import { Checkbox } from "@/shadcn-bridge/heroui/checkbox";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 
@@ -169,7 +169,7 @@ function renderLatency(
 
 interface NodeCardProps {
   node: Node;
-  progress?: { stage: string; percent: number; message: string };
+  progress?: NodeUpgradeProgress;
   month?: [number, number];
   biz?: NodeBizCount;
   selected: boolean;
@@ -194,7 +194,9 @@ const NodeCardBody = memo(function NodeCardBody({
   const { t } = useI18n();
   const isRemote = node.isRemote === 1;
   const online = node.connectionStatus === "online";
-  const upgrading = Boolean(progress && progress.percent < 100);
+  const upgrading = Boolean(
+    progress && progress.stage !== "done" && progress.stage !== "failed",
+  );
   const expiryMeta = getNodeExpiryMeta(node.expiryTime, node.renewalCycle);
   const showExpiry = Boolean(
     node.expiryTime &&
@@ -312,7 +314,24 @@ const NodeCardBody = memo(function NodeCardBody({
         <div className="truncate font-mono text-xs text-default-400">
           {address}
           {!isRemote &&
-            ` · ${upgrading ? `${t("升级中")} ${progress?.percent}%` : node.version || t("未连接过")}`}
+            (upgrading ? (
+              <>
+                {` · ${t("升级中")} ${progress?.percent}% `}
+                <button
+                  className="text-primary hover:underline"
+                  title={t("刷新状态")}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    actions.refreshUpgradeStatus(node.id);
+                  }}
+                >
+                  {t("刷新状态")}
+                </button>
+              </>
+            ) : (
+              ` · ${node.version || t("未连接过")}`
+            ))}
           {!isRemote && online && info?.uptime
             ? ` · ${formatUptime(info.uptime)}`
             : ""}
@@ -468,10 +487,7 @@ export function NodeTable({
   nodes: Node[];
   monthTraffic: Record<string, [number, number]>;
   bizCounts: Map<number, NodeBizCount>;
-  upgradeProgress: Record<
-    number,
-    { stage: string; percent: number; message: string }
-  >;
+  upgradeProgress: Record<number, NodeUpgradeProgress>;
   probingIds: Set<number>;
   selectMode: boolean;
   selectedIds: Set<number>;
@@ -502,7 +518,9 @@ export function NodeTable({
             const online = node.connectionStatus === "online";
             const info = online ? (node.systemInfo ?? null) : null;
             const progress = upgradeProgress[node.id];
-            const upgrading = Boolean(progress && progress.percent < 100);
+            const upgrading = Boolean(
+    progress && progress.stage !== "done" && progress.stage !== "failed",
+  );
             const month = monthTraffic[String(node.id)];
             const quota = getNodeQuotaUsage(node, month);
             const biz = bizCounts.get(node.id);
@@ -574,7 +592,24 @@ export function NodeTable({
                   <div className="truncate pl-4 font-mono text-[11px] text-default-400">
                     {address}
                     {!isRemote &&
-                      ` · ${upgrading ? `${progress?.percent}%` : node.version || t("未连接过")}`}
+                      (upgrading ? (
+                        <>
+                          {` · ${progress?.percent}% `}
+                          <button
+                            className="text-primary hover:underline"
+                            title={t("刷新状态")}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              actions.refreshUpgradeStatus(node.id);
+                            }}
+                          >
+                            {t("刷新状态")}
+                          </button>
+                        </>
+                      ) : (
+                        ` · ${node.version || t("未连接过")}`
+                      ))}
                   </div>
                 </td>
                 <td className="whitespace-nowrap px-3 py-2.5 text-default-500">

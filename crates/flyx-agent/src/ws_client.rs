@@ -1015,7 +1015,7 @@ async fn dispatch_command(
             Ok(out) => ok_resp(
                 "AgentRollbackResponse",
                 out.message,
-                Some(json!({ "staged": out.staged })),
+                Some(json!({ "version": out.version, "staged": out.staged })),
                 cmd.request_id,
             ),
             Err(e) => err_resp("AgentRollbackResponse", e.to_string(), cmd.request_id),

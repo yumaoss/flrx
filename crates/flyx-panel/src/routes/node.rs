@@ -1917,6 +1917,7 @@ async fn broadcast_upgrade_progress(
     stage: &str,
     percent: i64,
     message: &str,
+    version: Option<&str>,
 ) {
     state
         .ws
@@ -1925,7 +1926,7 @@ async fn broadcast_upgrade_progress(
             r#type: "upgrade_progress".to_string(),
             data: json!({
                 "message": message,
-                "data": { "stage": stage, "percent": percent },
+                "data": { "stage": stage, "percent": percent, "version": version },
             }),
         })
         .await;
@@ -2081,7 +2082,7 @@ async fn upgrade_one_node(
     // package on the panel first, and only then dispatch, with a
     // short-lived download token and the expected package hash.
     let payload = if download_via_panel {
-        broadcast_upgrade_progress(state, id, "downloading", 5, "面板正在缓存并校验发布包").await;
+        broadcast_upgrade_progress(state, id, "downloading", 5, "面板正在缓存并校验发布包", Some(version)).await;
         match crate::agent_cache::ensure_cached(state, version).await {
             Ok(cached) => {
                 let token = crate::agent_cache::issue_download_token(
@@ -2099,7 +2100,7 @@ async fn upgrade_one_node(
             }
             Err(e) => {
                 let message = format!("面板缓存发布包失败，未下发升级指令: {e}");
-                broadcast_upgrade_progress(state, id, "failed", 0, &message).await;
+                broadcast_upgrade_progress(state, id, "failed", 0, &message, Some(version)).await;
                 audit_node_action(
                     state,
                     auth,
@@ -2112,14 +2113,27 @@ async fn upgrade_one_node(
     } else {
         json!({ "version": version, "allowDowngrade": allow_downgrade })
     };
-    broadcast_upgrade_progress(state, id, "downloading", 10, "正在下载并校验新版 agent").await;
+    broadcast_upgrade_progress(state, id, "downloading", 10, "正在下载并校验新版 agent", Some(version)).await;
     let res = state
         .ws
         .send_command(id, "AgentUpgrade", payload, Duration::from_secs(300))
         .await;
     match res {
         Ok(resp) if resp.success => {
-            broadcast_upgrade_progress(state, id, "restarting", 90, &resp.message).await;
+            // Register before broadcasting 90%: the agent restarts
+            // within a second, and the terminal 100%/failed verdict
+            // comes from its reconnect (or the confirmation timeout).
+            state
+                .ws
+                .clone()
+                .expect_agent_restart(
+                    id,
+                    Some(version.to_string()),
+                    current_version.clone(),
+                )
+                .await;
+            broadcast_upgrade_progress(state, id, "restarting", 90, &resp.message, Some(version))
+                .await;
             audit_node_action(
                 state,
                 auth,
@@ -2135,7 +2149,7 @@ async fn upgrade_one_node(
             })
         }
         Ok(resp) => {
-            broadcast_upgrade_progress(state, id, "failed", 0, &resp.message).await;
+            broadcast_upgrade_progress(state, id, "failed", 0, &resp.message, Some(version)).await;
             audit_node_action(
                 state,
                 auth,
@@ -2146,7 +2160,7 @@ async fn upgrade_one_node(
         }
         Err(e) => {
             let message = format!("升级命令发送失败: {e}");
-            broadcast_upgrade_progress(state, id, "failed", 0, &message).await;
+            broadcast_upgrade_progress(state, id, "failed", 0, &message, Some(version)).await;
             json!({ "id": id, "success": false, "version": version, "message": message })
         }
     }
@@ -2282,23 +2296,57 @@ pub async fn node_rollback(
     if !state.ws.is_node_online(id).await {
         return err_msg("服务器离线，无法回退");
     }
+    let previous_version: Option<String> = state.db.get().ok().and_then(|conn| {
+        conn.query_row("SELECT version FROM node WHERE id = ?1", params![id], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .ok()
+        .flatten()
+    });
     audit_node_action(&state, &auth, "node.rollback_requested", format!("node_id={id}"));
-    broadcast_upgrade_progress(&state, id, "rollback", 50, "正在回退 agent 版本").await;
+    broadcast_upgrade_progress(&state, id, "rollback", 50, "正在回退 agent 版本", None).await;
     match state
         .ws
         .send_command(id, "AgentRollback", json!({}), Duration::from_secs(120))
         .await
     {
         Ok(resp) if resp.success => {
-            broadcast_upgrade_progress(&state, id, "restarting", 90, &resp.message).await;
+            // Newer agents report the backup version they rolled
+            // back to; older ones leave it unknown and any version
+            // change after reconnect confirms the rollback.
+            let target_version = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("version"))
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty() && *v != "rollback")
+                .map(str::to_string);
+            state
+                .ws
+                .clone()
+                .expect_agent_restart(id, target_version.clone(), previous_version)
+                .await;
+            broadcast_upgrade_progress(
+                &state,
+                id,
+                "restarting",
+                90,
+                &resp.message,
+                target_version.as_deref(),
+            )
+            .await;
             audit_node_action(&state, &auth, "node.rollback_dispatched", format!("node_id={id}"));
             ok(json!({ "id": id, "success": true, "message": resp.message }))
         }
         Ok(resp) => {
-            broadcast_upgrade_progress(&state, id, "failed", 0, &resp.message).await;
+            broadcast_upgrade_progress(&state, id, "failed", 0, &resp.message, None).await;
             err_msg(resp.message)
         }
-        Err(e) => err_msg(format!("回退命令发送失败: {e}")),
+        Err(e) => {
+            let message = format!("回退命令发送失败: {e}");
+            broadcast_upgrade_progress(&state, id, "failed", 0, &message, None).await;
+            err_msg(message)
+        }
     }
 }
 

@@ -86,6 +86,82 @@ const METRIC_BUCKET_CAPACITY: f64 = 10.0;
 const METRIC_REFILL_PER_SEC: f64 = 2.0; // 4x legit rate
 const MAX_TELEMETRY_ARRAY: usize = 8192;
 const BROADCAST_MIN_INTERVAL_MS: i64 = 5_000;
+/// How long to wait for a restarted agent to reconnect and report
+/// its version before judging the upgrade by the last known state.
+/// The agent watchdog alone can take ~45s before rolling back.
+const AGENT_RESTART_CONFIRM_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// An agent upgrade/rollback whose binary is installed and whose
+/// restart was dispatched ("restarting", 90%). The progress only
+/// reaches a terminal state when the agent reconnects and reports
+/// its version, or when this confirmation window expires.
+struct PendingAgentRestart {
+    /// Version the agent should report after restarting; `None`
+    /// for a rollback from an old agent that does not report the
+    /// backup version (any version change then confirms).
+    target_version: Option<String>,
+    previous_version: Option<String>,
+    saw_disconnect: bool,
+    deadline: Instant,
+}
+
+fn normalize_agent_version(version: &str) -> String {
+    version.trim().trim_start_matches('v').to_string()
+}
+
+/// Terminal verdict for a pending restart, if one can be reached.
+/// Early confirmation requires an observed disconnect first, so
+/// telemetry from the still-running old process (e.g. a same-version
+/// reinstall) cannot confirm a restart that has not happened yet.
+/// On timeout the verdict falls back to the actual reported version
+/// and online state instead of leaving the progress at 90% forever.
+fn agent_restart_verdict(
+    pending: &PendingAgentRestart,
+    reported_version: Option<&str>,
+    online: bool,
+    timed_out: bool,
+) -> Option<(&'static str, i64, String)> {
+    let reported = reported_version
+        .map(normalize_agent_version)
+        .filter(|v| !v.is_empty());
+    let target = pending
+        .target_version
+        .as_deref()
+        .map(normalize_agent_version)
+        .filter(|v| !v.is_empty());
+    let previous = pending
+        .previous_version
+        .as_deref()
+        .map(normalize_agent_version)
+        .filter(|v| !v.is_empty());
+    let reached_target = match (&target, &reported) {
+        (Some(t), Some(r)) => t == r,
+        (None, Some(r)) => previous.as_deref() != Some(r.as_str()),
+        _ => false,
+    };
+    if reached_target && (pending.saw_disconnect || timed_out) {
+        let version = reported.unwrap_or_default();
+        let message = if target.is_some() {
+            format!("已升级到 v{version}，agent 已重连")
+        } else {
+            format!("已回退，agent 已重连，当前版本 v{version}")
+        };
+        return Some(("done", 100, message));
+    }
+    if !timed_out {
+        return None;
+    }
+    let message = if !online {
+        "agent 重启确认超时且未重连，请检查节点服务状态".to_string()
+    } else if let (Some(t), Some(r)) = (&target, &reported) {
+        format!("agent 重启确认超时，当前上报版本 v{r}，未达到目标版本 v{t}")
+    } else if let Some(r) = &reported {
+        format!("agent 重启确认超时，当前上报版本 v{r} 未发生变化")
+    } else {
+        "agent 重启确认超时，未能确认当前版本，请刷新节点状态".to_string()
+    };
+    Some(("failed", 0, message))
+}
 const REPLAY_CLEANUP_INTERVAL_MS: i64 = 60_000;
 
 pub struct WsHub {
@@ -110,6 +186,7 @@ pub struct WsHub {
     metric_buckets: Mutex<HashMap<i64, TokenBucket>>,
     telemetry_locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
     last_broadcast_ts: RwLock<HashMap<i64, i64>>,
+    pending_agent_restarts: Mutex<HashMap<i64, PendingAgentRestart>>,
     last_replay_cleanup_ms: std::sync::atomic::AtomicI64,
 }
 
@@ -135,6 +212,7 @@ impl WsHub {
             metric_buckets: Mutex::new(HashMap::new()),
             telemetry_locks: Mutex::new(HashMap::new()),
             last_broadcast_ts: RwLock::new(HashMap::new()),
+            pending_agent_restarts: Mutex::new(HashMap::new()),
             last_replay_cleanup_ms: std::sync::atomic::AtomicI64::new(0),
         }
     }
@@ -172,6 +250,7 @@ impl WsHub {
         self.metric_buckets.lock().await.remove(&node_id);
         self.telemetry_locks.lock().await.remove(&node_id);
         self.last_broadcast_ts.write().await.remove(&node_id);
+        self.pending_agent_restarts.lock().await.remove(&node_id);
         self.fail_pending_for_node(node_id).await;
     }
 
@@ -381,6 +460,111 @@ impl WsHub {
         };
         for tx in sessions {
             let _ = tx.try_send(Message::Text(json.clone().into()));
+        }
+    }
+
+    async fn broadcast_upgrade_progress(
+        &self,
+        node_id: i64,
+        stage: &str,
+        percent: i64,
+        message: &str,
+        version: Option<&str>,
+    ) {
+        self.broadcast_to_admins(&BroadcastMessage {
+            id: node_id,
+            r#type: "upgrade_progress".to_string(),
+            data: serde_json::json!({
+                "message": message,
+                "data": { "stage": stage, "percent": percent, "version": version },
+            }),
+        })
+        .await;
+    }
+
+    /// Register an installed upgrade/rollback awaiting the agent's
+    /// restart, and guarantee a terminal progress broadcast: either
+    /// the reconnected agent reports the target version, or the
+    /// confirmation timeout judges by the last known version/online
+    /// state. Without this the UI progress stayed at 90% forever.
+    pub async fn expect_agent_restart(
+        self: &Arc<Self>,
+        node_id: i64,
+        target_version: Option<String>,
+        previous_version: Option<String>,
+    ) {
+        let deadline = Instant::now() + AGENT_RESTART_CONFIRM_TIMEOUT;
+        self.pending_agent_restarts.lock().await.insert(
+            node_id,
+            PendingAgentRestart {
+                target_version,
+                previous_version,
+                saw_disconnect: false,
+                deadline,
+            },
+        );
+        let hub = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(AGENT_RESTART_CONFIRM_TIMEOUT).await;
+            let pending = {
+                let mut guard = hub.pending_agent_restarts.lock().await;
+                match guard.get(&node_id) {
+                    // A newer upgrade replaced this registration; its
+                    // own timer owns the verdict.
+                    Some(p) if p.deadline == deadline => guard.remove(&node_id),
+                    _ => None,
+                }
+            };
+            let Some(pending) = pending else { return };
+            let online = hub.is_node_online(node_id).await;
+            let reported: Option<String> = hub.db.get().ok().and_then(|conn| {
+                conn.query_row(
+                    "SELECT version FROM node WHERE id = ?1",
+                    params![node_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten()
+            });
+            if let Some((stage, percent, message)) =
+                agent_restart_verdict(&pending, reported.as_deref(), online, true)
+            {
+                hub.broadcast_upgrade_progress(
+                    node_id,
+                    stage,
+                    percent,
+                    &message,
+                    reported.as_deref(),
+                )
+                .await;
+            }
+        });
+    }
+
+    /// Feed a version report from the agent's telemetry into any
+    /// pending restart confirmation for the node.
+    async fn note_agent_version(&self, node_id: i64, version: &str) {
+        let verdict = {
+            let mut guard = self.pending_agent_restarts.lock().await;
+            let Some(pending) = guard.get(&node_id) else {
+                return;
+            };
+            match agent_restart_verdict(pending, Some(version), true, false) {
+                Some(verdict) => {
+                    guard.remove(&node_id);
+                    verdict
+                }
+                None => return,
+            }
+        };
+        let (stage, percent, message) = verdict;
+        self.broadcast_upgrade_progress(node_id, stage, percent, &message, Some(version))
+            .await;
+    }
+
+    async fn note_agent_disconnect(&self, node_id: i64) {
+        if let Some(pending) = self.pending_agent_restarts.lock().await.get_mut(&node_id) {
+            pending.saw_disconnect = true;
         }
     }
 }
@@ -717,6 +901,9 @@ async fn handle_node_ws(
             );
             let _ = previous.tx.try_send(Message::Close(None));
             state.ws.fail_pending_for_node(node_id).await;
+            // The restarted agent reconnected over the old session:
+            // that counts as the disconnect half of the confirmation.
+            state.ws.note_agent_disconnect(node_id).await;
         }
 
         // Mark node online in DB and notify admins
@@ -826,6 +1013,7 @@ async fn handle_node_ws(
     write_task.abort();
 
     if went_offline {
+        state.ws.note_agent_disconnect(node_id).await;
         state.ws.fail_pending_for_node(node_id).await;
         state
             .ws
@@ -1005,6 +1193,9 @@ async fn process_node_message(
 
 async fn process_system_info(state: &crate::state::AppState, node_id: i64, info: SystemInfo) {
         state.live_store.set(node_id, info.clone()).await;
+        if let Some(version) = info.agent_version.as_deref().filter(|v| !v.trim().is_empty()) {
+            state.ws.note_agent_version(node_id, version).await;
+        }
 
         let now = Utc::now().timestamp_millis();
         let cached_last_ts = state.ws.last_metric_db_ts.read().await.get(&node_id).copied();
@@ -1237,6 +1428,66 @@ mod tests {
         assert!(bucket.try_consume(TELEMETRY_BUCKET_CAPACITY, TELEMETRY_REFILL_PER_SEC));
         assert!(bucket.try_consume(TELEMETRY_BUCKET_CAPACITY, TELEMETRY_REFILL_PER_SEC));
         assert!(!bucket.try_consume(TELEMETRY_BUCKET_CAPACITY, TELEMETRY_REFILL_PER_SEC));
+    }
+
+    fn pending_restart(
+        target: Option<&str>,
+        previous: Option<&str>,
+        saw_disconnect: bool,
+    ) -> PendingAgentRestart {
+        PendingAgentRestart {
+            target_version: target.map(str::to_string),
+            previous_version: previous.map(str::to_string),
+            saw_disconnect,
+            deadline: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn agent_restart_confirms_only_after_disconnect_and_target_version() {
+        // Old process still reporting (same-version reinstall): no verdict.
+        let pending = pending_restart(Some("4.1.11"), Some("4.1.11"), false);
+        assert!(agent_restart_verdict(&pending, Some("4.1.11"), true, false).is_none());
+        // Reconnected reporting the target: done at 100%.
+        let pending = pending_restart(Some("4.1.11"), Some("4.1.10"), true);
+        let (stage, percent, _) =
+            agent_restart_verdict(&pending, Some("v4.1.11"), true, false).unwrap();
+        assert_eq!((stage, percent), ("done", 100));
+        // Reconnected but watchdog rolled it back: keep waiting, the
+        // timeout will judge instead of confirming the wrong version.
+        assert!(agent_restart_verdict(&pending, Some("4.1.10"), true, false).is_none());
+    }
+
+    #[test]
+    fn agent_restart_timeout_judges_by_actual_version_and_online_state() {
+        let pending = pending_restart(Some("4.1.11"), Some("4.1.10"), false);
+        // Never disconnected but reports the target: success.
+        let (stage, percent, _) =
+            agent_restart_verdict(&pending, Some("4.1.11"), true, true).unwrap();
+        assert_eq!((stage, percent), ("done", 100));
+        // Online on the old version: failed, not stuck at 90%.
+        let (stage, percent, message) =
+            agent_restart_verdict(&pending, Some("4.1.10"), true, true).unwrap();
+        assert_eq!((stage, percent), ("failed", 0));
+        assert!(message.contains("4.1.10") && message.contains("4.1.11"));
+        // Never came back: failed.
+        let (stage, _, message) =
+            agent_restart_verdict(&pending, Some("4.1.10"), false, true).unwrap();
+        assert_eq!(stage, "failed");
+        assert!(message.contains("未重连"));
+    }
+
+    #[test]
+    fn agent_rollback_confirms_on_version_change() {
+        // Old agent: no target known, any change after disconnect confirms.
+        let pending = pending_restart(None, Some("4.1.11"), true);
+        let (stage, percent, _) =
+            agent_restart_verdict(&pending, Some("4.1.10"), true, false).unwrap();
+        assert_eq!((stage, percent), ("done", 100));
+        assert!(agent_restart_verdict(&pending, Some("4.1.11"), true, false).is_none());
+        let (stage, _, _) =
+            agent_restart_verdict(&pending, Some("4.1.11"), true, true).unwrap();
+        assert_eq!(stage, "failed");
     }
 
     #[test]
