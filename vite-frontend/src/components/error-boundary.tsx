@@ -2,6 +2,7 @@ import type { ErrorInfo, ReactNode } from "react";
 
 import { Component } from "react";
 
+import { forceHardRefresh } from "@/utils/hard-refresh";
 import { getStoredValue, setStoredValue } from "@/utils/identity-storage";
 import { Button } from "@/shadcn-bridge/heroui/button";
 
@@ -29,7 +30,8 @@ export function reloadOnce(): boolean {
   } catch {
     return false;
   }
-  window.location.reload();
+  // Plain reload would be served the old build by the service worker.
+  void forceHardRefresh();
 
   return true;
 }
@@ -77,7 +79,7 @@ export class ErrorBoundary extends Component<
           color="primary"
           size="sm"
           variant="flat"
-          onPress={() => window.location.reload()}
+          onPress={() => void forceHardRefresh()}
         >
           重新加载
         </Button>
