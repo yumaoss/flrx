@@ -86,6 +86,7 @@ import { AuditLogCard } from "@/pages/config/audit-card";
 import { isAdmin } from "@/utils/auth";
 import { getCachedConfigs, configCache, updateSiteConfig } from "@/config/site";
 import { githubCallbackUrl } from "@/utils/github-login";
+import { forceHardRefresh } from "@/utils/hard-refresh";
 import {
   DEFAULT_TUNNEL_QUALITY_INTERVAL_SEC,
   MAX_TUNNEL_QUALITY_INTERVAL_SEC,
@@ -2373,7 +2374,11 @@ export default function ConfigPage() {
                             color="success"
                             size="sm"
                             variant="flat"
-                            onPress={() => window.location.reload()}
+                            onPress={() =>
+                              void forceHardRefresh(
+                                systemUpgradeStatus.version,
+                              )
+                            }
                           >
                             {tr("刷新页面")}
                           </Button>

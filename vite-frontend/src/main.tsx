@@ -11,6 +11,9 @@ import { Provider } from "./provider.tsx";
 
 import "@/styles/globals.css";
 import { loadFlagFont } from "@/utils/flags";
+import { stripHardRefreshParam } from "@/utils/hard-refresh";
+
+stripHardRefreshParam();
 
 // A page chunk from the previous build is gone after an upgrade: reload
 // to pick up the new build. When that already happened in the last

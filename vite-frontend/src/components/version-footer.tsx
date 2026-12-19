@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 
+import { getSystemUpgradeVersion } from "@/api";
 import { siteConfig } from "@/config/site";
+import { isLoggedIn } from "@/utils/auth";
 import { useI18n } from "@/i18n";
 import {
   UPDATE_CHANNEL_CHANGED_EVENT,
@@ -28,6 +30,12 @@ export function VersionFooter({
   updateBadgeClassName,
 }: VersionFooterProps) {
   const { t } = useI18n();
+  // The prop is the frontend build-time version, which a stale PWA cache
+  // can keep showing after an upgrade. The backend runtime version
+  // (same source as the settings page) wins once it answers; the build
+  // constant is only the pre-login / offline fallback.
+  const [runtimeVersion, setRuntimeVersion] = useState<string | null>(null);
+  const displayVersion = runtimeVersion || version;
   const [channel, setChannel] = useState<UpdateReleaseChannel>(
     getUpdateReleaseChannel(),
   );
@@ -54,6 +62,28 @@ export function VersionFooter({
   }, []);
 
   useEffect(() => {
+    if (!isLoggedIn()) return;
+    let active = true;
+
+    getSystemUpgradeVersion()
+      .then((response) => {
+        const current = response.data?.currentVersion?.trim();
+
+        if (!active || response.code !== 0 || !current) return;
+        setRuntimeVersion(current.replace(/^v/i, ""));
+        // Keep the shared config in sync for any other reader.
+        siteConfig.version = current.replace(/^v/i, "");
+      })
+      .catch(() => {
+        // Keep the build-time fallback.
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     let active = true;
 
     const checkUpdate = async () => {
@@ -73,7 +103,7 @@ export function VersionFooter({
         return;
       }
 
-      const hasUpdate = hasVersionUpdate(version, latestVersion);
+      const hasUpdate = hasVersionUpdate(displayVersion, latestVersion);
 
       setUpdateAvailable(hasUpdate);
       setLatestUpdateVersion(hasUpdate ? latestVersion : null);
@@ -84,12 +114,12 @@ export function VersionFooter({
     return () => {
       active = false;
     };
-  }, [channel, version]);
+  }, [channel, displayVersion]);
 
   return (
     <div className={containerClassName}>
       <p className={versionClassName}>
-        v{version}
+        v{displayVersion}
         {updateAvailable && latestUpdateVersion && (
           <span
             className={updateBadgeClassName}
