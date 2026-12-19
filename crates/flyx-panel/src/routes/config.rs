@@ -935,7 +935,10 @@ pub async fn audit_list(State(state): State<AppState>, Json(req): Json<Value>) -
 /// through the root systemd path-unit helper (see
 /// crate::self_upgrade). `capable`/`reasons` reflect the actual
 /// install layout; a missing path unit tells the admin to re-run
-/// install-panel.sh once.
+/// install-panel.sh once. Single source of truth is
+/// /system/upgrade/status (self_upgrade::status_json); the version
+/// and check-updates payloads carry the same value from this same
+/// function only for older frontends — current UI reads status only.
 fn system_upgrade_capability(cfg: &PanelConfig) -> Value {
     crate::self_upgrade::capability_json(cfg)
 }

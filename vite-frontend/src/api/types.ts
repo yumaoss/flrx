@@ -448,6 +448,8 @@ export interface SystemUpgradeCapabilityApiData {
   reasons: string[];
   deployDir: string;
   backendContainer: string;
+  mode?: string;
+  upgradeDir?: string;
 }
 
 export interface SystemUpgradeVersionApiData {
@@ -462,7 +464,13 @@ export interface SystemUpgradeVersionApiData {
   reason?: string;
   releaseUrl?: string;
   notes?: string;
-  capability: SystemUpgradeCapabilityApiData;
+  /**
+   * @deprecated Capability is owned by /system/upgrade/status only.
+   * The version/check payloads may still carry it for older frontends,
+   * but current UI must not read it (dual sources can disagree while
+   * requests race or a stale PWA bundle is running).
+   */
+  capability?: SystemUpgradeCapabilityApiData;
 }
 
 export interface SystemUpgradeCheckApiData extends SystemUpgradeVersionApiData {
@@ -486,6 +494,8 @@ export interface SystemUpgradeStatusApiData {
   message: string;
   /** Unix time (s or ms) or ISO string of the last state change. */
   updatedAt: number | string;
+  currentVersion?: string;
+  /** Single source of truth for upgrade capability in the UI. */
   capability: SystemUpgradeCapabilityApiData;
 }
 

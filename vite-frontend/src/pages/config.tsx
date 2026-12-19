@@ -1,4 +1,5 @@
 import type {
+  SystemUpgradeCapabilityApiData,
   SystemUpgradeCheckApiData,
   SystemUpgradeReleaseApiItem,
   SystemUpgradeState,
@@ -649,6 +650,20 @@ export default function ConfigPage() {
     useState<UpdateReleaseChannel | null>(null);
   const [systemUpgradeStatus, setSystemUpgradeStatus] =
     useState<SystemUpgradeStatusApiData | null>(null);
+  // Single source of truth for upgrade capability: only the
+  // /system/upgrade/status payload (and the start-upgrade response,
+  // which is the same status shape) may set this. The version and
+  // check-updates payloads also carry a capability field for older
+  // frontends, but reading it here let the left card, the banner and
+  // the release buttons disagree when requests raced or a stale PWA
+  // bundle talked to a newer backend. Null = not known yet, which
+  // must render as "checking", never as "manual upgrade".
+  const [systemUpgradeCapability, setSystemUpgradeCapability] =
+    useState<SystemUpgradeCapabilityApiData | null>(null);
+  // Status endpoint unreachable: capability stays unknown, but the UI
+  // must settle on one consistent verdict instead of spinning forever.
+  const [systemUpgradeCapabilityFailed, setSystemUpgradeCapabilityFailed] =
+    useState(false);
   // Target version of the upgrade request currently being sent, if any.
   const [systemUpgradeStartingVersion, setSystemUpgradeStartingVersion] =
     useState<string | null>(null);
@@ -676,8 +691,6 @@ export default function ConfigPage() {
   const [altLoginBound, setAltLoginBound] = useState<boolean | null>(null);
   const systemUpgradeReleasesMatchChannel =
     systemUpgradeCheckedChannel === updateChannel;
-  const systemUpgradeCapability =
-    systemUpgradeInfo?.capability ?? systemUpgradeStatus?.capability;
   const systemUpgradeCapable = systemUpgradeCapability?.capable === true;
   const systemUpgradeActive =
     systemUpgradeStatus !== null &&
@@ -796,9 +809,8 @@ export default function ConfigPage() {
     capability: SystemUpgradeStatusApiData["capability"] | undefined,
   ) => {
     if (!capability) return;
-    setSystemUpgradeInfo((prev) =>
-      prev ? { ...prev, capability } : prev,
-    );
+    setSystemUpgradeCapabilityFailed(false);
+    setSystemUpgradeCapability(capability);
   };
 
   const applySystemUpgradeStatus = (status: SystemUpgradeStatusApiData) => {
@@ -887,7 +899,11 @@ export default function ConfigPage() {
     try {
       const response = await getSystemUpgradeStatus();
 
-      if (response.code !== 0 || !response.data?.state) return;
+      if (response.code !== 0 || !response.data?.state) {
+        setSystemUpgradeCapabilityFailed(true);
+
+        return;
+      }
       const status = response.data;
 
       if (SYSTEM_UPGRADE_ACTIVE_STATES.includes(status.state)) {
@@ -908,7 +924,9 @@ export default function ConfigPage() {
         syncSystemUpgradeCapability(status.capability);
       }
     } catch {
-      // Version info still shows without the upgrade status.
+      // Version info still shows; capability verdict settles as
+      // unavailable (with the reason below) instead of spinning.
+      setSystemUpgradeCapabilityFailed(true);
     }
   };
 
@@ -957,8 +975,8 @@ export default function ConfigPage() {
             version: targetVersion,
             message: "",
             updatedAt: Date.now(),
-            capability: prev?.capability ??
-              systemUpgradeCapability ?? {
+            capability: systemUpgradeCapability ??
+              prev?.capability ?? {
                 capable: true,
                 reasons: [],
                 deployDir: "",
@@ -1011,6 +1029,9 @@ export default function ConfigPage() {
         const data = response.data as SystemUpgradeCheckApiData;
 
         setSystemUpgradeInfo(data);
+        // Capability comes from the status endpoint only; refresh it
+        // so the banner/buttons reflect the current install layout.
+        void loadSystemUpgradeStatus();
         setSystemUpgradeReleases(data.releases || []);
         setSystemUpgradeCheckedChannel(channel);
         if (data.latestVersion && !data.hasUpdate) {
@@ -2240,9 +2261,11 @@ export default function ConfigPage() {
                 </dd>
                 <dt className="text-default-500">{tr("升级能力")}</dt>
                 <dd>
-                  {systemUpgradeCapability?.capable
-                    ? tr("可升级")
-                    : tr("当前不可升级")}
+                  {!systemUpgradeCapability && !systemUpgradeCapabilityFailed
+                    ? tr("正在检测...")
+                    : systemUpgradeCapability?.capable
+                      ? tr("可升级")
+                      : tr("当前不可升级")}
                 </dd>
                 <dt className="text-default-500">{tr("部署目录")}</dt>
                 <dd className="break-all font-mono text-xs leading-5">
@@ -2264,7 +2287,13 @@ export default function ConfigPage() {
               </div>
             ) : (
               <>
-                {systemUpgradeCapable ? (
+                {!systemUpgradeCapability &&
+                !systemUpgradeCapabilityFailed ? (
+                  <div className="flex items-center gap-2 rounded-lg border border-divider px-3 py-2 text-xs text-default-500">
+                    <Spinner size="sm" />
+                    {tr("正在检测升级能力...")}
+                  </div>
+                ) : systemUpgradeCapable ? (
                   <div className="rounded-lg border border-primary/30 bg-primary/5 px-3 py-2">
                     <p className="text-xs font-medium">{tr("在线升级")}</p>
                     <ul className="mt-1 list-disc space-y-1 pl-4 text-xs text-default-600">
@@ -2291,11 +2320,17 @@ export default function ConfigPage() {
                     <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">
                       {(systemUpgradeCapability?.reasons?.length
                         ? systemUpgradeCapability.reasons
-                        : [
+                        : systemUpgradeCapabilityFailed
+                          ? [
+                              tr(
+                                "升级状态查询失败，无法确认在线升级能力，请刷新页面重试",
+                              ),
+                            ]
+                          : [
                             tr(
                               "不支持面板内在线自升级：请下载新版发布包，校验 checksums.txt 后手动替换二进制与前端文件并重启服务",
                             ),
-                          ]
+                            ]
                       ).map((reason) => (
                         <li key={reason}>{reason}</li>
                       ))}
