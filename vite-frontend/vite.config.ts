@@ -10,7 +10,11 @@ export default defineConfig({
     VitePWA({
       // No service worker for the online demo.
       disable: process.env.VITE_DEMO === "true",
-      registerType: "prompt",
+      // autoUpdate: a new SW skipWaiting+clientsClaim and the page reloads
+      // itself. With "prompt" the old SW kept serving the previous shell
+      // after a panel upgrade until the user accepted a toast, so the
+      // footer still showed the old version.
+      registerType: "autoUpdate",
       injectRegister: "auto",
       includeAssets: ["favicon.ico", "apple-touch-icon.png"],
       manifest: {

@@ -653,6 +653,10 @@ export interface AuditLogApiItem {
 export const getAuditLogs = (limit = 100) =>
   Network.post<AuditLogApiItem[]>("/system/audit", { limit });
 
+/** Unauthenticated backend runtime version (footer / stale-shell check). */
+export const getPublicVersion = () =>
+  Network.get<{ currentVersion: string }>("/public/version");
+
 export const getSystemUpgradeVersion = (channel: ReleaseChannel = "stable") =>
   Network.post<SystemUpgradeVersionApiData>("/system/version", { channel });
 

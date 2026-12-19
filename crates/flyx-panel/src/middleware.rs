@@ -343,6 +343,7 @@ fn should_skip(path: &str) -> bool {
         || path == "/api/v1/user/github/login/begin"
         || path == "/api/v1/user/github/login/finish"
         || path == "/api/v1/public/config/get"
+        || path == "/api/v1/public/version"
         || path == "/api/v1/public/status"
         || path == "/api/v1/public/status/history"
         || path == "/api/v1/public/status/ping-history"
