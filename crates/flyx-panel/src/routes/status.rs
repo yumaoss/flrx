@@ -2665,7 +2665,10 @@ pub fn asset_cache_control(base_dir: &std::path::Path, target: &std::path::Path)
     if matches!(fname, "index.html" | "sw.js" | "manifest.webmanifest")
         || (fname.starts_with("workbox-") && fname.ends_with(".js"))
     {
-        return Some("no-cache");
+        // no-store, not no-cache: the document and the SW script must
+        // never come from HTTP cache after an upgrade (a cached sw.js
+        // also delays the browser's SW update check).
+        return Some("no-store");
     }
     if target
         .strip_prefix(base_dir)

@@ -1085,6 +1085,22 @@ fn parse_panel_releases(body: &Value, channel_key: &str) -> Vec<Value> {
     out
 }
 
+/// Unauthenticated runtime version for the footer / stale-shell check.
+/// Only the version string: no capability, latest-release or config data.
+/// The login page footer and a stale PWA shell (whose session may be
+/// gone) must be able to learn the backend version to self-heal.
+pub async fn public_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> ApiResult {
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    if !state.check_rate_limit_ns("public_version_ip", &client_ip, 60, 60).await {
+        return err_code(429, "请求过于频繁，请稍后再试");
+    }
+    ok(json!({ "currentVersion": current_panel_version(&state.cfg.version) }))
+}
+
 pub async fn system_version(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let current = current_panel_version(&state.cfg.version);
     let Some((channel_key, channel_label)) =

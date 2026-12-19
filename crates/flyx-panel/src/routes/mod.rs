@@ -72,6 +72,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/system/storage", get(config::storage_summary))
         .route("/api/v1/system/audit", post(config::audit_list))
         .route("/api/v1/system/version", post(config::system_version))
+        .route("/api/v1/public/version", get(config::public_version))
         .route("/api/v1/system/check-updates", post(config::system_check_updates))
         .route("/api/v1/system/upgrade", post(config::system_upgrade))
         .route("/api/v1/system/upgrade/status", post(config::system_upgrade_status))
