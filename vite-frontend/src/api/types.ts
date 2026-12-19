@@ -462,7 +462,8 @@ export interface SystemUpgradeVersionApiData {
   reason?: string;
   releaseUrl?: string;
   notes?: string;
-  capability: SystemUpgradeCapabilityApiData;
+  /** @deprecated UI reads capability only from upgrade status. */
+  capability?: SystemUpgradeCapabilityApiData;
 }
 
 export interface SystemUpgradeCheckApiData extends SystemUpgradeVersionApiData {
@@ -486,6 +487,7 @@ export interface SystemUpgradeStatusApiData {
   message: string;
   /** Unix time (s or ms) or ISO string of the last state change. */
   updatedAt: number | string;
+  /** Single source of truth for upgrade capability in the UI. */
   capability: SystemUpgradeCapabilityApiData;
 }
 

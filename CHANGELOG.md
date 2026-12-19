@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.2.0-rc2 (2026-12-19)
+
+- 同步 main 设置页升级能力单一数据源修复；修复 ACME 证书未签发误报（检测三态、acme 目录 agent 可读、宽限期首次见到起算）
+
 ## v4.2.0-rc (2026-12-19)
 
 - rc 分支合并 main v4.1.7 + 安全修复（TOTP fail-closed、确认限流、日志脱敏、恢复码熵）并保留拓扑功能（linkscope 前端、拓扑采样、link_anomaly 通知、隧道分段质量）；慢接口聚合、probe null、自升级等 main 修复一并保留

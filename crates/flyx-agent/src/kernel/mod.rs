@@ -350,8 +350,11 @@ mod kernel_privs {
                 path.display()
             );
         }
-        // sing-box ACME data dir is owned/written by the kernel uid;
-        // resetting ownership/modes here would break cert renewal.
+        // sing-box ACME data dir is owned/written by the kernel uid
+        // (group = agent egid, 0750, set by ensure_kernel_writable_dir
+        // so the agent can inspect cert presence); resetting
+        // ownership/modes here would roll that back to the kernel
+        // gid / break cert renewal, so the subtree is left alone.
         if path.file_name().is_some_and(|n| n == "acme") && meta.is_dir() {
             return Ok(());
         }
@@ -851,6 +854,13 @@ struct SupervisedKernel {
     /// Metering degradation note (e.g. sing-box binary without
     /// with_v2ray_api), surfaced in KernelStatus.stats_error.
     stats_error: String,
+    /// ACME domain -> first time (ms) this agent saw it configured
+    /// without a cert. The issuance grace period runs from here,
+    /// not from kernel start, so adding an ACME inbound to a
+    /// long-running kernel does not false-alarm immediately.
+    acme_first_seen: HashMap<String, i64>,
+    /// ACME domain -> last "cert state unknown" warn (ms), throttled.
+    acme_unknown_warned: HashMap<String, i64>,
 }
 
 impl SupervisedKernel {
@@ -1262,6 +1272,8 @@ impl KernelManager {
                             stats_port: meta.stats_port,
                             stats_users: meta.stats_users.clone(),
                             stats_error: String::new(),
+                            acme_first_seen: HashMap::new(),
+                            acme_unknown_warned: HashMap::new(),
                         }))
                     })
                     .clone()
@@ -1734,6 +1746,8 @@ impl KernelManager {
                         stats_port: req.stats_port,
                         stats_users: req.stats_users.clone(),
                         stats_error: String::new(),
+                        acme_first_seen: HashMap::new(),
+                        acme_unknown_warned: HashMap::new(),
                     }))
                 })
                 .clone()
@@ -1977,25 +1991,64 @@ impl KernelManager {
             }
             // ACME issuance failure is otherwise silent: sing-box
             // stays up, TLS handshakes fail, error stays empty.
-            // After a grace period, report configured ACME domains
-            // with no cert on disk in the kernel error (panel
-            // surfaces it as last_error); clear it once issued.
-            if guard.kernel_type == "singbox" && guard.running && guard.started_at > 0 {
-                const ACME_ISSUE_GRACE_MS: i64 = 600_000;
-                if chrono_now_ms() - guard.started_at > ACME_ISSUE_GRACE_MS {
-                    let missing = acme_missing_cert_domains(&guard.dir);
-                    if missing.is_empty() {
-                        if guard.error.starts_with("ACME 证书尚未签发") {
-                            guard.error.clear();
+            // Report configured ACME domains with no cert on disk in
+            // the kernel error (panel surfaces it as last_error);
+            // clear it once issued. The grace period runs from when
+            // a domain is first seen configured (not kernel start),
+            // so adding an ACME inbound to a long-running kernel
+            // does not false-alarm while issuance is in flight.
+            // Cert state Unknown (acme store unreadable by the
+            // agent) never reports unissued — warn log only.
+            if guard.kernel_type == "singbox" && guard.running {
+                let now = chrono_now_ms();
+                let states = acme_cert_states(&guard.dir);
+                let configured: std::collections::HashSet<&str> =
+                    states.iter().map(|(d, _)| d.as_str()).collect();
+                guard
+                    .acme_first_seen
+                    .retain(|d, _| configured.contains(d.as_str()));
+                guard
+                    .acme_unknown_warned
+                    .retain(|d, _| configured.contains(d.as_str()));
+                let mut missing: Vec<String> = Vec::new();
+                for (domain, state) in &states {
+                    match state {
+                        AcmeCertState::Present => {
+                            guard.acme_first_seen.remove(domain);
+                            guard.acme_unknown_warned.remove(domain);
                         }
-                    } else if guard.error.is_empty()
-                        || guard.error.starts_with("ACME 证书尚未签发")
-                    {
-                        guard.error = format!(
-                            "ACME 证书尚未签发（{}）：请检查域名解析/80 端口或 DNS 凭据，详见内核日志",
-                            missing.join(", ")
-                        );
+                        AcmeCertState::Unknown => {
+                            // Keep first-seen so a later readable
+                            // Missing does not restart the grace.
+                            guard.acme_first_seen.entry(domain.clone()).or_insert(now);
+                            let last = guard.acme_unknown_warned.get(domain).copied().unwrap_or(0);
+                            if now - last > 3_600_000 {
+                                guard.acme_unknown_warned.insert(domain.clone(), now);
+                                warn!(
+                                    domain = %domain,
+                                    "ACME cert state unknown: acme store not readable by agent; not reporting unissued"
+                                );
+                            }
+                        }
+                        AcmeCertState::Missing => {
+                            let first = *guard.acme_first_seen.entry(domain.clone()).or_insert(now);
+                            if acme_should_report(*state, first, now) {
+                                missing.push(domain.clone());
+                            }
+                        }
                     }
+                }
+                if missing.is_empty() {
+                    if guard.error.starts_with("ACME 证书尚未签发") {
+                        guard.error.clear();
+                    }
+                } else if guard.error.is_empty()
+                    || guard.error.starts_with("ACME 证书尚未签发")
+                {
+                    guard.error = format!(
+                        "ACME 证书尚未签发（{}）：请检查域名解析/80 端口或 DNS 凭据，详见内核日志",
+                        missing.join(", ")
+                    );
                 }
             }
             if guard.running
@@ -2517,6 +2570,12 @@ struct KernelRepairPlan {
     group_gid: u32,
     kernel_uid: u32,
     kernel_gid: u32,
+    /// Agent egid: group of the sing-box acme store (0750) so the
+    /// agent can read cert presence. The kernel gid (numeric
+    /// per-kernel id, e.g. 61101) is NOT the flyx-kernel group the
+    /// agent unit carries as SupplementaryGroups, so grouping acme
+    /// by kernel gid would leave it unreadable.
+    agent_gid: u32,
     dir_mode: u32,
     file_mode: u32,
     exec_mode: u32,
@@ -2529,6 +2588,7 @@ fn kernel_repair_plan(ids: Option<(u32, u32)>, euid: u32, egid: u32) -> KernelRe
             group_gid: kernel_gid,
             kernel_uid,
             kernel_gid,
+            agent_gid: egid,
             dir_mode: 0o750,
             file_mode: 0o640,
             exec_mode: 0o750,
@@ -2538,6 +2598,7 @@ fn kernel_repair_plan(ids: Option<(u32, u32)>, euid: u32, egid: u32) -> KernelRe
             group_gid: egid,
             kernel_uid: euid,
             kernel_gid: egid,
+            agent_gid: egid,
             dir_mode: 0o700,
             file_mode: 0o600,
             exec_mode: 0o700,
@@ -2614,16 +2675,16 @@ fn validate_kernel_dir_for_repair(dir: &Path, kernel_type: &str) -> Result<()> {
 
 /// Root repair script for a kernel dir tree. Args (argv only):
 /// dir owner_uid group_gid kernel_uid kernel_gid dir_mode file_mode
-/// exec_mode (modes as octal text). Re-validates the fixed path and
-/// whitelist as root, refuses any symlink in the tree, skips the
-/// sing-box `acme` subtree contents (kernel-owned cert store; only
-/// its top dir is handed back to the kernel uid), normalizes
+/// exec_mode agent_gid (modes as octal text). Re-validates the path and
+/// whitelist as root, refuses any symlink in the tree, normalizes
+/// the sing-box `acme` store separately (kernel-owned; dirs/certs
+/// group=agent egid 0750/0640 for presence checks, keys 0600),
 /// ownership/modes, makes the two ancestors traverse-only (0711,
 /// same as prepare_permissions), then verifies the result.
 const KERNEL_REPAIR_SCRIPT: &str = r#"
 dir="$1"; owner="$2"; group="$3"; kuser="$4"; kgroup="$5"
-dmode="$6"; fmode="$7"; emode="$8"
-for n in "$owner" "$group" "$kuser" "$kgroup"; do
+dmode="$6"; fmode="$7"; emode="$8"; agroup="$9"
+for n in "$owner" "$group" "$kuser" "$kgroup" "$agroup"; do
   case "$n" in ''|*[!0-9]*) exit 20;; esac
 done
 case "$dmode" in 700|750) ;; *) exit 21;; esac
@@ -2647,10 +2708,15 @@ find "$dir" -path "$dir/acme" -prune -o -type f -perm /111 \
   -exec chown "$owner:$group" {} + -exec chmod "$emode" {} + || exit 27
 find "$dir" -path "$dir/acme" -prune -o -type f ! -perm /111 \
   -exec chown "$owner:$group" {} + -exec chmod "$fmode" {} + || exit 28
-# ACME store: contents stay kernel-owned, only the top dir is
-# normalized so ensure_kernel_writable_dir can accept it.
+# ACME store: contents stay kernel-owned; dirs and public certs
+# get group=$agroup (agent egid) 750/640 so the agent can inspect
+# cert presence (kernel gid is not a group the agent belongs to).
+# Private keys / account files stay 600. find does not follow
+# symlinks, and -type d/-type f never match a symlink itself.
 if [ -d "$dir/acme" ] && [ ! -L "$dir/acme" ]; then
-  chown "$kuser:$kgroup" "$dir/acme" && chmod 700 "$dir/acme" || exit 29
+  find "$dir/acme" -type d -exec chown "$kuser:$agroup" {} + -exec chmod "$dmode" {} + || exit 29
+  find "$dir/acme" -type f -name '*.crt' -exec chown "$kuser:$agroup" {} + -exec chmod "$fmode" {} + || exit 29
+  find "$dir/acme" -type f ! -name '*.crt' -exec chown "$kuser:$kgroup" {} + -exec chmod 600 {} + || exit 29
 fi
 # Ancestors traverse-only, mirroring prepare_permissions; never
 # touch shallow paths (depth guard keeps / and /var out).
@@ -2690,11 +2756,14 @@ fn kernel_root_fix_command(dir: &Path, plan: &KernelRepairPlan) -> String {
         "find {d} -path {d}/acme -prune -o -type d -exec chown {o}:{g} {{}} + -exec chmod {dm:o} {{}} +; \
          find {d} -path {d}/acme -prune -o -type f -perm /111 -exec chown {o}:{g} {{}} + -exec chmod {em:o} {{}} +; \
          find {d} -path {d}/acme -prune -o -type f ! -perm /111 -exec chown {o}:{g} {{}} + -exec chmod {fm:o} {{}} +; \
-         chown {ku}:{kg} {d}/acme 2>/dev/null; chmod 700 {d}/acme 2>/dev/null; true",
+         find {d}/acme -type d -exec chown {ku}:{ag} {{}} + -exec chmod {dm:o} {{}} + 2>/dev/null; \
+         find {d}/acme -type f -name '*.crt' -exec chown {ku}:{ag} {{}} + -exec chmod {fm:o} {{}} + 2>/dev/null; \
+         find {d}/acme -type f ! -name '*.crt' -exec chown {ku}:{kg} {{}} + -exec chmod 600 {{}} + 2>/dev/null; true",
         o = plan.owner_uid,
         g = plan.group_gid,
         ku = plan.kernel_uid,
         kg = plan.kernel_gid,
+        ag = plan.agent_gid,
         dm = plan.dir_mode,
         fm = plan.file_mode,
         em = plan.exec_mode,
@@ -2719,6 +2788,7 @@ fn repair_kernel_dir_permissions(
         format!("{:o}", plan.dir_mode),
         format!("{:o}", plan.file_mode),
         format!("{:o}", plan.exec_mode),
+        plan.agent_gid.to_string(),
     ];
     crate::root_helper::run_root_script_wait(
         &format!("flyx-kernel-perm-{kernel_type}"),
@@ -2783,10 +2853,16 @@ where
 /// `/etc/flyx-agent` and have the agent's chown/chmod — and the
 /// kernel's own cert writes — land outside the kernel dir.
 /// Fail closed: a symlinked/non-directory path refuses the start.
+///
+/// `ids` is (owner, group). `exact_mode` requires the mode to match
+/// exactly (acme: agent group-read must actually be present, a
+/// legacy 0700 must be migrated); otherwise a kernel-owned mode no
+/// broader than desired is accepted as-is (mita run dir).
 fn ensure_kernel_writable_dir(
     dir: &Path,
     ids: Option<(u32, u32)>,
     mode: u32,
+    exact_mode: bool,
 ) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -2811,31 +2887,67 @@ fn ensure_kernel_writable_dir(
             return Err(e).with_context(|| format!("检查目录失败: {}", dir.display()));
         }
     }
-    // The agent itself is unprivileged: once a previous start handed
-    // the directory to the kernel uid it can neither chown nor chmod
-    // it again. That state is already exactly what we want, so only
-    // adjust ownership/mode when they do not already match.
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
     let meta = std::fs::symlink_metadata(dir)?;
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
     if let Some((uid, gid)) = ids {
         if meta.uid() != uid || meta.gid() != gid {
-            use std::os::unix::fs::chown;
             chown(dir, Some(uid), Some(gid))
                 .with_context(|| format!("chown {} 失败", dir.display()))?;
         }
     }
-    use std::os::unix::fs::PermissionsExt;
     let current_mode = meta.permissions().mode() & 0o7777;
     if current_mode != mode {
         // Kernel-owned with a mode no broader than desired: the
-        // agent cannot chmod it and does not need to.
+        // agent cannot chmod it and does not need to (non-exact).
         let kernel_owned = ids.is_some_and(|(uid, gid)| meta.uid() == uid && meta.gid() == gid);
-        if !(kernel_owned && kernel_privs::mode_within(current_mode, mode)) {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
-                .with_context(|| format!("设置 {} 权限失败", dir.display()))?;
+        if !exact_mode && kernel_owned && kernel_privs::mode_within(current_mode, mode) {
+            return Ok(());
+        }
+        match std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Not the owner (kernel uid owns it) and no
+                // CAP_FOWNER: with CAP_CHOWN the agent can take
+                // ownership, chmod, and hand it back. Without
+                // CAP_CHOWN this fails and the caller root-repairs.
+                let Some((uid, gid)) = ids.filter(|(uid, _)| *uid != euid) else {
+                    return Err(e).with_context(|| format!("设置 {} 权限失败", dir.display()));
+                };
+                chown(dir, Some(euid), Some(egid))
+                    .with_context(|| format!("chown {} 失败", dir.display()))?;
+                let chmod = std::fs::set_permissions(
+                    dir,
+                    std::fs::Permissions::from_mode(mode),
+                );
+                // Always hand ownership back, even if chmod failed.
+                chown(dir, Some(uid), Some(gid))
+                    .with_context(|| format!("chown {} 失败", dir.display()))?;
+                chmod.with_context(|| format!("设置 {} 权限失败", dir.display()))?;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("设置 {} 权限失败", dir.display()));
+            }
         }
     }
     Ok(())
+}
+
+/// sing-box ACME store: kernel uid owns it (writes certs), group is
+/// the agent egid with 0750 so the agent can inspect cert presence.
+/// Grouping by the kernel gid would not help: that is a numeric
+/// per-kernel id (e.g. 61101), not the flyx-kernel supplementary
+/// group in the agent unit, and the agent has no CAP_DAC_OVERRIDE.
+/// Private keys inside stay 0600 (kernel-created / repair script).
+/// AsAgent (no drop) the agent itself is the kernel: plain 0700.
+fn ensure_acme_writable_dir(dir: &Path, kernel_ids: Option<(u32, u32)>) -> Result<()> {
+    match kernel_ids {
+        Some((kernel_uid, _kernel_gid)) => {
+            let egid = unsafe { libc::getegid() };
+            ensure_kernel_writable_dir(dir, Some((kernel_uid, egid)), 0o750, true)
+        }
+        None => ensure_kernel_writable_dir(dir, None, 0o700, false),
+    }
 }
 
 async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
@@ -2883,7 +2995,7 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
             // sing-box ACME stores account/certs in ./acme under the
             // kernel dir; the kernel uid needs write access there
             // (the rest of the dir stays read-only for it).
-            ensure_kernel_writable_dir(&k.dir.join("acme"), kernel_ids, 0o700)?;
+            ensure_acme_writable_dir(&k.dir.join("acme"), kernel_ids)?;
         }
         Ok(())
     })?;
@@ -2891,7 +3003,7 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
         // mita binds its RPC socket at /var/run/mita/mita.sock and
         // fails to start when the directory does not exist (/run is
         // tmpfs, so recreate it on every start).
-        ensure_kernel_writable_dir(Path::new("/run/mita"), kernel_ids, 0o755)?;
+        ensure_kernel_writable_dir(Path::new("/run/mita"), kernel_ids, 0o755, false)?;
     }
     let specs = if k.processes.is_empty() {
         vec![ProcessSpec {
@@ -3408,6 +3520,10 @@ async fn rename_and_sync_dir(tmp: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Grace period after an ACME domain is first seen configured
+/// before a missing cert is reported as an issuance failure.
+const ACME_ISSUE_GRACE_MS: i64 = 600_000;
+
 /// ACME domains configured in a rendered sing-box config
 /// (`inbounds[].tls.acme.domain`, string or array).
 fn acme_domains_from_config(cfg: &serde_json::Value) -> Vec<String> {
@@ -3445,42 +3561,79 @@ fn acme_domains_from_config(cfg: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Tri-state ACME cert presence. `Unknown` means the agent could
+/// not inspect the store (e.g. kernel-uid-owned 0700 dirs and the
+/// agent has neither group read nor CAP_DAC_OVERRIDE): that must
+/// never be reported as "not issued".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcmeCertState {
+    Present,
+    Missing,
+    Unknown,
+}
+
 /// Whether a non-empty `{domain}.crt` exists under the sing-box
 /// ACME data dir (certmagic layout
 /// `certificates/<issuer>/<domain>/<domain>.crt`, searched to a
 /// bounded depth so layout tweaks do not false-alarm).
-fn acme_cert_present(acme_dir: &Path, domain: &str) -> bool {
-    fn search(dir: &Path, wanted: &str, depth: usize) -> bool {
+fn acme_cert_state(acme_dir: &Path, domain: &str) -> AcmeCertState {
+    fn search(dir: &Path, wanted: &str, depth: usize) -> AcmeCertState {
         if depth > 4 {
-            return false;
+            // Unexplored subtree: cannot claim missing.
+            return AcmeCertState::Unknown;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return false;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return AcmeCertState::Missing;
+            }
+            Err(_) => return AcmeCertState::Unknown,
         };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() && !ft.is_symlink() {
-                if search(&entry.path(), wanted, depth + 1) {
-                    return true;
+        let mut unknown = false;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    unknown = true;
+                    continue;
                 }
-            } else if ft.is_file()
-                && entry.file_name().to_str() == Some(wanted)
-                && entry.metadata().is_ok_and(|m| m.len() > 0)
-            {
-                return true;
+            };
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => {
+                    unknown = true;
+                    continue;
+                }
+            };
+            if ft.is_dir() && !ft.is_symlink() {
+                match search(&entry.path(), wanted, depth + 1) {
+                    AcmeCertState::Present => return AcmeCertState::Present,
+                    AcmeCertState::Unknown => unknown = true,
+                    AcmeCertState::Missing => {}
+                }
+            } else if ft.is_file() && entry.file_name().to_str() == Some(wanted) {
+                match entry.metadata() {
+                    Ok(m) if m.len() > 0 => return AcmeCertState::Present,
+                    Ok(_) => {}
+                    Err(_) => unknown = true,
+                }
             }
         }
-        false
+        if unknown {
+            AcmeCertState::Unknown
+        } else {
+            AcmeCertState::Missing
+        }
     }
     search(acme_dir, &format!("{domain}.crt"), 0)
 }
 
-/// Configured ACME domains with no issued cert on disk yet.
-/// ACME issuance happens inside sing-box after start; without
-/// this check a failed issuance (DNS/HTTP-01 unreachable, rate
-/// limit) leaves the process "running" with every TLS handshake
-/// failing and nothing in the reported kernel error.
-fn acme_missing_cert_domains(kernel_dir: &Path) -> Vec<String> {
+/// Configured ACME domains and their cert states. ACME issuance
+/// happens inside sing-box after start; without this check a
+/// failed issuance (DNS/HTTP-01 unreachable, rate limit) leaves
+/// the process "running" with every TLS handshake failing and
+/// nothing in the reported kernel error.
+fn acme_cert_states(kernel_dir: &Path) -> Vec<(String, AcmeCertState)> {
     let config_path = kernel_dir.join("config.json");
     let Ok(raw) = std::fs::read(&config_path) else {
         return Vec::new();
@@ -3494,8 +3647,17 @@ fn acme_missing_cert_domains(kernel_dir: &Path) -> Vec<String> {
     let acme_dir = kernel_dir.join("acme");
     acme_domains_from_config(&cfg)
         .into_iter()
-        .filter(|d| !acme_cert_present(&acme_dir, d))
+        .map(|d| {
+            let state = acme_cert_state(&acme_dir, &d);
+            (d, state)
+        })
         .collect()
+}
+
+/// Pure grace/report decision for one domain, extracted for tests:
+/// only a readable Missing past the grace period reports.
+fn acme_should_report(state: AcmeCertState, first_seen_ms: i64, now_ms: i64) -> bool {
+    state == AcmeCertState::Missing && now_ms - first_seen_ms > ACME_ISSUE_GRACE_MS
 }
 
 
@@ -4205,18 +4367,48 @@ mod tests {
         std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
         // Fresh create works and is a real 0700 dir.
         let acme = dir.join("acme");
-        ensure_kernel_writable_dir(&acme, None, 0o700).unwrap();
+        ensure_kernel_writable_dir(&acme, None, 0o700, false).unwrap();
         assert!(acme.is_dir() && !acme.is_symlink());
         // Existing real dir is fine.
-        ensure_kernel_writable_dir(&acme, None, 0o700).unwrap();
+        ensure_kernel_writable_dir(&acme, None, 0o700, false).unwrap();
         // Symlink redirect is refused.
         std::fs::remove_dir(&acme).unwrap();
         std::os::unix::fs::symlink(dir.join("elsewhere"), &acme).unwrap();
-        assert!(ensure_kernel_writable_dir(&acme, None, 0o700).is_err());
+        assert!(ensure_kernel_writable_dir(&acme, None, 0o700, false).is_err());
         // Regular file in the way is refused.
         std::fs::remove_file(&acme).unwrap();
         std::fs::write(&acme, b"x").unwrap();
-        assert!(ensure_kernel_writable_dir(&acme, None, 0o700).is_err());
+        assert!(ensure_kernel_writable_dir(&acme, None, 0o700, false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acme_writable_dir_agent_group_0750() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-acme-mode-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let acme = dir.join("acme");
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // Kernel uid = self here (chown to self always allowed);
+        // group must become agent egid, mode exactly 0750, even
+        // starting from a legacy 0700.
+        ensure_acme_writable_dir(&acme, Some((euid, 61101))).unwrap();
+        let meta = std::fs::symlink_metadata(&acme).unwrap();
+        assert_eq!(meta.uid(), euid);
+        assert_eq!(meta.gid(), egid);
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o750);
+        std::fs::set_permissions(&acme, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_acme_writable_dir(&acme, Some((euid, 61101))).unwrap();
+        let meta = std::fs::symlink_metadata(&acme).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o750);
+        // AsAgent: plain 0700.
+        ensure_acme_writable_dir(&acme, None).unwrap();
+        let meta = std::fs::symlink_metadata(&acme).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4226,6 +4418,8 @@ mod tests {
         let p = kernel_repair_plan(Some((61101, 61101)), 1000, 1000);
         assert_eq!((p.owner_uid, p.group_gid), (1000, 61101));
         assert_eq!((p.kernel_uid, p.kernel_gid), (61101, 61101));
+        // acme group is the agent egid, not the kernel gid.
+        assert_eq!(p.agent_gid, 1000);
         assert_eq!((p.dir_mode, p.file_mode, p.exec_mode), (0o750, 0o640, 0o750));
         let p = kernel_repair_plan(None, 1000, 1001);
         assert_eq!((p.owner_uid, p.group_gid), (1000, 1001));
@@ -4284,6 +4478,15 @@ mod tests {
         assert!(KERNEL_REPAIR_SCRIPT.contains("[ \"$(basename \"$parent\")\" = \"kernels\" ]"));
         assert!(KERNEL_REPAIR_SCRIPT.contains("-type l"));
         assert!(KERNEL_REPAIR_SCRIPT.contains("-path \"$dir/acme\" -prune"));
+        // acme store: dirs/certs agent-group readable, keys 600,
+        // never rolled back to kernel-group 700.
+        assert!(KERNEL_REPAIR_SCRIPT.contains("agroup=\"$9\""));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chown \"$kuser:$agroup\""));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("-name '*.crt'"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$dmode\" {} + || exit 29"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$fmode\" {} + || exit 29"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chmod 600"));
+        assert!(!KERNEL_REPAIR_SCRIPT.contains("chmod 700 \"$dir/acme\""));
         assert!(KERNEL_REPAIR_SCRIPT.contains("chown \"$owner:$group\""));
         assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$dmode\""));
         assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$fmode\""));
@@ -4305,6 +4508,9 @@ mod tests {
         assert!(cmd.contains("chmod 640"));
         assert!(cmd.contains("-prune"));
         assert!(cmd.contains("chown 61101:61101"));
+        // acme dirs/certs grouped by agent egid (1000 here).
+        assert!(cmd.contains("chown 61101:1000"));
+        assert!(cmd.contains("*.crt"));
     }
 
     #[test]
@@ -4924,16 +5130,92 @@ mod tests {
             .join("acme/certificates/acme-v02.api.letsencrypt.org-directory/node.example.com");
         std::fs::create_dir_all(&cert_dir).unwrap();
         std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
-        // No cert yet: both domains missing.
-        assert_eq!(acme_missing_cert_domains(&dir).len(), 2);
+        // No cert yet: both domains missing (readable store).
+        assert_eq!(
+            acme_cert_states(&dir),
+            vec![
+                ("node.example.com".to_string(), AcmeCertState::Missing),
+                ("b.example.com".to_string(), AcmeCertState::Missing),
+            ]
+        );
         std::fs::write(cert_dir.join("node.example.com.crt"), b"cert").unwrap();
         assert_eq!(
-            acme_missing_cert_domains(&dir),
-            vec!["b.example.com".to_string()]
+            acme_cert_states(&dir),
+            vec![
+                ("node.example.com".to_string(), AcmeCertState::Present),
+                ("b.example.com".to_string(), AcmeCertState::Missing),
+            ]
         );
         // Empty cert file does not count as issued.
         std::fs::write(cert_dir.join("node.example.com.crt"), b"").unwrap();
-        assert_eq!(acme_missing_cert_domains(&dir).len(), 2);
+        assert!(acme_cert_states(&dir)
+            .iter()
+            .all(|(_, st)| *st == AcmeCertState::Missing));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acme_cert_state_unknown_when_store_unreadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-acme-unknown-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // acme path is a regular file: read_dir fails with a
+        // non-NotFound error -> Unknown, never Missing.
+        std::fs::write(dir.join("acme"), b"x").unwrap();
+        assert_eq!(
+            acme_cert_state(&dir.join("acme"), "node.example.com"),
+            AcmeCertState::Unknown
+        );
+        // Absent store is genuinely Missing.
+        assert_eq!(
+            acme_cert_state(&dir.join("nope"), "node.example.com"),
+            AcmeCertState::Missing
+        );
+        // PermissionDenied on a subdir -> Unknown (root bypasses
+        // DAC, so only assert for non-root test runs).
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let store = dir.join("store");
+            let sub = store.join("certificates");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                acme_cert_state(&store, "node.example.com"),
+                AcmeCertState::Unknown
+            );
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acme_report_grace_from_first_seen() {
+        let t0 = 1_000_000_000i64;
+        // Within grace: never report, even readable Missing.
+        assert!(!acme_should_report(AcmeCertState::Missing, t0, t0));
+        assert!(!acme_should_report(
+            AcmeCertState::Missing,
+            t0,
+            t0 + ACME_ISSUE_GRACE_MS
+        ));
+        // Past grace: only Missing reports.
+        assert!(acme_should_report(
+            AcmeCertState::Missing,
+            t0,
+            t0 + ACME_ISSUE_GRACE_MS + 1
+        ));
+        assert!(!acme_should_report(
+            AcmeCertState::Unknown,
+            t0,
+            t0 + ACME_ISSUE_GRACE_MS + 1
+        ));
+        assert!(!acme_should_report(
+            AcmeCertState::Present,
+            t0,
+            t0 + ACME_ISSUE_GRACE_MS + 1
+        ));
     }
 }
