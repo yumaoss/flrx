@@ -6,7 +6,7 @@ import { LatencyCell, probePoints } from "@/components/latency-cell";
 import { ListRow } from "@/components/page-kit";
 import { useI18n } from "@/i18n";
 import { getConnectionStatusMeta } from "@/pages/node/display";
-import { Node } from "@/pages/node/types";
+import { Node, type NodeUpgradeProgress } from "@/pages/node/types";
 import { getNodeExpiryMeta, SortableItem } from "@/pages/node/helpers";
 import { NodeLiveStats } from "@/pages/node/node-live-stats";
 import { formatUptime } from "@/pages/node/format";
@@ -19,10 +19,11 @@ export interface NodeRowActions {
   setSheetNodeId: (id: number) => void;
   setRouteNode: (node: Node) => void;
   setTrendNode: (node: Node) => void;
+  refreshUpgradeStatus: (id: number) => void;
 }
 interface NodeRowProps {
   node: Node;
-  progress?: { stage: string; percent: number; message: string };
+  progress?: NodeUpgradeProgress;
   month?: [number, number];
   selected: boolean;
   probing: boolean;
@@ -59,6 +60,7 @@ const NodeRowContent = memo(function NodeRowContent({
     setSheetNodeId,
     setRouteNode,
     setTrendNode,
+    refreshUpgradeStatus,
   } = actions;
   const renderLatency = (node: Node) =>
     node.isRemote !== 1 && node.connectionStatus === "online" ? (
@@ -99,7 +101,9 @@ const NodeRowContent = memo(function NodeRowContent({
       expiryMeta.isHighlighted,
   );
 
-  const upgrading = progress && progress.percent < 100;
+  const upgrading = Boolean(
+    progress && progress.stage !== "done" && progress.stage !== "failed",
+  );
   const quota = quotaUsage(node, month);
   const address =
     node.serverIpV4?.trim() || node.serverIpV6?.trim() || node.serverIp.trim();
@@ -107,9 +111,24 @@ const NodeRowContent = memo(function NodeRowContent({
     ? [address, node.syncError ? t("同步失败") : ""]
     : [
         address,
-        upgrading
-          ? t("升级中 {pct}%", { pct: progress.percent })
-          : node.version || t("未连接过"),
+        upgrading ? (
+          <span key="upgrading">
+            {t("升级中 {pct}%", { pct: progress?.percent ?? 0 })}{" "}
+            <button
+              className="text-primary hover:underline"
+              title={t("刷新状态")}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                refreshUpgradeStatus(node.id);
+              }}
+            >
+              {t("刷新状态")}
+            </button>
+          </span>
+        ) : (
+          node.version || t("未连接过")
+        ),
         online && node.systemInfo
           ? `${t("已运行")} ${formatUptime(node.systemInfo.uptime)}`
           : "",

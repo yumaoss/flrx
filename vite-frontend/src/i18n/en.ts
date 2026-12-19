@@ -16,6 +16,7 @@ export const EN_DICT: Record<string, string> = {
   最近检查: "Last checked",
   最近切换: "Last switched",
   刷新状态: "Refresh status",
+  继续查询: "Keep checking",
   可达: "Reachable",
   不可达: "Unreachable",
   // ─── Common & Shared UI ─────────────────────────────────────────────

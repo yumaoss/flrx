@@ -76,6 +76,17 @@ export interface Node {
   rollbackLoading?: boolean;
 }
 
+/** Agent upgrade/rollback progress pushed over the admin WebSocket. */
+export interface NodeUpgradeProgress {
+  stage: string;
+  percent: number;
+  message: string;
+  /** Version the agent should report after restarting, when known. */
+  targetVersion?: string;
+  /** When this update arrived (ms); drives stale-progress expiry. */
+  updatedAt: number;
+}
+
 /** How traffic counts against the quota: up + down, the larger, one side. */
 export type TrafficCalc = "" | "max" | "up" | "down";
 

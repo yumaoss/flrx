@@ -2396,7 +2396,14 @@ export default function ConfigPage() {
                       )}
                       {systemUpgradePollTimedOut && systemUpgradeActive && (
                         <p className="mt-1 text-xs text-default-600">
-                          {tr("升级状态查询超时，请稍后刷新页面查看结果")}
+                          {tr("升级状态查询超时，请稍后刷新页面查看结果")}{" "}
+                          <button
+                            className="text-primary hover:underline"
+                            type="button"
+                            onClick={() => startSystemUpgradePolling()}
+                          >
+                            {tr("继续查询")}
+                          </button>
                         </p>
                       )}
                     </div>

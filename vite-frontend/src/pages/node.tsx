@@ -94,6 +94,7 @@ import {
   NodeForm,
   NodeTab,
   NodeFilterMode,
+  type NodeUpgradeProgress,
 } from "@/pages/node/types";
 import {
   getNodeReminderEnabled,
@@ -148,6 +149,17 @@ const hostnameRegex =
 const NO_GROUP = "\u0000";
 
 const PAGE = "node";
+
+// Agent upgrade progress: the backend broadcasts a terminal
+// done/failed once the restarted agent reports its version (or the
+// confirmation window expires). The limits below are only a
+// frontend safety net for a missed broadcast (admin WS dropped):
+// restarting gets the backend window plus margin, downloading the
+// full command budget.
+const UPGRADE_RESTART_STALE_MS = 210_000;
+const UPGRADE_DOWNLOAD_STALE_MS = 360_000;
+const stripVersionPrefix = (version?: string) =>
+  (version ?? "").trim().replace(/^v/i, "");
 const MOUSE_SENSOR_OPTIONS = { activationConstraint: { distance: 8 } };
 const TOUCH_SENSOR_OPTIONS = {
   activationConstraint: { delay: 250, tolerance: 8 },
@@ -174,6 +186,11 @@ export default function NodePage({
   // A revisit shows the last data at once and reloads in the background;
   // live metrics then arrive over the WebSocket as usual.
   const [nodeList, setNodeList] = useCachedState<Node[]>(PAGE, "nodes", []);
+  const nodeListRef = useRef(nodeList);
+
+  useEffect(() => {
+    nodeListRef.current = nodeList;
+  }, [nodeList]);
   const [nodeOrder, setNodeOrder] = useCachedState<number[]>(PAGE, "order", []);
   const [loading, setLoading] = useState(() => !pageCached(PAGE));
   const [localSearchKeyword, setLocalSearchKeyword] = useLocalStorageState(
@@ -418,7 +435,7 @@ export default function NodePage({
   }, [nodeList]);
 
   const [upgradeProgress, setUpgradeProgress] = useState<
-    Record<number, { stage: string; percent: number; message: string }>
+    Record<number, NodeUpgradeProgress>
   >({});
 
   const handleNodeOffline = useCallback((nodeId: number) => {
@@ -528,6 +545,7 @@ export default function NodePage({
   const handleWebSocketMessages = useCallback(
     (messages: NodeRealtimeMessage[]) => {
       const progressUpdates: typeof upgradeProgress = {};
+      const progressFinished: number[] = [];
 
       for (const { id, type, data } of messages) {
         const nodeId = Number(id);
@@ -542,11 +560,32 @@ export default function NodePage({
             const progress = typeof data === "string" ? JSON.parse(data) : data;
 
             if (progress?.data) {
-              progressUpdates[nodeId] = {
-                stage: progress.data.stage || "",
-                percent: progress.data.percent || 0,
-                message: progress.message || "",
-              };
+              const stage = progress.data.stage || "";
+              const message = progress.message || "";
+
+              if (stage === "done" || stage === "failed") {
+                // Terminal: clear the entry instead of leaving the
+                // row stuck at 90% (or 0% for a failure).
+                progressFinished.push(nodeId);
+                delete progressUpdates[nodeId];
+                if (stage === "done") {
+                  toast.success(message || "agent 升级完成");
+                } else {
+                  toast.error(message || "agent 升级失败");
+                }
+              } else {
+                progressUpdates[nodeId] = {
+                  stage,
+                  percent: progress.data.percent || 0,
+                  message,
+                  targetVersion:
+                    typeof progress.data.version === "string" &&
+                    progress.data.version
+                      ? progress.data.version
+                      : undefined,
+                  updatedAt: Date.now(),
+                };
+              }
             }
           } catch {
             // A malformed update must not discard the rest of the delivery.
@@ -554,11 +593,24 @@ export default function NodePage({
         }
       }
       setNodeList((prev) => applyNodeRealtimeBatch(prev, messages));
-      if (Object.keys(progressUpdates).length > 0) {
-        setUpgradeProgress((prev) => ({ ...prev, ...progressUpdates }));
+      if (
+        Object.keys(progressUpdates).length > 0 ||
+        progressFinished.length > 0
+      ) {
+        setUpgradeProgress((prev) => {
+          const next = { ...prev, ...progressUpdates };
+
+          for (const nodeId of progressFinished) delete next[nodeId];
+
+          return next;
+        });
+        if (progressFinished.length > 0) {
+          // Pull the confirmed version into the list right away.
+          void loadNodes({ silent: true });
+        }
       }
     },
-    [clearOfflineTimer, scheduleNodeOffline],
+    [clearOfflineTimer, loadNodes, scheduleNodeOffline],
   );
 
   const { wsConnected, wsConnecting, wsStarting, usingPollingFallback } =
@@ -583,6 +635,114 @@ export default function NodePage({
     useCallback(() => loadNodes({ silent: true }), [loadNodes]),
     15_000,
     active,
+  );
+
+  // While an upgrade is in flight, poll the list fast so the
+  // confirmed version lands even if the terminal WS broadcast was
+  // missed; the reconcile effect below then clears the progress.
+  const hasActiveUpgrade = Object.keys(upgradeProgress).length > 0;
+
+  useVisiblePolling(
+    useCallback(() => loadNodes({ silent: true }), [loadNodes]),
+    3_000,
+    active && hasActiveUpgrade,
+  );
+
+  const clearUpgradeProgress = useCallback((nodeId: number) => {
+    setUpgradeProgress((prev) => {
+      if (!(nodeId in prev)) return prev;
+      const next = { ...prev };
+
+      delete next[nodeId];
+
+      return next;
+    });
+  }, []);
+
+  // Reconcile against the list: a restarting agent that is back
+  // online reporting the target version is done, broadcast or not.
+  // The age guard keeps a same-version reinstall from clearing
+  // before the restart has actually happened.
+  useEffect(() => {
+    for (const [id, progress] of Object.entries(upgradeProgress)) {
+      if (progress.stage !== "restarting" || !progress.targetVersion) {
+        continue;
+      }
+      if (Date.now() - progress.updatedAt < 15_000) continue;
+      const node = nodeList.find((n) => n.id === Number(id));
+
+      if (
+        node?.connectionStatus === "online" &&
+        stripVersionPrefix(node.version) ===
+          stripVersionPrefix(progress.targetVersion)
+      ) {
+        clearUpgradeProgress(node.id);
+        toast.success(
+          `已升级到 v${stripVersionPrefix(progress.targetVersion)}，agent 已重连`,
+        );
+      }
+    }
+  }, [clearUpgradeProgress, nodeList, upgradeProgress]);
+
+  // Safety net: progress that never reaches a terminal state (old
+  // panel without restart confirmation, dropped broadcast) expires
+  // instead of showing 90% forever.
+  useEffect(() => {
+    if (!hasActiveUpgrade) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const stale = Object.entries(upgradeProgress).filter(([, progress]) => {
+        const limit =
+          progress.stage === "restarting"
+            ? UPGRADE_RESTART_STALE_MS
+            : UPGRADE_DOWNLOAD_STALE_MS;
+
+        return now - progress.updatedAt > limit;
+      });
+
+      if (stale.length === 0) return;
+      for (const [id] of stale) clearUpgradeProgress(Number(id));
+      toast.error("升级状态确认超时，已刷新节点状态，请核对 agent 版本");
+      void loadNodes({ silent: true });
+    }, 5_000);
+
+    return () => window.clearInterval(timer);
+  }, [clearUpgradeProgress, hasActiveUpgrade, loadNodes, upgradeProgress]);
+
+  // Manual fallback next to the progress: reload the list and
+  // reconcile immediately, without waiting for the next poll.
+  const refreshUpgradeStatus = useCallback(
+    (nodeId: number) => {
+      void loadNodes({ silent: true }).then(() => {
+        // loadNodes merged the fresh list into state; give React a
+        // tick to mirror it into the ref, then reconcile at once
+        // (manual refresh bypasses the reconcile age guard).
+        window.setTimeout(() => {
+          setUpgradeProgress((prev) => {
+            const progress = prev[nodeId];
+            const node = nodeListRef.current.find((n) => n.id === nodeId);
+
+            if (
+              !progress?.targetVersion ||
+              node?.connectionStatus !== "online" ||
+              stripVersionPrefix(node.version) !==
+                stripVersionPrefix(progress.targetVersion)
+            ) {
+              return prev;
+            }
+            toast.success(
+              `已升级到 v${stripVersionPrefix(progress.targetVersion)}，agent 已重连`,
+            );
+            const next = { ...prev };
+
+            delete next[nodeId];
+
+            return next;
+          });
+        }, 50);
+      });
+    },
+    [loadNodes],
   );
 
   const validateHostname = (host: string): boolean => {
@@ -1831,6 +1991,7 @@ export default function NodePage({
       setTrendNode,
       onOpenInbounds: handleOpenInbounds,
       onOpenTunnels: handleOpenTunnels,
+      refreshUpgradeStatus,
     }),
     [
       toggleSelect,
@@ -1841,6 +2002,7 @@ export default function NodePage({
       setTrendNode,
       handleOpenInbounds,
       handleOpenTunnels,
+      refreshUpgradeStatus,
     ],
   );
 
@@ -2445,16 +2607,27 @@ export default function NodePage({
                     </span>
                   </div>
                 ))}
-                {progress && progress.percent < 100 && (
-                  <Progress
-                    showValueLabel
-                    aria-label="升级进度"
-                    color="warning"
-                    label={progress.message}
-                    size="sm"
-                    value={progress.percent}
-                  />
-                )}
+                {progress &&
+                  progress.stage !== "done" &&
+                  progress.stage !== "failed" && (
+                    <div className="space-y-1">
+                      <Progress
+                        showValueLabel
+                        aria-label="升级进度"
+                        color="warning"
+                        label={progress.message}
+                        size="sm"
+                        value={progress.percent}
+                      />
+                      <button
+                        className="text-xs text-primary hover:underline"
+                        type="button"
+                        onClick={() => refreshUpgradeStatus(node.id)}
+                      >
+                        刷新状态
+                      </button>
+                    </div>
+                  )}
                 {node.remark?.trim() && (
                   <p className="whitespace-pre-wrap break-all text-xs text-default-500">
                     {node.remark.trim()}
