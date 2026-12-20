@@ -130,7 +130,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     crate::config::write_file_atomic(std::path::Path::new(SYSCTL_CONF_PATH), content.as_bytes())
         .map_err(|e| format!("写入 {SYSCTL_CONF_PATH} 失败: {e}"))?;
 
-    let mut sysctl_cmd = crate::privs::helper_tokio("sysctl")
+    let mut sysctl_cmd = crate::privs::helper_tokio("sysctl", crate::privs::MASK_NET_ADMIN)
         .map_err(|e| format!("执行 sysctl -p 失败: {e}"))?;
     match timeout(
         Duration::from_secs(15),
@@ -161,7 +161,7 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
     if p.exists() {
         fs::remove_file(p).map_err(|e| format!("删除 {SYSCTL_CONF_PATH} 失败: {e}"))?;
     }
-    if let Ok(mut sysctl_cmd) = crate::privs::helper_tokio("sysctl") {
+    if let Ok(mut sysctl_cmd) = crate::privs::helper_tokio("sysctl", crate::privs::MASK_NET_ADMIN) {
         let _ = timeout(
             Duration::from_secs(15),
             sysctl_cmd

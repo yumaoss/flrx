@@ -3,17 +3,44 @@
 //!
 //! The systemd unit grants the agent ambient capabilities
 //! (CAP_SETUID/SETGID/CHOWN/KILL/NET_ADMIN/...). Ambient capabilities
-//! survive execve, so any third-party binary the agent executes
-//! directly would inherit them and could `setuid(0)`. Every child
-//! that is not a trusted system helper must therefore have its
-//! ambient/permitted sets cleared (or be dropped to nobody / the
-//! per-kernel uid) in pre_exec, before exec.
+//! survive execve, so any binary the agent executes directly would
+//! inherit the whole set and could `setuid(0)`. Every child must
+//! therefore have its ambient/permitted/effective/inheritable sets
+//! converged in pre_exec, before exec, to the minimum its work
+//! needs: trusted system helpers keep only the mask their call site
+//! declares (see [`ChildPrivs::Helper`]), third-party binaries keep
+//! at most CAP_NET_BIND_SERVICE or nothing, and smoke tests drop to
+//! nobody. NO_NEW_PRIVS is always set, so neither setuid/file-cap
+//! files nor the root-uid execve special case can grant back
+//! capabilities that were converged away (the bounding set is left
+//! alone: dropping from it needs CAP_SETPCAP, which the unit
+//! deliberately does not grant, and NO_NEW_PRIVS already blocks
+//! execve from re-raising permitted from it).
 
 use std::path::PathBuf;
 
 pub const CAP_NET_BIND_SERVICE: u32 = 10;
+pub const CAP_NET_ADMIN: u32 = 12;
+pub const CAP_NET_RAW: u32 = 13;
 const CAP_SETGID: u32 = 6;
 const CAP_SETUID: u32 = 7;
+
+/// Capability masks a helper call site may declare. The mask is the
+/// *entire* set the child keeps across exec (ambient, permitted,
+/// effective and inheritable all converge to it, intersected with
+/// what the agent actually holds); everything else the unit granted
+/// — in particular CAP_SETUID/SETGID/CHOWN/KILL — is dropped.
+pub const MASK_NONE: u64 = 0;
+/// nftables rule changes, conntrack deletion, net.* sysctl writes.
+pub const MASK_NET_ADMIN: u64 = 1u64 << CAP_NET_ADMIN;
+/// Raw ICMP sockets (ping, traceroute).
+pub const MASK_NET_RAW: u64 = 1u64 << CAP_NET_RAW;
+
+/// Hard ceiling for helper masks, enforced in the plan regardless of
+/// what a call site passes: no trusted helper needs identity,
+/// ownership, kill, DAC or sys-admin capabilities across exec, so a
+/// future call site cannot accidentally reintroduce them.
+const HELPER_ALLOWED_MASK: u64 = MASK_NET_ADMIN | MASK_NET_RAW;
 
 /// Directories trusted to hold system helpers. Bare-name PATH lookup
 /// is never used for privileged helpers: a writable PATH entry would
@@ -184,6 +211,25 @@ mod linux {
         Ok(())
     }
 
+    /// Become root using the ambient CAP_SETGID/CAP_SETUID the unit
+    /// grants. Must run *before* any capability convergence:
+    /// clearing ambient/permitted first would drop exactly the
+    /// capabilities setgid(0)/setuid(0) need. setgid first, while
+    /// CAP_SETGID is still held; the gid change does not alter the
+    /// permitted set, so CAP_SETUID remains for setuid(0). No-op
+    /// when already root; EPERM when the capabilities are absent,
+    /// which callers treat as "privileged helper unavailable".
+    pub fn become_root() -> std::io::Result<()> {
+        unsafe {
+            if libc::geteuid() != 0
+                && (libc::setgid(0) != 0 || libc::setuid(0) != 0 || libc::geteuid() != 0)
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_rlimit(resource: libc::__rlimit_resource_t, wanted: libc::rlim_t) -> std::io::Result<()> {
         let mut lim = libc::rlimit {
             rlim_cur: 0,
@@ -204,9 +250,28 @@ mod linux {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildPrivs {
     /// Trusted system helper (nft/ip/sysctl/...): absolute path is
-    /// the caller's job; caps needed for its work are kept, but
-    /// NO_NEW_PRIVS blocks setuid/file-cap escalation.
-    Helper,
+    /// the caller's job. Ambient/permitted/effective/inheritable
+    /// converge to exactly the declared mask (a `MASK_*` constant,
+    /// further intersected with the helper ceiling
+    /// (NET_ADMIN|NET_RAW only) and with
+    /// the caps the agent actually holds), re-raised as ambient so
+    /// it — and only it — survives execve. NO_NEW_PRIVS blocks
+    /// setuid/file-cap escalation.
+    Helper(u64),
+    /// Trusted system helper that must run as root (systemd-run
+    /// asking PID 1 for a transient unit): the child first becomes
+    /// root with the ambient CAP_SETGID/CAP_SETUID, *then* converges
+    /// to the declared mask exactly like [`ChildPrivs::Helper`].
+    /// The ordering lives in this one pre_exec closure on purpose:
+    /// converging first would drop the setuid/setgid capabilities
+    /// the root transition needs, and registering two closures
+    /// would make correctness depend on pre_exec registration
+    /// order. After the transition the helper needs no capability
+    /// of its own — PID 1 authorizes by uid 0 — so callers pass
+    /// [`MASK_NONE`]; the root uid itself is the privilege, and
+    /// NO_NEW_PRIVS stops execve from re-granting permitted caps
+    /// for it.
+    HelperAsRoot(u64),
     /// Third-party binary run as the agent uid: clear ambient and
     /// permitted/effective/inheritable to at most
     /// CAP_NET_BIND_SERVICE (only when already permitted).
@@ -219,25 +284,82 @@ pub enum ChildPrivs {
     Nobody,
 }
 
+/// Privilege plan decided in the parent, applied in pre_exec.
+/// Pure data so the mask arithmetic is unit-testable without
+/// forking or reading /proc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChildPlan {
+    /// Exact mask ambient/permitted/effective/inheritable converge
+    /// to. Never exceeds the agent's permitted set: a helper whose
+    /// cap the agent does not hold runs without it and fails its
+    /// own operation, instead of the spawn failing in capset.
+    keep_mask: u64,
+    drop_ids: Option<(u32, u32)>,
+    /// Become root before converging (see
+    /// [`ChildPrivs::HelperAsRoot`]).
+    become_root: bool,
+}
+
+fn plan_for(
+    mode: ChildPrivs,
+    permitted: u64,
+    can_drop: bool,
+    nobody: (u32, u32),
+) -> ChildPlan {
+    let (keep_mask, drop_ids, become_root) = match mode {
+        ChildPrivs::Helper(mask) => (mask & HELPER_ALLOWED_MASK & permitted, None, false),
+        ChildPrivs::HelperAsRoot(mask) => (mask & HELPER_ALLOWED_MASK & permitted, None, true),
+        ChildPrivs::ClearCapsKeepBind => {
+            (permitted & (1u64 << CAP_NET_BIND_SERVICE), None, false)
+        }
+        ChildPrivs::ClearCaps => (0, None, false),
+        ChildPrivs::Nobody => (0, can_drop.then_some(nobody), false),
+    };
+    ChildPlan {
+        keep_mask,
+        drop_ids,
+        become_root,
+    }
+}
+
+fn plan(mode: ChildPrivs) -> ChildPlan {
+    plan_for(mode, permitted_caps(), can_drop_identity(), nobody_ids())
+}
+
 #[cfg(target_os = "linux")]
-fn apply_child_privs(mode: ChildPrivs, keep_mask: u64, drop_ids: Option<(u32, u32)>) -> std::io::Result<()> {
+fn converge_caps(keep_mask: u64) -> std::io::Result<()> {
+    linux::clear_ambient()?;
+    // capset permitted/effective/inheritable to exactly keep_mask
+    // (a subset of the current permitted set by construction).
+    linux::capset_mask(keep_mask)?;
+    // Re-raise the surviving caps as ambient so they — alone —
+    // survive execve; ambient must be a subset of both permitted
+    // and inheritable, which capset_mask just made equal to
+    // keep_mask.
+    for cap in 0..64u32 {
+        if keep_mask & (1u64 << cap) != 0 {
+            linux::raise_ambient(cap)?;
+        }
+    }
+    linux::set_no_new_privs()
+}
+
+#[cfg(target_os = "linux")]
+fn apply_child_privs(mode: ChildPrivs, plan: ChildPlan) -> std::io::Result<()> {
+    // Root transition first, while ambient CAP_SETGID/CAP_SETUID
+    // are still held; convergence afterwards cannot undo the uid
+    // change and leaves the root child with only keep_mask.
+    if plan.become_root {
+        linux::become_root()?;
+    }
     match mode {
-        ChildPrivs::Helper => {
-            linux::set_no_new_privs()?;
-        }
-        ChildPrivs::ClearCapsKeepBind | ChildPrivs::ClearCaps => {
-            linux::clear_ambient()?;
-            linux::capset_mask(keep_mask)?;
-            if keep_mask & (1u64 << CAP_NET_BIND_SERVICE) != 0 {
-                // Re-raise bind as ambient so it survives execve for
-                // low-port binds; it is the only cap left.
-                linux::raise_ambient(CAP_NET_BIND_SERVICE)?;
-            }
-            linux::set_no_new_privs()?;
-        }
+        ChildPrivs::Helper(_)
+        | ChildPrivs::HelperAsRoot(_)
+        | ChildPrivs::ClearCapsKeepBind
+        | ChildPrivs::ClearCaps => converge_caps(plan.keep_mask),
         ChildPrivs::Nobody => {
             linux::clear_ambient()?;
-            if let Some((uid, gid)) = drop_ids {
+            if let Some((uid, gid)) = plan.drop_ids {
                 linux::drop_to(uid, gid)?;
             }
             linux::capset_mask(0)?;
@@ -245,37 +367,18 @@ fn apply_child_privs(mode: ChildPrivs, keep_mask: u64, drop_ids: Option<(u32, u3
             linux::set_rlimit(libc::RLIMIT_FSIZE, 16 * 1024 * 1024)?;
             linux::set_rlimit(libc::RLIMIT_CORE, 0)?;
             linux::set_rlimit(libc::RLIMIT_CPU, 30)?;
-            linux::set_no_new_privs()?;
+            linux::set_no_new_privs()
         }
     }
-    Ok(())
-}
-
-fn plan(mode: ChildPrivs) -> (u64, Option<(u32, u32)>) {
-    let keep_mask = match mode {
-        ChildPrivs::ClearCapsKeepBind => {
-            if unsafe { libc::geteuid() } == 0 {
-                1u64 << CAP_NET_BIND_SERVICE
-            } else {
-                permitted_caps() & (1u64 << CAP_NET_BIND_SERVICE)
-            }
-        }
-        _ => 0,
-    };
-    let drop_ids = match mode {
-        ChildPrivs::Nobody if can_drop_identity() => Some(nobody_ids()),
-        _ => None,
-    };
-    (keep_mask, drop_ids)
 }
 
 /// Harden a tokio child command (pre_exec privilege shaping).
 pub fn harden_tokio(cmd: &mut tokio::process::Command, mode: ChildPrivs) {
     #[cfg(target_os = "linux")]
     {
-        let (keep_mask, drop_ids) = plan(mode);
+        let plan = plan(mode);
         unsafe {
-            cmd.pre_exec(move || apply_child_privs(mode, keep_mask, drop_ids));
+            cmd.pre_exec(move || apply_child_privs(mode, plan));
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -289,9 +392,9 @@ pub fn harden_std(cmd: &mut std::process::Command, mode: ChildPrivs) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        let (keep_mask, drop_ids) = plan(mode);
+        let plan = plan(mode);
         unsafe {
-            cmd.pre_exec(move || apply_child_privs(mode, keep_mask, drop_ids));
+            cmd.pre_exec(move || apply_child_privs(mode, plan));
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -315,21 +418,35 @@ pub fn clean_env_std(cmd: &mut std::process::Command) {
 
 /// Build a hardened tokio command for a trusted system helper:
 /// absolute path from a trusted directory, cleared environment,
-/// NO_NEW_PRIVS. Capabilities the helper needs (NET_ADMIN for nft,
-/// NET_RAW for ping) are kept; PATH lookup is never used.
-pub fn helper_tokio(name: &str) -> anyhow::Result<tokio::process::Command> {
+/// NO_NEW_PRIVS, and capabilities converged to `mask` (the minimum
+/// the caller's use needs — `MASK_NET_ADMIN` for nft/conntrack/
+/// sysctl writes, `MASK_NET_RAW` for ping/traceroute, `MASK_NONE`
+/// for read-only or D-Bus helpers). PATH lookup is never used.
+pub fn helper_tokio(name: &str, mask: u64) -> anyhow::Result<tokio::process::Command> {
     let path = trusted_program_or_err(name)?;
     let mut cmd = tokio::process::Command::new(path);
     clean_env_tokio(&mut cmd);
-    harden_tokio(&mut cmd, ChildPrivs::Helper);
+    harden_tokio(&mut cmd, ChildPrivs::Helper(mask));
     Ok(cmd)
 }
 
-pub fn helper_std(name: &str) -> Option<std::process::Command> {
+pub fn helper_std(name: &str, mask: u64) -> Option<std::process::Command> {
     let path = trusted_program(name)?;
     let mut cmd = std::process::Command::new(path);
     clean_env_std(&mut cmd);
-    harden_std(&mut cmd, ChildPrivs::Helper);
+    harden_std(&mut cmd, ChildPrivs::Helper(mask));
+    Some(cmd)
+}
+
+/// Like [`helper_std`], but the child becomes root before its
+/// capabilities converge to `mask` (see
+/// [`ChildPrivs::HelperAsRoot`] for why the order is encapsulated
+/// here rather than left to a second pre_exec closure).
+pub fn helper_std_as_root(name: &str, mask: u64) -> Option<std::process::Command> {
+    let path = trusted_program(name)?;
+    let mut cmd = std::process::Command::new(path);
+    clean_env_std(&mut cmd);
+    harden_std(&mut cmd, ChildPrivs::HelperAsRoot(mask));
     Some(cmd)
 }
 
@@ -356,29 +473,236 @@ mod tests {
         assert_ne!(gid, 0);
     }
 
+    /// The unit's ambient set (scripts/flyx-agent.service).
+    const UNIT_CAPS: u64 = MASK_NET_ADMIN
+        | MASK_NET_RAW
+        | (1u64 << CAP_NET_BIND_SERVICE)
+        | (1u64 << CAP_SETUID)
+        | (1u64 << CAP_SETGID)
+        | (1u64 << 0) // CAP_CHOWN
+        | (1u64 << 5); // CAP_KILL
+
+    #[test]
+    fn helper_mask_constants_match_kernel_cap_numbers() {
+        assert_eq!(CAP_NET_BIND_SERVICE, 10);
+        assert_eq!(CAP_NET_ADMIN, 12);
+        assert_eq!(CAP_NET_RAW, 13);
+        assert_eq!(MASK_NONE, 0);
+        assert_eq!(MASK_NET_ADMIN, 1u64 << 12);
+        assert_eq!(MASK_NET_RAW, 1u64 << 13);
+    }
+
+    #[test]
+    fn helper_plan_keeps_only_declared_mask() {
+        let nobody = (65534, 65534);
+        for (mask, want) in [
+            (MASK_NONE, 0),
+            (MASK_NET_ADMIN, MASK_NET_ADMIN),
+            (MASK_NET_RAW, MASK_NET_RAW),
+            (MASK_NET_ADMIN | MASK_NET_RAW, MASK_NET_ADMIN | MASK_NET_RAW),
+        ] {
+            let plan = plan_for(ChildPrivs::Helper(mask), UNIT_CAPS, true, nobody);
+            assert_eq!(plan.keep_mask, want, "mask {mask:#x}");
+            assert_eq!(plan.drop_ids, None);
+            assert!(!plan.become_root);
+            // Identity/ownership/kill caps never survive, whatever
+            // the declared mask.
+            assert_eq!(plan.keep_mask & UNIT_CAPS & !HELPER_ALLOWED_MASK, 0);
+        }
+    }
+
+    #[test]
+    fn helper_plan_strips_disallowed_and_unheld_caps() {
+        let nobody = (65534, 65534);
+        // A call site asking for everything (or for identity caps
+        // directly) still only gets the allowed subset it holds:
+        // SETUID/SETGID/CHOWN/KILL/DAC_OVERRIDE/SYS_ADMIN/SETPCAP
+        // and NET_BIND_SERVICE are all stripped for helpers.
+        let greedy = u64::MAX;
+        let plan = plan_for(ChildPrivs::Helper(greedy), UNIT_CAPS, true, nobody);
+        assert_eq!(plan.keep_mask, MASK_NET_ADMIN | MASK_NET_RAW);
+        // Caps the agent does not hold are dropped from the plan
+        // (helper runs degraded) rather than failing capset at
+        // spawn; a mask the agent cannot satisfy at all becomes 0.
+        let plan = plan_for(ChildPrivs::Helper(MASK_NET_ADMIN), MASK_NET_RAW, true, nobody);
+        assert_eq!(plan.keep_mask, 0);
+        let plan = plan_for(
+            ChildPrivs::Helper(MASK_NET_ADMIN | MASK_NET_RAW),
+            MASK_NET_RAW,
+            true,
+            nobody,
+        );
+        assert_eq!(plan.keep_mask, MASK_NET_RAW);
+        let plan = plan_for(ChildPrivs::Helper(MASK_NET_RAW), 0, false, nobody);
+        assert_eq!(plan.keep_mask, 0);
+    }
+
+    #[test]
+    fn helper_as_root_plan_becomes_root_then_converges() {
+        let nobody = (65534, 65534);
+        // systemd-run path: root transition is planned, and the
+        // mask converged to afterwards is still only the declared
+        // (here: empty) set — SETUID/SETGID are used pre-exec and
+        // do not survive it.
+        let plan = plan_for(ChildPrivs::HelperAsRoot(MASK_NONE), UNIT_CAPS, true, nobody);
+        assert!(plan.become_root);
+        assert_eq!(plan.keep_mask, 0);
+        assert_eq!(plan.drop_ids, None);
+        let plan = plan_for(
+            ChildPrivs::HelperAsRoot(u64::MAX),
+            UNIT_CAPS,
+            true,
+            nobody,
+        );
+        assert!(plan.become_root);
+        assert_eq!(plan.keep_mask, MASK_NET_ADMIN | MASK_NET_RAW);
+    }
+
+    #[test]
+    fn non_helper_plans_unchanged() {
+        let nobody = (65534, 65534);
+        let plan = plan_for(ChildPrivs::ClearCapsKeepBind, UNIT_CAPS, true, nobody);
+        assert_eq!(plan.keep_mask, 1u64 << CAP_NET_BIND_SERVICE);
+        assert!(!plan.become_root);
+        // Bind is only kept when actually permitted.
+        let plan = plan_for(ChildPrivs::ClearCapsKeepBind, MASK_NET_ADMIN, true, nobody);
+        assert_eq!(plan.keep_mask, 0);
+        let plan = plan_for(ChildPrivs::ClearCaps, UNIT_CAPS, true, nobody);
+        assert_eq!(plan.keep_mask, 0);
+        assert_eq!(plan.drop_ids, None);
+        let plan = plan_for(ChildPrivs::Nobody, UNIT_CAPS, true, nobody);
+        assert_eq!(plan.keep_mask, 0);
+        assert_eq!(plan.drop_ids, Some(nobody));
+        let plan = plan_for(ChildPrivs::Nobody, UNIT_CAPS, false, nobody);
+        assert_eq!(plan.keep_mask, 0);
+        assert_eq!(plan.drop_ids, None);
+    }
+
+    /// Run `sh -c <script>` hardened with `mode`; return stdout.
+    /// None when no trusted sh exists on this host.
+    #[cfg(target_os = "linux")]
+    fn hardened_sh(mode: ChildPrivs, script: &str) -> Option<String> {
+        let sh = trusted_program("sh")?;
+        let mut cmd = std::process::Command::new(sh);
+        cmd.args(["-c", script]);
+        clean_env_std(&mut cmd);
+        harden_std(&mut cmd, mode);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "hardened sh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Parse CapAmb/CapPrm/CapEff from /proc/self/status output.
+    #[cfg(target_os = "linux")]
+    fn cap_sets(text: &str) -> (u64, u64, u64) {
+        let get = |name: &str| {
+            text.lines()
+                .find(|l| l.starts_with(name))
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+                .unwrap_or(u64::MAX)
+        };
+        (get("CapAmb:"), get("CapPrm:"), get("CapEff:"))
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn clear_caps_child_has_no_ambient() {
         // /bin/sh is a trusted absolute path; after hardening the
         // child must report zero ambient/permitted caps even if the
-        // test runner itself carries ambient caps.
-        let Some(sh) = trusted_program("sh") else {
+        // test runner itself carries ambient caps (or runs as root:
+        // NO_NEW_PRIVS blocks the root execve cap re-grant).
+        let Some(text) = hardened_sh(
+            ChildPrivs::ClearCaps,
+            "grep -E '^Cap(Amb|Prm|Eff):' /proc/self/status",
+        ) else {
             return;
         };
-        let mut cmd = std::process::Command::new(sh);
-        cmd.args(["-c", "grep -E '^Cap(Amb|Prm|Eff):' /proc/self/status"]);
-        clean_env_std(&mut cmd);
-        harden_std(&mut cmd, ChildPrivs::ClearCaps);
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let hex = line.split(':').nth(1).unwrap_or("").trim();
-            assert_eq!(
-                u64::from_str_radix(hex, 16).unwrap_or(1),
-                0,
-                "caps not cleared: {text}"
-            );
+        assert_eq!(cap_sets(&text), (0, 0, 0), "caps not cleared: {text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_none_child_has_no_caps() {
+        // systemctl/ip/systemd-detect-virt/watchdog shape: a
+        // trusted helper that needs nothing keeps nothing, even
+        // when the parent carries the unit's ambient set.
+        let Some(text) = hardened_sh(
+            ChildPrivs::Helper(MASK_NONE),
+            "grep -E '^Cap(Amb|Prm|Eff):' /proc/self/status; grep '^NoNewPrivs:' /proc/self/status",
+        ) else {
+            return;
+        };
+        assert_eq!(cap_sets(&text), (0, 0, 0), "caps not converged: {text}");
+        assert!(text.contains("NoNewPrivs:\t1"), "no_new_privs not set: {text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_mask_child_keeps_exactly_the_planned_mask() {
+        // nft/ping shape: ambient, permitted and effective all
+        // converge to the planned mask (declared ∩ allowed ∩
+        // held) and nothing else — in particular no SETUID. On a
+        // runner holding neither NET_ADMIN nor NET_RAW the plan is
+        // 0 and this still pins the convergence; on the unit (or
+        // root with those caps) it also exercises the ambient
+        // re-raise that carries the mask across execve.
+        let mode = ChildPrivs::Helper(MASK_NET_ADMIN | MASK_NET_RAW);
+        let want = plan(mode).keep_mask;
+        assert_eq!(want & !HELPER_ALLOWED_MASK, 0);
+        let Some(text) = hardened_sh(
+            mode,
+            "grep -E '^Cap(Amb|Prm|Eff):' /proc/self/status",
+        ) else {
+            return;
+        };
+        assert_eq!(
+            cap_sets(&text),
+            (want, want, want),
+            "helper caps did not converge to {want:#x}: {text}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clear_caps_keep_bind_child_keeps_at_most_bind() {
+        // Exercises the ambient re-raise path on runners that hold
+        // CAP_NET_BIND_SERVICE (root or unit) and the empty plan
+        // elsewhere.
+        let want = plan(ChildPrivs::ClearCapsKeepBind).keep_mask;
+        assert!(want == 0 || want == 1u64 << CAP_NET_BIND_SERVICE);
+        let Some(text) = hardened_sh(
+            ChildPrivs::ClearCapsKeepBind,
+            "grep -E '^Cap(Amb|Prm|Eff):' /proc/self/status",
+        ) else {
+            return;
+        };
+        assert_eq!(cap_sets(&text), (want, want, want), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_as_root_child_is_root_with_no_caps() {
+        // systemd-run shape, ordering included: setgid/setuid(0)
+        // must happen before convergence drops CAP_SETGID/SETUID,
+        // and the exec'd child is uid 0 with zero caps (NO_NEW_PRIVS
+        // blocks the root execve re-grant). Only runnable where
+        // the transition is possible: already root, or holding
+        // ambient SETUID+SETGID like the unit.
+        if unsafe { libc::geteuid() } != 0 && !can_drop_identity() {
+            return;
         }
+        let Some(text) = hardened_sh(
+            ChildPrivs::HelperAsRoot(MASK_NONE),
+            "id -u; grep -E '^Cap(Amb|Prm|Eff):' /proc/self/status",
+        ) else {
+            return;
+        };
+        assert_eq!(text.lines().next().unwrap_or("").trim(), "0", "{text}");
+        assert_eq!(cap_sets(&text), (0, 0, 0), "root child kept caps: {text}");
     }
 }

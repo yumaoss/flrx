@@ -412,7 +412,10 @@ fn read_cpu_model_name() -> String {
 }
 
 fn detect_virtualization() -> String {
-    if let Some(mut c) = crate::privs::helper_std("systemd-detect-virt") {
+    // Read-only DMI/CPUID probe: no capability needed.
+    if let Some(mut c) =
+        crate::privs::helper_std("systemd-detect-virt", crate::privs::MASK_NONE)
+    {
         if let Ok(out) = c.output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();

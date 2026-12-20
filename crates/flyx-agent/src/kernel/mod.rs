@@ -2676,7 +2676,9 @@ fn validate_kernel_dir_for_repair(dir: &Path, kernel_type: &str) -> Result<()> {
 /// Root repair script for a kernel dir tree. Args (argv only):
 /// dir owner_uid group_gid kernel_uid kernel_gid dir_mode file_mode
 /// exec_mode agent_gid (modes as octal text). Re-validates the path and
-/// whitelist as root, refuses any symlink in the tree, normalizes
+/// whitelist as root, refuses any symlink in the tree (including the
+/// `acme` subtree), re-checking before every mutating pass so a link
+/// planted mid-repair aborts before the next chown/chmod, normalizes
 /// the sing-box `acme` store separately (kernel-owned; dirs/certs
 /// group=agent egid 0750/0640 for presence checks, keys 0600),
 /// ownership/modes, makes the two ancestors traverse-only (0711,
@@ -2696,28 +2698,51 @@ base=$(basename "$dir")
 case "$base" in xray|singbox|snell|mieru) ;; *) exit 23;; esac
 parent=$(dirname "$dir")
 [ "$(basename "$parent")" = "kernels" ] || exit 23
-[ -d "$dir" ] && [ ! -L "$dir" ] || exit 24
-[ -d "$parent" ] && [ ! -L "$parent" ] || exit 24
-# Any symlink in the tree (outside acme) is tampering: refuse.
-if find "$dir" -path "$dir/acme" -prune -o -type l -print | grep -q .; then
-  exit 25
-fi
+# Any symlink in the whole tree, acme subtree included, is
+# tampering: refuse. find never follows links (default -P), so a
+# link is reported as -type l without descending into its target;
+# the acme root itself is covered the same way. This runs before
+# every mutating pass below (and before the ancestor chmod and
+# before success is reported), so a link planted after an earlier
+# pass aborts the repair before the next chown/chmod instead of
+# only being caught by a one-time pre-check. It narrows, but
+# cannot eliminate, the race inside a single pass: batched {}
+# paths are resolved when chown/chmod exec, so a path swapped for
+# a link mid-pass can still be followed by chmod (chown -h below
+# at least never follows the final component), and a swapped
+# intermediate directory component resolves through the link.
+# Closing that fully needs an fd-relative helper, not shell.
+# A failed scan also fails closed (exit 25, same as a found link).
+check_no_symlinks() {
+  [ -d "$dir" ] && [ ! -L "$dir" ] || exit 24
+  [ -d "$parent" ] && [ ! -L "$parent" ] || exit 24
+  links=$(find "$dir" -type l -print) || exit 25
+  [ -z "$links" ] || exit 25
+}
+check_no_symlinks
 find "$dir" -path "$dir/acme" -prune -o -type d \
-  -exec chown "$owner:$group" {} + -exec chmod "$dmode" {} + || exit 26
+  -exec chown -h "$owner:$group" {} + -exec chmod "$dmode" {} + || exit 26
+check_no_symlinks
 find "$dir" -path "$dir/acme" -prune -o -type f -perm /111 \
-  -exec chown "$owner:$group" {} + -exec chmod "$emode" {} + || exit 27
+  -exec chown -h "$owner:$group" {} + -exec chmod "$emode" {} + || exit 27
+check_no_symlinks
 find "$dir" -path "$dir/acme" -prune -o -type f ! -perm /111 \
-  -exec chown "$owner:$group" {} + -exec chmod "$fmode" {} + || exit 28
+  -exec chown -h "$owner:$group" {} + -exec chmod "$fmode" {} + || exit 28
 # ACME store: contents stay kernel-owned; dirs and public certs
 # get group=$agroup (agent egid) 750/640 so the agent can inspect
 # cert presence (kernel gid is not a group the agent belongs to).
-# Private keys / account files stay 600. find does not follow
-# symlinks, and -type d/-type f never match a symlink itself.
+# Private keys / account files stay 600. The whole-tree symlink
+# re-check above already covers this subtree; -type d/-type f
+# never match a symlink itself either.
 if [ -d "$dir/acme" ] && [ ! -L "$dir/acme" ]; then
-  find "$dir/acme" -type d -exec chown "$kuser:$agroup" {} + -exec chmod "$dmode" {} + || exit 29
-  find "$dir/acme" -type f -name '*.crt' -exec chown "$kuser:$agroup" {} + -exec chmod "$fmode" {} + || exit 29
-  find "$dir/acme" -type f ! -name '*.crt' -exec chown "$kuser:$kgroup" {} + -exec chmod 600 {} + || exit 29
+  check_no_symlinks
+  find "$dir/acme" -type d -exec chown -h "$kuser:$agroup" {} + -exec chmod "$dmode" {} + || exit 29
+  check_no_symlinks
+  find "$dir/acme" -type f -name '*.crt' -exec chown -h "$kuser:$agroup" {} + -exec chmod "$fmode" {} + || exit 29
+  check_no_symlinks
+  find "$dir/acme" -type f ! -name '*.crt' -exec chown -h "$kuser:$kgroup" {} + -exec chmod 600 {} + || exit 29
 fi
+check_no_symlinks
 # Ancestors traverse-only, mirroring prepare_permissions; never
 # touch shallow paths (depth guard keeps / and /var out).
 case "$dir" in
@@ -2741,6 +2766,9 @@ fi
 if find "$dir" -path "$dir/acme" -prune -o -type f ! -perm /111 ! -perm "$fmode" -print | grep -q .; then
   exit 34
 fi
+# Success means no symlink anywhere in the tree at the end either
+# (e.g. one planted during the ancestor chmod / verify above).
+check_no_symlinks
 exit 0
 "#;
 
@@ -2750,15 +2778,30 @@ fn shell_quote(text: &str) -> String {
 
 /// Manual equivalent of the repair script, shown when the root
 /// helper is unavailable so the operator can fix it in one paste.
+/// Same symlink caliber as KERNEL_REPAIR_SCRIPT: the kernel dir
+/// and its `kernels` parent must be real directories and the
+/// whole tree (acme subtree included) must contain no symlink,
+/// re-checked immediately before every mutating pass so a link
+/// planted mid-repair aborts before the next chown/chmod, and
+/// every chown is `-h` so a path swapped for a link mid-pass does
+/// not change its target's ownership. Fail-closed `&&` chain in a
+/// subshell (the helper function does not leak into the
+/// operator's shell); a missing `acme` dir is simply skipped,
+/// like the script, but real failures are no longer masked.
 fn kernel_root_fix_command(dir: &Path, plan: &KernelRepairPlan) -> String {
     let d = shell_quote(&dir.to_string_lossy());
+    let p = shell_quote(&dir.parent().unwrap_or(dir).to_string_lossy());
     format!(
-        "find {d} -path {d}/acme -prune -o -type d -exec chown {o}:{g} {{}} + -exec chmod {dm:o} {{}} +; \
-         find {d} -path {d}/acme -prune -o -type f -perm /111 -exec chown {o}:{g} {{}} + -exec chmod {em:o} {{}} +; \
-         find {d} -path {d}/acme -prune -o -type f ! -perm /111 -exec chown {o}:{g} {{}} + -exec chmod {fm:o} {{}} +; \
-         find {d}/acme -type d -exec chown {ku}:{ag} {{}} + -exec chmod {dm:o} {{}} + 2>/dev/null; \
-         find {d}/acme -type f -name '*.crt' -exec chown {ku}:{ag} {{}} + -exec chmod {fm:o} {{}} + 2>/dev/null; \
-         find {d}/acme -type f ! -name '*.crt' -exec chown {ku}:{kg} {{}} + -exec chmod 600 {{}} + 2>/dev/null; true",
+        "( check_no_symlinks() {{ [ -d {d} ] && [ ! -L {d} ] && [ -d {p} ] && [ ! -L {p} ] \
+         && links=$(find {d} -type l -print) && [ -z \"$links\" ]; }}; \
+         check_no_symlinks && find {d} -path {d}/acme -prune -o -type d -exec chown -h {o}:{g} {{}} + -exec chmod {dm:o} {{}} + && \
+         check_no_symlinks && find {d} -path {d}/acme -prune -o -type f -perm /111 -exec chown -h {o}:{g} {{}} + -exec chmod {em:o} {{}} + && \
+         check_no_symlinks && find {d} -path {d}/acme -prune -o -type f ! -perm /111 -exec chown -h {o}:{g} {{}} + -exec chmod {fm:o} {{}} + && \
+         if [ -d {d}/acme ] && [ ! -L {d}/acme ]; then \
+         check_no_symlinks && find {d}/acme -type d -exec chown -h {ku}:{ag} {{}} + -exec chmod {dm:o} {{}} + && \
+         check_no_symlinks && find {d}/acme -type f -name '*.crt' -exec chown -h {ku}:{ag} {{}} + -exec chmod {fm:o} {{}} + && \
+         check_no_symlinks && find {d}/acme -type f ! -name '*.crt' -exec chown -h {ku}:{kg} {{}} + -exec chmod 600 {{}} +; \
+         fi )",
         o = plan.owner_uid,
         g = plan.group_gid,
         ku = plan.kernel_uid,
@@ -4473,25 +4516,76 @@ mod tests {
     #[test]
     fn kernel_repair_script_contract() {
         // Whitelist + fixed layout re-checked as root, symlink refusal,
-        // acme contents pruned, argv-only ids/modes, post-verify.
+        // acme contents pruned from the main passes, argv-only
+        // ids/modes, post-verify.
         assert!(KERNEL_REPAIR_SCRIPT.contains("xray|singbox|snell|mieru"));
         assert!(KERNEL_REPAIR_SCRIPT.contains("[ \"$(basename \"$parent\")\" = \"kernels\" ]"));
         assert!(KERNEL_REPAIR_SCRIPT.contains("-type l"));
         assert!(KERNEL_REPAIR_SCRIPT.contains("-path \"$dir/acme\" -prune"));
+        // Symlink refusal covers the whole tree, acme subtree
+        // included: the scan is a plain whole-tree -type l find
+        // (never follows links), not the old acme-pruned check, and
+        // a failed scan fails closed with the same exit 25.
+        assert!(KERNEL_REPAIR_SCRIPT.contains("check_no_symlinks() {"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("links=$(find \"$dir\" -type l -print) || exit 25"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("[ -z \"$links\" ] || exit 25"));
+        assert!(!KERNEL_REPAIR_SCRIPT.contains("-path \"$dir/acme\" -prune -o -type l"));
+        // The kernel dir / kernels parent themselves are re-checked
+        // as real directories on every scan (exit 24), so swapping
+        // either for a link mid-repair also aborts.
+        assert!(KERNEL_REPAIR_SCRIPT
+            .contains("[ -d \"$dir\" ] && [ ! -L \"$dir\" ] || exit 24"));
+        assert!(KERNEL_REPAIR_SCRIPT
+            .contains("[ -d \"$parent\" ] && [ ! -L \"$parent\" ] || exit 24"));
+        // Re-check immediately before every mutating find pass:
+        // main dirs / exec files / regular files, then the three
+        // acme passes. A link planted after an earlier pass must
+        // abort before the next chown/chmod, not slip through on
+        // the strength of the initial pre-check.
+        for pass in [
+            "check_no_symlinks\nfind \"$dir\" -path \"$dir/acme\" -prune -o -type d",
+            "check_no_symlinks\nfind \"$dir\" -path \"$dir/acme\" -prune -o -type f -perm /111",
+            "check_no_symlinks\nfind \"$dir\" -path \"$dir/acme\" -prune -o -type f ! -perm /111",
+            "check_no_symlinks\n  find \"$dir/acme\" -type d",
+            "check_no_symlinks\n  find \"$dir/acme\" -type f -name '*.crt'",
+            "check_no_symlinks\n  find \"$dir/acme\" -type f ! -name '*.crt'",
+        ] {
+            assert!(
+                KERNEL_REPAIR_SCRIPT.contains(pass),
+                "mutating pass not preceded by symlink re-check: {pass}"
+            );
+        }
+        // Plus the re-check before the ancestor chmod and the final
+        // one before success is reported: 6 passes + 2 = 8 calls
+        // (the definition line is `check_no_symlinks() {`, so it is
+        // not counted by the trailing-newline pattern).
+        assert_eq!(KERNEL_REPAIR_SCRIPT.matches("check_no_symlinks\n").count(), 8);
+        assert!(KERNEL_REPAIR_SCRIPT.contains("check_no_symlinks\nexit 0"));
+        // Every chown is -h: a path swapped for a link mid-pass
+        // must not have its target's ownership changed.
+        assert_eq!(KERNEL_REPAIR_SCRIPT.matches("-exec chown -h ").count(), 6);
+        assert!(!KERNEL_REPAIR_SCRIPT.contains("-exec chown \""));
         // acme store: dirs/certs agent-group readable, keys 600,
         // never rolled back to kernel-group 700.
         assert!(KERNEL_REPAIR_SCRIPT.contains("agroup=\"$9\""));
-        assert!(KERNEL_REPAIR_SCRIPT.contains("chown \"$kuser:$agroup\""));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chown -h \"$kuser:$agroup\""));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chown -h \"$kuser:$kgroup\""));
         assert!(KERNEL_REPAIR_SCRIPT.contains("-name '*.crt'"));
         assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$dmode\" {} + || exit 29"));
         assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$fmode\" {} + || exit 29"));
         assert!(KERNEL_REPAIR_SCRIPT.contains("chmod 600"));
         assert!(!KERNEL_REPAIR_SCRIPT.contains("chmod 700 \"$dir/acme\""));
-        assert!(KERNEL_REPAIR_SCRIPT.contains("chown \"$owner:$group\""));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chown -h \"$owner:$group\""));
         assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$dmode\""));
         assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$fmode\""));
         assert!(KERNEL_REPAIR_SCRIPT.contains("chmod \"$emode\""));
         assert!(KERNEL_REPAIR_SCRIPT.contains("! -uid \"$owner\""));
+        // Exit-code contract: per-pass failures stay distinct.
+        for code in ["exit 20", "exit 21", "exit 22", "exit 23", "exit 24", "exit 25",
+                     "exit 26", "exit 27", "exit 28", "exit 29", "exit 30", "exit 31",
+                     "exit 32", "exit 33", "exit 34"] {
+            assert!(KERNEL_REPAIR_SCRIPT.contains(code), "missing {code}");
+        }
         // No panel/user input is interpolated into the script text.
         assert!(!KERNEL_REPAIR_SCRIPT.contains("flyx-agent/kernels"));
     }
@@ -4503,14 +4597,39 @@ mod tests {
             Path::new("/var/lib/flyx-agent/kernels/singbox"),
             &plan,
         );
-        assert!(cmd.contains("chown 1000:61101"));
+        assert!(cmd.contains("chown -h 1000:61101"));
         assert!(cmd.contains("chmod 750"));
         assert!(cmd.contains("chmod 640"));
         assert!(cmd.contains("-prune"));
-        assert!(cmd.contains("chown 61101:61101"));
+        assert!(cmd.contains("chown -h 61101:61101"));
         // acme dirs/certs grouped by agent egid (1000 here).
-        assert!(cmd.contains("chown 61101:1000"));
+        assert!(cmd.contains("chown -h 61101:1000"));
         assert!(cmd.contains("*.crt"));
+        // Same symlink caliber as KERNEL_REPAIR_SCRIPT: kernel dir
+        // and kernels parent must be real directories, and the
+        // whole tree (acme included) is scanned for links — not
+        // the old acme-pruned check — with a failed scan failing
+        // closed via the `links=$(...) && [ -z ... ]` chain.
+        assert!(cmd.contains("[ -d '/var/lib/flyx-agent/kernels/singbox' ]"));
+        assert!(cmd.contains("[ ! -L '/var/lib/flyx-agent/kernels/singbox' ]"));
+        assert!(cmd.contains("[ -d '/var/lib/flyx-agent/kernels' ]"));
+        assert!(cmd.contains("[ ! -L '/var/lib/flyx-agent/kernels' ]"));
+        assert!(cmd.contains("links=$(find '/var/lib/flyx-agent/kernels/singbox' -type l -print)"));
+        assert!(cmd.contains("[ -z \"$links\" ]"));
+        assert!(!cmd.contains("-prune -o -type l"));
+        // Re-checked immediately before every mutating pass (3 main
+        // + 3 acme), exactly like the repair script.
+        assert_eq!(cmd.matches("check_no_symlinks && find").count(), 6);
+        // Every chown is -h; none may follow a swapped-in link.
+        assert_eq!(cmd.matches("-exec chown ").count(), 6);
+        assert_eq!(cmd.matches("-exec chown -h ").count(), 6);
+        // acme is optional (skipped when absent, refused when a
+        // link), and failures are no longer masked by `; true` /
+        // stderr suppression.
+        assert!(cmd.contains("if [ -d '/var/lib/flyx-agent/kernels/singbox'/acme ]"));
+        assert!(cmd.contains("[ ! -L '/var/lib/flyx-agent/kernels/singbox'/acme ]"));
+        assert!(!cmd.contains("; true"));
+        assert!(!cmd.contains("2>/dev/null"));
     }
 
     #[test]
