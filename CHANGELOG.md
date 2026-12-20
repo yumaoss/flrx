@@ -6,6 +6,10 @@
 
 - TOTP 两步验证：个人资料页扫码添加（二维码本地生成）、一次性恢复码、密码登录叠加验证码（通行证/GitHub 不叠加）、管理员可重置他人两步验证；secret 主密钥加密存储，加密备份含、明文备份掩码
 
+## v4.1.14 (2026-12-20)
+
+- 修复无 CAP_CHOWN root agent 下 acme 目录 chown 失败阻断 sing-box 启动
+
 ## v4.1.13 (2026-12-20)
 
 - agent 特权面收敛：helper unit 名随机化、helper 子进程最小 caps、修复脚本 symlink 复检
