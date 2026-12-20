@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.2.0-rc5 (2026-12-20)
+
+- 同步 main v4.1.14 acme chown 修复
+
 ## v4.2.0-rc4 (2026-12-20)
 
 - 同步 main v4.1.13 agent 特权面收敛
