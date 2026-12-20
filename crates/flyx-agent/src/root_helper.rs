@@ -75,9 +75,41 @@ pub fn unique_suffix() -> String {
 /// capability of its own. Spawn fails with EPERM when the
 /// capabilities are absent, which callers treat as "privileged
 /// helper unavailable" and fall back accordingly.
+///
+/// The transient unit itself is a fresh root service created by
+/// PID 1, not a child of the agent: its capabilities come from
+/// the unit properties, not from the (zero-cap) systemd-run
+/// client. They are declared explicitly below so a manager
+/// default (`DefaultCapabilityBoundingSet=`, a restricted
+/// `NoNewPrivileges=` default) cannot silently strip the
+/// CAP_CHOWN/CAP_FOWNER the repair/persist scripts need — the
+/// agent's own capability-restricted unit (root without
+/// CAP_CHOWN) is exactly the deployment that relies on this.
 pub fn root_systemd_run() -> Result<std::process::Command> {
     crate::privs::helper_std_as_root("systemd-run", crate::privs::MASK_NONE)
         .ok_or_else(|| anyhow!("systemd-run 不在可信目录"))
+}
+
+/// systemd-run arguments shared by both root-script entry points:
+/// a collected transient unit whose root script keeps exactly the
+/// capabilities it needs (chown/chmod/traverse for kernel-dir
+/// repair, cp/mv/chmod for upgrade persist, kill/systemctl for
+/// the watchdog) regardless of manager defaults. NoNewPrivileges
+/// must be off or the root execve cap grant is suppressed and the
+/// bounding set never lands in permitted.
+fn transient_run_args(unit_name: &str, wait: bool) -> Vec<String> {
+    let mut args = vec![
+        "--collect".to_string(),
+        "--quiet".to_string(),
+        "--property=CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL"
+            .to_string(),
+        "--property=NoNewPrivileges=no".to_string(),
+        format!("--unit={unit_name}"),
+    ];
+    if wait {
+        args.insert(2, "--wait".to_string());
+    }
+    args
 }
 
 fn transient_unit_name(prefix: &str) -> Result<String> {
@@ -111,19 +143,11 @@ where
     }
     let unit_name = transient_unit_name(unit_prefix)?;
     let mut cmd = root_systemd_run()?;
-    cmd.args([
-        "--collect",
-        "--quiet",
-        "--wait",
-        &format!("--unit={unit_name}"),
-        "/bin/sh",
-        "-c",
-        script,
-        "sh",
-    ])
-    .args(args)
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
+    cmd.args(transient_run_args(&unit_name, true))
+        .args(["/bin/sh", "-c", script, "sh"])
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().context("启动 systemd-run root helper 失败")?;
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -155,20 +179,13 @@ where
 {
     let unit_name = transient_unit_name(unit_prefix)?;
     let mut cmd = root_systemd_run()?;
-    cmd.args([
-        "--collect",
-        "--quiet",
-        &format!("--unit={unit_name}"),
-        "/bin/sh",
-        "-c",
-        script,
-        "sh",
-    ])
-    .args(args)
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .spawn()
-    .context("启动 systemd-run root helper 失败")?;
+    cmd.args(transient_run_args(&unit_name, false))
+        .args(["/bin/sh", "-c", script, "sh"])
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("启动 systemd-run root helper 失败")?;
     Ok(())
 }
 
@@ -247,6 +264,21 @@ mod tests {
             "only {} distinct byte values",
             byte_values.len()
         );
+    }
+
+    #[test]
+    fn transient_run_args_declare_helper_caps() {
+        // The root script's caps must not depend on manager
+        // defaults: a capability-restricted agent (root without
+        // CAP_CHOWN) relies on the transient unit for chown.
+        for wait in [true, false] {
+            let args = transient_run_args("flyx-kernel-perm-singbox-1", wait);
+            assert!(args.iter().any(|a| a
+                == "--property=CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL"));
+            assert!(args.iter().any(|a| a == "--property=NoNewPrivileges=no"));
+            assert!(args.iter().any(|a| a == "--unit=flyx-kernel-perm-singbox-1"));
+            assert_eq!(args.iter().any(|a| a == "--wait"), wait);
+        }
     }
 
     #[test]

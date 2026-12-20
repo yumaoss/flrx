@@ -2733,7 +2733,14 @@ find "$dir" -path "$dir/acme" -prune -o -type f ! -perm /111 \
 # cert presence (kernel gid is not a group the agent belongs to).
 # Private keys / account files stay 600. The whole-tree symlink
 # re-check above already covers this subtree; -type d/-type f
-# never match a symlink itself either.
+# never match a symlink itself either. A missing acme dir is
+# created here (sing-box only) so the retry does not create it
+# agent-owned and then fail chown without CAP_CHOWN; a symlinked
+# acme is left for check_no_symlinks to refuse.
+if [ "$base" = singbox ] && [ ! -e "$dir/acme" ] && [ ! -L "$dir/acme" ]; then
+  check_no_symlinks
+  mkdir "$dir/acme" || exit 29
+fi
 if [ -d "$dir/acme" ] && [ ! -L "$dir/acme" ]; then
   check_no_symlinks
   find "$dir/acme" -type d -exec chown -h "$kuser:$agroup" {} + -exec chmod "$dmode" {} + || exit 29
@@ -2786,17 +2793,25 @@ fn shell_quote(text: &str) -> String {
 /// every chown is `-h` so a path swapped for a link mid-pass does
 /// not change its target's ownership. Fail-closed `&&` chain in a
 /// subshell (the helper function does not leak into the
-/// operator's shell); a missing `acme` dir is simply skipped,
-/// like the script, but real failures are no longer masked.
+/// operator's shell); a missing `acme` dir is created for
+/// sing-box, like the script, and real failures are not masked.
 fn kernel_root_fix_command(dir: &Path, plan: &KernelRepairPlan) -> String {
     let d = shell_quote(&dir.to_string_lossy());
     let p = shell_quote(&dir.parent().unwrap_or(dir).to_string_lossy());
+    let mkdir_acme = if dir.file_name().is_some_and(|n| n == "singbox") {
+        format!(
+            "if [ ! -e {d}/acme ] && [ ! -L {d}/acme ]; then check_no_symlinks && mkdir {d}/acme; fi && "
+        )
+    } else {
+        String::new()
+    };
     format!(
         "( check_no_symlinks() {{ [ -d {d} ] && [ ! -L {d} ] && [ -d {p} ] && [ ! -L {p} ] \
          && links=$(find {d} -type l -print) && [ -z \"$links\" ]; }}; \
          check_no_symlinks && find {d} -path {d}/acme -prune -o -type d -exec chown -h {o}:{g} {{}} + -exec chmod {dm:o} {{}} + && \
          check_no_symlinks && find {d} -path {d}/acme -prune -o -type f -perm /111 -exec chown -h {o}:{g} {{}} + -exec chmod {em:o} {{}} + && \
          check_no_symlinks && find {d} -path {d}/acme -prune -o -type f ! -perm /111 -exec chown -h {o}:{g} {{}} + -exec chmod {fm:o} {{}} + && \
+         {mkdir_acme}\
          if [ -d {d}/acme ] && [ ! -L {d}/acme ]; then \
          check_no_symlinks && find {d}/acme -type d -exec chown -h {ku}:{ag} {{}} + -exec chmod {dm:o} {{}} + && \
          check_no_symlinks && find {d}/acme -type f -name '*.crt' -exec chown -h {ku}:{ag} {{}} + -exec chmod {fm:o} {{}} + && \
@@ -2841,52 +2856,106 @@ fn repair_kernel_dir_permissions(
     )
 }
 
-/// Prepare kernel-dir permissions, auto-repairing once via the root
+/// Prepare kernel-dir permissions, auto-repairing via the root
 /// helper when the failure is permission-shaped (root-era ownership
 /// or over-wide modes a non-root agent cannot chown/chmod back).
 /// `prepare` is the local attempt (prepare_permissions + writable
-/// dirs); after a successful repair it is retried once. When the
-/// helper is unavailable the original error is kept and a root fix
-/// command is appended.
+/// dirs); after a successful repair it is retried. Up to two
+/// repairs run: the first attempt can fail in the tree walk before
+/// `ensure_acme_writable_dir` ever creates a missing `acme` dir, so
+/// the repair (which now pre-creates it for sing-box, but a state
+/// change between repair and retry can still surface a new
+/// permission failure on the retry) must not be the only chance —
+/// a capability-restricted root agent without CAP_CHOWN cannot
+/// chown the freshly created acme dir itself. When the helper is
+/// unavailable the original error is kept and a root fix command
+/// is appended.
 fn prepare_with_root_repair<F>(
     dir: &Path,
     kernel_type: &str,
     ids: Option<(u32, u32)>,
-    mut prepare: F,
+    prepare: F,
 ) -> Result<()>
 where
     F: FnMut() -> Result<()>,
 {
-    let first = match prepare() {
-        Ok(()) => return Ok(()),
-        Err(e) => e,
-    };
-    if !is_permission_failure(&first) {
-        return Err(first);
-    }
     #[cfg(unix)]
     let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
     #[cfg(not(unix))]
     let (euid, egid) = (0, 0);
     let plan = kernel_repair_plan(ids, euid, egid);
-    match repair_kernel_dir_permissions(dir, kernel_type, &plan) {
-        Ok(()) => {
-            warn!(
-                kernel = %kernel_type,
-                dir = %dir.display(),
-                "kernel dir permissions auto-repaired via root helper; retrying start"
-            );
-            prepare().map_err(|e| {
-                anyhow::anyhow!(
-                    "内核目录权限已自动修复但仍无法准备启动：{e:#}（首次失败：{first:#}）"
-                )
-            })
+    prepare_with_repair_fn(dir, kernel_type, &plan, prepare, |plan| {
+        repair_kernel_dir_permissions(dir, kernel_type, plan)
+    })
+}
+
+fn prepare_with_repair_fn<F, R>(
+    dir: &Path,
+    kernel_type: &str,
+    plan: &KernelRepairPlan,
+    mut prepare: F,
+    mut repair: R,
+) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+    R: FnMut(&KernelRepairPlan) -> Result<()>,
+{
+    let mut first: Option<anyhow::Error> = None;
+    for attempt in 0..=2 {
+        match prepare() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if !is_permission_failure(&e) {
+                    return Err(e);
+                }
+                if first.is_none() {
+                    first = Some(anyhow::anyhow!("{e:#}"));
+                }
+                if attempt == 2 {
+                    return Err(anyhow::anyhow!(
+                        "内核目录权限已自动修复但仍无法准备启动：{e:#}（首次失败：{:#}）",
+                        first.as_ref().unwrap()
+                    ));
+                }
+                match repair(plan) {
+                    Ok(()) => {
+                        warn!(
+                            kernel = %kernel_type,
+                            dir = %dir.display(),
+                            attempt = attempt + 1,
+                            "kernel dir permissions auto-repaired via root helper; retrying start"
+                        );
+                    }
+                    Err(helper) => {
+                        return Err(anyhow::anyhow!(
+                            "{e:#}；自动修复不可用（{helper:#}）。请以 root 执行：{}",
+                            kernel_root_fix_command(dir, plan)
+                        ));
+                    }
+                }
+            }
         }
-        Err(helper) => Err(anyhow::anyhow!(
-            "{first:#}；自动修复不可用（{helper:#}）。请以 root 执行：{}",
-            kernel_root_fix_command(dir, &plan)
-        )),
     }
+    unreachable!("prepare loop returns on every path")
+}
+
+/// A kernel-writable dir is usable as-is when the kernel uid owns
+/// it with owner rwx and a mode no broader than desired (no
+/// special bits), whatever group it carries. Group/mode exactness
+/// (acme: agent egid + 0750) only serves the agent's cert-presence
+/// inspection, which already degrades to Unknown instead of a
+/// false "unissued" report when unreadable — it must never block
+/// the kernel start on a capability-restricted agent (root without
+/// CAP_CHOWN/CAP_FOWNER) that cannot chown/chmod a legacy
+/// kernel:kernel 0700 store into the exact shape. Migration to
+/// the exact shape still happens whenever chown/chmod succeed.
+fn writable_dir_usable(uid: u32, mode: u32, ids: Option<(u32, u32)>, desired_mode: u32) -> bool {
+    let Some((kernel_uid, _)) = ids else {
+        return false;
+    };
+    uid == kernel_uid
+        && mode & 0o700 == 0o700
+        && kernel_privs::mode_within(mode, desired_mode)
 }
 
 /// Create a kernel-writable directory (sing-box ACME store, mita
@@ -2900,7 +2969,9 @@ where
 /// `ids` is (owner, group). `exact_mode` requires the mode to match
 /// exactly (acme: agent group-read must actually be present, a
 /// legacy 0700 must be migrated); otherwise a kernel-owned mode no
-/// broader than desired is accepted as-is (mita run dir).
+/// broader than desired is accepted as-is (mita run dir). Either
+/// way, a usable kernel-owned dir (see `writable_dir_usable`) is
+/// accepted when chown/chmod are denied (no CAP_CHOWN/CAP_FOWNER).
 fn ensure_kernel_writable_dir(
     dir: &Path,
     ids: Option<(u32, u32)>,
@@ -2933,13 +3004,36 @@ fn ensure_kernel_writable_dir(
     use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
     let meta = std::fs::symlink_metadata(dir)?;
     let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let current_mode = meta.permissions().mode() & 0o7777;
+    // Usable kernel-owned state is accepted when the exact-shape
+    // migration is denied; checked against a fresh stat at each
+    // failure point, never assumed from the pre-chown snapshot.
+    let usable_now = |dir: &Path| -> bool {
+        std::fs::symlink_metadata(dir).is_ok_and(|m| {
+            m.is_dir()
+                && !m.file_type().is_symlink()
+                && writable_dir_usable(m.uid(), m.permissions().mode() & 0o7777, ids, mode)
+        })
+    };
     if let Some((uid, gid)) = ids {
         if meta.uid() != uid || meta.gid() != gid {
-            chown(dir, Some(uid), Some(gid))
-                .with_context(|| format!("chown {} 失败", dir.display()))?;
+            if let Err(e) = chown(dir, Some(uid), Some(gid)) {
+                // EPERM (no CAP_CHOWN) does not reliably map to
+                // ErrorKind::PermissionDenied; check the raw errno.
+                if matches!(e.raw_os_error(), Some(1) | Some(13)) && usable_now(dir) {
+                    warn!(
+                        dir = %dir.display(),
+                        uid = meta.uid(),
+                        gid = meta.gid(),
+                        mode = format!("{:o}", current_mode),
+                        "kernel-writable dir already usable; accepting without chown (no CAP_CHOWN)"
+                    );
+                    return Ok(());
+                }
+                return Err(e).with_context(|| format!("chown {} 失败", dir.display()));
+            }
         }
     }
-    let current_mode = meta.permissions().mode() & 0o7777;
     if current_mode != mode {
         // Kernel-owned with a mode no broader than desired: the
         // agent cannot chmod it and does not need to (non-exact).
@@ -2949,11 +3043,20 @@ fn ensure_kernel_writable_dir(
         }
         match std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e) if matches!(e.raw_os_error(), Some(1) | Some(13)) => {
                 // Not the owner (kernel uid owns it) and no
                 // CAP_FOWNER: with CAP_CHOWN the agent can take
                 // ownership, chmod, and hand it back. Without
-                // CAP_CHOWN this fails and the caller root-repairs.
+                // CAP_CHOWN a usable dir is accepted as-is; only a
+                // genuinely unusable one fails into root repair.
+                if usable_now(dir) {
+                    warn!(
+                        dir = %dir.display(),
+                        mode = format!("{:o}", current_mode),
+                        "kernel-writable dir already usable; accepting without chmod (no CAP_FOWNER/CAP_CHOWN)"
+                    );
+                    return Ok(());
+                }
                 let Some((uid, gid)) = ids.filter(|(uid, _)| *uid != euid) else {
                     return Err(e).with_context(|| format!("设置 {} 权限失败", dir.display()));
                 };
@@ -4555,11 +4658,19 @@ mod tests {
                 "mutating pass not preceded by symlink re-check: {pass}"
             );
         }
-        // Plus the re-check before the ancestor chmod and the final
-        // one before success is reported: 6 passes + 2 = 8 calls
-        // (the definition line is `check_no_symlinks() {`, so it is
-        // not counted by the trailing-newline pattern).
-        assert_eq!(KERNEL_REPAIR_SCRIPT.matches("check_no_symlinks\n").count(), 8);
+        // Plus the re-check before the acme mkdir, before the
+        // ancestor chmod and the final one before success is
+        // reported: 6 passes + 3 = 9 calls (the definition line is
+        // `check_no_symlinks() {`, so it is not counted by the
+        // trailing-newline pattern).
+        assert_eq!(KERNEL_REPAIR_SCRIPT.matches("check_no_symlinks\n").count(), 9);
+        // Missing acme is created by the repair (sing-box only) so
+        // the retry cannot create it agent-owned and fail chown
+        // without CAP_CHOWN; a symlinked acme is never mkdir'd over.
+        assert!(KERNEL_REPAIR_SCRIPT.contains(
+            "if [ \"$base\" = singbox ] && [ ! -e \"$dir/acme\" ] && [ ! -L \"$dir/acme\" ]; then"
+        ));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("mkdir \"$dir/acme\" || exit 29"));
         assert!(KERNEL_REPAIR_SCRIPT.contains("check_no_symlinks\nexit 0"));
         // Every chown is -h: a path swapped for a link mid-pass
         // must not have its target's ownership changed.
@@ -4623,13 +4734,103 @@ mod tests {
         // Every chown is -h; none may follow a swapped-in link.
         assert_eq!(cmd.matches("-exec chown ").count(), 6);
         assert_eq!(cmd.matches("-exec chown -h ").count(), 6);
-        // acme is optional (skipped when absent, refused when a
-        // link), and failures are no longer masked by `; true` /
-        // stderr suppression.
+        // Missing acme is created for sing-box (like the repair
+        // script); a symlinked acme is refused by the scan, and
+        // failures are no longer masked by `; true` / stderr
+        // suppression.
+        assert!(cmd.contains("mkdir '/var/lib/flyx-agent/kernels/singbox'/acme"));
         assert!(cmd.contains("if [ -d '/var/lib/flyx-agent/kernels/singbox'/acme ]"));
         assert!(cmd.contains("[ ! -L '/var/lib/flyx-agent/kernels/singbox'/acme ]"));
         assert!(!cmd.contains("; true"));
         assert!(!cmd.contains("2>/dev/null"));
+    }
+
+    #[test]
+    fn writable_dir_usable_accepts_kernel_owned_within_mode() {
+        let ids = Some((61101, 1000)); // kernel uid, agent egid
+        // Exact shape and legacy kernel:kernel 0700 both usable:
+        // group exactness only serves cert-presence inspection.
+        assert!(writable_dir_usable(61101, 0o750, ids, 0o750));
+        assert!(writable_dir_usable(61101, 0o700, ids, 0o750));
+        // Not kernel-owned, kernel cannot write, broader than
+        // desired, special bits, or AsAgent: not usable.
+        assert!(!writable_dir_usable(0, 0o750, ids, 0o750));
+        assert!(!writable_dir_usable(61101, 0o500, ids, 0o750));
+        assert!(!writable_dir_usable(61101, 0o755, ids, 0o750));
+        assert!(!writable_dir_usable(61101, 0o2750, ids, 0o750));
+        assert!(!writable_dir_usable(61101, 0o700, None, 0o750));
+    }
+
+    #[test]
+    fn acme_usable_legacy_group_does_not_block_start() {
+        // Legacy acme owned by the kernel uid with a foreign group
+        // and 0700: migration to agent-group 0750 is attempted,
+        // but where chown is denied (no CAP_CHOWN) the usable
+        // state must be accepted instead of failing the start.
+        // (As root the migration simply succeeds; either way Ok.)
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-acme-usable-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let acme = dir.join("acme");
+        std::fs::create_dir_all(&acme).unwrap();
+        std::fs::set_permissions(&acme, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let euid = unsafe { libc::geteuid() };
+        ensure_acme_writable_dir(&acme, Some((euid, 61101))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_with_repair_fn_repairs_twice_for_late_acme_failure() {
+        // First attempt fails in the tree walk (acme not yet
+        // created), repair succeeds, retry creates acme agent-owned
+        // and fails chown (no CAP_CHOWN): a second repair must run
+        // instead of surfacing 已自动修复但仍无法准备启动.
+        let plan = kernel_repair_plan(Some((61101, 61101)), 0, 0);
+        let mut attempts = 0;
+        let mut repairs = 0;
+        prepare_with_repair_fn(
+            Path::new("/var/lib/flyx-agent/kernels/singbox"),
+            "singbox",
+            &plan,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(anyhow::anyhow!(std::io::Error::from_raw_os_error(1))
+                        .context("chown 内核路径失败: /var/lib/flyx-agent/kernels/singbox"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                repairs += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(repairs, 2);
+        // Permission failure that never clears: bounded at two
+        // repairs, then the 已自动修复 error surfaces.
+        let mut repairs = 0;
+        let err = prepare_with_repair_fn(
+            Path::new("/var/lib/flyx-agent/kernels/singbox"),
+            "singbox",
+            &plan,
+            || {
+                Err(anyhow::anyhow!(std::io::Error::from_raw_os_error(1))
+                    .context("chown /var/lib/flyx-agent/kernels/singbox/acme 失败"))
+            },
+            |_| {
+                repairs += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(repairs, 2);
+        assert!(format!("{err:#}").contains("已自动修复但仍无法准备启动"));
     }
 
     #[test]
