@@ -1026,7 +1026,10 @@ async fn dispatch_command(
             kernel.stop_all().await;
             tokio::spawn(async {
                 sleep(Duration::from_millis(500)).await;
-                if let Ok(mut c) = crate::privs::helper_tokio("systemctl") {
+                // systemctl is authorized by uid over D-Bus; no cap helps or is needed.
+                if let Ok(mut c) =
+                    crate::privs::helper_tokio("systemctl", crate::privs::MASK_NONE)
+                {
                     let _ = c
                         .args(["disable", "--now", "flyx-agent"])
                         .output()

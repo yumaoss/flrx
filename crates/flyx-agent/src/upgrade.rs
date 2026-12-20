@@ -894,8 +894,17 @@ restore_file() {
     actual=$(sha256sum "$bak" 2>/dev/null | awk '{print $1}')
     [ -n "$expected" ] && [ "$expected" = "$actual" ] || return 1
   fi
-  tmp="$target.rollback.$$"
-  cp "$bak" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$target"
+  # mktemp in the target's own directory: O_EXCL creation with an
+  # unpredictable name, so a pre-planted symlink at a guessed
+  # predictable (e.g. PID-based) path cannot redirect this
+  # (possibly root) cp/chmod onto another file, and the final mv
+  # stays an atomic same-filesystem rename.
+  tmp=$(mktemp "$(dirname "$target")/.flyx-agent.rollback.XXXXXX") || return 1
+  if cp "$bak" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$target"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
 }
 case "$mode" in
   systemd)
@@ -1014,17 +1023,33 @@ staged="$1"; target="$2"; expected="$3"
 actual=$(sha256sum "$staged" 2>/dev/null | awk '{print $1}')
 [ -n "$actual" ] && [ "$actual" = "$expected" ] || exit 12
 dir=$(dirname "$target")
+# Every temp file is mktemp-created (O_EXCL, unpredictable name)
+# in the target's own directory: a pre-planted symlink at a
+# guessed predictable (e.g. PID-based) path must not redirect
+# this root cp / sidecar redirection onto another file, and each
+# final mv stays an atomic same-filesystem rename (which also
+# replaces, never follows, a symlink planted at the destination).
 if [ -f "$target" ]; then
-  bak_tmp="$target.bak.tmp.$$"
-  cp "$target" "$bak_tmp" && chmod 755 "$bak_tmp" && mv -f "$bak_tmp" "$target.bak" || exit 13
+  bak_tmp=$(mktemp "$dir/.flyx-agent.bak.XXXXXX") || exit 13
+  cp "$target" "$bak_tmp" && chmod 755 "$bak_tmp" && mv -f "$bak_tmp" "$target.bak" \
+    || { rm -f "$bak_tmp"; exit 13; }
   bak_hash=$(sha256sum "$target.bak" 2>/dev/null | awk '{print $1}')
   if [ -n "$bak_hash" ]; then
-    printf '%s  %s\n' "$bak_hash" "$(basename "$target").bak" > "$target.bak.sha256.tmp.$$" \
-      && mv -f "$target.bak.sha256.tmp.$$" "$target.bak.sha256"
+    # Best-effort like before (a sidecar failure must not fail the
+    # install), but never write through a guessed path. chmod 644:
+    # mktemp creates 0600, and a non-root watchdog fallback must
+    # still be able to read the sidecar to verify the rollback.
+    sidecar_tmp=$(mktemp "$dir/.flyx-agent.bak.sha256.XXXXXX") || sidecar_tmp=""
+    if [ -n "$sidecar_tmp" ]; then
+      printf '%s  %s\n' "$bak_hash" "$(basename "$target").bak" > "$sidecar_tmp" \
+        && chmod 644 "$sidecar_tmp" \
+        && mv -f "$sidecar_tmp" "$target.bak.sha256" \
+        || rm -f "$sidecar_tmp"
+    fi
   fi
 fi
-tmp="$dir/.flyx-agent.install.$$"
-cp "$staged" "$tmp" || exit 14
+tmp=$(mktemp "$dir/.flyx-agent.install.XXXXXX") || exit 14
+cp "$staged" "$tmp" || { rm -f "$tmp"; exit 14; }
 chmod 755 "$tmp" || { rm -f "$tmp"; exit 15; }
 installed=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
 [ "$installed" = "$expected" ] || { rm -f "$tmp"; exit 16; }
@@ -1094,7 +1119,15 @@ fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
     }
     let mut cmd = std::process::Command::new("/bin/sh");
     crate::privs::clean_env_std(&mut cmd);
-    crate::privs::harden_std(&mut cmd, crate::privs::ChildPrivs::Helper);
+    // The watchdog script needs no capability: systemctl is
+    // authorized by uid over D-Bus, restore_file works by file
+    // ownership, and kill -0 targets the agent's own uid. It must
+    // not inherit the ambient set (CAP_SETUID would make this
+    // long-lived shell a root-equivalent), so converge to none.
+    crate::privs::harden_std(
+        &mut cmd,
+        crate::privs::ChildPrivs::Helper(crate::privs::MASK_NONE),
+    );
     cmd.arg("-c")
         .arg(WATCHDOG_SCRIPT)
         .args(&script_args)
@@ -1138,7 +1171,7 @@ fn schedule_restart(exec_path: PathBuf, in_place: bool, bak: PathBuf) {
         if in_place {
             if let Some(unit) = unit {
                 info!(%unit, "restarting agent via systemd after upgrade");
-                let out = match crate::privs::helper_tokio("systemctl") {
+                let out = match crate::privs::helper_tokio("systemctl", crate::privs::MASK_NONE) {
                     Ok(mut c) => c.args(["restart", &unit]).output().await,
                     Err(e) => Err(std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string())),
                 };
@@ -1848,6 +1881,41 @@ mod tests {
         assert!(PERSIST_SCRIPT.contains("$target.bak"));
         assert!(PERSIST_SCRIPT.contains("chmod 755"));
         assert!(PERSIST_SCRIPT.contains("mv -f \"$tmp\" \"$target\""));
+        // No predictable PID-based temp names anywhere: a symlink
+        // pre-planted at a guessed path must not redirect the root
+        // cp or the sidecar redirection. All three temps (backup,
+        // sidecar, install) are mktemp-created in the target dir.
+        assert!(!PERSIST_SCRIPT.contains("$$"));
+        for template in [
+            "mktemp \"$dir/.flyx-agent.bak.XXXXXX\"",
+            "mktemp \"$dir/.flyx-agent.bak.sha256.XXXXXX\"",
+            "mktemp \"$dir/.flyx-agent.install.XXXXXX\"",
+        ] {
+            assert!(PERSIST_SCRIPT.contains(template), "missing {template}");
+        }
+        // The sidecar is written only into the mktemp file (never
+        // redirected onto a guessed path) and made world-readable:
+        // mktemp's 0600 would lock out a non-root watchdog fallback
+        // verifying the rollback hash.
+        assert!(PERSIST_SCRIPT.contains("> \"$sidecar_tmp\""));
+        assert!(PERSIST_SCRIPT.contains("chmod 644 \"$sidecar_tmp\""));
+        assert!(PERSIST_SCRIPT.contains("mv -f \"$sidecar_tmp\" \"$target.bak.sha256\""));
+        // Failure exits keep their codes and clean up their temp.
+        assert!(PERSIST_SCRIPT.contains("rm -f \"$bak_tmp\"; exit 13"));
+        assert!(PERSIST_SCRIPT.contains("rm -f \"$tmp\"; exit 14"));
+    }
+
+    #[test]
+    fn watchdog_script_rollback_uses_mktemp() {
+        // Same rule for the rollback restore: no predictable
+        // PID-based temp name a pre-planted symlink could hijack;
+        // mktemp in the target's directory, atomic mv, cleanup and
+        // a failing return on any step.
+        assert!(!WATCHDOG_SCRIPT.contains("$$"));
+        assert!(WATCHDOG_SCRIPT
+            .contains("mktemp \"$(dirname \"$target\")/.flyx-agent.rollback.XXXXXX\""));
+        assert!(WATCHDOG_SCRIPT.contains("mv -f \"$tmp\" \"$target\""));
+        assert!(WATCHDOG_SCRIPT.contains("rm -f \"$tmp\""));
     }
 
     #[test]

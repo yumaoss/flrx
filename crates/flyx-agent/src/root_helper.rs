@@ -33,52 +33,51 @@ pub fn systemd_unit() -> Option<String> {
     None
 }
 
-/// Unique suffix for transient unit names / temp files.
+/// Unique suffix for transient unit names / temp files:
+/// `{pid}-{counter}-{128-bit random hex}`.
+///
+/// The pid is kept only so a leaked unit/temp name can be traced
+/// back to the agent process that created it, and the counter only
+/// guarantees distinct names within this process; neither is
+/// entropy. Unpredictability comes from 16 random bytes (128 bits,
+/// above the 64-bit floor) drawn from `rand`'s OS-seeded CSPRNG
+/// (`thread_rng`), so a local attacker cannot predict the next
+/// transient unit name to squat it or pre-plant a temp path.
+/// There is deliberately no time/pid fallback: if the OS RNG is
+/// unavailable `thread_rng` fails closed instead of minting a
+/// guessable name.
 pub fn unique_suffix() -> String {
+    use rand::RngCore;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let mut random = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut random);
+    let random_hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
     format!(
         "{}-{}-{}",
         std::process::id(),
-        nanos,
-        COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        COUNTER.fetch_add(1, AtomicOrdering::Relaxed),
+        random_hex
     )
 }
 
-/// Become root in the child before exec (ambient CAP_SETUID from
-/// the unit), so `systemd-run` talks to PID 1 as root and the
-/// transient unit is allowed. No-op when already root; hard error
-/// when the capability is absent, which callers treat as
-/// "privileged helper unavailable" and fall back accordingly.
-#[cfg(unix)]
-fn root_pre_exec(cmd: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::geteuid() != 0 {
-                if libc::setgid(0) != 0 || libc::setuid(0) != 0 || libc::geteuid() != 0 {
-                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
-                }
-            }
-            Ok(())
-        });
-    }
-}
-
-/// Build a `systemd-run` command that runs as root (see
-/// [`root_pre_exec`]). The binary is resolved only from trusted
-/// system directories; environment is cleared.
+/// Build a `systemd-run` command that runs as root, so it talks
+/// to PID 1 as root and the transient unit is allowed. The binary
+/// is resolved only from trusted system directories; environment
+/// is cleared.
+///
+/// Ordering is load-bearing and encapsulated in
+/// `privs::helper_std_as_root`'s single pre_exec closure: the
+/// child first becomes root with the ambient CAP_SETGID/CAP_SETUID
+/// (converging capabilities first would drop exactly those), and
+/// only then are ambient/permitted converged — to MASK_NONE,
+/// because PID 1 authorizes by uid 0 and `systemd-run` needs no
+/// capability of its own. Spawn fails with EPERM when the
+/// capabilities are absent, which callers treat as "privileged
+/// helper unavailable" and fall back accordingly.
 pub fn root_systemd_run() -> Result<std::process::Command> {
-    let mut cmd = crate::privs::helper_std("systemd-run")
-        .ok_or_else(|| anyhow!("systemd-run 不在可信目录"))?;
-    crate::privs::clean_env_std(&mut cmd);
-    #[cfg(unix)]
-    root_pre_exec(&mut cmd);
-    Ok(cmd)
+    crate::privs::helper_std_as_root("systemd-run", crate::privs::MASK_NONE)
+        .ok_or_else(|| anyhow!("systemd-run 不在可信目录"))
 }
 
 fn transient_unit_name(prefix: &str) -> Result<String> {
@@ -176,6 +175,79 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The random segment is the last `-`-separated field.
+    fn random_segment(suffix: &str) -> &str {
+        suffix.rsplit('-').next().unwrap()
+    }
+
+    #[test]
+    fn unique_suffix_format_keeps_pid_and_random_hex() {
+        let suffix = unique_suffix();
+        let parts: Vec<&str> = suffix.split('-').collect();
+        assert_eq!(parts.len(), 3, "suffix: {suffix}");
+        // Pid segment retained for tracing leaked names.
+        assert_eq!(parts[0], std::process::id().to_string());
+        // Counter segment is a plain decimal.
+        assert!(parts[1].parse::<u64>().is_ok(), "suffix: {suffix}");
+        // Random segment: 32 lowercase hex chars = 128 bits.
+        assert_eq!(parts[2].len(), 32, "suffix: {suffix}");
+        assert!(
+            parts[2]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "suffix: {suffix}"
+        );
+        // Whole suffix stays within systemd unit / filename charset.
+        assert!(
+            suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "suffix: {suffix}"
+        );
+        let unit = transient_unit_name("flyx-upgrade-install").unwrap();
+        assert!(unit.starts_with("flyx-upgrade-install-"), "unit: {unit}");
+        assert_eq!(random_segment(&unit).len(), 32, "unit: {unit}");
+    }
+
+    #[test]
+    fn unique_suffix_does_not_repeat() {
+        let a = unique_suffix();
+        let b = unique_suffix();
+        assert_ne!(a, b);
+        // Not just the counter moving: the random segments differ
+        // too (a 128-bit collision here is negligible).
+        assert_ne!(random_segment(&a), random_segment(&b));
+    }
+
+    #[test]
+    fn unique_suffix_random_segment_has_full_entropy_shape() {
+        use std::collections::HashSet;
+        // Length is the entropy guarantee (32 hex chars = 128
+        // bits, checked in the format test); this sample checks
+        // the wiring: segments are neither constant/zero-filled
+        // nor drawn from a tiny space.
+        let segments: Vec<String> = (0..128)
+            .map(|_| random_segment(&unique_suffix()).to_string())
+            .collect();
+        let distinct: HashSet<&String> = segments.iter().collect();
+        assert_eq!(distinct.len(), segments.len());
+        assert!(segments.iter().all(|s| s.len() == 32));
+        assert!(segments.iter().all(|s| s.bytes().any(|b| b != b'0')));
+        // 128 samples x 16 bytes: a real RNG yields ~all 256 byte
+        // values; a stuck/truncated source would not clear 200.
+        let mut byte_values = HashSet::new();
+        for segment in &segments {
+            for pair in segment.as_bytes().chunks_exact(2) {
+                let byte =
+                    u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+                byte_values.insert(byte);
+            }
+        }
+        assert!(
+            byte_values.len() > 200,
+            "only {} distinct byte values",
+            byte_values.len()
+        );
+    }
 
     #[test]
     fn transient_unit_name_validates_prefix() {

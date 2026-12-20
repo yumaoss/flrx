@@ -248,7 +248,14 @@ pub async fn traceroute(req: TracerouteRequest) -> serde_json::Value {
     };
 
     let tool = if has_traceroute_bin() { "traceroute" } else { "tracepath" };
-    let mut cmd = match crate::privs::helper_tokio(tool) {
+    // traceroute receives ICMP replies on a raw socket (NET_RAW);
+    // tracepath is unprivileged (UDP + IP_RECVERR) and gets nothing.
+    let mask = if tool == "traceroute" {
+        crate::privs::MASK_NET_RAW
+    } else {
+        crate::privs::MASK_NONE
+    };
+    let mut cmd = match crate::privs::helper_tokio(tool, mask) {
         Ok(mut c) => {
             c.args(traceroute_args(target_ip, max_hops, tool == "traceroute"));
             c
@@ -322,7 +329,10 @@ pub async fn service_monitor_check(req: ServiceCheckRequest) -> serde_json::Valu
                 match resolve_validated(target, 0, req.allow_private, None).await {
                     Err(reason) => (false, reason),
                     Ok(addr) => {
-                        let mut cmd = match crate::privs::helper_tokio("ping") {
+                        let mut cmd = match crate::privs::helper_tokio(
+                            "ping",
+                            crate::privs::MASK_NET_RAW,
+                        ) {
                             Ok(c) => c,
                             Err(e) => {
                                 return json!({
