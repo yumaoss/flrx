@@ -10,6 +10,15 @@ ExecStart=/usr/local/bin/flyx-panel --self-upgrade-apply
 EnvironmentFile=-/etc/flyx-panel/env
 UMask=0027
 TimeoutStartSec=900
+# Declare the helper's caps explicitly, same caliber as the agent
+# root helper: replacing root-owned binaries/frontend needs
+# chown (root:flyx) + chmod/traverse, rollback may kill. Without
+# this, a manager DefaultCapabilityBoundingSet= restriction would
+# silently strip them and the upgrade would abort mid-flight.
+# NoNewPrivileges must stay off or the root execve cap grant is
+# suppressed and the bounding set never lands in permitted.
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
+NoNewPrivileges=no
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectHome=yes

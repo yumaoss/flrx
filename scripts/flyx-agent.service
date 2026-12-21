@@ -54,7 +54,11 @@ ProtectHome=yes
 # /proc/sys/net must stay writable for ip_forward + tune, which is also
 # why ProtectKernelTunables is NOT set (it would remount /proc/sys ro and
 # break tune). ProtectKernelModules/Logs/ControlGroups cover the rest.
-ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d/99-flyx-tune.conf /proc/sys/net
+# -/run/mita: mita (mieru) binds its RPC socket there; the `-`
+# prefix ignores a missing dir at namespace setup (tmpfs + no
+# tmpfiles run yet) instead of failing the whole service — the
+# agent's root-repair loop pre-creates it then.
+ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d/99-flyx-tune.conf /proc/sys/net -/run/mita
 ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm
 PrivateDevices=yes
 ProtectKernelModules=yes

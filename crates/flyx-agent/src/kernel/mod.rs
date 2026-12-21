@@ -2609,12 +2609,15 @@ fn kernel_repair_plan(ids: Option<(u32, u32)>, euid: u32, egid: u32) -> KernelRe
 /// Only permission-shaped failures are eligible for the root repair:
 /// EPERM/EACCES anywhere in the chain, or our own ownership/mode
 /// messages (kernel-owned-but-too-wide carries no io error).
+/// EROFS counts too: under ProtectSystem=strict a missing
+/// `/run/mita` cannot be created inside the agent's mount
+/// namespace, but the root helper (outside it) can pre-create it.
 /// Symlink/tampering refusals must never trigger a root chown.
 fn is_permission_failure(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             if io.kind() == std::io::ErrorKind::PermissionDenied
-                || matches!(io.raw_os_error(), Some(1) | Some(13))
+                || matches!(io.raw_os_error(), Some(1) | Some(13) | Some(30))
             {
                 return true;
             }
@@ -2681,6 +2684,8 @@ fn validate_kernel_dir_for_repair(dir: &Path, kernel_type: &str) -> Result<()> {
 /// planted mid-repair aborts before the next chown/chmod, normalizes
 /// the sing-box `acme` store separately (kernel-owned; dirs/certs
 /// group=agent egid 0750/0640 for presence checks, keys 0600),
+/// pre-creates/normalizes the mieru `/run/mita` socket dir
+/// (kernel-owned 0755; tmpfs, so missing is normal after reboot),
 /// ownership/modes, makes the two ancestors traverse-only (0711,
 /// same as prepare_permissions), then verifies the result.
 const KERNEL_REPAIR_SCRIPT: &str = r#"
@@ -2749,6 +2754,25 @@ if [ -d "$dir/acme" ] && [ ! -L "$dir/acme" ]; then
   check_no_symlinks
   find "$dir/acme" -type f ! -name '*.crt' -exec chown -h "$kuser:$kgroup" {} + -exec chmod 600 {} + || exit 29
 fi
+# mita RPC socket dir: same trap as acme, one level further out.
+# /run is tmpfs, so a missing /run/mita is the normal post-reboot
+# state when tmpfiles did not run; an agent without CAP_CHOWN
+# (capability-restricted root, or flyx-agent) that creates it
+# itself then cannot chown it to the kernel uid and mieru never
+# starts. Pre-create/normalize it here as root (fixed path only,
+# symlink/non-dir refused, contents untouched — stale sockets are
+# mita's to unlink).
+if [ "$base" = mieru ]; then
+  if [ -L /run/mita ]; then exit 35; fi
+  if [ ! -e /run/mita ]; then
+    check_no_symlinks
+    mkdir /run/mita || exit 35
+  fi
+  [ -d /run/mita ] && [ ! -L /run/mita ] || exit 35
+  check_no_symlinks
+  chown -h "$kuser:$kgroup" /run/mita || exit 35
+  chmod 755 /run/mita || exit 35
+fi
 check_no_symlinks
 # Ancestors traverse-only, mirroring prepare_permissions; never
 # touch shallow paths (depth guard keeps / and /var out).
@@ -2794,13 +2818,29 @@ fn shell_quote(text: &str) -> String {
 /// not change its target's ownership. Fail-closed `&&` chain in a
 /// subshell (the helper function does not leak into the
 /// operator's shell); a missing `acme` dir is created for
-/// sing-box, like the script, and real failures are not masked.
+/// sing-box and a missing `/run/mita` for mieru, like the script,
+/// the two ancestors are made traverse-only (0711) like the
+/// script — without that, an operator stuck on an ancestor mode
+/// pastes the command, it "succeeds", and the start fails the
+/// same way forever — and real failures are not masked.
 fn kernel_root_fix_command(dir: &Path, plan: &KernelRepairPlan) -> String {
     let d = shell_quote(&dir.to_string_lossy());
     let p = shell_quote(&dir.parent().unwrap_or(dir).to_string_lossy());
     let mkdir_acme = if dir.file_name().is_some_and(|n| n == "singbox") {
         format!(
             "if [ ! -e {d}/acme ] && [ ! -L {d}/acme ]; then check_no_symlinks && mkdir {d}/acme; fi && "
+        )
+    } else {
+        String::new()
+    };
+    let fix_mita = if dir.file_name().is_some_and(|n| n == "mieru") {
+        format!(
+            " && [ ! -L /run/mita ] && \
+             if [ ! -e /run/mita ]; then check_no_symlinks && mkdir /run/mita; fi && \
+             [ -d /run/mita ] && [ ! -L /run/mita ] && \
+             check_no_symlinks && chown -h {ku}:{kg} /run/mita && chmod 755 /run/mita",
+            ku = plan.kernel_uid,
+            kg = plan.kernel_gid,
         )
     } else {
         String::new()
@@ -2816,7 +2856,10 @@ fn kernel_root_fix_command(dir: &Path, plan: &KernelRepairPlan) -> String {
          check_no_symlinks && find {d}/acme -type d -exec chown -h {ku}:{ag} {{}} + -exec chmod {dm:o} {{}} + && \
          check_no_symlinks && find {d}/acme -type f -name '*.crt' -exec chown -h {ku}:{ag} {{}} + -exec chmod {fm:o} {{}} + && \
          check_no_symlinks && find {d}/acme -type f ! -name '*.crt' -exec chown -h {ku}:{kg} {{}} + -exec chmod 600 {{}} +; \
-         fi )",
+         fi{fix_mita} && check_no_symlinks && \
+         case {d} in /*/*/*/*) grand=$(dirname {p}); \
+         if [ ! -L {p} ]; then chmod 711 {p}; fi && \
+         if [ \"$grand\" != / ] && [ ! -L \"$grand\" ]; then chmod 711 \"$grand\"; fi ;; esac )",
         o = plan.owner_uid,
         g = plan.group_gid,
         ku = plan.kernel_uid,
@@ -3143,14 +3186,20 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
             // (the rest of the dir stays read-only for it).
             ensure_acme_writable_dir(&k.dir.join("acme"), kernel_ids)?;
         }
+        if k.kernel_type == "mieru" {
+            // mita binds its RPC socket at /var/run/mita/mita.sock
+            // and fails to start when the directory does not exist
+            // (/run is tmpfs, so recreate it on every start). This
+            // must stay inside the repair loop, like acme: outside
+            // it, a missing dir created agent-owned (or not
+            // creatable at all under ProtectSystem=strict) fails
+            // chown without CAP_CHOWN and mieru never starts; the
+            // root repair pre-creates/normalizes /run/mita and the
+            // retry then finds it kernel-owned 0755.
+            ensure_kernel_writable_dir(Path::new("/run/mita"), kernel_ids, 0o755, false)?;
+        }
         Ok(())
     })?;
-    if k.kernel_type == "mieru" {
-        // mita binds its RPC socket at /var/run/mita/mita.sock and
-        // fails to start when the directory does not exist (/run is
-        // tmpfs, so recreate it on every start).
-        ensure_kernel_writable_dir(Path::new("/run/mita"), kernel_ids, 0o755, false)?;
-    }
     let specs = if k.processes.is_empty() {
         vec![ProcessSpec {
             name: k.kernel_type.clone(),
@@ -4577,6 +4626,11 @@ mod tests {
         let eperm = anyhow::anyhow!(std::io::Error::from_raw_os_error(1))
             .context("chown 内核路径失败: /var/lib/flyx-agent/kernels/singbox");
         assert!(is_permission_failure(&eperm));
+        // EROFS: missing /run/mita under ProtectSystem=strict —
+        // the root helper outside the namespace can pre-create it.
+        let erofs = anyhow::anyhow!(std::io::Error::from_raw_os_error(30))
+            .context("创建目录失败: /run/mita");
+        assert!(is_permission_failure(&erofs));
         let wide = anyhow::anyhow!("内核路径 /x 已归内核用户所有但权限 777 过宽，且 agent 无权修正");
         assert!(is_permission_failure(&wide));
         let link = anyhow::anyhow!("内核路径 /x 是符号链接，拒绝启动内核；请检查并移除后重试");
@@ -4659,11 +4713,21 @@ mod tests {
             );
         }
         // Plus the re-check before the acme mkdir, before the
-        // ancestor chmod and the final one before success is
-        // reported: 6 passes + 3 = 9 calls (the definition line is
+        // /run/mita mkdir and its chown, before the ancestor chmod
+        // and the final one before success is reported: 6 passes
+        // + 5 = 11 calls (the definition line is
         // `check_no_symlinks() {`, so it is not counted by the
         // trailing-newline pattern).
-        assert_eq!(KERNEL_REPAIR_SCRIPT.matches("check_no_symlinks\n").count(), 9);
+        assert_eq!(KERNEL_REPAIR_SCRIPT.matches("check_no_symlinks\n").count(), 11);
+        // mieru /run/mita is pre-created/normalized by the repair
+        // (kernel-owned 0755), symlink refused — the acme trap one
+        // level further out, on tmpfs.
+        assert!(KERNEL_REPAIR_SCRIPT.contains("if [ \"$base\" = mieru ]; then"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("if [ -L /run/mita ]; then exit 35; fi"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("mkdir /run/mita || exit 35"));
+        assert!(KERNEL_REPAIR_SCRIPT
+            .contains("chown -h \"$kuser:$kgroup\" /run/mita || exit 35"));
+        assert!(KERNEL_REPAIR_SCRIPT.contains("chmod 755 /run/mita || exit 35"));
         // Missing acme is created by the repair (sing-box only) so
         // the retry cannot create it agent-owned and fail chown
         // without CAP_CHOWN; a symlinked acme is never mkdir'd over.
@@ -4694,7 +4758,7 @@ mod tests {
         // Exit-code contract: per-pass failures stay distinct.
         for code in ["exit 20", "exit 21", "exit 22", "exit 23", "exit 24", "exit 25",
                      "exit 26", "exit 27", "exit 28", "exit 29", "exit 30", "exit 31",
-                     "exit 32", "exit 33", "exit 34"] {
+                     "exit 32", "exit 33", "exit 34", "exit 35"] {
             assert!(KERNEL_REPAIR_SCRIPT.contains(code), "missing {code}");
         }
         // No panel/user input is interpolated into the script text.
@@ -4743,6 +4807,27 @@ mod tests {
         assert!(cmd.contains("[ ! -L '/var/lib/flyx-agent/kernels/singbox'/acme ]"));
         assert!(!cmd.contains("; true"));
         assert!(!cmd.contains("2>/dev/null"));
+        // Ancestors made traverse-only like the repair script, so
+        // an operator stuck on an ancestor mode does not paste a
+        // command that "succeeds" and fails the same way forever.
+        assert!(cmd.contains("grand=$(dirname '/var/lib/flyx-agent/kernels')"));
+        assert!(cmd.contains("chmod 711 '/var/lib/flyx-agent/kernels'"));
+        assert!(cmd.contains("chmod 711 \"$grand\""));
+        // sing-box command must not touch /run/mita.
+        assert!(!cmd.contains("/run/mita"));
+        // mieru variant pre-creates/normalizes /run/mita like the
+        // repair script (symlink refused, kernel-owned 0755).
+        let plan = kernel_repair_plan(Some((61103, 61103)), 0, 0);
+        let cmd = kernel_root_fix_command(
+            Path::new("/var/lib/flyx-agent/kernels/mieru"),
+            &plan,
+        );
+        assert!(cmd.contains("[ ! -L /run/mita ]"));
+        assert!(cmd.contains("mkdir /run/mita"));
+        assert!(cmd.contains("chown -h 61103:61103 /run/mita"));
+        assert!(cmd.contains("chmod 755 /run/mita"));
+        assert!(cmd.contains("chmod 711 '/var/lib/flyx-agent/kernels'"));
+        assert!(!cmd.contains("; true"));
     }
 
     #[test]

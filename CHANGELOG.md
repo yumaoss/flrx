@@ -6,6 +6,10 @@
 
 - TOTP 两步验证：个人资料页扫码添加（二维码本地生成）、一次性恢复码、密码登录叠加验证码（通行证/GitHub 不叠加）、管理员可重置他人两步验证；secret 主密钥加密存储，加密备份含、明文备份掩码
 
+## v4.1.15 (2026-12-21)
+
+- mieru /run/mita 纳入目录修复覆盖；手动修复命令补祖先 chmod；panel 自升级 helper 显式 caps
+
 ## v4.1.14 (2026-12-20)
 
 - 修复无 CAP_CHOWN root agent 下 acme 目录 chown 失败阻断 sing-box 启动
