@@ -91,6 +91,7 @@ panel.example.com {
 
 - 海外节点默认直连 GitHub 下载 agent 包、内核与 geodata，agent 经面板域名 `wss://` 连接。
 - 国内等无法直连 GitHub/443 的节点：先在系统设置填写「面板直连地址」，再在该节点开启「下载走面板通道」，**然后**再生成安装命令——脚本会改经面板缓存拉取 agent 包（面板先从 GitHub 下载、校验并缓存），后续内核/geodata 下载与 agent 升级同样走面板通道、不回退 GitHub。直连面板需明文 `ws://` 时命令会带 `allow_insecure_ws`（应用层 AES-256-GCM 加密仍在，明文仅为外壳；建议在面板机防火墙把直连端口只放行该节点 IP）。
+- agent 以专用系统用户 `flyx-agent` 运行（非 root，能力由 unit 的 AmbientCapabilities 提供），面板一键脚本与手动 `install-agent.sh` 安装同一 unit。存量以 root 运行的旧节点**不会**被面板内 agent 升级强制改单元；重跑一键/手动安装脚本即迁移：先备份旧 unit/config/二进制、停服迁移目录属主、保留同节点现有 config（含本地策略字段）、验证以 `flyx-agent` 用户启动，失败自动回滚到安装前形态。
 - 手动安装亦可：`FLYX_SECRET=<节点密钥> bash scripts/install-agent.sh <面板地址> [ws|wss]`，远程明文 ws 需显式 `FLYX_ALLOW_INSECURE_WS=1`，脚本不会静默放行。
 
 ### 升级

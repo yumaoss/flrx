@@ -1054,6 +1054,246 @@ pub async fn agent_challenge(
     ok(json!({ "challenge": challenge, "expiresIn": 60 }))
 }
 
+/// Canonical agent unit, embedded from the same file
+/// `scripts/install-agent.sh` installs. The panel one-click script
+/// must never drift from it again (it previously ran the agent as
+/// root with no AmbientCapabilities, no CAP_CHOWN and a thinner
+/// sandbox): embedding the file makes alignment structural.
+const AGENT_UNIT: &str = include_str!("../../../../scripts/flyx-agent.service");
+
+/// Build the panel one-click agent install script.
+///
+/// Fresh installs get the canonical non-root unit (User=flyx-agent,
+/// AmbientCapabilities, full bounding set incl. CAP_CHOWN, sysctl
+/// tune file, full sandbox). Re-running it on a legacy root-form
+/// node is the migration path: users are created first (aborting
+/// untouched if that fails), the current unit/config/binary/tune
+/// file are backed up before anything is replaced, the service is
+/// stopped for the ownership migration, an existing config that
+/// already targets this panel/node is preserved (local policy
+/// fields survive), and the result is verified to be active
+/// running as flyx-agent — any failure after migration starts
+/// rolls back unit/config/binary/tune and directory ownership
+/// (root-owned again for a legacy root unit, whose
+/// capability-restricted root has no CAP_DAC_OVERRIDE to read
+/// flyx-agent-owned 0700 dirs). In-panel agent upgrade does not
+/// rewrite the unit, so existing nodes are never force-migrated
+/// by a routine upgrade.
+fn build_agent_install_script(
+    panel_host: &str,
+    scheme: &str,
+    secret: &str,
+    download_block: &str,
+    insecure_ws_warning: &str,
+    allow_insecure_json: &str,
+) -> String {
+    format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+PANEL_ADDR='{panel_host}'
+PANEL_SCHEME='{scheme}'
+NODE_SECRET='{secret}'
+BIN_PATH="/usr/local/bin/flyx-agent"
+CFG_DIR="/etc/flyx-agent"
+DATA_DIR="/var/lib/flyx-agent"
+UNIT_PATH="/etc/systemd/system/flyx-agent.service"
+TUNE_PATH="/etc/sysctl.d/99-flyx-tune.conf"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "请使用 root 权限执行安装脚本" >&2
+  exit 1
+fi
+# Refuse symlinked install dirs/unit: chown -R / cat > would follow
+# them outside the expected tree.
+for p in "$CFG_DIR" "$DATA_DIR" "$UNIT_PATH"; do
+  if [ -L "$p" ]; then
+    echo "拒绝安装: $p 是符号链接，请先移除后重试" >&2
+    exit 1
+  fi
+done
+
+ensure_system_user() {{
+  if id -u "$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! command -v useradd >/dev/null 2>&1; then
+    return 1
+  fi
+  if useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "$1" 2>/dev/null; then
+    return 0
+  fi
+  if command -v groupadd >/dev/null 2>&1; then
+    groupadd --system "$1" 2>/dev/null || true
+  fi
+  useradd --system --no-create-home --shell /usr/sbin/nologin -g "$1" "$1" 2>/dev/null
+}}
+# flyx-agent is mandatory (unit User=) and flyx-kernel is mandatory
+# (unit SupplementaryGroups=; a missing group fails namespace
+# setup). Create both before touching any existing install: if
+# either cannot be created, abort with the old agent still running.
+if ! ensure_system_user flyx-agent; then
+  echo "无法创建系统用户 flyx-agent，agent 服务将无法启动，请手动创建后重试（现有安装未改动）" >&2
+  exit 1
+fi
+if ! ensure_system_user flyx-kernel; then
+  echo "无法创建系统用户 flyx-kernel，agent 服务将无法启动，请手动创建后重试（现有安装未改动）" >&2
+  exit 1
+fi
+# mita (Mieru server) refuses to start without a system user named
+# "mita" (it chowns its RPC socket to it) and needs /run/mita;
+# keep this in step with scripts/install-agent.sh.
+ensure_system_user mita || true
+mkdir -p /run/mita && chown mita:mita /run/mita 2>/dev/null || true
+if [ -d /etc/tmpfiles.d ]; then
+  printf 'd /run/mita 0755 mita mita -\n' > /etc/tmpfiles.d/flyx-mita.conf
+fi
+
+{insecure_ws_warning}if ! command -v nft >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update && apt-get install -y nftables
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y nftables
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y nftables
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache nftables
+  fi
+fi
+
+# Back up the current install (legacy root form or current form)
+# before the binary is replaced, so a failed migration can roll
+# back. Root-only: the config copy contains the node secret.
+BACKUP_DIR="$(mktemp -d /root/.flyx-agent-install-backup.XXXXXX)"
+chmod 700 "$BACKUP_DIR"
+HAD_UNIT=0
+HAD_CONFIG=0
+HAD_BINARY=0
+HAD_TUNE=0
+WAS_ACTIVE=0
+MIGRATION_STARTED=0
+if [ -f "$UNIT_PATH" ]; then cp -a "$UNIT_PATH" "$BACKUP_DIR/flyx-agent.service"; HAD_UNIT=1; fi
+if [ -f "$CFG_DIR/config.json" ]; then cp -a "$CFG_DIR/config.json" "$BACKUP_DIR/config.json"; HAD_CONFIG=1; fi
+if [ -f "$BIN_PATH" ]; then cp -a "$BIN_PATH" "$BACKUP_DIR/flyx-agent"; HAD_BINARY=1; fi
+if [ -f "$TUNE_PATH" ]; then cp -a "$TUNE_PATH" "$BACKUP_DIR/99-flyx-tune.conf"; HAD_TUNE=1; fi
+if systemctl is-active --quiet flyx-agent 2>/dev/null; then WAS_ACTIVE=1; fi
+cleanup_backup() {{ rm -rf "$BACKUP_DIR"; }}
+trap cleanup_backup EXIT
+
+{download_block}
+# From here the install is mutated. Any failure rolls back to the
+# backed-up unit/config/binary/tune file and restores directory
+# ownership for whichever form the restored unit runs as.
+rollback_install() {{
+  set +e
+  echo "安装/迁移失败，正在回滚到安装前状态…" >&2
+  systemctl stop flyx-agent >/dev/null 2>&1
+  if [ "$HAD_BINARY" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent" "$BIN_PATH"; else rm -f "$BIN_PATH"; fi
+  if [ "$HAD_UNIT" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent.service" "$UNIT_PATH"; else rm -f "$UNIT_PATH"; fi
+  mkdir -p "$CFG_DIR" "$DATA_DIR"
+  if [ "$HAD_CONFIG" = 1 ]; then cp -a "$BACKUP_DIR/config.json" "$CFG_DIR/config.json"; else rm -f "$CFG_DIR/config.json"; fi
+  if [ "$HAD_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-flyx-tune.conf" "$TUNE_PATH"; else rm -f "$TUNE_PATH"; fi
+  if [ "$HAD_UNIT" = 1 ] && grep -q '^User=flyx-agent' "$UNIT_PATH"; then
+    chown -R flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
+    if [ "$HAD_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$TUNE_PATH"; fi
+  else
+    chown -R root:root "$CFG_DIR" "$DATA_DIR"
+    if [ "$HAD_TUNE" = 1 ]; then chown root:root "$TUNE_PATH"; fi
+  fi
+  systemctl daemon-reload
+  if [ "$WAS_ACTIVE" = 1 ]; then systemctl restart flyx-agent; fi
+}}
+on_exit() {{
+  rc=$?
+  if [ "$rc" -ne 0 ] && [ "$MIGRATION_STARTED" = 1 ]; then
+    if rollback_install; then
+      cleanup_backup
+    else
+      echo "回滚未完全成功，备份保留在 $BACKUP_DIR，请手动恢复后 systemctl daemon-reload && systemctl restart flyx-agent" >&2
+    fi
+  else
+    cleanup_backup
+  fi
+  exit "$rc"
+}}
+trap on_exit EXIT
+MIGRATION_STARTED=1
+
+# Stop the existing agent before the ownership migration so it
+# does not write state mid-chown. Kernel dirs/configs are
+# re-chowned for the kernel identity on every kernel start, so
+# the recursive chown is safe (same as scripts/install-agent.sh).
+if [ "$WAS_ACTIVE" = 1 ]; then systemctl stop flyx-agent; fi
+mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
+chmod 700 "$CFG_DIR" "$DATA_DIR"
+# The unit narrows ReadWritePaths to this single tune file; it
+# must exist before systemd sets up the mount namespace.
+mkdir -p /etc/sysctl.d
+touch "$TUNE_PATH"
+chown flyx-agent:flyx-agent "$TUNE_PATH"
+chmod 600 "$TUNE_PATH"
+# Preserve an existing config that already targets this panel and
+# node: local policy fields (allow_private_targets,
+# download_hosts) must survive a migration re-run. Anything else
+# is rewritten from the panel-issued values (old copy is in the
+# backup until the install succeeds).
+KEEP_CONFIG=0
+if [ "$HAD_CONFIG" = 1 ] \
+  && grep -Fq "\"$PANEL_ADDR\"" "$CFG_DIR/config.json" \
+  && grep -Fq "\"$NODE_SECRET\"" "$CFG_DIR/config.json" \
+  && grep -Fq "\"$PANEL_SCHEME\"" "$CFG_DIR/config.json"; then
+  KEEP_CONFIG=1
+  echo "保留现有 config.json（面板地址/节点密钥/协议一致，含本地策略字段）"
+fi
+if [ "$KEEP_CONFIG" = 0 ]; then
+  (
+    umask 077
+    cat > "$CFG_DIR/config.json.tmp" <<EOF
+{{
+  "addr": "$PANEL_ADDR",
+  "secret": "$NODE_SECRET",
+  "scheme": "$PANEL_SCHEME",
+  "data_dir": "$DATA_DIR"{allow_insecure_json}
+}}
+EOF
+    chmod 600 "$CFG_DIR/config.json.tmp"
+    mv "$CFG_DIR/config.json.tmp" "$CFG_DIR/config.json"
+  )
+fi
+chown -R flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
+chmod 600 "$CFG_DIR/config.json"
+
+cat > "$UNIT_PATH" <<'FLYX_AGENT_UNIT_EOF'
+{agent_unit}FLYX_AGENT_UNIT_EOF
+chmod 644 "$UNIT_PATH"
+
+systemctl daemon-reload
+systemctl enable flyx-agent
+systemctl restart flyx-agent
+# Verify the agent is actually up as flyx-agent, not silently
+# still root or crash-looping; failure triggers the rollback.
+AGENT_UID="$(id -u flyx-agent)"
+VERIFY_OK=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if systemctl is-active --quiet flyx-agent; then
+    MAIN_PID="$(systemctl show -p MainPID --value flyx-agent 2>/dev/null || echo 0)"
+    if [ -n "$MAIN_PID" ] && [ "$MAIN_PID" != 0 ] && [ -r "/proc/$MAIN_PID/status" ]; then
+      RUN_UID="$(awk '/^Uid:/ {{print $2}}' "/proc/$MAIN_PID/status")"
+      if [ "$RUN_UID" = "$AGENT_UID" ]; then VERIFY_OK=1; break; fi
+    fi
+  fi
+  sleep 1
+done
+if [ "$VERIFY_OK" != 1 ]; then
+  echo "flyx-agent 未以 flyx-agent 用户正常启动，请查看: journalctl -u flyx-agent -n 50" >&2
+  exit 1
+fi
+echo "flyx-agent 已安装并启动（以 flyx-agent 用户运行）！"
+"#,
+        agent_unit = AGENT_UNIT
+    )
+}
+
 pub async fn agent_install_script(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1186,7 +1426,7 @@ esac
 umask 077
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
 {http_warning}TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'rm -rf "$TMP_DIR" "$BACKUP_DIR"' EXIT
 curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/checksums.txt?token={dl_token}' -o "$TMP_DIR/checksums.txt"
 curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/flrx-linux-amd64.tar.gz?token={dl_token}' -o "$TMP_DIR/flrx-linux-amd64.tar.gz"
 EXPECTED_SHA="$(awk '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == "flrx-linux-amd64.tar.gz") {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
@@ -1248,112 +1488,13 @@ mv "$BIN_PATH.tmp" "$BIN_PATH"
         ""
     };
 
-    let script = format!(
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-
-PANEL_ADDR='{panel_host}'
-PANEL_SCHEME='{scheme}'
-NODE_SECRET='{secret}'
-BIN_PATH="/usr/local/bin/flyx-agent"
-CFG_DIR="/etc/flyx-agent"
-DATA_DIR="/var/lib/flyx-agent"
-
-if [ "$(id -u)" -ne 0 ]; then
-  echo "请使用 root 权限执行安装脚本" >&2
-  exit 1
-fi
-
-ensure_system_user() {{
-  if id -u "$1" >/dev/null 2>&1; then
-    return 0
-  fi
-  if ! command -v useradd >/dev/null 2>&1; then
-    return 1
-  fi
-  if useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "$1" 2>/dev/null; then
-    return 0
-  fi
-  if command -v groupadd >/dev/null 2>&1; then
-    groupadd --system "$1" 2>/dev/null || true
-  fi
-  useradd --system --no-create-home --shell /usr/sbin/nologin -g "$1" "$1" 2>/dev/null
-}}
-ensure_system_user flyx-kernel || true
-# mita (Mieru server) refuses to start without a system user named
-# "mita" (it chowns its RPC socket to it) and needs /run/mita;
-# keep this in step with scripts/install-agent.sh.
-ensure_system_user mita || true
-mkdir -p /run/mita && chown mita:mita /run/mita 2>/dev/null || true
-if [ -d /etc/tmpfiles.d ]; then
-  printf 'd /run/mita 0755 mita mita -\n' > /etc/tmpfiles.d/flyx-mita.conf
-fi
-
-{insecure_ws_warning}if ! command -v nft >/dev/null 2>&1; then
-  if command -v apt-get >/dev/null 2>&1; then
-    apt-get update && apt-get install -y nftables
-  elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y nftables
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y nftables
-  elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache nftables
-  fi
-fi
-
-{download_block}
-(
-  umask 077
-  cat > "$CFG_DIR/config.json.tmp" <<EOF
-{{
-  "addr": "$PANEL_ADDR",
-  "secret": "$NODE_SECRET",
-  "scheme": "$PANEL_SCHEME",
-  "data_dir": "$DATA_DIR"{allow_insecure_json}
-}}
-EOF
-  chmod 600 "$CFG_DIR/config.json.tmp"
-  mv "$CFG_DIR/config.json.tmp" "$CFG_DIR/config.json"
-)
-
-cat > /etc/systemd/system/flyx-agent.service <<'EOF'
-[Unit]
-Description=FLYX Kernel-Mode nftables Agent (Rust)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/flyx-agent --config /etc/flyx-agent/config.json
-Restart=always
-RestartSec=3
-TimeoutStopSec=15
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=yes
-ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d /proc/sys/net -/run/mita
-ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm
-PrivateDevices=yes
-ProtectKernelModules=yes
-ProtectClock=yes
-ProtectHostname=yes
-LockPersonality=yes
-RestrictRealtime=yes
-RestrictSUIDSGID=yes
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_KILL CAP_SETUID CAP_SETGID
-UMask=0077
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable flyx-agent
-systemctl restart flyx-agent
-echo "flyx-agent 已安装并启动！"
-"#
+    let script = build_agent_install_script(
+        panel_host,
+        scheme,
+        &secret,
+        &download_block,
+        insecure_ws_warning,
+        allow_insecure_json,
     );
 
     // Every check passed and the script is built: consume the
@@ -2484,5 +2625,86 @@ mod upgrade_tests {
         assert_eq!(map[&1]["B"], (0.0, 100.0, false, 2000));
         assert_eq!(map[&2]["A"].0, 33.0);
         assert!(latest_latency_samples(&conn, &[]).is_empty());
+    }
+
+    #[test]
+    fn agent_install_script_installs_canonical_nonroot_unit() {
+        // The panel one-click script must install exactly the unit
+        // scripts/install-agent.sh installs (embedded verbatim),
+        // not a thinner root-form copy.
+        assert!(AGENT_UNIT.ends_with('\n'));
+        let script = build_agent_install_script(
+            "panel.example.com:6365",
+            "wss",
+            "test-secret",
+            "# download block\n",
+            "",
+            "",
+        );
+        assert!(script.contains(AGENT_UNIT));
+        for needle in [
+            "User=flyx-agent",
+            "Group=flyx-agent",
+            "SupplementaryGroups=flyx-kernel",
+            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL",
+            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL",
+            "ProtectKernelLogs=yes",
+            "ProtectControlGroups=yes",
+            "RestrictNamespaces=yes",
+            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
+            "SystemCallFilter=@system-service setuid setgid setgroups capset prctl",
+            "ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d/99-flyx-tune.conf /proc/sys/net -/run/mita",
+        ] {
+            assert!(script.contains(needle), "missing {needle}");
+        }
+        // Legacy root-form remnants must be gone.
+        assert!(!script.contains("ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d /proc/sys/net"));
+        assert!(!script.contains("ensure_system_user flyx-kernel || true"));
+    }
+
+    #[test]
+    fn agent_install_script_migrates_legacy_root_with_rollback() {
+        let script = build_agent_install_script(
+            "panel.example.com:6365",
+            "wss",
+            "test-secret",
+            "# download block\n",
+            "",
+            "",
+        );
+        for needle in [
+            // Users created mandatorily, before any mutation.
+            "if ! ensure_system_user flyx-agent; then",
+            "if ! ensure_system_user flyx-kernel; then",
+            // Backup of unit/config/binary/tune before replacement.
+            "mktemp -d /root/.flyx-agent-install-backup.XXXXXX",
+            "HAD_UNIT=0",
+            "WAS_ACTIVE=0",
+            "trap cleanup_backup EXIT",
+            // Rollback restores everything and ownership per form.
+            "rollback_install()",
+            "chown -R root:root \"$CFG_DIR\" \"$DATA_DIR\"",
+            "chown -R flyx-agent:flyx-agent \"$CFG_DIR\" \"$DATA_DIR\"",
+            "trap on_exit EXIT",
+            "MIGRATION_STARTED=1",
+            // Tune file created and owned by the agent user.
+            "touch \"$TUNE_PATH\"",
+            "chown flyx-agent:flyx-agent \"$TUNE_PATH\"",
+            // Existing same-node config (local policy) preserved.
+            "KEEP_CONFIG=0",
+            "保留现有 config.json",
+            // Result verified running as flyx-agent.
+            "AGENT_UID=\"$(id -u flyx-agent)\"",
+            "VERIFY_OK=0",
+            "以 flyx-agent 用户运行",
+        ] {
+            assert!(script.contains(needle), "missing {needle}");
+        }
+        // Backup precedes the download block, which precedes the
+        // migration/rollback trap.
+        let backup = script.find("BACKUP_DIR=").unwrap();
+        let download = script.find("# download block").unwrap();
+        let trap = script.find("trap on_exit EXIT").unwrap();
+        assert!(backup < download && download < trap);
     }
 }
