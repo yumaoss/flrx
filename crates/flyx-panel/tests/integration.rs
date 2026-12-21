@@ -399,6 +399,14 @@ async fn full_panel_and_agent_nft_flow() {
     assert!(sh_body.contains("sha256sum -c"));
     assert!(sh_body.contains("flyx-kernel"));
     assert!(sh_body.contains("CAP_SETUID CAP_SETGID"));
+    // One-click script installs the canonical non-root unit, same
+    // as scripts/install-agent.sh (no legacy root form).
+    assert!(sh_body.contains("User=flyx-agent"));
+    assert!(sh_body.contains("SupplementaryGroups=flyx-kernel"));
+    assert!(sh_body.contains("AmbientCapabilities="));
+    assert!(sh_body.contains("CAP_CHOWN"));
+    assert!(sh_body.contains("99-flyx-tune.conf"));
+    assert!(sh_body.contains("rollback_install"));
 
     // Install tokens are single-use.
     let reused = client

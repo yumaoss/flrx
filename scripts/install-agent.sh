@@ -41,9 +41,14 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Dedicated system accounts (M7): flyx-agent runs the agent itself (no
 # longer root; capabilities come from AmbientCapabilities in the unit),
-# flyx-kernel is the identity third-party proxy kernels drop to. If
-# flyx-kernel cannot be created, the agent falls back to an unassigned
-# numeric UID/GID; flyx-agent is mandatory because the unit has User=.
+# flyx-kernel is the identity third-party proxy kernels drop to. Both
+# are mandatory: the unit has User=flyx-agent and
+# SupplementaryGroups=flyx-kernel, and a missing group fails systemd
+# namespace setup. Create them before touching any existing install
+# so a failure aborts with the old agent still running. This script
+# and the panel one-click script install the same unit
+# (scripts/flyx-agent.service, embedded in the panel binary) with
+# the same backup/rollback migration for legacy root-form nodes.
 ensure_system_user() {
   local name="$1"
   if id -u "$name" >/dev/null 2>&1; then
@@ -61,11 +66,22 @@ ensure_system_user() {
   useradd --system --no-create-home --shell /usr/sbin/nologin -g "$name" "$name" 2>/dev/null
 }
 
+# Refuse symlinked install dirs/unit: chown -R / install would
+# follow them outside the expected tree.
+for p in /etc/flyx-agent /var/lib/flyx-agent /etc/systemd/system/flyx-agent.service; do
+  if [ -L "$p" ]; then
+    echo "拒绝安装: $p 是符号链接，请先移除后重试" >&2
+    exit 1
+  fi
+done
 if ! ensure_system_user flyx-agent; then
-  echo "无法创建系统用户 flyx-agent，agent 服务将无法启动，请手动创建后重试" >&2
+  echo "无法创建系统用户 flyx-agent，agent 服务将无法启动，请手动创建后重试（现有安装未改动）" >&2
   exit 1
 fi
-ensure_system_user flyx-kernel || true
+if ! ensure_system_user flyx-kernel; then
+  echo "无法创建系统用户 flyx-kernel，agent 服务将无法启动，请手动创建后重试（现有安装未改动）" >&2
+  exit 1
+fi
 # mita (Mieru server) refuses to start without a system user named
 # "mita" (it chowns its RPC socket to it) and needs /run/mita.
 ensure_system_user mita || true
@@ -140,26 +156,6 @@ if [ ! -f "$REPO_ROOT/target/release/flyx-agent" ]; then
   # the old build while rewriting config as if upgraded.
   download_release_bundle || exit 1
 fi
-if [ -f "$REPO_ROOT/target/release/flyx-agent" ]; then
-  install -m 0755 "$REPO_ROOT/target/release/flyx-agent" /usr/local/bin/flyx-agent
-elif [ ! -x /usr/local/bin/flyx-agent ]; then
-  echo "未找到 flyx-agent 二进制（下载发布包失败且本机未安装）" >&2
-  exit 1
-fi
-
-mkdir -p -m 700 /etc/flyx-agent /var/lib/flyx-agent
-chmod 700 /etc/flyx-agent /var/lib/flyx-agent
-# The unit narrows ReadWritePaths to this single tune file; it must exist
-# before systemd sets up the mount namespace.
-mkdir -p /etc/sysctl.d
-touch /etc/sysctl.d/99-flyx-tune.conf
-chown flyx-agent:flyx-agent /etc/sysctl.d/99-flyx-tune.conf
-chmod 600 /etc/sysctl.d/99-flyx-tune.conf
-# Migrate an existing root deployment: everything under the config/data
-# dirs becomes flyx-agent-owned. Kernel dirs/configs are re-chowned for
-# the kernel identity on every kernel start, so this is safe to repeat
-# (idempotent on re-install).
-chown -R flyx-agent:flyx-agent /etc/flyx-agent /var/lib/flyx-agent
 ALLOW_INSECURE_JSON=""
 if [ "$PANEL_SCHEME" = "ws" ]; then
   # Plaintext ws is auto-allowed only to a loopback panel. For a
@@ -188,9 +184,106 @@ if [ "$PANEL_SCHEME" = "ws" ]; then
       ;;
   esac
 fi
-(
-  umask 077
-  cat > /etc/flyx-agent/config.json.tmp <<EOF
+BIN_PATH="/usr/local/bin/flyx-agent"
+CFG_DIR="/etc/flyx-agent"
+DATA_DIR="/var/lib/flyx-agent"
+UNIT_PATH="/etc/systemd/system/flyx-agent.service"
+TUNE_PATH="/etc/sysctl.d/99-flyx-tune.conf"
+# Back up the current install (legacy root form or current form)
+# before anything is replaced, so a failed migration rolls back
+# unit/config/binary/tune file and directory ownership (root-owned
+# again for a legacy root unit, whose capability-restricted root
+# has no CAP_DAC_OVERRIDE to read flyx-agent-owned 0700 dirs).
+# Root-only: the config copy contains the node secret.
+BACKUP_DIR="$(mktemp -d /root/.flyx-agent-install-backup.XXXXXX)"
+chmod 700 "$BACKUP_DIR"
+HAD_UNIT=0
+HAD_CONFIG=0
+HAD_BINARY=0
+HAD_TUNE=0
+WAS_ACTIVE=0
+MIGRATION_STARTED=0
+if [ -f "$UNIT_PATH" ]; then cp -a "$UNIT_PATH" "$BACKUP_DIR/flyx-agent.service"; HAD_UNIT=1; fi
+if [ -f "$CFG_DIR/config.json" ]; then cp -a "$CFG_DIR/config.json" "$BACKUP_DIR/config.json"; HAD_CONFIG=1; fi
+if [ -f "$BIN_PATH" ]; then cp -a "$BIN_PATH" "$BACKUP_DIR/flyx-agent"; HAD_BINARY=1; fi
+if [ -f "$TUNE_PATH" ]; then cp -a "$TUNE_PATH" "$BACKUP_DIR/99-flyx-tune.conf"; HAD_TUNE=1; fi
+if systemctl is-active --quiet flyx-agent 2>/dev/null; then WAS_ACTIVE=1; fi
+cleanup_backup() { rm -rf "$BACKUP_DIR"; }
+rollback_install() {
+  set +e
+  echo "安装/迁移失败，正在回滚到安装前状态…" >&2
+  systemctl stop flyx-agent >/dev/null 2>&1
+  if [ "$HAD_BINARY" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent" "$BIN_PATH"; else rm -f "$BIN_PATH"; fi
+  if [ "$HAD_UNIT" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent.service" "$UNIT_PATH"; else rm -f "$UNIT_PATH"; fi
+  mkdir -p "$CFG_DIR" "$DATA_DIR"
+  if [ "$HAD_CONFIG" = 1 ]; then cp -a "$BACKUP_DIR/config.json" "$CFG_DIR/config.json"; else rm -f "$CFG_DIR/config.json"; fi
+  if [ "$HAD_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-flyx-tune.conf" "$TUNE_PATH"; else rm -f "$TUNE_PATH"; fi
+  if [ "$HAD_UNIT" = 1 ] && grep -q '^User=flyx-agent' "$UNIT_PATH"; then
+    chown -R flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
+    if [ "$HAD_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$TUNE_PATH"; fi
+  else
+    chown -R root:root "$CFG_DIR" "$DATA_DIR"
+    if [ "$HAD_TUNE" = 1 ]; then chown root:root "$TUNE_PATH"; fi
+  fi
+  systemctl daemon-reload
+  if [ "$WAS_ACTIVE" = 1 ]; then systemctl restart flyx-agent; fi
+}
+on_exit() {
+  rc=$?
+  if [ "$rc" -ne 0 ] && [ "$MIGRATION_STARTED" = 1 ]; then
+    if rollback_install; then
+      cleanup_backup
+    else
+      echo "回滚未完全成功，备份保留在 $BACKUP_DIR，请手动恢复后 systemctl daemon-reload && systemctl restart flyx-agent" >&2
+    fi
+  else
+    cleanup_backup
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+MIGRATION_STARTED=1
+# Stop the existing agent before replacing the binary and migrating
+# ownership so it does not write state mid-chown.
+if [ "$WAS_ACTIVE" = 1 ]; then systemctl stop flyx-agent; fi
+
+if [ -f "$REPO_ROOT/target/release/flyx-agent" ]; then
+  install -m 0755 "$REPO_ROOT/target/release/flyx-agent" /usr/local/bin/flyx-agent
+elif [ ! -x /usr/local/bin/flyx-agent ]; then
+  echo "未找到 flyx-agent 二进制（下载发布包失败且本机未安装）" >&2
+  exit 1
+fi
+
+mkdir -p -m 700 /etc/flyx-agent /var/lib/flyx-agent
+chmod 700 /etc/flyx-agent /var/lib/flyx-agent
+# The unit narrows ReadWritePaths to this single tune file; it must exist
+# before systemd sets up the mount namespace.
+mkdir -p /etc/sysctl.d
+touch /etc/sysctl.d/99-flyx-tune.conf
+chown flyx-agent:flyx-agent /etc/sysctl.d/99-flyx-tune.conf
+chmod 600 /etc/sysctl.d/99-flyx-tune.conf
+# Migrate an existing root deployment: everything under the config/data
+# dirs becomes flyx-agent-owned. Kernel dirs/configs are re-chowned for
+# the kernel identity on every kernel start, so this is safe to repeat
+# (idempotent on re-install).
+chown -R flyx-agent:flyx-agent /etc/flyx-agent /var/lib/flyx-agent
+# Preserve an existing config that already targets this panel and
+# node: local policy fields (allow_private_targets,
+# download_hosts) must survive a migration re-run. Anything else
+# is rewritten from the given values (old copy is in the backup
+# until the install succeeds). Same rule as the panel script.
+KEEP_CONFIG=0
+if [ "$HAD_CONFIG" = 1 ] \
+  && grep -Fq "\"$PANEL_ADDR\"" "$CFG_DIR/config.json" \
+  && grep -Fq "\"$NODE_SECRET\"" "$CFG_DIR/config.json" \
+  && grep -Fq "\"$PANEL_SCHEME\"" "$CFG_DIR/config.json"; then
+  KEEP_CONFIG=1
+  echo "保留现有 config.json（面板地址/节点密钥/协议一致，含本地策略字段）"
+fi
+if [ "$KEEP_CONFIG" = 0 ]; then
+  (
+    umask 077
+    cat > /etc/flyx-agent/config.json.tmp <<EOF
 {
   "addr": "${PANEL_ADDR}",
   "secret": "${NODE_SECRET}",
@@ -198,20 +291,35 @@ fi
   "data_dir": "/var/lib/flyx-agent"${ALLOW_INSECURE_JSON}
 }
 EOF
-  chmod 600 /etc/flyx-agent/config.json.tmp
-  mv /etc/flyx-agent/config.json.tmp /etc/flyx-agent/config.json
-)
+    chmod 600 /etc/flyx-agent/config.json.tmp
+    mv /etc/flyx-agent/config.json.tmp /etc/flyx-agent/config.json
+  )
+fi
 chown flyx-agent:flyx-agent /etc/flyx-agent/config.json
 chmod 600 /etc/flyx-agent/config.json
 
 install -m 0644 "$SCRIPT_DIR/flyx-agent.service" /etc/systemd/system/flyx-agent.service
 systemctl daemon-reload
 systemctl enable flyx-agent
-if ! systemctl restart flyx-agent; then
-  echo "flyx-agent 启动失败，请查看: journalctl -u flyx-agent -n 50" >&2
-  echo "常见原因: flyx-agent 用户不存在、/etc/flyx-agent 或 /var/lib/flyx-agent 权限未迁移、" >&2
+systemctl restart flyx-agent
+# Verify the agent is actually up as flyx-agent, not silently
+# still root or crash-looping; failure triggers the rollback.
+AGENT_UID="$(id -u flyx-agent)"
+VERIFY_OK=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if systemctl is-active --quiet flyx-agent; then
+    MAIN_PID="$(systemctl show -p MainPID --value flyx-agent 2>/dev/null || echo 0)"
+    if [ -n "$MAIN_PID" ] && [ "$MAIN_PID" != 0 ] && [ -r "/proc/$MAIN_PID/status" ]; then
+      RUN_UID="$(awk '/^Uid:/ {print $2}' "/proc/$MAIN_PID/status")"
+      if [ "$RUN_UID" = "$AGENT_UID" ]; then VERIFY_OK=1; break; fi
+    fi
+  fi
+  sleep 1
+done
+if [ "$VERIFY_OK" != 1 ]; then
+  echo "flyx-agent 未以 flyx-agent 用户正常启动，请查看: journalctl -u flyx-agent -n 50" >&2
+  echo "常见原因: flyx-agent/flyx-kernel 用户不存在、/etc/flyx-agent 或 /var/lib/flyx-agent 权限未迁移、" >&2
   echo "或旧内核的 SystemCallFilter 兼容问题（可临时注释 unit 中的 SystemCallFilter 行验证）。" >&2
-  echo "回滚: 恢复旧 unit 后 systemctl daemon-reload && systemctl restart flyx-agent（数据目录属主需改回 root）。" >&2
   exit 1
 fi
 echo "flyx-agent 已启动（以 flyx-agent 用户运行）"

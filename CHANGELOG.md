@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 面板一键安装脚本与 `install-agent.sh` 对齐：嵌入同一 canonical agent unit（非 root `flyx-agent` 用户、AmbientCapabilities、完整 CapabilityBoundingSet 含 CAP_CHOWN、sysctl tune 文件与完整沙箱）；存量 root 形态节点重跑安装脚本安全迁移（备份、停服迁移属主、保留同节点 config、启动验证、失败自动回滚），面板内 agent 升级不强制改单元
+
 - 面板内在线升级：设置页检查更新后点升级按钮升级面板自身——确认已发布 Release、官方包 checksums SHA-256 校验、安全解包与 `--version` 冒烟后由 root systemd path-unit helper 应用（固定路径白名单、备份、健康检查失败自动回滚）；降级需二次确认；旧版本首次启用需以 root 重跑一次 `install-panel.sh` 安装触发单元
 
 - TOTP 两步验证：个人资料页扫码添加（二维码本地生成）、一次性恢复码、密码登录叠加验证码（通行证/GitHub 不叠加）、管理员可重置他人两步验证；secret 主密钥加密存储，加密备份含、明文备份掩码
