@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.2.0-rc6 (2026-12-21)
+
+- 同步 main v4.1.15 mita 目录修复覆盖
+
 ## v4.2.0-rc5 (2026-12-20)
 
 - 同步 main v4.1.14 acme chown 修复
