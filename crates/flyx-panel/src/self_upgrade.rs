@@ -75,6 +75,18 @@ pub const UNIT_WHITELIST: [&str; 3] = [
     "flyx-panel-upgrade.service",
     "flyx-panel-upgrade.path",
 ];
+/// Capabilities the root upgrade helper declares explicitly, same
+/// caliber as the agent root helper: replacing root-owned
+/// binaries/frontend needs chown (root:flyx) + chmod/traverse and
+/// rollback may kill. Declared on both root channels — the
+/// path-triggered `flyx-panel-upgrade.service` unit file and the
+/// manual `systemd-run` transient unit below — so a manager
+/// `DefaultCapabilityBoundingSet=` restriction cannot silently
+/// strip them and abort the upgrade mid-flight. NoNewPrivileges
+/// must stay off or the root execve cap grant is suppressed and
+/// the bounding set never lands in permitted.
+pub const ROOT_HELPER_CAPABILITY_BOUNDING_SET: &str =
+    "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL";
 
 const REQUEST_FILE: &str = "request.json";
 const PROCESSING_FILE: &str = "request.processing.json";
@@ -1472,6 +1484,10 @@ fn spawn_root_helper(state: &AppState) -> Result<(), String> {
             cmd.arg("--collect")
                 .arg("--no-block")
                 .arg(format!(
+                    "--property=CapabilityBoundingSet={ROOT_HELPER_CAPABILITY_BOUNDING_SET}"
+                ))
+                .arg("--property=NoNewPrivileges=no")
+                .arg(format!(
                     "--unit=flyx-panel-upgrade-manual-{}",
                     agent_cache::random_hex(6)
                 ))
@@ -2593,6 +2609,25 @@ fn health_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_helper_caps_declared_on_both_channels() {
+        // Same caliber as the agent root helper; a manager
+        // DefaultCapabilityBoundingSet= restriction must not
+        // silently strip the caps the upgrade/rollback needs.
+        assert_eq!(
+            ROOT_HELPER_CAPABILITY_BOUNDING_SET,
+            "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL"
+        );
+        // Path-triggered channel: the shipped unit file declares
+        // the same set (and NoNewPrivileges off, or the bounding
+        // set never lands in permitted for root).
+        let unit = include_str!("../../../scripts/flyx-panel-upgrade.service");
+        assert!(unit.contains(&format!(
+            "CapabilityBoundingSet={ROOT_HELPER_CAPABILITY_BOUNDING_SET}"
+        )));
+        assert!(unit.contains("NoNewPrivileges=no"));
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

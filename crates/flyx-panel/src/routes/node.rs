@@ -1264,15 +1264,29 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-if ! id -u flyx-kernel >/dev/null 2>&1; then
-  if command -v useradd >/dev/null 2>&1; then
-    if ! useradd --system --no-create-home --shell /usr/sbin/nologin --user-group flyx-kernel 2>/dev/null; then
-      if command -v groupadd >/dev/null 2>&1; then
-        groupadd --system flyx-kernel 2>/dev/null || true
-      fi
-      useradd --system --no-create-home --shell /usr/sbin/nologin -g flyx-kernel flyx-kernel 2>/dev/null || true
-    fi
+ensure_system_user() {{
+  if id -u "$1" >/dev/null 2>&1; then
+    return 0
   fi
+  if ! command -v useradd >/dev/null 2>&1; then
+    return 1
+  fi
+  if useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "$1" 2>/dev/null; then
+    return 0
+  fi
+  if command -v groupadd >/dev/null 2>&1; then
+    groupadd --system "$1" 2>/dev/null || true
+  fi
+  useradd --system --no-create-home --shell /usr/sbin/nologin -g "$1" "$1" 2>/dev/null
+}}
+ensure_system_user flyx-kernel || true
+# mita (Mieru server) refuses to start without a system user named
+# "mita" (it chowns its RPC socket to it) and needs /run/mita;
+# keep this in step with scripts/install-agent.sh.
+ensure_system_user mita || true
+mkdir -p /run/mita && chown mita:mita /run/mita 2>/dev/null || true
+if [ -d /etc/tmpfiles.d ]; then
+  printf 'd /run/mita 0755 mita mita -\n' > /etc/tmpfiles.d/flyx-mita.conf
 fi
 
 {insecure_ws_warning}if ! command -v nft >/dev/null 2>&1; then
@@ -1318,7 +1332,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d /proc/sys/net
+ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d /proc/sys/net -/run/mita
 ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm
 PrivateDevices=yes
 ProtectKernelModules=yes

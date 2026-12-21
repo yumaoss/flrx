@@ -26,10 +26,15 @@ rm -f /usr/local/bin/flyx-agent
 
 if [ "$PURGE" -eq 1 ]; then
   rm -rf /etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d/99-flyx-tune.conf
+  # mita tmpfiles entry + socket dir (install-agent.sh / panel
+  # one-click script create both); leaving the conf behind would
+  # keep recreating /run/mita on every boot after uninstall.
+  rm -f /etc/tmpfiles.d/flyx-mita.conf
+  rm -rf /run/mita
   # Data is gone, so the dedicated accounts can go too. Removing them
   # frees the numeric uid/gid for reuse; that is only safe because no
   # files owned by them remain (checked above by the rm -rf).
-  for u in flyx-agent flyx-kernel; do
+  for u in flyx-agent flyx-kernel mita; do
     if id -u "$u" >/dev/null 2>&1 && command -v userdel >/dev/null 2>&1; then
       userdel "$u" 2>/dev/null || true
     fi
