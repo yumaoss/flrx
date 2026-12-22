@@ -10,10 +10,13 @@ Type=simple
 # of /etc/flyx-agent and /var/lib/flyx-agent from root. Manual migration
 # for an existing root deployment:
 #   useradd --system --no-create-home --shell /usr/sbin/nologin --user-group flyx-agent
-#   chown -R flyx-agent:flyx-agent /etc/flyx-agent /var/lib/flyx-agent
+#   find /etc/flyx-agent /var/lib/flyx-agent -path /var/lib/flyx-agent/kernels/singbox/acme -prune -o -exec chown -h flyx-agent:flyx-agent {} +
 #   systemctl daemon-reload && systemctl restart flyx-agent
-# Kernel config files are re-chowned for the kernel identity on every
-# kernel start (prepare_permissions), so the recursive chown is safe.
+# Prefer re-running the install script (backup/rollback, drop-in
+# check). The recursive chown must exclude kernels/singbox/acme:
+# that store is kernel-uid-owned (private keys 0600) and the agent
+# normalizes it itself on every sing-box start. Also remove any
+# flyx-agent.service.d/*.conf drop-in first — it overrides this unit.
 User=flyx-agent
 Group=flyx-agent
 # Lets the agent traverse kernel directories owned group flyx-kernel.

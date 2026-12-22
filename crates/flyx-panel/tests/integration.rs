@@ -407,6 +407,11 @@ async fn full_panel_and_agent_nft_flow() {
     assert!(sh_body.contains("CAP_CHOWN"));
     assert!(sh_body.contains("99-flyx-tune.conf"));
     assert!(sh_body.contains("rollback_install"));
+    // ACME store excluded from migration chown; drop-ins abort.
+    assert!(sh_body.contains("chown_tree_excluding_acme"));
+    assert!(sh_body.contains("kernels/singbox/acme"));
+    assert!(sh_body.contains("flyx-agent.service.d"));
+    assert!(!sh_body.contains("chown -R flyx-agent:flyx-agent"));
 
     // Install tokens are single-use.
     let reused = client

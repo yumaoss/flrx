@@ -59,7 +59,11 @@ pub fn get_tune_status() -> serde_json::Value {
         "supported": true,
         "availableCongestionControls": avail_cc.split_whitespace().collect::<Vec<_>>(),
         "sysctl": values,
-        "confExists": std::path::Path::new(SYSCTL_CONF_PATH).exists(),
+        // The install scripts pre-create the (empty) tune file so
+        // the unit's single-file ReadWritePaths works, and restore
+        // truncates instead of deleting — existence alone does not
+        // mean a tune is persisted.
+        "confExists": std::fs::metadata(SYSCTL_CONF_PATH).is_ok_and(|m| m.len() > 0),
     })
 }
 
@@ -127,7 +131,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
             write_errs.join("; ")
         ));
     }
-    crate::config::write_file_atomic(std::path::Path::new(SYSCTL_CONF_PATH), content.as_bytes())
+    write_tune_conf_in_place(std::path::Path::new(SYSCTL_CONF_PATH), content.as_bytes())
         .map_err(|e| format!("写入 {SYSCTL_CONF_PATH} 失败: {e}"))?;
 
     let mut sysctl_cmd = crate::privs::helper_tokio("sysctl", crate::privs::MASK_NET_ADMIN)
@@ -156,10 +160,54 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     Ok(get_tune_status())
 }
 
+/// Persist the tune conf by truncating the existing file in
+/// place. The canonical unit narrows ReadWritePaths to this single
+/// file under ProtectSystem=strict, so the parent directory is
+/// read-only in the agent's mount namespace: an atomic
+/// tmp-file+rename (write_file_atomic) or an unlink would fail
+/// EROFS. The install scripts pre-create the file agent-owned
+/// 0600; create is only a fallback for writable-parent installs.
+/// A symlinked conf is refused — in-place write would follow it
+/// outside /etc/sysctl.d.
+fn write_tune_conf_in_place(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} 不是真实文件，拒绝写入", path.display()),
+            ));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Best effort: a root-owned conf from a legacy install may
+        // be writable via group/other bits but not chmod-able.
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 pub async fn restore_tune() -> Result<serde_json::Value, String> {
-    let p = std::path::Path::new(SYSCTL_CONF_PATH);
-    if p.exists() {
-        fs::remove_file(p).map_err(|e| format!("删除 {SYSCTL_CONF_PATH} 失败: {e}"))?;
+    // Truncate in place instead of deleting: unlink needs a
+    // writable parent dir, which the unit deliberately does not
+    // grant (see write_tune_conf_in_place), and the empty file
+    // must remain for the next apply. An empty conf is a no-op
+    // for `sysctl --system`.
+    if fs::symlink_metadata(SYSCTL_CONF_PATH).is_ok() {
+        write_tune_conf_in_place(std::path::Path::new(SYSCTL_CONF_PATH), b"")
+            .map_err(|e| format!("清空 {SYSCTL_CONF_PATH} 失败: {e}"))?;
     }
     if let Ok(mut sysctl_cmd) = crate::privs::helper_tokio("sysctl", crate::privs::MASK_NET_ADMIN) {
         let _ = timeout(
@@ -276,6 +324,37 @@ mod tests {
         assert!(!is_valid_sysctl_value(""));
         assert!(!is_valid_sysctl_value("1\nkernel.core_pattern=|/tmp/x"));
         assert!(!is_valid_sysctl_value("1;id"));
+    }
+
+    #[test]
+    fn tune_conf_written_in_place() {
+        // Same inode across writes (no tmp+rename): under the
+        // unit's single-file ReadWritePaths the parent dir is
+        // read-only, so only in-place truncate can persist.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-tune-inplace-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("99-flyx-tune.conf");
+        write_tune_conf_in_place(&path, b"net.ipv4.ip_forward = 1\n").unwrap();
+        let ino = fs::metadata(&path).unwrap().ino();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        write_tune_conf_in_place(&path, b"").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        // No tmp litter in the parent dir.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // Symlinked conf refused, target untouched.
+        let target = dir.join("target");
+        fs::write(&target, b"keep").unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(write_tune_conf_in_place(&path, b"x").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
