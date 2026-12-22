@@ -125,8 +125,26 @@ export interface InboundForm {
   snellMode: string;
   masquerade: string;
   obfsPassword: string;
+  /** Hysteria2 obfuscation type: "salamander" | "gecko". */
+  obfsType: string;
+  /** Gecko packet size bounds as typed; "" leaves the default. */
+  geckoMinPacketSize: string;
+  geckoMaxPacketSize: string;
   portHopping: string;
   username: string;
+  /** VMess alterId as typed; "" leaves the default (0/AEAD). */
+  alterId: string;
+  /** VMess cipher; "" leaves the default (auto). */
+  cipher: string;
+  /** NaïveProxy client knobs (settings quic/udpOverTcp/...). */
+  naiveQuic: boolean;
+  naiveUdpOverTcp: boolean;
+  /** TUIC / NaïveProxy congestion control; "" leaves the default. */
+  congestionControl: string;
+  /** NaïveProxy extra headers, one "Name: value" per line. */
+  extraHeaders: string;
+  /** NaïveProxy insecure concurrency as typed; "" leaves the default. */
+  insecureConcurrency: string;
   /** VLESS Encryption (Xray); decryption keeps the stored server key. */
   vlessEnc: boolean;
   decryption: string;
@@ -204,6 +222,18 @@ export interface InboundForm {
     | "prefer_ipv6";
   splitRules: SplitRuleForm[];
   enabled: boolean;
+  /**
+   * The stored settings/security/transport as loaded for editing.
+   * toPayload merges them under the modeled fields so keys the form
+   * does not model (fallbacks, imported client knobs, ...) survive a
+   * save instead of being deleted by a whole-object replace.
+   * preservedProtocol is the protocol as loaded; preserved settings
+   * only merge when it is unchanged.
+   */
+  preservedProtocol?: string;
+  preservedSettings?: Record<string, unknown>;
+  preservedSecurity?: Record<string, unknown>;
+  preservedTransport?: Record<string, unknown>;
 }
 
 export interface Preset {
@@ -419,8 +449,18 @@ export function emptyForm(
     snellMode: "",
     masquerade: "",
     obfsPassword: "",
+    obfsType: "salamander",
+    geckoMinPacketSize: "",
+    geckoMaxPacketSize: "",
     portHopping: "",
     username: "",
+    alterId: "",
+    cipher: "",
+    naiveQuic: false,
+    naiveUdpOverTcp: false,
+    congestionControl: "",
+    extraHeaders: "",
+    insecureConcurrency: "",
     vlessEnc: false,
     decryption: "",
     vlessPacketEncoding: "",
@@ -537,6 +577,12 @@ export function applyPreset(
       }) && form.ssSubscriptionUsers,
     transportType: preset.transport,
     securityType: preset.security,
+    // QUIC protocols negotiate their own ALPN (h3); a leftover
+    // "h2,http/1.1" from a TCP/TLS template must not ride along.
+    alpn:
+      preset.protocol === "hysteria2" || preset.protocol === "tuic"
+        ? ""
+        : form.alpn,
     flowVision: Boolean(preset.vision),
     vlessEnc: Boolean(preset.vlessEnc),
     sni,
@@ -546,7 +592,81 @@ export function applyPreset(
   };
 }
 
+/** First present alias of a settings key, as a string ("" when absent). */
+function settingStr(settings: Record<string, unknown>, keys: string[]): string {
+  for (const k of keys) {
+    const v = settings[k];
+
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (typeof v === "number") return String(v);
+  }
+
+  return "";
+}
+
+function settingBool(
+  settings: Record<string, unknown>,
+  keys: string[],
+): boolean {
+  for (const k of keys) {
+    const v = settings[k];
+
+    if (typeof v === "boolean") return v;
+    if (v === 1 || v === "1" || v === "true") return true;
+    if (v === 0 || v === "0" || v === "false") return false;
+  }
+
+  return false;
+}
+
+/** Stored extraHeaders (object, "Name: value" lines, or line array) as text. */
+export function extraHeadersText(v: unknown): string {
+  if (!v) return "";
+  if (typeof v === "string") return v;
+  if (Array.isArray(v)) return v.map(String).join("\n");
+  if (typeof v === "object") {
+    return Object.entries(v as Record<string, unknown>)
+      .map(([k, val]) => `${k}: ${String(val)}`)
+      .join("\n");
+  }
+
+  return "";
+}
+
+/**
+ * "Name: value" lines as a header map; null when a line has no colon,
+ * undefined when blank (clears the stored value).
+ */
+export function parseExtraHeaders(
+  text: string,
+): Record<string, string> | null | undefined {
+  const out: Record<string, string> = {};
+
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+
+    if (!line) continue;
+    const idx = line.indexOf(":");
+
+    if (idx <= 0) return null;
+    out[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+  }
+
+  return Object.keys(out).length ? out : undefined;
+}
+
 export function formFromItem(item: InboundApiItem): InboundForm {
+  // Imported Hysteria2 nodes may carry obfs as an object instead of
+  // the canonical obfsType/obfsPassword/obfs*PacketSize fields.
+  const obfsObj =
+    item.settings.obfs && typeof item.settings.obfs === "object"
+      ? (item.settings.obfs as Record<string, unknown>)
+      : {};
+  const obfsObjStr = (k: string) =>
+    typeof obfsObj[k] === "string" || typeof obfsObj[k] === "number"
+      ? String(obfsObj[k])
+      : "";
+
   return {
     id: item.id,
     nodeId: String(item.nodeId),
@@ -570,9 +690,46 @@ export function formFromItem(item: InboundApiItem): InboundForm {
       : "",
     snellMode: item.settings.snellMode ?? "",
     masquerade: item.settings.masquerade ?? "",
-    obfsPassword: item.settings.obfsPassword ?? "",
+    obfsPassword:
+      item.settings.obfsPassword ||
+      settingStr(item.settings, ["obfs-password"]) ||
+      obfsObjStr("password"),
+    obfsType:
+      settingStr(item.settings, ["obfsType", "obfs_type", "obfs"]) ||
+      obfsObjStr("type") ||
+      "salamander",
+    geckoMinPacketSize:
+      settingStr(item.settings, [
+        "obfsMinPacketSize",
+        "geckoMinPacketSize",
+        "gecko_min_packet_size",
+        "minPacketSize",
+      ]) || obfsObjStr("min_packet_size"),
+    geckoMaxPacketSize:
+      settingStr(item.settings, [
+        "obfsMaxPacketSize",
+        "geckoMaxPacketSize",
+        "gecko_max_packet_size",
+        "maxPacketSize",
+      ]) || obfsObjStr("max_packet_size"),
     portHopping: item.settings.portHopping ?? "",
     username: item.settings.username ?? "",
+    alterId: settingStr(item.settings, ["alterId", "aid"]),
+    cipher: settingStr(item.settings, ["cipher", "security"]),
+    naiveQuic: settingBool(item.settings, ["quic"]),
+    naiveUdpOverTcp: settingBool(item.settings, ["udpOverTcp", "udp-over-tcp"]),
+    congestionControl: settingStr(item.settings, [
+      "congestionControl",
+      "congestion_control",
+      "congestion",
+    ]),
+    extraHeaders: extraHeadersText(
+      item.settings.extraHeaders ?? item.settings["extra_headers"],
+    ),
+    insecureConcurrency: settingStr(item.settings, [
+      "insecureConcurrency",
+      "insecure_concurrency",
+    ]),
     vlessEnc: Boolean(item.settings.decryption),
     decryption: item.settings.decryption ?? "",
     vlessPacketEncoding: item.settings.packetEncoding ?? "",
@@ -617,9 +774,18 @@ export function formFromItem(item: InboundApiItem): InboundForm {
     xhttpMode: item.transport.mode || "auto",
     securityType: item.security.type || "none",
     sni: item.security.sni ?? "",
-    alpn: (item.security.alpn ?? []).join(","),
+    // QUIC protocols negotiate h3 themselves; a stored h2/http1.1
+    // leftover is dropped on the next save, not shown or resent.
+    alpn:
+      item.protocol === "hysteria2" || item.protocol === "tuic"
+        ? ""
+        : (item.security.alpn ?? []).join(","),
     fingerprint: item.security.fingerprint ?? "",
-    certFingerprint: item.security.certFingerprint ?? "",
+    certFingerprint:
+      item.security.certFingerprint ||
+      (typeof item.security.pinSHA256 === "string"
+        ? item.security.pinSHA256
+        : ""),
     certMode: item.security.certMode || "self",
     certFile: item.security.certFile ?? "",
     keyFile: item.security.keyFile ?? "",
@@ -655,6 +821,10 @@ export function formFromItem(item: InboundApiItem): InboundForm {
     outboundIpStrategy: item.outboundIpStrategy || "auto",
     splitRules: splitFormFromItem(item),
     enabled: item.enabled,
+    preservedProtocol: item.protocol,
+    preservedSettings: { ...item.settings },
+    preservedSecurity: { ...item.security },
+    preservedTransport: { ...item.transport },
   };
 }
 
@@ -701,6 +871,43 @@ export const usernameProtocols = ["mieru", "naive", "socks", "http"];
 /** TLS on these protocols defaults its SNI server-side, so it is optional. */
 export const sniOptionalProtocols = ["hysteria2", "tuic", "anytls"];
 
+/** Congestion control choices per protocol ("" = default). */
+export const CONGESTION_CONTROLS: Record<string, string[]> = {
+  tuic: ["bbr", "cubic", "new_reno"],
+  naive: ["bbr", "cubic", "reno"],
+};
+
+/**
+ * Protocols a source kernel can dial as a chain/分流 target outbound.
+ * Mirrors the backend chain renderer: snell/mieru/wireguard can never
+ * be dialed, and xray cannot dial the QUIC/AnyTLS/Naïve targets.
+ * Source kernels other than xray/singbox cannot chain at all.
+ */
+export const CHAIN_TARGET_PROTOCOLS: Record<string, string[]> = {
+  xray: ["vless", "vmess", "trojan", "shadowsocks", "socks", "http"],
+  singbox: [
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "socks",
+    "http",
+    "hysteria2",
+    "tuic",
+    "anytls",
+    "naive",
+  ],
+};
+
+export function chainTargetSupported(
+  sourceKernelType: string,
+  targetProtocol: string,
+): boolean {
+  return (CHAIN_TARGET_PROTOCOLS[sourceKernelType] ?? []).includes(
+    targetProtocol,
+  );
+}
+
 function splitList(v: string): string[] {
   return v
     .split(/[,，\s]+/)
@@ -742,6 +949,133 @@ export function ssSubscriptionUsersAllowed(
   return false;
 }
 
+/**
+ * Keys the form models in settings/security/transport (plus their
+ * stored aliases). A modeled key absent from the payload was cleared
+ * by the user (or does not apply to the chosen protocol), so the
+ * preserved copy must not resurrect it; every other preserved key
+ * rides along verbatim. Derived keys (public halves, the VLESS
+ * Encryption client string, list-only markers) are never carried
+ * back — the backend re-derives or preserves them itself, and a
+ * stale copy would mismatch a changed private key.
+ */
+const MODELED_SETTINGS_KEYS = new Set([
+  "uuid",
+  "flow",
+  "password",
+  "method",
+  "ssSubscriptionUsers",
+  "snellVersion",
+  "snellMode",
+  "masquerade",
+  "obfsPassword",
+  "obfsType",
+  "obfsMinPacketSize",
+  "obfsMaxPacketSize",
+  "geckoMinPacketSize",
+  "geckoMaxPacketSize",
+  "portHopping",
+  "username",
+  "alterId",
+  "cipher",
+  "decryption",
+  "packetEncoding",
+  "supportX25519Mlkem768",
+  "udp",
+  "udpOverTcp",
+  "udpOverTcpVersion",
+  "multiplex",
+  "tcpFastOpen",
+  "privateKey",
+  "peerPrivateKey",
+  "peerAddress",
+  "mtu",
+  "mieruMultiplexing",
+  "mieruHandshakeMode",
+  "paddingScheme",
+  "idleSessionCheckInterval",
+  "idleSessionTimeout",
+  "minIdleSession",
+  "quic",
+  "congestionControl",
+  "extraHeaders",
+  "insecureConcurrency",
+  // Stored aliases of the modeled keys above.
+  "aid",
+  "security",
+  "obfs",
+  "obfs_type",
+  "gecko_min_packet_size",
+  "gecko_max_packet_size",
+  "minPacketSize",
+  "maxPacketSize",
+  "congestion",
+  "congestion_control",
+  "extra_headers",
+  "insecure_concurrency",
+  "udp-over-tcp",
+  "udp_over_tcp",
+]);
+const DERIVED_SETTINGS_KEYS = new Set([
+  "publicKey",
+  "peerPublicKey",
+  "encryption",
+]);
+const MODELED_SECURITY_KEYS = new Set([
+  "type",
+  "sni",
+  "alpn",
+  "fingerprint",
+  "certFingerprint",
+  "certMode",
+  "certFile",
+  "keyFile",
+  "realityDest",
+  "realityPrivateKey",
+  "realityShortIds",
+  "realityMinClientVer",
+  "realityXver",
+  "shadowTlsPassword",
+  "shadowTlsVersion",
+  "shadowTlsHandshakeHost",
+  "shadowTlsFingerprint",
+  "acmeEmail",
+  "acmeDns",
+  "acmeDnsKey",
+  "acmeDnsSecret",
+  // Stored aliases of the modeled keys above.
+  "serverName",
+  "pinSHA256",
+]);
+const DERIVED_SECURITY_KEYS = new Set(["realityPublicKey", "acmeDnsSet"]);
+const MODELED_TRANSPORT_KEYS = new Set([
+  "type",
+  "path",
+  "host",
+  "serviceName",
+  "mode",
+]);
+
+function mergePreserved<T extends Record<string, unknown>>(
+  preserved: Record<string, unknown> | undefined,
+  modeled: T,
+  modeledKeys: Set<string>,
+  derivedKeys: Set<string>,
+): T {
+  const out: Record<string, unknown> = {};
+
+  for (const [k, v] of Object.entries(preserved ?? {})) {
+    if (modeledKeys.has(k) || derivedKeys.has(k)) continue;
+    if (v === undefined || v === null) continue;
+    out[k] = v;
+  }
+  for (const [k, v] of Object.entries(modeled)) {
+    if (v !== undefined) out[k] = v;
+  }
+
+  return out as T;
+}
+
 export function toPayload(form: InboundForm): InboundMutationPayload {
   const usesUUID = uuidProtocols.includes(form.protocol);
   const ssSubscriptionUsers =
@@ -759,175 +1093,252 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
     protocol: form.protocol,
     listen: form.listen.trim(),
     port: form.port.trim() ? Number(form.port) : 0,
-    settings: {
-      uuid: usesUUID ? form.uuid.trim() : undefined,
-      flow:
-        visionAllowed(form) && form.flowVision ? "xtls-rprx-vision" : undefined,
-      password: usesPassword ? form.password.trim() : undefined,
-      method: form.protocol === "shadowsocks" ? form.method : undefined,
-      // Explicit false matters: it turns per-subscription users off
-      // (shared password). Absent would mean the legacy default, so
-      // send it for every Shadowsocks inbound, supported or not.
-      ssSubscriptionUsers:
-        form.protocol === "shadowsocks" ? ssSubscriptionUsers : undefined,
-      snellVersion:
-        form.protocol === "snell" && form.snellVersion
-          ? Number(form.snellVersion)
-          : undefined,
-      snellMode:
-        form.protocol === "snell" && form.snellVersion === "6"
-          ? form.snellMode || undefined
-          : undefined,
-      masquerade:
-        form.protocol === "hysteria2" ? form.masquerade.trim() : undefined,
-      obfsPassword:
-        form.protocol === "hysteria2"
-          ? form.obfsPassword.trim() || undefined
-          : undefined,
-      portHopping:
-        form.protocol === "hysteria2"
-          ? form.portHopping.trim() || undefined
-          : undefined,
-      username: usernameProtocols.includes(form.protocol)
-        ? form.username.trim() || undefined
+    // Merge the stored settings under the modeled fields: unmodeled
+    // keys survive, modeled keys the form cleared stay cleared. A
+    // protocol change starts from modeled fields only — the old
+    // protocol's unmodeled keys (e.g. fallbacks) do not apply.
+    settings: mergePreserved(
+      form.preservedProtocol === form.protocol
+        ? form.preservedSettings
         : undefined,
-      decryption:
-        vlessEncAllowed(form) && form.vlessEnc
-          ? form.decryption || "auto"
-          : undefined,
-      packetEncoding:
-        form.protocol === "vless"
-          ? form.vlessPacketEncoding || undefined
-          : undefined,
-      supportX25519Mlkem768:
-        form.protocol === "vless" ? form.vlessSupportX25519Mlkem768 : undefined,
-      udp:
-        form.protocol === "vless"
-          ? form.vlessUdp
-          : form.protocol === "shadowsocks"
-            ? form.ssUdp
+      {
+        uuid: usesUUID ? form.uuid.trim() : undefined,
+        flow:
+          visionAllowed(form) && form.flowVision
+            ? "xtls-rprx-vision"
             : undefined,
-      udpOverTcp:
-        form.protocol === "shadowsocks" ? form.ssUdpOverTcp : undefined,
-      udpOverTcpVersion:
-        form.protocol === "shadowsocks" &&
-        form.ssUdpOverTcp &&
-        form.ssUdpOverTcpVersion
-          ? Number(form.ssUdpOverTcpVersion)
-          : undefined,
-      multiplex: form.protocol === "shadowsocks" ? form.ssMultiplex : undefined,
-      tcpFastOpen:
-        form.protocol === "shadowsocks" ? form.ssTcpFastOpen : undefined,
-      privateKey:
-        form.protocol === "wireguard"
-          ? form.wgPrivateKey || undefined
-          : undefined,
-      peerPrivateKey:
-        form.protocol === "wireguard"
-          ? form.wgPeerPrivateKey || undefined
-          : undefined,
-      peerAddress:
-        form.protocol === "wireguard"
-          ? form.wgPeerAddress.trim() || undefined
-          : undefined,
-      mtu:
-        form.protocol === "wireguard" && form.wgMtu.trim()
-          ? Number(form.wgMtu)
-          : form.protocol === "mieru" && form.mieruMtu.trim()
-            ? Number(form.mieruMtu)
+        password: usesPassword ? form.password.trim() : undefined,
+        method: form.protocol === "shadowsocks" ? form.method : undefined,
+        // Explicit false matters: it turns per-subscription users off
+        // (shared password). Absent would mean the legacy default, so
+        // send it for every Shadowsocks inbound, supported or not.
+        ssSubscriptionUsers:
+          form.protocol === "shadowsocks" ? ssSubscriptionUsers : undefined,
+        snellVersion:
+          form.protocol === "snell" && form.snellVersion
+            ? Number(form.snellVersion)
             : undefined,
-      mieruMultiplexing:
-        form.protocol === "mieru"
-          ? form.mieruMultiplexing || undefined
+        snellMode:
+          form.protocol === "snell" && form.snellVersion === "6"
+            ? form.snellMode || undefined
+            : undefined,
+        masquerade:
+          form.protocol === "hysteria2" ? form.masquerade.trim() : undefined,
+        obfsPassword:
+          form.protocol === "hysteria2"
+            ? form.obfsPassword.trim() || undefined
+            : undefined,
+        portHopping:
+          form.protocol === "hysteria2"
+            ? form.portHopping.trim() || undefined
+            : undefined,
+        username: usernameProtocols.includes(form.protocol)
+          ? form.username.trim() || undefined
           : undefined,
-      mieruHandshakeMode:
-        form.protocol === "mieru"
-          ? form.mieruHandshakeMode || undefined
-          : undefined,
-      paddingScheme:
-        form.protocol === "anytls" && form.paddingScheme.trim()
-          ? form.paddingScheme
-              .split("\n")
-              .map((l) => l.trim())
-              .filter(Boolean)
-          : undefined,
-      idleSessionCheckInterval:
-        form.protocol === "anytls" && form.idleSessionCheckInterval.trim()
-          ? Number(form.idleSessionCheckInterval)
-          : undefined,
-      idleSessionTimeout:
-        form.protocol === "anytls" && form.idleSessionTimeout.trim()
-          ? Number(form.idleSessionTimeout)
-          : undefined,
-      minIdleSession:
-        form.protocol === "anytls" && form.minIdleSession.trim()
-          ? Number(form.minIdleSession)
-          : undefined,
-    },
-    transport: {
-      type: form.transportType,
-      path: form.path.trim() || undefined,
-      host: form.host.trim() || undefined,
-      serviceName: form.serviceName.trim() || undefined,
-      mode: form.transportType === "xhttp" ? form.xhttpMode : undefined,
-    },
-    security: {
-      type: form.securityType,
-      sni: form.sni.trim() || undefined,
-      alpn: form.alpn.trim() ? splitList(form.alpn) : undefined,
-      // Sent as-is so an imported fingerprint survives a save even
-      // when the VLESS fingerprint field is not on screen.
-      fingerprint: form.fingerprint.trim() || undefined,
-      // Kept for VLESS even when the pin field is off screen (no TLS).
-      certFingerprint:
-        form.protocol === "vless"
-          ? form.certFingerprint.trim() || undefined
-          : undefined,
-      certMode: form.securityType === "tls" ? form.certMode : undefined,
-      certFile: form.certFile.trim() || undefined,
-      keyFile: form.keyFile.trim() || undefined,
-      realityDest: form.realityDest.trim() || undefined,
-      realityPrivateKey: form.realityPrivateKey.trim() || undefined,
-      realityShortIds: form.realityShortIds.trim()
-        ? splitList(form.realityShortIds)
+        decryption:
+          vlessEncAllowed(form) && form.vlessEnc
+            ? form.decryption || "auto"
+            : undefined,
+        packetEncoding:
+          form.protocol === "vless"
+            ? form.vlessPacketEncoding || undefined
+            : undefined,
+        supportX25519Mlkem768:
+          form.protocol === "vless"
+            ? form.vlessSupportX25519Mlkem768
+            : undefined,
+        udp:
+          form.protocol === "vless"
+            ? form.vlessUdp
+            : form.protocol === "shadowsocks"
+              ? form.ssUdp
+              : undefined,
+        udpOverTcp:
+          form.protocol === "shadowsocks"
+            ? form.ssUdpOverTcp
+            : form.protocol === "naive"
+              ? form.naiveUdpOverTcp
+              : undefined,
+        udpOverTcpVersion:
+          form.protocol === "shadowsocks" &&
+          form.ssUdpOverTcp &&
+          form.ssUdpOverTcpVersion
+            ? Number(form.ssUdpOverTcpVersion)
+            : undefined,
+        multiplex:
+          form.protocol === "shadowsocks" ? form.ssMultiplex : undefined,
+        tcpFastOpen:
+          form.protocol === "shadowsocks" ? form.ssTcpFastOpen : undefined,
+        privateKey:
+          form.protocol === "wireguard"
+            ? form.wgPrivateKey || undefined
+            : undefined,
+        peerPrivateKey:
+          form.protocol === "wireguard"
+            ? form.wgPeerPrivateKey || undefined
+            : undefined,
+        peerAddress:
+          form.protocol === "wireguard"
+            ? form.wgPeerAddress.trim() || undefined
+            : undefined,
+        mtu:
+          form.protocol === "wireguard" && form.wgMtu.trim()
+            ? Number(form.wgMtu)
+            : form.protocol === "mieru" && form.mieruMtu.trim()
+              ? Number(form.mieruMtu)
+              : undefined,
+        mieruMultiplexing:
+          form.protocol === "mieru"
+            ? form.mieruMultiplexing || undefined
+            : undefined,
+        mieruHandshakeMode:
+          form.protocol === "mieru"
+            ? form.mieruHandshakeMode || undefined
+            : undefined,
+        paddingScheme:
+          form.protocol === "anytls" && form.paddingScheme.trim()
+            ? form.paddingScheme
+                .split("\n")
+                .map((l) => l.trim())
+                .filter(Boolean)
+            : undefined,
+        idleSessionCheckInterval:
+          form.protocol === "anytls" && form.idleSessionCheckInterval.trim()
+            ? Number(form.idleSessionCheckInterval)
+            : undefined,
+        idleSessionTimeout:
+          form.protocol === "anytls" && form.idleSessionTimeout.trim()
+            ? Number(form.idleSessionTimeout)
+            : undefined,
+        minIdleSession:
+          form.protocol === "anytls" && form.minIdleSession.trim()
+            ? Number(form.minIdleSession)
+            : undefined,
+        alterId:
+          form.protocol === "vmess" && form.alterId.trim()
+            ? Number(form.alterId)
+            : undefined,
+        cipher:
+          form.protocol === "vmess" ? form.cipher || undefined : undefined,
+        obfsType:
+          form.protocol === "hysteria2" && form.obfsPassword.trim()
+            ? form.obfsType || "salamander"
+            : undefined,
+        obfsMinPacketSize:
+          form.protocol === "hysteria2" &&
+          form.obfsType === "gecko" &&
+          form.obfsPassword.trim() &&
+          form.geckoMinPacketSize.trim()
+            ? Number(form.geckoMinPacketSize)
+            : undefined,
+        obfsMaxPacketSize:
+          form.protocol === "hysteria2" &&
+          form.obfsType === "gecko" &&
+          form.obfsPassword.trim() &&
+          form.geckoMaxPacketSize.trim()
+            ? Number(form.geckoMaxPacketSize)
+            : undefined,
+        // Explicit booleans for NaïveProxy so turning a switch off
+        // clears a stored true instead of leaving it to preservation.
+        quic: form.protocol === "naive" ? form.naiveQuic : undefined,
+        congestionControl:
+          form.protocol === "naive" || form.protocol === "tuic"
+            ? form.congestionControl || undefined
+            : undefined,
+        extraHeaders:
+          form.protocol === "naive"
+            ? (parseExtraHeaders(form.extraHeaders) ?? undefined)
+            : undefined,
+        insecureConcurrency:
+          form.protocol === "naive" && form.insecureConcurrency.trim()
+            ? Number(form.insecureConcurrency)
+            : undefined,
+      },
+      MODELED_SETTINGS_KEYS,
+      DERIVED_SETTINGS_KEYS,
+    ),
+    transport: mergePreserved(
+      // Unmodeled transport keys only apply to the same transport.
+      form.preservedTransport?.type === form.transportType
+        ? form.preservedTransport
         : undefined,
-      realityMinClientVer:
-        form.securityType === "reality"
-          ? form.realityMinClientVer.trim() || undefined
+      {
+        type: form.transportType,
+        path: form.path.trim() || undefined,
+        host: form.host.trim() || undefined,
+        serviceName: form.serviceName.trim() || undefined,
+        mode: form.transportType === "xhttp" ? form.xhttpMode : undefined,
+      },
+      MODELED_TRANSPORT_KEYS,
+      new Set(),
+    ),
+    security: mergePreserved(
+      form.preservedSecurity,
+      {
+        type: form.securityType,
+        sni: form.sni.trim() || undefined,
+        // Hysteria2/TUIC negotiate h3 themselves; never send a
+        // leftover h2,http/1.1 from another protocol's form state.
+        alpn:
+          form.protocol === "hysteria2" || form.protocol === "tuic"
+            ? undefined
+            : form.alpn.trim()
+              ? splitList(form.alpn)
+              : undefined,
+        // Sent as-is so an imported fingerprint survives a save even
+        // when the VLESS fingerprint field is not on screen.
+        fingerprint: form.fingerprint.trim() || undefined,
+        // Sent for every protocol (all TLS protocols can pin), even
+        // when the pin field is off screen.
+        certFingerprint: form.certFingerprint.trim() || undefined,
+        certMode: form.securityType === "tls" ? form.certMode : undefined,
+        certFile: form.certFile.trim() || undefined,
+        keyFile: form.keyFile.trim() || undefined,
+        realityDest: form.realityDest.trim() || undefined,
+        realityPrivateKey: form.realityPrivateKey.trim() || undefined,
+        realityShortIds: form.realityShortIds.trim()
+          ? splitList(form.realityShortIds)
           : undefined,
-      realityXver:
-        form.securityType === "reality" && form.kernelType === "xray"
-          ? Number(form.realityXver) || 0
-          : undefined,
-      shadowTlsPassword:
-        form.securityType === "shadowtls"
-          ? form.shadowTlsPassword.trim() || undefined
-          : undefined,
-      shadowTlsVersion:
-        form.securityType === "shadowtls" && form.shadowTlsVersion
-          ? Number(form.shadowTlsVersion)
-          : undefined,
-      shadowTlsHandshakeHost:
-        form.securityType === "shadowtls"
-          ? form.shadowTlsHandshakeHost.trim() || undefined
-          : undefined,
-      shadowTlsFingerprint:
-        form.securityType === "shadowtls"
-          ? form.shadowTlsFingerprint.trim() || undefined
-          : undefined,
-      ...(form.securityType === "tls" && form.certMode === "acme"
-        ? {
-            acmeEmail: form.acmeEmail.trim() || undefined,
-            // Explicit "" = HTTP validation (clears stored DNS
-            // credentials); omitting the field would mean "keep
-            // the stored provider" to the backend.
-            acmeDns: form.acmeDns,
-            // Empty keeps the stored credentials when editing.
-            acmeDnsKey: form.acmeDnsKey.trim() || undefined,
-            acmeDnsSecret: form.acmeDnsSecret.trim() || undefined,
-          }
-        : {}),
-    },
+        realityMinClientVer:
+          form.securityType === "reality"
+            ? form.realityMinClientVer.trim() || undefined
+            : undefined,
+        realityXver:
+          form.securityType === "reality" && form.kernelType === "xray"
+            ? Number(form.realityXver) || 0
+            : undefined,
+        shadowTlsPassword:
+          form.securityType === "shadowtls"
+            ? form.shadowTlsPassword.trim() || undefined
+            : undefined,
+        shadowTlsVersion:
+          form.securityType === "shadowtls" && form.shadowTlsVersion
+            ? Number(form.shadowTlsVersion)
+            : undefined,
+        shadowTlsHandshakeHost:
+          form.securityType === "shadowtls"
+            ? form.shadowTlsHandshakeHost.trim() || undefined
+            : undefined,
+        shadowTlsFingerprint:
+          form.securityType === "shadowtls"
+            ? form.shadowTlsFingerprint.trim() || undefined
+            : undefined,
+        ...(form.securityType === "tls" && form.certMode === "acme"
+          ? {
+              acmeEmail: form.acmeEmail.trim() || undefined,
+              // Explicit "" = HTTP validation (clears stored DNS
+              // credentials); omitting the field would mean "keep
+              // the stored provider" to the backend.
+              acmeDns: form.acmeDns,
+              // Empty keeps the stored credentials when editing.
+              acmeDnsKey: form.acmeDnsKey.trim() || undefined,
+              acmeDnsSecret: form.acmeDnsSecret.trim() || undefined,
+            }
+          : {}),
+      },
+      MODELED_SECURITY_KEYS,
+      DERIVED_SECURITY_KEYS,
+    ),
     extra: form.extra.trim(),
     shareAddressMode: form.shareAddressMode,
     shareHost: form.shareAddressMode === "custom" ? form.shareHost.trim() : "",
@@ -991,7 +1402,7 @@ export function describeInbound(item: InboundApiItem): string {
     parts.push("ACME");
   }
   if (item.settings.obfsPassword) {
-    parts.push("Salamander");
+    parts.push(item.settings.obfsType === "gecko" ? "Gecko" : "Salamander");
   }
   if (item.settings.portHopping) {
     parts.push("端口跳跃");

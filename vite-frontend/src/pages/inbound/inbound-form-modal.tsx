@@ -12,6 +12,7 @@ import toast from "react-hot-toast";
 import {
   ACME_DNS_LABELS,
   CERT_MODE_LABELS,
+  CONGESTION_CONTROLS,
   MIERU_HANDSHAKE_LABELS,
   MIERU_MUX_LABELS,
   PROTOCOL_LABELS,
@@ -22,6 +23,7 @@ import {
   ssSubscriptionUsersAllowed,
   applyPreset,
   isAutoName,
+  parseExtraHeaders,
   passwordProtocols,
   presetsFor,
   protocolCap,
@@ -386,6 +388,15 @@ export function InboundFormModal({
       return {
         ...prev,
         protocol,
+        // QUIC protocols negotiate h3; drop any h2,http/1.1 leftover.
+        alpn: protocol === "hysteria2" || protocol === "tuic" ? "" : prev.alpn,
+        // NaïveProxy cannot use a self-signed certificate.
+        certMode:
+          protocol === "naive" && prev.certMode === "self"
+            ? certModes.includes("acme")
+              ? "acme"
+              : "file"
+            : prev.certMode,
         method,
         password: methodReset ? "" : prev.password,
         ssSubscriptionUsers:
@@ -522,7 +533,7 @@ export function InboundFormModal({
       const pw = form.obfsPassword.trim();
 
       if (pw.length > 128 || /[\s,"]/.test(pw)) {
-        return "Salamander 混淆密码不能包含空白、逗号或引号，且长度不超过 128";
+        return "混淆密码不能包含空白、逗号或引号，且长度不超过 128";
       }
     }
     if (form.protocol === "mieru" && form.mieruMtu.trim()) {
@@ -535,6 +546,59 @@ export function InboundFormModal({
     if (form.securityType === "tls" && certMode === "file") {
       if (!form.certFile.trim() || !form.keyFile.trim()) {
         return "请填写证书和私钥在服务器上的路径";
+      }
+    }
+    if (
+      form.protocol === "naive" &&
+      form.securityType === "tls" &&
+      certMode === "self"
+    ) {
+      return "NaïveProxy 不能使用自签证书，请改用自动申请证书（ACME）或服务器上的证书文件";
+    }
+    if (form.protocol === "vmess" && form.alterId.trim()) {
+      const aid = Number(form.alterId);
+
+      if (!Number.isInteger(aid) || aid < 0 || aid > 65535) {
+        return "VMess alterId 应在 0-65535 之间（现代客户端填 0）";
+      }
+    }
+    if (form.protocol === "hysteria2" && form.obfsType === "gecko") {
+      const min = form.geckoMinPacketSize.trim()
+        ? Number(form.geckoMinPacketSize)
+        : null;
+      const max = form.geckoMaxPacketSize.trim()
+        ? Number(form.geckoMaxPacketSize)
+        : null;
+
+      if (
+        (min !== null && (!Number.isInteger(min) || min < 1 || min > 65535)) ||
+        (max !== null && (!Number.isInteger(max) || max < 1 || max > 65535)) ||
+        (min !== null && max !== null && min > max)
+      ) {
+        return "Gecko 包大小应在 1-65535 之间，且最小值不大于最大值";
+      }
+    }
+    if (
+      (form.protocol === "naive" || form.protocol === "tuic") &&
+      form.congestionControl &&
+      !(CONGESTION_CONTROLS[form.protocol] ?? []).includes(
+        form.congestionControl,
+      )
+    ) {
+      return form.protocol === "naive"
+        ? "NaïveProxy congestionControl 支持 bbr / cubic / reno"
+        : "TUIC congestionControl 支持 bbr / cubic / new_reno";
+    }
+    if (form.protocol === "naive") {
+      if (parseExtraHeaders(form.extraHeaders) === null) {
+        return "额外请求头每行一条，格式为 名称: 值";
+      }
+      if (form.insecureConcurrency.trim()) {
+        const n = Number(form.insecureConcurrency);
+
+        if (!Number.isInteger(n) || n < 1 || n > 128) {
+          return "insecureConcurrency 应在 1-128 之间";
+        }
       }
     }
     if (form.extra.trim()) {
@@ -604,6 +668,35 @@ export function InboundFormModal({
   };
 
   const nodeOptions = eligibleNodes(nodes);
+  // TUIC / NaïveProxy congestion control; a stored value outside the
+  // known list stays selectable so editing does not silently drop it.
+  const congestionBase = CONGESTION_CONTROLS[form.protocol] ?? [];
+  const congestionOptions = congestionBase.includes(form.congestionControl)
+    ? congestionBase
+    : form.congestionControl
+      ? [...congestionBase, form.congestionControl]
+      : congestionBase;
+  const congestionSelect = (
+    <Select
+      description="随分享与订阅下发给客户端；留空用客户端默认"
+      label="拥塞控制 (congestionControl)"
+      selectedKeys={[form.congestionControl || "default"]}
+      onSelectionChange={(keys) => {
+        const v = String(Array.from(keys)[0] ?? "default");
+
+        set("congestionControl", v === "default" ? "" : v);
+      }}
+    >
+      <SelectItem key="default" textValue="默认（不下发）">
+        默认（不下发，用客户端默认）
+      </SelectItem>
+      {congestionOptions.map((c) => (
+        <SelectItem key={c} textValue={c}>
+          {c}
+        </SelectItem>
+      ))}
+    </Select>
+  );
 
   return (
     <Modal
@@ -777,6 +870,12 @@ export function InboundFormModal({
                 {form.securityType === "tls" && (
                   <div className="space-y-3 rounded-lg border border-divider p-3">
                     <p className="text-sm font-medium">TLS</p>
+                    {form.protocol === "naive" && (
+                      <p className="text-xs text-warning">
+                        NaïveProxy 伪装成正常 HTTPS，客户端只信任公共 CA
+                        签发的证书，不能使用自签证书；请用自动申请证书（ACME）或服务器上的证书文件。
+                      </p>
+                    )}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <Input
                         label="域名 (SNI)"
@@ -1015,20 +1114,18 @@ export function InboundFormModal({
                           onChange={(e) => set("fingerprint", e.target.value)}
                         />
                       )}
-                    {form.protocol === "vless" &&
-                      (form.securityType === "tls" ||
-                        form.securityType === "reality") && (
-                        <Input
-                          description="客户端钉扎校验服务端证书指纹（pinSHA256），自签证书时防中间人；与上方 uTLS 指纹不是一回事，留空不钉扎"
-                          label="证书指纹钉扎 (certFingerprint)"
-                          placeholder="证书 SHA256 指纹，留空不钉扎"
-                          value={form.certFingerprint}
-                          variant="bordered"
-                          onChange={(e) =>
-                            set("certFingerprint", e.target.value)
-                          }
-                        />
-                      )}
+                    {(form.securityType === "tls" ||
+                      (form.protocol === "vless" &&
+                        form.securityType === "reality")) && (
+                      <Input
+                        description="客户端钉扎校验服务端证书指纹（pinSHA256），自签证书时防中间人；所有 TLS 协议都可填，留空不钉扎"
+                        label="证书指纹钉扎 (certFingerprint)"
+                        placeholder="证书 SHA256 指纹，留空不钉扎"
+                        value={form.certFingerprint}
+                        variant="bordered"
+                        onChange={(e) => set("certFingerprint", e.target.value)}
+                      />
+                    )}
                     {vlessEncAllowed(form) && (
                       <div className="flex items-start gap-2">
                         <Switch
@@ -1095,8 +1192,8 @@ export function InboundFormModal({
                           <div>
                             <p className="text-sm">UDP 转发</p>
                             <p className="text-xs text-default-500">
-                              允许经此节点转发 UDP，随分享与订阅下发；关闭后客户端只走
-                              TCP
+                              允许经此节点转发
+                              UDP，随分享与订阅下发；关闭后客户端只走 TCP
                             </p>
                           </div>
                         </div>
@@ -1113,7 +1210,8 @@ export function InboundFormModal({
                               支持 X25519MLKEM768（support-x25519mlkem768）
                             </p>
                             <p className="text-xs text-default-500">
-                              Reality 混合密钥交换，需内核与客户端都支持；不懂就保持关闭
+                              Reality
+                              混合密钥交换，需内核与客户端都支持；不懂就保持关闭
                             </p>
                           </div>
                         </div>
@@ -1455,12 +1553,122 @@ export function InboundFormModal({
                           </Select>
                         </div>
                         <p className="text-xs text-default-500">
-                          无需域名与证书；支持 Mihomo / Stash / Mieru
-                          官方客户端（mierus://），sing-box / Surge /
+                          无需域名与证书；分享链接使用 mierus:// 方案，支持
+                          Mihomo / Stash / Mieru 官方客户端，sing-box / Surge /
                           Shadowrocket / Loon
                           订阅会自动跳过。服务端与客户端系统时钟误差需在 1
                           分钟内。
                         </p>
+                      </div>
+                    )}
+                    {form.protocol === "vmess" && (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <Input
+                          description="现代客户端填 0（AEAD）；老客户端/导入节点可能为 64，留空不下发"
+                          inputMode="numeric"
+                          label="alterId"
+                          placeholder="0"
+                          value={form.alterId}
+                          variant="bordered"
+                          onChange={(e) =>
+                            set("alterId", e.target.value.replace(/[^\d]/g, ""))
+                          }
+                        />
+                        <Select
+                          description="随分享与订阅下发；留空用客户端默认（auto）"
+                          label="加密方式 (cipher)"
+                          selectedKeys={[form.cipher || "default"]}
+                          onSelectionChange={(keys) => {
+                            const v = String(Array.from(keys)[0] ?? "default");
+
+                            set("cipher", v === "default" ? "" : v);
+                          }}
+                        >
+                          <SelectItem key="default" textValue="默认（不下发）">
+                            默认（不下发）
+                          </SelectItem>
+                          {[
+                            "auto",
+                            "aes-128-gcm",
+                            "chacha20-poly1305",
+                            "none",
+                            "zero",
+                            ...(form.cipher &&
+                            ![
+                              "auto",
+                              "aes-128-gcm",
+                              "chacha20-poly1305",
+                              "none",
+                              "zero",
+                            ].includes(form.cipher)
+                              ? [form.cipher]
+                              : []),
+                          ].map((c) => (
+                            <SelectItem key={c} textValue={c}>
+                              {c}
+                            </SelectItem>
+                          ))}
+                        </Select>
+                      </div>
+                    )}
+                    {form.protocol === "tuic" && congestionSelect}
+                    {form.protocol === "naive" && (
+                      <div className="space-y-3">
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.naiveQuic}
+                            size="sm"
+                            onValueChange={(v) => set("naiveQuic", v)}
+                          />
+                          <div>
+                            <p className="text-sm">QUIC（HTTP/3）</p>
+                            <p className="text-xs text-default-500">
+                              开启后客户端用 QUIC 连接（需放行同端口
+                              UDP），关闭为 HTTP/2 over TCP
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.naiveUdpOverTcp}
+                            size="sm"
+                            onValueChange={(v) => set("naiveUdpOverTcp", v)}
+                          />
+                          <div>
+                            <p className="text-sm">
+                              UDP over TCP（udpOverTcp）
+                            </p>
+                            <p className="text-xs text-default-500">
+                              UDP 流量封装在连接内转发，需客户端支持
+                            </p>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          {congestionSelect}
+                          <Input
+                            description="并行连接数，留空用客户端默认"
+                            inputMode="numeric"
+                            label="insecureConcurrency"
+                            placeholder="留空默认"
+                            value={form.insecureConcurrency}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set(
+                                "insecureConcurrency",
+                                e.target.value.replace(/[^\d]/g, ""),
+                              )
+                            }
+                          />
+                        </div>
+                        <Textarea
+                          description="每行一条，格式 名称: 值；随分享与订阅下发，留空不下发"
+                          label="额外请求头 (extraHeaders)"
+                          minRows={2}
+                          placeholder={"X-Custom-Header: value"}
+                          value={form.extraHeaders}
+                          variant="bordered"
+                          onChange={(e) => set("extraHeaders", e.target.value)}
+                        />
                       </div>
                     )}
                     {form.protocol === "hysteria2" && (
@@ -1474,8 +1682,37 @@ export function InboundFormModal({
                       />
                     )}
                     {form.protocol === "hysteria2" && (
+                      <Select
+                        description="填写下方混淆密码后生效；Gecko 需较新的客户端支持"
+                        label="混淆类型 (obfsType)"
+                        selectedKeys={[form.obfsType || "salamander"]}
+                        onSelectionChange={(keys) =>
+                          set(
+                            "obfsType",
+                            String(Array.from(keys)[0] ?? "salamander"),
+                          )
+                        }
+                      >
+                        <SelectItem key="salamander" textValue="Salamander">
+                          Salamander
+                        </SelectItem>
+                        <SelectItem key="gecko" textValue="Gecko">
+                          Gecko
+                        </SelectItem>
+                        {form.obfsType &&
+                          !["salamander", "gecko"].includes(form.obfsType) && (
+                            <SelectItem
+                              key={form.obfsType}
+                              textValue={form.obfsType}
+                            >
+                              {form.obfsType}
+                            </SelectItem>
+                          )}
+                      </Select>
+                    )}
+                    {form.protocol === "hysteria2" && (
                       <Input
-                        description="留空不启用；启用后流量经 Salamander 混淆，需客户端支持（启用后上方网页伪装将失效）"
+                        description="留空不启用；启用后流量经所选类型混淆，需客户端支持（启用后上方网页伪装将失效）"
                         endContent={
                           <button
                             className="whitespace-nowrap text-xs text-primary hover:underline"
@@ -1498,13 +1735,46 @@ export function InboundFormModal({
                             随机生成
                           </button>
                         }
-                        label="Salamander 混淆密码（可选）"
+                        label="混淆密码（可选）"
                         placeholder="留空不启用"
                         value={form.obfsPassword}
                         variant="bordered"
                         onChange={(e) => set("obfsPassword", e.target.value)}
                       />
                     )}
+                    {form.protocol === "hysteria2" &&
+                      form.obfsType === "gecko" && (
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <Input
+                            description="字节，留空用默认值"
+                            inputMode="numeric"
+                            label="Gecko 最小包大小 (obfsMinPacketSize)"
+                            placeholder="留空默认"
+                            value={form.geckoMinPacketSize}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set(
+                                "geckoMinPacketSize",
+                                e.target.value.replace(/[^\d]/g, ""),
+                              )
+                            }
+                          />
+                          <Input
+                            description="字节，留空用默认值"
+                            inputMode="numeric"
+                            label="Gecko 最大包大小 (obfsMaxPacketSize)"
+                            placeholder="留空默认"
+                            value={form.geckoMaxPacketSize}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set(
+                                "geckoMaxPacketSize",
+                                e.target.value.replace(/[^\d]/g, ""),
+                              )
+                            }
+                          />
+                        </div>
+                      )}
                     {form.protocol === "hysteria2" && (
                       <Input
                         description="客户端在这段 UDP 端口间随机切换，缓解运营商对单端口 UDP 的限速；服务器上由 nftables 转到入站端口。经中转连接时不跳跃"
@@ -1557,7 +1827,9 @@ export function InboundFormModal({
                             type="number"
                             value={form.minIdleSession}
                             variant="bordered"
-                            onChange={(e) => set("minIdleSession", e.target.value)}
+                            onChange={(e) =>
+                              set("minIdleSession", e.target.value)
+                            }
                           />
                         </div>
                       </div>

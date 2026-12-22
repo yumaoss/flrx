@@ -178,7 +178,7 @@ fn setting_bool_or(settings: &Value, key: &str, default: bool) -> bool {
     setting_bool(settings, key).ok().flatten().unwrap_or(default)
 }
 
-/// Effective VLESS UDP packet encoding for a client hop:
+/// Effective VLESS/VMess UDP packet encoding for a client hop:
 /// `settings.packetEncoding` (`xudp` default / `packetaddr` /
 /// `none`), with `settings.udp=false` forcing `none` regardless of
 /// the stored encoding. Invalid stored values error explicitly.
@@ -193,7 +193,7 @@ pub(crate) fn vless_packet_encoding(settings: &Value) -> Result<String, String> 
             "packetaddr" => Ok("packetaddr".to_string()),
             "none" => Ok("none".to_string()),
             other => Err(format!(
-                "VLESS packetEncoding 无效: {other}（支持 xudp/packetaddr/none，留空默认 xudp）"
+                "packetEncoding 无效: {other}（支持 xudp/packetaddr/none，留空默认 xudp）"
             )),
         },
         Some(other) => Err(format!(
@@ -201,6 +201,620 @@ pub(crate) fn vless_packet_encoding(settings: &Value) -> Result<String, String> 
         )),
     }
 }
+
+/// Integer settings field stored as number or numeric string.
+/// Present-but-malformed is an explicit error, never a silent 0.
+fn setting_i64(settings: &Value, keys: &[&str]) -> Result<Option<i64>, String> {
+    for key in keys {
+        match settings.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Number(n)) => {
+                return n
+                    .as_i64()
+                    .map(Some)
+                    .ok_or_else(|| format!("settings.{key} 必须是整数，当前为 {n}"));
+            }
+            Some(Value::String(t)) => {
+                let t = t.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                return t
+                    .parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| format!("settings.{key} 必须是整数，当前为 {t}"));
+            }
+            Some(other) => {
+                return Err(format!("settings.{key} 必须是整数，当前为 {other}"));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// String settings field; present-but-non-string errors explicitly.
+fn setting_string(settings: &Value, keys: &[&str]) -> Result<Option<String>, String> {
+    for key in keys {
+        match settings.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(t)) => {
+                let t = t.trim().to_string();
+                if !t.is_empty() {
+                    return Ok(Some(t));
+                }
+            }
+            Some(other) => {
+                return Err(format!("settings.{key} 必须是字符串，当前为 {other}"));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// VMess alterId (`settings.alterId`, alias `aid`): 0 = AEAD,
+/// >0 = legacy header protocol. Range-checked; the TLS gate for
+/// legacy/plaintext combinations lives in validate_inbound_combo
+/// (native) and in the chain renderers (imported targets).
+pub(crate) fn vmess_alter_id(settings: &Value) -> Result<i64, String> {
+    let aid = setting_i64(settings, &["alterId", "aid"])?.unwrap_or(0);
+    if !(0..=65535).contains(&aid) {
+        return Err(format!(
+            "VMess alterId 无效: {aid}（应在 0-65535 之间，0 为 AEAD，>0 为 legacy）"
+        ));
+    }
+    Ok(aid)
+}
+
+/// VMess body cipher (`settings.cipher`, alias `security`):
+/// whitelist shared by Xray/sing-box/mihomo. `none`/`zero` are
+/// plaintext body modes and are TLS-gated by callers.
+pub(crate) fn vmess_cipher(settings: &Value) -> Result<String, String> {
+    let raw = setting_string(settings, &["cipher", "security"])?
+        .unwrap_or_else(|| "auto".to_string());
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto".into()),
+        "aes-128-gcm" => Ok("aes-128-gcm".into()),
+        "chacha20-poly1305" | "chacha20-ietf-poly1305" => {
+            Ok("chacha20-poly1305".into())
+        }
+        "none" => Ok("none".into()),
+        "zero" => Ok("zero".into()),
+        other => Err(format!(
+            "VMess cipher 无效: {other}（支持 auto/aes-128-gcm/chacha20-poly1305/none/zero，留空默认 auto）"
+        )),
+    }
+}
+
+/// Legacy/plaintext VMess combinations must ride TLS: alterId>0
+/// (legacy header) or cipher none/zero (plaintext body) without
+/// TLS is an explicit error, never a silently weak/unconnectable
+/// inbound or chain hop.
+fn validate_vmess_security_combo(
+    settings: &Value,
+    security_type: &str,
+) -> Result<(i64, String), String> {
+    let aid = vmess_alter_id(settings)?;
+    let cipher = vmess_cipher(settings)?;
+    if security_type.trim().to_ascii_lowercase() != "tls"
+        && (aid > 0 || matches!(cipher.as_str(), "none" | "zero"))
+    {
+        return Err(format!(
+            "VMess alterId={aid} cipher={cipher} 需要 TLS（alterId>0 为 legacy 头、cipher=none/zero 为明文体，无 TLS 时拒绝下发）；请启用 TLS，或改 alterId=0 且 cipher=auto/aes-128-gcm/chacha20-poly1305"
+        ));
+    }
+    Ok((aid, cipher))
+}
+
+/// Hysteria2 obfs object to render (inbound + chain), or None.
+/// Canonical stored fields: `settings.obfsType`
+/// (salamander|gecko) + `settings.obfsPassword`, gecko packet
+/// sizes `settings.obfsMinPacketSize`/`obfsMaxPacketSize`
+/// (aliases minPacketSize/maxPacketSize and an `obfs` string /
+/// `{type,password,min_packet_size,max_packet_size}` object from
+/// imported nodes). A password with no type keeps the historical
+/// salamander default; a type with no password is an error.
+fn hy2_obfs(settings: &Value) -> Result<Option<Value>, String> {
+    let obfs_obj = settings.get("obfs").filter(|v| v.is_object());
+    let mut ty = setting_string(settings, &["obfsType", "obfs_type"])?;
+    if ty.is_none() {
+        if let Some(t) = settings.get("obfs").and_then(|v| v.as_str()) {
+            if !t.trim().is_empty() {
+                ty = Some(t.trim().to_string());
+            }
+        }
+    }
+    if ty.is_none() {
+        ty = obfs_obj
+            .and_then(|o| o.get("type"))
+            .and_then(|v| v.as_str())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+    }
+    let mut password = setting_string(settings, &["obfsPassword", "obfs-password"])?;
+    if password.is_none() {
+        password = obfs_obj
+            .and_then(|o| o.get("password"))
+            .and_then(|v| v.as_str())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+    }
+    let min_size = setting_i64(
+        settings,
+        &["obfsMinPacketSize", "minPacketSize", "obfs_min_packet_size"],
+    )?
+    .or_else(|| {
+        obfs_obj
+            .and_then(|o| o.get("min_packet_size"))
+            .and_then(|v| v.as_i64())
+    });
+    let max_size = setting_i64(
+        settings,
+        &["obfsMaxPacketSize", "maxPacketSize", "obfs_max_packet_size"],
+    )?
+    .or_else(|| {
+        obfs_obj
+            .and_then(|o| o.get("max_packet_size"))
+            .and_then(|v| v.as_i64())
+    });
+    let ty = match ty.as_deref().map(|t| t.to_ascii_lowercase()).as_deref() {
+        None | Some("") => {
+            if password.is_some() {
+                "salamander".to_string()
+            } else if min_size.is_some() || max_size.is_some() {
+                return Err(
+                    "Hysteria2 obfs 包大小仅 gecko 支持，请先设置 obfsType=gecko 并填写 obfsPassword"
+                        .into(),
+                );
+            } else {
+                return Ok(None);
+            }
+        }
+        Some("salamander") => "salamander".to_string(),
+        Some("gecko") => "gecko".to_string(),
+        Some(other) => {
+            return Err(format!(
+                "Hysteria2 obfsType 无效: {other}（支持 salamander/gecko，留空且无 obfsPassword 表示不启用）"
+            ));
+        }
+    };
+    let Some(password) = password else {
+        return Err(format!(
+            "Hysteria2 obfsType={ty} 需要填写 obfsPassword（两端必须一致）"
+        ));
+    };
+    if ty != "gecko" && (min_size.is_some() || max_size.is_some()) {
+        return Err(
+            "Hysteria2 obfs 包大小（obfsMinPacketSize/obfsMaxPacketSize）仅 gecko 支持"
+                .into(),
+        );
+    }
+    let mut obj = json!({ "type": ty, "password": password });
+    if ty == "gecko" {
+        // Kernel defaults are 512/1200; cross-check against them so
+        // a lone min above the default max errors at save time.
+        let eff_min = min_size.unwrap_or(512);
+        let eff_max = max_size.unwrap_or(1200);
+        for (label, v) in [
+            ("obfsMinPacketSize", eff_min),
+            ("obfsMaxPacketSize", eff_max),
+        ] {
+            if !(1..=65535).contains(&v) {
+                return Err(format!("Hysteria2 {label} 应在 1-65535 之间，当前为 {v}"));
+            }
+        }
+        if eff_min > eff_max {
+            return Err(format!(
+                "Hysteria2 gecko obfsMinPacketSize({eff_min}) 不能大于 obfsMaxPacketSize({eff_max})"
+            ));
+        }
+        if let Some(v) = min_size {
+            obj["min_packet_size"] = json!(v);
+        }
+        if let Some(v) = max_size {
+            obj["max_packet_size"] = json!(v);
+        }
+    }
+    Ok(Some(obj))
+}
+
+/// Congestion control stored as `settings.congestionControl`
+/// (aliases congestion_control/congestion). TUIC accepts
+/// cubic/new_reno/bbr (`reno` normalizes to new_reno); naive
+/// QUIC accepts bbr/cubic/reno. Empty means the caller default.
+fn congestion_control(settings: &Value, protocol: &str) -> Result<Option<String>, String> {
+    let Some(raw) =
+        setting_string(settings, &["congestionControl", "congestion_control", "congestion"])?
+    else {
+        return Ok(None);
+    };
+    let v = raw.to_ascii_lowercase();
+    match (protocol, v.as_str()) {
+        ("tuic", "cubic") => Ok(Some("cubic".into())),
+        ("tuic", "bbr") => Ok(Some("bbr".into())),
+        ("tuic", "new_reno" | "reno") => Ok(Some("new_reno".into())),
+        ("naive", "bbr" | "cubic" | "reno") => Ok(Some(v)),
+        ("tuic", other) => Err(format!(
+            "TUIC congestionControl 无效: {other}（支持 cubic/new_reno/bbr）"
+        )),
+        ("naive", other) => Err(format!(
+            "Naive congestionControl 无效: {other}（支持 bbr/cubic/reno）"
+        )),
+        (_, other) => Err(format!(
+            "congestionControl 无效: {other}（TUIC 支持 cubic/new_reno/bbr，Naive 支持 bbr/cubic/reno）"
+        )),
+    }
+}
+
+/// Naive client-side knobs stored on the inbound (chain/subscription
+/// consume them; the sing-box naive inbound itself only takes
+/// network + quic_congestion_control + users + tls).
+fn naive_extra_headers(settings: &Value) -> Result<Option<Value>, String> {
+    match settings.get("extraHeaders").or_else(|| settings.get("extra_headers")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => {
+            if map.is_empty() {
+                return Ok(None);
+            }
+            if map.len() > 32 {
+                return Err("Naive extraHeaders 条目过多（上限 32）".into());
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let name = k.trim();
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    return Err(format!("Naive extraHeaders 头名无效: {k}"));
+                }
+                let Some(val) = v.as_str() else {
+                    return Err(format!("Naive extraHeaders.{k} 必须是字符串"));
+                };
+                if val.contains(['\r', '\n']) || val.len() > 4096 {
+                    return Err(format!("Naive extraHeaders.{k} 值无效（不能含换行，上限 4096 字节）"));
+                }
+                out.insert(name.to_string(), json!(val));
+            }
+            Ok(Some(Value::Object(out)))
+        }
+        Some(other) => Err(format!(
+            "settings.extraHeaders 必须是对象（头名到字符串），当前为 {other}"
+        )),
+    }
+}
+
+fn naive_insecure_concurrency(settings: &Value) -> Result<Option<i64>, String> {
+    let v = setting_i64(settings, &["insecureConcurrency", "insecure_concurrency"])?;
+    if let Some(n) = v {
+        if !(0..=128).contains(&n) {
+            return Err(format!(
+                "Naive insecureConcurrency 应在 0-128 之间，当前为 {n}"
+            ));
+        }
+        if n > 0 {
+            return Ok(Some(n));
+        }
+    }
+    Ok(None)
+}
+
+/// Bandwidth hint (`settings.up`/`upMbps`/`up_mbps`, down alike)
+/// for Hysteria2; 0/absent means unset.
+fn bandwidth_mbps(settings: &Value, keys: &[&str], label: &str) -> Result<Option<i64>, String> {
+    let v = setting_i64(settings, keys)?;
+    match v {
+        None | Some(0) => Ok(None),
+        Some(n) if (1..=1_000_000).contains(&n) => Ok(Some(n)),
+        Some(n) => Err(format!("{label} 应在 1-1000000 Mbps 之间（0 表示不限制），当前为 {n}")),
+    }
+}
+
+/// Validate a native Hysteria2 `ports`/`mport` hopping value:
+/// a single `from-to` range (the agent nft redirect and the
+/// firewall hop range are single-range). Returns the range.
+fn hy2_ports_range(settings: &Value) -> Result<Option<(u16, u16)>, String> {
+    let Some(raw) = setting_string(settings, &["ports", "mport"])? else {
+        return Ok(None);
+    };
+    let ranges: Vec<&str> = raw.split(',').map(str::trim).filter(|r| !r.is_empty()).collect();
+    if ranges.len() != 1 {
+        return Err(format!(
+            "Hysteria2 ports 仅支持单个端口跳跃范围（如 20000-30000），当前为 {raw}"
+        ));
+    }
+    crate::kernel::share::parse_port_hopping(ranges[0])
+}
+
+/// Snell obfs mode from stored settings (`settings.obfs` string,
+/// aliases obfsMode/obfs-mode; `none`/`off`/empty = disabled).
+/// Combination rules (v6 none, v4/v5 http only) are checked by
+/// the caller, which knows the version.
+fn snell_obfs_mode(settings: &Value) -> Result<Option<String>, String> {
+    // An object form is the SS/Hy2 shape, not Snell's.
+    if matches!(settings.get("obfs"), Some(Value::Object(_))) {
+        return Err("Snell obfs 必须是字符串（http 或留空），当前为对象".into());
+    }
+    let raw = setting_string(settings, &["obfs", "obfsMode", "obfs-mode"])?;
+    match raw.as_deref().map(|t| t.to_ascii_lowercase()).as_deref() {
+        None | Some("" | "none" | "off") => Ok(None),
+        Some("http") => Ok(Some("http".into())),
+        Some("tls") => Ok(Some("tls".into())),
+        Some(other) => Err(format!(
+            "Snell obfs 无效: {other}（v4/v5 支持 http，v6 不支持 obfs，留空表示不启用）"
+        )),
+    }
+}
+
+fn snell_version_of(settings: &Value) -> Result<i64, String> {
+    match settings.get("snellVersion").or_else(|| settings.get("version")) {
+        None | Some(Value::Null) => Ok(5),
+        Some(v) => {
+            let parsed = v.as_i64().or_else(|| {
+                v.as_str()
+                    .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
+            });
+            match parsed {
+                Some(ver @ (4 | 5 | 6)) => Ok(ver),
+                _ => Err(format!("Snell 版本无效: {v}（支持 4/5/6）")),
+            }
+        }
+    }
+}
+
+/// Snell server binary major version from the kernel version
+/// string; empty/latest keeps the pinned 5.0.1 default.
+fn snell_kernel_major(kernel_version: &str) -> i64 {
+    let v = kernel_version.trim().trim_start_matches('v');
+    if v.is_empty() || v == "latest" {
+        return 5;
+    }
+    v.split('.')
+        .next()
+        .and_then(|m| m.parse::<i64>().ok())
+        .unwrap_or(5)
+}
+
+/// Cross-check inbound Snell versions against the node kernel
+/// (server binary) version: v6 binary serves only v6, v5 binary
+/// serves v4/v5 (same TCP wire), v4 binary serves only v4.
+fn validate_snell_kernel_version(
+    kernel_version: &str,
+    inbounds: &[&InboundRow],
+) -> Result<(), String> {
+    let major = snell_kernel_major(kernel_version);
+    for ib in inbounds {
+        let ver = snell_version_of(&ib.settings)
+            .map_err(|e| format!("入站 {} {e}", ib.id))?;
+        let ok = match major {
+            6 => ver == 6,
+            5 => matches!(ver, 4 | 5),
+            4 => ver == 4,
+            _ => false,
+        };
+        if !ok {
+            return Err(format!(
+                "入站 {} Snell v{ver} 与节点内核版本 {} 不匹配（v6 内核仅服务 v6 入站，v5 内核服务 v4/v5，v4 内核仅服务 v4）；请调整入站 Snell 版本或内核版本",
+                ib.id,
+                if kernel_version.trim().is_empty() { "5.0.1（默认）" } else { kernel_version.trim() }
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// sing-box version at least (major, minor); empty/latest is the
+/// current release line and passes. Unparsable versions pass too
+/// (the pinned-hash download spec rejects them earlier).
+fn singbox_version_at_least(version: &str, major: u64, minor: u64) -> bool {
+    let v = version.trim().trim_start_matches('v');
+    if v.is_empty() || v == "latest" {
+        return true;
+    }
+    let mut parts = v.split(['.', '-']);
+    let (Some(maj), Some(min)) = (
+        parts.next().and_then(|p| p.parse::<u64>().ok()),
+        parts.next().and_then(|p| p.parse::<u64>().ok()),
+    ) else {
+        return true;
+    };
+    (maj, min) >= (major, minor)
+}
+
+
+/// WireGuard stored fields beyond the key pair (frontend
+/// camelCase): `address`/`localAddress` (CIDR string, comma list,
+/// or array), `mtu`, `preSharedKey`, `reserved` (3 bytes as
+/// array / "a,b,c" / base64), `persistentKeepalive` seconds,
+/// `allowedIps`, optional peer `peerAddress`/`peerPort`.
+fn wg_string_list(settings: &Value, keys: &[&str]) -> Result<Option<Vec<String>>, String> {
+    for key in keys {
+        match settings.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(t)) => {
+                let items: Vec<String> = t
+                    .split(',')
+                    .map(|x| x.trim().trim_matches(['[', ']']).to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                if !items.is_empty() {
+                    return Ok(Some(items));
+                }
+            }
+            Some(Value::Array(items)) => {
+                let mut out = Vec::new();
+                for item in items {
+                    let Some(t) = item.as_str() else {
+                        return Err(format!("settings.{key} 必须是字符串数组"));
+                    };
+                    if !t.trim().is_empty() {
+                        out.push(t.trim().trim_matches(['[', ']']).to_string());
+                    }
+                }
+                if !out.is_empty() {
+                    return Ok(Some(out));
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "settings.{key} 必须是字符串或字符串数组，当前为 {other}"
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn wg_reserved(settings: &Value) -> Result<Option<Vec<i64>>, String> {
+    match settings.get("reserved") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                let Some(n) = item.as_i64() else {
+                    return Err("WireGuard reserved 必须是 3 个 0-255 整数".into());
+                };
+                out.push(n);
+            }
+            if out.len() != 3 || out.iter().any(|n| !(0..=255).contains(n)) {
+                return Err("WireGuard reserved 必须是 3 个 0-255 整数".into());
+            }
+            Ok(Some(out))
+        }
+        Some(Value::String(t)) => {
+            let t = t.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if t.contains(',') {
+                let parts: Vec<&str> = t.split(',').map(str::trim).collect();
+                let mut out = Vec::new();
+                for part in parts {
+                    out.push(
+                        part.parse::<i64>()
+                            .map_err(|_| "WireGuard reserved 必须是 3 个 0-255 整数".to_string())?,
+                    );
+                }
+                if out.len() != 3 || out.iter().any(|n| !(0..=255).contains(n)) {
+                    return Err("WireGuard reserved 必须是 3 个 0-255 整数".into());
+                }
+                return Ok(Some(out));
+            }
+            let decoded = B64_STANDARD
+                .decode(t)
+                .or_else(|_| B64_URL_SAFE.decode(t))
+                .map_err(|_| "WireGuard reserved 不是合法的逗号字节或 base64".to_string())?;
+            if decoded.len() != 3 {
+                return Err("WireGuard reserved 必须是 3 字节".into());
+            }
+            Ok(Some(decoded.iter().map(|b| *b as i64).collect()))
+        }
+        Some(other) => Err(format!(
+            "settings.reserved 必须是 3 字节数组/逗号字符串/base64，当前为 {other}"
+        )),
+    }
+}
+
+fn validate_wireguard_settings(settings: &Value) -> Result<(), String> {
+    if let Some(addrs) = wg_string_list(settings, &["address", "localAddress", "addresses"])? {
+        for addr in &addrs {
+            if normalize_cidr(addr).is_none() {
+                return Err(format!(
+                    "WireGuard address 无效: {addr}（应为 CIDR，如 10.0.0.1/32）"
+                ));
+            }
+        }
+    }
+    if let Some(allowed) = wg_string_list(settings, &["allowedIps", "allowedIPs", "allowed_ips"])? {
+        for cidr in &allowed {
+            if normalize_cidr(cidr).is_none() {
+                return Err(format!("WireGuard allowedIps 无效: {cidr}（应为 CIDR）"));
+            }
+        }
+    }
+    if let Some(mtu) = setting_i64(settings, &["mtu"])? {
+        if mtu != 0 && !(576..=9000).contains(&mtu) {
+            return Err(format!("WireGuard mtu 应在 576-9000 之间，当前为 {mtu}"));
+        }
+    }
+    if let Some(psk) =
+        setting_string(settings, &["preSharedKey", "presharedKey", "peerPreSharedKey"])?
+    {
+        let decoded = B64_STANDARD
+            .decode(psk.trim())
+            .or_else(|_| B64_URL_SAFE.decode(psk.trim()));
+        match decoded {
+            Ok(bytes) if bytes.len() == 32 => {}
+            _ => {
+                return Err(
+                    "WireGuard preSharedKey 无效（须为 base64 编码的 32 字节密钥）".into(),
+                );
+            }
+        }
+    }
+    wg_reserved(settings)?;
+    if let Some(keepalive) = setting_i64(
+        settings,
+        &["persistentKeepalive", "persistentKeepaliveInterval", "keepalive"],
+    )? {
+        if !(0..=3600).contains(&keepalive) {
+            return Err(format!(
+                "WireGuard persistentKeepalive 应在 0-3600 秒之间，当前为 {keepalive}"
+            ));
+        }
+    }
+    if let Some(port) = setting_i64(settings, &["peerPort"])? {
+        if port != 0 && !(1..=65535).contains(&port) {
+            return Err(format!("WireGuard peerPort 无效: {port}"));
+        }
+    }
+    if let Some(host) = setting_string(settings, &["peerAddress"])? {
+        if host.contains(|c: char| {
+            c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | '_')
+        }) {
+            return Err(format!("WireGuard peerAddress 不是合法主机名/IP: {host}"));
+        }
+    }
+    Ok(())
+}
+
+/// Canonical WireGuard endpoint/inbound pieces from settings,
+/// with the historical defaults (tunnel address 10.0.0.1/32 +
+/// fd00::1/128, peer allowed 0.0.0.0/0 + ::/0) when unset.
+struct WgFields {
+    address: Vec<String>,
+    mtu: Option<i64>,
+    pre_shared_key: Option<String>,
+    reserved: Option<Vec<i64>>,
+    keepalive: Option<i64>,
+    allowed_ips: Vec<String>,
+    peer_address: Option<String>,
+    peer_port: Option<i64>,
+}
+
+fn wg_fields(settings: &Value) -> Result<WgFields, String> {
+    validate_wireguard_settings(settings)?;
+    Ok(WgFields {
+        address: wg_string_list(settings, &["address", "localAddress", "addresses"])?
+            .unwrap_or_else(|| vec!["10.0.0.1/32".into(), "fd00::1/128".into()]),
+        mtu: setting_i64(settings, &["mtu"])?.filter(|v| *v > 0),
+        pre_shared_key: setting_string(
+            settings,
+            &["preSharedKey", "presharedKey", "peerPreSharedKey"],
+        )?,
+        reserved: wg_reserved(settings)?,
+        keepalive: setting_i64(
+            settings,
+            &["persistentKeepalive", "persistentKeepaliveInterval", "keepalive"],
+        )?
+        .filter(|v| *v > 0),
+        allowed_ips: wg_string_list(settings, &["allowedIps", "allowedIPs", "allowed_ips"])?
+            .unwrap_or_else(|| vec!["0.0.0.0/0".into(), "::/0".into()]),
+        peer_address: setting_string(settings, &["peerAddress"])?,
+        peer_port: setting_i64(settings, &["peerPort"])?.filter(|v| *v > 0),
+    })
+}
+
 
 /// One Reality shortId: empty is legal (matches any), otherwise
 /// even-length hex, at most 16 chars (8 bytes).
@@ -1414,6 +2028,48 @@ fn check_chain_cycle(ctx: &ChainCtx, src_id: i64, target: &ChainTarget) -> Resul
     )
 }
 
+/// Chain/split target protocol whitelist per source kernel: the
+/// single table validate_chain_target enforces at render time.
+/// Save paths that hold a target row (routes) should pre-check
+/// with this so an unsupported target is rejected when the
+/// outbound/split rule is saved, not only at sync/render.
+pub fn chain_target_protocol_supported(kernel_type: &str, protocol: &str) -> bool {
+    let proto = protocol.trim().to_ascii_lowercase();
+    let supported: &[&str] = match kernel_type.trim().to_ascii_lowercase().as_str() {
+        "xray" => &["vless", "vmess", "trojan", "shadowsocks", "socks", "http"],
+        "singbox" => &[
+            "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria2",
+            "tuic", "anytls", "naive",
+        ],
+        _ => return false,
+    };
+    supported.contains(&proto.as_str())
+}
+
+/// Chain targets whose outbound has no network/packet-encoding
+/// field to express `udp=false` (sing-box anytls/tuic/naive,
+/// Xray trojan/shadowsocks/socks): the source renderer rejects
+/// relayed UDP for exactly the split/default selection that
+/// would dial them, so TCP still chains and UDP never enters
+/// a udp=false hop even when the source inbound allows UDP.
+fn chain_target_needs_udp_route_reject(
+    kernel_type: &str,
+    chain: &ChainCtx,
+    target_id: i64,
+) -> bool {
+    let Some(t) = chain.targets.get(&target_id) else {
+        return false;
+    };
+    if setting_bool_or(&t.settings, "udp", true) {
+        return false;
+    }
+    matches!(
+        (kernel_type, t.protocol.trim().to_ascii_lowercase().as_str()),
+        ("singbox", "anytls" | "tuic" | "naive")
+            | ("xray", "trojan" | "shadowsocks" | "socks")
+    )
+}
+
 fn validate_chain_target<'a>(
     ctx: &'a ChainCtx,
     src_id: i64,
@@ -1449,22 +2105,14 @@ fn validate_chain_target<'a>(
         ));
     }
     let proto = t.protocol.trim().to_ascii_lowercase();
-    let supported: &[&str] = match kernel_type {
-        "xray" => &["vless", "vmess", "trojan", "shadowsocks", "socks", "http"],
-        "singbox" => &[
-            "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria2",
-            "tuic", "anytls", "naive",
-        ],
-        other => {
-            return Err(anyhow!(
-                "入站 {src_id} 内核 {other} 不支持链式代理分流"
-            ))
-        }
-    };
-    if !supported.contains(&proto.as_str()) {
+    if !matches!(kernel_type, "xray" | "singbox") {
         return Err(anyhow!(
-            "入站 {src_id} 链式代理目标入站 {target_id} 协议 {proto} 不支持作为 {kernel_type} 出站（支持: {}）",
-            supported.join("/")
+            "入站 {src_id} 内核 {kernel_type} 不支持链式代理分流"
+        ));
+    }
+    if !chain_target_protocol_supported(kernel_type, &proto) {
+        return Err(anyhow!(
+            "入站 {src_id} 链式代理目标入站 {target_id} 协议 {proto} 不支持作为 {kernel_type} 出站"
         ));
     }
     let sec = t
@@ -1986,9 +2634,19 @@ fn xray_chain_outbound(
         }
         "vmess" => {
             require_cred(src_id, t, "UUID", &cred.uuid)?;
+            // Stored alterId/cipher/packetEncoding win (imported
+            // legacy targets included); legacy/plaintext without
+            // TLS is an explicit error, never a silent downgrade.
+            let (alter_id, cipher) =
+                validate_vmess_security_combo(&t.settings, sec).map_err(|e| {
+                    anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id)
+                })?;
             json!({
                 "address": host, "port": port, "id": cred.uuid,
-                "security": "auto",
+                "alterId": alter_id,
+                "security": cipher,
+                "packetEncoding": vless_packet_encoding(&t.settings)
+                    .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?,
             })
         }
         "trojan" => {
@@ -2061,13 +2719,25 @@ fn singbox_client_tls(src_id: i64, t: &ChainTarget, host: &str) -> Result<Option
                     tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
                 }
             }
-            if chain_tls_insecure(t) {
+            let proto = t.protocol.trim().to_ascii_lowercase();
+            // Naive outbound TLS only supports server_name (plus
+            // certificate/ech): insecure/alpn/utls must not be
+            // written, and a self-signed/insecure naive target
+            // cannot be expressed at all — error explicitly in
+            // the naive chain arm instead of emitting a TLS block
+            // sing-box rejects or silently verifying against.
+            if proto != "naive" && chain_tls_insecure(t) {
                 tls["insecure"] = json!(true);
             }
-            if let Some(alpn) = sec_str_array(&t.security, &["alpn"]) {
-                tls["alpn"] = json!(alpn);
-            } else if matches!(t.protocol.as_str(), "tuic" | "hysteria2") {
+            if matches!(proto.as_str(), "tuic" | "hysteria2") {
+                // QUIC requires ALPN h3; a stored h2/http1.1
+                // residual on an imported target is normalized
+                // here (native saves reject it in validation).
                 tls["alpn"] = json!(["h3"]);
+            } else if proto != "naive" {
+                if let Some(alpn) = sec_str_array(&t.security, &["alpn"]) {
+                    tls["alpn"] = json!(alpn);
+                }
             }
             Ok(Some(tls))
         }
@@ -2201,13 +2871,32 @@ fn singbox_chain_outbounds(
         }
         "vmess" => {
             require_cred(src_id, t, "UUID", &cred.uuid)?;
+            let sec = t
+                .security
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            let (alter_id, cipher) =
+                validate_vmess_security_combo(&t.settings, sec).map_err(|e| {
+                    anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id)
+                })?;
             obj.insert("uuid".into(), json!(cred.uuid));
-            obj.insert("security".into(), json!("auto"));
-            obj.insert("alter_id".into(), json!(0));
+            obj.insert("security".into(), json!(cipher));
+            obj.insert("alter_id".into(), json!(alter_id));
+            let packet_encoding = vless_packet_encoding(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?;
+            if packet_encoding != "none" {
+                obj.insert("packet_encoding".into(), json!(packet_encoding));
+            } else {
+                obj.insert("network".into(), json!("tcp"));
+            }
         }
         "trojan" => {
             require_cred(src_id, t, "密码", &cred.password)?;
             obj.insert("password".into(), json!(cred.password));
+            if !setting_bool_or(&t.settings, "udp", true) {
+                obj.insert("network".into(), json!("tcp"));
+            }
         }
         "anytls" => {
             require_cred(src_id, t, "密码", &cred.password)?;
@@ -2220,29 +2909,109 @@ fn singbox_chain_outbounds(
         "hysteria2" => {
             require_cred(src_id, t, "密码", &cred.password)?;
             obj.insert("password".into(), json!(cred.password));
-            if let Some(obfs_pwd) = t
-                .settings
-                .get("obfsPassword")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+            if let Some(obfs) = hy2_obfs(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
             {
-                obj.insert(
-                    "obfs".into(),
-                    json!({ "type": "salamander", "password": obfs_pwd }),
-                );
+                obj.insert("obfs".into(), obfs);
+            }
+            if let Some(up) = bandwidth_mbps(&t.settings, &["up", "upMbps", "up_mbps"], "Hysteria2 up")
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+            {
+                obj.insert("up_mbps".into(), json!(up));
+            }
+            if let Some(down) =
+                bandwidth_mbps(&t.settings, &["down", "downMbps", "down_mbps"], "Hysteria2 down")
+                    .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+            {
+                obj.insert("down_mbps".into(), json!(down));
+            }
+            if !setting_bool_or(&t.settings, "udp", true) {
+                obj.insert("network".into(), json!("tcp"));
             }
         }
         "tuic" => {
             require_cred(src_id, t, "UUID", &cred.uuid)?;
+            if Uuid::parse_str(cred.uuid.trim()).is_err() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）TUIC UUID 无效: {}",
+                    t.id, t.name, cred.uuid
+                ));
+            }
             require_cred(src_id, t, "密码", &cred.password)?;
             obj.insert("uuid".into(), json!(cred.uuid));
             obj.insert("password".into(), json!(cred.password));
-            obj.insert("congestion_control".into(), json!("bbr"));
+            let congestion = congestion_control(&t.settings, "tuic")
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+                .unwrap_or_else(|| "bbr".to_string());
+            obj.insert("congestion_control".into(), json!(congestion));
+            if setting_bool_or(&t.settings, "udp", true) {
+                if let Some(mode) =
+                    setting_string(&t.settings, &["udpRelayMode", "udp_relay_mode"])
+                        .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+                {
+                    match mode.to_ascii_lowercase().as_str() {
+                        "native" | "quic" => {
+                            obj.insert(
+                                "udp_relay_mode".into(),
+                                json!(mode.to_ascii_lowercase()),
+                            );
+                        }
+                        other => {
+                            return Err(anyhow!(
+                                "入站 {src_id} 链式代理目标入站 {} TUIC udpRelayMode 无效: {other}（支持 native/quic）",
+                                t.id
+                            ));
+                        }
+                    }
+                }
+            }
+            if setting_bool_or(&t.settings, "zeroRttHandshake", false)
+                || setting_bool_or(&t.settings, "zero_rtt_handshake", false)
+            {
+                obj.insert("zero_rtt_handshake".into(), json!(true));
+            }
         }
         "naive" => {
             require_cred(src_id, t, "密码", &cred.password)?;
+            if chain_tls_insecure(t) {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）Naive 使用自签名/跳过校验的 TLS，sing-box naive 出站不支持 insecure，请为目标配置可信证书（certMode=file/acme）",
+                    t.id, t.name
+                ));
+            }
             obj.insert("username".into(), json!(cred.username));
             obj.insert("password".into(), json!(cred.password));
+            let quic = setting_bool(&t.settings, "quic")
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+                .unwrap_or(false);
+            if quic {
+                obj.insert("quic".into(), json!(true));
+            }
+            if let Some(congestion) = congestion_control(&t.settings, "naive")
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+            {
+                obj.insert("quic_congestion_control".into(), json!(congestion));
+            }
+            // udp=false wins over udpOverTcp: no UDP encapsulation
+            // is offered on this hop at all.
+            if setting_bool_or(&t.settings, "udp", true)
+                && setting_bool_or(&t.settings, "udpOverTcp", false)
+            {
+                obj.insert(
+                    "udp_over_tcp".into(),
+                    json!({ "enabled": true }),
+                );
+            }
+            if let Some(headers) = naive_extra_headers(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+            {
+                obj.insert("extra_headers".into(), headers);
+            }
+            if let Some(n) = naive_insecure_concurrency(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+            {
+                obj.insert("insecure_concurrency".into(), json!(n));
+            }
         }
         "shadowsocks" => {
             let method = ss_method_from_settings(&t.settings);
@@ -2267,7 +3036,10 @@ fn singbox_chain_outbounds(
                     json!({ "enabled": true, "padding": true }),
                 );
             }
-            if setting_bool_or(&t.settings, "udpOverTcp", false) {
+            // udp=false wins over udpOverTcp on this hop too.
+            if setting_bool_or(&t.settings, "udp", true)
+                && setting_bool_or(&t.settings, "udpOverTcp", false)
+            {
                 let version = t
                     .settings
                     .get("udpOverTcpVersion")
@@ -2287,6 +3059,9 @@ fn singbox_chain_outbounds(
             obj.insert("version".into(), json!("5"));
             obj.insert("username".into(), json!(cred.username));
             obj.insert("password".into(), json!(cred.password));
+            if !setting_bool_or(&t.settings, "udp", true) {
+                obj.insert("network".into(), json!("tcp"));
+            }
         }
         "http" => {
             require_cred(src_id, t, "密码", &cred.password)?;
@@ -2554,6 +3329,9 @@ const EXTRA_KNOWN_TOP_KEYS: &[&str] = &[
     "zero_rtt_handshake", "heartbeat", "mtu", "address", "auto_route",
     "strict_route", "endpoint_independent_nat", "stack", "handshake", "version",
     "strict_mode", "wildcard_sni", "domain_resolver", "fallback", "fallback_delay",
+    "fallback_for_alpn", "quic_congestion_control", "insecure_concurrency",
+    "extra_headers", "udp_over_tcp", "quic", "ignore_client_bandwidth",
+    "zero_rtt_handshake", "udp_relay_mode", "address", "listen_port",
 ];
 
 /// Validate one Xray `settings.fallbacks` array (from extra or from
@@ -2676,6 +3454,195 @@ fn validate_fallback_dest(dest: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// One sing-box fallback server object (`{server, server_port}`,
+/// also accepting a `{dest: "host:port"}` shorthand) validated
+/// with the same SSRF tier as Xray fallbacks: loopback/LAN dests
+/// are the legitimate use, metadata/link-local/CGNAT/reserved
+/// dests are rejected. Returns the canonical sing-box object.
+fn validate_singbox_fallback_server(value: &Value) -> Result<Value, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("fallback 必须是对象（{server, server_port}）".into());
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "server" | "server_port" | "dest") {
+            return Err(format!(
+                "fallback 含未知字段 {key}（支持 server/server_port 或 dest）"
+            ));
+        }
+    }
+    let (host, port) = if let Some(dest) = obj.get("dest") {
+        if obj.contains_key("server") || obj.contains_key("server_port") {
+            return Err("fallback 的 dest 与 server/server_port 不能同时填写".into());
+        }
+        validate_fallback_dest(dest).map_err(|e| format!("fallback.dest {e}"))?;
+        match dest {
+            Value::Number(n) => ("127.0.0.1".to_string(), n.as_i64().unwrap_or(0)),
+            Value::String(raw) => {
+                let raw = raw.trim();
+                if raw.starts_with('/') || raw.starts_with('@') {
+                    return Err(
+                        "sing-box fallback 不支持 unix socket dest，请填 host:port".into(),
+                    );
+                }
+                if let Ok(port) = raw.parse::<i64>() {
+                    ("127.0.0.1".to_string(), port)
+                } else {
+                    let (host, port) = split_host_port(raw, 0);
+                    (host, port as i64)
+                }
+            }
+            _ => return Err("fallback.dest 必须是字符串或端口号".into()),
+        }
+    } else {
+        let Some(host) = obj.get("server").and_then(|v| v.as_str()) else {
+            return Err("fallback 缺少 server".into());
+        };
+        let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let port = match obj.get("server_port") {
+            Some(v) => v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|t| t.trim().parse().ok()))
+                .ok_or_else(|| format!("fallback.server_port 必须是整数，当前为 {v}"))?,
+            None => return Err("fallback 缺少 server_port".into()),
+        };
+        if !(1..=65535).contains(&port) {
+            return Err(format!("fallback.server_port 无效: {port}"));
+        }
+        // Reuse the Xray dest SSRF validation on host:port form.
+        let dest = if host.contains(':') {
+            json!(format!("[{host}]:{port}"))
+        } else {
+            json!(format!("{host}:{port}"))
+        };
+        validate_fallback_dest(&dest).map_err(|e| format!("fallback {e}"))?;
+        (host.to_string(), port)
+    };
+    if host.is_empty() || !(1..=65535).contains(&port) {
+        return Err("fallback server/server_port 无效".into());
+    }
+    Ok(json!({ "server": host, "server_port": port }))
+}
+
+/// sing-box trojan/anytls fallback pair from native settings:
+/// `settings.fallback` + `settings.fallbackForAlpn`
+/// (alias fallback_for_alpn), or the Xray-style
+/// `settings.fallbacks[]` list mapped onto them (entry without
+/// alpn = default fallback, entry with alpn = per-ALPN; path/
+/// name/xver have no sing-box equivalent and error explicitly).
+/// Returns (fallback, fallback_for_alpn) canonical objects.
+fn singbox_fallbacks(
+    settings: &Value,
+) -> Result<(Option<Value>, Option<Value>), String> {
+    let mut fallback: Option<Value> = None;
+    let mut for_alpn = serde_json::Map::new();
+    if let Some(v) = settings.get("fallback") {
+        if !v.is_null() && !(v.as_object().is_some_and(|o| o.is_empty())) {
+            fallback = Some(validate_singbox_fallback_server(v)?);
+        }
+    }
+    for key in ["fallbackForAlpn", "fallback_for_alpn"] {
+        if let Some(v) = settings.get(key) {
+            if v.is_null() {
+                continue;
+            }
+            let Some(map) = v.as_object() else {
+                return Err(format!(
+                    "settings.{key} 必须是对象（ALPN 到 fallback server）"
+                ));
+            };
+            if map.len() > 16 {
+                return Err(format!("settings.{key} 条目过多（上限 16）"));
+            }
+            for (alpn, server) in map {
+                let alpn = alpn.trim().to_ascii_lowercase();
+                if alpn.is_empty()
+                    || !alpn.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'/')
+                    })
+                {
+                    return Err(format!("settings.{key} 的 ALPN 无效: {alpn}"));
+                }
+                if for_alpn.contains_key(&alpn) {
+                    return Err(format!("settings.{key} 的 ALPN {alpn} 重复"));
+                }
+                for_alpn.insert(alpn, validate_singbox_fallback_server(server)?);
+            }
+        }
+    }
+    if let Some(list) = settings.get("fallbacks") {
+        if !list.is_null() && !(list.as_array().is_some_and(|a| a.is_empty())) {
+            validate_fallbacks(list)?;
+            let items = list.as_array().expect("validated array");
+            for (i, item) in items.iter().enumerate() {
+                let obj = item.as_object().expect("validated object");
+                for key in ["name", "path", "xver"] {
+                    if obj.contains_key(key) {
+                        return Err(format!(
+                            "sing-box trojan/anytls fallback 不支持 fallbacks[{i}].{key}，请改用 settings.fallback/fallbackForAlpn"
+                        ));
+                    }
+                }
+                let server = validate_singbox_fallback_server(
+                    &json!({ "dest": obj.get("dest").cloned().unwrap_or(Value::Null) }),
+                )
+                .map_err(|e| format!("fallbacks[{i}] {e}"))?;
+                match obj.get("alpn").and_then(|v| v.as_str()).map(str::trim) {
+                    None | Some("") => {
+                        if fallback.is_some() {
+                            return Err(
+                                "fallback 在 settings.fallback 与 settings.fallbacks 中重复，请只保留一处"
+                                    .into(),
+                            );
+                        }
+                        fallback = Some(server);
+                    }
+                    Some(alpn) => {
+                        let alpn = alpn.to_ascii_lowercase();
+                        if for_alpn.contains_key(&alpn) {
+                            return Err(format!(
+                                "fallbackForAlpn 的 ALPN {alpn} 与 settings.fallbacks 重复，请只保留一处"
+                            ));
+                        }
+                        for_alpn.insert(alpn, server);
+                    }
+                }
+            }
+        }
+    }
+    Ok((
+        fallback,
+        if for_alpn.is_empty() {
+            None
+        } else {
+            Some(Value::Object(for_alpn))
+        },
+    ))
+}
+
+/// Whether any fallback form is configured (native settings or
+/// advanced extra), for kernel/protocol/transport gating.
+fn fallback_configured(settings: &Value, extra: &Value) -> bool {
+    let nonempty = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        Some(_) => true,
+    };
+    let extra_obj = normalize_extra(extra);
+    nonempty(settings.get("fallback"))
+        || nonempty(settings.get("fallbackForAlpn"))
+        || nonempty(settings.get("fallback_for_alpn"))
+        || nonempty(settings.get("fallbacks"))
+        || nonempty(extra_obj.get("fallback"))
+        || nonempty(extra_obj.get("fallback_for_alpn"))
+        || nonempty(
+            extra_obj
+                .get("settings")
+                .and_then(|s| s.get("fallbacks")),
+        )
+}
+
+
 /// Validate an advanced-config object at save time: shape, size, and
 /// no protected paths. Render re-checks the same way, so a legacy row
 /// that restates a managed field errors explicitly until it is edited
@@ -2735,6 +3702,29 @@ pub fn validate_advanced_extra(extra: &Value) -> Result<(), String> {
         if !fallbacks.is_null() {
             validate_fallbacks(fallbacks)
                 .map_err(|e| format!("高级配置 settings.{e}"))?;
+        }
+    }
+    // sing-box top-level fallback/fallback_for_alpn in extra get
+    // the same SSRF dest validation as Xray fallbacks; the
+    // kernel/protocol gate lives in validate_inbound_settings.
+    if let Some(fallback) = obj.get("fallback") {
+        if !fallback.is_null() && !(fallback.as_object().is_some_and(|o| o.is_empty())) {
+            validate_singbox_fallback_server(fallback)
+                .map_err(|e| format!("高级配置 {e}"))?;
+        }
+    }
+    if let Some(for_alpn) = obj.get("fallback_for_alpn") {
+        if !for_alpn.is_null() {
+            let Some(map) = for_alpn.as_object() else {
+                return Err("高级配置 fallback_for_alpn 必须是对象".into());
+            };
+            if map.len() > 16 {
+                return Err("高级配置 fallback_for_alpn 条目过多（上限 16）".into());
+            }
+            for (alpn, server) in map {
+                validate_singbox_fallback_server(server)
+                    .map_err(|e| format!("高级配置 fallback_for_alpn[{alpn}] {e}"))?;
+            }
         }
     }
     Ok(())
@@ -3045,6 +4035,36 @@ pub fn validate_inbound_settings(
     if hopping.is_some() && kernel_type != "singbox" {
         return Err("端口跳跃需要 sing-box 内核的 Hysteria2 入站".into());
     }
+    // Hysteria2 ports/mport is the same single hopping range in
+    // client spelling; validate it and require agreement with
+    // portHopping when both are stored.
+    let ports_range = hy2_ports_range(settings)?;
+    if ports_range.is_some() && proto != "hysteria2" {
+        return Err("ports/mport 端口跳跃仅支持 Hysteria2 入站".into());
+    }
+    if let (Some(a), Some(b)) = (hopping, ports_range) {
+        if a != b {
+            return Err(format!(
+                "Hysteria2 portHopping（{}-{}）与 ports（{}-{}）不一致，请只保留一处",
+                a.0, a.1, b.0, b.1
+            ));
+        }
+    }
+    // Hysteria2 obfs (salamander/gecko) + bandwidth hints.
+    if proto == "hysteria2" {
+        if kernel_type != "singbox" {
+            return Err("Hysteria2 入站需要 sing-box 内核".into());
+        }
+        hy2_obfs(settings)?;
+        bandwidth_mbps(settings, &["up", "upMbps", "up_mbps"], "Hysteria2 up")?;
+        bandwidth_mbps(settings, &["down", "downMbps", "down_mbps"], "Hysteria2 down")?;
+        setting_bool(settings, "ignoreClientBandwidth")?;
+        setting_bool(settings, "ignore_client_bandwidth")?;
+    } else if setting_string(settings, &["obfsType", "obfs_type"])?.is_some()
+        || setting_i64(settings, &["obfsMinPacketSize", "obfsMaxPacketSize"])?.is_some()
+    {
+        return Err("obfsType/obfs 包大小仅适用于 Hysteria2 入站".into());
+    }
 
     // Hysteria2 masquerade: sing-box inbound field (URL string form).
     let masquerade = get_str("masquerade");
@@ -3059,9 +4079,9 @@ pub fn validate_inbound_settings(
                     .into(),
             );
         }
-        if !get_str("obfsPassword").is_empty() {
+        if hy2_obfs(settings)?.is_some() {
             return Err(
-                "Salamander 混淆与伪装网站不能同时启用（混淆后端口不再呈现 HTTP/3 网站）"
+                "Hysteria2 obfs 混淆与伪装网站不能同时启用（混淆后端口不再呈现 HTTP/3 网站）"
                     .into(),
             );
         }
@@ -3097,14 +4117,39 @@ pub fn validate_inbound_settings(
         }
     }
     if proto == "snell" {
-        if let Some(v) = settings.get("snellVersion") {
-            let version = v.as_i64().or_else(|| {
-                v.as_str()
-                    .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
-            });
-            if let Some(version) = version {
-                if !matches!(version, 4 | 5 | 6) {
-                    return Err(format!("Snell 版本无效: {version}（支持 4/5/6）"));
+        // Version enum (malformed shapes error too, not just
+        // out-of-range numbers), obfs combination, v6 PSK length.
+        // The kernel-binary cross-check is in
+        // build_kernel_apply_request, which knows the version.
+        let version = snell_version_of(settings)?;
+        match (version, snell_obfs_mode(settings)?.as_deref()) {
+            (6, Some(mode)) => {
+                return Err(format!(
+                    "Snell v6 不支持 obfs（当前 obfs={mode}），请清空 obfs 或改用 v4/v5"
+                ));
+            }
+            (4 | 5, Some("tls")) => {
+                return Err(
+                    "Snell v4/v5 的 obfs 仅支持 http（tls 仅 v1-v3），请改 obfs=http 或清空"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+        if let Some(host) = setting_string(settings, &["obfsHost", "obfs-host"])? {
+            if host.contains(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | ':' | '_')
+            }) {
+                return Err(format!("Snell obfsHost 不是合法主机名: {host}"));
+            }
+        }
+        if version == 6 {
+            if let Some(psk) = setting_string(settings, &["password", "psk"])? {
+                if !(12..=255).contains(&psk.len()) {
+                    return Err(format!(
+                        "Snell v6 PSK 长度应在 12-255 字节之间，当前 {} 字节",
+                        psk.len()
+                    ));
                 }
             }
         }
@@ -3189,29 +4234,105 @@ pub fn validate_inbound_settings(
         }
     }
 
-    // VLESS client knobs stored on the inbound (share/subscription/
-    // chain consume them; the inbound itself has no such fields).
+    // VLESS/VMess client knobs stored on the inbound
+    // (share/subscription/chain consume them; the inbound itself
+    // has no packet-encoding field).
     if let Some(v) = settings.get("packetEncoding") {
         if !v.is_null() {
-            if proto != "vless" && !matches!(v.as_str(), Some(s) if s.trim().is_empty()) {
-                return Err("packetEncoding 仅适用于 VLESS 入站".into());
+            if !matches!(proto.as_str(), "vless" | "vmess")
+                && !matches!(v.as_str(), Some(s) if s.trim().is_empty())
+            {
+                return Err("packetEncoding 仅适用于 VLESS/VMess 入站".into());
             }
             vless_packet_encoding(settings)?;
         }
     }
-    for key in ["supportX25519Mlkem768", "udp", "udpOverTcp", "multiplex", "tcpFastOpen"] {
+    // VMess alterId/cipher shape (TLS combination in combo check).
+    if proto == "vmess" {
+        vmess_alter_id(settings)?;
+        vmess_cipher(settings)?;
+    } else if vmess_alter_id(settings)? > 0 {
+        return Err("alterId 仅适用于 VMess 入站".into());
+    }
+    for key in ["supportX25519Mlkem768", "udp", "udpOverTcp", "multiplex", "tcpFastOpen", "quic"] {
         let flag = setting_bool(settings, key)?;
         if flag == Some(true) {
             match key {
                 "supportX25519Mlkem768" if proto != "vless" => {
                     return Err("supportX25519Mlkem768 仅适用于 VLESS 入站".into());
                 }
-                "udpOverTcp" | "multiplex" if proto != "shadowsocks" => {
-                    return Err(format!("{key} 仅适用于 Shadowsocks 入站"));
+                "udpOverTcp" if !matches!(proto.as_str(), "shadowsocks" | "naive") => {
+                    return Err("udpOverTcp 仅适用于 Shadowsocks/Naive 入站".into());
+                }
+                "multiplex" if proto != "shadowsocks" => {
+                    return Err("multiplex 仅适用于 Shadowsocks 入站".into());
+                }
+                "quic" if proto != "naive" => {
+                    return Err("quic 仅适用于 Naive 入站".into());
                 }
                 _ => {}
             }
         }
+    }
+    // TUIC enums + UUID; naive client knobs; congestion enum is
+    // validated wherever a meaningful value is stored.
+    if proto == "tuic" {
+        if kernel_type != "singbox" {
+            return Err("TUIC 入站需要 sing-box 内核".into());
+        }
+        congestion_control(settings, "tuic")?;
+        if let Some(mode) = setting_string(settings, &["udpRelayMode", "udp_relay_mode"])? {
+            if !matches!(mode.to_ascii_lowercase().as_str(), "native" | "quic") {
+                return Err(format!(
+                    "TUIC udpRelayMode 无效: {mode}（支持 native/quic）"
+                ));
+            }
+        }
+        setting_bool(settings, "zeroRttHandshake")?;
+        setting_bool(settings, "zero_rtt_handshake")?;
+        match settings.get("uuid") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(u)) => {
+                if !u.trim().is_empty() && Uuid::parse_str(u.trim()).is_err() {
+                    return Err(format!("TUIC uuid 无效: {u}（须为标准 UUID）"));
+                }
+            }
+            Some(other) => {
+                return Err(format!("settings.uuid 必须是字符串，当前为 {other}"));
+            }
+        }
+    } else if setting_string(settings, &["udpRelayMode", "udp_relay_mode"])?.is_some() {
+        return Err("udpRelayMode 仅适用于 TUIC 入站".into());
+    }
+    if proto == "naive" {
+        if kernel_type != "singbox" {
+            return Err("Naive 入站需要 sing-box 内核".into());
+        }
+        congestion_control(settings, "naive")?;
+        naive_extra_headers(settings)?;
+        naive_insecure_concurrency(settings)?;
+    } else {
+        if naive_extra_headers(settings)?.is_some() {
+            return Err("extraHeaders 仅适用于 Naive 入站".into());
+        }
+        if naive_insecure_concurrency(settings)?.is_some() {
+            return Err("insecureConcurrency 仅适用于 Naive 入站".into());
+        }
+        // A stored congestion value on other protocols is still
+        // enum-checked so a typo cannot ride along silently.
+        if setting_string(
+            settings,
+            &["congestionControl", "congestion_control", "congestion"],
+        )?
+        .is_some()
+        {
+            congestion_control(settings, "tuic")
+                .or_else(|_| congestion_control(settings, "naive"))?;
+        }
+    }
+    // WireGuard endpoint knobs (address/mtu/psk/reserved/keepalive).
+    if proto == "wireguard" {
+        validate_wireguard_settings(settings)?;
     }
     // SS udpOverTcp: client-side encapsulation (sing-box outbound
     // udp_over_tcp / mihomo udp-over-tcp); neither kernel has an
@@ -3259,11 +4380,25 @@ pub fn validate_inbound_settings(
         }
     }
 
-    // fallbacks (native settings or extra): Xray VLESS/Trojan only.
+    // Fallbacks, by kernel form:
+    // - Xray VLESS/Trojan: settings.fallbacks[] (or extra
+    //   settings.fallbacks); TCP+TLS is gated in the combo check,
+    //   which knows transport/security.
+    // - sing-box Trojan/AnyTLS: settings.fallback /
+    //   settings.fallbackForAlpn, the fallbacks[] list mapped onto
+    //   them, or extra top-level fallback/fallback_for_alpn.
     // Anywhere else it would merge as an unknown field the kernel
-    // rejects or silently ignores while the admin expects fallback
-    // behavior.
+    // rejects or silently ignores while the admin expects
+    // fallback behavior.
     let extra_obj_for_fb = normalize_extra(extra);
+    let xray_fallback_form = matches!(
+        (kernel_type, proto.as_str()),
+        ("xray", "vless" | "trojan")
+    );
+    let singbox_fallback_form = matches!(
+        (kernel_type, proto.as_str()),
+        ("singbox", "trojan" | "anytls")
+    );
     for (where_, fallbacks) in [
         ("settings", settings.get("fallbacks")),
         (
@@ -3278,10 +4413,76 @@ pub fn validate_inbound_settings(
             continue;
         }
         validate_fallbacks(fallbacks).map_err(|e| format!("{where_}.{e}"))?;
-        if kernel_type != "xray" || !matches!(proto.as_str(), "vless" | "trojan") {
+        if !xray_fallback_form && !singbox_fallback_form {
             return Err(format!(
-                "fallbacks 仅支持 Xray 内核的 VLESS/Trojan 入站，当前 {kernel_type}/{proto} 请删除 fallbacks"
+                "fallbacks 仅支持 Xray VLESS/Trojan 或 sing-box Trojan/AnyTLS 入站，当前 {kernel_type}/{proto} 请删除 fallbacks"
             ));
+        }
+        if where_ == "高级配置 settings" && singbox_fallback_form {
+            return Err(
+                "sing-box Trojan/AnyTLS 的 fallback 请填 settings.fallback/fallbackForAlpn（或 settings.fallbacks），高级配置 settings.fallbacks 无对应字段"
+                    .into(),
+            );
+        }
+    }
+    if fallback_configured(settings, extra) && !xray_fallback_form && !singbox_fallback_form {
+        return Err(format!(
+            "fallback 仅支持 Xray VLESS/Trojan（fallbacks）或 sing-box Trojan/AnyTLS（fallback/fallbackForAlpn）入站，当前 {kernel_type}/{proto} 请删除 fallback"
+        ));
+    }
+    if singbox_fallback_form {
+        // Native shape + SSRF dest validation; extra top-level
+        // forms are validated in validate_advanced_extra and must
+        // not duplicate the native ones.
+        let (native_fb, native_alpn) = singbox_fallbacks(settings)?;
+        let extra_fb = extra_obj_for_fb.get("fallback").filter(|v| {
+            !v.is_null() && !(v.as_object().is_some_and(|o| o.is_empty()))
+        });
+        let extra_alpn = extra_obj_for_fb
+            .get("fallback_for_alpn")
+            .filter(|v| !v.is_null() && !(v.as_object().is_some_and(|o| o.is_empty())));
+        if native_fb.is_some() && extra_fb.is_some() {
+            return Err(
+                "fallback 在 settings 与高级配置中重复，请只保留一处".into(),
+            );
+        }
+        if native_alpn.is_some() && extra_alpn.is_some() {
+            return Err(
+                "fallbackForAlpn 在 settings 与高级配置中重复，请只保留一处".into(),
+            );
+        }
+    } else if settings.get("fallback").is_some_and(|v| {
+        !v.is_null() && !(v.as_object().is_some_and(|o| o.is_empty()))
+    }) || settings
+        .get("fallbackForAlpn")
+        .or_else(|| settings.get("fallback_for_alpn"))
+        .is_some_and(|v| !v.is_null() && !(v.as_object().is_some_and(|o| o.is_empty())))
+    {
+        return Err(format!(
+            "settings.fallback/fallbackForAlpn 仅支持 sing-box Trojan/AnyTLS 入站，当前 {kernel_type}/{proto} 请删除"
+        ));
+    }
+    // udp=false must not be re-opened through advanced extra.
+    if !setting_bool_or(settings, "udp", true) {
+        if let Some(network) = extra_obj_for_fb.get("network") {
+            let text = match network {
+                Value::String(t) => t.clone(),
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => String::new(),
+            };
+            if text
+                .split(',')
+                .any(|n| n.trim().eq_ignore_ascii_case("udp"))
+            {
+                return Err(
+                    "udp=false 与高级配置 network 含 udp 冲突，请删除高级配置 network 或开启 udp"
+                        .into(),
+                );
+            }
         }
     }
 
@@ -3447,6 +4648,62 @@ fn validate_inbound_combo_parts(
     if !matches!(cert_mode.as_str(), "" | "self" | "file" | "acme") {
         return Err(format!(
             "{ctx}certMode 无效: {cert_mode}（支持 self/file/acme）"
+        ));
+    }
+    // VMess legacy/plaintext combinations require TLS.
+    if proto == "vmess" {
+        validate_vmess_security_combo(settings, &sec)
+            .map_err(|e| format!("{ctx}{e}"))?;
+    }
+    // NaiveProxy with a self-signed certificate defeats its
+    // traffic-shape purpose and sing-box naive clients cannot
+    // skip verification; refuse certMode=self at save time.
+    if proto == "naive" && cert_mode == "self" {
+        return Err(format!(
+            "{ctx}Naive 不支持自签名证书（certMode=self），请改用 file/acme 可信证书"
+        ));
+    }
+    // ALPN shape + QUIC narrowing: Hysteria2/TUIC negotiate h3
+    // only; a stored h2/http1.1 residual (from a TCP protocol
+    // edit) is rejected here instead of failing every handshake.
+    if let Some(alpn) = security.get("alpn") {
+        if !alpn.is_null() {
+            let Some(items) = alpn.as_array() else {
+                return Err(format!("{ctx}security.alpn 必须是字符串数组，当前为 {alpn}"));
+            };
+            let mut values: Vec<String> = Vec::new();
+            for item in items {
+                let Some(t) = item.as_str() else {
+                    return Err(format!("{ctx}security.alpn 必须是字符串数组，当前含 {item}"));
+                };
+                let t = t.trim().to_ascii_lowercase();
+                if t.is_empty()
+                    || !t.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'/')
+                    })
+                {
+                    return Err(format!("{ctx}security.alpn 值无效: {t}"));
+                }
+                values.push(t);
+            }
+            if matches!(proto.as_str(), "hysteria2" | "tuic")
+                && !values.is_empty()
+                && values != ["h3".to_string()]
+            {
+                return Err(format!(
+                    "{ctx}协议 {proto} 的 ALPN 只能是 h3（当前 {}），请改 alpn=[\"h3\"] 或留空",
+                    values.join(",")
+                ));
+            }
+        }
+    }
+    // Fallbacks only make sense on the raw TCP+TLS form: Xray
+    // fallbacks are a TLS-decrypted stream handoff (WS/gRPC/
+    // Reality cannot express them), and sing-box trojan/anytls
+    // fallback likewise requires TCP+TLS without a transport.
+    if fallback_configured(settings, extra) && (net != "tcp" || sec != "tls") {
+        return Err(format!(
+            "{ctx}fallback/fallbacks 仅支持 TCP+TLS 入站，当前 transport={net} security={sec}，请删除 fallback 或改 TCP+TLS"
         ));
     }
     if cert_mode == "acme" {
@@ -3797,17 +5054,40 @@ pub fn build_kernel_apply_request(
     for ib in &active_inbounds {
         validate_inbound_combo(&kernel_type, ib)?;
     }
+    // Kernel-version cross-checks that save-time validation cannot
+    // do (it does not know the node kernel version): Snell inbound
+    // version vs server binary, and sing-box feature floors
+    // (naive inbound 1.13, gecko obfs 1.14; WireGuard endpoints
+    // 1.11 with a legacy-inbound fallback in the renderer).
+    if kernel_type == "snell" {
+        validate_snell_kernel_version(&version, &active_inbounds)
+            .map_err(anyhow::Error::msg)?;
+    }
+    if kernel_type == "singbox" {
+        for ib in &active_inbounds {
+            if ib.protocol == "naive" && !singbox_version_at_least(&version, 1, 13) {
+                return Err(anyhow!(
+                    "入站 {} Naive 入站需要 sing-box >= 1.13，节点内核版本为 {}，请升级内核或删除该入站",
+                    ib.id, version
+                ));
+            }
+            if ib.protocol == "hysteria2"
+                && hy2_obfs(&ib.settings)
+                    .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                    .is_some_and(|o| o["type"] == "gecko")
+                && !singbox_version_at_least(&version, 1, 14)
+            {
+                return Err(anyhow!(
+                    "入站 {} Hysteria2 gecko obfs 需要 sing-box >= 1.14，节点内核版本为 {}，请升级内核或改用 salamander",
+                    ib.id, version
+                ));
+            }
+        }
+    }
     let mut ports = Vec::new();
     for ib in &active_inbounds {
         let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
-        // SS with udp=false must not open the UDP firewall port.
-        let network = if ib.protocol.trim().eq_ignore_ascii_case("shadowsocks")
-            && !setting_bool_or(&ib.settings, "udp", true)
-        {
-            "tcp".to_string()
-        } else {
-            protocol_network(&ib.protocol)
-        };
+        let network = inbound_network(ib);
         let allow = build_allow_list(conn, ib)?;
         let extra_obj = normalize_extra(&ib.extra);
         let mut hop_from = ib
@@ -3825,9 +5105,16 @@ pub fn build_kernel_apply_request(
         // Hysteria2 port hopping: the agent nft-redirects the whole
         // UDP range to the inbound port; clients learn the range via
         // ports/mport in share links and subscriptions.
-        if let Some((from, to)) = settings_port_hopping(&ib.settings)
+        let hopping = settings_port_hopping(&ib.settings)
             .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
-        {
+            .or_else(|| {
+                if ib.protocol == "hysteria2" {
+                    hy2_ports_range(&ib.settings).ok().flatten()
+                } else {
+                    None
+                }
+            });
+        if let Some((from, to)) = hopping {
             if hop_from > 0 && (hop_from, hop_to) != (from, to) {
                 return Err(anyhow!(
                     "入站 {} 端口跳跃与高级配置 hopFrom/hopTo 冲突（{}-{} vs {}-{}），请只保留一处",
@@ -3867,7 +5154,7 @@ pub fn build_kernel_apply_request(
     let chain = ChainCtx::load(conn);
     let (files, args, processes) = match kernel_type.as_str() {
         "xray" => render_xray(&active_inbounds, &clients, &chain, stats_port)?,
-        "singbox" => render_singbox(&active_inbounds, &clients, &chain, stats_port)?,
+        "singbox" => render_singbox(&active_inbounds, &clients, &chain, stats_port, &version)?,
         "snell" => render_snell(&active_inbounds)?,
         "mieru" => render_mieru(&active_inbounds, &clients)?,
         other => (
@@ -3913,10 +5200,30 @@ pub fn build_kernel_apply_request(
     Ok((node_id, req))
 }
 
-fn protocol_network(protocol: &str) -> String {
-    match protocol {
+/// Firewall network for one inbound port. `udp=false` closes the
+/// UDP side for the TCP+UDP protocols; naive QUIC opens UDP in
+/// addition to TCP (HTTP/2), naive without QUIC is TCP only;
+/// Snell opens UDP too (v5 QUIC proxy mode / UDP relay share the
+/// listen port).
+fn inbound_network(ib: &InboundRow) -> String {
+    let proto = ib.protocol.trim().to_ascii_lowercase();
+    let udp = setting_bool_or(&ib.settings, "udp", true);
+    match proto.as_str() {
         "hysteria2" | "tuic" | "wireguard" => "udp".into(),
-        "vless" | "vmess" | "trojan" | "shadowsocks" | "mieru" => "tcp,udp".into(),
+        "naive" => {
+            if setting_bool_or(&ib.settings, "quic", false) {
+                "tcp,udp".into()
+            } else {
+                "tcp".into()
+            }
+        }
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "snell" | "mieru" => {
+            if udp {
+                "tcp,udp".into()
+            } else {
+                "tcp".into()
+            }
+        }
         _ => "tcp".into(),
     }
 }
@@ -4301,12 +5608,19 @@ fn render_xray(
                     }
                     s
                 }
-                "vmess" => json!({
-                    "users": creds.iter().map(|c| json!({
-                        "id": c.uuid,
-                        "email": c.label(),
-                    })).collect::<Vec<_>>()
-                }),
+                "vmess" => {
+                    // alterId rendered exactly as stored so the
+                    // inbound header mode matches share/chain.
+                    let alter_id = vmess_alter_id(&ib.settings)
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                    json!({
+                        "users": creds.iter().map(|c| json!({
+                            "id": c.uuid,
+                            "email": c.label(),
+                            "alterId": alter_id,
+                        })).collect::<Vec<_>>()
+                    })
+                }
                 "trojan" => {
                     let mut s = json!({
                         "users": creds.iter().map(|c| json!({
@@ -4377,18 +5691,37 @@ fn render_xray(
                         .map(|c| json!({ "user": c.label(), "pass": c.password }))
                         .collect();
                     if ib.protocol == "socks" {
-                        json!({ "udp": true, "auth": "password", "users": users })
+                        json!({
+                            "udp": setting_bool_or(&ib.settings, "udp", true),
+                            "auth": "password",
+                            "users": users,
+                        })
                     } else {
                         json!({ "users": users })
                     }
                 }
-                "wireguard" => json!({
-                    "secretKey": ib.settings.get("privateKey").and_then(|v| v.as_str()).unwrap_or(""),
-                    "peers": [{
+                "wireguard" => {
+                    let wg = wg_fields(&ib.settings)
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                    let mut peer = json!({
                         "publicKey": ib.settings.get("peerPublicKey").and_then(|v| v.as_str()).unwrap_or(""),
-                        "allowedIPs": ["0.0.0.0/0", "::/0"],
-                    }],
-                }),
+                        "allowedIPs": wg.allowed_ips,
+                    });
+                    if let Some(psk) = &wg.pre_shared_key {
+                        peer["preSharedKey"] = json!(psk);
+                    }
+                    if let Some(keepalive) = wg.keepalive {
+                        peer["keepAlive"] = json!(keepalive);
+                    }
+                    let mut settings = json!({
+                        "secretKey": ib.settings.get("privateKey").and_then(|v| v.as_str()).unwrap_or(""),
+                        "peers": [peer],
+                    });
+                    if let Some(mtu) = wg.mtu {
+                        settings["mtu"] = json!(mtu);
+                    }
+                    settings
+                }
                 // validate_inbound_combo rejects anything else before render.
                 _ => json!({}),
             };
@@ -4404,6 +5737,19 @@ fn render_xray(
                 "direct".to_string()
             };
 
+            // udp=false: relayed UDP from this inbound is blocked
+            // at routing (the TCP listen itself is unaffected);
+            // this wins over admin split rules for UDP traffic.
+            if !setting_bool_or(&ib.settings, "udp", true)
+                && ib.protocol != "wireguard"
+            {
+                routing_rules.push(json!({
+                    "type": "field",
+                    "inboundTag": [&in_tag],
+                    "network": "udp",
+                    "outboundTag": "block",
+                }));
+            }
             let mut needs_sniffing = false;
             for (rule, matchers) in &per_ib_rules[idx] {
                 if !matchers.domains.is_empty() {
@@ -4427,6 +5773,15 @@ fn render_xray(
                 }
                 if !matchers.ips.is_empty() {
                     routing_rule["ip"] = json!(matchers.ips);
+                }
+                if rule.action == "proxy"
+                    && setting_bool_or(&ib.settings, "udp", true)
+                    && chain_target_needs_udp_route_reject("xray", chain, rule.outbound_id)
+                {
+                    let mut reject = routing_rule.clone();
+                    reject["network"] = json!("udp");
+                    reject["outboundTag"] = json!("block");
+                    routing_rules.push(reject);
                 }
                 routing_rules.push(routing_rule);
             }
@@ -4454,6 +5809,20 @@ fn render_xray(
                 }));
             } else if ib.outbound_id > 0 {
                 if let Some(tag) = chain_tags.get(&ib.outbound_id) {
+                    if setting_bool_or(&ib.settings, "udp", true)
+                        && chain_target_needs_udp_route_reject(
+                            "xray",
+                            chain,
+                            ib.outbound_id,
+                        )
+                    {
+                        routing_rules.push(json!({
+                            "type": "field",
+                            "inboundTag": [&in_tag],
+                            "network": "udp",
+                            "outboundTag": "block",
+                        }));
+                    }
                     routing_rules.push(json!({
                         "type": "field",
                         "inboundTag": [&in_tag],
@@ -4600,6 +5969,7 @@ fn render_singbox(
     clients: &HashMap<i64, Vec<ClientCred>>,
     chain: &ChainCtx,
     stats_port: u16,
+    kernel_version: &str,
 ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
     let (chain_tags, chain_outbounds) = collect_chain_outbounds("singbox", inbounds, chain)?;
     let mut per_ib_rules: Vec<Vec<(SplitRule, Matchers)>> = Vec::new();
@@ -4613,10 +5983,16 @@ fn render_singbox(
     }
     let mut route_rules: Vec<Value> = Vec::new();
 
-    let sb_inbounds: Vec<Value> = inbounds
+    // (inbounds, endpoints): WireGuard renders as an endpoint on
+    // sing-box >= 1.11 (the legacy wireguard inbound is deprecated
+    // and removed in later releases); older kernels keep the
+    // legacy inbound form.
+    let wg_endpoint = singbox_version_at_least(kernel_version, 1, 11);
+    let (sb_inbounds, sb_endpoints): (Vec<Value>, Vec<Value>) = {
+        let pairs: Vec<(Vec<Value>, Vec<Value>)> = inbounds
         .iter()
         .enumerate()
-        .map(|(idx, ib)| -> Result<Vec<Value>> {
+        .map(|(idx, ib)| -> Result<(Vec<Value>, Vec<Value>)> {
             let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
             let eff_listen = if ib.mux_port > 0 {
                 "127.0.0.1"
@@ -4639,11 +6015,33 @@ fn render_singbox(
                         "users".into(),
                         json!(creds.iter().map(|c| json!({ "name": c.label(), "password": c.password })).collect::<Vec<_>>()),
                     );
-                    if let Some(obfs_pwd) = ib.settings.get("obfsPassword").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        obj.insert(
-                            "obfs".into(),
-                            json!({ "type": "salamander", "password": obfs_pwd }),
-                        );
+                    if let Some(obfs) = hy2_obfs(&ib.settings)
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                    {
+                        obj.insert("obfs".into(), obfs);
+                    }
+                    if let Some(up) = bandwidth_mbps(
+                        &ib.settings,
+                        &["up", "upMbps", "up_mbps"],
+                        "Hysteria2 up",
+                    )
+                    .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                    {
+                        obj.insert("up_mbps".into(), json!(up));
+                    }
+                    if let Some(down) = bandwidth_mbps(
+                        &ib.settings,
+                        &["down", "downMbps", "down_mbps"],
+                        "Hysteria2 down",
+                    )
+                    .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                    {
+                        obj.insert("down_mbps".into(), json!(down));
+                    }
+                    if setting_bool_or(&ib.settings, "ignoreClientBandwidth", false)
+                        || setting_bool_or(&ib.settings, "ignore_client_bandwidth", false)
+                    {
+                        obj.insert("ignore_client_bandwidth".into(), json!(true));
                     }
                     // Masquerade: unauthenticated HTTP/3 visitors get
                     // the configured site reverse-proxied by sing-box.
@@ -4660,13 +6058,29 @@ fn render_singbox(
                             "password": c.password,
                         })).collect::<Vec<_>>()),
                     );
-                    obj.insert("congestion_control".into(), json!("bbr"));
+                    let congestion = congestion_control(&ib.settings, "tuic")
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                        .unwrap_or_else(|| "bbr".to_string());
+                    obj.insert("congestion_control".into(), json!(congestion));
+                    if setting_bool_or(&ib.settings, "zeroRttHandshake", false)
+                        || setting_bool_or(&ib.settings, "zero_rtt_handshake", false)
+                    {
+                        obj.insert("zero_rtt_handshake".into(), json!(true));
+                    }
                 }
                 "trojan" => {
                     obj.insert(
                         "users".into(),
                         json!(creds.iter().map(|c| json!({ "name": c.label(), "password": c.password })).collect::<Vec<_>>()),
                     );
+                    let (fallback, for_alpn) = singbox_fallbacks(&ib.settings)
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                    if let Some(fallback) = fallback {
+                        obj.insert("fallback".into(), fallback);
+                    }
+                    if let Some(for_alpn) = for_alpn {
+                        obj.insert("fallback_for_alpn".into(), for_alpn);
+                    }
                 }
                 "anytls" => {
                     obj.insert(
@@ -4678,6 +6092,14 @@ fn render_singbox(
                     let scheme = anytls_padding_scheme(&ib.settings)
                         .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
                     obj.insert("padding_scheme".into(), json!(scheme));
+                    let (fallback, for_alpn) = singbox_fallbacks(&ib.settings)
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                    if let Some(fallback) = fallback {
+                        obj.insert("fallback".into(), fallback);
+                    }
+                    if let Some(for_alpn) = for_alpn {
+                        obj.insert("fallback_for_alpn".into(), for_alpn);
+                    }
                 }
                 "naive" => {
                     // sing-box naive inbound users key the login as
@@ -4688,6 +6110,25 @@ fn render_singbox(
                         "users".into(),
                         json!(creds.iter().map(|c| json!({ "username": c.label(), "password": c.password })).collect::<Vec<_>>()),
                     );
+                    // Listen network: QUIC (UDP) in addition to
+                    // HTTP/2 (TCP) when settings.quic is on, TCP
+                    // only otherwise. udpOverTcp/extraHeaders/
+                    // insecureConcurrency are outbound-only and are
+                    // validated/stored for chain+subscription, never
+                    // written to the inbound.
+                    let quic = setting_bool(&ib.settings, "quic")
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                        .unwrap_or(false);
+                    obj.insert(
+                        "network".into(),
+                        json!(if quic { "tcp,udp" } else { "tcp" }),
+                    );
+                    if let Some(congestion) =
+                        congestion_control(&ib.settings, "naive")
+                            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                    {
+                        obj.insert("quic_congestion_control".into(), json!(congestion));
+                    }
                 }
                 "vless" => {
                     let net_type = ib.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
@@ -4706,9 +6147,15 @@ fn render_singbox(
                     obj.insert("users".into(), json!(users));
                 }
                 "vmess" => {
+                    let alter_id = vmess_alter_id(&ib.settings)
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
                     obj.insert(
                         "users".into(),
-                        json!(creds.iter().map(|c| json!({ "name": c.label(), "uuid": c.uuid })).collect::<Vec<_>>()),
+                        json!(creds.iter().map(|c| json!({
+                            "name": c.label(),
+                            "uuid": c.uuid,
+                            "alter_id": alter_id,
+                        })).collect::<Vec<_>>()),
                     );
                 }
                 "shadowsocks" => {
@@ -4753,17 +6200,45 @@ fn render_singbox(
                     }
                 }
                 "wireguard" => {
+                    let wg = wg_fields(&ib.settings)
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                    // Endpoint form (>= 1.11): no listen address,
+                    // address/mtu on the endpoint, peer knobs on
+                    // the peer. Legacy inbound form keeps listen +
+                    // local_address.
+                    if wg_endpoint {
+                        obj.remove("listen");
+                        obj.insert("address".into(), json!(wg.address));
+                    } else {
+                        obj.insert("local_address".into(), json!(wg.address));
+                    }
+                    if let Some(mtu) = wg.mtu {
+                        obj.insert("mtu".into(), json!(mtu));
+                    }
                     obj.insert(
                         "private_key".into(),
                         json!(ib.settings.get("privateKey").and_then(|v| v.as_str()).unwrap_or("")),
                     );
-                    obj.insert(
-                        "peers".into(),
-                        json!([{
-                            "public_key": ib.settings.get("peerPublicKey").and_then(|v| v.as_str()).unwrap_or(""),
-                            "allowed_ips": ["0.0.0.0/0", "::/0"],
-                        }]),
-                    );
+                    let mut peer = json!({
+                        "public_key": ib.settings.get("peerPublicKey").and_then(|v| v.as_str()).unwrap_or(""),
+                        "allowed_ips": wg.allowed_ips,
+                    });
+                    if let Some(psk) = &wg.pre_shared_key {
+                        peer["pre_shared_key"] = json!(psk);
+                    }
+                    if let Some(reserved) = &wg.reserved {
+                        peer["reserved"] = json!(reserved);
+                    }
+                    if let Some(keepalive) = wg.keepalive {
+                        peer["persistent_keepalive_interval"] = json!(keepalive);
+                    }
+                    if let Some(address) = &wg.peer_address {
+                        peer["address"] = json!(address);
+                    }
+                    if let Some(port) = wg.peer_port {
+                        peer["port"] = json!(port);
+                    }
+                    obj.insert("peers".into(), json!([peer]));
                 }
                 "socks" | "http" => {
                     obj.insert(
@@ -4773,7 +6248,9 @@ fn render_singbox(
                 }
                 _ => {}
             }
-            if setting_bool_or(&ib.settings, "tcpFastOpen", false) {
+            if ib.protocol != "wireguard"
+                && setting_bool_or(&ib.settings, "tcpFastOpen", false)
+            {
                 obj.insert("tcp_fast_open".into(), json!(true));
             }
 
@@ -4873,12 +6350,18 @@ fn render_singbox(
                         tls["certificate_path"] = json!(cert);
                         tls["key_path"] = json!(key);
                     }
-                    if let Some(alpn) = sec_str_array(&ib.security, &["alpn"]) {
-                        tls["alpn"] = json!(alpn);
-                    } else if matches!(ib.protocol.as_str(), "tuic" | "hysteria2") {
-                        // QUIC clients require ALPN h3; without it the
-                        // handshake fails ("server did not select ALPN").
+                }
+                // ALPN, uniform across cert modes (ACME included):
+                // QUIC protocols always h3, naive never writes
+                // alpn (its TLS surface is server_name/cert only),
+                // everything else takes the stored list.
+                if sec_type == "tls" {
+                    if matches!(ib.protocol.as_str(), "tuic" | "hysteria2") {
                         tls["alpn"] = json!(["h3"]);
+                    } else if ib.protocol != "naive" {
+                        if let Some(alpn) = sec_str_array(&ib.security, &["alpn"]) {
+                            tls["alpn"] = json!(alpn);
+                        }
                     }
                 }
                 obj.insert("tls".into(), tls);
@@ -4906,6 +6389,19 @@ fn render_singbox(
                 }));
             }
 
+            // udp=false: relayed UDP from this inbound is
+            // rejected at routing (protocols without an inbound
+            // network field are covered here; the listen socket
+            // itself is unaffected). Wins over split rules.
+            if !setting_bool_or(&ib.settings, "udp", true)
+                && ib.protocol != "wireguard"
+            {
+                route_rules.push(json!({
+                    "inbound": [&in_tag],
+                    "network": "udp",
+                    "action": "reject",
+                }));
+            }
             for (rule, matchers) in &per_ib_rules[idx] {
                 let mut exact_domains = Vec::new();
                 let mut suffix_domains = Vec::new();
@@ -4952,6 +6448,22 @@ fn render_singbox(
                 if !matchers.ips.is_empty() {
                     route_rule["ip_cidr"] = json!(matchers.ips);
                 }
+                if rule.action == "proxy"
+                    && setting_bool_or(&ib.settings, "udp", true)
+                    && chain_target_needs_udp_route_reject(
+                        "singbox",
+                        chain,
+                        rule.outbound_id,
+                    )
+                {
+                    let mut reject = route_rule.clone();
+                    reject["network"] = json!("udp");
+                    reject["action"] = json!("reject");
+                    if let Some(obj) = reject.as_object_mut() {
+                        obj.remove("outbound");
+                    }
+                    route_rules.push(reject);
+                }
                 route_rules.push(route_rule);
             }
 
@@ -4973,6 +6485,19 @@ fn render_singbox(
                 }));
             } else if ib.outbound_id > 0 {
                 if let Some(tag) = chain_tags.get(&ib.outbound_id) {
+                    if setting_bool_or(&ib.settings, "udp", true)
+                        && chain_target_needs_udp_route_reject(
+                            "singbox",
+                            chain,
+                            ib.outbound_id,
+                        )
+                    {
+                        route_rules.push(json!({
+                            "inbound": [&in_tag],
+                            "network": "udp",
+                            "action": "reject",
+                        }));
+                    }
                     route_rules.push(json!({
                         "inbound": [&in_tag],
                         "action": "route",
@@ -4989,6 +6514,33 @@ fn render_singbox(
                 merge_advanced_extra(ib, &mut merged)?;
                 if let Value::Object(map) = merged {
                     obj = map;
+                }
+            }
+            // Canonicalize an extra-supplied fallback (dest
+            // shorthand) into sing-box server/server_port form;
+            // native settings already render canonical.
+            if matches!(ib.protocol.as_str(), "trojan" | "anytls") {
+                if let Some(fallback) = obj.get("fallback").cloned() {
+                    if !fallback.is_null()
+                        && !(fallback.as_object().is_some_and(|o| o.is_empty()))
+                    {
+                        let canonical = validate_singbox_fallback_server(&fallback)
+                            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                        obj.insert("fallback".into(), canonical);
+                    }
+                }
+                if let Some(for_alpn) = obj.get("fallback_for_alpn").cloned() {
+                    if let Some(map) = for_alpn.as_object() {
+                        let mut out = serde_json::Map::new();
+                        for (alpn, server) in map {
+                            out.insert(
+                                alpn.clone(),
+                                validate_singbox_fallback_server(server)
+                                    .map_err(|e| anyhow!("入站 {} {e}", ib.id))?,
+                            );
+                        }
+                        obj.insert("fallback_for_alpn".into(), Value::Object(out));
+                    }
                 }
             }
 
@@ -5021,14 +6573,23 @@ fn render_singbox(
                     "handshake": { "server": handshake_host, "server_port": handshake_port },
                     "detour": in_tag,
                 });
-                return Ok(vec![shadow, Value::Object(obj)]);
+                return Ok((vec![shadow, Value::Object(obj)], Vec::new()));
             }
-            Ok(vec![Value::Object(obj)])
+            if ib.protocol == "wireguard" && wg_endpoint {
+                Ok((Vec::new(), vec![Value::Object(obj)]))
+            } else {
+                Ok((vec![Value::Object(obj)], Vec::new()))
+            }
         })
-        .collect::<Result<Vec<Vec<Value>>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+        .collect::<Result<Vec<(Vec<Value>, Vec<Value>)>>>()?;
+        let mut inbounds_out: Vec<Value> = Vec::new();
+        let mut endpoints_out: Vec<Value> = Vec::new();
+        for (ins, eps) in pairs {
+            inbounds_out.extend(ins);
+            endpoints_out.extend(eps);
+        }
+        (inbounds_out, endpoints_out)
+    };
 
     let mut sb_outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
     sb_outbounds.extend(chain_outbounds);
@@ -5037,6 +6598,9 @@ fn render_singbox(
         "inbounds": sb_inbounds,
         "outbounds": sb_outbounds
     });
+    if !sb_endpoints.is_empty() {
+        cfg["endpoints"] = json!(sb_endpoints);
+    }
     if stats_port > 0 {
         // Per-user stats API (traffic metering), loopback only.
         // Official sing-box builds are compiled without
@@ -5089,6 +6653,26 @@ fn render_snell(
     inbounds: &[&InboundRow],
 ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
     reject_split_on_unsupported("snell", inbounds)?;
+    // One server binary serves the whole kernel: mixed inbound
+    // versions cannot all be served (v6 binary is v6-only, v4
+    // binary cannot serve v5 QUIC mode). The binary-version
+    // cross-check itself is in build_kernel_apply_request.
+    let mut versions = inbounds
+        .iter()
+        .map(|ib| snell_version_of(&ib.settings).map_err(|e| anyhow!("入站 {} {e}", ib.id)))
+        .collect::<Result<Vec<i64>>>()?;
+    versions.sort_unstable();
+    versions.dedup();
+    if versions.len() > 1 {
+        return Err(anyhow!(
+            "同一 Snell 内核的入站版本不一致（{}），一个 snell-server 二进制无法同时服务，请拆分内核或统一版本",
+            versions
+                .iter()
+                .map(|v| format!("v{v}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        ));
+    }
     let mut files = Vec::new();
     let mut processes = Vec::new();
     for ib in inbounds {
@@ -5119,19 +6703,28 @@ fn render_snell(
             raw_listen
         };
         let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
-        let version = ib
-            .settings
-            .get("snellVersion")
-            .and_then(|v| {
-                v.as_i64().or_else(|| {
-                    v.as_str()
-                        .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
-                })
-            })
-            .unwrap_or(5);
+        let version = snell_version_of(&ib.settings)
+            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
         let mut content = format!(
             "[snell-server]\nlisten = {listen}:{eff_port}\npsk = {psk}\n"
         );
+        // Stored obfs renders server-side too (v4/v5 http); the
+        // combination was validated at save/render-check, and is
+        // re-checked here so a bypassed row errors instead of
+        // serving plain Snell to obfs clients.
+        match (version, snell_obfs_mode(&ib.settings)
+            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+            .as_deref())
+        {
+            (_, None) => {}
+            (4 | 5, Some("http")) => content.push_str("obfs = http\n"),
+            (ver, Some(mode)) => {
+                return Err(anyhow!(
+                    "入站 {} Snell v{ver} 不支持 obfs={mode}（v4/v5 仅 http，v6 无 obfs）",
+                    ib.id
+                ));
+            }
+        }
         if version == 6 {
             // v6 config dialect: dns-ip-preference replaces ipv6, and
             // the shaping mode must match the client exactly.
@@ -5338,7 +6931,20 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
                 );
             }
         }
-        build_kernel_apply_request(&conn, kernel_id)?
+        // Render/validation failures (chain target whitelist,
+        // version cross-checks, ...) record last_error and
+        // propagate like dispatch failures: a sync that silently
+        // kept the previous config must be visible, not swallowed.
+        match build_kernel_apply_request(&conn, kernel_id) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = conn.execute(
+                    "UPDATE node_kernel SET status = 'error', last_error = ?1, updated_time = ?2 WHERE id = ?3",
+                    params![e.to_string(), Utc::now().timestamp_millis(), kernel_id],
+                );
+                return Err(e);
+            }
+        }
     };
     // download_via_panel nodes cannot reach the official download
     // hosts: cache every kernel archive / geodata file on the panel
@@ -5728,7 +7334,7 @@ mod tests {
         clients: &HashMap<i64, Vec<ClientCred>>,
         chain: &ChainCtx,
     ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
-        super::render_singbox(inbounds, clients, chain, 0)
+        super::render_singbox(inbounds, clients, chain, 0, "")
     }
 
     fn sample_inbound(id: i64, protocol: &str) -> InboundRow {
@@ -5890,7 +7496,7 @@ mod tests {
         ib.settings = json!({ "uuid": "inbound-shared-uuid", "flow": "" });
         let mut clients = HashMap::new();
         clients.insert(7, vec![
-            ClientCred { subscription_id: 0, uuid: "admin-uuid".into(), password: "admin-pw".into() },
+            ClientCred { subscription_id: 0, uuid: "11111111-2222-3333-4444-555555555555".into(), password: "admin-pw".into() },
             ClientCred { subscription_id: 42, uuid: "sub-uuid".into(), password: "sub-pw".into() },
         ]);
         let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
@@ -5924,7 +7530,7 @@ mod tests {
         let ib = sample_inbound(7, "vless");
         let mut clients = HashMap::new();
         clients.insert(7, vec![
-            ClientCred { subscription_id: 0, uuid: "admin-uuid".into(), password: "admin-pw".into() },
+            ClientCred { subscription_id: 0, uuid: "11111111-2222-3333-4444-555555555555".into(), password: "admin-pw".into() },
             ClientCred { subscription_id: -1, uuid: "global-uuid".into(), password: "global-pw".into() },
             ClientCred { subscription_id: 70000, uuid: "sub-uuid".into(), password: "sub-pw".into() },
         ]);
@@ -5955,7 +7561,7 @@ mod tests {
         assert!(!files[0].content.contains("StatsService"));
 
         // sing-box: v2ray_api on loopback with only metered users.
-        let (files, _, _) = super::render_singbox(&[&ib], &clients, &empty_chain(), 29101).unwrap();
+        let (files, _, _) = super::render_singbox(&[&ib], &clients, &empty_chain(), 29101, "").unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert_eq!(cfg["experimental"]["v2ray_api"]["listen"], "127.0.0.1:29101");
         assert_eq!(cfg["experimental"]["v2ray_api"]["stats"]["enabled"], true);
@@ -6067,7 +7673,7 @@ mod tests {
     fn admin_cred() -> ClientCred {
         ClientCred {
             subscription_id: 0,
-            uuid: "admin-uuid".into(),
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
             password: "admin-pw".into(),
         }
     }
@@ -6213,7 +7819,7 @@ mod tests {
         assert_eq!(chain2["protocol"], "vless");
         assert_eq!(chain2["settings"]["address"], "127.0.0.1");
         assert_eq!(chain2["settings"]["port"], 2443);
-        assert_eq!(chain2["settings"]["id"], "admin-uuid");
+        assert_eq!(chain2["settings"]["id"], "11111111-2222-3333-4444-555555555555");
         assert_eq!(chain2["settings"]["flow"], "xtls-rprx-vision");
         assert!(chain2["settings"].get("vnext").is_none());
         assert_eq!(chain2["streamSettings"]["realitySettings"]["publicKey"], "pubkey");
@@ -6322,7 +7928,7 @@ mod tests {
             assert_eq!(ob["password"], "admin-pw");
             assert_eq!(ob["tls"]["server_name"], "t.example.com");
             if proto == "tuic" {
-                assert_eq!(ob["uuid"], "admin-uuid");
+                assert_eq!(ob["uuid"], "11111111-2222-3333-4444-555555555555");
             }
             if proto == "naive" {
                 assert_eq!(ob["username"], "admin");
@@ -6664,8 +8270,8 @@ mod tests {
         };
         let mut clients = HashMap::new();
         clients.insert(7, vec![
-            cred(0, "admin-uuid", "admin-pw"),
-            cred(0, "admin-uuid", "admin-pw"), // exact repeat (relay lines)
+            cred(0, "11111111-2222-3333-4444-555555555555", "admin-pw"),
+            cred(0, "11111111-2222-3333-4444-555555555555", "admin-pw"), // exact repeat (relay lines)
             cred(42, "shared-uuid", "pw-42"),
             cred(42, "shared-uuid", "pw-42"), // exact repeat
             cred(42, "other-uuid", "pw-x"),   // same identity, other cred
@@ -7269,7 +8875,7 @@ mod tests {
             assert!(settings.get("vnext").is_none(), "{proto}: {settings}");
             assert!(settings.get("servers").is_none(), "{proto}: {settings}");
             match proto {
-                "vless" | "vmess" => assert_eq!(settings["id"], "admin-uuid"),
+                "vless" | "vmess" => assert_eq!(settings["id"], "11111111-2222-3333-4444-555555555555"),
                 "trojan" => assert_eq!(settings["password"], "admin-pw"),
                 "shadowsocks" => {
                     assert_eq!(settings["method"], "aes-256-gcm");
@@ -7562,5 +9168,462 @@ mod tests {
             ),
             "https://dl.nssurge.com/snell/snell-server-v5.0.1-linux-aarch64.zip"
         );
+    }
+
+    #[test]
+    fn p1_vmess_alter_cipher_packet_udp() {
+        // alterId/cipher validation + TLS gate.
+        let check = |settings: Value, sec: &str| {
+            validate_inbound_combo_pub(
+                "singbox", "vmess", &json!({ "type": "tcp" }),
+                &json!({ "type": sec, "sni": "a.example.com" }),
+                &settings, &json!({}),
+            )
+        };
+        assert!(check(json!({ "alterId": 0, "cipher": "auto" }), "none").is_ok());
+        assert!(check(json!({ "alterId": 64, "cipher": "aes-128-gcm" }), "tls").is_ok());
+        assert!(check(json!({ "alterId": 64 }), "none").is_err());
+        assert!(check(json!({ "cipher": "none" }), "none").is_err());
+        assert!(check(json!({ "cipher": "zero" }), "tls").is_ok());
+        assert!(check(json!({ "cipher": "rc4" }), "tls").is_err());
+        assert!(check(json!({ "alterId": -1 }), "tls").is_err());
+        assert!(check(json!({ "alterId": 70000 }), "tls").is_err());
+        assert!(check(json!({ "packetEncoding": "packetaddr" }), "none").is_ok());
+        assert!(check(json!({ "packetEncoding": "bogus" }), "none").is_err());
+
+        // Inbound renders stored alterId on both kernels.
+        let mut ib = sample_inbound(1, "vmess");
+        ib.settings = json!({ "alterId": 64, "cipher": "chacha20-poly1305" });
+        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        let clients = HashMap::from([(1, vec![admin_cred()])]);
+        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["users"][0]["alter_id"], 64);
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["settings"]["users"][0]["alterId"], 64);
+
+        // Chain uses stored cipher/alterId/packetEncoding, not auto/0.
+        let chain = empty_chain();
+        let mut t = sample_target(2, "vmess", 2);
+        t.settings = json!({
+            "alterId": 64, "cipher": "aes-128-gcm", "packetEncoding": "packetaddr"
+        });
+        t.security = json!({ "type": "tls", "sni": "a.example.com" });
+        let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
+        assert_eq!(ob["settings"]["alterId"], 64);
+        assert_eq!(ob["settings"]["security"], "aes-128-gcm");
+        assert_eq!(ob["settings"]["packetEncoding"], "packetaddr");
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["alter_id"], 64);
+        assert_eq!(obs[0]["security"], "aes-128-gcm");
+        assert_eq!(obs[0]["packet_encoding"], "packetaddr");
+        // Default packet encoding is xudp; udp=false forces tcp/none.
+        t.settings = json!({});
+        t.security = json!({ "type": "none" });
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["packet_encoding"], "xudp");
+        t.settings = json!({ "udp": false });
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["network"], "tcp");
+        assert!(obs[0].get("packet_encoding").is_none());
+        let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
+        assert_eq!(ob["settings"]["packetEncoding"], "none");
+        // Legacy/plaintext chain target without TLS errors.
+        t.settings = json!({ "alterId": 64 });
+        assert!(singbox_chain_outbounds(&chain, 1, 1, &t).is_err());
+        assert!(xray_chain_outbound(&chain, 1, 1, &t).is_err());
+
+        // udp=false inbound: routing rejects relayed UDP + firewall tcp.
+        ib.settings = json!({ "udp": false });
+        ib.security = json!({ "type": "none" });
+        assert_eq!(inbound_network(&ib), "tcp");
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["route"]["rules"].as_array().unwrap().iter().any(|r| {
+            r["network"] == "udp" && r["action"] == "reject"
+        }));
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["routing"]["rules"].as_array().unwrap().iter().any(|r| {
+            r["network"] == "udp" && r["outboundTag"] == "block"
+        }));
+
+        // A udp=false chain target with no outbound network field
+        // (sing-box anytls / Xray trojan) gets a UDP reject for the
+        // default-chain selection even when the source allows UDP.
+        let mut src = sample_inbound(10, "vless");
+        src.outbound_id = 2;
+        let mut anytls = sample_target(2, "anytls", 2);
+        anytls.settings = json!({ "password": "pw", "udp": false });
+        anytls.security = json!({ "type": "tls", "sni": "a.example.com" });
+        let chain = ChainCtx::from_targets(vec![anytls], admin_cred());
+        let (files, _, _) = render_singbox(&[&src], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let reject_at = rules
+            .iter()
+            .position(|r| r["network"] == "udp" && r["action"] == "reject")
+            .unwrap();
+        let chain_at = rules
+            .iter()
+            .position(|r| r["outbound"] == "chain-2")
+            .unwrap();
+        assert!(reject_at < chain_at, "{cfg}");
+        let mut trojan = sample_target(2, "trojan", 2);
+        trojan.settings = json!({ "password": "pw", "udp": false });
+        trojan.security = json!({ "type": "tls", "sni": "a.example.com" });
+        let chain = ChainCtx::from_targets(vec![trojan], admin_cred());
+        let (files, _, _) = render_xray(&[&src], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let reject_at = rules
+            .iter()
+            .position(|r| r["network"] == "udp" && r["outboundTag"] == "block")
+            .unwrap();
+        let chain_at = rules
+            .iter()
+            .position(|r| r["outboundTag"] == "chain-2")
+            .unwrap();
+        assert!(reject_at < chain_at, "{cfg}");
+    }
+
+    #[test]
+    fn p1_naive_quic_model() {
+        let mut ib = sample_inbound(1, "naive");
+        ib.settings = json!({
+            "quic": true, "udpOverTcp": true, "congestionControl": "cubic",
+            "extraHeaders": { "X-Test": "1" }, "insecureConcurrency": 2
+        });
+        ib.security = json!({
+            "type": "tls", "sni": "n.example.com", "certMode": "file",
+            "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem",
+            "alpn": ["h2", "http/1.1"], "insecure": true
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        assert_eq!(inbound_network(&ib), "tcp,udp");
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let inbound = &cfg["inbounds"][0];
+        assert_eq!(inbound["network"], "tcp,udp");
+        assert_eq!(inbound["quic_congestion_control"], "cubic");
+        assert!(inbound.get("udp_over_tcp").is_none());
+        assert!(inbound.get("extra_headers").is_none());
+        assert!(inbound.get("insecure_concurrency").is_none());
+        assert!(inbound["tls"].get("alpn").is_none());
+        assert!(inbound["tls"].get("insecure").is_none());
+        // No QUIC: TCP only.
+        ib.settings["quic"] = json!(false);
+        assert_eq!(inbound_network(&ib), "tcp");
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["network"], "tcp");
+        // certMode=self and bad enums reject at save.
+        ib.security["certMode"] = json!("self");
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.security["certMode"] = json!("file");
+        ib.settings["congestionControl"] = json!("bbr2");
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.settings["congestionControl"] = json!("bbr");
+        ib.settings["extraHeaders"] = json!({ "Bad Header": "x" });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+
+        // Chain outbound carries the client knobs; TLS is narrowed.
+        let chain = empty_chain();
+        let mut t = sample_target(2, "naive", 2);
+        t.settings = json!({
+            "quic": true, "udpOverTcp": true, "congestionControl": "reno",
+            "extraHeaders": { "X-Test": "1" }, "insecureConcurrency": 2
+        });
+        t.security = json!({
+            "type": "tls", "sni": "n.example.com",
+            "alpn": ["h2"], "insecure": false, "fingerprint": "firefox"
+        });
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["quic"], true);
+        assert_eq!(obs[0]["quic_congestion_control"], "reno");
+        assert_eq!(obs[0]["udp_over_tcp"], json!({ "enabled": true }));
+        assert_eq!(obs[0]["extra_headers"]["X-Test"], "1");
+        assert_eq!(obs[0]["insecure_concurrency"], 2);
+        assert!(obs[0]["tls"].get("alpn").is_none());
+        assert!(obs[0]["tls"].get("insecure").is_none());
+        assert!(obs[0]["tls"].get("utls").is_none());
+        // udp=false drops udp_over_tcp; self-signed target errors.
+        t.settings["udp"] = json!(false);
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert!(obs[0].get("udp_over_tcp").is_none());
+        t.security["certMode"] = json!("self");
+        assert!(singbox_chain_outbounds(&chain, 1, 1, &t).is_err());
+    }
+
+    #[test]
+    fn p1_hy2_gecko_tuic_enums_alpn() {
+        let mut ib = sample_inbound(1, "hysteria2");
+        ib.transport = json!({ "type": "quic" });
+        ib.security = json!({
+            "type": "tls", "sni": "h.example.com", "certMode": "acme"
+        });
+        ib.settings = json!({
+            "password": "pw", "obfsType": "gecko", "obfsPassword": "obfs-pw",
+            "obfsMinPacketSize": 600, "obfsMaxPacketSize": 1100,
+            "upMbps": 100, "down": 200, "ports": "20000-30000"
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let inbound = &cfg["inbounds"][0];
+        assert_eq!(inbound["obfs"]["type"], "gecko");
+        assert_eq!(inbound["obfs"]["min_packet_size"], 600);
+        assert_eq!(inbound["obfs"]["max_packet_size"], 1100);
+        assert_eq!(inbound["up_mbps"], 100);
+        assert_eq!(inbound["down_mbps"], 200);
+        // ACME branch carries alpn h3 like the file branch.
+        assert_eq!(inbound["tls"]["alpn"], json!(["h3"]));
+        assert!(inbound["tls"].get("acme").is_some());
+        // Chain renders the same gecko obfs + bandwidth.
+        let chain = empty_chain();
+        let mut t = sample_target(2, "hysteria2", 2);
+        t.settings = ib.settings.clone();
+        t.security = json!({ "type": "tls", "sni": "h.example.com", "alpn": ["h2"] });
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["obfs"]["type"], "gecko");
+        assert_eq!(obs[0]["up_mbps"], 100);
+        assert_eq!(obs[0]["tls"]["alpn"], json!(["h3"]));
+        // Salamander default when only a password is stored.
+        ib.settings = json!({ "password": "pw", "obfsPassword": "obfs-pw" });
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["obfs"]["type"], "salamander");
+        // Invalid combinations reject.
+        for bad in [
+            json!({ "password": "pw", "obfsType": "bogus", "obfsPassword": "x" }),
+            json!({ "password": "pw", "obfsType": "gecko" }),
+            json!({ "password": "pw", "obfsType": "salamander", "obfsPassword": "x", "obfsMinPacketSize": 600 }),
+            json!({ "password": "pw", "obfsType": "gecko", "obfsPassword": "x", "obfsMinPacketSize": 2000 }),
+            json!({ "password": "pw", "upMbps": -5 }),
+            json!({ "password": "pw", "ports": "80-90" }),
+            json!({ "password": "pw", "ports": "20000-30000,31000-32000" }),
+            json!({ "password": "pw", "portHopping": "20000-30000", "ports": "21000-22000" }),
+        ] {
+            ib.settings = bad;
+            assert!(validate_inbound_combo("singbox", &ib).is_err(), "{}", ib.settings);
+        }
+        // ALPN residual rejects for QUIC protocols.
+        ib.settings = json!({ "password": "pw" });
+        ib.security = json!({ "type": "tls", "sni": "h.example.com", "alpn": ["h2", "http/1.1"] });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.security["alpn"] = json!(["h3"]);
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+
+        // TUIC enums/UUID/congestion/relay mode.
+        let mut tuic = sample_inbound(3, "tuic");
+        tuic.transport = json!({ "type": "quic" });
+        tuic.security = json!({ "type": "tls", "sni": "t.example.com" });
+        tuic.settings = json!({
+            "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw",
+            "congestionControl": "cubic", "udpRelayMode": "quic",
+            "zeroRttHandshake": true
+        });
+        assert!(validate_inbound_combo("singbox", &tuic).is_ok());
+        let (files, _, _) = render_singbox(&[&tuic], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["congestion_control"], "cubic");
+        assert_eq!(cfg["inbounds"][0]["zero_rtt_handshake"], true);
+        assert_eq!(cfg["inbounds"][0]["tls"]["alpn"], json!(["h3"]));
+        let mut t = sample_target(4, "tuic", 2);
+        t.settings = tuic.settings.clone();
+        t.security = tuic.security.clone();
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["congestion_control"], "cubic");
+        assert_eq!(obs[0]["udp_relay_mode"], "quic");
+        for bad in [
+            json!({ "uuid": "not-a-uuid", "password": "pw" }),
+            json!({ "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw", "congestionControl": "reno2" }),
+            json!({ "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw", "udpRelayMode": "stream" }),
+        ] {
+            tuic.settings = bad;
+            assert!(validate_inbound_combo("singbox", &tuic).is_err(), "{}", tuic.settings);
+        }
+    }
+
+    #[test]
+    fn p1_fallback_gates_and_singbox_model() {
+        // Xray fallbacks: TCP+TLS only.
+        let mut ib = sample_inbound(1, "trojan");
+        ib.settings = json!({ "fallbacks": [{ "dest": "127.0.0.1:8080" }] });
+        ib.transport = json!({ "type": "ws", "path": "/tj" });
+        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        assert!(validate_inbound_combo("xray", &ib).is_err());
+        ib.transport = json!({ "type": "grpc" });
+        assert!(validate_inbound_combo("xray", &ib).is_err());
+        ib.transport = json!({ "type": "tcp" });
+        ib.security = json!({
+            "type": "reality", "sni": "www.microsoft.com",
+            "realityPrivateKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "realityShortIds": ["ab"]
+        });
+        assert!(validate_inbound_combo("xray", &ib).is_err());
+        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+
+        // sing-box trojan/anytls native fallback + per-ALPN.
+        for proto in ["trojan", "anytls"] {
+            let mut sb = sample_inbound(2, proto);
+            sb.transport = json!({ "type": "tcp" });
+            sb.security = json!({ "type": "tls", "sni": "a.example.com" });
+            sb.settings = json!({
+                "password": "pw",
+                "fallback": { "server": "127.0.0.1", "server_port": 8080 },
+                "fallbackForAlpn": {
+                    "http/1.1": { "dest": "127.0.0.1:8081" }
+                }
+            });
+            assert!(validate_inbound_combo("singbox", &sb).is_ok(), "{proto}");
+            let (files, _, _) = render_singbox(&[&sb], &HashMap::new(), &empty_chain()).unwrap();
+            let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+            assert_eq!(cfg["inbounds"][0]["fallback"]["server"], "127.0.0.1");
+            assert_eq!(cfg["inbounds"][0]["fallback"]["server_port"], 8080);
+            assert_eq!(
+                cfg["inbounds"][0]["fallback_for_alpn"]["http/1.1"]["server_port"],
+                8081
+            );
+            // fallbacks[] list maps onto the same model.
+            sb.settings = json!({
+                "password": "pw",
+                "fallbacks": [
+                    { "dest": "127.0.0.1:8080" },
+                    { "alpn": "h2", "dest": "127.0.0.1:8082" }
+                ]
+            });
+            assert!(validate_inbound_combo("singbox", &sb).is_ok(), "{proto}");
+            let (files, _, _) = render_singbox(&[&sb], &HashMap::new(), &empty_chain()).unwrap();
+            let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+            assert_eq!(cfg["inbounds"][0]["fallback"]["server_port"], 8080);
+            assert_eq!(
+                cfg["inbounds"][0]["fallback_for_alpn"]["h2"]["server_port"],
+                8082
+            );
+            // SSRF dests reject in every form.
+            sb.settings = json!({
+                "password": "pw",
+                "fallback": { "server": "169.254.169.254", "server_port": 80 }
+            });
+            assert!(validate_inbound_combo("singbox", &sb).is_err(), "{proto}");
+            sb.settings = json!({ "password": "pw" });
+            sb.extra = json!({ "fallback": { "dest": "100.64.0.1:80" } });
+            assert!(validate_inbound_combo("singbox", &sb).is_err(), "{proto}");
+            assert!(validate_advanced_extra(&sb.extra).is_err(), "{proto}");
+            // Extra dest shorthand renders canonical.
+            sb.extra = json!({ "fallback": { "dest": "127.0.0.1:9090" } });
+            assert!(validate_inbound_combo("singbox", &sb).is_ok(), "{proto}");
+            let (files, _, _) = render_singbox(&[&sb], &HashMap::new(), &empty_chain()).unwrap();
+            let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+            assert_eq!(cfg["inbounds"][0]["fallback"]["server"], "127.0.0.1");
+            assert_eq!(cfg["inbounds"][0]["fallback"]["server_port"], 9090);
+            assert!(cfg["inbounds"][0]["fallback"].get("dest").is_none());
+        }
+        // WS trojan fallback rejects on sing-box too.
+        let mut sb = sample_inbound(3, "trojan");
+        sb.transport = json!({ "type": "ws", "path": "/tj" });
+        sb.security = json!({ "type": "tls", "sni": "a.example.com" });
+        sb.settings = json!({
+            "password": "pw",
+            "fallback": { "server": "127.0.0.1", "server_port": 8080 }
+        });
+        assert!(validate_inbound_combo("singbox", &sb).is_err());
+    }
+
+    #[test]
+    fn p1_snell_obfs_and_version_crosscheck() {
+        let mut ib = sample_inbound(1, "snell");
+        ib.settings = json!({
+            "password": "psk-psk-psk", "snellVersion": 5,
+            "obfs": "http", "obfsHost": "cdn.example.com"
+        });
+        assert!(validate_inbound_combo("snell", &ib).is_ok());
+        let (files, _, _) = render_snell(&[&ib]).unwrap();
+        assert!(files[0].content.contains("obfs = http"), "{}", files[0].content);
+        // v4/v5 + tls, v6 + obfs, unknown obfs, bad version reject.
+        ib.settings["obfs"] = json!("tls");
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+        ib.settings = json!({
+            "password": "psk-psk-psk-psk", "snellVersion": 6, "obfs": "http"
+        });
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+        ib.settings["obfs"] = json!("bogus");
+        ib.settings["snellVersion"] = json!(5);
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+        ib.settings = json!({ "password": "psk", "snellVersion": "x" });
+        assert!(validate_inbound_combo("snell", &ib).is_err());
+        // Kernel binary cross-check matrix.
+        let mut v5 = sample_inbound(1, "snell");
+        v5.settings = json!({ "password": "psk", "snellVersion": 5 });
+        let mut v4 = sample_inbound(2, "snell");
+        v4.settings = json!({ "password": "psk", "snellVersion": 4 });
+        let mut v6 = sample_inbound(3, "snell");
+        v6.settings = json!({ "password": "psk-psk-psk-psk", "snellVersion": 6 });
+        assert!(validate_snell_kernel_version("5.0.1", &[&v5]).is_ok());
+        assert!(validate_snell_kernel_version("5.0.1", &[&v4]).is_ok());
+        assert!(validate_snell_kernel_version("5.0.1", &[&v6]).is_err());
+        assert!(validate_snell_kernel_version("6.0.0", &[&v6]).is_ok());
+        assert!(validate_snell_kernel_version("6.0.0", &[&v5]).is_err());
+        assert!(validate_snell_kernel_version("4.1.1", &[&v5]).is_err());
+        assert!(validate_snell_kernel_version("", &[&v5]).is_ok());
+        // Mixed versions on one kernel reject at render.
+        assert!(render_snell(&[&v5, &v6]).is_err());
+        assert!(render_snell(&[&v5]).is_ok());
+    }
+
+    #[test]
+    fn p1_wireguard_endpoint_and_chain_whitelist() {
+        let mut ib = sample_inbound(1, "wireguard");
+        ib.transport = json!({ "type": "udp" });
+        ib.settings = json!({
+            "privateKey": "priv", "peerPublicKey": "peer-pub",
+            "address": ["10.8.0.1/32"], "mtu": 1280,
+            "preSharedKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "reserved": [1, 2, 3], "persistentKeepalive": 25
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        let (files, _, _) =
+            super::render_singbox(&[&ib], &HashMap::new(), &empty_chain(), 0, "1.12.0")
+                .unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["inbounds"].as_array().unwrap().is_empty(), "{cfg}");
+        let ep = &cfg["endpoints"][0];
+        assert_eq!(ep["type"], "wireguard");
+        assert_eq!(ep["tag"], "in-1");
+        assert_eq!(ep["address"], json!(["10.8.0.1/32"]));
+        assert_eq!(ep["mtu"], 1280);
+        assert_eq!(ep["listen_port"], 10001);
+        assert!(ep.get("listen").is_none());
+        assert_eq!(ep["peers"][0]["pre_shared_key"], "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+        assert_eq!(ep["peers"][0]["reserved"], json!([1, 2, 3]));
+        assert_eq!(ep["peers"][0]["persistent_keepalive_interval"], 25);
+        // Legacy kernel keeps the inbound form.
+        let (files, _, _) =
+            super::render_singbox(&[&ib], &HashMap::new(), &empty_chain(), 0, "1.10.0")
+                .unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["type"], "wireguard");
+        assert_eq!(cfg["inbounds"][0]["local_address"], json!(["10.8.0.1/32"]));
+        assert!(cfg.get("endpoints").is_none());
+        // Invalid WG knobs reject.
+        for bad in [
+            json!({ "address": ["not-a-cidr"] }),
+            json!({ "mtu": 100 }),
+            json!({ "preSharedKey": "short" }),
+            json!({ "reserved": [1, 2] }),
+            json!({ "persistentKeepalive": 99999 }),
+        ] {
+            ib.settings = bad;
+            assert!(validate_inbound_combo("singbox", &ib).is_err(), "{}", ib.settings);
+        }
+        // Chain whitelist helper (save-path pre-check table).
+        assert!(chain_target_protocol_supported("xray", "vmess"));
+        assert!(!chain_target_protocol_supported("xray", "hysteria2"));
+        assert!(chain_target_protocol_supported("singbox", "naive"));
+        assert!(!chain_target_protocol_supported("singbox", "snell"));
+        assert!(!chain_target_protocol_supported("snell", "snell"));
     }
 }

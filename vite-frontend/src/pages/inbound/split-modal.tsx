@@ -4,7 +4,12 @@ import type { SplitRuleForm } from "./split-rules";
 import { useState } from "react";
 import toast from "react-hot-toast";
 
-import { splitFormFromItem, splitPayload } from "./presets";
+import {
+  chainTargetSupported,
+  PROTOCOL_LABELS,
+  splitFormFromItem,
+  splitPayload,
+} from "./presets";
 import { DROP_NOTICE, savedDespiteDrop } from "./save-recovery";
 import { ruleFromTarget, ruleTarget, SplitRulesEditor } from "./split-rules";
 import { TargetButton, TargetPicker } from "./target-picker";
@@ -92,16 +97,66 @@ function SplitForm({
   // Which picker is open: the default exit or rule i.
   const [picking, setPicking] = useState<"default" | number | null>(null);
 
-  // Any other inbound can carry this one's traffic; the backend rejects
-  // loops and protocols the kernel cannot dial.
-  const targets = inbounds.filter((i) => i.id !== item.id);
+  // Only protocols this inbound's kernel can dial as a chain outbound
+  // are offered (snell/mieru/wireguard never; xray cannot dial the
+  // QUIC/AnyTLS/Naïve targets). Already-selected targets stay in
+  // `targets` for name lookup so a legacy unsupported choice is shown
+  // and flagged instead of reading as deleted.
+  const allTargets = inbounds.filter((i) => i.id !== item.id);
+  const pickerTargets = allTargets.filter((i) =>
+    chainTargetSupported(item.kernelType, i.protocol),
+  );
+  const selectedIds = new Set([
+    ...(outboundId && outboundId !== "block" ? [outboundId] : []),
+    ...rules
+      .filter((r) => r.action === "proxy" && r.outboundId)
+      .map((r) => r.outboundId),
+  ]);
+  const targets = allTargets.filter(
+    (i) =>
+      chainTargetSupported(item.kernelType, i.protocol) ||
+      selectedIds.has(String(i.id)),
+  );
+  const unsupportedTarget = (id: string) => {
+    const t = allTargets.find((i) => String(i.id) === id);
+
+    return t && !chainTargetSupported(item.kernelType, t.protocol) ? t : null;
+  };
+  const chainUnsupported =
+    item.kernelType !== "xray" && item.kernelType !== "singbox";
   const defaultBlock = outboundId === "block";
   const outboundMissing =
     outboundId !== "" &&
     !defaultBlock &&
-    !targets.some((i) => String(i.id) === outboundId);
+    !allTargets.some((i) => String(i.id) === outboundId);
+  const outboundUnsupported =
+    outboundId !== "" && !defaultBlock ? unsupportedTarget(outboundId) : null;
 
   const submit = async () => {
+    if (
+      chainUnsupported &&
+      (defaultBlock || outboundId !== "" || rules.length > 0)
+    ) {
+      toast.error(
+        "该入站的内核不支持链式代理/分流（仅 Xray / sing-box 支持），请清空去向与分流规则",
+      );
+
+      return;
+    }
+    const badRule = rules.find(
+      (r) => r.action === "proxy" && unsupportedTarget(r.outboundId),
+    );
+    const bad =
+      outboundUnsupported ??
+      (badRule ? unsupportedTarget(badRule.outboundId) : null);
+
+    if (bad) {
+      toast.error(
+        `目标「${bad.name}」的协议 ${PROTOCOL_LABELS[bad.protocol] ?? bad.protocol} 不能作为链式出站（Snell / Mieru / WireGuard 不支持，Xray 也不能拨 Hysteria2 / TUIC / AnyTLS / NaïveProxy），请改选目标`,
+      );
+
+      return;
+    }
     if (rules.some((r) => r.action === "proxy" && !r.outboundId)) {
       toast.error("请为每条分流规则选择去向");
 
@@ -157,6 +212,12 @@ function SplitForm({
         </p>
       </ModalHeader>
       <ModalBody className="space-y-5">
+        {chainUnsupported && (
+          <p className="rounded-lg bg-warning/10 px-3 py-2 text-sm text-warning-700 dark:text-warning-400">
+            该入站的内核不支持链式代理/分流（仅 Xray / sing-box
+            支持）；已有的去向与规则保存时会被拒绝，请清空。
+          </p>
+        )}
         <OutboundIPSelect
           kernelType={item.kernelType}
           value={outboundIpStrategy}
@@ -171,13 +232,15 @@ function SplitForm({
             onPress={() => setPicking("default")}
           />
           <p
-            className={`text-xs ${outboundMissing ? "text-danger" : "text-default-400"}`}
+            className={`text-xs ${outboundMissing || outboundUnsupported ? "text-danger" : "text-default-400"}`}
           >
-            {outboundMissing
-              ? "原出站节点已被删除，该入站的流量会被丢弃，请重新选择"
-              : defaultBlock
-                ? "只放行分流规则选中的流量，其他的一律丢弃；例如只允许访问 Claude"
-                : "没命中规则的流量从这里出去；选节点即链式代理"}
+            {outboundUnsupported
+              ? `目标协议 ${PROTOCOL_LABELS[outboundUnsupported.protocol] ?? outboundUnsupported.protocol} 不能作为链式出站，请重新选择`
+              : outboundMissing
+                ? "原出站节点已被删除，该入站的流量会被丢弃，请重新选择"
+                : defaultBlock
+                  ? "只放行分流规则选中的流量，其他的一律丢弃；例如只允许访问 Claude"
+                  : "没命中规则的流量从这里出去；选节点即链式代理"}
           </p>
         </section>
         <section className="space-y-2">
@@ -204,7 +267,7 @@ function SplitForm({
             picking === "default" ? "只放行分流规则选中的流量" : undefined
           }
           isOpen={picking !== null}
-          targets={targets}
+          targets={pickerTargets}
           title={picking === "default" ? "默认去向" : "去向"}
           value={
             picking === "default"

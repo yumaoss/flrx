@@ -499,7 +499,6 @@ export interface SystemUpgradeStatusApiData {
   capability: SystemUpgradeCapabilityApiData;
 }
 
-
 export interface MonitorNodeApiItem {
   id: number;
   inx: number;
@@ -650,6 +649,28 @@ export interface InboundSettings {
   multiplex?: boolean;
   /** Shadowsocks TCP Fast Open. */
   tcpFastOpen?: boolean;
+  /** VMess alterId (0 = AEAD); unset leaves the client default. */
+  alterId?: number;
+  /** VMess cipher/security: auto | aes-128-gcm | chacha20-poly1305 | none | zero. */
+  cipher?: string;
+  /** Hysteria2 obfuscation type: "salamander" | "gecko". */
+  obfsType?: string;
+  /** Hysteria2 Gecko obfuscation packet size bounds (bytes). */
+  obfsMinPacketSize?: number;
+  obfsMaxPacketSize?: number;
+  /** NaïveProxy: use QUIC (HTTP/3) instead of HTTP/2 over TCP. */
+  quic?: boolean;
+  /** TUIC / NaïveProxy congestion control: TUIC bbr/cubic/new_reno, Naïve bbr/cubic/reno. */
+  congestionControl?: string;
+  /** NaïveProxy extra request headers (name -> value). */
+  extraHeaders?: Record<string, string>;
+  /** NaïveProxy insecure concurrency (parallel connections). */
+  insecureConcurrency?: number;
+  /**
+   * Unmodeled keys (fallbacks, imported client knobs, ...) ride along
+   * verbatim so editing an inbound never silently deletes them.
+   */
+  [key: string]: unknown;
 }
 
 export interface InboundTransport {
@@ -658,6 +679,8 @@ export interface InboundTransport {
   host?: string;
   serviceName?: string;
   mode?: string;
+  /** Unmodeled transport keys are preserved across edits. */
+  [key: string]: unknown;
 }
 
 export interface InboundSecurity {
@@ -688,6 +711,8 @@ export interface InboundSecurity {
   acmeDnsSecret?: string;
   /** List output only: DNS credentials are stored but not returned. */
   acmeDnsSet?: boolean;
+  /** Unmodeled security keys are preserved across edits. */
+  [key: string]: unknown;
 }
 
 export interface NodePortMuxRule {
