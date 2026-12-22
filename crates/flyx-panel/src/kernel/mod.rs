@@ -35,6 +35,11 @@ pub struct KernelInfo {
     pub cert_modes: Vec<String>,
 }
 
+/// Kernel x protocol x transport x security whitelist. This is the
+/// single source validate_inbound_combo checks against, so every
+/// entry here must have a real renderer: Snell is its own kernel
+/// (sing-box has no Snell inbound renderer in this panel), and the
+/// standalone Snell kernel has no ShadowTLS wrapper.
 pub fn catalog() -> Vec<KernelInfo> {
     vec![
         KernelInfo {
@@ -223,13 +228,6 @@ pub fn catalog() -> Vec<KernelInfo> {
                     }],
                 },
                 ProtocolCap {
-                    protocol: "snell".into(),
-                    transports: vec![TransportCap {
-                        r#type: "tcp".into(),
-                        securities: vec!["none".into(), "shadowtls".into()],
-                    }],
-                },
-                ProtocolCap {
                     protocol: "socks".into(),
                     transports: vec![TransportCap {
                         r#type: "tcp".into(),
@@ -262,7 +260,7 @@ pub fn catalog() -> Vec<KernelInfo> {
                 protocol: "snell".into(),
                 transports: vec![TransportCap {
                     r#type: "tcp".into(),
-                    securities: vec!["none".into(), "shadowtls".into()],
+                    securities: vec!["none".into()],
                 }],
             }],
         },
@@ -307,7 +305,6 @@ pub fn capabilities_json() -> Value {
             "aes-128-gcm",
             "chacha20-ietf-poly1305",
             "xchacha20-ietf-poly1305",
-            "none",
         ],
         "forwardMode": "agent",
     })
@@ -782,5 +779,33 @@ mod download_spec_tests {
         assert_eq!(specs[0].name, "geoip.dat");
         assert_eq!(specs[0].url, "https://example.com/geoip.dat");
         assert!(specs[0].panel_token.is_empty());
+    }
+
+    #[test]
+    fn capabilities_catalog_alignment() {
+        let caps = capabilities_json();
+        let methods = caps["ssMethods"].as_array().unwrap();
+        assert!(!methods.iter().any(|m| m == "none"), "{methods:?}");
+        let kernels = catalog();
+        let singbox = kernels.iter().find(|k| k.r#type == "singbox").unwrap();
+        assert!(
+            !singbox.protocols.iter().any(|p| p.protocol == "snell"),
+            "sing-box must not offer snell (no renderer; snell is standalone)"
+        );
+        let snell = kernels.iter().find(|k| k.r#type == "snell").unwrap();
+        assert_eq!(snell.protocols.len(), 1);
+        assert_eq!(snell.protocols[0].protocol, "snell");
+        assert_eq!(snell.protocols[0].transports[0].securities, vec!["none".to_string()]);
+        // SS transport/security whitelist per kernel.
+        for (kernel, secs) in [
+            ("xray", vec!["none".to_string()]),
+            ("singbox", vec!["none".to_string(), "shadowtls".to_string()]),
+        ] {
+            let k = kernels.iter().find(|k| k.r#type == kernel).unwrap();
+            let ss = k.protocols.iter().find(|p| p.protocol == "shadowsocks").unwrap();
+            assert_eq!(ss.transports.len(), 1);
+            assert_eq!(ss.transports[0].r#type, "tcp");
+            assert_eq!(ss.transports[0].securities, secs);
+        }
     }
 }

@@ -65,6 +65,7 @@ const FALLBACK_SS_METHODS = [
   "aes-128-gcm",
   "aes-256-gcm",
   "chacha20-ietf-poly1305",
+  "xchacha20-ietf-poly1305",
 ];
 
 const FINGERPRINTS = [

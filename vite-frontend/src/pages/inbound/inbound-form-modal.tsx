@@ -18,6 +18,7 @@ import {
   SECURITY_LABELS,
   TRANSPORT_LABELS,
   type InboundForm,
+  isSS2022Method,
   ssSubscriptionUsersAllowed,
   applyPreset,
   isAutoName,
@@ -201,6 +202,9 @@ export function InboundFormModal({
   const transports = pCap?.transports ?? [];
   const securities =
     transports.find((t) => t.type === form.transportType)?.securities ?? [];
+  const ss2022 = form.protocol === "shadowsocks" && isSS2022Method(form.method);
+  const ssUsersAllowed = ssSubscriptionUsersAllowed(form);
+  const ssUsersOn = ssUsersAllowed && form.ssSubscriptionUsers;
 
   // Reality / ShadowTLS borrow a public site's name; it must never leak into
   // a TLS SNI (a self-signed cert would be issued for it), and vice versa.
@@ -215,57 +219,178 @@ export function InboundFormModal({
     return borrowed(prevSecurity) ? "" : prevSni;
   };
 
-  const changeKernel = (kernelType: string) => {
-    const info = caps?.kernels.find((k) => k.type === kernelType);
-    const first = presetsFor(caps, kernelType)[0];
+  /**
+   * Keep the current security when the new transport offers it; when it
+   * does not, fall back to the closest supported one instead of the
+   * first listed — in particular never silently drop Reality/TLS/
+   * ShadowTLS down to "none" while a real security is available.
+   */
+  const pickSecurity = (secs: string[], current: string) => {
+    if (secs.includes(current)) return current;
+    const preference = borrowed(current)
+      ? ["reality", "shadowtls", "tls"]
+      : ["tls", "reality", "shadowtls"];
 
-    setForm((prev) => {
-      const next: InboundForm = {
-        ...prev,
-        kernelType,
-        ssSubscriptionUsers: kernelType === "xray" && prev.ssSubscriptionUsers,
-        outboundIpStrategy:
-          kernelType === "xray" ||
-          kernelType === "singbox" ||
-          kernelType === "mieru"
-            ? prev.outboundIpStrategy
-            : "auto",
-      };
-
-      if (info?.protocols?.some((p) => p.protocol === prev.protocol)) {
-        return next;
-      }
-      if (first) return applyPreset(next, first, caps);
-      const proto = info?.protocols?.[0];
-
-      return {
-        ...next,
-        protocol: proto?.protocol ?? prev.protocol,
-        transportType: proto?.transports[0]?.type ?? "tcp",
-        securityType: proto?.transports[0]?.securities[0] ?? "none",
-      };
-    });
+    return preference.find((s) => secs.includes(s)) ?? secs[0] ?? "none";
   };
 
-  const pickSecurity = (secs: string[], current: string) =>
-    secs.includes(current) ? current : (secs[0] ?? "none");
+  const changeKernel = (kernelType: string) => {
+    if (kernelType === form.kernelType) return;
+    const info = caps?.kernels.find((k) => k.type === kernelType);
+    const kernelName = info?.name ?? kernelType;
+    const notices: string[] = [];
+    let next: InboundForm = {
+      ...form,
+      kernelType,
+      outboundIpStrategy:
+        kernelType === "xray" ||
+        kernelType === "singbox" ||
+        kernelType === "mieru"
+          ? form.outboundIpStrategy
+          : "auto",
+      // Xray-only features must not ride along to another kernel and
+      // then vanish silently at save time.
+      vlessEnc: kernelType === "xray" && form.vlessEnc,
+      acceptProxyProtocol: kernelType === "xray" && form.acceptProxyProtocol,
+      certMode:
+        info?.certModes && !info.certModes.includes(form.certMode)
+          ? (info.certModes[0] ?? "self")
+          : form.certMode,
+    };
+
+    if (form.vlessEnc && !next.vlessEnc) {
+      notices.push("VLESS Encryption 仅 Xray 支持，已关闭");
+    }
+    if (form.acceptProxyProtocol && !next.acceptProxyProtocol) {
+      notices.push("PROXY protocol 仅 Xray 支持，已关闭");
+    }
+    if (form.certMode !== next.certMode) {
+      notices.push(
+        `${kernelName} 不支持证书方式「${CERT_MODE_LABELS[form.certMode] ?? form.certMode}」，已改为「${CERT_MODE_LABELS[next.certMode] ?? next.certMode}」`,
+      );
+    }
+
+    const cap = protocolCap(caps, kernelType, form.protocol);
+
+    if (cap) {
+      // Same protocol, but the transport/security combination may not
+      // exist on the new kernel (e.g. VLESS+XHTTP on sing-box, or
+      // Shadowsocks+ShadowTLS on Xray): fix it up now, in the open.
+      const transportType = cap.transports.some(
+        (t) => t.type === form.transportType,
+      )
+        ? form.transportType
+        : cap.transports.some((t) => t.type === "tcp")
+          ? "tcp"
+          : (cap.transports[0]?.type ?? "tcp");
+      const secs =
+        cap.transports.find((t) => t.type === transportType)?.securities ?? [];
+      const securityType = pickSecurity(secs, form.securityType);
+
+      if (
+        transportType !== form.transportType ||
+        securityType !== form.securityType
+      ) {
+        notices.push(
+          `${kernelName} 不支持 ${PROTOCOL_LABELS[form.protocol] ?? form.protocol} + ${TRANSPORT_LABELS[form.transportType] ?? form.transportType} + ${SECURITY_LABELS[form.securityType] ?? form.securityType}，已调整为 ${TRANSPORT_LABELS[transportType] ?? transportType} + ${SECURITY_LABELS[securityType] ?? securityType}，请确认后再保存`,
+        );
+      }
+      next = {
+        ...next,
+        transportType,
+        securityType,
+        sni: nextSni(form.securityType, form.sni, securityType),
+      };
+    } else if (info) {
+      // Protocol not served by the new kernel at all: fall back to its
+      // first template (or first catalog protocol) and say so, rather
+      // than leaving a combination the backend would reject or drop.
+      const first = presetsFor(caps, kernelType)[0];
+
+      if (first) {
+        next = applyPreset(next, first, caps);
+        notices.push(
+          `${kernelName} 不支持 ${PROTOCOL_LABELS[form.protocol] ?? form.protocol}，已切换为模板「${first.label}」，请确认后再保存`,
+        );
+      } else {
+        const proto = info.protocols?.[0];
+        const transportType = proto?.transports.some((t) => t.type === "tcp")
+          ? "tcp"
+          : (proto?.transports[0]?.type ?? "tcp");
+        const secs =
+          proto?.transports.find((t) => t.type === transportType)?.securities ??
+          [];
+        const securityType = secs[0] ?? "none";
+        const protocol = proto?.protocol ?? form.protocol;
+
+        next = {
+          ...next,
+          protocol,
+          transportType,
+          securityType,
+          sni: nextSni(form.securityType, form.sni, securityType),
+          name: isAutoName(form.name)
+            ? (PROTOCOL_LABELS[protocol] ?? protocol)
+            : form.name,
+        };
+        notices.push(
+          `${kernelName} 不支持 ${PROTOCOL_LABELS[form.protocol] ?? form.protocol}，已切换为 ${PROTOCOL_LABELS[protocol] ?? protocol} + ${TRANSPORT_LABELS[transportType] ?? transportType} + ${SECURITY_LABELS[securityType] ?? securityType}，请确认后再保存`,
+        );
+      }
+    }
+
+    // Re-gate the switches that depend on the final combination.
+    const ssUsers =
+      ssSubscriptionUsersAllowed(next) && form.ssSubscriptionUsers;
+
+    if (
+      form.ssSubscriptionUsers &&
+      !ssUsers &&
+      next.protocol === "shadowsocks"
+    ) {
+      notices.push(
+        "当前内核与加密方式不支持订阅多用户（sing-box 仅 SS-2022 方法支持），已关闭该开关，改为共享密码",
+      );
+    }
+    next = {
+      ...next,
+      ssSubscriptionUsers: ssUsers,
+      flowVision: next.flowVision && visionAllowed(next),
+    };
+    setForm(next);
+    if (notices.length > 0) {
+      toast(notices.join("；"), { icon: "⚠️", duration: 8000 });
+    }
+  };
 
   const changeProtocol = (protocol: string) => {
     const cap = protocolCap(caps, form.kernelType, protocol);
     const transport = cap?.transports.some((t) => t.type === form.transportType)
       ? form.transportType
-      : (cap?.transports[0]?.type ?? "tcp");
+      : cap?.transports.some((t) => t.type === "tcp")
+        ? "tcp"
+        : (cap?.transports[0]?.type ?? "tcp");
     const secs =
       cap?.transports.find((t) => t.type === transport)?.securities ?? [];
 
     setForm((prev) => {
       const security = pickSecurity(secs, prev.securityType);
+      // Switching to Shadowsocks must not resurrect the removed
+      // "none" method left over from an earlier selection.
+      const methodReset =
+        protocol === "shadowsocks" && (!prev.method || prev.method === "none");
+      const method = methodReset
+        ? (caps?.defaults.ssMethod ?? "2022-blake3-aes-128-gcm")
+        : prev.method;
 
       return {
         ...prev,
         protocol,
+        method,
+        password: methodReset ? "" : prev.password,
         ssSubscriptionUsers:
-          protocol === "shadowsocks" && prev.ssSubscriptionUsers,
+          ssSubscriptionUsersAllowed({ ...prev, protocol, method }) &&
+          prev.ssSubscriptionUsers,
         transportType: transport,
         securityType: security,
         sni: nextSni(prev.securityType, prev.sni, security),
@@ -301,6 +426,21 @@ export function InboundFormModal({
     }));
   };
 
+  /** Applying a form state that drops SS subscription users says so. */
+  const applyForm = (next: InboundForm) => {
+    if (
+      form.ssSubscriptionUsers &&
+      !next.ssSubscriptionUsers &&
+      next.protocol === "shadowsocks"
+    ) {
+      toast(
+        "当前内核与加密方式不支持订阅多用户（sing-box 仅 SS-2022 方法支持），已关闭该开关，改为共享密码",
+        { icon: "⚠️", duration: 8000 },
+      );
+    }
+    setForm(next);
+  };
+
   const validate = (): string | null => {
     if (!form.nodeId) return "请选择服务器";
     if (!installedKernel) return "该服务器还没有安装所选内核";
@@ -324,6 +464,25 @@ export function InboundFormModal({
       if (!Number.isInteger(sp) || sp < 1 || sp > 65535) {
         return "分享端口必须在 1-65535 之间";
       }
+    }
+    // Never save a combination the selected kernel does not serve:
+    // the backend would reject it or silently render something else.
+    if (caps && kernelInfo) {
+      if (!pCap) {
+        return `${kernelInfo.name} 不支持 ${PROTOCOL_LABELS[form.protocol] ?? form.protocol}，请重新选择协议或内核`;
+      }
+      if (!transports.some((t) => t.type === form.transportType)) {
+        return `${kernelInfo.name} 的 ${PROTOCOL_LABELS[form.protocol] ?? form.protocol} 不支持 ${TRANSPORT_LABELS[form.transportType] ?? form.transportType} 传输，请重新选择`;
+      }
+      if (!securities.includes(form.securityType)) {
+        return `${kernelInfo.name} 的 ${PROTOCOL_LABELS[form.protocol] ?? form.protocol} + ${TRANSPORT_LABELS[form.transportType] ?? form.transportType} 不支持 ${SECURITY_LABELS[form.securityType] ?? form.securityType}，请重新选择`;
+      }
+    }
+    if (
+      form.protocol === "shadowsocks" &&
+      (!form.method || form.method === "none")
+    ) {
+      return "请选择 Shadowsocks 加密方式（none 无加密，已移除）";
     }
     if (
       form.securityType === "tls" &&
@@ -553,7 +712,7 @@ export function InboundFormModal({
                                 }`}
                                 type="button"
                                 onClick={() =>
-                                  setForm((prev) => applyPreset(prev, p, caps))
+                                  applyForm(applyPreset(form, p, caps))
                                 }
                               >
                                 <div className="text-sm">{p.label}</div>
@@ -844,6 +1003,18 @@ export function InboundFormModal({
                         onChange={(e) => set("uuid", e.target.value)}
                       />
                     )}
+                    {form.protocol === "vless" &&
+                      (form.securityType === "tls" ||
+                        form.securityType === "reality") && (
+                        <Input
+                          description="客户端 uTLS 指纹，随分享与订阅下发；留空不下发，用客户端默认。导入节点原有的值会原样保留，保存不会丢失"
+                          label="TLS 指纹 (fingerprint)"
+                          placeholder="chrome"
+                          value={form.fingerprint}
+                          variant="bordered"
+                          onChange={(e) => set("fingerprint", e.target.value)}
+                        />
+                      )}
                     {vlessEncAllowed(form) && (
                       <div className="flex items-start gap-2">
                         <Switch
@@ -875,32 +1046,35 @@ export function InboundFormModal({
                     )}
                     {form.protocol === "shadowsocks" && (
                       <Select
+                        description={
+                          form.method === "none"
+                            ? "当前是 none（无加密），已移除该选项，请改选一种加密方式后再保存"
+                            : undefined
+                        }
                         label="加密方式"
                         selectedKeys={[form.method]}
-                        onSelectionChange={(keys) =>
-                          setForm((prev) => {
-                            const next = {
-                              ...prev,
-                              method: String(
-                                Array.from(keys)[0] ?? prev.method,
-                              ),
-                              password: "",
-                            };
+                        onSelectionChange={(keys) => {
+                          const next = {
+                            ...form,
+                            method: String(Array.from(keys)[0] ?? form.method),
+                            password: "",
+                          };
 
-                            return {
-                              ...next,
-                              ssSubscriptionUsers:
-                                ssSubscriptionUsersAllowed(next) &&
-                                prev.ssSubscriptionUsers,
-                            };
-                          })
-                        }
+                          applyForm({
+                            ...next,
+                            ssSubscriptionUsers:
+                              ssSubscriptionUsersAllowed(next) &&
+                              form.ssSubscriptionUsers,
+                          });
+                        }}
                       >
-                        {(caps?.ssMethods ?? []).map((m) => (
-                          <SelectItem key={m} textValue={m}>
-                            {m}
-                          </SelectItem>
-                        ))}
+                        {(caps?.ssMethods ?? [])
+                          .filter((m) => m !== "none")
+                          .map((m) => (
+                            <SelectItem key={m} textValue={m}>
+                              {m}
+                            </SelectItem>
+                          ))}
                       </Select>
                     )}
                     {usernameProtocols.includes(form.protocol) && (
@@ -912,7 +1086,9 @@ export function InboundFormModal({
                         onChange={(e) => set("username", e.target.value)}
                       />
                     )}
-                    {ssSubscriptionUsersAllowed(form) && (
+                    {(ssUsersAllowed ||
+                      (form.protocol === "shadowsocks" &&
+                        form.ssSubscriptionUsers)) && (
                       <div className="space-y-1.5">
                         <Switch
                           isSelected={form.ssSubscriptionUsers}
@@ -922,23 +1098,59 @@ export function InboundFormModal({
                           每个订阅使用独立密码
                         </Switch>
                         <p className="text-xs text-default-500">
-                          同一端口按分发订阅统计流量、执行额度。开启后旧共享密码失效，客户端需刷新订阅。
-                          {form.method.startsWith("2022-") &&
-                            " 客户端必须支持 SS2022 多用户密钥。"}
+                          {!ssUsersAllowed
+                            ? "当前内核与加密方式不支持订阅多用户（sing-box 仅 SS-2022 方法支持），请关闭此开关，改为共享密码。"
+                            : ss2022
+                              ? "同一端口按分发订阅统计流量、执行额度。订阅里的密码是 serverPSK:userPSK，每个订阅的用户 PSK 由面板自动派生，不要把 serverPSK 当用户密码分发；客户端必须支持 SS2022 多用户密钥。切换此开关时面板会自动轮换 serverPSK（若你未手动修改），客户端需刷新订阅。"
+                              : "同一端口按分发订阅统计流量、执行额度。开启后旧共享密码失效，客户端需刷新订阅。"}
                         </p>
                       </div>
                     )}
                     {passwordProtocols.includes(form.protocol) &&
-                      !form.ssSubscriptionUsers && (
+                      (!ssUsersOn || ss2022) && (
                         <Input
                           description={
-                            form.protocol === "shadowsocks" &&
-                            form.method.startsWith("2022-")
-                              ? "SS2022 需要 base64 密钥，建议留空自动生成"
+                            ss2022
+                              ? ssUsersOn
+                                ? `${isEdit ? "这是" : "新建时这里填的是"} serverPSK，不是订阅用户密码；每个订阅的用户 PSK 由面板自动派生。需 base64 密钥（aes-128 为 16 字节、其余 32 字节），建议留空自动生成；清空或重新生成后保存即轮换，旧订阅需刷新`
+                                : "SS2022 的 serverPSK，关闭多用户时它就是所有人共用的密码。需 base64 密钥（aes-128 为 16 字节、其余 32 字节），建议留空自动生成；清空或重新生成后保存即轮换"
                               : undefined
                           }
-                          label={form.protocol === "snell" ? "PSK" : "密码"}
-                          placeholder="留空自动生成"
+                          endContent={
+                            ss2022 ? (
+                              <button
+                                className="whitespace-nowrap text-xs text-primary hover:underline"
+                                type="button"
+                                onClick={() => {
+                                  const bytes = new Uint8Array(
+                                    form.method === "2022-blake3-aes-128-gcm"
+                                      ? 16
+                                      : 32,
+                                  );
+
+                                  crypto.getRandomValues(bytes);
+                                  set(
+                                    "password",
+                                    btoa(String.fromCharCode(...bytes)),
+                                  );
+                                }}
+                              >
+                                重新生成
+                              </button>
+                            ) : undefined
+                          }
+                          label={
+                            ss2022
+                              ? "服务器 PSK (serverPSK)"
+                              : form.protocol === "snell"
+                                ? "PSK"
+                                : "密码"
+                          }
+                          placeholder={
+                            ss2022 && isEdit
+                              ? "清空保存将重新生成（轮换）"
+                              : "留空自动生成"
+                          }
                           value={form.password}
                           variant="bordered"
                           onChange={(e) => set("password", e.target.value)}
