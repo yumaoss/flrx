@@ -650,6 +650,11 @@ export interface InboundSettings {
   mtu?: number;
   mieruMultiplexing?: string;
   mieruHandshakeMode?: string;
+  /** AnyTLS padding scheme lines; unset = panel default scheme. */
+  paddingScheme?: string[];
+  idleSessionCheckInterval?: number;
+  idleSessionTimeout?: number;
+  minIdleSession?: number;
 }
 
 export interface InboundTransport {

@@ -1,5 +1,5 @@
 use crate::kernel::share::{
-    build_share_uri, effective_client_password, effective_uuid, mieru_handshake_mode,
+    anytls_idle_session, build_share_uri, effective_client_password, effective_uuid, mieru_handshake_mode,
     mieru_multiplexing, node_alpn, node_alter_id, node_fingerprint, node_insecure, node_obfs,
     node_ports, node_public_key, node_short_id, node_sni, node_username, resolve_share_address,
     snell_mode, transport_host, transport_path, transport_service_name,
@@ -1260,6 +1260,7 @@ const MIHOMO_FIELD_ORDER: &[&str] = &[
     "fingerprint", "client-fingerprint", "skip-cert-verify",
     "name-cert-verify", "obfs", "obfs-password", "obfs-opts", "up", "down",
     "congestion-controller", "udp-relay-mode", "reduce-rtt", "disable-sni",
+    "idle-session-check-interval", "idle-session-timeout", "min-idle-session",
     "plugin", "plugin-opts", "host", "version", "reality-opts", "short-id",
     "support-x25519mlkem768", "network", "ws-opts", "h2-opts", "http-opts", "path", "headers",
     "grpc-opts", "grpc-service-name", "xhttp-opts", "smux",
@@ -1667,6 +1668,10 @@ fn render_clash_yaml_ctx(
                 if !alpn.is_empty() {
                     p.insert("alpn".into(), json!(alpn));
                 }
+                let (check, timeout, min_idle) = anytls_idle_session(&n.settings);
+                p.insert("idle-session-check-interval".into(), json!(check));
+                p.insert("idle-session-timeout".into(), json!(timeout));
+                p.insert("min-idle-session".into(), json!(min_idle));
             }
             "wireguard" => {
                 // Client half of the inbound's single peer: peerPrivateKey
@@ -2171,6 +2176,11 @@ fn render_singbox_json_ctx(
             "anytls" => {
                 o.insert("type".into(), json!("anytls"));
                 o.insert("password".into(), json!(pwd));
+                // sing-box idle intervals are Duration strings.
+                let (check, timeout, min_idle) = anytls_idle_session(&n.settings);
+                o.insert("idle_session_check_interval".into(), json!(format!("{check}s")));
+                o.insert("idle_session_timeout".into(), json!(format!("{timeout}s")));
+                o.insert("min_idle_session".into(), json!(min_idle));
                 if let Some(tls) = singbox_tls(n, &[]) {
                     o.insert("tls".into(), tls);
                 }
@@ -3473,6 +3483,32 @@ mod tests {
         // Protocols Surge cannot express yield an empty line.
         let vless = sample_node("VL", "vless", "JP");
         assert_eq!(render_surge_proxy_line(&vless, None, None, None), "");
+    }
+
+    #[test]
+    fn anytls_idle_session_renders_mihomo_singbox_and_uri() {
+        let mut node = sample_node("AnyTLS", "anytls", "JP");
+        node.settings = json!({ "password": "p1" });
+        node.security = json!({ "type": "tls", "sni": "a.example.com" });
+        let (yaml, _) = render_subscription_body(&[node.clone()], "clash", None, None, None);
+        assert!(yaml.contains("idle-session-check-interval: 30"), "{yaml}");
+        assert!(yaml.contains("idle-session-timeout: 60"), "{yaml}");
+        assert!(yaml.contains("min-idle-session: 1"), "{yaml}");
+        let (sb, _) = render_subscription_body(&[node.clone()], "singbox", None, None, None);
+        assert!(sb.contains("\"idle_session_check_interval\": \"30s\""), "{sb}");
+        assert!(sb.contains("\"idle_session_timeout\": \"60s\""), "{sb}");
+        assert!(sb.contains("\"min_idle_session\": 1"), "{sb}");
+        let (uri, _) = render_subscription_body(&[node.clone()], "base64", None, None, None);
+        let decoded = String::from_utf8(general_purpose::STANDARD.decode(uri.trim()).unwrap()).unwrap();
+        assert!(decoded.contains("idle-session-check-interval=30"), "{decoded}");
+        assert!(decoded.contains("min-idle-session=1"), "{decoded}");
+        // Configured values win over defaults in every format.
+        node.settings = json!({ "password": "p1", "idleSessionCheckInterval": 15,
+            "idleSessionTimeout": 90, "minIdleSession": 0 });
+        let (yaml, _) = render_subscription_body(&[node], "clash", None, None, None);
+        assert!(yaml.contains("idle-session-check-interval: 15"), "{yaml}");
+        assert!(yaml.contains("idle-session-timeout: 90"), "{yaml}");
+        assert!(yaml.contains("min-idle-session: 0"), "{yaml}");
     }
 
     #[test]

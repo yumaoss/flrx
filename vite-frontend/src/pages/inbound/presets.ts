@@ -117,6 +117,11 @@ export interface InboundForm {
   mieruMtu: string;
   mieruMultiplexing: string;
   mieruHandshakeMode: string;
+  /** AnyTLS: padding scheme as typed (one rule per line); "" = panel default. */
+  paddingScheme: string;
+  idleSessionCheckInterval: string;
+  idleSessionTimeout: string;
+  minIdleSession: string;
   transportType: string;
   path: string;
   host: string;
@@ -388,6 +393,10 @@ export function emptyForm(
     mieruMtu: "",
     mieruMultiplexing: "MULTIPLEXING_LOW",
     mieruHandshakeMode: "HANDSHAKE_STANDARD",
+    paddingScheme: "",
+    idleSessionCheckInterval: "",
+    idleSessionTimeout: "",
+    minIdleSession: "",
     transportType: "tcp",
     path: "",
     host: "",
@@ -516,6 +525,17 @@ export function formFromItem(item: InboundApiItem): InboundForm {
     mieruMultiplexing: item.settings.mieruMultiplexing || "MULTIPLEXING_LOW",
     mieruHandshakeMode:
       item.settings.mieruHandshakeMode || "HANDSHAKE_STANDARD",
+    paddingScheme: (item.settings.paddingScheme ?? []).join("\n"),
+    idleSessionCheckInterval: item.settings.idleSessionCheckInterval
+      ? String(item.settings.idleSessionCheckInterval)
+      : "",
+    idleSessionTimeout: item.settings.idleSessionTimeout
+      ? String(item.settings.idleSessionTimeout)
+      : "",
+    minIdleSession:
+      item.settings.minIdleSession !== undefined
+        ? String(item.settings.minIdleSession)
+        : "",
     transportType: item.transport.type || "tcp",
     path: item.transport.path ?? "",
     host: item.transport.host ?? "",
@@ -711,6 +731,25 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
       mieruHandshakeMode:
         form.protocol === "mieru"
           ? form.mieruHandshakeMode || undefined
+          : undefined,
+      paddingScheme:
+        form.protocol === "anytls" && form.paddingScheme.trim()
+          ? form.paddingScheme
+              .split("\n")
+              .map((l) => l.trim())
+              .filter(Boolean)
+          : undefined,
+      idleSessionCheckInterval:
+        form.protocol === "anytls" && form.idleSessionCheckInterval.trim()
+          ? Number(form.idleSessionCheckInterval)
+          : undefined,
+      idleSessionTimeout:
+        form.protocol === "anytls" && form.idleSessionTimeout.trim()
+          ? Number(form.idleSessionTimeout)
+          : undefined,
+      minIdleSession:
+        form.protocol === "anytls" && form.minIdleSession.trim()
+          ? Number(form.minIdleSession)
           : undefined,
     },
     transport: {

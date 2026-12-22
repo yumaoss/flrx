@@ -280,6 +280,43 @@ pub fn mieru_handshake_mode(settings: &Value) -> Option<&'static str> {
     }
 }
 
+/// AnyTLS client idle-session knobs: (check interval s, timeout s,
+/// min idle sessions). Defaults keep one warm session (avoids a fresh
+/// TLS handshake after short pauses) while still reaping extras:
+/// check every 30s, close sessions idle over 60s, keep at least 1.
+/// Imported aliases (mihomo kebab-case, sing-box snake_case, URI
+/// params) are honoured; out-of-range imported values fall back to
+/// the default instead of breaking the whole subscription (native
+/// inbounds are range-checked at save/render in render.rs).
+pub fn anytls_idle_session(settings: &Value) -> (i64, i64, i64) {
+    fn pick(settings: &Value, keys: &[&str], default: i64, range: std::ops::RangeInclusive<i64>) -> i64 {
+        for k in keys {
+            let v = match settings.get(k) {
+                Some(Value::Number(n)) => n.as_i64(),
+                // sing-box writes durations as strings ("30s", "1m").
+                Some(Value::String(t)) => {
+                    let t = t.trim();
+                    if let Some(m) = t.strip_suffix('m') {
+                        m.trim().parse::<i64>().ok().map(|m| m * 60)
+                    } else {
+                        t.strip_suffix('s').unwrap_or(t).trim().parse::<i64>().ok()
+                    }
+                }
+                _ => None,
+            };
+            if let Some(v) = v {
+                return if range.contains(&v) { v } else { default };
+            }
+        }
+        default
+    }
+    (
+        pick(settings, &["idleSessionCheckInterval", "idle-session-check-interval", "idle_session_check_interval"], 30, 5..=3600),
+        pick(settings, &["idleSessionTimeout", "idle-session-timeout", "idle_session_timeout"], 60, 5..=86400),
+        pick(settings, &["minIdleSession", "min-idle-session", "min_idle_session"], 1, 0..=16),
+    )
+}
+
 // ---------- shared field accessors ----------
 //
 // Imported nodes keep client-side fields (fingerprint, short-id,
@@ -725,6 +762,10 @@ pub fn build_share_uri(
         "anytls" => {
             let mut params = Vec::new();
             push_tls_params(&mut params, node, "tls");
+            let (check, timeout, min_idle) = anytls_idle_session(&node.settings);
+            params.push(format!("idle-session-check-interval={check}"));
+            params.push(format!("idle-session-timeout={timeout}"));
+            params.push(format!("min-idle-session={min_idle}"));
             let q = if params.is_empty() {
                 String::new()
             } else {
@@ -1210,6 +1251,17 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     settings.insert("password".into(), json!(user));
                 }
             }
+            if scheme == "anytls" {
+                for (key, aliases) in [
+                    ("idleSessionCheckInterval", &["idle-session-check-interval", "idle_session_check_interval", "idleSessionCheckInterval"][..]),
+                    ("idleSessionTimeout", &["idle-session-timeout", "idle_session_timeout", "idleSessionTimeout"][..]),
+                    ("minIdleSession", &["min-idle-session", "min_idle_session", "minIdleSession"][..]),
+                ] {
+                    if let Some(v) = qget(&qmap, aliases).and_then(|v| v.trim().trim_end_matches('s').parse::<i64>().ok()) {
+                        settings.insert(key.into(), json!(v));
+                    }
+                }
+            }
             if scheme == "hysteria2" {
                 insert_str(&mut settings, "obfs", qget(&qmap, &["obfs"]));
                 insert_str(
@@ -1519,6 +1571,17 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
             settings.insert("mtu".into(), json!(mtu));
         }
     }
+    if protocol == "anytls" {
+        for (key, aliases) in [
+            ("idleSessionCheckInterval", &["idle-session-check-interval", "idle_session_check_interval", "idleSessionCheckInterval"][..]),
+            ("idleSessionTimeout", &["idle-session-timeout", "idle_session_timeout", "idleSessionTimeout"][..]),
+            ("minIdleSession", &["min-idle-session", "min_idle_session", "minIdleSession"][..]),
+        ] {
+            if let Some(v) = value_i64(p, aliases) {
+                settings.insert(key.into(), json!(v));
+            }
+        }
+    }
     if let Some(v) = value_bool(p, &["udp"]) {
         settings.insert("udp".into(), json!(v));
     }
@@ -1744,6 +1807,24 @@ fn parse_singbox_outbound_with_detours(
     );
     if let Some(v) = value_bool(p, &["zero_rtt_handshake", "zero_rtt"]) {
         settings.insert("reduceRtt".into(), json!(v));
+    }
+    if protocol == "anytls" {
+        // sing-box durations are strings ("30s"); normalise to seconds.
+        let probe = json!({
+            "idleSessionCheckInterval": p.get("idle_session_check_interval").cloned().unwrap_or(Value::Null),
+            "idleSessionTimeout": p.get("idle_session_timeout").cloned().unwrap_or(Value::Null),
+            "minIdleSession": p.get("min_idle_session").cloned().unwrap_or(Value::Null),
+        });
+        let (check, timeout, min_idle) = anytls_idle_session(&probe);
+        if p.get("idle_session_check_interval").is_some() {
+            settings.insert("idleSessionCheckInterval".into(), json!(check));
+        }
+        if p.get("idle_session_timeout").is_some() {
+            settings.insert("idleSessionTimeout".into(), json!(timeout));
+        }
+        if p.get("min_idle_session").is_some() {
+            settings.insert("minIdleSession".into(), json!(min_idle));
+        }
     }
     if let Some(plugin) = value_str(p, &["plugin"]) {
         if let Some((name, opts)) = parse_plugin_string(&format!(
