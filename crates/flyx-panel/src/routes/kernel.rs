@@ -1,8 +1,9 @@
 use crate::kernel::{capabilities_json, generate_ss2022_password};
 use crate::kernel::render::{
-    admin_client_credential, ensure_inbound_credentials, normalize_extra,
-    rotate_client_credential, sync_all_kernels, sync_node_kernel, sync_node_port_mux,
-    validate_advanced_extra, validate_inbound_combo_pub,
+    admin_client_credential, check_port_overlap, ensure_inbound_credentials,
+    inbound_port_occupancy, normalize_extra, rotate_client_credential, sync_all_kernels,
+    sync_node_kernel, sync_node_port_mux, validate_advanced_extra,
+    validate_inbound_combo_pub,
 };
 use crate::kernel::share::{
     build_share_uri, parse_import_text, resolve_share_address, ss_subscription_users_enabled,
@@ -22,7 +23,8 @@ use std::collections::HashMap;
 use axum::{extract::{Extension, State}, Json};
 
 type InboundUpdateRow = (
-    i64, i64, String, String, String, i64, String, i32, String, i64, String, String, String, String,
+    i64, i64, String, String, String, i64, String, i32, String, i64, String, String, String,
+    String, i64,
 );
 type PortMuxDetailRow = (i32, String, i64, String, String, i32, String, String, String, String, i64);
 type PortMuxListRow = (i64, i32, String, i64, String, String, i32, String, String, String, String, i64);
@@ -1000,11 +1002,23 @@ const MODELED_SETTINGS_KEYS: &[&str] = &[
     "peerAddress", "mtu", "mieruMultiplexing", "mieruHandshakeMode",
     "paddingScheme", "idleSessionCheckInterval", "idleSessionTimeout",
     "minIdleSession", "quic", "congestionControl", "extraHeaders",
-    "insecureConcurrency",
+    "insecureConcurrency", "reuse", "userkey",
+    "globalPadding", "authenticatedLength",
+    "up", "down", "ignoreClientBandwidth", "bbrProfile", "hopInterval",
+    "authTimeout", "zeroRtt", "heartbeat", "udpOverStream",
+    "portRange", "trafficPattern", "dnsStrategy", "listen",
+    "preSharedKey", "reserved", "keepalive", "dns", "allowedIps",
     "aid", "security", "obfs", "obfs_type", "gecko_min_packet_size",
     "gecko_max_packet_size", "minPacketSize", "maxPacketSize",
     "congestion", "congestion_control", "extra_headers",
     "insecure_concurrency", "udp-over-tcp", "udp_over_tcp",
+    "userKey", "global_padding", "authenticated_length",
+    "ignore_client_bandwidth", "bbr_profile", "hop_interval",
+    "auth_timeout", "zero_rtt", "reduceRtt", "reduce-rtt",
+    "udp_over_stream", "port-range", "traffic-pattern",
+    "dns_strategy", "dns-strategy", "presharedKey", "pre_shared_key",
+    "persistentKeepalive", "persistent-keepalive", "allowed_ips",
+    "allowedIPs",
 ];
 const DERIVED_SETTINGS_KEYS: &[&str] = &["publicKey", "peerPublicKey", "encryption"];
 const MODELED_SECURITY_KEYS: &[&str] = &[
@@ -1016,7 +1030,11 @@ const MODELED_SECURITY_KEYS: &[&str] = &[
     "acmeDnsSecret", "serverName", "pinSHA256",
 ];
 const DERIVED_SECURITY_KEYS: &[&str] = &["realityPublicKey", "acmeDnsSet"];
-const MODELED_TRANSPORT_KEYS: &[&str] = &["type", "path", "host", "serviceName", "mode"];
+const MODELED_TRANSPORT_KEYS: &[&str] = &[
+    "type", "path", "host", "headers", "maxEarlyData", "serviceName",
+    "authority", "multiMode", "mode",
+    "max_early_data", "max-early-data", "multi_mode",
+];
 
 fn merge_preserved_object(
     cur: &Value,
@@ -1079,6 +1097,100 @@ fn ok_saved(id: i64, sync_error: Option<String>) -> ApiResult {
             data: Some(json!({ "id": id, "syncError": e })),
         }),
     }
+}
+
+/// Save-time same-node port overlap check: the candidate's main
+/// port, Hysteria2 hopping range and Mieru portRange against
+/// every other local inbound on the node (main/mux ports and
+/// ranges). Enabled-vs-enabled and network-aware (TCP/UDP claims
+/// on one number coexist; mux-backed inbounds share the public
+/// mux port) — see render::check_port_overlap.
+#[allow(clippy::too_many_arguments)]
+fn validate_port_overlap(
+    conn: &rusqlite::Connection,
+    node_id: i64,
+    candidate_id: i64,
+    name: &str,
+    protocol: &str,
+    port: i64,
+    mux_port: i64,
+    transport: &Value,
+    settings: &Value,
+    enabled: bool,
+) -> Result<(), String> {
+    if node_id <= 0 {
+        return Ok(());
+    }
+    // Mieru range must contain the main port (clients dial
+    // inside the range; share links carry the main port).
+    if protocol.trim().eq_ignore_ascii_case("mieru") {
+        if let Some(range) = settings
+            .get("portRange")
+            .or_else(|| settings.get("port-range"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            let mut parts = range.split(['-', ':']);
+            if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                if let (Ok(from), Ok(to)) =
+                    (a.trim().parse::<i64>(), b.trim().parse::<i64>())
+                {
+                    if port < from || port > to {
+                        return Err(format!(
+                            "Mieru portRange {from}-{to} 必须包含入站端口 {port}，请调整端口或范围"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let candidate_occ =
+        inbound_port_occupancy(protocol, port, mux_port, transport, settings)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, protocol, port, mux_port, transport, settings, enabled
+             FROM node_inbound
+             WHERE node_id = ?1 AND source_id = 0 AND COALESCE(external, 0) = 0
+               AND id != ?2",
+        )
+        .map_err(|e| format!("端口冲突检查失败: {e}"))?;
+    let rows = stmt
+        .query_map(params![node_id, candidate_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i32>(7)?,
+            ))
+        })
+        .map_err(|e| format!("端口冲突检查失败: {e}"))?;
+    let mut others = Vec::new();
+    for row in rows {
+        let (id, other_name, other_proto, other_port, other_mux, transport_s, settings_s, other_enabled) =
+            row.map_err(|e| format!("端口冲突检查失败: {e}"))?;
+        let other_transport: Value =
+            serde_json::from_str(&transport_s).unwrap_or_else(|_| json!({}));
+        let other_settings: Value =
+            serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
+        let occ = inbound_port_occupancy(
+            &other_proto,
+            other_port,
+            other_mux,
+            &other_transport,
+            &other_settings,
+        )
+        .map_err(|e| format!("同节点入站 {id}（{other_name}）{e}"))?;
+        others.push((id, other_name, other_enabled != 0, other_mux, occ));
+    }
+    check_port_overlap(
+        (candidate_id, name, enabled, mux_port, &candidate_occ),
+        &others,
+    )
 }
 
 pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1166,6 +1278,20 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
         let transport_val: Value = serde_json::from_str(&transport).unwrap_or_else(|_| json!({}));
         if let Err(e) = validate_inbound_combo_pub(
             &ktype, &protocol, &transport_val, &security_val, &settings, &extra_val,
+        ) {
+            return err_msg(e);
+        }
+        if let Err(e) = validate_port_overlap(
+            &conn,
+            node_id,
+            0,
+            &name,
+            &protocol,
+            port,
+            0,
+            &transport_val,
+            &settings,
+            bool_field(&req, &["enabled"], true),
         ) {
             return err_msg(e);
         }
@@ -1269,14 +1395,14 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     };
     let row: Option<InboundUpdateRow> = conn
         .query_row(
-            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host, transport FROM node_inbound WHERE id = ?1",
+            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host, transport, mux_port FROM node_inbound WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host, cur_transport_s)) = row else {
+    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host, cur_transport_s, cur_mux_port)) = row else {
         return err_msg("入站不存在");
     };
     // Port cleared while editing keeps the current port: silently moving
@@ -1396,6 +1522,20 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
         let transport_val = merged_transport(&req, &cur_transport_s);
         if let Err(e) = validate_inbound_combo_pub(
             &ktype, &protocol, &transport_val, &security_val, &settings, &extra_val,
+        ) {
+            return err_msg(e);
+        }
+        if let Err(e) = validate_port_overlap(
+            &conn,
+            node_id,
+            id,
+            &name,
+            &protocol,
+            port,
+            cur_mux_port,
+            &transport_val,
+            &settings,
+            bool_field(&req, &["enabled"], true),
         ) {
             return err_msg(e);
         }

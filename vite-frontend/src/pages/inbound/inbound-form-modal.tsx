@@ -390,6 +390,14 @@ export function InboundFormModal({
         protocol,
         // QUIC protocols negotiate h3; drop any h2,http/1.1 leftover.
         alpn: protocol === "hysteria2" || protocol === "tuic" ? "" : prev.alpn,
+        // QUIC/Naïve take no uTLS fingerprint; clear it on switch so
+        // it is neither shown nor sent (payload also drops it).
+        fingerprint:
+          protocol === "hysteria2" ||
+          protocol === "tuic" ||
+          protocol === "naive"
+            ? ""
+            : prev.fingerprint,
         // NaïveProxy cannot use a self-signed certificate.
         certMode:
           protocol === "naive" && prev.certMode === "self"
@@ -500,10 +508,25 @@ export function InboundFormModal({
       !form.sni.trim() &&
       !sniOptionalProtocols.includes(form.protocol)
     ) {
-      return "TLS 需要填写域名";
+      return "TLS 需要填写域名 (SNI)";
+    }
+    if (form.securityType === "tls" && form.sni.trim()) {
+      const sni = form.sni.trim();
+
+      // Same shape the backend accepts: a bare host name (or IP for
+      // self/file certs), never a URL or host:port.
+      if (/[\s/:]/.test(sni.replace(/^\[|\]$/g, "")) && !sni.includes("::")) {
+        return "SNI 只填域名或 IP，不要带协议、路径或端口";
+      }
     }
     if (form.securityType === "tls" && certMode === "acme") {
       if (!form.sni.trim()) return "自动申请证书需要填写解析到该服务器的域名";
+      if (
+        /^\d{1,3}(\.\d{1,3}){3}$/.test(form.sni.trim()) ||
+        form.sni.includes(":")
+      ) {
+        return "自动申请证书需要填写解析到该服务器的域名 (SNI)，不能是 IP";
+      }
       const needKey = !(isEdit && form.acmeDnsSet);
 
       if (form.acmeDns === "cloudflare" && needKey && !form.acmeDnsKey.trim()) {
@@ -544,8 +567,19 @@ export function InboundFormModal({
       }
     }
     if (form.securityType === "tls" && certMode === "file") {
-      if (!form.certFile.trim() || !form.keyFile.trim()) {
-        return "请填写证书和私钥在服务器上的路径";
+      // Certificate and key are a pair: one without the other is
+      // rejected by the backend instead of silently self-signing.
+      if (!form.certFile.trim() && !form.keyFile.trim()) {
+        return "请填写证书和私钥在服务器上的路径（两者必须成对填写）";
+      }
+      if (!form.certFile.trim())
+        return "已填私钥路径，还需填写证书路径（成对）";
+      if (!form.keyFile.trim()) return "已填证书路径，还需填写私钥路径（成对）";
+      if (
+        !form.certFile.trim().startsWith("/") ||
+        !form.keyFile.trim().startsWith("/")
+      ) {
+        return "证书和私钥路径应为服务器上的绝对路径（以 / 开头）";
       }
     }
     if (
@@ -598,6 +632,79 @@ export function InboundFormModal({
 
         if (!Number.isInteger(n) || n < 1 || n > 128) {
           return "insecureConcurrency 应在 1-128 之间";
+        }
+      }
+    }
+    if (form.transportType === "ws") {
+      if (parseExtraHeaders(form.wsHeaders) === null) {
+        return "WS 请求头每行一条，格式为 名称: 值";
+      }
+      if (form.wsMaxEarlyData.trim()) {
+        const n = Number(form.wsMaxEarlyData);
+
+        if (!Number.isInteger(n) || n < 0 || n > 1048576) {
+          return "maxEarlyData 应在 0-1048576 之间";
+        }
+      }
+    }
+    if (form.protocol === "hysteria2") {
+      for (const [label, v] of [
+        ["上行带宽 (up)", form.hy2Up],
+        ["下行带宽 (down)", form.hy2Down],
+      ] as const) {
+        if (v.trim() && !/^\d+(\.\d+)?\s*(mbps|gbps|kbps)?$/i.test(v.trim())) {
+          return `${label} 填数字（Mbps），例如 100 或 100 Mbps`;
+        }
+      }
+      if (
+        form.hy2HopInterval.trim() &&
+        !/^\d+\s*(s|m)?$/i.test(form.hy2HopInterval.trim())
+      ) {
+        return "端口跳跃间隔 (hopInterval) 格式为 30s 这类时长";
+      }
+    }
+    if (form.protocol === "tuic") {
+      for (const [label, v] of [
+        ["authTimeout", form.tuicAuthTimeout],
+        ["heartbeat", form.tuicHeartbeat],
+      ] as const) {
+        if (v.trim()) {
+          const n = Number(v);
+
+          if (!Number.isInteger(n) || n < 1 || n > 3600) {
+            return `${label} 应在 1-3600 秒之间`;
+          }
+        }
+      }
+    }
+    if (form.protocol === "mieru" && form.mieruPortRange.trim()) {
+      const m = form.mieruPortRange.trim().match(/^(\d+)\s*[-:]\s*(\d+)$/);
+
+      if (
+        !m ||
+        Number(m[1]) < 1 ||
+        Number(m[2]) > 65535 ||
+        Number(m[1]) > Number(m[2])
+      ) {
+        return "Mieru 端口范围 (portRange) 格式为 起始-结束，例如 9998-9999";
+      }
+    }
+    if (form.protocol === "wireguard") {
+      if (form.wgReserved.trim()) {
+        const parts = form.wgReserved.split(/[,，\s]+/).filter(Boolean);
+
+        if (
+          parts.length !== 3 ||
+          parts.some((x) => !/^\d+$/.test(x) || Number(x) > 255)
+        ) {
+          return "reserved 应为 3 个 0-255 的数字，逗号分隔，例如 1,2,3";
+        }
+      }
+      if (form.wgKeepalive.trim()) {
+        const n = Number(form.wgKeepalive);
+
+        if (!Number.isInteger(n) || n < 1 || n > 3600) {
+          return "keepalive 应在 1-3600 秒之间";
         }
       }
     }
@@ -990,21 +1097,27 @@ export function InboundFormModal({
                       </div>
                     )}
                     {certMode === "file" && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <Input
-                          label="证书路径"
-                          placeholder="/etc/ssl/fullchain.pem"
-                          value={form.certFile}
-                          variant="bordered"
-                          onChange={(e) => set("certFile", e.target.value)}
-                        />
-                        <Input
-                          label="私钥路径"
-                          placeholder="/etc/ssl/privkey.pem"
-                          value={form.keyFile}
-                          variant="bordered"
-                          onChange={(e) => set("keyFile", e.target.value)}
-                        />
+                      <div className="space-y-2">
+                        <p className="text-xs text-default-500">
+                          证书与私钥必须成对填写，都是服务器上的绝对路径；只填一个会被拒绝保存。SNI
+                          应与证书覆盖的域名一致。
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <Input
+                            label="证书路径"
+                            placeholder="/etc/ssl/fullchain.pem"
+                            value={form.certFile}
+                            variant="bordered"
+                            onChange={(e) => set("certFile", e.target.value)}
+                          />
+                          <Input
+                            label="私钥路径"
+                            placeholder="/etc/ssl/privkey.pem"
+                            value={form.keyFile}
+                            variant="bordered"
+                            onChange={(e) => set("keyFile", e.target.value)}
+                          />
+                        </div>
                       </div>
                     )}
                     {form.protocol !== "hysteria2" &&
@@ -1467,6 +1580,32 @@ export function InboundFormModal({
                         </SelectItem>
                       </Select>
                     )}
+                    {form.protocol === "snell" && (
+                      <div className="space-y-3">
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.snellReuse}
+                            size="sm"
+                            onValueChange={(v) => set("snellReuse", v)}
+                          />
+                          <div>
+                            <p className="text-sm">连接复用 (reuse)</p>
+                            <p className="text-xs text-default-500">
+                              客户端复用已有连接（Surge
+                              reuse），随分享与订阅下发
+                            </p>
+                          </div>
+                        </div>
+                        <Input
+                          description="多用户场景下区分用户的密钥，随分享与订阅下发；留空不用"
+                          label="userkey（可选）"
+                          placeholder="留空不用"
+                          value={form.snellUserkey}
+                          variant="bordered"
+                          onChange={(e) => set("snellUserkey", e.target.value)}
+                        />
+                      </div>
+                    )}
                     {form.protocol === "wireguard" && (
                       <div className="space-y-2">
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1488,6 +1627,56 @@ export function InboundFormModal({
                             onChange={(e) => set("wgMtu", e.target.value)}
                           />
                         </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <Input
+                            description="预共享密钥，留空不用；填写后客户端配置同步带上"
+                            label="preSharedKey（可选）"
+                            placeholder="留空不用"
+                            value={form.wgPreSharedKey}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("wgPreSharedKey", e.target.value)
+                            }
+                          />
+                          <Input
+                            description="3 个 0-255 的数字，逗号分隔；留空不用"
+                            label="reserved（可选）"
+                            placeholder="1,2,3"
+                            value={form.wgReserved}
+                            variant="bordered"
+                            onChange={(e) => set("wgReserved", e.target.value)}
+                          />
+                          <Input
+                            description="秒，留空用客户端默认"
+                            inputMode="numeric"
+                            label="keepalive（可选）"
+                            placeholder="25"
+                            value={form.wgKeepalive}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set(
+                                "wgKeepalive",
+                                e.target.value.replace(/[^\d]/g, ""),
+                              )
+                            }
+                          />
+                          <Input
+                            description="客户端 DNS，多个逗号分隔；留空用默认"
+                            label="DNS（可选）"
+                            placeholder="1.1.1.1, 8.8.8.8"
+                            value={form.wgDns}
+                            variant="bordered"
+                            onChange={(e) => set("wgDns", e.target.value)}
+                          />
+                        </div>
+                        <Input
+                          description="客户端允许走隧道的网段，多个逗号分隔；留空默认全部（0.0.0.0/0, ::/0）"
+                          label="allowedIps（可选）"
+                          placeholder="0.0.0.0/0, ::/0"
+                          value={form.wgAllowedIps}
+                          variant="bordered"
+                          onChange={(e) => set("wgAllowedIps", e.target.value)}
+                        />
                         <p className="text-xs text-default-500">
                           密钥自动生成，所有人共用一份客户端配置（在“分享”里）；需要更换时用“换密钥”
                         </p>
@@ -1552,10 +1741,50 @@ export function InboundFormModal({
                             )}
                           </Select>
                         </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <Input
+                            description="服务端监听的端口段，客户端在段内选端口；留空只用上方单端口"
+                            label="端口范围 (portRange，可选)"
+                            placeholder="9998-9999"
+                            value={form.mieruPortRange}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("mieruPortRange", e.target.value)
+                            }
+                          />
+                          <Input
+                            description="监听地址覆盖，留空用入站的监听地址"
+                            label="监听 (listen，可选)"
+                            placeholder="留空默认"
+                            value={form.mieruListen}
+                            variant="bordered"
+                            onChange={(e) => set("mieruListen", e.target.value)}
+                          />
+                          <Input
+                            description="流量模式串，随分享与订阅下发；留空不用"
+                            label="trafficPattern（可选）"
+                            placeholder="留空不用"
+                            value={form.mieruTrafficPattern}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("mieruTrafficPattern", e.target.value)
+                            }
+                          />
+                          <Input
+                            description="客户端 DNS 策略，随分享与订阅下发；留空用客户端默认"
+                            label="dnsStrategy（可选）"
+                            placeholder="留空默认"
+                            value={form.mieruDnsStrategy}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("mieruDnsStrategy", e.target.value)
+                            }
+                          />
+                        </div>
                         <p className="text-xs text-default-500">
-                          无需域名与证书；分享链接使用 mierus:// 方案，支持
-                          Mihomo / Stash / Mieru 官方客户端，sing-box / Surge /
-                          Shadowrocket / Loon
+                          账号密码按订阅自动生成，这里无需填写。无需域名与证书；分享链接使用
+                          mierus:// 方案，支持 Mihomo / Stash / Mieru
+                          官方客户端，sing-box / Surge / Shadowrocket / Loon
                           订阅会自动跳过。服务端与客户端系统时钟误差需在 1
                           分钟内。
                         </p>
@@ -1611,9 +1840,108 @@ export function InboundFormModal({
                         </Select>
                       </div>
                     )}
-                    {form.protocol === "tuic" && congestionSelect}
+                    {form.protocol === "vmess" && (
+                      <div className="space-y-3">
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.vmessGlobalPadding}
+                            size="sm"
+                            onValueChange={(v) => set("vmessGlobalPadding", v)}
+                          />
+                          <div>
+                            <p className="text-sm">全局填充 (globalPadding)</p>
+                            <p className="text-xs text-default-500">
+                              对流量做全局填充混淆，需客户端同样开启
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.vmessAuthenticatedLength}
+                            size="sm"
+                            onValueChange={(v) =>
+                              set("vmessAuthenticatedLength", v)
+                            }
+                          />
+                          <div>
+                            <p className="text-sm">
+                              长度认证 (authenticatedLength)
+                            </p>
+                            <p className="text-xs text-default-500">
+                              对包长度做认证，需客户端同样开启
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    {form.protocol === "tuic" && (
+                      <div className="space-y-3">
+                        {congestionSelect}
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <Input
+                            description="秒，留空用默认"
+                            inputMode="numeric"
+                            label="authTimeout（可选）"
+                            placeholder="留空默认"
+                            value={form.tuicAuthTimeout}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set(
+                                "tuicAuthTimeout",
+                                e.target.value.replace(/[^\d]/g, ""),
+                              )
+                            }
+                          />
+                          <Input
+                            description="秒，留空用默认"
+                            inputMode="numeric"
+                            label="heartbeat（可选）"
+                            placeholder="留空默认"
+                            value={form.tuicHeartbeat}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set(
+                                "tuicHeartbeat",
+                                e.target.value.replace(/[^\d]/g, ""),
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.tuicZeroRtt}
+                            size="sm"
+                            onValueChange={(v) => set("tuicZeroRtt", v)}
+                          />
+                          <div>
+                            <p className="text-sm">0-RTT (zeroRtt)</p>
+                            <p className="text-xs text-default-500">
+                              允许 0-RTT 握手降低首包延迟，有重放风险，慎开
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.tuicUdpOverStream}
+                            size="sm"
+                            onValueChange={(v) => set("tuicUdpOverStream", v)}
+                          />
+                          <div>
+                            <p className="text-sm">
+                              UDP over Stream (udpOverStream)
+                            </p>
+                            <p className="text-xs text-default-500">
+                              UDP 流量走 QUIC 流而非数据报，需客户端支持
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                     {form.protocol === "naive" && (
                       <div className="space-y-3">
+                        <p className="text-xs text-default-500">
+                          账号密码按订阅自动生成，这里无需填写。
+                        </p>
                         <div className="flex items-start gap-2">
                           <Switch
                             isSelected={form.naiveQuic}
@@ -1786,6 +2114,92 @@ export function InboundFormModal({
                       />
                     )}
 
+                    {form.protocol === "hysteria2" && (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <Input
+                            description="Mbps，留空不限制/用客户端声明"
+                            label="上行带宽 (up，可选)"
+                            placeholder="100"
+                            value={form.hy2Up}
+                            variant="bordered"
+                            onChange={(e) => set("hy2Up", e.target.value)}
+                          />
+                          <Input
+                            description="Mbps，留空不限制/用客户端声明"
+                            label="下行带宽 (down，可选)"
+                            placeholder="100"
+                            value={form.hy2Down}
+                            variant="bordered"
+                            onChange={(e) => set("hy2Down", e.target.value)}
+                          />
+                          <Select
+                            description="BBR 拥塞控制档位，留空用默认"
+                            label="bbrProfile（可选）"
+                            selectedKeys={[form.hy2BbrProfile || "default"]}
+                            onSelectionChange={(keys) => {
+                              const v = String(
+                                Array.from(keys)[0] ?? "default",
+                              );
+
+                              set("hy2BbrProfile", v === "default" ? "" : v);
+                            }}
+                          >
+                            <SelectItem
+                              key="default"
+                              textValue="默认（不下发）"
+                            >
+                              默认（不下发）
+                            </SelectItem>
+                            {[
+                              "conservative",
+                              "standard",
+                              "aggressive",
+                              ...(form.hy2BbrProfile &&
+                              ![
+                                "conservative",
+                                "standard",
+                                "aggressive",
+                              ].includes(form.hy2BbrProfile)
+                                ? [form.hy2BbrProfile]
+                                : []),
+                            ].map((b) => (
+                              <SelectItem key={b} textValue={b}>
+                                {b}
+                              </SelectItem>
+                            ))}
+                          </Select>
+                          <Input
+                            description="配合端口跳跃的切换间隔，留空用默认"
+                            label="hopInterval（可选）"
+                            placeholder="30s"
+                            value={form.hy2HopInterval}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("hy2HopInterval", e.target.value)
+                            }
+                          />
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.hy2IgnoreClientBandwidth}
+                            size="sm"
+                            onValueChange={(v) =>
+                              set("hy2IgnoreClientBandwidth", v)
+                            }
+                          />
+                          <div>
+                            <p className="text-sm">
+                              忽略客户端带宽声明 (ignoreClientBandwidth)
+                            </p>
+                            <p className="text-xs text-default-500">
+                              不采用客户端声明的带宽，改用上方 up/down
+                              或服务端默认
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                     {form.protocol === "anytls" && (
                       <div className="flex flex-col gap-3">
                         <Textarea
@@ -1852,6 +2266,33 @@ export function InboundFormModal({
                         />
                       </div>
                     )}
+                    {form.transportType === "ws" && (
+                      <div className="space-y-3">
+                        <Textarea
+                          description="每行一条，格式 名称: 值；随分享与订阅下发，留空不下发"
+                          label="WS 请求头 (headers，可选)"
+                          minRows={2}
+                          placeholder={"X-Custom-Header: value"}
+                          value={form.wsHeaders}
+                          variant="bordered"
+                          onChange={(e) => set("wsHeaders", e.target.value)}
+                        />
+                        <Input
+                          description="0-RTT 早期数据字节数，留空用默认"
+                          inputMode="numeric"
+                          label="maxEarlyData（可选）"
+                          placeholder="留空默认"
+                          value={form.wsMaxEarlyData}
+                          variant="bordered"
+                          onChange={(e) =>
+                            set(
+                              "wsMaxEarlyData",
+                              e.target.value.replace(/[^\d]/g, ""),
+                            )
+                          }
+                        />
+                      </div>
+                    )}
                     {form.transportType === "xhttp" && (
                       <Select
                         label="XHTTP 模式"
@@ -1871,13 +2312,40 @@ export function InboundFormModal({
                       </Select>
                     )}
                     {form.transportType === "grpc" && (
-                      <Input
-                        label="gRPC serviceName"
-                        placeholder="grpc"
-                        value={form.serviceName}
-                        variant="bordered"
-                        onChange={(e) => set("serviceName", e.target.value)}
-                      />
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <Input
+                            label="gRPC serviceName"
+                            placeholder="grpc"
+                            value={form.serviceName}
+                            variant="bordered"
+                            onChange={(e) => set("serviceName", e.target.value)}
+                          />
+                          <Input
+                            description=":authority 伪头，留空用 SNI/地址"
+                            label="authority（可选）"
+                            placeholder="留空默认"
+                            value={form.grpcAuthority}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("grpcAuthority", e.target.value)
+                            }
+                          />
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.grpcMultiMode}
+                            size="sm"
+                            onValueChange={(v) => set("grpcMultiMode", v)}
+                          />
+                          <div>
+                            <p className="text-sm">多路模式 (multiMode)</p>
+                            <p className="text-xs text-default-500">
+                              gRPC 多连接模式，需客户端同样开启
+                            </p>
+                          </div>
+                        </div>
+                      </div>
                     )}
 
                     {form.securityType === "reality" && (

@@ -123,6 +123,9 @@ export interface InboundForm {
   ssSubscriptionUsers: boolean;
   snellVersion: string;
   snellMode: string;
+  /** Snell connection reuse / multi-user userkey; "" leaves defaults. */
+  snellReuse: boolean;
+  snellUserkey: string;
   masquerade: string;
   obfsPassword: string;
   /** Hysteria2 obfuscation type: "salamander" | "gecko". */
@@ -136,6 +139,21 @@ export interface InboundForm {
   alterId: string;
   /** VMess cipher; "" leaves the default (auto). */
   cipher: string;
+  vmessGlobalPadding: boolean;
+  vmessAuthenticatedLength: boolean;
+  /** Hysteria2 bandwidth hints as typed (Mbps); "" leaves defaults. */
+  hy2Up: string;
+  hy2Down: string;
+  hy2IgnoreClientBandwidth: boolean;
+  /** "" leaves the default BBR profile. */
+  hy2BbrProfile: string;
+  /** Port-hopping interval as typed (e.g. "30s"); "" leaves default. */
+  hy2HopInterval: string;
+  /** TUIC auth timeout / heartbeat, seconds as typed; "" = default. */
+  tuicAuthTimeout: string;
+  tuicZeroRtt: boolean;
+  tuicHeartbeat: string;
+  tuicUdpOverStream: boolean;
   /** NaïveProxy client knobs (settings quic/udpOverTcp/...). */
   naiveQuic: boolean;
   naiveUdpOverTcp: boolean;
@@ -163,7 +181,22 @@ export interface InboundForm {
   wgPeerPrivateKey: string;
   wgPeerAddress: string;
   wgMtu: string;
+  wgPreSharedKey: string;
+  /** Reserved bytes as typed ("1,2,3"); "" leaves unset. */
+  wgReserved: string;
+  /** Persistent keepalive seconds as typed; "" leaves default. */
+  wgKeepalive: string;
+  /** Client DNS as typed (comma separated); "" leaves default. */
+  wgDns: string;
+  /** Allowed IPs as typed (comma separated); "" leaves default. */
+  wgAllowedIps: string;
   mieruMtu: string;
+  /** Mieru port range ("9998-9999"); "" uses the single port. */
+  mieruPortRange: string;
+  mieruTrafficPattern: string;
+  mieruDnsStrategy: string;
+  /** Mieru server listen address override; "" uses the inbound listen. */
+  mieruListen: string;
   mieruMultiplexing: string;
   mieruHandshakeMode: string;
   /** AnyTLS: padding scheme as typed (one rule per line); "" = panel default. */
@@ -174,7 +207,14 @@ export interface InboundForm {
   transportType: string;
   path: string;
   host: string;
+  /** WS extra headers, one "Name: value" per line. */
+  wsHeaders: string;
+  /** WS max early data bytes as typed; "" leaves the default. */
+  wsMaxEarlyData: string;
   serviceName: string;
+  /** gRPC authority; "" leaves the default. */
+  grpcAuthority: string;
+  grpcMultiMode: boolean;
   xhttpMode: string;
   securityType: string;
   sni: string;
@@ -447,6 +487,8 @@ export function emptyForm(
     ssSubscriptionUsers: false,
     snellVersion: "",
     snellMode: "",
+    snellReuse: false,
+    snellUserkey: "",
     masquerade: "",
     obfsPassword: "",
     obfsType: "salamander",
@@ -456,6 +498,17 @@ export function emptyForm(
     username: "",
     alterId: "",
     cipher: "",
+    vmessGlobalPadding: false,
+    vmessAuthenticatedLength: false,
+    hy2Up: "",
+    hy2Down: "",
+    hy2IgnoreClientBandwidth: false,
+    hy2BbrProfile: "",
+    hy2HopInterval: "",
+    tuicAuthTimeout: "",
+    tuicZeroRtt: false,
+    tuicHeartbeat: "",
+    tuicUdpOverStream: false,
     naiveQuic: false,
     naiveUdpOverTcp: false,
     congestionControl: "",
@@ -475,7 +528,16 @@ export function emptyForm(
     wgPeerPrivateKey: "",
     wgPeerAddress: "",
     wgMtu: "",
+    wgPreSharedKey: "",
+    wgReserved: "",
+    wgKeepalive: "",
+    wgDns: "",
+    wgAllowedIps: "",
     mieruMtu: "",
+    mieruPortRange: "",
+    mieruTrafficPattern: "",
+    mieruDnsStrategy: "",
+    mieruListen: "",
     mieruMultiplexing: "MULTIPLEXING_LOW",
     mieruHandshakeMode: "HANDSHAKE_STANDARD",
     paddingScheme: "",
@@ -485,7 +547,11 @@ export function emptyForm(
     transportType: "tcp",
     path: "",
     host: "",
+    wsHeaders: "",
+    wsMaxEarlyData: "",
     serviceName: "",
+    grpcAuthority: "",
+    grpcMultiMode: false,
     xhttpMode: "auto",
     securityType: "reality",
     sni: caps?.defaults.realitySni ?? "",
@@ -583,6 +649,14 @@ export function applyPreset(
       preset.protocol === "hysteria2" || preset.protocol === "tuic"
         ? ""
         : form.alpn,
+    // QUIC (and Naïve) clients take no uTLS fingerprint; a leftover
+    // "chrome" must not ride along into the payload.
+    fingerprint:
+      preset.protocol === "hysteria2" ||
+      preset.protocol === "tuic" ||
+      preset.protocol === "naive"
+        ? ""
+        : form.fingerprint,
     flowVision: Boolean(preset.vision),
     vlessEnc: Boolean(preset.vlessEnc),
     sni,
@@ -655,6 +729,15 @@ export function parseExtraHeaders(
   return Object.keys(out).length ? out : undefined;
 }
 
+/** Stored list setting (array or comma string) as comma text. */
+function settingListText(v: unknown): string {
+  if (Array.isArray(v)) return v.map(String).join(",");
+  if (typeof v === "string") return v;
+  if (typeof v === "number") return String(v);
+
+  return "";
+}
+
 export function formFromItem(item: InboundApiItem): InboundForm {
   // Imported Hysteria2 nodes may carry obfs as an object instead of
   // the canonical obfsType/obfsPassword/obfs*PacketSize fields.
@@ -689,6 +772,8 @@ export function formFromItem(item: InboundApiItem): InboundForm {
       ? String(item.settings.snellVersion)
       : "",
     snellMode: item.settings.snellMode ?? "",
+    snellReuse: settingBool(item.settings, ["reuse"]),
+    snellUserkey: settingStr(item.settings, ["userkey", "userKey"]),
     masquerade: item.settings.masquerade ?? "",
     obfsPassword:
       item.settings.obfsPassword ||
@@ -716,6 +801,34 @@ export function formFromItem(item: InboundApiItem): InboundForm {
     username: item.settings.username ?? "",
     alterId: settingStr(item.settings, ["alterId", "aid"]),
     cipher: settingStr(item.settings, ["cipher", "security"]),
+    vmessGlobalPadding: settingBool(item.settings, [
+      "globalPadding",
+      "global_padding",
+    ]),
+    vmessAuthenticatedLength: settingBool(item.settings, [
+      "authenticatedLength",
+      "authenticated_length",
+    ]),
+    hy2Up: settingStr(item.settings, ["up"]),
+    hy2Down: settingStr(item.settings, ["down"]),
+    hy2IgnoreClientBandwidth: settingBool(item.settings, [
+      "ignoreClientBandwidth",
+      "ignore_client_bandwidth",
+    ]),
+    hy2BbrProfile: settingStr(item.settings, ["bbrProfile", "bbr_profile"]),
+    hy2HopInterval: settingStr(item.settings, ["hopInterval", "hop_interval"]),
+    tuicAuthTimeout: settingStr(item.settings, ["authTimeout", "auth_timeout"]),
+    tuicZeroRtt: settingBool(item.settings, [
+      "zeroRtt",
+      "zero_rtt",
+      "reduceRtt",
+      "reduce-rtt",
+    ]),
+    tuicHeartbeat: settingStr(item.settings, ["heartbeat"]),
+    tuicUdpOverStream: settingBool(item.settings, [
+      "udpOverStream",
+      "udp_over_stream",
+    ]),
     naiveQuic: settingBool(item.settings, ["quic"]),
     naiveUdpOverTcp: settingBool(item.settings, ["udpOverTcp", "udp-over-tcp"]),
     congestionControl: settingStr(item.settings, [
@@ -753,6 +866,32 @@ export function formFromItem(item: InboundApiItem): InboundForm {
       item.protocol === "mieru" && item.settings.mtu
         ? String(item.settings.mtu)
         : "",
+    wgPreSharedKey: settingStr(item.settings, [
+      "preSharedKey",
+      "presharedKey",
+      "pre_shared_key",
+    ]),
+    wgReserved: settingListText(item.settings.reserved),
+    wgKeepalive: settingStr(item.settings, [
+      "keepalive",
+      "persistentKeepalive",
+      "persistent-keepalive",
+    ]),
+    wgDns: settingListText(item.settings.dns),
+    wgAllowedIps: settingListText(
+      item.settings.allowedIps ?? item.settings.allowed_ips,
+    ),
+    mieruPortRange: settingStr(item.settings, ["portRange", "port-range"]),
+    mieruTrafficPattern: settingStr(item.settings, [
+      "trafficPattern",
+      "traffic-pattern",
+    ]),
+    mieruDnsStrategy: settingStr(item.settings, [
+      "dnsStrategy",
+      "dns_strategy",
+      "dns-strategy",
+    ]),
+    mieruListen: settingStr(item.settings, ["listen"]),
     mieruMultiplexing: item.settings.mieruMultiplexing || "MULTIPLEXING_LOW",
     mieruHandshakeMode:
       item.settings.mieruHandshakeMode || "HANDSHAKE_STANDARD",
@@ -770,7 +909,18 @@ export function formFromItem(item: InboundApiItem): InboundForm {
     transportType: item.transport.type || "tcp",
     path: item.transport.path ?? "",
     host: item.transport.host ?? "",
+    wsHeaders: extraHeadersText(item.transport.headers),
+    wsMaxEarlyData:
+      item.transport.maxEarlyData !== undefined &&
+      item.transport.maxEarlyData !== null
+        ? String(item.transport.maxEarlyData)
+        : "",
     serviceName: item.transport.serviceName ?? "",
+    grpcAuthority:
+      typeof item.transport.authority === "string"
+        ? item.transport.authority
+        : "",
+    grpcMultiMode: item.transport.multiMode === true,
     xhttpMode: item.transport.mode || "auto",
     securityType: item.security.type || "none",
     sni: item.security.sni ?? "",
@@ -780,7 +930,14 @@ export function formFromItem(item: InboundApiItem): InboundForm {
       item.protocol === "hysteria2" || item.protocol === "tuic"
         ? ""
         : (item.security.alpn ?? []).join(","),
-    fingerprint: item.security.fingerprint ?? "",
+    // QUIC (and Naïve) take no uTLS fingerprint; a stored leftover is
+    // dropped on the next save, not shown or resent.
+    fingerprint:
+      item.protocol === "hysteria2" ||
+      item.protocol === "tuic" ||
+      item.protocol === "naive"
+        ? ""
+        : (item.security.fingerprint ?? ""),
     certFingerprint:
       item.security.certFingerprint ||
       (typeof item.security.pinSHA256 === "string"
@@ -852,6 +1009,13 @@ export function splitPayload(
 }
 
 export const uuidProtocols = ["vless", "vmess", "tuic"];
+/**
+ * Protocols whose inbound carries a shared password. NaïveProxy and
+ * Mieru authenticate per-subscription labels generated by the panel,
+ * so a settings username/password there would be a dead field: the
+ * form neither shows nor sends one (a stored leftover is dropped on
+ * save, since both keys are modeled).
+ */
 export const passwordProtocols = [
   "trojan",
   "shadowsocks",
@@ -859,14 +1023,12 @@ export const passwordProtocols = [
   "tuic",
   "anytls",
   "snell",
-  "mieru",
-  "naive",
   "socks",
   "http",
 ];
 
 /** Protocols with a username next to the password. */
-export const usernameProtocols = ["mieru", "naive", "socks", "http"];
+export const usernameProtocols = ["socks", "http"];
 
 /** TLS on these protocols defaults its SNI server-side, so it is optional. */
 export const sniOptionalProtocols = ["hysteria2", "tuic", "anytls"];
@@ -1000,6 +1162,28 @@ const MODELED_SETTINGS_KEYS = new Set([
   "congestionControl",
   "extraHeaders",
   "insecureConcurrency",
+  "reuse",
+  "userkey",
+  "globalPadding",
+  "authenticatedLength",
+  "up",
+  "down",
+  "ignoreClientBandwidth",
+  "bbrProfile",
+  "hopInterval",
+  "authTimeout",
+  "zeroRtt",
+  "heartbeat",
+  "udpOverStream",
+  "portRange",
+  "trafficPattern",
+  "dnsStrategy",
+  "listen",
+  "preSharedKey",
+  "reserved",
+  "keepalive",
+  "dns",
+  "allowedIps",
   // Stored aliases of the modeled keys above.
   "aid",
   "security",
@@ -1015,6 +1199,27 @@ const MODELED_SETTINGS_KEYS = new Set([
   "insecure_concurrency",
   "udp-over-tcp",
   "udp_over_tcp",
+  "userKey",
+  "global_padding",
+  "authenticated_length",
+  "ignore_client_bandwidth",
+  "bbr_profile",
+  "hop_interval",
+  "auth_timeout",
+  "zero_rtt",
+  "reduceRtt",
+  "reduce-rtt",
+  "udp_over_stream",
+  "port-range",
+  "traffic-pattern",
+  "dns_strategy",
+  "dns-strategy",
+  "presharedKey",
+  "pre_shared_key",
+  "persistentKeepalive",
+  "persistent-keepalive",
+  "allowed_ips",
+  "allowedIPs",
 ]);
 const DERIVED_SETTINGS_KEYS = new Set([
   "publicKey",
@@ -1052,8 +1257,16 @@ const MODELED_TRANSPORT_KEYS = new Set([
   "type",
   "path",
   "host",
+  "headers",
+  "maxEarlyData",
   "serviceName",
+  "authority",
+  "multiMode",
   "mode",
+  // Stored aliases of the modeled keys above.
+  "max_early_data",
+  "max-early-data",
+  "multi_mode",
 ]);
 
 function mergePreserved<T extends Record<string, unknown>>(
@@ -1253,6 +1466,84 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
           form.protocol === "naive" && form.insecureConcurrency.trim()
             ? Number(form.insecureConcurrency)
             : undefined,
+        // Explicit booleans below so turning a switch off clears a
+        // stored true instead of leaving it to preservation.
+        reuse: form.protocol === "snell" ? form.snellReuse : undefined,
+        userkey:
+          form.protocol === "snell"
+            ? form.snellUserkey.trim() || undefined
+            : undefined,
+        globalPadding:
+          form.protocol === "vmess" ? form.vmessGlobalPadding : undefined,
+        authenticatedLength:
+          form.protocol === "vmess" ? form.vmessAuthenticatedLength : undefined,
+        up:
+          form.protocol === "hysteria2"
+            ? form.hy2Up.trim() || undefined
+            : undefined,
+        down:
+          form.protocol === "hysteria2"
+            ? form.hy2Down.trim() || undefined
+            : undefined,
+        ignoreClientBandwidth:
+          form.protocol === "hysteria2"
+            ? form.hy2IgnoreClientBandwidth
+            : undefined,
+        bbrProfile:
+          form.protocol === "hysteria2"
+            ? form.hy2BbrProfile || undefined
+            : undefined,
+        hopInterval:
+          form.protocol === "hysteria2"
+            ? form.hy2HopInterval.trim() || undefined
+            : undefined,
+        authTimeout:
+          form.protocol === "tuic" && form.tuicAuthTimeout.trim()
+            ? Number(form.tuicAuthTimeout)
+            : undefined,
+        zeroRtt: form.protocol === "tuic" ? form.tuicZeroRtt : undefined,
+        heartbeat:
+          form.protocol === "tuic" && form.tuicHeartbeat.trim()
+            ? Number(form.tuicHeartbeat)
+            : undefined,
+        udpOverStream:
+          form.protocol === "tuic" ? form.tuicUdpOverStream : undefined,
+        portRange:
+          form.protocol === "mieru"
+            ? form.mieruPortRange.trim() || undefined
+            : undefined,
+        trafficPattern:
+          form.protocol === "mieru"
+            ? form.mieruTrafficPattern.trim() || undefined
+            : undefined,
+        dnsStrategy:
+          form.protocol === "mieru"
+            ? form.mieruDnsStrategy.trim() || undefined
+            : undefined,
+        listen:
+          form.protocol === "mieru"
+            ? form.mieruListen.trim() || undefined
+            : undefined,
+        preSharedKey:
+          form.protocol === "wireguard"
+            ? form.wgPreSharedKey.trim() || undefined
+            : undefined,
+        reserved:
+          form.protocol === "wireguard" && form.wgReserved.trim()
+            ? splitList(form.wgReserved).map(Number)
+            : undefined,
+        keepalive:
+          form.protocol === "wireguard" && form.wgKeepalive.trim()
+            ? Number(form.wgKeepalive)
+            : undefined,
+        dns:
+          form.protocol === "wireguard"
+            ? form.wgDns.trim() || undefined
+            : undefined,
+        allowedIps:
+          form.protocol === "wireguard" && form.wgAllowedIps.trim()
+            ? splitList(form.wgAllowedIps)
+            : undefined,
       },
       MODELED_SETTINGS_KEYS,
       DERIVED_SETTINGS_KEYS,
@@ -1266,7 +1557,21 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
         type: form.transportType,
         path: form.path.trim() || undefined,
         host: form.host.trim() || undefined,
+        headers:
+          form.transportType === "ws"
+            ? (parseExtraHeaders(form.wsHeaders) ?? undefined)
+            : undefined,
+        maxEarlyData:
+          form.transportType === "ws" && form.wsMaxEarlyData.trim()
+            ? Number(form.wsMaxEarlyData)
+            : undefined,
         serviceName: form.serviceName.trim() || undefined,
+        authority:
+          form.transportType === "grpc"
+            ? form.grpcAuthority.trim() || undefined
+            : undefined,
+        multiMode:
+          form.transportType === "grpc" ? form.grpcMultiMode : undefined,
         mode: form.transportType === "xhttp" ? form.xhttpMode : undefined,
       },
       MODELED_TRANSPORT_KEYS,
@@ -1286,14 +1591,29 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
               ? splitList(form.alpn)
               : undefined,
         // Sent as-is so an imported fingerprint survives a save even
-        // when the VLESS fingerprint field is not on screen.
-        fingerprint: form.fingerprint.trim() || undefined,
+        // when the VLESS fingerprint field is not on screen — except
+        // QUIC/Naïve, which take no uTLS fingerprint at all.
+        fingerprint:
+          form.protocol === "hysteria2" ||
+          form.protocol === "tuic" ||
+          form.protocol === "naive"
+            ? undefined
+            : form.fingerprint.trim() || undefined,
         // Sent for every protocol (all TLS protocols can pin), even
         // when the pin field is off screen.
         certFingerprint: form.certFingerprint.trim() || undefined,
         certMode: form.securityType === "tls" ? form.certMode : undefined,
-        certFile: form.certFile.trim() || undefined,
-        keyFile: form.keyFile.trim() || undefined,
+        // Certificate and key travel as a pair, and only in file
+        // mode: a lone leftover path in self/ACME mode must not be
+        // stored (the backend rejects an unpaired cert/key).
+        certFile:
+          form.securityType === "tls" && form.certMode === "file"
+            ? form.certFile.trim() || undefined
+            : undefined,
+        keyFile:
+          form.securityType === "tls" && form.certMode === "file"
+            ? form.keyFile.trim() || undefined
+            : undefined,
         realityDest: form.realityDest.trim() || undefined,
         realityPrivateKey: form.realityPrivateKey.trim() || undefined,
         realityShortIds: form.realityShortIds.trim()
