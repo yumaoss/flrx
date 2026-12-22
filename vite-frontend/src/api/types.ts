@@ -666,6 +666,34 @@ export interface InboundSettings {
   extraHeaders?: Record<string, string>;
   /** NaïveProxy insecure concurrency (parallel connections). */
   insecureConcurrency?: number;
+  /** Snell connection reuse / multi-user userkey. */
+  reuse?: boolean;
+  userkey?: string;
+  /** VMess global padding / authenticated length. */
+  globalPadding?: boolean;
+  authenticatedLength?: boolean;
+  /** Hysteria2 bandwidth hints (Mbps, as typed or imported). */
+  up?: string;
+  down?: string;
+  ignoreClientBandwidth?: boolean;
+  bbrProfile?: string;
+  hopInterval?: string;
+  /** TUIC auth timeout / heartbeat (seconds), 0-RTT, UDP over stream. */
+  authTimeout?: number;
+  zeroRtt?: boolean;
+  heartbeat?: number;
+  udpOverStream?: boolean;
+  /** Mieru port range, traffic pattern, DNS strategy, listen override. */
+  portRange?: string;
+  trafficPattern?: string;
+  dnsStrategy?: string;
+  listen?: string;
+  /** WireGuard pre-shared key, reserved bytes, keepalive, DNS, allowed IPs. */
+  preSharedKey?: string;
+  reserved?: number[];
+  keepalive?: number;
+  dns?: string;
+  allowedIps?: string[];
   /**
    * Unmodeled keys (fallbacks, imported client knobs, ...) ride along
    * verbatim so editing an inbound never silently deletes them.
@@ -677,7 +705,14 @@ export interface InboundTransport {
   type: string;
   path?: string;
   host?: string;
+  /** WS extra headers (name -> value). */
+  headers?: Record<string, string>;
+  /** WS max early data (bytes). */
+  maxEarlyData?: number;
   serviceName?: string;
+  /** gRPC authority / multi-mode. */
+  authority?: string;
+  multiMode?: boolean;
   mode?: string;
   /** Unmodeled transport keys are preserved across edits. */
   [key: string]: unknown;

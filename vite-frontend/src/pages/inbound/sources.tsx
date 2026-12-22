@@ -580,7 +580,7 @@ export function RemoteSourcesSection({
                       hint={
                         draft.id && editing?.kind === "file"
                           ? "不选文件就保留现在的节点；选了文件就按新文件更新"
-                          : "订阅文件：Base64 订阅、分享链接、Clash / Mihomo、sing-box、Surge / Loon 节点，最大 5MB"
+                          : "订阅文件：Base64 订阅、分享链接、Clash / Mihomo、sing-box、Surge / Loon 节点行（[Proxy] 段格式，每行一个），最大 5MB"
                       }
                       onFile={async (file) => {
                         const content = await readSubscriptionFile(file);

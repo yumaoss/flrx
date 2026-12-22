@@ -16,6 +16,10 @@ export type ManualProtocol =
   | "hysteria2"
   | "tuic"
   | "anytls"
+  | "naive"
+  | "snell"
+  | "mieru"
+  | "wireguard"
   | "socks5";
 
 type Security = "none" | "tls" | "reality";
@@ -45,6 +49,26 @@ export interface ManualNode {
   obfsPassword: string;
   ports: string;
   congestion: string;
+  /** NaïveProxy: use QUIC (HTTP/3). */
+  naiveQuic: boolean;
+  /** Snell version / obfs mode / obfs host. */
+  snellVersion: string;
+  snellObfs: string;
+  snellObfsHost: string;
+  /** Mieru carrier + client knobs. */
+  mieruTransport: "tcp" | "udp";
+  mieruMultiplexing: string;
+  mieruHandshakeMode: string;
+  /** WireGuard client/peer keys and tunnel parameters. */
+  wgPrivateKey: string;
+  wgPublicKey: string;
+  wgPreSharedKey: string;
+  wgAddress: string;
+  wgMtu: string;
+  wgReserved: string;
+  wgDns: string;
+  wgAllowedIps: string;
+  wgKeepalive: string;
 }
 
 export const MANUAL_PROTOCOLS: Array<[ManualProtocol, string]> = [
@@ -55,6 +79,10 @@ export const MANUAL_PROTOCOLS: Array<[ManualProtocol, string]> = [
   ["hysteria2", "Hysteria2"],
   ["tuic", "TUIC v5"],
   ["anytls", "AnyTLS"],
+  ["naive", "NaïveProxy"],
+  ["snell", "Snell"],
+  ["mieru", "Mieru"],
+  ["wireguard", "WireGuard"],
   ["socks5", "SOCKS5"],
 ];
 
@@ -103,6 +131,22 @@ export function emptyManualNode(): ManualNode {
     obfsPassword: "",
     ports: "",
     congestion: "bbr",
+    naiveQuic: false,
+    snellVersion: "5",
+    snellObfs: "",
+    snellObfsHost: "",
+    mieruTransport: "tcp",
+    mieruMultiplexing: "",
+    mieruHandshakeMode: "",
+    wgPrivateKey: "",
+    wgPublicKey: "",
+    wgPreSharedKey: "",
+    wgAddress: "",
+    wgMtu: "",
+    wgReserved: "",
+    wgDns: "",
+    wgAllowedIps: "",
+    wgKeepalive: "",
   };
 }
 
@@ -132,11 +176,18 @@ function randomUUID(): string {
 
 const usesUUID = (p: ManualProtocol) =>
   p === "vmess" || p === "vless" || p === "tuic";
-const usesPassword = (p: ManualProtocol) => p !== "vmess" && p !== "vless";
+const usesPassword = (p: ManualProtocol) =>
+  p !== "vmess" && p !== "vless" && p !== "wireguard";
+const usesUsername = (p: ManualProtocol) =>
+  p === "socks5" || p === "naive" || p === "mieru";
 const usesTransport = (p: ManualProtocol) =>
   p === "vmess" || p === "vless" || p === "trojan";
 const alwaysTLS = (p: ManualProtocol) =>
-  p === "trojan" || p === "hysteria2" || p === "tuic" || p === "anytls";
+  p === "trojan" ||
+  p === "hysteria2" ||
+  p === "tuic" ||
+  p === "anytls" ||
+  p === "naive";
 
 function tlsOn(n: ManualNode): boolean {
   if (alwaysTLS(n.protocol)) return true;
@@ -160,7 +211,13 @@ export function manualNodeLink(n: ManualNode): {
     return { error: "端口应为 1–65535" };
   if (usesUUID(n.protocol) && !n.uuid.trim()) return { error: "请填写 UUID" };
   if (usesPassword(n.protocol) && n.protocol !== "socks5" && !n.password)
-    return { error: "请填写密码" };
+    return { error: n.protocol === "snell" ? "请填写 PSK" : "请填写密码" };
+  if ((n.protocol === "naive" || n.protocol === "mieru") && !n.username.trim())
+    return { error: "请填写用户名" };
+  if (n.protocol === "wireguard" && !n.wgPrivateKey.trim())
+    return { error: "请填写客户端私钥 (privateKey)" };
+  if (n.protocol === "wireguard" && !n.wgPublicKey.trim())
+    return { error: "请填写服务端公钥 (publicKey)" };
   if (n.protocol === "vless" && n.security === "reality" && !n.publicKey.trim())
     return { error: "Reality 需要填写公钥" };
 
@@ -174,8 +231,16 @@ export function manualNodeLink(n: ManualNode): {
 
   if (tls) {
     set("sni", n.sni);
-    set("fp", n.fingerprint);
-    if (n.insecure && n.security !== "reality") q.set("insecure", "1");
+    // QUIC/Naïve take no uTLS fingerprint (and Naïve no insecure).
+    if (
+      n.protocol !== "hysteria2" &&
+      n.protocol !== "tuic" &&
+      n.protocol !== "naive"
+    ) {
+      set("fp", n.fingerprint);
+    }
+    if (n.insecure && n.security !== "reality" && n.protocol !== "naive")
+      q.set("insecure", "1");
   }
   if (usesTransport(n.protocol)) {
     q.set("type", n.network);
@@ -253,6 +318,62 @@ export function manualNodeLink(n: ManualNode): {
       };
     case "anytls":
       return { link: `anytls://${enc(n.password)}@${addr}/${query()}${tag}` };
+    case "naive": {
+      if (n.naiveQuic) q.set("quic", "1");
+
+      return {
+        link: `naive+https://${enc(n.username.trim())}:${enc(n.password)}@${addr}${query()}${tag}`,
+      };
+    }
+    case "snell": {
+      const sq = new URLSearchParams();
+
+      sq.set("version", n.snellVersion || "5");
+      if (n.snellObfs) {
+        sq.set("obfs", n.snellObfs);
+        if (n.snellObfsHost.trim()) sq.set("obfs-host", n.snellObfsHost.trim());
+      }
+
+      return {
+        link: `snell://${enc(n.password)}@${addr}?${sq.toString()}${tag}`,
+      };
+    }
+    case "mieru": {
+      const mq = new URLSearchParams();
+
+      // encodeURIComponent, not URLSearchParams: a "+" for the space
+      // in a profile name is not decoded by every mierus parser.
+      mq.set("profile", name);
+      mq.set("port", String(port));
+      mq.set("protocol", n.mieruTransport.toUpperCase());
+      if (n.mieruMultiplexing) mq.set("multiplexing", n.mieruMultiplexing);
+      if (n.mieruHandshakeMode) mq.set("handshake-mode", n.mieruHandshakeMode);
+
+      const mquery = [...mq.entries()]
+        .map(([k, v]) => `${k}=${enc(v)}`)
+        .join("&");
+
+      return {
+        link: `mierus://${enc(n.username.trim())}:${enc(n.password)}@${host.includes(":") ? `[${host}]` : host}?${mquery}${tag}`,
+      };
+    }
+    case "wireguard": {
+      const wq = new URLSearchParams();
+      const wset = (k: string, v: string) => v.trim() && wq.set(k, v.trim());
+
+      wq.set("publickey", n.wgPublicKey.trim());
+      wset("presharedkey", n.wgPreSharedKey);
+      wset("address", n.wgAddress);
+      wset("mtu", n.wgMtu);
+      wset("reserved", n.wgReserved.replace(/\s+/g, ""));
+      wset("dns", n.wgDns.replace(/\s+/g, ""));
+      wset("allowedips", n.wgAllowedIps.replace(/\s+/g, ""));
+      wset("keepalive", n.wgKeepalive);
+
+      return {
+        link: `wireguard://${enc(n.wgPrivateKey.trim())}@${addr}?${wq.toString()}${tag}`,
+      };
+    }
     case "socks5": {
       const auth =
         n.username || n.password
@@ -342,6 +463,13 @@ export function ManualNodeFields({
               (protocol === "vmess" && n.security === "reality")
                 ? "tls"
                 : n.security,
+            // QUIC/Naïve take no uTLS fingerprint; clear a leftover.
+            fingerprint:
+              protocol === "hysteria2" ||
+              protocol === "tuic" ||
+              protocol === "naive"
+                ? ""
+                : n.fingerprint,
           });
         }}
       />
@@ -378,14 +506,26 @@ export function ManualNodeFields({
           onChange={(e) => set({ uuid: e.target.value })}
         />
       )}
-      {n.protocol === "socks5" && field("username", "用户名（可选）")}
+      {usesUsername(n.protocol) &&
+        field(
+          "username",
+          n.protocol === "socks5" ? "用户名（可选）" : "用户名",
+        )}
       {usesPassword(n.protocol) &&
-        field("password", n.protocol === "socks5" ? "密码（可选）" : "密码", {
-          description:
-            n.protocol === "ss" && n.method.startsWith("2022-")
-              ? "SS2022 的密码是 Base64 密钥，长度要和加密方式匹配"
-              : undefined,
-        })}
+        field(
+          "password",
+          n.protocol === "socks5"
+            ? "密码（可选）"
+            : n.protocol === "snell"
+              ? "PSK"
+              : "密码",
+          {
+            description:
+              n.protocol === "ss" && n.method.startsWith("2022-")
+                ? "SS2022 的密码是 Base64 密钥，长度要和加密方式匹配"
+                : undefined,
+          },
+        )}
       {n.protocol === "vmess" &&
         field("alterId", "alterId", { type: "number", placeholder: "0" })}
       {n.protocol === "vless" && (
@@ -448,22 +588,25 @@ export function ManualNodeFields({
               {field("shortId", "shortId (sid)", { placeholder: "可留空" })}
             </>
           )}
-          {n.protocol !== "hysteria2" && n.protocol !== "tuic" && (
-            <Pick
-              label="指纹 (fp)"
-              options={FINGERPRINTS.map((f) => [f, f || "默认"])}
-              value={n.fingerprint}
-              onChange={(fingerprint) => set({ fingerprint })}
-            />
-          )}
-          {!(n.protocol === "vless" && n.security === "reality") && (
-            <Checkbox
-              isSelected={n.insecure}
-              onValueChange={(insecure) => set({ insecure })}
-            >
-              <span className="text-sm">跳过证书验证（自签证书时打开）</span>
-            </Checkbox>
-          )}
+          {n.protocol !== "hysteria2" &&
+            n.protocol !== "tuic" &&
+            n.protocol !== "naive" && (
+              <Pick
+                label="指纹 (fp)"
+                options={FINGERPRINTS.map((f) => [f, f || "默认"])}
+                value={n.fingerprint}
+                onChange={(fingerprint) => set({ fingerprint })}
+              />
+            )}
+          {n.protocol !== "naive" &&
+            !(n.protocol === "vless" && n.security === "reality") && (
+              <Checkbox
+                isSelected={n.insecure}
+                onValueChange={(insecure) => set({ insecure })}
+              >
+                <span className="text-sm">跳过证书验证（自签证书时打开）</span>
+              </Checkbox>
+            )}
         </div>
       )}
 
@@ -490,6 +633,113 @@ export function ManualNodeFields({
       {usesTransport(n.protocol) &&
         n.network === "grpc" &&
         field("serviceName", "serviceName")}
+
+      {n.protocol === "naive" && (
+        <Checkbox
+          isSelected={n.naiveQuic}
+          onValueChange={(naiveQuic) => set({ naiveQuic })}
+        >
+          <span className="text-sm">
+            QUIC（HTTP/3），关闭为 HTTP/2 over TCP
+          </span>
+        </Checkbox>
+      )}
+      {n.protocol === "snell" && (
+        <div className="space-y-3">
+          <Pick
+            label="Snell 版本"
+            options={[
+              ["6", "v6"],
+              ["5", "v5"],
+              ["4", "v4"],
+            ]}
+            value={n.snellVersion}
+            onChange={(snellVersion) => set({ snellVersion })}
+          />
+          <Pick
+            label="混淆 (obfs)"
+            options={[
+              ["", "无"],
+              ["http", "http"],
+              ["tls", "tls"],
+            ]}
+            value={n.snellObfs}
+            onChange={(snellObfs) => set({ snellObfs })}
+          />
+          {n.snellObfs &&
+            field("snellObfsHost", "混淆 Host (obfs-host)", {
+              placeholder: "可留空",
+            })}
+        </div>
+      )}
+      {n.protocol === "mieru" && (
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <p className="text-sm">传输</p>
+            <Segmented
+              options={[
+                ["tcp", "TCP"],
+                ["udp", "UDP"],
+              ]}
+              value={n.mieruTransport}
+              onChange={(mieruTransport) =>
+                set({ mieruTransport: mieruTransport as "tcp" | "udp" })
+              }
+            />
+          </div>
+          <Pick
+            label="多路复用"
+            options={[
+              ["", "默认"],
+              ["MULTIPLEXING_OFF", "关闭 (OFF)"],
+              ["MULTIPLEXING_LOW", "低 (LOW)"],
+              ["MULTIPLEXING_MIDDLE", "中 (MIDDLE)"],
+              ["MULTIPLEXING_HIGH", "高 (HIGH)"],
+            ]}
+            value={n.mieruMultiplexing}
+            onChange={(mieruMultiplexing) => set({ mieruMultiplexing })}
+          />
+          <Pick
+            label="握手模式"
+            options={[
+              ["", "默认"],
+              ["HANDSHAKE_STANDARD", "标准 1-RTT"],
+              ["HANDSHAKE_NO_WAIT", "0-RTT 免等待 (NO_WAIT)"],
+            ]}
+            value={n.mieruHandshakeMode}
+            onChange={(mieruHandshakeMode) => set({ mieruHandshakeMode })}
+          />
+        </div>
+      )}
+      {n.protocol === "wireguard" && (
+        <div className="space-y-3">
+          {field("wgPrivateKey", "客户端私钥 (privateKey)")}
+          {field("wgPublicKey", "服务端公钥 (publicKey)")}
+          {field("wgPreSharedKey", "预共享密钥 (preSharedKey，可选)", {
+            placeholder: "没有就留空",
+          })}
+          <div className="grid grid-cols-2 gap-3">
+            {field("wgAddress", "客户端地址", {
+              placeholder: "10.66.66.2/32",
+            })}
+            {field("wgMtu", "MTU（可选）", {
+              type: "number",
+              placeholder: "1420",
+            })}
+            {field("wgReserved", "reserved（可选）", {
+              placeholder: "1,2,3",
+            })}
+            {field("wgKeepalive", "keepalive 秒（可选）", {
+              type: "number",
+              placeholder: "25",
+            })}
+          </div>
+          {field("wgDns", "DNS（可选）", { placeholder: "1.1.1.1" })}
+          {field("wgAllowedIps", "allowedIps（可选）", {
+            placeholder: "0.0.0.0/0, ::/0",
+          })}
+        </div>
+      )}
 
       {n.protocol === "hysteria2" && (
         <div className="grid grid-cols-2 gap-3">

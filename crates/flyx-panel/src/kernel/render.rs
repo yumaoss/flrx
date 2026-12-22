@@ -251,6 +251,513 @@ fn setting_string(settings: &Value, keys: &[&str]) -> Result<Option<String>, Str
     Ok(None)
 }
 
+/// Boolean settings field under any of its aliases. Two aliases
+/// carrying different values is an explicit error: picking one
+/// silently is how an imported `zero_rtt_handshake=true` plus a
+/// form-saved `zeroRtt=false` would flip behavior unnoticed.
+fn setting_bool_alias(
+    settings: &Value,
+    keys: &[&str],
+    label: &str,
+) -> Result<Option<bool>, String> {
+    let mut found: Option<bool> = None;
+    for key in keys {
+        if let Some(v) = setting_bool(settings, key)? {
+            match found {
+                None => found = Some(v),
+                Some(prev) if prev != v => {
+                    return Err(format!(
+                        "{label} 的别名字段取值冲突（{}），请只保留一处",
+                        keys.join("/")
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Duration settings field in whole seconds, stored as a number,
+/// a numeric string, or a sing-box-style duration string
+/// (`30s` / `1m` / `1h`). 0/absent/empty means unset; anything
+/// else outside `range` is an explicit error.
+fn setting_duration_secs(
+    settings: &Value,
+    keys: &[&str],
+    label: &str,
+    range: std::ops::RangeInclusive<i64>,
+) -> Result<Option<i64>, String> {
+    for key in keys {
+        let secs = match settings.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .ok_or_else(|| format!("{label} 必须是整数秒，当前为 {n}"))?,
+            Some(Value::String(t)) => {
+                let t = t.trim().to_ascii_lowercase();
+                if t.is_empty() {
+                    continue;
+                }
+                let (num, mult) = if let Some(m) = t.strip_suffix('h') {
+                    (m.trim(), 3600i64)
+                } else if let Some(m) = t.strip_suffix('m') {
+                    (m.trim(), 60i64)
+                } else if let Some(s) = t.strip_suffix('s') {
+                    (s.trim(), 1i64)
+                } else {
+                    (t.as_str(), 1i64)
+                };
+                num.parse::<i64>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(mult))
+                    .ok_or_else(|| {
+                        format!("{label} 必须是秒数或时长（如 30、30s、1m），当前为 {t}")
+                    })?
+            }
+            Some(other) => {
+                return Err(format!("{label} 必须是秒数，当前为 {other}"));
+            }
+        };
+        if secs == 0 {
+            return Ok(None);
+        }
+        if !range.contains(&secs) {
+            return Err(format!(
+                "{label} 应在 {}-{} 秒之间（0 表示不设置），当前为 {secs}",
+                range.start(),
+                range.end()
+            ));
+        }
+        return Ok(Some(secs));
+    }
+    Ok(None)
+}
+
+/// Validate an HTTP header map (WS `transport.headers`, Naive
+/// `settings.extraHeaders`): object of token names to strings,
+/// no CRLF, no case-insensitive duplicates. Empty means unset.
+fn validate_header_map(
+    value: Option<&Value>,
+    label: &str,
+) -> Result<Option<serde_json::Map<String, Value>>, String> {
+    let Some(value) = value else { return Ok(None) };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(map) = value.as_object() else {
+        return Err(format!(
+            "{label} 必须是对象（头名到字符串），当前为 {value}"
+        ));
+    };
+    if map.is_empty() {
+        return Ok(None);
+    }
+    if map.len() > 32 {
+        return Err(format!("{label} 条目过多（上限 32）"));
+    }
+    let mut out = serde_json::Map::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (k, v) in map {
+        let name = k.trim();
+        let token = !name.is_empty()
+            && name.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-'
+                            | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                    )
+            });
+        if !token {
+            return Err(format!("{label} 头名无效: {k}"));
+        }
+        let lower = name.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            return Err(format!("{label} 头名重复（大小写不敏感）: {k}"));
+        }
+        seen.push(lower);
+        let Some(val) = v.as_str() else {
+            return Err(format!("{label}.{k} 必须是字符串，当前为 {v}"));
+        };
+        if val.contains(['\r', '\n', '\0']) || val.len() > 4096 {
+            return Err(format!(
+                "{label}.{k} 值无效（不能含换行，上限 4096 字节）"
+            ));
+        }
+        out.insert(name.to_string(), json!(val));
+    }
+    Ok(Some(out))
+}
+
+/// P2 transport knobs shared by inbound + chain rendering:
+/// WS `headers`/`maxEarlyData`, gRPC `authority`/`multiMode`.
+/// Parsed (and type/range-checked) in one place so save-time
+/// validation and both kernel renderers agree.
+struct TransportFields {
+    headers: Option<serde_json::Map<String, Value>>,
+    max_early_data: Option<i64>,
+    authority: Option<String>,
+    multi_mode: Option<bool>,
+}
+
+fn transport_fields(transport: &Value) -> Result<TransportFields, String> {
+    // path/host/serviceName/mode are read as strings everywhere;
+    // a non-string stored value must error instead of silently
+    // rendering the default path/host.
+    for key in ["path", "host", "serviceName", "mode"] {
+        if let Some(v) = transport.get(key) {
+            if !v.is_null() && !v.is_string() {
+                return Err(format!("transport.{key} 必须是字符串，当前为 {v}"));
+            }
+        }
+    }
+    let headers = validate_header_map(transport.get("headers"), "transport.headers")?;
+    let max_early_data = {
+        let mut found: Option<i64> = None;
+        for key in ["maxEarlyData", "max_early_data", "max-early-data"] {
+            let v = match transport.get(key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::Number(n)) => n.as_i64().ok_or_else(|| {
+                    format!("transport.maxEarlyData 必须是整数，当前为 {n}")
+                })?,
+                Some(Value::String(t)) => {
+                    let t = t.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    t.parse::<i64>().map_err(|_| {
+                        format!("transport.maxEarlyData 必须是整数，当前为 {t}")
+                    })?
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "transport.maxEarlyData 必须是整数，当前为 {other}"
+                    ));
+                }
+            };
+            if !(0..=1_048_576).contains(&v) {
+                return Err(format!(
+                    "transport.maxEarlyData 应在 0-1048576 之间（0 表示不启用），当前为 {v}"
+                ));
+            }
+            match found {
+                None => found = Some(v),
+                Some(prev) if prev != v => {
+                    return Err(
+                        "transport.maxEarlyData 的别名字段取值冲突，请只保留一处".into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        found.filter(|v| *v > 0)
+    };
+    let authority = {
+        let mut found: Option<String> = None;
+        for key in ["authority", "grpcAuthority"] {
+            match transport.get(key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::String(t)) => {
+                    let t = t.trim().to_string();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    match &found {
+                        None => found = Some(t),
+                        Some(prev) if *prev != t => {
+                            return Err(
+                                "transport.authority 的别名字段取值冲突，请只保留一处"
+                                    .into(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "transport.authority 必须是字符串，当前为 {other}"
+                    ));
+                }
+            }
+        }
+        if let Some(a) = &found {
+            validate_authority(a)?;
+        }
+        found
+    };
+    let multi_mode = setting_bool_alias(
+        transport,
+        &["multiMode", "multi_mode", "multi-mode"],
+        "transport.multiMode",
+    )?;
+    Ok(TransportFields {
+        headers,
+        max_early_data,
+        authority,
+        multi_mode,
+    })
+}
+
+/// gRPC `:authority` value: hostname or IP, optional `:port`.
+/// Schemes, userinfo, paths and whitespace are rejected — the
+/// value lands verbatim in the HTTP/2 pseudo-header.
+fn validate_authority(raw: &str) -> Result<(), String> {
+    let bad = |why: &str| format!("transport.authority 无效: {raw}（{why}，应为主机名/IP，可带 :端口）");
+    if raw.is_empty()
+        || raw.contains(|c: char| {
+            c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | '_' | '\\')
+        })
+    {
+        return Err(bad("含非法字符"));
+    }
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        // [ipv6] or [ipv6]:port
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return Err(bad("IPv6 括号不完整"));
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(bad("不是合法 IPv6"));
+        }
+        if let Some(port) = tail.strip_prefix(':') {
+            if port.parse::<u16>().is_err() {
+                return Err(bad("端口不合法"));
+            }
+        } else if !tail.is_empty() {
+            return Err(bad("尾部不合法"));
+        }
+        return Ok(());
+    } else if let Some((host, port)) = raw.rsplit_once(':') {
+        if host.contains(':') {
+            // Bare IPv6 without brackets.
+            if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+                return Ok(());
+            }
+            return Err(bad("不是合法主机名/IP"));
+        }
+        if port.parse::<u16>().is_err() {
+            return Err(bad("端口不合法"));
+        }
+        host
+    } else {
+        raw
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Err(bad("不是合法主机名/IP"));
+    }
+    Ok(())
+}
+
+/// The `ed` early-data threshold already carried in a WS path
+/// query (`/ws?ed=2560`), if any.
+fn ws_path_early_data(path: &str) -> Result<Option<i64>, String> {
+    let Some((_, query)) = path.split_once('?') else {
+        return Ok(None);
+    };
+    for pair in query.split('&') {
+        if let Some(v) = pair.strip_prefix("ed=") {
+            let n = v
+                .parse::<i64>()
+                .map_err(|_| format!("transport.path 的 ed 参数必须是整数，当前为 {v}"))?;
+            if !(1..=1_048_576).contains(&n) {
+                return Err(format!(
+                    "transport.path 的 ed 参数应在 1-1048576 之间，当前为 {n}"
+                ));
+            }
+            return Ok(Some(n));
+        }
+    }
+    Ok(None)
+}
+
+/// Reject P2 transport knobs on transports/kernels that cannot
+/// express them, instead of storing and silently dropping them.
+/// Meaningful values only: empty headers, maxEarlyData=0,
+/// authority="" and multiMode=false are inert form defaults.
+fn validate_transport_fields(
+    kernel_type: &str,
+    net: &str,
+    transport: &Value,
+) -> Result<TransportFields, String> {
+    let fields = transport_fields(transport)?;
+    if net != "ws" {
+        if fields.headers.is_some() {
+            return Err(format!(
+                "transport.headers 仅适用于 WebSocket 传输，当前 transport={net}，请清空 headers"
+            ));
+        }
+        if fields.max_early_data.is_some() {
+            return Err(format!(
+                "transport.maxEarlyData 仅适用于 WebSocket 传输，当前 transport={net}，请清空 maxEarlyData"
+            ));
+        }
+    }
+    if net != "grpc" {
+        if fields.authority.is_some() {
+            return Err(format!(
+                "transport.authority 仅适用于 gRPC 传输，当前 transport={net}，请清空 authority"
+            ));
+        }
+        if fields.multi_mode == Some(true) {
+            return Err(format!(
+                "transport.multiMode 仅适用于 gRPC 传输，当前 transport={net}，请关闭 multiMode"
+            ));
+        }
+    }
+    if net == "ws" {
+        // Xray carries early data as the path `?ed=N` threshold
+        // (documented max 8192); sing-box takes max_early_data.
+        if kernel_type == "xray" {
+            if let Some(n) = fields.max_early_data {
+                if n > 8192 {
+                    return Err(format!(
+                        "transport.maxEarlyData={n} 超过 Xray 的 ed 上限 8192，请调小或改用 sing-box 内核"
+                    ));
+                }
+            }
+        }
+        let path = transport
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let (Some(ed), Some(n)) = (ws_path_early_data(path)?, fields.max_early_data) {
+            if ed != n {
+                return Err(format!(
+                    "transport.path 的 ed={ed} 与 maxEarlyData={n} 不一致，请只保留一处"
+                ));
+            }
+        }
+        // transport.host and a Host header are the same knob;
+        // conflicting values would render differently per kernel.
+        let host = transport
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if !host.is_empty() {
+            if let Some(headers) = &fields.headers {
+                for (k, v) in headers {
+                    if k.eq_ignore_ascii_case("host")
+                        && v.as_str().unwrap_or("") != host
+                    {
+                        return Err(format!(
+                            "transport.host（{host}）与 transport.headers.Host（{}）不一致，请只保留一处",
+                            v.as_str().unwrap_or("")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if net == "grpc" && kernel_type == "singbox" {
+        // sing-box gRPC transport has no authority/multi_mode
+        // field (service_name/idle_timeout/ping_timeout only).
+        if fields.authority.is_some() || fields.multi_mode == Some(true) {
+            return Err(
+                "sing-box gRPC 不支持 authority/multiMode（无对应字段），请清空 authority 并关闭 multiMode，或改用 Xray 内核"
+                    .into(),
+            );
+        }
+    }
+    Ok(fields)
+}
+
+/// VMess client protocol flags (`settings.globalPadding` /
+/// `settings.authenticatedLength`). sing-box outbound fields
+/// `global_padding` / `authenticated_length`; neither kernel's
+/// VMess inbound has a field (the server accepts per the option
+/// flags in each connection header), and Xray has no outbound
+/// field either (global padding is always on there). `false`
+/// is the form default and reads as unset everywhere.
+fn vmess_flags(settings: &Value) -> Result<(Option<bool>, Option<bool>), String> {
+    Ok((
+        setting_bool_alias(
+            settings,
+            &["globalPadding", "global_padding", "global-padding"],
+            "settings.globalPadding",
+        )?,
+        setting_bool_alias(
+            settings,
+            &[
+                "authenticatedLength",
+                "authenticated_length",
+                "authenticated-length",
+            ],
+            "settings.authenticatedLength",
+        )?,
+    ))
+}
+
+/// Hysteria2 BBR profile (`settings.bbrProfile`): sing-box
+/// inbound/outbound `bbr_profile` (1.14+), enum
+/// conservative/standard/aggressive.
+fn hy2_bbr_profile(settings: &Value) -> Result<Option<String>, String> {
+    let Some(raw) = setting_string(settings, &["bbrProfile", "bbr_profile"])? else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        v @ ("conservative" | "standard" | "aggressive") => Ok(Some(v.to_string())),
+        other => Err(format!(
+            "Hysteria2 bbrProfile 无效: {other}（支持 conservative/standard/aggressive，留空用默认 standard）"
+        )),
+    }
+}
+
+/// Hysteria2 port-hopping switch interval in seconds
+/// (`settings.hopInterval`, number or `30s`/`1m` string).
+/// sing-box has no inbound field; it renders on the chain /
+/// subscription outbound as `hop_interval`.
+fn hy2_hop_interval(settings: &Value) -> Result<Option<i64>, String> {
+    setting_duration_secs(
+        settings,
+        &["hopInterval", "hop_interval", "hop-interval"],
+        "Hysteria2 hopInterval",
+        1..=3600,
+    )
+}
+
+/// TUIC native knobs beyond congestion/relay-mode:
+/// (auth_timeout secs, heartbeat secs, zero_rtt, udp_over_stream).
+/// auth_timeout is inbound-only, udp_over_stream outbound-only;
+/// heartbeat/zero_rtt render on both sides.
+fn tuic_fields(
+    settings: &Value,
+) -> Result<(Option<i64>, Option<i64>, Option<bool>, Option<bool>), String> {
+    Ok((
+        setting_duration_secs(
+            settings,
+            &["authTimeout", "auth_timeout", "auth-timeout"],
+            "TUIC authTimeout",
+            1..=3600,
+        )?,
+        setting_duration_secs(settings, &["heartbeat"], "TUIC heartbeat", 1..=3600)?,
+        setting_bool_alias(
+            settings,
+            &[
+                "zeroRtt",
+                "zero_rtt",
+                "zeroRttHandshake",
+                "zero_rtt_handshake",
+                "reduceRtt",
+                "reduce-rtt",
+            ],
+            "TUIC zeroRtt",
+        )?,
+        setting_bool_alias(
+            settings,
+            &["udpOverStream", "udp_over_stream", "udp-over-stream"],
+            "TUIC udpOverStream",
+        )?,
+    ))
+}
+
 /// VMess alterId (`settings.alterId`, alias `aid`): 0 = AEAD,
 /// >0 = legacy header protocol. Range-checked; the TLS gate for
 /// legacy/plaintext combinations lives in validate_inbound_combo
@@ -295,6 +802,15 @@ fn validate_vmess_security_combo(
 ) -> Result<(i64, String), String> {
     let aid = vmess_alter_id(settings)?;
     let cipher = vmess_cipher(settings)?;
+    // globalPadding/authenticatedLength are AEAD option flags;
+    // the legacy header (alterId>0) has no place to carry them.
+    let (global_padding, authenticated_length) = vmess_flags(settings)?;
+    if aid > 0 && (global_padding == Some(true) || authenticated_length == Some(true)) {
+        return Err(
+            "VMess globalPadding/authenticatedLength 仅适用于 AEAD（alterId=0），legacy alterId>0 时请关闭这两个开关"
+                .into(),
+        );
+    }
     if security_type.trim().to_ascii_lowercase() != "tls"
         && (aid > 0 || matches!(cipher.as_str(), "none" | "zero"))
     {
@@ -449,39 +965,10 @@ fn congestion_control(settings: &Value, protocol: &str) -> Result<Option<String>
 /// consume them; the sing-box naive inbound itself only takes
 /// network + quic_congestion_control + users + tls).
 fn naive_extra_headers(settings: &Value) -> Result<Option<Value>, String> {
-    match settings.get("extraHeaders").or_else(|| settings.get("extra_headers")) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Object(map)) => {
-            if map.is_empty() {
-                return Ok(None);
-            }
-            if map.len() > 32 {
-                return Err("Naive extraHeaders 条目过多（上限 32）".into());
-            }
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                let name = k.trim();
-                if name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                {
-                    return Err(format!("Naive extraHeaders 头名无效: {k}"));
-                }
-                let Some(val) = v.as_str() else {
-                    return Err(format!("Naive extraHeaders.{k} 必须是字符串"));
-                };
-                if val.contains(['\r', '\n']) || val.len() > 4096 {
-                    return Err(format!("Naive extraHeaders.{k} 值无效（不能含换行，上限 4096 字节）"));
-                }
-                out.insert(name.to_string(), json!(val));
-            }
-            Ok(Some(Value::Object(out)))
-        }
-        Some(other) => Err(format!(
-            "settings.extraHeaders 必须是对象（头名到字符串），当前为 {other}"
-        )),
-    }
+    let value = settings
+        .get("extraHeaders")
+        .or_else(|| settings.get("extra_headers"));
+    Ok(validate_header_map(value, "Naive extraHeaders")?.map(Value::Object))
 }
 
 fn naive_insecure_concurrency(settings: &Value) -> Result<Option<i64>, String> {
@@ -502,12 +989,51 @@ fn naive_insecure_concurrency(settings: &Value) -> Result<Option<i64>, String> {
 /// Bandwidth hint (`settings.up`/`upMbps`/`up_mbps`, down alike)
 /// for Hysteria2; 0/absent means unset.
 fn bandwidth_mbps(settings: &Value, keys: &[&str], label: &str) -> Result<Option<i64>, String> {
-    let v = setting_i64(settings, keys)?;
-    match v {
-        None | Some(0) => Ok(None),
-        Some(n) if (1..=1_000_000).contains(&n) => Ok(Some(n)),
-        Some(n) => Err(format!("{label} 应在 1-1000000 Mbps 之间（0 表示不限制），当前为 {n}")),
+    // Stored as a number (Mbps) or a string with an optional unit
+    // (`100`, `100 Mbps`, `1 Gbps`, `512 Kbps` — the form accepts
+    // all of these); sing-box renders whole Mbps.
+    for key in keys {
+        let mbps = match settings.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Number(n)) => n.as_f64().ok_or_else(|| {
+                format!("{label} 必须是数字（Mbps），当前为 {n}")
+            })?,
+            Some(Value::String(t)) => {
+                let t = t.trim().to_ascii_lowercase();
+                if t.is_empty() {
+                    continue;
+                }
+                let (num, mult) = if let Some(m) = t.strip_suffix("gbps") {
+                    (m.trim(), 1000.0)
+                } else if let Some(m) = t.strip_suffix("mbps") {
+                    (m.trim(), 1.0)
+                } else if let Some(m) = t.strip_suffix("kbps") {
+                    (m.trim(), 0.001)
+                } else {
+                    (t.as_str(), 1.0)
+                };
+                num.parse::<f64>()
+                    .map(|n| n * mult)
+                    .map_err(|_| {
+                        format!("{label} 必须是数字（Mbps，可带 Mbps/Gbps/Kbps 单位），当前为 {t}")
+                    })?
+            }
+            Some(other) => {
+                return Err(format!("{label} 必须是数字（Mbps），当前为 {other}"));
+            }
+        };
+        if mbps == 0.0 {
+            return Ok(None);
+        }
+        let rounded = mbps.round();
+        if !(1.0..=1_000_000.0).contains(&rounded) || (mbps - rounded).abs() > 0.001 {
+            return Err(format!(
+                "{label} 应在 1-1000000 Mbps 之间（0 表示不限制，整数 Mbps），当前为 {mbps}"
+            ));
+        }
+        return Ok(Some(rounded as i64));
     }
+    Ok(None)
 }
 
 /// Validate a native Hysteria2 `ports`/`mport` hopping value:
@@ -621,6 +1147,816 @@ fn singbox_version_at_least(version: &str, major: u64, minor: u64) -> bool {
     (maj, min) >= (major, minor)
 }
 
+
+/// Mieru `settings.portRange` (`9998-9999`): mita listens on the
+/// whole range (`portBindings[].portRange`). Single range, span
+/// capped like the agent hop range so one inbound cannot claim
+/// the node's whole port space.
+fn mieru_port_range(settings: &Value) -> Result<Option<(u16, u16)>, String> {
+    let Some(raw) = setting_string(settings, &["portRange", "port-range"])? else {
+        return Ok(None);
+    };
+    let mut parts = raw.split(['-', ':']);
+    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!(
+            "Mieru portRange 格式应为 起始-结束（例如 9998-9999），当前为 {raw}"
+        ));
+    };
+    let parse = |v: &str| -> Result<u32, String> {
+        v.trim().parse::<u32>().map_err(|_| {
+            format!("Mieru portRange 格式应为 起始-结束（例如 9998-9999），当前为 {raw}")
+        })
+    };
+    let (from, to) = (parse(a)?, parse(b)?);
+    if from < 1 || to > 65535 || from >= to {
+        return Err(format!(
+            "Mieru portRange 范围非法: {raw}（需 1 <= 起始 < 结束 <= 65535）"
+        ));
+    }
+    if to - from > 16_384 {
+        return Err(format!(
+            "Mieru portRange {raw} 过宽（上限 16384 个端口）"
+        ));
+    }
+    Ok(Some((from as u16, to as u16)))
+}
+
+/// Mieru `settings.dnsStrategy` mapped to mita `dns.dualStack`.
+/// Accepts the official enum names plus hyphenated spellings.
+fn mieru_dns_strategy(settings: &Value) -> Result<Option<&'static str>, String> {
+    let Some(raw) = setting_string(
+        settings,
+        &["dnsStrategy", "dns_strategy", "dns-strategy", "dualStack"],
+    )?
+    else {
+        return Ok(None);
+    };
+    let norm = raw
+        .trim()
+        .to_ascii_uppercase()
+        .replace('-', "_")
+        .replace(' ', "_");
+    match norm.as_str() {
+        "USE_FIRST_IP" | "FIRST" => Ok(Some("USE_FIRST_IP")),
+        "PREFER_IPV4" | "PREFER_IP_V4" => Ok(Some("PREFER_IPv4")),
+        "PREFER_IPV6" | "PREFER_IP_V6" => Ok(Some("PREFER_IPv6")),
+        "ONLY_IPV4" | "ONLY_IP_V4" | "IPV4_ONLY" => Ok(Some("ONLY_IPv4")),
+        "ONLY_IPV6" | "ONLY_IP_V6" | "IPV6_ONLY" => Ok(Some("ONLY_IPv6")),
+        _ => Err(format!(
+            "Mieru dnsStrategy 无效: {raw}（支持 USE_FIRST_IP/PREFER_IPv4/PREFER_IPv6/ONLY_IPv4/ONLY_IPv6，留空用默认）"
+        )),
+    }
+}
+
+/// Mieru listen override (`settings.listen`): a literal IP the
+/// mita process binds (`listenIPAddress`). Unspecified addresses
+/// mean all interfaces and render as absent.
+fn mieru_listen_ip(settings: &Value) -> Result<Option<String>, String> {
+    let Some(raw) = setting_string(settings, &["listen", "listenIPAddress"])? else {
+        return Ok(None);
+    };
+    parse_listen_ip(&raw).map_err(|e| format!("Mieru listen {e}"))
+}
+
+/// Parse a stored listen value as a literal IP. Empty and the
+/// unspecified addresses (`::` / `0.0.0.0`) mean all interfaces
+/// (`Ok(None)`); hostnames and host:port forms are explicit
+/// errors, never passed into a generated server config.
+fn parse_listen_ip(raw: &str) -> Result<Option<String>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let bare = t
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(t);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_unspecified() => Ok(None),
+        Ok(ip) => Ok(Some(ip.to_string())),
+        Err(_) => Err(format!(
+            "不是合法 IP: {raw}（应为监听 IP，如 0.0.0.0、:: 或具体地址，不要带端口）"
+        )),
+    }
+}
+
+/// Validate a Mieru traffic-pattern object (the mita
+/// `trafficPattern` JSON form) field by field against the
+/// official schema; unknown keys are errors so a typo cannot
+/// ride along silently. Returns the canonical object to render.
+fn validate_traffic_pattern_object(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    fn int_field(
+        obj: &serde_json::Map<String, Value>,
+        key: &str,
+        range: std::ops::RangeInclusive<i64>,
+        label: &str,
+    ) -> Result<Option<i64>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .ok_or_else(|| format!("{label}.{key} 必须是整数，当前为 {v}"))?;
+                if !range.contains(&n) {
+                    return Err(format!(
+                        "{label}.{key} 应在 {}-{} 之间，当前为 {n}",
+                        range.start(),
+                        range.end()
+                    ));
+                }
+                Ok(Some(n))
+            }
+        }
+    }
+    fn bool_field(
+        obj: &serde_json::Map<String, Value>,
+        key: &str,
+        label: &str,
+    ) -> Result<Option<bool>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(other) => Err(format!("{label}.{key} 必须是布尔值，当前为 {other}")),
+        }
+    }
+    fn enum_field(
+        obj: &serde_json::Map<String, Value>,
+        key: &str,
+        allowed: &[&str],
+        label: &str,
+    ) -> Result<Option<String>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(t)) => {
+                let t = t.trim().to_string();
+                if allowed.contains(&t.as_str()) {
+                    Ok(Some(t))
+                } else {
+                    Err(format!(
+                        "{label}.{key} 无效: {t}（支持 {}）",
+                        allowed.join("/")
+                    ))
+                }
+            }
+            Some(other) => Err(format!("{label}.{key} 必须是字符串，当前为 {other}")),
+        }
+    }
+    fn sub_object<'a>(
+        obj: &'a serde_json::Map<String, Value>,
+        key: &str,
+        allowed: &[&str],
+    ) -> Result<Option<&'a serde_json::Map<String, Value>>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Object(sub)) => {
+                for k in sub.keys() {
+                    if !allowed.contains(&k.as_str()) {
+                        return Err(format!(
+                            "trafficPattern.{key} 含未知字段 {k}（支持 {}）",
+                            allowed.join("/")
+                        ));
+                    }
+                }
+                Ok(Some(sub))
+            }
+            Some(other) => Err(format!(
+                "trafficPattern.{key} 必须是对象，当前为 {other}"
+            )),
+        }
+    }
+
+    for k in obj.keys() {
+        if !matches!(
+            k.as_str(),
+            "seed" | "unlockAll" | "tcpFragment" | "nonce" | "padding" | "lowEntropy"
+        ) {
+            return Err(format!(
+                "trafficPattern 含未知字段 {k}（支持 seed/unlockAll/tcpFragment/nonce/padding/lowEntropy）"
+            ));
+        }
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(seed) = int_field(obj, "seed", -2_147_483_648..=2_147_483_647, "trafficPattern")? {
+        out.insert("seed".into(), json!(seed));
+    }
+    if let Some(v) = bool_field(obj, "unlockAll", "trafficPattern")? {
+        out.insert("unlockAll".into(), json!(v));
+    }
+    if let Some(sub) = sub_object(
+        obj,
+        "tcpFragment",
+        &["enable", "maxSleepMs", "target", "minLen", "maxLen", "maxFragments"],
+    )? {
+        let label = "trafficPattern.tcpFragment";
+        let mut m = serde_json::Map::new();
+        if let Some(v) = bool_field(sub, "enable", label)? {
+            m.insert("enable".into(), json!(v));
+        }
+        if let Some(v) = int_field(sub, "maxSleepMs", 0..=100, label)? {
+            m.insert("maxSleepMs".into(), json!(v));
+        }
+        if let Some(v) = enum_field(
+            sub,
+            "target",
+            &[
+                "TCP_FRAGMENT_TARGET_SESSION",
+                "TCP_FRAGMENT_TARGET_FIRST_WRITE",
+            ],
+            label,
+        )? {
+            m.insert("target".into(), json!(v));
+        }
+        let min_len = int_field(sub, "minLen", 0..=1024, label)?;
+        let max_len = int_field(sub, "maxLen", 0..=1024, label)?;
+        if let (Some(a), Some(b)) = (min_len, max_len) {
+            if a > 0 && b > 0 && a > b {
+                return Err(format!(
+                    "{label}.minLen({a}) 不能大于 maxLen({b})"
+                ));
+            }
+        }
+        if let Some(v) = min_len {
+            m.insert("minLen".into(), json!(v));
+        }
+        if let Some(v) = max_len {
+            m.insert("maxLen".into(), json!(v));
+        }
+        if let Some(v) = int_field(sub, "maxFragments", 0..=16, label)? {
+            if v == 1 {
+                return Err(format!(
+                    "{label}.maxFragments 应为 0（默认）或 2-16，当前为 1"
+                ));
+            }
+            m.insert("maxFragments".into(), json!(v));
+        }
+        out.insert("tcpFragment".into(), Value::Object(m));
+    }
+    if let Some(sub) = sub_object(
+        obj,
+        "nonce",
+        &["type", "applyToAllUDPPacket", "minLen", "maxLen", "customHexStrings"],
+    )? {
+        let label = "trafficPattern.nonce";
+        let mut m = serde_json::Map::new();
+        if let Some(v) = enum_field(
+            sub,
+            "type",
+            &[
+                "NONCE_TYPE_RANDOM",
+                "NONCE_TYPE_PRINTABLE",
+                "NONCE_TYPE_PRINTABLE_SUBSET",
+                "NONCE_TYPE_FIXED",
+            ],
+            label,
+        )? {
+            m.insert("type".into(), json!(v));
+        }
+        if let Some(v) = bool_field(sub, "applyToAllUDPPacket", label)? {
+            m.insert("applyToAllUDPPacket".into(), json!(v));
+        }
+        let min_len = int_field(sub, "minLen", 0..=12, label)?;
+        let max_len = int_field(sub, "maxLen", 0..=12, label)?;
+        if let (Some(a), Some(b)) = (min_len, max_len) {
+            if a > b {
+                return Err(format!("{label}.minLen({a}) 不能大于 maxLen({b})"));
+            }
+        }
+        if let Some(v) = min_len {
+            m.insert("minLen".into(), json!(v));
+        }
+        if let Some(v) = max_len {
+            m.insert("maxLen".into(), json!(v));
+        }
+        match sub.get("customHexStrings") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                if items.len() > 32 {
+                    return Err(format!("{label}.customHexStrings 条目过多（上限 32）"));
+                }
+                let mut list = Vec::new();
+                for item in items {
+                    let Some(t) = item.as_str() else {
+                        return Err(format!(
+                            "{label}.customHexStrings 必须是字符串数组，当前含 {item}"
+                        ));
+                    };
+                    let t = t.trim();
+                    if t.is_empty()
+                        || t.len() % 2 != 0
+                        || t.len() > 24
+                        || !t.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return Err(format!(
+                            "{label}.customHexStrings 条目无效: {t}（须为至多 12 字节的偶数长度十六进制）"
+                        ));
+                    }
+                    list.push(json!(t));
+                }
+                m.insert("customHexStrings".into(), json!(list));
+            }
+            Some(other) => {
+                return Err(format!(
+                    "{label}.customHexStrings 必须是字符串数组，当前为 {other}"
+                ));
+            }
+        }
+        out.insert("nonce".into(), Value::Object(m));
+    }
+    if let Some(sub) = sub_object(
+        obj,
+        "padding",
+        &["maxMiddlePaddingLen", "maxEndPaddingLen"],
+    )? {
+        let label = "trafficPattern.padding";
+        let mut m = serde_json::Map::new();
+        for key in ["maxMiddlePaddingLen", "maxEndPaddingLen"] {
+            if let Some(v) = int_field(sub, key, 0..=255, label)? {
+                m.insert(key.into(), json!(v));
+            }
+        }
+        out.insert("padding".into(), Value::Object(m));
+    }
+    if let Some(sub) = sub_object(obj, "lowEntropy", &["mode", "maskRotation"])? {
+        let label = "trafficPattern.lowEntropy";
+        let mut m = serde_json::Map::new();
+        if let Some(v) = enum_field(
+            sub,
+            "mode",
+            &[
+                "LOW_ENTROPY_MODE_OFF",
+                "LOW_ENTROPY_MODE_32",
+                "LOW_ENTROPY_MODE_40",
+                "LOW_ENTROPY_MODE_48",
+                "LOW_ENTROPY_MODE_56",
+            ],
+            label,
+        )? {
+            m.insert("mode".into(), json!(v));
+        }
+        let mut rotations: Vec<String> = vec!["LOW_ENTROPY_MASK_NO_ROTATION".to_string()];
+        for n in 1..=15 {
+            rotations.push(format!("LOW_ENTROPY_MASK_ROTATE_RIGHT_{n}"));
+            rotations.push(format!("LOW_ENTROPY_MASK_ROTATE_LEFT_{n}"));
+        }
+        let allowed: Vec<&str> = rotations.iter().map(String::as_str).collect();
+        if let Some(v) = enum_field(sub, "maskRotation", &allowed, label)? {
+            m.insert("maskRotation".into(), json!(v));
+        }
+        out.insert("lowEntropy".into(), Value::Object(m));
+    }
+    Ok(Value::Object(out))
+}
+
+/// Decode the base64 protobuf form of a Mieru traffic pattern
+/// (what `mieru export traffic-pattern`, share links and mihomo
+/// carry) into the mita JSON object form. Field numbers follow
+/// the official appctl TrafficPattern message; unknown fields or
+/// enum values are explicit errors, never silently dropped.
+fn decode_traffic_pattern_base64(raw: &str) -> Result<Value, String> {
+    let bytes = B64_STANDARD
+        .decode(raw)
+        .or_else(|_| B64_URL_SAFE.decode(raw))
+        .or_else(|_| B64_STANDARD_NO_PAD.decode(raw))
+        .or_else(|_| B64_URL_SAFE_NO_PAD.decode(raw))
+        .map_err(|_| {
+            "Mieru trafficPattern 不是合法的 base64 流量模式串（应为 mieru export traffic-pattern 的输出，或 trafficPattern 对象）"
+                .to_string()
+        })?;
+    if bytes.len() > 8192 {
+        return Err("Mieru trafficPattern 过长（上限 8192 字节）".into());
+    }
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
+        let mut value: u64 = 0;
+        for i in 0..10 {
+            let Some(&b) = buf.get(*pos) else {
+                return Err("Mieru trafficPattern protobuf 不完整".into());
+            };
+            *pos += 1;
+            value |= u64::from(b & 0x7f) << (i * 7);
+            if b & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err("Mieru trafficPattern protobuf varint 过长".into())
+    }
+    fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
+        let len = read_varint(buf, pos)? as usize;
+        let end = pos
+            .checked_add(len)
+            .filter(|e| *e <= buf.len())
+            .ok_or_else(|| "Mieru trafficPattern protobuf 不完整".to_string())?;
+        let out = &buf[*pos..end];
+        *pos = end;
+        Ok(out)
+    }
+    // One message level as (field, wire_type, varint|bytes).
+    fn fields(buf: &[u8]) -> Result<Vec<(u64, u64, u64, Vec<u8>)>, String> {
+        let mut pos = 0usize;
+        let mut out = Vec::new();
+        while pos < buf.len() {
+            let tag = read_varint(buf, &mut pos)?;
+            let (field, wire) = (tag >> 3, tag & 7);
+            if field == 0 {
+                return Err("Mieru trafficPattern protobuf 字段号为 0".into());
+            }
+            match wire {
+                0 => out.push((field, wire, read_varint(buf, &mut pos)?, Vec::new())),
+                2 => out.push((field, wire, 0, read_bytes(buf, &mut pos)?.to_vec())),
+                _ => {
+                    return Err(format!(
+                        "Mieru trafficPattern protobuf 含不支持的 wire type {wire}"
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn as_i32(v: u64) -> i64 {
+        i64::from(v as u32 as i32)
+    }
+    fn enum_name<'a>(
+        v: u64,
+        table: &[(u64, &'a str)],
+        what: &str,
+    ) -> Result<&'a str, String> {
+        table
+            .iter()
+            .find(|(n, _)| *n == v)
+            .map(|(_, name)| *name)
+            .ok_or_else(|| format!("Mieru trafficPattern {what} 枚举值未知: {v}"))
+    }
+
+    let mut obj = serde_json::Map::new();
+    for (field, wire, varint, bytes) in fields(&bytes)? {
+        match (field, wire) {
+            (1, 0) => {
+                obj.insert("seed".into(), json!(as_i32(varint)));
+            }
+            (2, 0) => {
+                obj.insert("unlockAll".into(), json!(varint != 0));
+            }
+            (3, 2) => {
+                let mut m = serde_json::Map::new();
+                for (f, w, v, _) in fields(&bytes)? {
+                    match (f, w) {
+                        (1, 0) => {
+                            m.insert("enable".into(), json!(v != 0));
+                        }
+                        (2, 0) => {
+                            m.insert("maxSleepMs".into(), json!(as_i32(v)));
+                        }
+                        (3, 0) => {
+                            m.insert(
+                                "target".into(),
+                                json!(enum_name(
+                                    v,
+                                    &[
+                                        (0, "TCP_FRAGMENT_TARGET_SESSION"),
+                                        (1, "TCP_FRAGMENT_TARGET_FIRST_WRITE"),
+                                    ],
+                                    "tcpFragment.target",
+                                )?),
+                            );
+                        }
+                        (4, 0) => {
+                            m.insert("minLen".into(), json!(as_i32(v)));
+                        }
+                        (5, 0) => {
+                            m.insert("maxLen".into(), json!(as_i32(v)));
+                        }
+                        (6, 0) => {
+                            m.insert("maxFragments".into(), json!(as_i32(v)));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Mieru trafficPattern tcpFragment 含未知字段 {f}"
+                            ));
+                        }
+                    }
+                }
+                obj.insert("tcpFragment".into(), Value::Object(m));
+            }
+            (4, 2) => {
+                let mut m = serde_json::Map::new();
+                let mut custom: Vec<Value> = Vec::new();
+                for (f, w, v, b) in fields(&bytes)? {
+                    match (f, w) {
+                        (1, 0) => {
+                            m.insert(
+                                "type".into(),
+                                json!(enum_name(
+                                    v,
+                                    &[
+                                        (0, "NONCE_TYPE_RANDOM"),
+                                        (1, "NONCE_TYPE_PRINTABLE"),
+                                        (2, "NONCE_TYPE_PRINTABLE_SUBSET"),
+                                        (3, "NONCE_TYPE_FIXED"),
+                                    ],
+                                    "nonce.type",
+                                )?),
+                            );
+                        }
+                        (2, 0) => {
+                            m.insert("applyToAllUDPPacket".into(), json!(v != 0));
+                        }
+                        (3, 0) => {
+                            m.insert("minLen".into(), json!(as_i32(v)));
+                        }
+                        (4, 0) => {
+                            m.insert("maxLen".into(), json!(as_i32(v)));
+                        }
+                        (5, 2) => {
+                            let t = String::from_utf8(b).map_err(|_| {
+                                "Mieru trafficPattern nonce.customHexStrings 不是 UTF-8"
+                                    .to_string()
+                            })?;
+                            custom.push(json!(t));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Mieru trafficPattern nonce 含未知字段 {f}"
+                            ));
+                        }
+                    }
+                }
+                if !custom.is_empty() {
+                    m.insert("customHexStrings".into(), json!(custom));
+                }
+                obj.insert("nonce".into(), Value::Object(m));
+            }
+            (5, 2) => {
+                let mut m = serde_json::Map::new();
+                for (f, w, v, _) in fields(&bytes)? {
+                    match (f, w) {
+                        (1, 0) => {
+                            m.insert("maxMiddlePaddingLen".into(), json!(as_i32(v)));
+                        }
+                        (2, 0) => {
+                            m.insert("maxEndPaddingLen".into(), json!(as_i32(v)));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Mieru trafficPattern padding 含未知字段 {f}"
+                            ));
+                        }
+                    }
+                }
+                obj.insert("padding".into(), Value::Object(m));
+            }
+            (6, 2) => {
+                let mut m = serde_json::Map::new();
+                for (f, w, v, _) in fields(&bytes)? {
+                    match (f, w) {
+                        (1, 0) => {
+                            m.insert(
+                                "mode".into(),
+                                json!(enum_name(
+                                    v,
+                                    &[
+                                        (0, "LOW_ENTROPY_MODE_OFF"),
+                                        (1, "LOW_ENTROPY_MODE_32"),
+                                        (2, "LOW_ENTROPY_MODE_40"),
+                                        (3, "LOW_ENTROPY_MODE_48"),
+                                        (4, "LOW_ENTROPY_MODE_56"),
+                                    ],
+                                    "lowEntropy.mode",
+                                )?),
+                            );
+                        }
+                        (2, 0) => {
+                            let name = match v {
+                                0 => "LOW_ENTROPY_MASK_NO_ROTATION".to_string(),
+                                1..=15 => format!("LOW_ENTROPY_MASK_ROTATE_RIGHT_{v}"),
+                                16 | 32 | 48 | 64 | 80 | 96 | 112 | 128 | 144 | 160
+                                | 176 | 192 | 208 | 224 | 240 => {
+                                    format!(
+                                        "LOW_ENTROPY_MASK_ROTATE_LEFT_{}",
+                                        v / 16
+                                    )
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "Mieru trafficPattern lowEntropy.maskRotation 枚举值未知: {other}"
+                                    ));
+                                }
+                            };
+                            m.insert("maskRotation".into(), json!(name));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Mieru trafficPattern lowEntropy 含未知字段 {f}"
+                            ));
+                        }
+                    }
+                }
+                obj.insert("lowEntropy".into(), Value::Object(m));
+            }
+            _ => {
+                return Err(format!(
+                    "Mieru trafficPattern 含未知字段 {field}（面板版本可能不支持该模式串）"
+                ));
+            }
+        }
+    }
+    // Range/enum validation shared with the object form.
+    validate_traffic_pattern_object(&obj)
+}
+
+/// Mieru `settings.trafficPattern` as the mita object to render:
+/// the stored form is the base64 pattern string (share/subscription
+/// form) or, from API/import, the official object form.
+fn mieru_traffic_pattern(settings: &Value) -> Result<Option<Value>, String> {
+    for key in ["trafficPattern", "traffic-pattern"] {
+        match settings.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(t)) => {
+                let t = t.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                return decode_traffic_pattern_base64(t).map(Some);
+            }
+            Some(Value::Object(obj)) => {
+                if obj.is_empty() {
+                    continue;
+                }
+                return validate_traffic_pattern_object(obj).map(Some);
+            }
+            Some(other) => {
+                return Err(format!(
+                    "settings.trafficPattern 必须是 base64 模式串或对象，当前为 {other}"
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Snell v6 `dns-ip-preference` from `settings.dnsIpPreference`
+/// (aliases dns-ip-preference/dns_ip_preference); unset renders
+/// the historical `default`.
+fn snell_dns_ip_preference(settings: &Value) -> Result<Option<&'static str>, String> {
+    let Some(raw) = setting_string(
+        settings,
+        &["dnsIpPreference", "dns-ip-preference", "dns_ip_preference"],
+    )?
+    else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "default" => Ok(Some("default")),
+        "prefer-ipv4" => Ok(Some("prefer-ipv4")),
+        "prefer-ipv6" => Ok(Some("prefer-ipv6")),
+        "ipv4-only" => Ok(Some("ipv4-only")),
+        "ipv6-only" => Ok(Some("ipv6-only")),
+        other => Err(format!(
+            "Snell dnsIpPreference 无效: {other}（支持 default/prefer-ipv4/prefer-ipv6/ipv4-only/ipv6-only，v6 专用）"
+        )),
+    }
+}
+
+/// One inbound's port occupancy for the save-time overlap check:
+/// (from, to, tcp, udp, label). The main port, the Hysteria2
+/// hopping range (UDP redirect) and the Mieru portRange (mita
+/// listens on the whole range) all claim node ports.
+pub(crate) struct PortOccupancy {
+    pub from: u16,
+    pub to: u16,
+    pub tcp: bool,
+    pub udp: bool,
+    pub label: String,
+}
+
+pub(crate) fn inbound_port_occupancy(
+    protocol: &str,
+    port: i64,
+    mux_port: i64,
+    transport: &Value,
+    settings: &Value,
+) -> Result<Vec<PortOccupancy>, String> {
+    let proto = protocol.trim().to_ascii_lowercase();
+    let udp_on = setting_bool_or(settings, "udp", true);
+    let (tcp, udp) = match proto.as_str() {
+        "hysteria2" | "tuic" | "wireguard" => (false, true),
+        "naive" => (true, setting_bool_or(settings, "quic", false)),
+        "mieru" => {
+            let net = transport
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp")
+                .trim()
+                .to_ascii_lowercase();
+            if net == "udp" {
+                (false, true)
+            } else {
+                (true, false)
+            }
+        }
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "snell" => {
+            (true, udp_on)
+        }
+        _ => (true, false),
+    };
+    let mut out = Vec::new();
+    if (1..=65535).contains(&port) {
+        out.push(PortOccupancy {
+            from: port as u16,
+            to: port as u16,
+            tcp,
+            udp,
+            label: format!("端口 {port}"),
+        });
+    }
+    // Behind the SNI mux the inbound itself listens on the
+    // loopback mux target port; that port is claimed too.
+    if (1..=65535).contains(&mux_port) && mux_port != port {
+        out.push(PortOccupancy {
+            from: mux_port as u16,
+            to: mux_port as u16,
+            tcp: true,
+            udp: false,
+            label: format!("mux 后端端口 {mux_port}"),
+        });
+    }
+    if proto == "hysteria2" {
+        let range = match settings_port_hopping(settings)? {
+            Some(r) => Some(r),
+            None => hy2_ports_range(settings)?,
+        };
+        if let Some((from, to)) = range {
+            out.push(PortOccupancy {
+                from,
+                to,
+                tcp: false,
+                udp: true,
+                label: format!("端口跳跃范围 {from}-{to}"),
+            });
+        }
+    }
+    if proto == "mieru" {
+        if let Some((from, to)) = mieru_port_range(settings)? {
+            out.push(PortOccupancy {
+                from,
+                to,
+                tcp,
+                udp,
+                label: format!("Mieru 端口范围 {from}-{to}"),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Save-time same-node port overlap check. `candidate` and each
+/// entry of `others` are (id, name, enabled, mux_port, occupancy);
+/// only enabled-vs-enabled pairs can collide at runtime, and two
+/// mux-backed inbounds legitimately share the public mux port.
+/// TCP and UDP claims on the same number do not collide.
+#[allow(clippy::type_complexity)]
+pub(crate) fn check_port_overlap(
+    candidate: (i64, &str, bool, i64, &[PortOccupancy]),
+    others: &[(i64, String, bool, i64, Vec<PortOccupancy>)],
+) -> Result<(), String> {
+    let (cand_id, _cand_name, cand_enabled, cand_mux, cand_occ) = candidate;
+    if !cand_enabled {
+        return Ok(());
+    }
+    for (id, name, enabled, mux_port, occ) in others {
+        if !enabled || *id == cand_id {
+            continue;
+        }
+        for a in cand_occ {
+            for b in occ {
+                let networks_collide = (a.tcp && b.tcp) || (a.udp && b.udp);
+                if !networks_collide || a.from > b.to || b.from > a.to {
+                    continue;
+                }
+                // Both behind the SNI mux: the shared public port
+                // is the mux listener, not a collision. Their
+                // loopback backend ports still check above/below
+                // as separate occupancy entries.
+                let shared_mux_port = cand_mux > 0
+                    && *mux_port > 0
+                    && a.from == a.to
+                    && b.from == b.to
+                    && a.from == b.from
+                    && a.label.starts_with("端口 ")
+                    && b.label.starts_with("端口 ");
+                if shared_mux_port {
+                    continue;
+                }
+                return Err(format!(
+                    "端口冲突：本入站{}与同节点入站 {id}（{name}）的{}重叠，请调整端口或端口范围",
+                    a.label, b.label
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// WireGuard stored fields beyond the key pair (frontend
 /// camelCase): `address`/`localAddress` (CIDR string, comma list,
@@ -763,6 +2099,22 @@ fn validate_wireguard_settings(settings: &Value) -> Result<(), String> {
             ));
         }
     }
+    // Client DNS servers (`settings.dns`, comma list or array of
+    // IPs): neither the Xray WireGuard inbound nor the sing-box
+    // endpoint has a DNS field, so this is validated and stored
+    // for subscription/client rendering, never written inbound.
+    if let Some(dns) = wg_string_list(settings, &["dns", "dnsServers"])? {
+        if dns.len() > 8 {
+            return Err("WireGuard dns 条目过多（上限 8）".into());
+        }
+        for server in &dns {
+            if server.parse::<std::net::IpAddr>().is_err() {
+                return Err(format!(
+                    "WireGuard dns 无效: {server}（应为 DNS 服务器 IP，如 1.1.1.1）"
+                ));
+            }
+        }
+    }
     if let Some(port) = setting_i64(settings, &["peerPort"])? {
         if port != 0 && !(1..=65535).contains(&port) {
             return Err(format!("WireGuard peerPort 无效: {port}"));
@@ -788,15 +2140,27 @@ struct WgFields {
     reserved: Option<Vec<i64>>,
     keepalive: Option<i64>,
     allowed_ips: Vec<String>,
+    #[allow(dead_code)]
+    dns: Vec<String>,
     peer_address: Option<String>,
     peer_port: Option<i64>,
 }
 
 fn wg_fields(settings: &Value) -> Result<WgFields, String> {
     validate_wireguard_settings(settings)?;
+    // Normalize to CIDR form (`10.0.0.1` -> `10.0.0.1/32`) so
+    // both kernels see the same prefix semantics.
+    let normalize_list = |items: Vec<String>| -> Vec<String> {
+        items
+            .iter()
+            .map(|a| normalize_cidr(a).unwrap_or_else(|| a.clone()))
+            .collect()
+    };
     Ok(WgFields {
-        address: wg_string_list(settings, &["address", "localAddress", "addresses"])?
-            .unwrap_or_else(|| vec!["10.0.0.1/32".into(), "fd00::1/128".into()]),
+        address: normalize_list(
+            wg_string_list(settings, &["address", "localAddress", "addresses"])?
+                .unwrap_or_else(|| vec!["10.0.0.1/32".into(), "fd00::1/128".into()]),
+        ),
         mtu: setting_i64(settings, &["mtu"])?.filter(|v| *v > 0),
         pre_shared_key: setting_string(
             settings,
@@ -808,8 +2172,11 @@ fn wg_fields(settings: &Value) -> Result<WgFields, String> {
             &["persistentKeepalive", "persistentKeepaliveInterval", "keepalive"],
         )?
         .filter(|v| *v > 0),
-        allowed_ips: wg_string_list(settings, &["allowedIps", "allowedIPs", "allowed_ips"])?
-            .unwrap_or_else(|| vec!["0.0.0.0/0".into(), "::/0".into()]),
+        allowed_ips: normalize_list(
+            wg_string_list(settings, &["allowedIps", "allowedIPs", "allowed_ips"])?
+                .unwrap_or_else(|| vec!["0.0.0.0/0".into(), "::/0".into()]),
+        ),
+        dns: wg_string_list(settings, &["dns", "dnsServers"])?.unwrap_or_default(),
         peer_address: setting_string(settings, &["peerAddress"])?,
         peer_port: setting_i64(settings, &["peerPort"])?.filter(|v| *v > 0),
     })
@@ -895,9 +2262,15 @@ pub(crate) fn ensure_inbound_credentials(
             changed = true;
         }
     }
+    // Naive/Mieru included: the rendered users are always the
+    // subscription/admin credentials (clients_for), never
+    // settings.username/password — those stored fields are dead
+    // for native inbounds and are neither required nor read.
+    // A settings.password is still ensured so every password
+    // protocol has one stored credential shape.
     if matches!(
         proto.as_str(),
-        "tuic" | "trojan" | "hysteria2" | "anytls" | "snell" | "mieru"
+        "tuic" | "trojan" | "hysteria2" | "anytls" | "snell" | "mieru" | "naive"
     ) {
         let missing = settings
             .get("password")
@@ -2507,11 +3880,43 @@ fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value>
         .filter(|s| !s.is_empty())
         .unwrap_or("/");
     let thost = t.transport.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    // P2 transport knobs, validated the same way as native
+    // saves so an imported target cannot smuggle a shape the
+    // source kernel would reject or silently drop.
+    let tfields = validate_transport_fields("xray", &normalize_net(&net), &t.transport)
+        .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?;
     match net.as_str() {
         "ws" => {
-            let mut ws = json!({ "path": path });
+            // Xray early data rides the path `?ed=N` threshold
+            // plus the Sec-WebSocket-Protocol header the client
+            // sends its first packet in.
+            let mut ws_path = path.to_string();
+            if let Some(n) = tfields.max_early_data {
+                if ws_path_early_data(&ws_path)
+                    .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+                    .is_none()
+                {
+                    ws_path = if ws_path.contains('?') {
+                        format!("{ws_path}&ed={n}")
+                    } else {
+                        format!("{ws_path}?ed={n}")
+                    };
+                }
+            }
+            let mut ws = json!({ "path": ws_path });
             if !thost.is_empty() {
                 ws["host"] = json!(thost);
+            }
+            if let Some(headers) = &tfields.headers {
+                // transport.host already validated against a
+                // conflicting Host header; drop the duplicate.
+                let mut headers = headers.clone();
+                if !thost.is_empty() {
+                    headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
+                }
+                if !headers.is_empty() {
+                    ws["headers"] = Value::Object(headers);
+                }
             }
             stream["wsSettings"] = ws;
         }
@@ -2521,7 +3926,14 @@ fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value>
                 .get("serviceName")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            stream["grpcSettings"] = json!({ "serviceName": sn });
+            let mut grpc = json!({ "serviceName": sn });
+            if let Some(authority) = &tfields.authority {
+                grpc["authority"] = json!(authority);
+            }
+            if tfields.multi_mode == Some(true) {
+                grpc["multiMode"] = json!(true);
+            }
+            stream["grpcSettings"] = grpc;
         }
         "xhttp" => {
             let mode = t
@@ -2641,6 +4053,10 @@ fn xray_chain_outbound(
                 validate_vmess_security_combo(&t.settings, sec).map_err(|e| {
                     anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id)
                 })?;
+            // Xray has no globalPadding/authenticatedLength
+            // outbound field (global padding is always on);
+            // the flags are validated above and otherwise ride
+            // the protocol option flags.
             json!({
                 "address": host, "port": port, "id": cred.uuid,
                 "alterId": alter_id,
@@ -2770,7 +4186,7 @@ fn singbox_client_tls(src_id: i64, t: &ChainTarget, host: &str) -> Result<Option
     }
 }
 
-fn singbox_client_transport(t: &ChainTarget) -> Option<Value> {
+fn singbox_client_transport(src_id: i64, t: &ChainTarget) -> Result<Option<Value>> {
     let net = t
         .transport
         .get("type")
@@ -2778,6 +4194,7 @@ fn singbox_client_transport(t: &ChainTarget) -> Option<Value> {
         .unwrap_or("tcp")
         .trim()
         .to_ascii_lowercase();
+    let net = if net.is_empty() { "tcp".to_string() } else { net };
     let path = t
         .transport
         .get("path")
@@ -2785,11 +4202,27 @@ fn singbox_client_transport(t: &ChainTarget) -> Option<Value> {
         .filter(|s| !s.is_empty())
         .unwrap_or("/");
     let thost = t.transport.get("host").and_then(|v| v.as_str()).unwrap_or("");
-    match net.as_str() {
+    // Same gating as native saves: sing-box gRPC has no
+    // authority/multi_mode field, so a stored value errors here
+    // instead of being silently dropped on the hop.
+    let tfields = validate_transport_fields("singbox", &normalize_net(&net), &t.transport)
+        .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?;
+    let out = match net.as_str() {
         "ws" => {
             let mut tr = json!({ "type": "ws", "path": path });
+            let mut headers = tfields.headers.clone().unwrap_or_default();
             if !thost.is_empty() {
-                tr["headers"] = json!({ "Host": thost });
+                headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
+                headers.insert("Host".into(), json!(thost));
+            }
+            if !headers.is_empty() {
+                tr["headers"] = Value::Object(headers);
+            }
+            if let Some(n) = tfields.max_early_data {
+                tr["max_early_data"] = json!(n);
+                // Match the Xray/mihomo early-data form so the
+                // same inbound accepts both client families.
+                tr["early_data_header_name"] = json!("Sec-WebSocket-Protocol");
             }
             Some(tr)
         }
@@ -2816,7 +4249,8 @@ fn singbox_client_transport(t: &ChainTarget) -> Option<Value> {
             Some(tr)
         }
         _ => None,
-    }
+    };
+    Ok(out)
 }
 
 fn singbox_chain_outbounds(
@@ -2883,6 +4317,14 @@ fn singbox_chain_outbounds(
             obj.insert("uuid".into(), json!(cred.uuid));
             obj.insert("security".into(), json!(cipher));
             obj.insert("alter_id".into(), json!(alter_id));
+            let (global_padding, authenticated_length) = vmess_flags(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?;
+            if global_padding == Some(true) {
+                obj.insert("global_padding".into(), json!(true));
+            }
+            if authenticated_length == Some(true) {
+                obj.insert("authenticated_length".into(), json!(true));
+            }
             let packet_encoding = vless_packet_encoding(&t.settings)
                 .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?;
             if packet_encoding != "none" {
@@ -2925,6 +4367,42 @@ fn singbox_chain_outbounds(
             {
                 obj.insert("down_mbps".into(), json!(down));
             }
+            if let Some(profile) = hy2_bbr_profile(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+            {
+                obj.insert("bbr_profile".into(), json!(profile));
+            }
+            // Port hopping on the hop: a same-node target is
+            // dialed on its loopback main port directly; a
+            // cross-node/imported target gets server_ports +
+            // hop_interval so the client actually hops.
+            let hop_range = match settings_port_hopping(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+            {
+                Some(r) => Some(r),
+                None => hy2_ports_range(&t.settings)
+                    .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?,
+            };
+            let hop_interval = hy2_hop_interval(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?;
+            if hop_interval.is_some() && hop_range.is_none() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {} Hysteria2 hopInterval 需要先设置端口跳跃范围（portHopping/ports）",
+                    t.id
+                ));
+            }
+            let same_node = t.is_local() && t.node_id == src_node_id;
+            if !same_node {
+                if let Some((from, to)) = hop_range {
+                    obj.insert(
+                        "server_ports".into(),
+                        json!([format!("{from}:{to}")]),
+                    );
+                    if let Some(secs) = hop_interval {
+                        obj.insert("hop_interval".into(), json!(format!("{secs}s")));
+                    }
+                }
+            }
             if !setting_bool_or(&t.settings, "udp", true) {
                 obj.insert("network".into(), json!("tcp"));
             }
@@ -2965,10 +4443,26 @@ fn singbox_chain_outbounds(
                     }
                 }
             }
-            if setting_bool_or(&t.settings, "zeroRttHandshake", false)
-                || setting_bool_or(&t.settings, "zero_rtt_handshake", false)
+            let (_, heartbeat, zero_rtt, udp_over_stream) = tuic_fields(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?;
+            if udp_over_stream == Some(true)
+                && setting_string(&t.settings, &["udpRelayMode", "udp_relay_mode"])
+                    .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+                    .is_some()
             {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {} TUIC udpOverStream 与 udpRelayMode 不能同时设置（sing-box 两者互斥）",
+                    t.id
+                ));
+            }
+            if zero_rtt == Some(true) {
                 obj.insert("zero_rtt_handshake".into(), json!(true));
+            }
+            if let Some(secs) = heartbeat {
+                obj.insert("heartbeat".into(), json!(format!("{secs}s")));
+            }
+            if udp_over_stream == Some(true) && setting_bool_or(&t.settings, "udp", true) {
+                obj.insert("udp_over_stream".into(), json!(true));
             }
         }
         "naive" => {
@@ -3074,7 +4568,7 @@ fn singbox_chain_outbounds(
         proto.as_str(),
         "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http"
     ) {
-        if let Some(tr) = singbox_client_transport(t) {
+        if let Some(tr) = singbox_client_transport(src_id, t)? {
             obj.insert("transport".into(), tr);
         }
     }
@@ -3981,6 +5475,16 @@ fn default_transport(protocol: &str) -> &'static str {
     }
 }
 
+/// Canonical transport name: stored Xray aliases raw/websocket
+/// mean tcp/ws everywhere (validation, rendering, occupancy).
+fn normalize_net(net: &str) -> String {
+    match net.trim().to_ascii_lowercase().as_str() {
+        "raw" => "tcp".to_string(),
+        "websocket" => "ws".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Extract a normalized `type` field from a transport/security
 /// object. Missing/null/empty falls back to `default`; a non-string
 /// value is an explicit error instead of a silent default.
@@ -4058,12 +5562,36 @@ pub fn validate_inbound_settings(
         hy2_obfs(settings)?;
         bandwidth_mbps(settings, &["up", "upMbps", "up_mbps"], "Hysteria2 up")?;
         bandwidth_mbps(settings, &["down", "downMbps", "down_mbps"], "Hysteria2 down")?;
-        setting_bool(settings, "ignoreClientBandwidth")?;
-        setting_bool(settings, "ignore_client_bandwidth")?;
+        setting_bool_alias(
+            settings,
+            &["ignoreClientBandwidth", "ignore_client_bandwidth"],
+            "settings.ignoreClientBandwidth",
+        )?;
+        hy2_bbr_profile(settings)?;
+        if hy2_hop_interval(settings)?.is_some()
+            && hopping.is_none()
+            && ports_range.is_none()
+        {
+            return Err(
+                "Hysteria2 hopInterval 需要先设置端口跳跃范围（portHopping/ports），否则切换间隔无处生效"
+                    .into(),
+            );
+        }
     } else if setting_string(settings, &["obfsType", "obfs_type"])?.is_some()
         || setting_i64(settings, &["obfsMinPacketSize", "obfsMaxPacketSize"])?.is_some()
     {
         return Err("obfsType/obfs 包大小仅适用于 Hysteria2 入站".into());
+    } else if hy2_bbr_profile(settings)?.is_some()
+        || hy2_hop_interval(settings)?.is_some()
+        || setting_bool_alias(
+            settings,
+            &["ignoreClientBandwidth", "ignore_client_bandwidth"],
+            "settings.ignoreClientBandwidth",
+        )? == Some(true)
+    {
+        return Err(
+            "bbrProfile/hopInterval/ignoreClientBandwidth 仅适用于 Hysteria2 入站".into(),
+        );
     }
 
     // Hysteria2 masquerade: sing-box inbound field (URL string form).
@@ -4143,6 +5671,22 @@ pub fn validate_inbound_settings(
                 return Err(format!("Snell obfsHost 不是合法主机名: {host}"));
             }
         }
+        // v6 dns-ip-preference replaces the v4/v5 ipv6 toggle.
+        if let Some(pref) = snell_dns_ip_preference(settings)? {
+            if version != 6 && pref != "default" {
+                return Err(
+                    "Snell dnsIpPreference 仅 v6 支持，请先把 Snell 版本改为 v6 或清空该字段"
+                        .into(),
+                );
+            }
+        }
+        if setting_bool_alias(settings, &["ipv6"], "settings.ipv6")?.is_some()
+            && version == 6
+        {
+            return Err(
+                "Snell v6 已用 dnsIpPreference 取代 ipv6 开关，请清空 ipv6 字段".into(),
+            );
+        }
         if version == 6 {
             if let Some(psk) = setting_string(settings, &["password", "psk"])? {
                 if !(12..=255).contains(&psk.len()) {
@@ -4167,15 +5711,26 @@ pub fn validate_inbound_settings(
         if !hs.is_empty() && mieru_handshake_mode(settings).is_none() {
             return Err(format!("Mieru 握手模式无效: {hs}"));
         }
-        if let Some(mtu) = settings.get("mtu").and_then(|v| v.as_i64()) {
+        if let Some(mtu) = setting_i64(settings, &["mtu"])? {
             if mtu != 0 && !(1280..=1500).contains(&mtu) {
                 return Err("Mieru MTU 应在 1280-1500 之间".into());
             }
         }
+        mieru_port_range(settings)?;
+        mieru_dns_strategy(settings)?;
+        mieru_listen_ip(settings)?;
+        mieru_traffic_pattern(settings)?;
     } else if !get_str("mieruMultiplexing").is_empty()
         || !get_str("mieruHandshakeMode").is_empty()
     {
         return Err("Mieru 多路复用/握手模式仅适用于 Mieru 入站".into());
+    } else if mieru_port_range(settings)?.is_some()
+        || mieru_dns_strategy(settings)?.is_some()
+        || mieru_traffic_pattern(settings)?.is_some()
+    {
+        return Err(
+            "portRange/trafficPattern/dnsStrategy 仅适用于 Mieru 入站".into(),
+        );
     }
 
     // Shadowsocks per-subscription users.
@@ -4251,8 +5806,16 @@ pub fn validate_inbound_settings(
     if proto == "vmess" {
         vmess_alter_id(settings)?;
         vmess_cipher(settings)?;
+        vmess_flags(settings)?;
     } else if vmess_alter_id(settings)? > 0 {
         return Err("alterId 仅适用于 VMess 入站".into());
+    } else {
+        let (global_padding, authenticated_length) = vmess_flags(settings)?;
+        if global_padding == Some(true) || authenticated_length == Some(true) {
+            return Err(
+                "globalPadding/authenticatedLength 仅适用于 VMess 入站".into(),
+            );
+        }
     }
     for key in ["supportX25519Mlkem768", "udp", "udpOverTcp", "multiplex", "tcpFastOpen", "quic"] {
         let flag = setting_bool(settings, key)?;
@@ -4288,8 +5851,15 @@ pub fn validate_inbound_settings(
                 ));
             }
         }
-        setting_bool(settings, "zeroRttHandshake")?;
-        setting_bool(settings, "zero_rtt_handshake")?;
+        let (_, _, _, udp_over_stream) = tuic_fields(settings)?;
+        if udp_over_stream == Some(true)
+            && setting_string(settings, &["udpRelayMode", "udp_relay_mode"])?.is_some()
+        {
+            return Err(
+                "TUIC udpOverStream 与 udpRelayMode 不能同时设置（sing-box 两者互斥），请只保留一处"
+                    .into(),
+            );
+        }
         match settings.get("uuid") {
             None | Some(Value::Null) => {}
             Some(Value::String(u)) => {
@@ -4303,6 +5873,19 @@ pub fn validate_inbound_settings(
         }
     } else if setting_string(settings, &["udpRelayMode", "udp_relay_mode"])?.is_some() {
         return Err("udpRelayMode 仅适用于 TUIC 入站".into());
+    } else {
+        let (auth_timeout, heartbeat, zero_rtt, udp_over_stream) =
+            tuic_fields(settings)?;
+        if auth_timeout.is_some()
+            || heartbeat.is_some()
+            || zero_rtt == Some(true)
+            || udp_over_stream == Some(true)
+        {
+            return Err(
+                "authTimeout/heartbeat/zeroRtt/udpOverStream 仅适用于 TUIC 入站"
+                    .into(),
+            );
+        }
     }
     if proto == "naive" {
         if kernel_type != "singbox" {
@@ -4537,11 +6120,7 @@ fn validate_inbound_combo_parts(
         .map_err(|e| format!("{ctx}{e}"))?;
     // Panel/catalog spelling is tcp/ws; stored rows may carry the
     // Xray-core aliases raw/websocket for the same transports.
-    let net = match net.as_str() {
-        "raw" => "tcp".to_string(),
-        "websocket" => "ws".to_string(),
-        _ => net,
-    };
+    let net = normalize_net(&net);
     let sec = type_field(security, "none", "security").map_err(|e| format!("{ctx}{e}"))?;
 
     // catalog() whitelist: kernel -> protocol -> transport -> security.
@@ -4582,6 +6161,11 @@ fn validate_inbound_combo_parts(
     }
 
     validate_inbound_settings(&kernel_type, &proto, settings, extra)
+        .map_err(|e| format!("{ctx}{e}"))?;
+    // WS headers/maxEarlyData + gRPC authority/multiMode: type,
+    // range, transport and kernel gating (sing-box gRPC has no
+    // authority/multi_mode field).
+    validate_transport_fields(&kernel_type, &net, transport)
         .map_err(|e| format!("{ctx}{e}"))?;
     if proto == "hysteria2" && mux_port > 0 {
         return Err(format!(
@@ -4662,6 +6246,115 @@ fn validate_inbound_combo_parts(
         return Err(format!(
             "{ctx}Naive 不支持自签名证书（certMode=self），请改用 file/acme 可信证书"
         ));
+    }
+    // Certificate/key pairing + SNI presence for TLS-class
+    // protocols. certMode=file must carry both paths; a lone
+    // cert or key (any mode) and cert material on a non-TLS
+    // security are explicit errors instead of rendering an
+    // empty key_path / silently dropping the pair. TLS/Reality
+    // without SNI cannot be verified by clients (and Reality
+    // serverNames would fall back to a placeholder domain).
+    {
+        let cert_path = |keys: &[&str]| -> Result<String, String> {
+            for key in keys {
+                match security.get(*key) {
+                    None | Some(Value::Null) => continue,
+                    Some(Value::String(t)) => {
+                        let t = t.trim().to_string();
+                        if !t.is_empty() {
+                            return Ok(t);
+                        }
+                    }
+                    Some(other) => {
+                        return Err(format!(
+                            "{ctx}security.{key} 必须是字符串，当前为 {other}"
+                        ));
+                    }
+                }
+            }
+            Ok(String::new())
+        };
+        let cert_file = cert_path(&["certFile", "certPath"])?;
+        let key_file = cert_path(&["keyFile", "keyPath"])?;
+        if sec != "tls" {
+            if cert_mode == "file" || cert_mode == "acme" {
+                return Err(format!(
+                    "{ctx}certMode={cert_mode} 仅适用于 security=tls，当前 security={sec}，请清空 certMode"
+                ));
+            }
+            if !cert_file.is_empty() || !key_file.is_empty() {
+                return Err(format!(
+                    "{ctx}certFile/keyFile 仅适用于 security=tls，当前 security={sec}，请清空证书路径"
+                ));
+            }
+        } else if cert_mode == "file" {
+            if cert_file.is_empty() || key_file.is_empty() {
+                return Err(format!(
+                    "{ctx}certMode=file 需要同时填写 certFile 与 keyFile（证书与私钥必须成对）"
+                ));
+            }
+        } else if cert_mode == "self" || cert_mode == "acme" {
+            if !cert_file.is_empty() || !key_file.is_empty() {
+                return Err(format!(
+                    "{ctx}certMode={cert_mode} 不使用 certFile/keyFile，请清空证书路径或改 certMode=file"
+                ));
+            }
+        } else if cert_file.is_empty() != key_file.is_empty() {
+            return Err(format!(
+                "{ctx}certFile 与 keyFile 必须成对填写（当前只填了{}）",
+                if cert_file.is_empty() { "keyFile" } else { "certFile" }
+            ));
+        }
+        for key in ["sni", "serverName"] {
+            if let Some(v) = security.get(key) {
+                if !v.is_null() && !v.is_string() {
+                    return Err(format!(
+                        "{ctx}security.{key} 必须是字符串，当前为 {v}"
+                    ));
+                }
+            }
+        }
+        if let Some(v) = security.get("serverNames") {
+            if !v.is_null() {
+                let Some(items) = v.as_array() else {
+                    return Err(format!(
+                        "{ctx}security.serverNames 必须是字符串数组，当前为 {v}"
+                    ));
+                };
+                if items.iter().any(|i| !i.is_string()) {
+                    return Err(format!(
+                        "{ctx}security.serverNames 必须是字符串数组，当前为 {v}"
+                    ));
+                }
+            }
+        }
+        if matches!(
+            proto.as_str(),
+            "naive" | "hysteria2" | "tuic" | "anytls" | "trojan" | "vless" | "vmess"
+        ) && matches!(sec.as_str(), "tls" | "reality")
+            && resolve_sni(security).trim().is_empty()
+        {
+            return Err(format!(
+                "{ctx}协议 {proto} + security={sec} 需要填写 SNI（证书域名/Reality 伪装域名），不能为空"
+            ));
+        }
+        // QUIC protocols have no uTLS layer: a stored fingerprint
+        // is rejected at save (the form already strips it) rather
+        // than silently carried. `none` stays legal as an
+        // explicit off. Chain rendering likewise never emits
+        // utls for these protocols.
+        if matches!(proto.as_str(), "hysteria2" | "tuic" | "naive") {
+            for key in ["fingerprint", "shadowTlsFingerprint"] {
+                if let Some(raw) = security.get(key).and_then(|v| v.as_str()) {
+                    let raw = raw.trim();
+                    if !raw.is_empty() && !raw.eq_ignore_ascii_case("none") {
+                        return Err(format!(
+                            "{ctx}协议 {proto} 为 QUIC/Naive，无 uTLS fingerprint，请清空 security.{key}（当前为 {raw}）"
+                        ));
+                    }
+                }
+            }
+        }
     }
     // ALPN shape + QUIC narrowing: Hysteria2/TUIC negotiate h3
     // only; a stored h2/http1.1 residual (from a TCP protocol
@@ -5072,6 +6765,17 @@ pub fn build_kernel_apply_request(
                 ));
             }
             if ib.protocol == "hysteria2"
+                && hy2_bbr_profile(&ib.settings)
+                    .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                    .is_some()
+                && !singbox_version_at_least(&version, 1, 14)
+            {
+                return Err(anyhow!(
+                    "入站 {} Hysteria2 bbrProfile 需要 sing-box >= 1.14，节点内核版本为 {}，请升级内核或清空 bbrProfile",
+                    ib.id, version
+                ));
+            }
+            if ib.protocol == "hysteria2"
                 && hy2_obfs(&ib.settings)
                     .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
                     .is_some_and(|o| o["type"] == "gecko")
@@ -5315,14 +7019,18 @@ fn sec_str<'a>(sec: &'a Value, keys: &[&str]) -> &'a str {
 }
 
 fn resolve_sni(sec: &Value) -> &str {
-    let direct = sec_str(sec, &["sni", "serverName"]);
+    let direct = sec_str(sec, &["sni", "serverName"]).trim();
     if !direct.is_empty() {
         return direct;
     }
     sec.get("serverNames")
         .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_str())
+        .and_then(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .find(|t| !t.is_empty())
+        })
         .unwrap_or("")
 }
 
@@ -5469,17 +7177,39 @@ fn render_xray(
 
             let path = ib.transport.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("/");
             let host = ib.transport.get("host").and_then(|v| v.as_str()).unwrap_or("");
-            match net_type {
+            let net_norm = normalize_net(net_type);
+            let tfields = validate_transport_fields("xray", &net_norm, &ib.transport)
+                .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+            match net_norm.as_str() {
                 "ws" => {
+                    // Inbound early data needs no field: the
+                    // client threshold rides its path `?ed=N`
+                    // (validated consistent with maxEarlyData).
                     let mut ws = json!({ "path": path });
                     if !host.is_empty() {
                         ws["host"] = json!(host);
+                    }
+                    if let Some(headers) = &tfields.headers {
+                        let mut headers = headers.clone();
+                        if !host.is_empty() {
+                            headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
+                        }
+                        if !headers.is_empty() {
+                            ws["headers"] = Value::Object(headers);
+                        }
                     }
                     stream["wsSettings"] = ws;
                 }
                 "grpc" => {
                     let sn = ib.transport.get("serviceName").and_then(|v| v.as_str()).unwrap_or("");
-                    stream["grpcSettings"] = json!({ "serviceName": sn });
+                    let mut grpc = json!({ "serviceName": sn });
+                    if let Some(authority) = &tfields.authority {
+                        grpc["authority"] = json!(authority);
+                    }
+                    if tfields.multi_mode == Some(true) {
+                        grpc["multiMode"] = json!(true);
+                    }
+                    stream["grpcSettings"] = grpc;
                 }
                 "xhttp" => {
                     let mode = ib.transport.get("mode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("auto");
@@ -5502,19 +7232,19 @@ fn render_xray(
             let sni = resolve_sni(&ib.security);
             if sec_type == "reality" {
                 let dest = sec_str(&ib.security, &["realityDest", "dest"]);
+                if sni.is_empty() {
+                    return Err(anyhow!(
+                        "入站 {} Reality 需要填写 SNI（伪装域名），不能为空",
+                        ib.id
+                    ));
+                }
                 let dest_val = if !dest.is_empty() {
                     dest.to_string()
-                } else if !sni.is_empty() {
+                } else {
                     format!("{sni}:443")
-                } else {
-                    "www.microsoft.com:443".to_string()
                 };
-                let server_names = if !sni.is_empty() {
-                    vec![sni.to_string()]
-                } else {
-                    sec_str_array(&ib.security, &["serverNames"])
-                        .unwrap_or_else(|| vec!["www.microsoft.com".to_string()])
-                };
+                let server_names = sec_str_array(&ib.security, &["serverNames"])
+                    .unwrap_or_else(|| vec![sni.to_string()]);
                 let private_key = sec_str(&ib.security, &["realityPrivateKey", "privateKey"]);
                 let short_ids = sec_str_array(&ib.security, &["realityShortIds", "shortIds"])
                     .unwrap_or_else(|| vec![String::new()]);
@@ -5559,8 +7289,25 @@ fn render_xray(
                 if let Some(alpn) = sec_str_array(&ib.security, &["alpn"]) {
                     tls_obj["alpn"] = json!(alpn);
                 }
-                let cert_file = sec_str(&ib.security, &["certFile", "certPath"]);
-                let key_file = sec_str(&ib.security, &["keyFile", "keyPath"]);
+                if matches!(
+                    ib.protocol.as_str(),
+                    "naive" | "hysteria2" | "tuic" | "anytls" | "trojan" | "vless"
+                        | "vmess"
+                ) && sni.trim().is_empty()
+                {
+                    return Err(anyhow!(
+                        "入站 {} 协议 {} + security=tls 需要填写 SNI（证书域名），不能为空",
+                        ib.id, ib.protocol
+                    ));
+                }
+                let cert_file = sec_str(&ib.security, &["certFile", "certPath"]).trim();
+                let key_file = sec_str(&ib.security, &["keyFile", "keyPath"]).trim();
+                if cert_file.is_empty() != key_file.is_empty() {
+                    return Err(anyhow!(
+                        "入站 {} certFile 与 keyFile 必须成对填写（证书与私钥缺一不可）",
+                        ib.id
+                    ));
+                }
                 if !cert_file.is_empty() && !key_file.is_empty() {
                     tls_obj["certificates"] = json!([{
                         "certificateFile": cert_file,
@@ -6038,11 +7785,24 @@ fn render_singbox(
                     {
                         obj.insert("down_mbps".into(), json!(down));
                     }
-                    if setting_bool_or(&ib.settings, "ignoreClientBandwidth", false)
-                        || setting_bool_or(&ib.settings, "ignore_client_bandwidth", false)
+                    if setting_bool_alias(
+                        &ib.settings,
+                        &["ignoreClientBandwidth", "ignore_client_bandwidth"],
+                        "settings.ignoreClientBandwidth",
+                    )
+                    .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                        == Some(true)
                     {
                         obj.insert("ignore_client_bandwidth".into(), json!(true));
                     }
+                    if let Some(profile) = hy2_bbr_profile(&ib.settings)
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                    {
+                        obj.insert("bbr_profile".into(), json!(profile));
+                    }
+                    // hop_interval has no sing-box inbound field;
+                    // it is validated at save and rendered on
+                    // chain/subscription outbounds.
                     // Masquerade: unauthenticated HTTP/3 visitors get
                     // the configured site reverse-proxied by sing-box.
                     if let Some(masq) = ib.settings.get("masquerade").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
@@ -6062,11 +7822,21 @@ fn render_singbox(
                         .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
                         .unwrap_or_else(|| "bbr".to_string());
                     obj.insert("congestion_control".into(), json!(congestion));
-                    if setting_bool_or(&ib.settings, "zeroRttHandshake", false)
-                        || setting_bool_or(&ib.settings, "zero_rtt_handshake", false)
-                    {
+                    let (auth_timeout, heartbeat, zero_rtt, _) =
+                        tuic_fields(&ib.settings)
+                            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                    if let Some(secs) = auth_timeout {
+                        obj.insert("auth_timeout".into(), json!(format!("{secs}s")));
+                    }
+                    if zero_rtt == Some(true) {
                         obj.insert("zero_rtt_handshake".into(), json!(true));
                     }
+                    if let Some(secs) = heartbeat {
+                        obj.insert("heartbeat".into(), json!(format!("{secs}s")));
+                    }
+                    // udp_over_stream is outbound-only in
+                    // sing-box; validated at save, rendered on
+                    // chain/subscription outbounds.
                 }
                 "trojan" => {
                     obj.insert(
@@ -6255,13 +8025,26 @@ fn render_singbox(
             }
 
             let net_type = ib.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
+            let net_norm = normalize_net(net_type);
             let path = ib.transport.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("/");
             let host = ib.transport.get("host").and_then(|v| v.as_str()).unwrap_or("");
-            match net_type {
+            let tfields = validate_transport_fields("singbox", &net_norm, &ib.transport)
+                .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+            match net_norm.as_str() {
                 "ws" => {
                     let mut tr = json!({ "type": "ws", "path": path });
+                    let mut headers = tfields.headers.clone().unwrap_or_default();
                     if !host.is_empty() {
-                        tr["headers"] = json!({ "Host": host });
+                        headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
+                        headers.insert("Host".into(), json!(host));
+                    }
+                    if !headers.is_empty() {
+                        tr["headers"] = Value::Object(headers);
+                    }
+                    if let Some(n) = tfields.max_early_data {
+                        tr["max_early_data"] = json!(n);
+                        tr["early_data_header_name"] =
+                            json!("Sec-WebSocket-Protocol");
                     }
                     obj.insert("transport".into(), tr);
                 }
@@ -6289,13 +8072,24 @@ fn render_singbox(
             let sec_type = ib.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
             if sec_type == "tls" || sec_type == "reality" {
                 let sni = resolve_sni(&ib.security);
+                if matches!(
+                    ib.protocol.as_str(),
+                    "naive" | "hysteria2" | "tuic" | "anytls" | "trojan" | "vless"
+                        | "vmess"
+                ) && sni.trim().is_empty()
+                {
+                    return Err(anyhow!(
+                        "入站 {} 协议 {} + security={} 需要填写 SNI（证书域名/Reality 伪装域名），不能为空",
+                        ib.id, ib.protocol, sec_type
+                    ));
+                }
                 let mut tls = json!({
                     "enabled": true,
                     "server_name": sni,
                 });
                 if sec_type == "reality" {
                     let raw_dest = sec_str(&ib.security, &["realityDest", "dest"]);
-                    let fallback_dest = if !raw_dest.is_empty() { raw_dest } else if !sni.is_empty() { sni } else { "www.microsoft.com" };
+                    let fallback_dest = if !raw_dest.is_empty() { raw_dest } else { sni };
                     let (server, server_port) = split_host_port(fallback_dest, 443);
                     let private_key = sec_str(&ib.security, &["realityPrivateKey", "privateKey"]);
                     let short_id = sec_str_array(&ib.security, &["realityShortIds", "shortIds"])
@@ -6344,8 +8138,17 @@ fn render_singbox(
                     }
                     tls["acme"] = acme;
                 } else {
-                    let cert = sec_str(&ib.security, &["certFile", "certPath"]);
-                    let key = sec_str(&ib.security, &["keyFile", "keyPath"]);
+                    let cert = sec_str(&ib.security, &["certFile", "certPath"]).trim();
+                    let key = sec_str(&ib.security, &["keyFile", "keyPath"]).trim();
+                    // Cert/key render as a pair or not at all:
+                    // an empty key_path crashes sing-box, and a
+                    // lone key is a save-time error upstream.
+                    if cert.is_empty() != key.is_empty() {
+                        return Err(anyhow!(
+                            "入站 {} certFile 与 keyFile 必须成对填写（证书与私钥缺一不可）",
+                            ib.id
+                        ));
+                    }
                     if !cert.is_empty() {
                         tls["certificate_path"] = json!(cert);
                         tls["key_path"] = json!(key);
@@ -6686,21 +8489,28 @@ fn render_snell(
             .chars()
             .filter(|&c| c != '\r' && c != '\n' && c != '\0')
             .collect();
-        let raw_listen: String = if ib.mux_port > 0 {
+        if psk.trim().is_empty() {
+            return Err(anyhow!(
+                "入站 {} Snell 缺少 PSK（settings.password），拒绝下发空 PSK 配置",
+                ib.id
+            ));
+        }
+        // Listen must be a literal IP: a hostname or smuggled
+        // config line here would land verbatim in snell-server.conf.
+        // obfsHost is client-side only (the obfs handshake Host);
+        // snell-server has no such directive, so it is validated
+        // at save and never rendered here.
+        let listen_ip = if ib.mux_port > 0 {
             // Behind the SNI mux: only loopback, on the mux target port.
-            "127.0.0.1".to_string()
+            Some("127.0.0.1".to_string())
         } else {
-            ib.listen
-                .chars()
-                .filter(|&c| !c.is_whitespace() && c != '\0')
-                .collect()
+            parse_listen_ip(&ib.listen)
+                .map_err(|e| anyhow!("入站 {} Snell listen {e}", ib.id))?
         };
-        let listen = if raw_listen.is_empty() {
-            "0.0.0.0".to_string()
-        } else if raw_listen.contains(':') && !raw_listen.starts_with('[') {
-            format!("[{raw_listen}]")
-        } else {
-            raw_listen
+        let listen = match listen_ip {
+            None => "0.0.0.0".to_string(),
+            Some(ip) if ip.contains(':') => format!("[{ip}]"),
+            Some(ip) => ip,
         };
         let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
         let version = snell_version_of(&ib.settings)
@@ -6728,12 +8538,18 @@ fn render_snell(
         if version == 6 {
             // v6 config dialect: dns-ip-preference replaces ipv6, and
             // the shaping mode must match the client exactly.
-            content.push_str("dns-ip-preference = default\n");
+            let pref = snell_dns_ip_preference(&ib.settings)
+                .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                .unwrap_or("default");
+            content.push_str(&format!("dns-ip-preference = {pref}\n"));
             if let Some(mode) = snell_mode(&ib.settings) {
                 content.push_str(&format!("mode = {mode}\n"));
             }
         } else {
-            content.push_str("ipv6 = true\n");
+            let ipv6 = setting_bool_alias(&ib.settings, &["ipv6"], "settings.ipv6")
+                .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                .unwrap_or(true);
+            content.push_str(&format!("ipv6 = {ipv6}\n"));
         }
         files.push(KernelFile {
             name: fname.clone(),
@@ -6770,22 +8586,78 @@ fn render_mieru(
             .get("type")
             .and_then(|v| v.as_str())
             .unwrap_or("tcp")
+            .trim()
             .to_ascii_uppercase();
+        if !matches!(proto.as_str(), "TCP" | "UDP") {
+            return Err(anyhow!(
+                "入站 {} Mieru transport 必须是 tcp/udp，当前为 {}",
+                ib.id,
+                proto.to_ascii_lowercase()
+            ));
+        }
+        // Users are the subscription/admin credentials only;
+        // settings.username/password are dead fields for native
+        // Mieru inbounds and never render here.
         let users: Vec<Value> = clients_for(clients, ib)
             .iter()
             .map(|c| json!({ "name": c.label(), "password": c.password }))
             .collect();
+        // portRange: mita listens on the whole range; the
+        // inbound's main port must lie inside it (share links
+        // and clients dial within the range).
+        let binding = match mieru_port_range(&ib.settings)
+            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+        {
+            Some((from, to)) => {
+                if ib.port < i64::from(from) || ib.port > i64::from(to) {
+                    return Err(anyhow!(
+                        "入站 {} Mieru portRange {from}-{to} 必须包含入站端口 {}，请调整端口或范围",
+                        ib.id, ib.port
+                    ));
+                }
+                json!({ "portRange": format!("{from}-{to}"), "protocol": proto })
+            }
+            None => json!({ "port": ib.port, "protocol": proto }),
+        };
         let mut cfg = json!({
-            "portBindings": [{ "port": ib.port, "protocol": proto }],
+            "portBindings": [binding],
             "users": users,
             "loggingLevel": "WARN",
         });
-        if let Some(mtu) = ib
-            .settings
-            .get("mtu")
-            .and_then(|v| v.as_i64())
+        // settings.listen overrides the inbound listen column;
+        // either way a specific IP renders as listenIPAddress
+        // and the unspecified addresses render as absent (all
+        // interfaces). Hostnames are explicit errors.
+        let listen_ip = match mieru_listen_ip(&ib.settings)
+            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+        {
+            Some(ip) => Some(ip),
+            None => parse_listen_ip(&ib.listen)
+                .map_err(|e| anyhow!("入站 {} Mieru listen {e}", ib.id))?,
+        };
+        if let Some(ip) = listen_ip {
+            cfg["listenIPAddress"] = json!(ip);
+        }
+        if let Some(strategy) = mieru_dns_strategy(&ib.settings)
+            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+        {
+            cfg["dns"] = json!({ "dualStack": strategy });
+        }
+        if let Some(pattern) = mieru_traffic_pattern(&ib.settings)
+            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+        {
+            cfg["trafficPattern"] = pattern;
+        }
+        if let Some(mtu) = setting_i64(&ib.settings, &["mtu"])
+            .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
             .filter(|v| *v > 0)
         {
+            if !(1280..=1500).contains(&mtu) {
+                return Err(anyhow!(
+                    "入站 {} Mieru MTU 应在 1280-1500 之间，当前为 {mtu}",
+                    ib.id
+                ));
+            }
             cfg["mtu"] = json!(mtu);
         }
         let fname = format!("mieru-{}.json", ib.id);
@@ -7617,8 +9489,11 @@ mod tests {
         let mut ib = sample_inbound(1, "trojan");
         ib.security = json!({ "type": "none" });
         assert!(validate_inbound_combo("xray", &ib).is_err());
-        ib.security = json!({ "type": "tls" });
+        ib.security = json!({ "type": "tls", "sni": "t.example.com" });
         assert!(validate_inbound_combo("xray", &ib).is_ok());
+        // TLS without SNI is an explicit error now.
+        ib.security = json!({ "type": "tls" });
+        assert!(validate_inbound_combo("xray", &ib).is_err());
 
         let mut ss = sample_inbound(2, "shadowsocks");
         ss.settings = json!({ "method": "none", "password": "x" });
@@ -7631,9 +9506,9 @@ mod tests {
         assert!(validate_inbound_combo("xray", &unknown).is_err());
 
         let mut cert = sample_inbound(4, "vless");
-        cert.security = json!({ "type": "tls", "certFile": "/root/.ssh/id_rsa", "keyFile": "/etc/ssl/key.pem" });
+        cert.security = json!({ "type": "tls", "sni": "c.example.com", "certFile": "/root/.ssh/id_rsa", "keyFile": "/etc/ssl/key.pem" });
         assert!(validate_inbound_combo("xray", &cert).is_err());
-        cert.security = json!({ "type": "tls", "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem" });
+        cert.security = json!({ "type": "tls", "sni": "c.example.com", "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem" });
         assert!(validate_inbound_combo("xray", &cert).is_ok());
     }
 
@@ -8052,6 +9927,7 @@ mod tests {
     #[test]
     fn snell_mieru_split_config_rejected() {
         let mut ib = sample_inbound(1, "snell");
+        ib.settings = json!({ "password": "psk123456789" });
         ib.outbound_id = 2;
         let e = expect_err(render_snell(&[&ib]));
         assert!(e.contains("不支持入站分流"), "{e}");
@@ -8559,14 +10435,14 @@ mod tests {
         let ss = json!({ "method": "aes-256-gcm", "password": "shared" });
         // Transport x security whitelist per kernel (catalog()).
         assert!(check("xray", "vless", json!({"type":"ws"}), json!({"type":"reality"}), json!({})).is_err());
-        assert!(check("xray", "vless", json!({"type":"ws"}), json!({"type":"tls"}), json!({})).is_ok());
-        assert!(check("xray", "vless", json!({"type":"xhttp"}), json!({"type":"reality"}), json!({})).is_ok());
-        assert!(check("xray", "vless", json!({"type":"grpc"}), json!({"type":"reality"}), json!({})).is_ok());
+        assert!(check("xray", "vless", json!({"type":"ws"}), json!({"type":"tls","sni":"a.example.com"}), json!({})).is_ok());
+        assert!(check("xray", "vless", json!({"type":"xhttp"}), json!({"type":"reality","sni":"a.example.com"}), json!({})).is_ok());
+        assert!(check("xray", "vless", json!({"type":"grpc"}), json!({"type":"reality","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("singbox", "vless", json!({"type":"grpc"}), json!({"type":"reality"}), json!({})).is_err());
-        assert!(check("singbox", "vless", json!({"type":"grpc"}), json!({"type":"tls"}), json!({})).is_ok());
+        assert!(check("singbox", "vless", json!({"type":"grpc"}), json!({"type":"tls","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("xray", "trojan", json!({"type":"tcp"}), json!({"type":"none"}), json!({})).is_err());
         assert!(check("xray", "trojan", json!({"type":"ws"}), json!({"type":"reality"}), json!({})).is_err());
-        assert!(check("xray", "trojan", json!({"type":"grpc"}), json!({"type":"reality"}), json!({})).is_ok());
+        assert!(check("xray", "trojan", json!({"type":"grpc"}), json!({"type":"reality","sni":"a.example.com"}), json!({})).is_ok());
         // Snell is a standalone kernel: sing-box must not accept it,
         // and the snell kernel accepts only snell/tcp/none.
         assert!(check("singbox", "snell", json!({"type":"tcp"}), json!({"type":"none"}), json!({})).is_err());
@@ -8583,9 +10459,9 @@ mod tests {
         assert!(check("xray", "vless", json!({"type":42}), json!({}), json!({})).is_err());
         assert!(check("xray", "vless", json!({}), json!({"type":"tls","certMode":"banana"}), json!({})).is_err());
         // Missing transport defaults by protocol: quic / udp / tcp.
-        assert!(check("singbox", "hysteria2", json!({}), json!({"type":"tls"}), json!({})).is_ok());
+        assert!(check("singbox", "hysteria2", json!({}), json!({"type":"tls","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("singbox", "hysteria2", json!({"type":"tcp"}), json!({"type":"tls"}), json!({})).is_err());
-        assert!(check("singbox", "tuic", json!({}), json!({"type":"tls"}), json!({})).is_ok());
+        assert!(check("singbox", "tuic", json!({}), json!({"type":"tls","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("xray", "wireguard", json!({}), json!({}), json!({})).is_ok());
         assert!(check("xray", "wireguard", json!({"type":"tcp"}), json!({}), json!({})).is_err());
         assert!(check("mieru", "mieru", json!({"type":"udp"}), json!({}), json!({})).is_ok());
@@ -8626,7 +10502,7 @@ mod tests {
         let mut ib = sample_inbound(1, "vless");
         ib.settings = json!({ "flow": "xtls-rprx-vision" });
         ib.transport = json!({ "type": "xhttp" });
-        ib.security = json!({ "type": "reality" });
+        ib.security = json!({ "type": "reality", "sni": "a.example.com", "sni": "a.example.com" });
         assert!(validate_inbound_combo("xray", &ib).is_err());
         ib.transport = json!({ "type": "tcp" });
         assert!(validate_inbound_combo("xray", &ib).is_ok());
@@ -8676,26 +10552,26 @@ mod tests {
         for key in ["decryption", "encryption"] {
             let settings = json!({ key: mlkem });
             let e = validate_inbound_combo_pub(
-                "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+                "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
                 &settings, &json!({}),
             ).unwrap_err();
             assert!(e.contains("仅支持 Xray"), "{key}: {e}");
             assert!(validate_inbound_combo_pub(
-                "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+                "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
                 &settings, &json!({}),
             ).is_ok(), "{key}");
         }
         // Placeholder / non-VLESS carriers are explicit errors too.
         assert!(validate_inbound_combo_pub(
-            "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+            "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
             &json!({ "encryption": "auto" }), &json!({}),
         ).is_err());
         assert!(validate_inbound_combo_pub(
-            "xray", "trojan", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+            "xray", "trojan", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
             &json!({ "decryption": mlkem }), &json!({}),
         ).is_err());
         assert!(validate_inbound_combo_pub(
-            "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+            "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
             &json!({ "decryption": "none", "encryption": "" }), &json!({}),
         ).is_ok());
     }
@@ -8954,17 +10830,17 @@ mod tests {
         };
         let good_key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
         assert!(check(json!({
-            "type": "reality", "realityPrivateKey": good_key,
+            "type": "reality", "sni": "a.example.com", "realityPrivateKey": good_key,
             "realityShortIds": ["ab12", ""], "shortId": "00ff",
         })).is_ok());
         for bad in [
-            json!({ "type": "reality", "realityPrivateKey": "not-a-key!!" }),
-            json!({ "type": "reality", "realityPrivateKey": "AAECAwQFBgc=" }),
-            json!({ "type": "reality", "privateKey": 42 }),
-            json!({ "type": "reality", "realityShortIds": ["abc"] }),
-            json!({ "type": "reality", "realityShortIds": ["zzzz"] }),
-            json!({ "type": "reality", "realityShortIds": ["001122334455667788"] }),
-            json!({ "type": "reality", "shortIds": "ab12" }),
+            json!({ "type": "reality", "sni": "a.example.com", "realityPrivateKey": "not-a-key!!" }),
+            json!({ "type": "reality", "sni": "a.example.com", "realityPrivateKey": "AAECAwQFBgc=" }),
+            json!({ "type": "reality", "sni": "a.example.com", "privateKey": 42 }),
+            json!({ "type": "reality", "sni": "a.example.com", "realityShortIds": ["abc"] }),
+            json!({ "type": "reality", "sni": "a.example.com", "realityShortIds": ["zzzz"] }),
+            json!({ "type": "reality", "sni": "a.example.com", "realityShortIds": ["001122334455667788"] }),
+            json!({ "type": "reality", "sni": "a.example.com", "shortIds": "ab12" }),
             json!({ "type": "reality", "shortId": "xyz" }),
         ] {
             assert!(check(bad.clone()).is_err(), "{bad}");
@@ -9625,5 +11501,676 @@ mod tests {
         assert!(chain_target_protocol_supported("singbox", "naive"));
         assert!(!chain_target_protocol_supported("singbox", "snell"));
         assert!(!chain_target_protocol_supported("snell", "snell"));
+    }
+
+    #[test]
+    fn p2_eight_naive_mieru_dead_credentials() {
+        let mut settings = json!({});
+        let mut security = json!({ "type": "tls", "sni": "naive.example.com" });
+        assert!(ensure_inbound_credentials(
+            "naive",
+            &mut settings,
+            &mut security,
+            None
+        ));
+        assert!(!settings["password"].as_str().unwrap_or("").is_empty());
+        assert!(settings.get("username").is_none());
+
+        let mut clients = HashMap::new();
+        clients.insert(
+            1,
+            vec![ClientCred {
+                subscription_id: 42,
+                uuid: "sub-uuid".into(),
+                password: "sub-pw".into(),
+            }],
+        );
+
+        let mut naive = sample_inbound(1, "naive");
+        naive.security = json!({ "type": "tls", "sni": "naive.example.com" });
+        naive.settings = json!({ "username": "dead-user", "password": "dead-pw" });
+        assert!(validate_inbound_combo("singbox", &naive).is_ok());
+        let (files, _, _) = render_singbox(&[&naive], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["users"][0]["username"], "sub-42");
+        assert_eq!(cfg["inbounds"][0]["users"][0]["password"], "sub-pw");
+        assert!(!files[0].content.contains("dead-user"));
+        assert!(!files[0].content.contains("dead-pw"));
+
+        // No stored account/password is required at save time.
+        naive.settings = json!({});
+        assert!(validate_inbound_combo("singbox", &naive).is_ok());
+
+        let mut mieru = sample_inbound(1, "mieru");
+        mieru.transport = json!({ "type": "tcp" });
+        mieru.settings = json!({ "username": "dead-user", "password": "dead-pw" });
+        assert!(validate_inbound_combo("mieru", &mieru).is_ok());
+        let (files, _, _) = render_mieru(&[&mieru], &clients).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["users"][0]["name"], "sub-42");
+        assert_eq!(cfg["users"][0]["password"], "sub-pw");
+        assert!(!files[0].content.contains("dead-user"));
+        assert!(!files[0].content.contains("dead-pw"));
+        mieru.settings = json!({});
+        assert!(validate_inbound_combo("mieru", &mieru).is_ok());
+    }
+
+    #[test]
+    fn p2_eight_cert_pair_and_sni() {
+        let mut ib = sample_inbound(1, "vless");
+        ib.settings = json!({ "uuid": "11111111-1111-1111-1111-111111111111" });
+        for security in [
+            json!({ "type": "tls", "sni": "c.example.com", "certMode": "file", "certFile": "/etc/ssl/cert.pem" }),
+            json!({ "type": "tls", "sni": "c.example.com", "certMode": "file", "keyFile": "/etc/ssl/key.pem" }),
+            json!({ "type": "tls", "sni": "c.example.com", "certMode": "file" }),
+            json!({ "type": "tls", "sni": "c.example.com", "certFile": "/etc/ssl/cert.pem" }),
+            json!({ "type": "tls", "sni": "c.example.com", "certMode": "self", "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem" }),
+            json!({ "type": "tls", "sni": "c.example.com", "certMode": "acme", "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem" }),
+            json!({ "type": "none", "certMode": "file", "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem" }),
+        ] {
+            ib.security = security;
+            assert!(
+                validate_inbound_combo("xray", &ib).is_err(),
+                "{}",
+                ib.security
+            );
+            assert!(
+                validate_inbound_combo("singbox", &ib).is_err(),
+                "{}",
+                ib.security
+            );
+        }
+        ib.security = json!({
+            "type": "tls", "sni": "c.example.com", "certMode": "file",
+            "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem"
+        });
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(
+            cfg["inbounds"][0]["tls"]["certificate_path"],
+            "/etc/ssl/cert.pem"
+        );
+        assert_eq!(cfg["inbounds"][0]["tls"]["key_path"], "/etc/ssl/key.pem");
+        assert!(!files[0].content.contains("\"key_path\": \"\""));
+
+        // A lone cert is also a render error, never an empty key_path.
+        ib.security = json!({
+            "type": "tls", "sni": "c.example.com", "certFile": "/etc/ssl/cert.pem"
+        });
+        assert!(render_singbox(&[&ib], &HashMap::new(), &empty_chain()).is_err());
+        assert!(render_xray(&[&ib], &HashMap::new(), &empty_chain()).is_err());
+
+        for (kernel, protocol, settings) in [
+            ("singbox", "naive", json!({})),
+            ("singbox", "hysteria2", json!({ "password": "pw" })),
+            (
+                "singbox",
+                "tuic",
+                json!({ "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw" }),
+            ),
+            ("singbox", "anytls", json!({ "password": "pw" })),
+            ("xray", "trojan", json!({ "password": "pw" })),
+            (
+                "xray",
+                "vless",
+                json!({ "uuid": "11111111-1111-1111-1111-111111111111" }),
+            ),
+            (
+                "xray",
+                "vmess",
+                json!({ "uuid": "11111111-1111-1111-1111-111111111111" }),
+            ),
+        ] {
+            let mut ib = sample_inbound(2, protocol);
+            ib.settings = settings;
+            ib.security = json!({ "type": "tls" });
+            assert!(
+                validate_inbound_combo(kernel, &ib).is_err(),
+                "{protocol} tls without sni"
+            );
+            ib.security = json!({ "type": "tls", "sni": "  " });
+            assert!(
+                validate_inbound_combo(kernel, &ib).is_err(),
+                "{protocol} blank sni"
+            );
+            ib.security = json!({ "type": "tls", "sni": "s.example.com" });
+            assert!(
+                validate_inbound_combo(kernel, &ib).is_ok(),
+                "{protocol} tls with sni"
+            );
+        }
+
+        // Reality serverNames can supply the SNI; dest alone cannot.
+        let mut ib = sample_inbound(3, "vless");
+        ib.settings = json!({ "uuid": "11111111-1111-1111-1111-111111111111" });
+        ib.security = json!({
+            "type": "reality", "realityDest": "www.example.com:443",
+            "realityPrivateKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", "realityShortIds": ["abcd"]
+        });
+        assert!(validate_inbound_combo("xray", &ib).is_err());
+        ib.security["serverNames"] = json!(["www.example.com"]);
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+    }
+
+    #[test]
+    fn p2_eight_ws_grpc_transport() {
+        let mut ib = sample_inbound(1, "vless");
+        ib.settings = json!({ "uuid": "11111111-1111-1111-1111-111111111111" });
+        ib.transport = json!({
+            "type": "ws", "path": "/ws", "host": "cdn.example.com",
+            "headers": { "X-Test": "yes", "Host": "cdn.example.com" },
+            "maxEarlyData": 2048
+        });
+        ib.security = json!({
+            "type": "tls", "sni": "cdn.example.com", "certMode": "file",
+            "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem"
+        });
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let ws = &cfg["inbounds"][0]["streamSettings"]["wsSettings"];
+        assert_eq!(ws["headers"]["X-Test"], "yes");
+        assert!(ws.get("maxEarlyData").is_none());
+
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let ws = &cfg["inbounds"][0]["transport"];
+        assert_eq!(ws["headers"]["X-Test"], "yes");
+        assert_eq!(ws["max_early_data"], 2048);
+        assert_eq!(ws["early_data_header_name"], "Sec-WebSocket-Protocol");
+
+        for transport in [
+            json!({ "type": "ws", "path": "/ws", "headers": [] }),
+            json!({ "type": "ws", "path": "/ws", "headers": { "Bad Header": "x" } }),
+            json!({ "type": "ws", "path": "/ws", "headers": { "X-Test": 1 } }),
+            json!({ "type": "ws", "path": "/ws", "maxEarlyData": -1 }),
+            json!({ "type": "ws", "path": "/ws", "maxEarlyData": 1048577 }),
+            json!({ "type": "ws", "path": "/ws?ed=1024", "maxEarlyData": 2048 }),
+            json!({ "type": "ws", "path": "/ws", "host": "a.example.com", "headers": { "Host": "b.example.com" } }),
+            json!({ "type": "tcp", "headers": { "X-Test": "yes" } }),
+            json!({ "type": "tcp", "maxEarlyData": 2048 }),
+            json!({ "type": "grpc", "serviceName": "svc", "headers": { "X-Test": "yes" } }),
+        ] {
+            ib.transport = transport;
+            assert!(
+                validate_inbound_combo("singbox", &ib).is_err(),
+                "{}",
+                ib.transport
+            );
+        }
+        // Xray early-data threshold is capped at 8192.
+        ib.transport = json!({ "type": "ws", "path": "/ws", "maxEarlyData": 16384 });
+        assert!(validate_inbound_combo("xray", &ib).is_err());
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+
+        // Chain WS: Xray encodes early data in the path query,
+        // sing-box uses its native fields.
+        let mut t = sample_target(2, "vless", 2);
+        t.transport = json!({
+            "type": "ws", "path": "/ws", "host": "cdn.example.com",
+            "headers": { "X-Test": "yes" }, "maxEarlyData": 2048
+        });
+        t.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+        let out = xray_chain_outbound(&empty_chain(), 1, 1, &t).unwrap();
+        let ws = &out["streamSettings"]["wsSettings"];
+        assert_eq!(ws["headers"]["X-Test"], "yes");
+        assert!(
+            ws["path"].as_str().unwrap_or("").contains("ed=2048"),
+            "{ws}"
+        );
+        let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
+        let ws = &obs[0]["transport"];
+        assert_eq!(ws["headers"]["X-Test"], "yes");
+        assert_eq!(ws["max_early_data"], 2048);
+        assert_eq!(ws["early_data_header_name"], "Sec-WebSocket-Protocol");
+
+        // gRPC authority/multiMode are Xray fields; sing-box rejects
+        // them explicitly instead of silently dropping them.
+        ib.transport = json!({
+            "type": "grpc", "serviceName": "svc",
+            "authority": "grpc.example.com", "multiMode": true
+        });
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let grpc = &cfg["inbounds"][0]["streamSettings"]["grpcSettings"];
+        assert_eq!(grpc["authority"], "grpc.example.com");
+        assert_eq!(grpc["multiMode"], true);
+        assert!(render_singbox(&[&ib], &HashMap::new(), &empty_chain()).is_err());
+
+        let mut t = sample_target(3, "vless", 2);
+        t.transport = ib.transport.clone();
+        t.security = json!({ "type": "tls", "sni": "grpc.example.com" });
+        let out = xray_chain_outbound(&empty_chain(), 1, 1, &t).unwrap();
+        let grpc = &out["streamSettings"]["grpcSettings"];
+        assert_eq!(grpc["authority"], "grpc.example.com");
+        assert_eq!(grpc["multiMode"], true);
+        assert!(singbox_chain_outbounds(&empty_chain(), 1, 1, &t).is_err());
+
+        for transport in [
+            json!({ "type": "grpc", "serviceName": "svc", "authority": "https://grpc.example.com" }),
+            json!({ "type": "grpc", "serviceName": "svc", "authority": "bad_host" }),
+            json!({ "type": "grpc", "serviceName": "svc", "multiMode": "yes" }),
+            json!({ "type": "ws", "path": "/ws", "authority": "grpc.example.com" }),
+            json!({ "type": "ws", "path": "/ws", "multiMode": true }),
+        ] {
+            ib.transport = transport;
+            assert!(
+                validate_inbound_combo("xray", &ib).is_err(),
+                "{}",
+                ib.transport
+            );
+        }
+        // Explicit false multiMode is a harmless frontend default.
+        ib.transport = json!({ "type": "grpc", "serviceName": "svc", "multiMode": false });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+    }
+
+    #[test]
+    fn p2_eight_vmess_flags() {
+        let mut ib = sample_inbound(1, "vmess");
+        ib.transport = json!({ "type": "ws", "path": "/vm" });
+        ib.security = json!({ "type": "tls", "sni": "vm.example.com" });
+        ib.settings = json!({
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "globalPadding": true, "authenticatedLength": true
+        });
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        // Inbound render writes no unknown fields on either kernel.
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        assert!(!files[0].content.contains("global_padding"));
+        assert!(!files[0].content.contains("authenticated_length"));
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        assert!(!files[0].content.contains("globalPadding"));
+        assert!(!files[0].content.contains("authenticatedLength"));
+
+        ib.settings["alterId"] = json!(1);
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.settings = json!({
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "globalPadding": false, "authenticatedLength": false
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        ib.settings["globalPadding"] = json!("yes");
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+
+        let mut other = sample_inbound(2, "vless");
+        other.settings = json!({
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "globalPadding": true
+        });
+        assert!(validate_inbound_combo("singbox", &other).is_err());
+        other.settings["globalPadding"] = json!(false);
+        assert!(validate_inbound_combo("singbox", &other).is_ok());
+
+        let mut t = sample_target(3, "vmess", 2);
+        t.transport = json!({ "type": "ws", "path": "/vm" });
+        t.security = json!({ "type": "tls", "sni": "vm.example.com" });
+        t.settings = json!({ "globalPadding": true, "authenticatedLength": true });
+        let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["global_padding"], true);
+        assert_eq!(obs[0]["authenticated_length"], true);
+        let out = xray_chain_outbound(&empty_chain(), 1, 1, &t).unwrap();
+        let rendered = out.to_string();
+        assert!(!rendered.contains("globalPadding"), "{out}");
+        assert!(!rendered.contains("global_padding"), "{out}");
+        assert!(!rendered.contains("authenticatedLength"), "{out}");
+    }
+
+    #[test]
+    fn p2_eight_hy2_tuic_and_fingerprint() {
+        let mut hy2 = sample_inbound(1, "hysteria2");
+        hy2.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        hy2.settings = json!({
+            "password": "pw", "up": "1 Gbps", "down": "100 Mbps",
+            "ignoreClientBandwidth": true, "bbrProfile": "aggressive",
+            "portHopping": "20000-20010", "hopInterval": "30s"
+        });
+        assert!(validate_inbound_combo("singbox", &hy2).is_ok());
+        let (files, _, _) = render_singbox(&[&hy2], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let inbound = &cfg["inbounds"][0];
+        assert_eq!(inbound["up_mbps"], 1000);
+        assert_eq!(inbound["down_mbps"], 100);
+        assert_eq!(inbound["ignore_client_bandwidth"], true);
+        assert_eq!(inbound["bbr_profile"], "aggressive");
+        assert!(inbound.get("hop_interval").is_none());
+
+        let mut t = sample_target(2, "hysteria2", 2);
+        t.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        t.settings = hy2.settings.clone();
+        let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["server_ports"], json!(["20000:20010"]));
+        assert_eq!(obs[0]["hop_interval"], "30s");
+        assert_eq!(obs[0]["bbr_profile"], "aggressive");
+        // Same-node local target dials the main port directly.
+        t.node_id = 1;
+        let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
+        assert!(obs[0].get("server_ports").is_none(), "{}", obs[0]);
+        assert!(obs[0].get("hop_interval").is_none(), "{}", obs[0]);
+
+        hy2.settings = json!({ "password": "pw", "hopInterval": 30 });
+        assert!(validate_inbound_combo("singbox", &hy2).is_err());
+        hy2.settings = json!({ "password": "pw", "bbrProfile": "turbo" });
+        assert!(validate_inbound_combo("singbox", &hy2).is_err());
+        hy2.settings = json!({ "password": "pw", "up": "512 Kbps" });
+        assert!(validate_inbound_combo("singbox", &hy2).is_err());
+
+        let mut tuic = sample_inbound(3, "tuic");
+        tuic.security = json!({ "type": "tls", "sni": "tuic.example.com" });
+        tuic.settings = json!({
+            "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw",
+            "authTimeout": 5, "heartbeat": 10,
+            "zeroRtt": true, "udpOverStream": true
+        });
+        assert!(validate_inbound_combo("singbox", &tuic).is_ok());
+        let (files, _, _) = render_singbox(&[&tuic], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let inbound = &cfg["inbounds"][0];
+        assert_eq!(inbound["congestion_control"], "bbr");
+        assert_eq!(inbound["auth_timeout"], "5s");
+        assert_eq!(inbound["heartbeat"], "10s");
+        assert_eq!(inbound["zero_rtt_handshake"], true);
+        assert!(inbound.get("udp_over_stream").is_none());
+
+        let mut t = sample_target(4, "tuic", 2);
+        t.security = json!({ "type": "tls", "sni": "tuic.example.com" });
+        t.settings = tuic.settings.clone();
+        let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["congestion_control"], "bbr");
+        assert_eq!(obs[0]["heartbeat"], "10s");
+        assert_eq!(obs[0]["zero_rtt_handshake"], true);
+        assert_eq!(obs[0]["udp_over_stream"], true);
+        assert!(obs[0].get("auth_timeout").is_none());
+
+        tuic.settings["udpRelayMode"] = json!("native");
+        assert!(validate_inbound_combo("singbox", &tuic).is_err());
+        tuic.settings = json!({
+            "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw",
+            "zeroRtt": true, "zero_rtt": false
+        });
+        assert!(validate_inbound_combo("singbox", &tuic).is_err());
+        tuic.settings = json!({
+            "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw",
+            "authTimeout": 3601
+        });
+        assert!(validate_inbound_combo("singbox", &tuic).is_err());
+
+        // QUIC/Naive fingerprint: save-time error, "none" compatible,
+        // and a stored residue never renders utls on chain.
+        for (protocol, settings) in [
+            ("hysteria2", json!({ "password": "pw" })),
+            (
+                "tuic",
+                json!({ "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw" }),
+            ),
+            ("naive", json!({})),
+        ] {
+            let mut ib = sample_inbound(5, protocol);
+            ib.settings = settings;
+            ib.security = json!({
+                "type": "tls", "sni": "q.example.com", "fingerprint": "chrome"
+            });
+            assert!(
+                validate_inbound_combo("singbox", &ib).is_err(),
+                "{protocol} fingerprint"
+            );
+            ib.security["fingerprint"] = json!("none");
+            assert!(
+                validate_inbound_combo("singbox", &ib).is_ok(),
+                "{protocol} fingerprint none"
+            );
+        }
+        let mut t = sample_target(6, "hysteria2", 2);
+        t.security = json!({
+            "type": "tls", "sni": "hy.example.com", "fingerprint": "chrome"
+        });
+        t.settings = json!({ "password": "pw" });
+        let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
+        assert!(!obs[0].to_string().contains("utls"), "{}", obs[0]);
+    }
+
+    #[test]
+    fn p2_eight_mieru_wireguard_snell() {
+        let mut clients = HashMap::new();
+        clients.insert(
+            1,
+            vec![ClientCred {
+                subscription_id: 42,
+                uuid: "sub-uuid".into(),
+                password: "sub-pw".into(),
+            }],
+        );
+        let mut mieru = sample_inbound(1, "mieru");
+        mieru.transport = json!({ "type": "tcp" });
+        mieru.listen = "0.0.0.0".into();
+        mieru.settings = json!({
+            "portRange": "10000-10010",
+            "listen": "127.0.0.1",
+            "dnsStrategy": "PREFER_IPv4",
+            "trafficPattern": "CCo="
+        });
+        assert!(validate_inbound_combo("mieru", &mieru).is_ok());
+        let (files, _, _) = render_mieru(&[&mieru], &clients).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["portBindings"][0]["portRange"], "10000-10010");
+        assert_eq!(cfg["portBindings"][0]["protocol"], "TCP");
+        assert_eq!(cfg["listenIPAddress"], "127.0.0.1");
+        assert_eq!(cfg["dns"]["dualStack"], "PREFER_IPv4");
+        assert_eq!(cfg["trafficPattern"]["seed"], 42);
+
+        mieru.settings["trafficPattern"] = json!({ "seed": 7, "unlockAll": true });
+        assert!(validate_inbound_combo("mieru", &mieru).is_ok());
+        let (files, _, _) = render_mieru(&[&mieru], &clients).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["trafficPattern"]["seed"], 7);
+        assert_eq!(cfg["trafficPattern"]["unlockAll"], true);
+
+        mieru.settings["portRange"] = json!("20000-20010");
+        assert!(render_mieru(&[&mieru], &clients).is_err());
+        mieru.settings["portRange"] = json!("10000-10010");
+        mieru.settings["listen"] = json!("example.com");
+        assert!(validate_inbound_combo("mieru", &mieru).is_err());
+        assert!(render_mieru(&[&mieru], &clients).is_err());
+        mieru.settings["listen"] = json!("127.0.0.1");
+        mieru.settings["trafficPattern"] = json!("!!!");
+        assert!(validate_inbound_combo("mieru", &mieru).is_err());
+        mieru.settings["trafficPattern"] = json!({ "bogus": true });
+        assert!(validate_inbound_combo("mieru", &mieru).is_err());
+        mieru.settings = json!({ "dnsStrategy": "bogus" });
+        assert!(validate_inbound_combo("mieru", &mieru).is_err());
+
+        let mut wg = sample_inbound(2, "wireguard");
+        wg.transport = json!({ "type": "udp" });
+        wg.settings = json!({
+            "privateKey": "priv", "peerPublicKey": "peer-pub",
+            "address": ["10.8.0.1"], "allowedIps": ["0.0.0.0/0"],
+            "mtu": 1280,
+            "preSharedKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "reserved": [1, 2, 3], "keepalive": 25,
+            "dns": "1.1.1.1, 8.8.8.8"
+        });
+        assert!(validate_inbound_combo("singbox", &wg).is_ok());
+        let (files, _, _) =
+            super::render_singbox(&[&wg], &HashMap::new(), &empty_chain(), 0, "1.12.0")
+                .unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let ep = &cfg["endpoints"][0];
+        assert_eq!(ep["address"], json!(["10.8.0.1/32"]));
+        assert_eq!(ep["peers"][0]["allowed_ips"], json!(["0.0.0.0/0"]));
+        assert_eq!(ep["peers"][0]["persistent_keepalive_interval"], 25);
+        // No official endpoint DNS field: validated and stored for
+        // subscription use, never rendered as an unknown field.
+        assert!(!files[0].content.contains("1.1.1.1"), "{}", files[0].content);
+
+        assert!(validate_inbound_combo("xray", &wg).is_ok());
+        let (files, _, _) = render_xray(&[&wg], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let peer = &cfg["inbounds"][0]["settings"]["peers"][0];
+        assert_eq!(peer["allowedIPs"], json!(["0.0.0.0/0"]));
+        assert_eq!(
+            peer["preSharedKey"],
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        );
+        assert_eq!(peer["keepAlive"], 25);
+        assert!(peer.get("reserved").is_none());
+        assert!(!files[0].content.contains("1.1.1.1"), "{}", files[0].content);
+
+        wg.settings["dns"] = json!(["not-an-ip"]);
+        assert!(validate_inbound_combo("singbox", &wg).is_err());
+
+        let mut snell = sample_inbound(3, "snell");
+        snell.settings = json!({
+            "password": "psk-psk-psk-psk", "snellVersion": 6,
+            "dnsIpPreference": "prefer-ipv6"
+        });
+        assert!(validate_inbound_combo("snell", &snell).is_ok());
+        let (files, _, _) = render_snell(&[&snell]).unwrap();
+        assert!(files[0].content.contains("dns-ip-preference"), "{}", files[0].content);
+        assert!(files[0].content.contains("prefer-ipv6"), "{}", files[0].content);
+
+        snell.settings = json!({
+            "password": "psk", "snellVersion": 5, "ipv6": false,
+            "obfs": "http", "obfsHost": "cdn.example.com"
+        });
+        assert!(validate_inbound_combo("snell", &snell).is_ok());
+        let (files, _, _) = render_snell(&[&snell]).unwrap();
+        assert!(files[0].content.contains("ipv6"), "{}", files[0].content);
+        assert!(files[0].content.contains("false"), "{}", files[0].content);
+        // obfs-host is client-side and must not enter server config.
+        assert!(!files[0].content.contains("cdn.example.com"), "{}", files[0].content);
+
+        snell.settings["dnsIpPreference"] = json!("prefer-ipv4");
+        assert!(validate_inbound_combo("snell", &snell).is_err());
+        snell.settings = json!({
+            "password": "psk-psk-psk-psk", "snellVersion": 6, "ipv6": true
+        });
+        assert!(validate_inbound_combo("snell", &snell).is_err());
+        snell.settings = json!({ "password": "", "snellVersion": 5 });
+        assert!(render_snell(&[&snell]).is_err());
+        snell.settings = json!({ "password": "psk", "snellVersion": 5 });
+        snell.listen = "example.com".into();
+        assert!(render_snell(&[&snell]).is_err());
+    }
+
+    #[test]
+    fn p2_eight_port_overlap() {
+        let occ = |protocol: &str, port: i64, mux: i64, transport: Value, settings: Value| {
+            inbound_port_occupancy(protocol, port, mux, &transport, &settings).unwrap()
+        };
+        let other = |id: i64, enabled: bool, mux: i64, occupancy: Vec<PortOccupancy>| {
+            (id, format!("other-{id}"), enabled, mux, occupancy)
+        };
+
+        // Same main port, same network.
+        let cand = occ("vless", 443, 0, json!({ "type": "tcp" }), json!({}));
+        let others = vec![other(
+            2,
+            true,
+            0,
+            occ("vless", 443, 0, json!({ "type": "tcp" }), json!({})),
+        )];
+        assert!(check_port_overlap((1, "cand", true, 0, &cand), &others).is_err());
+        // Disabled on either side never collides.
+        assert!(check_port_overlap((1, "cand", false, 0, &cand), &others).is_ok());
+        let others = vec![other(
+            2,
+            false,
+            0,
+            occ("vless", 443, 0, json!({ "type": "tcp" }), json!({})),
+        )];
+        assert!(check_port_overlap((1, "cand", true, 0, &cand), &others).is_ok());
+
+        // A main port inside a Hy2 hop range collides on UDP; a
+        // TCP-only inbound on the same number does not.
+        let cand = occ(
+            "hysteria2",
+            20000,
+            0,
+            json!({}),
+            json!({ "portHopping": "20010-20020" }),
+        );
+        let others = vec![other(
+            2,
+            true,
+            0,
+            occ("vless", 20015, 0, json!({ "type": "tcp" }), json!({})),
+        )];
+        assert!(check_port_overlap((1, "cand", true, 0, &cand), &others).is_err());
+        let others = vec![other(
+            2,
+            true,
+            0,
+            occ(
+                "vless",
+                20015,
+                0,
+                json!({ "type": "tcp" }),
+                json!({ "udp": false }),
+            ),
+        )];
+        assert!(check_port_overlap((1, "cand", true, 0, &cand), &others).is_ok());
+
+        // Hop ranges intersecting each other collide.
+        let others = vec![other(
+            2,
+            true,
+            0,
+            occ(
+                "hysteria2",
+                30000,
+                0,
+                json!({}),
+                json!({ "portHopping": "20020-20030" }),
+            ),
+        )];
+        assert!(check_port_overlap((1, "cand", true, 0, &cand), &others).is_err());
+
+        // Mieru range claims its network only.
+        let cand = occ(
+            "mieru",
+            10001,
+            0,
+            json!({ "type": "tcp" }),
+            json!({ "portRange": "10000-10010" }),
+        );
+        let others = vec![other(
+            2,
+            true,
+            0,
+            occ("vless", 10005, 0, json!({ "type": "tcp" }), json!({ "udp": false })),
+        )];
+        assert!(check_port_overlap((1, "cand", true, 0, &cand), &others).is_err());
+        let others = vec![other(
+            2,
+            true,
+            0,
+            occ("hysteria2", 10005, 0, json!({}), json!({})),
+        )];
+        assert!(check_port_overlap((1, "cand", true, 0, &cand), &others).is_ok());
+
+        // Two mux-backed inbounds share the public mux port, but
+        // their loopback backend ports still collide.
+        let cand = occ("vless", 443, 10001, json!({ "type": "tcp" }), json!({}));
+        let others = vec![other(
+            2,
+            true,
+            10002,
+            occ("vless", 443, 10002, json!({ "type": "tcp" }), json!({})),
+        )];
+        assert!(check_port_overlap((1, "cand", true, 10001, &cand), &others).is_ok());
+        let others = vec![other(
+            2,
+            true,
+            10001,
+            occ("vless", 8443, 10001, json!({ "type": "tcp" }), json!({})),
+        )];
+        assert!(check_port_overlap((1, "cand", true, 10001, &cand), &others).is_err());
     }
 }
