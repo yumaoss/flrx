@@ -637,6 +637,19 @@ export interface InboundSettings {
   idleSessionCheckInterval?: number;
   idleSessionTimeout?: number;
   minIdleSession?: number;
+  /** VLESS UDP packet encoding: "xudp" | "packetaddr" | "none". */
+  packetEncoding?: string;
+  /** VLESS: support X25519MLKEM768 hybrid key exchange. */
+  supportX25519Mlkem768?: boolean;
+  /** VLESS / Shadowsocks: UDP relay enabled. */
+  udp?: boolean;
+  /** Shadowsocks: UDP over TCP. */
+  udpOverTcp?: boolean;
+  udpOverTcpVersion?: number;
+  /** Shadowsocks multiplex (smux). */
+  multiplex?: boolean;
+  /** Shadowsocks TCP Fast Open. */
+  tcpFastOpen?: boolean;
 }
 
 export interface InboundTransport {
@@ -651,7 +664,10 @@ export interface InboundSecurity {
   type: string;
   sni?: string;
   alpn?: string[];
+  /** uTLS client fingerprint. */
   fingerprint?: string;
+  /** Pinned server certificate fingerprint (pinSHA256). */
+  certFingerprint?: string;
   certMode?: string;
   certFile?: string;
   keyFile?: string;
@@ -662,6 +678,10 @@ export interface InboundSecurity {
   realityMinClientVer?: string;
   realityXver?: number;
   shadowTlsPassword?: string;
+  shadowTlsVersion?: number;
+  shadowTlsHandshakeHost?: string;
+  /** ShadowTLS client uTLS fingerprint. */
+  shadowTlsFingerprint?: string;
   acmeEmail?: string;
   acmeDns?: string;
   acmeDnsKey?: string;

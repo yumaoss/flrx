@@ -78,17 +78,13 @@ pub fn effective_client_password(node: &ShareNode, pwd_override: Option<&str>) -
     match node.protocol.as_str() {
         "snell" | "wireguard" => inbound_pwd.to_string(),
         "shadowsocks" => {
-            let method = node
-                .settings
-                .get("method")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if !ss_subscription_users_enabled(&node.settings, method) {
+            let method = node_ss_method(node);
+            if !ss_subscription_users_enabled(&node.settings, &method) {
                 // Switch off: one shared inbound password for everyone;
                 // revocation rotates it (see render::reconcile).
                 return inbound_pwd.to_string();
             }
-            match (crate::kernel::ss2022_key_len(method), client_pwd) {
+            match (crate::kernel::ss2022_key_len(&method), client_pwd) {
                 (Some(key_len), Some(cp)) => format!(
                     "{inbound_pwd}:{}",
                     derive_ss2022_user_psk(node.id, cp, key_len)
@@ -121,7 +117,7 @@ pub fn ss_subscription_users_enabled(settings: &Value, method: &str) -> bool {
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         ),
-        _ => crate::kernel::ss2022_key_len(method).is_some(),
+        _ => crate::kernel::ss2022_key_len(&normalize_ss_method(method)).is_some(),
     }
 }
 
@@ -417,6 +413,131 @@ pub(crate) fn node_fingerprint(node: &ShareNode) -> &str {
     .unwrap_or("")
 }
 
+/// Certificate pin (security.certFingerprint), distinct from the
+/// uTLS client fingerprint in security.fingerprint. Clash spells the
+/// pin `fingerprint:` and the uTLS value `client-fingerprint:`.
+pub(crate) fn node_cert_fingerprint(node: &ShareNode) -> &str {
+    value_str(
+        &node.security,
+        &[
+            "certFingerprint",
+            "cert-fingerprint",
+            "certificateFingerprint",
+            "pinSHA256",
+            "pcs",
+        ],
+    )
+    .unwrap_or("")
+}
+
+/// Canonical VLESS packet encoding: "xudp" (default), "packetaddr"
+/// or "none" (explicitly disabled, also stored as an empty string).
+/// Unknown values are lower-cased and passed through rather than
+/// silently rewritten.
+pub(crate) fn normalize_packet_encoding(raw: Option<&str>) -> String {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None => "xudp".into(),
+        Some("") | Some("none") | Some("off") | Some("false") => "none".into(),
+        Some("xudp") => "xudp".into(),
+        Some("packetaddr") | Some("packet-addr") | Some("packet_addr") => {
+            "packetaddr".into()
+        }
+        Some(other) => other.to_string(),
+    }
+}
+
+pub(crate) fn node_packet_encoding(node: &ShareNode) -> String {
+    for key in ["packetEncoding", "packet-encoding", "packet_encoding"] {
+        if let Some(v) = node.settings.get(key) {
+            return normalize_packet_encoding(v.as_str());
+        }
+    }
+    "xudp".into()
+}
+
+/// Reality X25519MLKEM768 support (settings.supportX25519Mlkem768,
+/// default true; mihomo reality-opts.support-x25519mlkem768).
+pub(crate) fn node_support_x25519_mlkem768(node: &ShareNode) -> bool {
+    value_bool(
+        &node.settings,
+        &[
+            "supportX25519Mlkem768",
+            "support-x25519mlkem768",
+            "supportX25519MLKEM768",
+        ],
+    )
+    .unwrap_or(true)
+}
+
+/// Whether UDP relay may be claimed for this node: settings.udp
+/// defaults to true, an explicit false disables it, and a
+/// ShadowTLS wrapper is TCP-only regardless.
+pub(crate) fn node_udp_enabled(node: &ShareNode) -> bool {
+    value_bool(&node.settings, &["udp"]).unwrap_or(true)
+        && shadowtls_params(node).is_none()
+}
+
+/// Clash dialer-proxy target name stored on the node, if any.
+pub(crate) fn node_dialer_proxy(node: &ShareNode) -> &str {
+    value_str(&node.settings, &["dialerProxy", "dialer-proxy"]).unwrap_or("")
+}
+
+/// sing-box detour target tag stored on the node, if any. A detour
+/// naming a shadowtls outbound is modelled as the security block
+/// instead and is not stored here.
+pub(crate) fn node_detour(node: &ShareNode) -> &str {
+    value_str(&node.settings, &["detour"]).unwrap_or("")
+}
+
+/// Default Shadowsocks method when none is stored, unified across
+/// import and every subscription format.
+pub(crate) const SS_DEFAULT_METHOD: &str = "2022-blake3-aes-128-gcm";
+
+/// Canonical Shadowsocks method: case/underscore/alias spellings
+/// collapse to the name every client accepts; unknown methods pass
+/// through lower-cased; empty means the default.
+pub(crate) fn normalize_ss_method(raw: &str) -> String {
+    let key = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .replace(' ', "");
+    match key.as_str() {
+        "" => SS_DEFAULT_METHOD.into(),
+        "aes128gcm" | "aes-128-gcm" => "aes-128-gcm".into(),
+        "aes192gcm" | "aes-192-gcm" => "aes-192-gcm".into(),
+        "aes256gcm" | "aes-256-gcm" => "aes-256-gcm".into(),
+        "chacha20-poly1305" | "chacha20-ietf-poly1305" | "chacha20poly1305"
+        | "chacha20-ietf" => "chacha20-poly1305".into(),
+        "xchacha20-poly1305" | "xchacha20-ietf-poly1305" | "xchacha20poly1305" => {
+            "xchacha20-poly1305".into()
+        }
+        "2022-blake3-aes128gcm" | "2022-blake3-aes-128-gcm" => {
+            "2022-blake3-aes-128-gcm".into()
+        }
+        "2022-blake3-aes256gcm" | "2022-blake3-aes-256-gcm" => {
+            "2022-blake3-aes-256-gcm".into()
+        }
+        "2022-blake3-chacha20-poly1305" | "2022-blake3-chacha20poly1305"
+        | "2022-blake3-chacha20-ietf-poly1305" => {
+            "2022-blake3-chacha20-poly1305".into()
+        }
+        "2022-blake3-chacha8-poly1305" | "2022-blake3-chacha8poly1305" => {
+            "2022-blake3-chacha8-poly1305".into()
+        }
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn node_ss_method(node: &ShareNode) -> String {
+    normalize_ss_method(
+        node.settings
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    )
+}
+
 pub(crate) fn node_insecure(node: &ShareNode) -> bool {
     // A self-signed certificate (certMode=self) can never verify
     // against a public CA, so every client format must be told to
@@ -686,12 +807,18 @@ pub(crate) fn shadowtls_params(node: &ShareNode) -> Option<(String, String, i64)
         .and_then(|v| v.as_str())
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("shadowtls"));
     if sec_is_shadowtls {
-        let sni = node_sni(node);
+        // The handshake host is its own field; sni is the fallback
+        // for nodes stored before it existed.
+        let host = value_str(
+            &node.security,
+            &["shadowTlsHandshakeHost", "shadow-tls-handshake-host"],
+        )
+        .unwrap_or_else(|| node_sni(node));
         return Some((
-            if sni.is_empty() {
+            if host.is_empty() {
                 "www.microsoft.com".into()
             } else {
-                sni.to_string()
+                host.to_string()
             },
             value_str(&node.security, &["shadowTlsPassword", "password"])
                 .unwrap_or("")
@@ -723,7 +850,10 @@ pub(crate) fn shadowtls_params(node: &ShareNode) -> Option<(String, String, i64)
         }
         String::new()
     };
-    let host = pick("host");
+    let host = {
+        let h = pick("host");
+        if h.is_empty() { pick("handshake-host") } else { h }
+    };
     let version = opts
         .and_then(|o| value_i64(o, &["version"]))
         .or_else(|| pick("version").trim().parse::<i64>().ok())
@@ -739,6 +869,39 @@ pub(crate) fn shadowtls_params(node: &ShareNode) -> Option<(String, String, i64)
     ))
 }
 
+/// uTLS fingerprint for the ShadowTLS handshake
+/// (security.shadowTlsFingerprint), falling back to the generic
+/// client fingerprint. Empty when neither is stored.
+pub(crate) fn shadowtls_fingerprint(node: &ShareNode) -> String {
+    if let Some(fp) = value_str(
+        &node.security,
+        &["shadowTlsFingerprint", "shadow-tls-fingerprint"],
+    ) {
+        return fp.to_string();
+    }
+    if let Some(opts) = ss_plugin_opts_map(node) {
+        if let Some(fp) = value_str(
+            opts,
+            &["fingerprint", "client-fingerprint", "fp"],
+        ) {
+            return fp.to_string();
+        }
+    }
+    if let Some(raw_opts) = ss_plugin_raw(node)
+        .filter(|r| ss_plugin_name_kind(&sip003_parse(r).0) == SsPluginKind::ShadowTls)
+        .map(|r| sip003_parse(r).1)
+    {
+        for key in ["fingerprint", "client-fingerprint", "fp"] {
+            if let Some((_, Some(v))) = raw_opts.iter().find(|(k, _)| k == key) {
+                if !v.is_empty() {
+                    return v.clone();
+                }
+            }
+        }
+    }
+    node_fingerprint(node).to_string()
+}
+
 /// Clash/mihomo-style (plugin, plugin-opts) for an SS node, whatever
 /// representation stored the plugin. Obfs is spelled `obfs` with
 /// `mode/host[/path]` opts here (mihomo's dialect), shadow-tls keeps
@@ -748,10 +911,16 @@ pub(crate) fn ss_clash_plugin(node: &ShareNode) -> Option<(String, Value)> {
         SsPluginKind::None => None,
         SsPluginKind::ShadowTls => {
             let (host, password, version) = shadowtls_params(node)?;
-            Some((
-                "shadow-tls".into(),
-                json!({ "host": host, "password": password, "version": version }),
-            ))
+            let mut opts =
+                json!({ "host": host, "password": password, "version": version });
+            let fp = shadowtls_fingerprint(node);
+            if !fp.is_empty() {
+                opts["fingerprint"] = json!(fp);
+            }
+            if node_insecure(node) {
+                opts["skip-cert-verify"] = json!(true);
+            }
+            Some(("shadow-tls".into(), opts))
         }
         SsPluginKind::Obfs => {
             let (mode, host, path) = ss_obfs_opts(node)?;
@@ -925,6 +1094,8 @@ fn push_tls_params(params: &mut Vec<String>, node: &ShareNode, sec_type: &str) {
     if node_insecure(node) {
         params.push("insecure=1".into());
     }
+    // Certificate pin, distinct from the uTLS fp above.
+    push_param(params, "certFingerprint", node_cert_fingerprint(node));
     let alpn = node_alpn(node);
     if !alpn.is_empty() {
         push_param(params, "alpn", &alpn.join(","));
@@ -937,6 +1108,13 @@ fn push_transport_params(params: &mut Vec<String>, node: &ShareNode, net_type: &
             push_param(params, "host", transport_host(node));
             let path = transport_path(node);
             push_param(params, "path", if path.is_empty() { "/" } else { path });
+            if net_type == "xhttp" {
+                push_param(
+                    params,
+                    "mode",
+                    value_str(&node.transport, &["mode"]).unwrap_or(""),
+                );
+            }
         }
         "grpc" => {
             let sn = transport_service_name(node);
@@ -991,6 +1169,19 @@ pub fn build_share_uri(
             // over tcp+tls/reality); otherwise omit it, keep the node.
             if let Some(flow) = valid_vless_flow(node) {
                 push_param(&mut params, "flow", flow);
+            }
+            push_param(&mut params, "packetEncoding", &node_packet_encoding(node));
+            if value_bool(&node.settings, &["udp"]) == Some(false) {
+                params.push("udp=0".into());
+            }
+            if !node_support_x25519_mlkem768(node) {
+                params.push("supportX25519Mlkem768=0".into());
+            } else if value_bool(
+                &node.settings,
+                &["supportX25519Mlkem768", "support-x25519mlkem768"],
+            ) == Some(true)
+            {
+                params.push("supportX25519Mlkem768=1".into());
             }
             push_tls_params(&mut params, node, sec_type);
             push_transport_params(&mut params, node, net_type);
@@ -1057,17 +1248,13 @@ pub fn build_share_uri(
             )
         }
         "shadowsocks" => {
-            let method = node
-                .settings
-                .get("method")
-                .and_then(|v| v.as_str())
-                .unwrap_or("aes-256-gcm");
+            let method = node_ss_method(node);
             // SIP022: SS-2022 userinfo is the plaintext
             // `method:password` percent-encoded (the colon becomes
             // %3A, as do `+`/`/`/`=` in the base64 PSK, and the
             // serverPSK:userPSK separator colon in multi-user form).
             // Legacy methods keep SIP002 base64url userinfo.
-            let userinfo = if crate::kernel::ss2022_key_len(method).is_some() {
+            let userinfo = if crate::kernel::ss2022_key_len(&method).is_some() {
                 urlencoding::encode(&format!("{method}:{password}")).into_owned()
             } else {
                 general_purpose::URL_SAFE_NO_PAD.encode(format!("{method}:{password}"))
@@ -1076,6 +1263,27 @@ pub fn build_share_uri(
             if let Some(plugin) = ss_plugin_string(node) {
                 push_param(&mut params, "plugin", &plugin);
             }
+            // Client-side SS knobs ride the link under their
+            // canonical settings names; only stored values are
+            // emitted so a plain node stays a plain SIP002 link.
+            for (param, keys) in [
+                ("udp", &["udp"][..]),
+                ("udpOverTcp", &["udpOverTcp", "udp-over-tcp"][..]),
+                ("multiplex", &["multiplex"][..]),
+                ("tcpFastOpen", &["tcpFastOpen", "tcp-fast-open", "tfo"][..]),
+            ] {
+                if let Some(v) = value_bool(&node.settings, keys) {
+                    params.push(format!("{param}={}", if v { 1 } else { 0 }));
+                }
+            }
+            if let Some(v) = value_i64(
+                &node.settings,
+                &["udpOverTcpVersion", "udp-over-tcp-version"],
+            ) {
+                params.push(format!("udpOverTcpVersion={v}"));
+            }
+            push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
+            push_param(&mut params, "detour", node_detour(node));
             // SIP002: a plugin parameter is preceded by `/?`, not `?`.
             let q = if params.is_empty() {
                 String::new()
@@ -1237,11 +1445,19 @@ fn ss_plugin_string(node: &ShareNode) -> Option<String> {
         SsPluginKind::None => None,
         SsPluginKind::ShadowTls => {
             let (host, password, version) = shadowtls_params(node)?;
-            Some(format!(
+            let mut out = format!(
                 "shadow-tls;host={};password={};version={version}",
                 sip003_escape(&host),
                 sip003_escape(&password)
-            ))
+            );
+            let fp = shadowtls_fingerprint(node);
+            if !fp.is_empty() {
+                out.push_str(&format!(";fingerprint={}", sip003_escape(&fp)));
+            }
+            if node_insecure(node) {
+                out.push_str(";insecure=1");
+            }
+            Some(out)
         }
         SsPluginKind::Obfs => {
             let (mode, host, path) = ss_obfs_opts(node)?;
@@ -1454,6 +1670,9 @@ fn fill_transport_security(
         });
     insert_str(transport, "serviceName", service);
     insert_str(transport, "headerType", qget(q, &["headerType"]));
+    if net == "xhttp" {
+        insert_str(transport, "mode", qget(q, &["mode"]));
+    }
 
     let mut sec = qget(q, &["security"]).unwrap_or(default_sec).to_string();
     if sec == "none" && qget(q, &["pbk", "public-key", "publicKey"]).is_some() {
@@ -1474,8 +1693,31 @@ fn fill_transport_security(
     insert_str(
         security,
         "fingerprint",
-        qget(q, &["fp", "fingerprint", "client-fingerprint", "clientFingerprint"]),
+        qget(q, &["fp", "client-fingerprint", "clientFingerprint"]),
     );
+    // A bare `fingerprint` query param is ambiguous across clients;
+    // only the explicit pin spellings land in certFingerprint, and
+    // only when no uTLS fp was given does it act as the uTLS value
+    // (historical links from this panel used fp= for uTLS).
+    insert_str(
+        security,
+        "certFingerprint",
+        qget(
+            q,
+            &[
+                "certFingerprint",
+                "cert-fingerprint",
+                "certificateFingerprint",
+                "pinSHA256",
+                "pcs",
+            ],
+        ),
+    );
+    if security.get("fingerprint").is_none()
+        && security.get("certFingerprint").is_none()
+    {
+        insert_str(security, "fingerprint", qget(q, &["fingerprint"]));
+    }
     insert_str(
         security,
         "publicKey",
@@ -1649,6 +1891,28 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     settings.insert("uuid".into(), json!(user));
                     insert_str(&mut settings, "flow", qget(&qmap, &["flow"]));
                     insert_str(&mut settings, "encryption", qget(&qmap, &["encryption"]));
+                    if let Some(v) = qget(
+                        &qmap,
+                        &["packetEncoding", "packet-encoding", "packet_encoding"],
+                    ) {
+                        settings.insert(
+                            "packetEncoding".into(),
+                            json!(normalize_packet_encoding(Some(v))),
+                        );
+                    }
+                    if let Some(v) = qbool(&qmap, &["udp"]) {
+                        settings.insert("udp".into(), json!(v));
+                    }
+                    if let Some(v) = qbool(
+                        &qmap,
+                        &[
+                            "supportX25519Mlkem768",
+                            "support-x25519mlkem768",
+                            "supportX25519MLKEM768",
+                        ],
+                    ) {
+                        settings.insert("supportX25519Mlkem768".into(), json!(v));
+                    }
                 }
                 "vmess" => {
                     settings.insert("uuid".into(), json!(user));
@@ -1727,13 +1991,48 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 let dec = String::from_utf8_lossy(&bytes).to_string();
                 dec.split_once(':')
                     .map(|(m, p)| (m.to_string(), p.to_string()))
-                    .unwrap_or(("aes-256-gcm".into(), dec))
+                    .unwrap_or((SS_DEFAULT_METHOD.into(), dec))
             } else {
                 (user.clone(), String::new())
             };
             let mut settings = serde_json::Map::new();
-            settings.insert("method".into(), json!(method));
+            settings.insert("method".into(), json!(normalize_ss_method(&method)));
             settings.insert("password".into(), json!(password));
+            for (key, aliases) in [
+                ("udp", &["udp"][..]),
+                (
+                    "udpOverTcp",
+                    &["udpOverTcp", "udp-over-tcp", "udp_over_tcp", "uot"][..],
+                ),
+                ("multiplex", &["multiplex", "smux"][..]),
+                (
+                    "tcpFastOpen",
+                    &["tcpFastOpen", "tcp-fast-open", "tcp_fast_open", "tfo"][..],
+                ),
+            ] {
+                if let Some(v) = qbool(&qmap, aliases) {
+                    settings.insert(key.into(), json!(v));
+                }
+            }
+            if let Some(v) = qget(
+                &qmap,
+                &[
+                    "udpOverTcpVersion",
+                    "udp-over-tcp-version",
+                    "udp_over_tcp_version",
+                    "uotVersion",
+                ],
+            )
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            {
+                settings.insert("udpOverTcpVersion".into(), json!(v));
+            }
+            insert_str(
+                &mut settings,
+                "dialerProxy",
+                qget(&qmap, &["dialerProxy", "dialer-proxy"]),
+            );
+            insert_str(&mut settings, "detour", qget(&qmap, &["detour"]));
             let mut security = serde_json::Map::new();
             security.insert("type".into(), json!("none"));
             if let Some(plugin_raw) = qget(&qmap, &["plugin"]) {
@@ -1752,6 +2051,35 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                         "sni",
                         opts.get("host").and_then(|v| v.as_str()),
                     );
+                    insert_str(
+                        &mut security,
+                        "shadowTlsHandshakeHost",
+                        opts.get("host")
+                            .or_else(|| opts.get("handshake-host"))
+                            .and_then(|v| v.as_str()),
+                    );
+                    insert_str(
+                        &mut security,
+                        "shadowTlsFingerprint",
+                        opts.get("fingerprint")
+                            .or_else(|| opts.get("client-fingerprint"))
+                            .or_else(|| opts.get("fp"))
+                            .and_then(|v| v.as_str()),
+                    );
+                    let stls_insecure = opts
+                        .get("insecure")
+                        .or_else(|| opts.get("skip-cert-verify"))
+                        .and_then(|v| v.as_str())
+                        .map(|v| {
+                            matches!(
+                                v.trim().to_ascii_lowercase().as_str(),
+                                "1" | "true" | "yes" | "on"
+                            )
+                        })
+                        .or_else(|| qbool(&qmap, &["insecure", "allowInsecure"]));
+                    if let Some(v) = stls_insecure {
+                        security.insert("insecure".into(), json!(v));
+                    }
                     insert_str(
                         &mut security,
                         "shadowTlsPassword",
@@ -1925,9 +2253,15 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         value_str(p, &["password", "psk", "token"]),
     );
     insert_str(&mut settings, "token", value_str(p, &["token"]));
-    insert_str(&mut settings, "method", value_str(p, &["cipher", "method"]));
-    if settings.get("method").is_none() && protocol == "shadowsocks" {
-        settings.insert("method".into(), json!("aes-256-gcm"));
+    if protocol == "shadowsocks" {
+        settings.insert(
+            "method".into(),
+            json!(normalize_ss_method(
+                value_str(p, &["cipher", "method"]).unwrap_or("")
+            )),
+        );
+    } else {
+        insert_str(&mut settings, "method", value_str(p, &["cipher", "method"]));
     }
     insert_str(&mut settings, "cipher", value_str(p, &["cipher"]));
     insert_str(&mut settings, "username", value_str(p, &["username", "user"]));
@@ -2017,6 +2351,48 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
     if let Some(v) = value_bool(p, &["udp"]) {
         settings.insert("udp".into(), json!(v));
     }
+    if protocol == "vless" {
+        if let Some(v) = value_str(
+            p,
+            &["packet-encoding", "packetEncoding", "packet_encoding"],
+        ) {
+            settings.insert(
+                "packetEncoding".into(),
+                json!(normalize_packet_encoding(Some(v))),
+            );
+        }
+        if let Some(v) = value_bool(
+            p,
+            &["support-x25519mlkem768", "supportX25519Mlkem768"],
+        ) {
+            settings.insert("supportX25519Mlkem768".into(), json!(v));
+        }
+    }
+    if protocol == "shadowsocks" {
+        if let Some(v) = value_bool(p, &["udp-over-tcp", "udpOverTcp"]) {
+            settings.insert("udpOverTcp".into(), json!(v));
+        }
+        if let Some(v) = value_i64(p, &["udp-over-tcp-version", "udpOverTcpVersion"]) {
+            settings.insert("udpOverTcpVersion".into(), json!(v));
+        }
+        // smux is a map in mihomo ({enabled: true, ...}); a bare
+        // bool / multiplex alias is accepted defensively.
+        let smux_enabled = p
+            .get("smux")
+            .and_then(|smux| value_bool(smux, &["enabled"]))
+            .or_else(|| value_bool(p, &["smux", "multiplex"]));
+        if let Some(v) = smux_enabled {
+            settings.insert("multiplex".into(), json!(v));
+        }
+        if let Some(v) = value_bool(p, &["tfo", "tcpFastOpen", "tcp-fast-open"]) {
+            settings.insert("tcpFastOpen".into(), json!(v));
+        }
+    }
+    insert_str(
+        &mut settings,
+        "dialerProxy",
+        value_str(p, &["dialer-proxy", "dialerProxy"]),
+    );
 
     let mut security = serde_json::Map::new();
     let reality = p.get("reality-opts");
@@ -2036,10 +2412,17 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         "sni",
         value_str(p, &["servername", "sni", "serverName"]),
     );
+    // mihomo: client-fingerprint is the uTLS value, fingerprint is
+    // the certificate pin. They must not collapse into one field.
     insert_str(
         &mut security,
         "fingerprint",
-        value_str(p, &["client-fingerprint", "fingerprint", "fp"]),
+        value_str(p, &["client-fingerprint", "fp"]),
+    );
+    insert_str(
+        &mut security,
+        "certFingerprint",
+        value_str(p, &["fingerprint", "certFingerprint", "cert-fingerprint"]),
     );
     if let Some(v) = value_bool(p, &["skip-cert-verify", "insecure"]) {
         security.insert("insecure".into(), json!(v));
@@ -2049,6 +2432,12 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         security.insert("alpn".into(), json!(alpn));
     }
     if let Some(ro) = reality {
+        if let Some(v) = value_bool(
+            ro,
+            &["support-x25519mlkem768", "supportX25519Mlkem768"],
+        ) {
+            settings.insert("supportX25519Mlkem768".into(), json!(v));
+        }
         insert_str(&mut security, "publicKey", value_str(ro, &["public-key", "publicKey"]));
         if let Some(sid) = value_str(ro, &["short-id", "shortId"]) {
             security.insert("shortId".into(), json!(sid));
@@ -2065,11 +2454,38 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
             insert_str(&mut security, "sni", value_str(&opts, &["host"]));
             insert_str(
                 &mut security,
+                "shadowTlsHandshakeHost",
+                value_str(&opts, &["host", "handshake-host"]),
+            );
+            insert_str(
+                &mut security,
                 "shadowTlsPassword",
                 value_str(&opts, &["password"]),
             );
             if let Some(version) = value_i64(&opts, &["version"]) {
                 security.insert("shadowTlsVersion".into(), json!(version));
+            }
+            // Handshake uTLS fingerprint: plugin-opts first, then a
+            // top-level client-fingerprint (already in
+            // security.fingerprint) applies to the handshake too.
+            let stls_fp = value_str(
+                &opts,
+                &["fingerprint", "client-fingerprint", "fp"],
+            )
+            .map(|v| v.to_string())
+            .or_else(|| {
+                security
+                    .get("fingerprint")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.to_string())
+            });
+            insert_str(
+                &mut security,
+                "shadowTlsFingerprint",
+                stls_fp.as_deref(),
+            );
+            if let Some(v) = value_bool(&opts, &["skip-cert-verify", "insecure"]) {
+                security.insert("insecure".into(), json!(v));
             }
         } else {
             settings.insert("plugin".into(), json!(plugin));
@@ -2136,6 +2552,13 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
             .and_then(|o| value_str(o, &["grpc-service-name", "serviceName"]))
             .or_else(|| value_str(p, &["serviceName", "grpc-service-name"])),
     );
+    if net == "xhttp" {
+        insert_str(
+            &mut transport,
+            "mode",
+            xhttp_opts.and_then(|o| value_str(o, &["mode"])),
+        );
+    }
 
     Some(ShareNode {
         id: 0,
@@ -2198,9 +2621,13 @@ fn parse_singbox_outbound_with_detours(
     let mut settings = serde_json::Map::new();
     insert_str(&mut settings, "uuid", value_str(p, &["uuid"]));
     insert_str(&mut settings, "password", value_str(p, &["password"]));
-    insert_str(&mut settings, "method", value_str(p, &["method"]));
-    if settings.get("method").is_none() && protocol == "shadowsocks" {
-        settings.insert("method".into(), json!("aes-256-gcm"));
+    if protocol == "shadowsocks" {
+        settings.insert(
+            "method".into(),
+            json!(normalize_ss_method(value_str(p, &["method"]).unwrap_or(""))),
+        );
+    } else {
+        insert_str(&mut settings, "method", value_str(p, &["method"]));
     }
     insert_str(&mut settings, "cipher", value_str(p, &["security", "cipher"]));
     insert_str(&mut settings, "username", value_str(p, &["username", "user"]));
@@ -2276,6 +2703,67 @@ fn parse_singbox_outbound_with_detours(
         insert_str(&mut settings, "pluginRaw", Some(&raw));
     }
 
+    if protocol == "vless" {
+        if let Some(v) = value_str(
+            p,
+            &["packet_encoding", "packetEncoding", "packet-encoding"],
+        ) {
+            settings.insert(
+                "packetEncoding".into(),
+                json!(normalize_packet_encoding(Some(v))),
+            );
+        }
+    }
+    // network: "tcp" disables UDP relay; "udp" is UDP-only, kept as
+    // udp=true (the schema has no tcp-disable field).
+    match value_str(p, &["network"]) {
+        Some("tcp") if matches!(protocol.as_str(), "vless" | "shadowsocks") => {
+            settings.insert("udp".into(), json!(false));
+        }
+        Some("udp") if matches!(protocol.as_str(), "vless" | "shadowsocks") => {
+            settings.insert("udp".into(), json!(true));
+        }
+        _ => {}
+    }
+    if protocol == "shadowsocks" {
+        // udp_over_tcp is a map ({enabled, version}) in sing-box; a
+        // bare bool is accepted defensively.
+        match p.get("udp_over_tcp") {
+            Some(Value::Object(uot)) => {
+                if let Some(v) = value_bool(&Value::Object(uot.clone()), &["enabled"]) {
+                    settings.insert("udpOverTcp".into(), json!(v));
+                }
+                if let Some(v) = value_i64(&Value::Object(uot.clone()), &["version"]) {
+                    settings.insert("udpOverTcpVersion".into(), json!(v));
+                }
+            }
+            Some(_) => {
+                if let Some(v) = value_bool(p, &["udp_over_tcp", "udpOverTcp"]) {
+                    settings.insert("udpOverTcp".into(), json!(v));
+                }
+            }
+            None => {}
+        }
+        if let Some(mux) = p.get("multiplex") {
+            if let Some(v) = value_bool(mux, &["enabled"]) {
+                settings.insert("multiplex".into(), json!(v));
+            }
+        }
+        if let Some(v) = value_bool(p, &["tcp_fast_open", "tcpFastOpen"]) {
+            settings.insert("tcpFastOpen".into(), json!(v));
+        }
+    }
+    // A detour that is not the shadowtls half is a plain outbound
+    // chain: keep the target tag instead of dropping it (which
+    // would silently turn the node direct). The shadowtls detour
+    // itself is modelled as the security block; a further detour
+    // on the shadowtls outbound chains through that tag.
+    if detour.is_none() {
+        insert_str(&mut settings, "detour", value_str(p, &["detour"]));
+    } else if let Some(d) = detour {
+        insert_str(&mut settings, "detour", value_str(d, &["detour"]));
+    }
+
     let tls = detour.and_then(|d| d.get("tls")).or_else(|| p.get("tls"));
     let mut security = serde_json::Map::new();
     let reality = tls.and_then(|t| t.get("reality"));
@@ -2310,6 +2798,13 @@ fn parse_singbox_outbound_with_detours(
         if !alpn.is_empty() {
             security.insert("alpn".into(), json!(alpn));
         }
+        let cert_pin = value_str_list(t, &["certificate_public_key_sha256"])
+            .into_iter()
+            .next()
+            .or_else(|| {
+                value_str(t, &["certificate_public_key_sha256"]).map(|v| v.to_string())
+            });
+        insert_str(&mut security, "certFingerprint", cert_pin.as_deref());
         if let Some(utls) = t.get("utls") {
             insert_str(
                 &mut security,
@@ -2334,6 +2829,27 @@ fn parse_singbox_outbound_with_detours(
         if let Some(version) = value_i64(d, &["version"]) {
             security.insert("shadowTlsVersion".into(), json!(version));
         }
+        // Handshake host / uTLS fingerprint live on the shadowtls
+        // outbound's tls block (already read into sni/fingerprint
+        // above); mirror them into the shadowtls-specific fields.
+        let handshake = security
+            .get("sni")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string());
+        insert_str(
+            &mut security,
+            "shadowTlsHandshakeHost",
+            handshake.as_deref(),
+        );
+        let stls_fp = security
+            .get("fingerprint")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string());
+        insert_str(
+            &mut security,
+            "shadowTlsFingerprint",
+            stls_fp.as_deref(),
+        );
     }
 
     let tr = p.get("transport");
@@ -3094,4 +3610,286 @@ proxies:
         }
     }
 
+    #[test]
+    fn vless_packet_xhttp_cert_mlkem_udp_uri_round_trip() {
+        let link = "vless://uuid-1@example.com:443?type=xhttp&security=tls&sni=cdn.example.com&fp=firefox&certFingerprint=AA%3ABB&packetEncoding=packetaddr&mode=stream-one&host=cdn.example.com&path=%2Fxh&udp=0&supportX25519Mlkem768=0#vl";
+        let items = parse_import_text(link);
+        assert_eq!(items.len(), 1);
+        let n = &items[0];
+        assert_eq!(n.settings["packetEncoding"], "packetaddr");
+        assert_eq!(n.settings["udp"], false);
+        assert_eq!(n.settings["supportX25519Mlkem768"], false);
+        assert_eq!(n.transport["mode"], "stream-one");
+        assert_eq!(n.security["fingerprint"], "firefox");
+        assert_eq!(n.security["certFingerprint"], "AA:BB");
+        let uri = build_share_uri(n, None, None, None).unwrap();
+        assert!(uri.contains("packetEncoding=packetaddr"), "{uri}");
+        assert!(uri.contains("mode=stream-one"), "{uri}");
+        assert!(uri.contains("certFingerprint=AA%3ABB"), "{uri}");
+        assert!(uri.contains("fp=firefox"), "{uri}");
+        assert!(uri.contains("udp=0"), "{uri}");
+        assert!(uri.contains("supportX25519Mlkem768=0"), "{uri}");
+        // Default packet encoding is xudp and is stated on the link.
+        let plain = mk_node(
+            "vless",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        assert_eq!(node_packet_encoding(&plain), "xudp");
+        let uri = build_share_uri(&plain, None, None, None).unwrap();
+        assert!(uri.contains("packetEncoding=xudp"), "{uri}");
+        // Explicit none / empty disables, and survives the link.
+        let off = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "packetEncoding": "" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        assert_eq!(node_packet_encoding(&off), "none");
+        let uri = build_share_uri(&off, None, None, None).unwrap();
+        assert!(uri.contains("packetEncoding=none"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["packetEncoding"], "none");
+    }
+
+    #[test]
+    fn vless_clash_singbox_import_keep_packet_cert_mlkem_mode() {
+        let clash = r#"
+proxies:
+  - name: vl
+    type: vless
+    server: example.com
+    port: 443
+    uuid: uuid-1
+    network: xhttp
+    tls: true
+    servername: cdn.example.com
+    packet-encoding: packetaddr
+    udp: false
+    fingerprint: AA:BB
+    client-fingerprint: firefox
+    reality-opts:
+      public-key: PUBKEY
+      short-id: abcd
+      support-x25519mlkem768: false
+    xhttp-opts:
+      path: /xh
+      host: cdn.example.com
+      mode: stream-one
+"#;
+        let items = parse_import_text(clash);
+        assert_eq!(items.len(), 1);
+        let n = &items[0];
+        assert_eq!(n.settings["packetEncoding"], "packetaddr");
+        assert_eq!(n.settings["udp"], false);
+        assert_eq!(n.settings["supportX25519Mlkem768"], false);
+        assert_eq!(n.transport["mode"], "stream-one");
+        // Cert pin and uTLS fingerprint stay separate.
+        assert_eq!(n.security["certFingerprint"], "AA:BB");
+        assert_eq!(n.security["fingerprint"], "firefox");
+
+        let singbox = json!({
+            "outbounds": [{
+                "type": "vless", "tag": "vl", "server": "example.com",
+                "server_port": 443, "uuid": "uuid-1",
+                "packet_encoding": "packetaddr", "network": "tcp",
+                "tls": {
+                    "enabled": true, "server_name": "cdn.example.com",
+                    "certificate_public_key_sha256": ["cGlu"],
+                    "utls": {"enabled": true, "fingerprint": "safari"}
+                }
+            }]
+        })
+        .to_string();
+        let items = parse_import_text(&singbox);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].settings["packetEncoding"], "packetaddr");
+        assert_eq!(items[0].settings["udp"], false);
+        assert_eq!(items[0].security["certFingerprint"], "cGlu");
+        assert_eq!(items[0].security["fingerprint"], "safari");
+    }
+
+    #[test]
+    fn ss_alias_default_knobs_dialer_detour_round_trip() {
+        assert_eq!(normalize_ss_method(""), "2022-blake3-aes-128-gcm");
+        assert_eq!(normalize_ss_method("AES_256_GCM"), "aes-256-gcm");
+        assert_eq!(
+            normalize_ss_method("chacha20-ietf-poly1305"),
+            "chacha20-poly1305"
+        );
+        assert_eq!(
+            normalize_ss_method("2022-blake3-chacha20poly1305"),
+            "2022-blake3-chacha20-poly1305"
+        );
+        let link = "ss://chacha20-ietf-poly1305:secret@example.com:8388?udp=0&udpOverTcp=1&udpOverTcpVersion=1&multiplex=1&tcpFastOpen=1&dialerProxy=relay-a&detour=relay-b#ss";
+        let items = parse_import_text(link);
+        assert_eq!(items.len(), 1);
+        let n = &items[0];
+        assert_eq!(n.settings["method"], "chacha20-poly1305");
+        assert_eq!(n.settings["udp"], false);
+        assert_eq!(n.settings["udpOverTcp"], true);
+        assert_eq!(n.settings["udpOverTcpVersion"], 1);
+        assert_eq!(n.settings["multiplex"], true);
+        assert_eq!(n.settings["tcpFastOpen"], true);
+        assert_eq!(n.settings["dialerProxy"], "relay-a");
+        assert_eq!(n.settings["detour"], "relay-b");
+        let uri = build_share_uri(n, None, None, None).unwrap();
+        for frag in [
+            "udp=0",
+            "udpOverTcp=1",
+            "udpOverTcpVersion=1",
+            "multiplex=1",
+            "tcpFastOpen=1",
+            "dialerProxy=relay-a",
+            "detour=relay-b",
+        ] {
+            assert!(uri.contains(frag), "{frag} in {uri}");
+        }
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["method"], "chacha20-poly1305");
+        assert_eq!(back[0].settings["detour"], "relay-b");
+
+        // Missing method defaults to SS-2022 in both importers and
+        // on the share link.
+        let clash = "proxies:\n  - name: ss\n    type: ss\n    server: example.com\n    port: 8388\n    password: secret\n";
+        let items = parse_import_text(clash);
+        assert_eq!(items[0].settings["method"], "2022-blake3-aes-128-gcm");
+        let bare = mk_node(
+            "shadowsocks",
+            json!({ "password": "c2VjcmV0" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        assert_eq!(node_ss_method(&bare), "2022-blake3-aes-128-gcm");
+        let uri = build_share_uri(&bare, None, None, None).unwrap();
+        assert!(uri.contains("2022-blake3-aes-128-gcm%3A"), "{uri}");
+    }
+
+    #[test]
+    fn ss_clash_singbox_import_keep_knobs_and_chain() {
+        let clash = r#"
+proxies:
+  - name: ss
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: AES-128-GCM
+    password: secret
+    udp: false
+    udp-over-tcp: true
+    udp-over-tcp-version: 1
+    smux:
+      enabled: true
+    tfo: true
+    dialer-proxy: relay-a
+"#;
+        let items = parse_import_text(clash);
+        assert_eq!(items.len(), 1);
+        let n = &items[0];
+        assert_eq!(n.settings["method"], "aes-128-gcm");
+        assert_eq!(n.settings["udp"], false);
+        assert_eq!(n.settings["udpOverTcp"], true);
+        assert_eq!(n.settings["udpOverTcpVersion"], 1);
+        assert_eq!(n.settings["multiplex"], true);
+        assert_eq!(n.settings["tcpFastOpen"], true);
+        assert_eq!(n.settings["dialerProxy"], "relay-a");
+
+        let singbox = json!({
+            "outbounds": [
+                {
+                    "type": "shadowsocks", "tag": "ss", "server": "example.com",
+                    "server_port": 8388, "method": "xchacha20-ietf-poly1305",
+                    "password": "secret", "network": "tcp",
+                    "udp_over_tcp": {"enabled": true, "version": 1},
+                    "multiplex": {"enabled": true, "protocol": "smux", "padding": true},
+                    "tcp_fast_open": true,
+                    "detour": "relay-b"
+                },
+                {
+                    "type": "shadowsocks", "tag": "ss-stls",
+                    "method": "aes-256-gcm", "password": "secret",
+                    "detour": "stls"
+                },
+                {
+                    "type": "shadowtls", "tag": "stls", "server": "example.com",
+                    "server_port": 443, "version": 3, "password": "stlspw",
+                    "detour": "relay-c",
+                    "tls": {
+                        "enabled": true, "server_name": "www.example.com",
+                        "insecure": true,
+                        "utls": {"enabled": true, "fingerprint": "ios"}
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let items = parse_import_text(&singbox);
+        assert_eq!(items.len(), 2);
+        let n = &items[0];
+        assert_eq!(n.settings["method"], "xchacha20-poly1305");
+        assert_eq!(n.settings["udp"], false);
+        assert_eq!(n.settings["udpOverTcp"], true);
+        assert_eq!(n.settings["udpOverTcpVersion"], 1);
+        assert_eq!(n.settings["multiplex"], true);
+        assert_eq!(n.settings["tcpFastOpen"], true);
+        // Non-ShadowTLS detour is kept, not dropped to direct.
+        assert_eq!(n.settings["detour"], "relay-b");
+        let stls = &items[1];
+        assert_eq!(stls.security["type"], "shadowtls");
+        assert_eq!(stls.security["shadowTlsVersion"], 3);
+        assert_eq!(stls.security["shadowTlsHandshakeHost"], "www.example.com");
+        assert_eq!(stls.security["shadowTlsFingerprint"], "ios");
+        assert_eq!(stls.security["insecure"], true);
+        // Chain beyond the shadowtls outbound is kept as detour.
+        assert_eq!(stls.settings["detour"], "relay-c");
+    }
+
+    #[test]
+    fn shadowtls_uri_clash_import_and_share_round_trip() {
+        let n = mk_node(
+            "shadowsocks",
+            json!({ "method": "aes-256-gcm", "password": "secret" }),
+            json!({ "type": "tcp" }),
+            json!({
+                "type": "shadowtls", "sni": "www.example.com",
+                "shadowTlsHandshakeHost": "handshake.example.com",
+                "shadowTlsPassword": "stlspw", "shadowTlsVersion": 3,
+                "shadowTlsFingerprint": "ios", "insecure": true
+            }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("shadow-tls"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].security["shadowTlsHandshakeHost"], "handshake.example.com");
+        assert_eq!(back[0].security["shadowTlsFingerprint"], "ios");
+        assert_eq!(back[0].security["shadowTlsVersion"], 3);
+        assert_eq!(back[0].security["insecure"], true);
+
+        let clash = r#"
+proxies:
+  - name: ss
+    type: ss
+    server: example.com
+    port: 443
+    cipher: aes-256-gcm
+    password: secret
+    client-fingerprint: firefox
+    skip-cert-verify: true
+    plugin: shadow-tls
+    plugin-opts:
+      host: www.example.com
+      password: stlspw
+      version: 2
+      fingerprint: ios
+"#;
+        let items = parse_import_text(clash);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].security["type"], "shadowtls");
+        assert_eq!(items[0].security["shadowTlsVersion"], 2);
+        assert_eq!(items[0].security["shadowTlsHandshakeHost"], "www.example.com");
+        assert_eq!(items[0].security["shadowTlsFingerprint"], "ios");
+        assert_eq!(items[0].security["insecure"], true);
+    }
 }

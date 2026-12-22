@@ -1,8 +1,10 @@
 use crate::kernel::share::{
     anytls_idle_session, build_share_uri, effective_client_password, effective_uuid, mieru_handshake_mode,
     mieru_multiplexing, node_alpn, node_alter_id, node_fingerprint, node_insecure, node_obfs,
-    node_ports, node_public_key, node_reality_missing_pbk, node_short_id, node_sni, node_username,
-    node_vless_encryption, resolve_share_address, shadowtls_params, snell_mode, ss_clash_plugin,
+    node_cert_fingerprint, node_detour, node_dialer_proxy, node_packet_encoding, node_ports,
+    node_public_key, node_reality_missing_pbk, node_short_id, node_sni, node_ss_method,
+    node_support_x25519_mlkem768, node_udp_enabled, node_username, node_vless_encryption,
+    resolve_share_address, shadowtls_fingerprint, shadowtls_params, snell_mode, ss_clash_plugin,
     ss_obfs_opts, ss_plugin_kind, ss_plugin_sip003, transport_host, transport_path,
     transport_service_name, valid_vless_flow, value_bool, value_i64, value_str, ShareNode,
     SsPluginKind,
@@ -1265,7 +1267,8 @@ const MIHOMO_FIELD_ORDER: &[&str] = &[
     "idle-session-check-interval", "idle-session-timeout", "min-idle-session",
     "plugin", "plugin-opts", "host", "version", "reality-opts", "short-id",
     "support-x25519mlkem768", "network", "ws-opts", "h2-opts", "http-opts", "path", "headers",
-    "grpc-opts", "grpc-service-name", "xhttp-opts", "smux",
+    "grpc-opts", "grpc-service-name", "xhttp-opts", "udp-over-tcp", "udp-over-tcp-version",
+    "smux", "tfo", "dialer-proxy",
 ];
 
 fn ordered_yaml(value: &Value) -> serde_yaml::Value {
@@ -1358,8 +1361,9 @@ fn render_clash_yaml_ctx(
         p.insert("name".into(), json!(unique_name));
         p.insert("server".into(), json!(n.server));
         p.insert("port".into(), json!(n.port));
-        // ShadowTLS is a TCP-only wrapper; do not claim UDP relay.
-        p.insert("udp".into(), json!(shadowtls_params(n).is_none()));
+        // ShadowTLS is a TCP-only wrapper and settings.udp=false
+        // disables relay: neither may claim UDP.
+        p.insert("udp".into(), json!(node_udp_enabled(n)));
         if insecure {
             p.insert("skip-cert-verify".into(), json!(true));
         }
@@ -1425,6 +1429,10 @@ fn render_clash_yaml_ctx(
                 if let Some(enc) = value_str(&n.settings, &["encryption"]) {
                     p.insert("encryption".into(), json!(enc));
                 }
+                p.insert(
+                    "packet-encoding".into(),
+                    json!(node_packet_encoding(n)),
+                );
                 // Flow only when valid for this transport/security
                 // (vision over tcp+tls/reality); else omit, keep node.
                 if let Some(flow) = valid_vless_flow(n) {
@@ -1447,7 +1455,7 @@ fn render_clash_yaml_ctx(
                         let pbk = node_public_key(n);
                         let sid = node_short_id(n);
                         if !pbk.is_empty() {
-                            let mut ro = json!({ "public-key": pbk, "support-x25519mlkem768": true });
+                            let mut ro = json!({ "public-key": pbk, "support-x25519mlkem768": node_support_x25519_mlkem768(n) });
                             if !sid.is_empty() {
                                 ro["short-id"] = json!(sid);
                             }
@@ -1507,11 +1515,39 @@ fn render_clash_yaml_ctx(
                         p.insert("plugin-opts".into(), opts);
                     }
                 }
-                p.insert(
-                    "cipher".into(),
-                    json!(n.settings.get("method").and_then(|v| v.as_str()).unwrap_or("aes-256-gcm")),
-                );
+                p.insert("cipher".into(), json!(node_ss_method(n)));
                 p.insert("password".into(), json!(pwd));
+                if let Some(v) =
+                    value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp"])
+                {
+                    p.insert("udp-over-tcp".into(), json!(v));
+                    let version = value_i64(
+                        &n.settings,
+                        &["udpOverTcpVersion", "udp-over-tcp-version"],
+                    )
+                    .unwrap_or(2);
+                    p.insert("udp-over-tcp-version".into(), json!(version));
+                } else if let Some(version) = value_i64(
+                    &n.settings,
+                    &["udpOverTcpVersion", "udp-over-tcp-version"],
+                ) {
+                    p.insert("udp-over-tcp-version".into(), json!(version));
+                }
+                if let Some(v) = value_bool(&n.settings, &["multiplex"]) {
+                    p.insert("smux".into(), json!({ "enabled": v }));
+                }
+                if let Some(v) = value_bool(
+                    &n.settings,
+                    &["tcpFastOpen", "tcp-fast-open", "tfo"],
+                ) {
+                    p.insert("tfo".into(), json!(v));
+                }
+                if shadowtls_params(n).is_some() {
+                    let stls_fp = shadowtls_fingerprint(n);
+                    if !stls_fp.is_empty() {
+                        p.insert("client-fingerprint".into(), json!(stls_fp));
+                    }
+                }
             }
             "hysteria2" => {
                 p.insert("type".into(), json!("hysteria2"));
@@ -1701,8 +1737,39 @@ fn render_clash_yaml_ctx(
             // mihomo reject the whole config / preview snippet.
             _ => continue,
         }
+        // Certificate pin (mihomo `fingerprint:`), separate from
+        // the uTLS `client-fingerprint:` emitted per protocol.
+        let cert_fp = node_cert_fingerprint(n);
+        if !cert_fp.is_empty()
+            && matches!(
+                n.protocol.as_str(),
+                "vless"
+                    | "vmess"
+                    | "trojan"
+                    | "shadowsocks"
+                    | "hysteria2"
+                    | "tuic"
+                    | "anytls"
+                    | "socks"
+                    | "http"
+            )
+        {
+            p.insert("fingerprint".into(), json!(cert_fp));
+        }
         if chain && chain_role(n) == "landing" {
             p.insert("dialer-proxy".into(), json!("中转节点"));
+        } else {
+            // Stored dialer-proxy, or a sing-box detour tag mapped
+            // to the same-named mihomo dialer-proxy target.
+            let dialer = node_dialer_proxy(n);
+            let dialer = if dialer.is_empty() {
+                node_detour(n)
+            } else {
+                dialer
+            };
+            if !dialer.is_empty() {
+                p.insert("dialer-proxy".into(), json!(dialer));
+            }
         }
         names.push(unique_name);
         emitted_nodes.push(n.clone());
@@ -1890,6 +1957,27 @@ fn unique_names(nodes: &[ShareNode], info_names: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// sing-box certificate_public_key_sha256 wants base64; a stored
+/// pin may be hex (with or without colons, the mihomo spelling) or
+/// already base64 (the sing-box spelling). Convert hex, pass the
+/// rest through unchanged.
+fn singbox_cert_pin(fp: &str) -> String {
+    let hex: String = fp
+        .chars()
+        .filter(|c| !matches!(c, ':' | ' ' | '-'))
+        .collect();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let bytes: Vec<u8> = (0..64)
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+            .collect();
+        if bytes.len() == 32 {
+            return general_purpose::STANDARD.encode(bytes);
+        }
+    }
+    fp.to_string()
+}
+
 fn singbox_tls(n: &ShareNode, default_alpn: &[&str]) -> Option<Value> {
     let sec = n.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
     let always_tls = matches!(
@@ -1907,6 +1995,13 @@ fn singbox_tls(n: &ShareNode, default_alpn: &[&str]) -> Option<Value> {
     }
     if node_insecure(n) {
         tls.insert("insecure".into(), json!(true));
+    }
+    let cert_fp = node_cert_fingerprint(n);
+    if !cert_fp.is_empty() {
+        tls.insert(
+            "certificate_public_key_sha256".into(),
+            json!([singbox_cert_pin(cert_fp)]),
+        );
     }
     let alpn = node_alpn(n);
     if !alpn.is_empty() {
@@ -2020,6 +2115,13 @@ fn render_singbox_json_ctx(
                 if let Some(flow) = valid_vless_flow(n) {
                     o.insert("flow".into(), json!(flow));
                 }
+                o.insert(
+                    "packet_encoding".into(),
+                    json!(node_packet_encoding(n)),
+                );
+                if !node_udp_enabled(n) {
+                    o.insert("network".into(), json!("tcp"));
+                }
                 if let Some(tls) = singbox_tls(n, &[]) {
                     o.insert("tls".into(), tls);
                 }
@@ -2054,14 +2156,56 @@ fn render_singbox_json_ctx(
             }
             "shadowsocks" => {
                 o.insert("type".into(), json!("shadowsocks"));
-                let method = n
-                    .settings
-                    .get("method")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("aes-256-gcm");
-                o.insert("method".into(), json!(method));
+                o.insert("method".into(), json!(node_ss_method(n)));
                 o.insert("password".into(), json!(pwd));
+                if !node_udp_enabled(n) {
+                    // Explicit udp=false, or the TCP-only
+                    // ShadowTLS wrapper below.
+                    o.insert("network".into(), json!("tcp"));
+                }
+                if let Some(v) =
+                    value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp"])
+                {
+                    let version = value_i64(
+                        &n.settings,
+                        &["udpOverTcpVersion", "udp-over-tcp-version"],
+                    )
+                    .unwrap_or(2);
+                    o.insert(
+                        "udp_over_tcp".into(),
+                        json!({ "enabled": v, "version": version }),
+                    );
+                }
+                if let Some(v) = value_bool(&n.settings, &["multiplex"]) {
+                    o.insert(
+                        "multiplex".into(),
+                        if v {
+                            json!({
+                                "enabled": true,
+                                "protocol": "smux",
+                                "padding": true,
+                            })
+                        } else {
+                            json!({ "enabled": false })
+                        },
+                    );
+                }
+                if let Some(v) = value_bool(
+                    &n.settings,
+                    &["tcpFastOpen", "tcp-fast-open", "tfo"],
+                ) {
+                    o.insert("tcp_fast_open".into(), json!(v));
+                }
+                // Stored detour tag, or a clash dialer-proxy name
+                // mapped to the same-named sing-box detour.
+                let chain_target = {
+                    let d = node_detour(n);
+                    if d.is_empty() {
+                        node_dialer_proxy(n)
+                    } else {
+                        d
+                    }
+                };
                 if let Some((host, stls_pwd, version)) = shadowtls_params(n) {
                     // sing-box models ShadowTLS as its own outbound the
                     // ss outbound detours through. ShadowTLS is
@@ -2072,12 +2216,20 @@ fn render_singbox_json_ctx(
                         "enabled": true,
                         "server_name": host,
                     });
-                    let fp = node_fingerprint(n);
+                    if node_insecure(n) {
+                        tls["insecure"] = json!(true);
+                    }
+                    let cert_fp = node_cert_fingerprint(n);
+                    if !cert_fp.is_empty() {
+                        tls["certificate_public_key_sha256"] =
+                            json!([singbox_cert_pin(cert_fp)]);
+                    }
+                    let fp = shadowtls_fingerprint(n);
                     tls["utls"] = json!({
                         "enabled": true,
-                        "fingerprint": if fp.is_empty() { "chrome" } else { fp },
+                        "fingerprint": if fp.is_empty() { "chrome".to_string() } else { fp },
                     });
-                    outbounds.push(json!({
+                    let mut stls = json!({
                         "type": "shadowtls",
                         "tag": stls_tag,
                         "server": n.server,
@@ -2085,17 +2237,28 @@ fn render_singbox_json_ctx(
                         "version": version,
                         "password": stls_pwd,
                         "tls": tls,
-                    }));
+                    });
+                    // A further chain target hangs off the
+                    // shadowtls outbound, not the ss one.
+                    if !chain_target.is_empty() {
+                        stls["detour"] = json!(chain_target);
+                    }
+                    outbounds.push(stls);
                     o.insert("detour".into(), json!(stls_tag));
                     o.remove("server");
                     o.remove("server_port");
-                } else if let Some((plugin, plugin_opts)) = ss_plugin_sip003(n) {
-                    // SIP003 dialect: obfs is `obfs-local` with
-                    // `obfs=http;obfs-host=..` opts, never clash's
-                    // `obfs` + `mode=http;host=..`.
-                    o.insert("plugin".into(), json!(plugin));
-                    if !plugin_opts.is_empty() {
-                        o.insert("plugin_opts".into(), json!(plugin_opts));
+                } else {
+                    if let Some((plugin, plugin_opts)) = ss_plugin_sip003(n) {
+                        // SIP003 dialect: obfs is `obfs-local` with
+                        // `obfs=http;obfs-host=..` opts, never clash's
+                        // `obfs` + `mode=http;host=..`.
+                        o.insert("plugin".into(), json!(plugin));
+                        if !plugin_opts.is_empty() {
+                            o.insert("plugin_opts".into(), json!(plugin_opts));
+                        }
+                    }
+                    if !chain_target.is_empty() {
+                        o.insert("detour".into(), json!(chain_target));
                     }
                 }
             }
@@ -2195,6 +2358,17 @@ fn render_singbox_json_ctx(
             // outbound for them here; skip instead of emitting an
             // invalid type that breaks the whole profile.
             _ => continue,
+        }
+        if !o.contains_key("detour") && n.protocol != "shadowsocks" {
+            let d = node_detour(n);
+            let d = if d.is_empty() {
+                node_dialer_proxy(n)
+            } else {
+                d
+            };
+            if !d.is_empty() {
+                o.insert("detour".into(), json!(d));
+            }
         }
         if chain && chain_role(n) == "landing" && !o.contains_key("detour") {
             o.insert("detour".into(), json!("中转节点"));
@@ -2391,6 +2565,19 @@ fn push_kv(parts: &mut Vec<String>, k: &str, v: &str) {
 /// ShadowTLS v2/v3 via `shadow-tls-password/-sni/-version`; QX has
 /// no ShadowTLS syntax. Any other plugin (v2ray-plugin, kcptun,
 /// restls, ...) is skipped rather than emitted as plain SS.
+/// Stored chain target (clash dialer-proxy / sing-box detour tag)
+/// for text formats: Surge expresses it as underlying-proxy,
+/// Loon/QX cannot and must skip the node with a comment instead
+/// of silently emitting it as direct.
+fn text_chain_target(n: &ShareNode) -> &str {
+    let d = node_dialer_proxy(n);
+    if d.is_empty() {
+        node_detour(n)
+    } else {
+        d
+    }
+}
+
 fn text_ss_skip(n: &ShareNode, format: &str) -> bool {
     if n.protocol != "shadowsocks" {
         return false;
@@ -2529,12 +2716,7 @@ fn render_surge_ctx(
                 format!("{} = anytls, {}, {}", f.name, f.server, f.port)
             }
             "shadowsocks" => {
-                let method = sanitize_surge_token(
-                    n.settings
-                        .get("method")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("aes-256-gcm"),
-                );
+                let method = sanitize_surge_token(&node_ss_method(n));
                 push_kv(&mut parts, "encrypt-method", &method);
                 push_kv(&mut parts, "password", &f.pwd);
                 // simple-obfs -> Surge obfs params (any stored
@@ -2555,8 +2737,11 @@ fn render_surge_ctx(
                     );
                     push_kv(&mut parts, "shadow-tls-sni", &sanitize_kv_value(&host));
                     parts.push(format!("shadow-tls-version={version}"));
+                    if node_insecure(n) {
+                        parts.push("skip-cert-verify=true".into());
+                    }
                 } else {
-                    parts.push("udp-relay=true".into());
+                    parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 }
                 format!("{} = ss, {}, {}", f.name, f.server, f.port)
             }
@@ -2587,7 +2772,13 @@ fn render_surge_ctx(
             }
             _ => continue,
         };
-        if chain && chain_role(n) == "landing" {
+        let chain_target = text_chain_target(n);
+        if !chain_target.is_empty() {
+            parts.push(format!(
+                "underlying-proxy={}",
+                sanitize_surge_token(chain_target)
+            ));
+        } else if chain && chain_role(n) == "landing" {
             parts.push("underlying-proxy=中转节点".into());
         }
         if parts.is_empty() {
@@ -2681,6 +2872,14 @@ fn render_loon_ctx(
         {
             continue;
         }
+        if !text_chain_target(n).is_empty() {
+            lines.push(format!(
+                "# {} skipped: dialer-proxy/detour '{}' cannot be expressed in Loon",
+                sanitize_kv_value(name),
+                sanitize_kv_value(text_chain_target(n))
+            ));
+            continue;
+        }
         let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
             continue;
@@ -2726,7 +2925,7 @@ fn render_loon_ctx(
                 push_kv(&mut parts, "flow", valid_vless_flow(n).unwrap_or(""));
                 push_kv(&mut parts, "public-key", &sanitize_kv_value(node_public_key(n)));
                 push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
-                parts.push("udp=true".into());
+                parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!("{} = vless, {}, {}, {}", f.name, f.server, f.port, quoted(&f.uuid))
             }
             "vmess" => {
@@ -2761,12 +2960,7 @@ fn render_loon_ctx(
                 format!("{} = trojan, {}, {}, {}", f.name, f.server, f.port, quoted(&f.pwd))
             }
             "shadowsocks" => {
-                let method = sanitize_surge_token(
-                    n.settings
-                        .get("method")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("aes-256-gcm"),
-                );
+                let method = sanitize_surge_token(&node_ss_method(n));
                 // simple-obfs -> Loon obfs-name/host/uri (any stored
                 // representation); unsupported plugins were skipped
                 // by text_ss_skip instead of being dropped silently.
@@ -2785,8 +2979,11 @@ fn render_loon_ctx(
                     );
                     push_kv(&mut parts, "shadow-tls-sni", &sanitize_kv_value(&host));
                     parts.push(format!("shadow-tls-version={version}"));
+                    if node_insecure(n) {
+                        parts.push("skip-cert-verify=true".into());
+                    }
                 } else {
-                    parts.push("udp=true".into());
+                    parts.push(format!("udp={}", node_udp_enabled(n)));
                 }
                 format!(
                     "{} = ss, {}, {}, {}, {}",
@@ -2967,6 +3164,14 @@ fn render_qx_ctx(
         {
             continue;
         }
+        if !text_chain_target(n).is_empty() {
+            lines.push(format!(
+                "# {} skipped: dialer-proxy/detour '{}' cannot be expressed in Quantumult X",
+                sanitize_kv_value(name),
+                sanitize_kv_value(text_chain_target(n))
+            ));
+            continue;
+        }
         let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
             continue;
@@ -3024,7 +3229,7 @@ fn render_qx_ctx(
                 push_kv(&mut parts, "vless-flow", valid_vless_flow(n).unwrap_or(""));
                 push_kv(&mut parts, "public-key", &sanitize_kv_value(node_public_key(n)));
                 push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("vless={addr}")
             }
             "vmess" => {
@@ -3058,12 +3263,7 @@ fn render_qx_ctx(
                 format!("trojan={addr}")
             }
             "shadowsocks" => {
-                let method = sanitize_surge_token(
-                    n.settings
-                        .get("method")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("aes-256-gcm"),
-                );
+                let method = sanitize_surge_token(&node_ss_method(n));
                 push_kv(&mut parts, "method", &method);
                 push_kv(&mut parts, "password", &f.pwd);
                 // simple-obfs -> QX obfs=http|tls + host/uri (any
@@ -3075,7 +3275,7 @@ fn render_qx_ctx(
                     push_kv(&mut parts, "obfs-host", &sanitize_kv_value(&host));
                     push_kv(&mut parts, "obfs-uri", &sanitize_kv_value(&path));
                 }
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("shadowsocks={addr}")
             }
             "hysteria2" => {
@@ -3211,7 +3411,7 @@ pub fn parse_id_list(csv: &str) -> Vec<i64> {
 mod tests {
     use super::*;
 
-    fn sample_node(name: &str, proto: &str, region: &str) -> ShareNode {
+    pub(super) fn sample_node(name: &str, proto: &str, region: &str) -> ShareNode {
         ShareNode {
             id: 1,
             name: name.into(),
@@ -4509,6 +4709,7 @@ pub fn summarize_template(kind: &str, content: &str, node_names: &[String]) -> R
 #[cfg(test)]
 mod template_tests {
     use super::*;
+    use super::tests::sample_node;
 
     fn node(name: &str) -> ShareNode {
         ShareNode {
@@ -4970,5 +5171,169 @@ mod template_tests {
         assert!(qx.contains("tag=AB #2"), "{qx}");
         assert!(qx.contains("tag=DIRECT #2"), "{qx}");
         assert!(!qx.lines().any(|l| l.ends_with("tag=DIRECT")), "{qx}");
+    }
+
+    #[test]
+    fn vless_packet_cert_mlkem_udp_xhttp_all_formats() {
+        let mut n = sample_node("VL", "vless", "JP");
+        n.settings = json!({
+            "uuid": "u1", "packetEncoding": "packetaddr", "udp": false,
+            "supportX25519Mlkem768": false
+        });
+        n.transport = json!({ "type": "xhttp", "path": "/xh", "host": "cdn.example.com", "mode": "stream-one" });
+        n.security = json!({
+            "type": "reality", "sni": "cdn.example.com",
+            "realityPublicKey": "PUBKEY", "realityShortIds": ["abcd"],
+            "fingerprint": "firefox",
+            "certFingerprint": "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+        });
+        let (yaml, _) = render_subscription_body(&[n.clone()], "clash", None, None, None);
+        assert!(yaml.contains("packet-encoding: packetaddr"), "{yaml}");
+        assert!(yaml.contains("udp: false"), "{yaml}");
+        assert!(yaml.contains("client-fingerprint: firefox"), "{yaml}");
+        assert!(yaml.contains("fingerprint: AA:BB"), "{yaml}");
+        assert!(yaml.contains("support-x25519mlkem768: false"), "{yaml}");
+        assert!(yaml.contains("mode: stream-one"), "{yaml}");
+
+        // sing-box skips xhttp; the same node over tcp keeps
+        // packet_encoding, network tcp and the cert pin.
+        let mut tcp = n.clone();
+        tcp.transport = json!({ "type": "tcp" });
+        let (body, _) = render_subscription_body(&[tcp], "singbox", None, None, None);
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        let vl = doc["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "VL").unwrap();
+        assert_eq!(vl["packet_encoding"], "packetaddr");
+        assert_eq!(vl["network"], "tcp");
+        assert_eq!(vl["tls"]["utls"]["fingerprint"], "firefox");
+        let pin = vl["tls"]["certificate_public_key_sha256"][0].as_str().unwrap();
+        assert!(!pin.contains(':'), "{pin}");
+
+        // Defaults: xudp packet encoding, mlkem support on.
+        let plain = sample_node("VL2", "vless", "JP");
+        let (yaml, _) = render_subscription_body(&[plain], "clash", None, None, None);
+        assert!(yaml.contains("packet-encoding: xudp"), "{yaml}");
+        assert!(yaml.contains("support-x25519mlkem768: true"), "{yaml}");
+
+        // Loon/QX must not claim UDP for udp:false.
+        let mut loon_node = n.clone();
+        loon_node.transport = json!({ "type": "tcp" });
+        let (loon, _) = render_subscription_body(&[loon_node.clone()], "loon", None, None, None);
+        assert!(loon.contains("udp=false"), "{loon}");
+        assert!(!loon.contains("udp=true"), "{loon}");
+        let (qx, _) = render_subscription_body(&[loon_node], "qx", None, None, None);
+        assert!(qx.contains("udp-relay=false"), "{qx}");
+    }
+
+    #[test]
+    fn ss_knobs_method_chain_all_formats() {
+        let mut n = sample_node("SS", "shadowsocks", "JP");
+        n.settings = json!({
+            "method": "chacha20-ietf-poly1305", "password": "secret",
+            "udp": false, "udpOverTcp": true, "udpOverTcpVersion": 1,
+            "multiplex": true, "tcpFastOpen": true, "detour": "relay-b"
+        });
+        n.security = json!({ "type": "none" });
+        let (yaml, _) = render_subscription_body(&[n.clone()], "clash", None, None, None);
+        assert!(yaml.contains("cipher: chacha20-poly1305"), "{yaml}");
+        assert!(yaml.contains("udp: false"), "{yaml}");
+        assert!(yaml.contains("udp-over-tcp: true"), "{yaml}");
+        assert!(yaml.contains("udp-over-tcp-version: 1"), "{yaml}");
+        assert!(yaml.contains("smux:"), "{yaml}");
+        assert!(yaml.contains("enabled: true"), "{yaml}");
+        assert!(yaml.contains("tfo: true"), "{yaml}");
+        // detour tag maps to a same-named dialer-proxy.
+        assert!(yaml.contains("dialer-proxy: relay-b"), "{yaml}");
+
+        let (body, _) = render_subscription_body(&[n.clone()], "singbox", None, None, None);
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        let ss = doc["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "SS").unwrap();
+        assert_eq!(ss["method"], "chacha20-poly1305");
+        assert_eq!(ss["network"], "tcp");
+        assert_eq!(ss["udp_over_tcp"], json!({ "enabled": true, "version": 1 }));
+        assert_eq!(
+            ss["multiplex"],
+            json!({ "enabled": true, "protocol": "smux", "padding": true })
+        );
+        assert_eq!(ss["tcp_fast_open"], true);
+        assert_eq!(ss["detour"], "relay-b");
+
+        // Surge expresses the chain; Loon/QX skip with a comment
+        // instead of silently emitting the node as direct.
+        let (surge, _) = render_subscription_body(&[n.clone()], "surge", None, None, None);
+        assert!(surge.contains("encrypt-method=chacha20-poly1305"), "{surge}");
+        assert!(surge.contains("udp-relay=false"), "{surge}");
+        assert!(surge.contains("underlying-proxy=relay-b"), "{surge}");
+        for fmt in ["loon", "qx"] {
+            let (body, _) = render_subscription_body(&[n.clone()], fmt, None, None, None);
+            assert!(body.contains("skipped"), "{fmt}: {body}");
+            assert!(body.contains("relay-b"), "{fmt}: {body}");
+            assert!(!body.contains("secret"), "{fmt}: {body}");
+        }
+
+        // Missing method defaults to SS-2022 everywhere.
+        let mut bare = sample_node("SS2", "shadowsocks", "JP");
+        bare.settings = json!({ "password": "c2VjcmV0" });
+        bare.security = json!({ "type": "none" });
+        let (yaml, _) = render_subscription_body(&[bare.clone()], "clash", None, None, None);
+        assert!(yaml.contains("cipher: 2022-blake3-aes-128-gcm"), "{yaml}");
+        let (surge, _) = render_subscription_body(&[bare], "surge", None, None, None);
+        assert!(surge.contains("encrypt-method=2022-blake3-aes-128-gcm"), "{surge}");
+    }
+
+    #[test]
+    fn shadowtls_handshake_fingerprint_insecure_all_formats() {
+        let mut n = sample_node("STLS", "shadowsocks", "JP");
+        n.settings = json!({
+            "method": "aes-256-gcm", "password": "secret", "detour": "relay-c"
+        });
+        n.security = json!({
+            "type": "shadowtls", "sni": "www.example.com",
+            "shadowTlsHandshakeHost": "handshake.example.com",
+            "shadowTlsPassword": "stlspw", "shadowTlsVersion": 3,
+            "shadowTlsFingerprint": "ios", "insecure": true
+        });
+        let (yaml, _) = render_subscription_body(&[n.clone()], "clash", None, None, None);
+        assert!(yaml.contains("plugin: shadow-tls"), "{yaml}");
+        assert!(yaml.contains("host: handshake.example.com"), "{yaml}");
+        assert!(yaml.contains("fingerprint: ios"), "{yaml}");
+        assert!(yaml.contains("client-fingerprint: ios"), "{yaml}");
+        assert!(yaml.contains("skip-cert-verify: true"), "{yaml}");
+        assert!(yaml.contains("udp: false"), "{yaml}");
+        assert!(yaml.contains("dialer-proxy: relay-c"), "{yaml}");
+
+        let (body, _) = render_subscription_body(&[n.clone()], "singbox", None, None, None);
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        let outbounds = doc["outbounds"].as_array().unwrap();
+        let ss = outbounds.iter().find(|o| o["tag"] == "STLS").unwrap();
+        assert_eq!(ss["detour"], "STLS-shadowtls");
+        assert_eq!(ss["network"], "tcp");
+        let stls = outbounds.iter().find(|o| o["tag"] == "STLS-shadowtls").unwrap();
+        assert_eq!(stls["version"], 3);
+        assert_eq!(stls["tls"]["server_name"], "handshake.example.com");
+        assert_eq!(stls["tls"]["insecure"], true);
+        assert_eq!(stls["tls"]["utls"]["fingerprint"], "ios");
+        // Further chain hangs off the shadowtls outbound.
+        assert_eq!(stls["detour"], "relay-c");
+
+        let (surge, _) = render_subscription_body(&[n.clone()], "surge", None, None, None);
+        assert!(surge.contains("shadow-tls-sni=handshake.example.com"), "{surge}");
+        assert!(surge.contains("shadow-tls-version=3"), "{surge}");
+        assert!(surge.contains("skip-cert-verify=true"), "{surge}");
+        // Without the detour, Loon renders the ShadowTLS params.
+        let mut loon_node = n.clone();
+        loon_node.settings = json!({ "method": "aes-256-gcm", "password": "secret" });
+        let (loon, _) = render_subscription_body(&[loon_node], "loon", None, None, None);
+        assert!(loon.contains("shadow-tls-sni=handshake.example.com"), "{loon}");
+        assert!(loon.contains("shadow-tls-version=3"), "{loon}");
+        assert!(loon.contains("skip-cert-verify=true"), "{loon}");
+        assert!(!loon.contains("udp=true"), "{loon}");
+        // Surge keeps the chain as underlying-proxy.
+        let (surge, _) = render_subscription_body(&[n.clone()], "surge", None, None, None);
+        assert!(surge.contains("underlying-proxy=relay-c"), "{surge}");
+        // Loon cannot express the detour: skipped with a comment.
+        let (loon, _) = render_subscription_body(&[n.clone()], "loon", None, None, None);
+        assert!(loon.contains("skipped"), "{loon}");
     }
 }
