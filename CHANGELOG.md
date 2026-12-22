@@ -29,6 +29,8 @@
 - rc 分支合并 main v4.1.7 + 安全修复（TOTP fail-closed、确认限流、日志脱敏、恢复码熵）并保留拓扑功能（linkscope 前端、拓扑采样、link_anomaly 通知、隧道分段质量）；慢接口聚合、probe null、自升级等 main 修复一并保留
 
 
+- 迁移事前审计三处修复：安装脚本递归 chown 排除 sing-box `acme` 证书库（内核属主、私钥 0600），agent 启动递归自愈 acme 子树属主/权限；tune 持久化改为原地截断写（unit 只放行单个 tune 文件，原子 rename/删除在 ProtectSystem=strict 下必失败），restore 清空不删文件；安装脚本检测 `flyx-agent.service.d/*.conf` drop-in 并在改动前中止，启动验证增加 AmbientCapabilities 实测
+
 - 面板一键安装脚本与 `install-agent.sh` 对齐：嵌入同一 canonical agent unit（非 root `flyx-agent` 用户、AmbientCapabilities、完整 CapabilityBoundingSet 含 CAP_CHOWN、sysctl tune 文件与完整沙箱）；存量 root 形态节点重跑安装脚本安全迁移（备份、停服迁移属主、保留同节点 config、启动验证、失败自动回滚），面板内 agent 升级不强制改单元
 
 - 面板内在线升级：设置页检查更新后点升级按钮升级面板自身——确认已发布 Release、官方包 checksums SHA-256 校验、安全解包与 `--version` 冒烟后由 root systemd path-unit helper 应用（固定路径白名单、备份、健康检查失败自动回滚）；降级需二次确认；旧版本首次启用需以 root 重跑一次 `install-panel.sh` 安装触发单元

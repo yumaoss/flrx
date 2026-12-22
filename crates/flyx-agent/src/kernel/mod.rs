@@ -3133,10 +3133,129 @@ fn ensure_acme_writable_dir(dir: &Path, kernel_ids: Option<(u32, u32)>) -> Resul
     match kernel_ids {
         Some((kernel_uid, _kernel_gid)) => {
             let egid = unsafe { libc::getegid() };
-            ensure_kernel_writable_dir(dir, Some((kernel_uid, egid)), 0o750, true)
+            ensure_kernel_writable_dir(dir, Some((kernel_uid, egid)), 0o750, true)?;
         }
-        None => ensure_kernel_writable_dir(dir, None, 0o700, false),
+        None => ensure_kernel_writable_dir(dir, None, 0o700, false)?,
     }
+    // The subtree must be normalized too, not just the top dir:
+    // walk_permissions skips acme entirely, so a recursive chown
+    // outside the agent (the v4.1.16 one-click migration script
+    // chowned the whole data dir to flyx-agent) left certs/keys
+    // agent-owned 0600 — the kernel uid could not read its own
+    // private key and the TLS inbound never came up, while the
+    // top dir looked correct. Self-heal contents here; a denied
+    // chown/chmod is permission-shaped and triggers root repair,
+    // whose script applies the same acme shape.
+    normalize_acme_tree(dir, kernel_ids)
+}
+
+/// Desired (uid, gid, mode) for one acme entry — the same shape
+/// KERNEL_REPAIR_SCRIPT applies: dirs and certs kernel-owned,
+/// agent-group readable (cert-presence inspection); private keys
+/// and everything else kernel-owned 0600. AsAgent the agent is
+/// the kernel: plain 0700/0600.
+fn acme_entry_target(
+    is_dir: bool,
+    is_crt: bool,
+    kernel_ids: Option<(u32, u32)>,
+    euid: u32,
+    egid: u32,
+) -> (u32, u32, u32) {
+    match kernel_ids {
+        Some((kernel_uid, kernel_gid)) => {
+            if is_dir {
+                (kernel_uid, egid, 0o750)
+            } else if is_crt {
+                (kernel_uid, egid, 0o640)
+            } else {
+                (kernel_uid, kernel_gid, 0o600)
+            }
+        }
+        None => {
+            if is_dir {
+                (euid, egid, 0o700)
+            } else {
+                (euid, egid, 0o600)
+            }
+        }
+    }
+}
+
+fn normalize_acme_tree(dir: &Path, kernel_ids: Option<(u32, u32)>) -> Result<()> {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Top dir kernel-owned but agent-unreadable (legacy
+            // kernel:kernel 0700 accepted by ensure above): the
+            // contents are the kernel's own store and usable as
+            // is; inspection degrades to Unknown elsewhere.
+            warn!(
+                dir = %dir.display(),
+                "acme dir not readable by agent; accepting subtree as-is"
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("读取 {} 失败", dir.display())),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            // Fail closed like walk_permissions: never chown/chmod
+            // through a link planted in the kernel-writable store.
+            bail!(
+                "内核路径 {} 是符号链接，拒绝启动内核；请检查并移除后重试",
+                path.display()
+            );
+        }
+        if !meta.is_dir() && !meta.is_file() {
+            continue;
+        }
+        let is_crt = path.extension().is_some_and(|e| e == "crt");
+        let (uid, gid, mode) = acme_entry_target(meta.is_dir(), is_crt, kernel_ids, euid, egid);
+        // Already kernel-owned with a mode no broader than desired
+        // (legacy kernel:kernel 0700/0600): usable as-is even if
+        // the group is not the exact shape and chown is denied.
+        let usable = meta.uid() == uid
+            && kernel_privs::mode_within(meta.permissions().mode(), mode)
+            && (!meta.is_dir() || meta.permissions().mode() & 0o700 == 0o700);
+        // chmod before chown: while the entry is still agent-owned
+        // (migration case) the agent can chmod it; after chown to
+        // the kernel uid it could not (no CAP_FOWNER).
+        if meta.permissions().mode() & 0o7777 != mode {
+            if let Err(e) =
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            {
+                if matches!(e.raw_os_error(), Some(1) | Some(13)) && usable {
+                    warn!(
+                        path = %path.display(),
+                        "acme entry already usable; accepting without chmod (no CAP_FOWNER)"
+                    );
+                } else {
+                    return Err(e)
+                        .with_context(|| format!("设置 {} 权限失败", path.display()));
+                }
+            }
+        }
+        if meta.uid() != uid || meta.gid() != gid {
+            if let Err(e) = chown(&path, Some(uid), Some(gid)) {
+                if matches!(e.raw_os_error(), Some(1) | Some(13)) && usable {
+                    warn!(
+                        path = %path.display(),
+                        "acme entry already usable; accepting without chown (no CAP_CHOWN)"
+                    );
+                } else {
+                    return Err(e).with_context(|| format!("chown {} 失败", path.display()));
+                }
+            }
+        }
+        if meta.is_dir() {
+            normalize_acme_tree(&path, kernel_ids)?;
+        }
+    }
+    Ok(())
 }
 
 async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
@@ -4864,6 +4983,59 @@ mod tests {
         std::fs::set_permissions(&acme, std::fs::Permissions::from_mode(0o700)).unwrap();
         let euid = unsafe { libc::geteuid() };
         ensure_acme_writable_dir(&acme, Some((euid, 61101))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acme_tree_normalized_recursively() {
+        // Migration chown -R left the whole acme store agent-owned
+        // with loose modes: ensure must fix contents recursively,
+        // not just the top dir — dirs/certs agent-group readable,
+        // private keys 0600 kernel-owned.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_eq!(
+            acme_entry_target(true, false, Some((61101, 61101)), 1000, 1000),
+            (61101, 1000, 0o750)
+        );
+        assert_eq!(
+            acme_entry_target(false, true, Some((61101, 61101)), 1000, 1000),
+            (61101, 1000, 0o640)
+        );
+        assert_eq!(
+            acme_entry_target(false, false, Some((61101, 61101)), 1000, 1000),
+            (61101, 61101, 0o600)
+        );
+        assert_eq!(acme_entry_target(true, false, None, 1000, 1001), (1000, 1001, 0o700));
+        assert_eq!(acme_entry_target(false, true, None, 1000, 1001), (1000, 1001, 0o600));
+
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-acme-tree-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let acme = dir.join("acme");
+        let sub = acme.join("certificates").join("example.com");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("example.com.crt"), b"cert").unwrap();
+        std::fs::write(sub.join("example.com.key"), b"key").unwrap();
+        for p in [&acme, &acme.join("certificates"), &sub] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        for p in [sub.join("example.com.crt"), sub.join("example.com.key")] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // Kernel uid = self so chown succeeds unprivileged.
+        ensure_acme_writable_dir(&acme, Some((euid, 61101))).unwrap();
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&acme), 0o750);
+        assert_eq!(mode(&sub), 0o750);
+        assert_eq!(std::fs::symlink_metadata(&sub).unwrap().gid(), egid);
+        assert_eq!(mode(&sub.join("example.com.crt")), 0o640);
+        assert_eq!(mode(&sub.join("example.com.key")), 0o600);
+        // Symlink inside the store fails closed.
+        std::os::unix::fs::symlink("/etc/passwd", acme.join("link")).unwrap();
+        assert!(ensure_acme_writable_dir(&acme, Some((euid, 61101))).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

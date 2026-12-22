@@ -74,6 +74,21 @@ for p in /etc/flyx-agent /var/lib/flyx-agent /etc/systemd/system/flyx-agent.serv
     exit 1
   fi
 done
+# Refuse to install over systemd drop-ins: flyx-agent.service.d/*.conf
+# (e.g. a caps.conf stopgap from the legacy root form) overrides the
+# canonical unit's User=/AmbientCapabilities= and would silently
+# survive the migration. Abort before touching anything; the
+# operator moves it aside deliberately.
+for _d in /etc/systemd/system/flyx-agent.service.d /run/systemd/system/flyx-agent.service.d /usr/lib/systemd/system/flyx-agent.service.d; do
+  if [ -d "$_d" ]; then
+    for _f in "$_d"/*.conf; do
+      [ -e "$_f" ] || continue
+      echo "拒绝安装: 检测到 systemd drop-in $_f，它会覆盖新 unit 的 User=/AmbientCapabilities=" >&2
+      echo "请先移走或备份该文件（systemctl cat flyx-agent 可查看全部覆盖），再重跑安装脚本（现有安装未改动）" >&2
+      exit 1
+    done
+  fi
+done
 if ! ensure_system_user flyx-agent; then
   echo "无法创建系统用户 flyx-agent，agent 服务将无法启动，请手动创建后重试（现有安装未改动）" >&2
   exit 1
@@ -195,6 +210,18 @@ TUNE_PATH="/etc/sysctl.d/99-flyx-tune.conf"
 # again for a legacy root unit, whose capability-restricted root
 # has no CAP_DAC_OVERRIDE to read flyx-agent-owned 0700 dirs).
 # Root-only: the config copy contains the node secret.
+# Recursive chown that never touches the sing-box ACME store:
+# kernels/singbox/acme/** is kernel-uid-owned (private keys 0600);
+# chowning it to flyx-agent/root leaves the kernel unable to read
+# its own key and the TLS inbound down. The agent normalizes the
+# acme subtree itself on every sing-box start.
+chown_tree_excluding_acme() {
+  _owner="$1"; shift
+  for _dir in "$@"; do
+    [ -e "$_dir" ] || continue
+    find "$_dir" -path "$DATA_DIR/kernels/singbox/acme" -prune -o -exec chown -h "$_owner" {} +
+  done
+}
 BACKUP_DIR="$(mktemp -d /root/.flyx-agent-install-backup.XXXXXX)"
 chmod 700 "$BACKUP_DIR"
 HAD_UNIT=0
@@ -219,10 +246,10 @@ rollback_install() {
   if [ "$HAD_CONFIG" = 1 ]; then cp -a "$BACKUP_DIR/config.json" "$CFG_DIR/config.json"; else rm -f "$CFG_DIR/config.json"; fi
   if [ "$HAD_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-flyx-tune.conf" "$TUNE_PATH"; else rm -f "$TUNE_PATH"; fi
   if [ "$HAD_UNIT" = 1 ] && grep -q '^User=flyx-agent' "$UNIT_PATH"; then
-    chown -R flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
+    chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
     if [ "$HAD_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$TUNE_PATH"; fi
   else
-    chown -R root:root "$CFG_DIR" "$DATA_DIR"
+    chown_tree_excluding_acme root:root "$CFG_DIR" "$DATA_DIR"
     if [ "$HAD_TUNE" = 1 ]; then chown root:root "$TUNE_PATH"; fi
   fi
   systemctl daemon-reload
@@ -263,10 +290,11 @@ touch /etc/sysctl.d/99-flyx-tune.conf
 chown flyx-agent:flyx-agent /etc/sysctl.d/99-flyx-tune.conf
 chmod 600 /etc/sysctl.d/99-flyx-tune.conf
 # Migrate an existing root deployment: everything under the config/data
-# dirs becomes flyx-agent-owned. Kernel dirs/configs are re-chowned for
-# the kernel identity on every kernel start, so this is safe to repeat
-# (idempotent on re-install).
-chown -R flyx-agent:flyx-agent /etc/flyx-agent /var/lib/flyx-agent
+# dirs becomes flyx-agent-owned, except the sing-box acme store
+# (kernel-owned; see chown_tree_excluding_acme). Kernel dirs/configs
+# are re-chowned for the kernel identity on every kernel start, so
+# this is safe to repeat (idempotent on re-install).
+chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
 # Preserve an existing config that already targets this panel and
 # node: local policy fields (allow_private_targets,
 # download_hosts) must survive a migration re-run. Anything else
@@ -281,6 +309,9 @@ if [ "$HAD_CONFIG" = 1 ] \
   echo "保留现有 config.json（面板地址/节点密钥/协议一致，含本地策略字段）"
 fi
 if [ "$KEEP_CONFIG" = 0 ]; then
+  if [ "$HAD_CONFIG" = 1 ]; then
+    echo "警告: 现有 config.json 与本次面板地址/密钥/协议不一致，将被重写，allow_private_targets/download_hosts 等本地策略字段会丢失（安装成功后备份即删除，如需保留请先自行备份）" >&2
+  fi
   (
     umask 077
     cat > /etc/flyx-agent/config.json.tmp <<EOF
@@ -311,7 +342,12 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     MAIN_PID="$(systemctl show -p MainPID --value flyx-agent 2>/dev/null || echo 0)"
     if [ -n "$MAIN_PID" ] && [ "$MAIN_PID" != 0 ] && [ -r "/proc/$MAIN_PID/status" ]; then
       RUN_UID="$(awk '/^Uid:/ {print $2}' "/proc/$MAIN_PID/status")"
-      if [ "$RUN_UID" = "$AGENT_UID" ]; then VERIFY_OK=1; break; fi
+      # Ambient caps must actually be held (CHOWN KILL SETGID SETUID
+      # NET_BIND_SERVICE NET_ADMIN NET_RAW): a drop-in overriding
+      # AmbientCapabilities= would pass the uid check alone.
+      CAP_AMB="$(awk '/^CapAmb:/ {print $2}' "/proc/$MAIN_PID/status")"
+      REQUIRED_CAPS=$(( (1<<0) | (1<<5) | (1<<6) | (1<<7) | (1<<10) | (1<<12) | (1<<13) ))
+      if [ "$RUN_UID" = "$AGENT_UID" ] && [ -n "$CAP_AMB" ] && [ $((16#$CAP_AMB & REQUIRED_CAPS)) -eq $REQUIRED_CAPS ]; then VERIFY_OK=1; break; fi
     fi
   fi
   sleep 1

@@ -1113,6 +1113,22 @@ for p in "$CFG_DIR" "$DATA_DIR" "$UNIT_PATH"; do
   fi
 done
 
+# Refuse to install over systemd drop-ins: flyx-agent.service.d/*.conf
+# (e.g. a caps.conf stopgap from the legacy root form) overrides the
+# canonical unit's User=/AmbientCapabilities= and would silently
+# survive the migration. Abort before touching anything; the
+# operator moves it aside deliberately.
+for _d in /etc/systemd/system/flyx-agent.service.d /run/systemd/system/flyx-agent.service.d /usr/lib/systemd/system/flyx-agent.service.d; do
+  if [ -d "$_d" ]; then
+    for _f in "$_d"/*.conf; do
+      [ -e "$_f" ] || continue
+      echo "拒绝安装: 检测到 systemd drop-in $_f，它会覆盖新 unit 的 User=/AmbientCapabilities=" >&2
+      echo "请先移走或备份该文件（systemctl cat flyx-agent 可查看全部覆盖），再重跑安装脚本（现有安装未改动）" >&2
+      exit 1
+    done
+  fi
+done
+
 ensure_system_user() {{
   if id -u "$1" >/dev/null 2>&1; then
     return 0
@@ -1164,6 +1180,18 @@ fi
 # Back up the current install (legacy root form or current form)
 # before the binary is replaced, so a failed migration can roll
 # back. Root-only: the config copy contains the node secret.
+# Recursive chown that never touches the sing-box ACME store:
+# kernels/singbox/acme/** is kernel-uid-owned (private keys 0600);
+# chowning it to flyx-agent/root leaves the kernel unable to read
+# its own key and the TLS inbound down. The agent normalizes the
+# acme subtree itself on every sing-box start.
+chown_tree_excluding_acme() {{
+  _owner="$1"; shift
+  for _dir in "$@"; do
+    [ -e "$_dir" ] || continue
+    find "$_dir" -path "$DATA_DIR/kernels/singbox/acme" -prune -o -exec chown -h "$_owner" {{}} +
+  done
+}}
 BACKUP_DIR="$(mktemp -d /root/.flyx-agent-install-backup.XXXXXX)"
 chmod 700 "$BACKUP_DIR"
 HAD_UNIT=0
@@ -1194,10 +1222,10 @@ rollback_install() {{
   if [ "$HAD_CONFIG" = 1 ]; then cp -a "$BACKUP_DIR/config.json" "$CFG_DIR/config.json"; else rm -f "$CFG_DIR/config.json"; fi
   if [ "$HAD_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-flyx-tune.conf" "$TUNE_PATH"; else rm -f "$TUNE_PATH"; fi
   if [ "$HAD_UNIT" = 1 ] && grep -q '^User=flyx-agent' "$UNIT_PATH"; then
-    chown -R flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
+    chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
     if [ "$HAD_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$TUNE_PATH"; fi
   else
-    chown -R root:root "$CFG_DIR" "$DATA_DIR"
+    chown_tree_excluding_acme root:root "$CFG_DIR" "$DATA_DIR"
     if [ "$HAD_TUNE" = 1 ]; then chown root:root "$TUNE_PATH"; fi
   fi
   systemctl daemon-reload
@@ -1221,8 +1249,9 @@ MIGRATION_STARTED=1
 
 # Stop the existing agent before the ownership migration so it
 # does not write state mid-chown. Kernel dirs/configs are
-# re-chowned for the kernel identity on every kernel start, so
-# the recursive chown is safe (same as scripts/install-agent.sh).
+# re-chowned for the kernel identity on every kernel start; the
+# recursive chown excludes the sing-box acme store
+# (chown_tree_excluding_acme, same as scripts/install-agent.sh).
 if [ "$WAS_ACTIVE" = 1 ]; then systemctl stop flyx-agent; fi
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
 chmod 700 "$CFG_DIR" "$DATA_DIR"
@@ -1246,6 +1275,9 @@ if [ "$HAD_CONFIG" = 1 ] \
   echo "保留现有 config.json（面板地址/节点密钥/协议一致，含本地策略字段）"
 fi
 if [ "$KEEP_CONFIG" = 0 ]; then
+  if [ "$HAD_CONFIG" = 1 ]; then
+    echo "警告: 现有 config.json 与本次面板地址/密钥/协议不一致，将被重写，allow_private_targets/download_hosts 等本地策略字段会丢失（安装成功后备份即删除，如需保留请先自行备份）" >&2
+  fi
   (
     umask 077
     cat > "$CFG_DIR/config.json.tmp" <<EOF
@@ -1260,7 +1292,7 @@ EOF
     mv "$CFG_DIR/config.json.tmp" "$CFG_DIR/config.json"
   )
 fi
-chown -R flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
+chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
 chmod 600 "$CFG_DIR/config.json"
 
 cat > "$UNIT_PATH" <<'FLYX_AGENT_UNIT_EOF'
@@ -1279,7 +1311,12 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     MAIN_PID="$(systemctl show -p MainPID --value flyx-agent 2>/dev/null || echo 0)"
     if [ -n "$MAIN_PID" ] && [ "$MAIN_PID" != 0 ] && [ -r "/proc/$MAIN_PID/status" ]; then
       RUN_UID="$(awk '/^Uid:/ {{print $2}}' "/proc/$MAIN_PID/status")"
-      if [ "$RUN_UID" = "$AGENT_UID" ]; then VERIFY_OK=1; break; fi
+      # Ambient caps must actually be held (CHOWN KILL SETGID SETUID
+      # NET_BIND_SERVICE NET_ADMIN NET_RAW): a drop-in overriding
+      # AmbientCapabilities= would pass the uid check alone.
+      CAP_AMB="$(awk '/^CapAmb:/ {{print $2}}' "/proc/$MAIN_PID/status")"
+      REQUIRED_CAPS=$(( (1<<0) | (1<<5) | (1<<6) | (1<<7) | (1<<10) | (1<<12) | (1<<13) ))
+      if [ "$RUN_UID" = "$AGENT_UID" ] && [ -n "$CAP_AMB" ] && [ $((16#$CAP_AMB & REQUIRED_CAPS)) -eq $REQUIRED_CAPS ]; then VERIFY_OK=1; break; fi
     fi
   fi
   sleep 1
@@ -2683,8 +2720,17 @@ mod upgrade_tests {
             "trap cleanup_backup EXIT",
             // Rollback restores everything and ownership per form.
             "rollback_install()",
-            "chown -R root:root \"$CFG_DIR\" \"$DATA_DIR\"",
-            "chown -R flyx-agent:flyx-agent \"$CFG_DIR\" \"$DATA_DIR\"",
+            "chown_tree_excluding_acme root:root \"$CFG_DIR\" \"$DATA_DIR\"",
+            "chown_tree_excluding_acme flyx-agent:flyx-agent \"$CFG_DIR\" \"$DATA_DIR\"",
+            // ACME store excluded from every recursive chown.
+            "find \"$_dir\" -path \"$DATA_DIR/kernels/singbox/acme\" -prune -o -exec chown -h \"$_owner\" {} +",
+            // Drop-ins abort before any mutation.
+            "/etc/systemd/system/flyx-agent.service.d",
+            "检测到 systemd drop-in",
+            // Config rewrite warns about local-policy loss.
+            "本地策略字段会丢失",
+            // Verify checks ambient caps, not just uid.
+            "CapAmb:",
             "trap on_exit EXIT",
             "MIGRATION_STARTED=1",
             // Tune file created and owned by the agent user.
@@ -2700,6 +2746,11 @@ mod upgrade_tests {
         ] {
             assert!(script.contains(needle), "missing {needle}");
         }
+        assert!(!script.contains("chown -R flyx-agent:flyx-agent"));
+        assert!(!script.contains("chown -R root:root"));
+        // Drop-in check precedes user creation and backup.
+        let dropin = script.find("flyx-agent.service.d").unwrap();
+        assert!(dropin < script.find("ensure_system_user()").unwrap());
         // Backup precedes the download block, which precedes the
         // migration/rollback trap.
         let backup = script.find("BACKUP_DIR=").unwrap();
