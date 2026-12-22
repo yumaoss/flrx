@@ -1136,6 +1136,52 @@ export function InboundFormModal({
                       />
                     )}
 
+                    {form.protocol === "anytls" && (
+                      <div className="flex flex-col gap-3">
+                        <Textarea
+                          description="每行一条：stop=N 与序号=min-max（段间可用 c 做检查点）；留空用面板默认方案（非 sing-box 全网默认），只写 stop=0 关闭填充"
+                          label="Padding 方案（可选）"
+                          minRows={4}
+                          placeholder={"stop=8\n0=36-84\n1=120-430\n…"}
+                          value={form.paddingScheme}
+                          variant="bordered"
+                          onChange={(e) => set("paddingScheme", e.target.value)}
+                        />
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <Input
+                            description="秒，留空默认 30"
+                            label="空闲检查间隔"
+                            placeholder="30"
+                            type="number"
+                            value={form.idleSessionCheckInterval}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("idleSessionCheckInterval", e.target.value)
+                            }
+                          />
+                          <Input
+                            description="秒，留空默认 60"
+                            label="空闲会话超时"
+                            placeholder="60"
+                            type="number"
+                            value={form.idleSessionTimeout}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("idleSessionTimeout", e.target.value)
+                            }
+                          />
+                          <Input
+                            description="留空默认 1（保活一条）"
+                            label="最少空闲会话"
+                            placeholder="1"
+                            type="number"
+                            value={form.minIdleSession}
+                            variant="bordered"
+                            onChange={(e) => set("minIdleSession", e.target.value)}
+                          />
+                        </div>
+                      </div>
+                    )}
                     {(form.transportType === "ws" ||
                       form.transportType === "xhttp") && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

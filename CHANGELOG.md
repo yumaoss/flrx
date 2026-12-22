@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- AnyTLS 参数补齐：服务端 `padding_scheme` 可在入站表单配置（逐行校验格式），未配置下发面板默认方案（非 sing-anytls 全网默认，`stop=0` 关闭）；客户端 idle-session（检查间隔/超时/最少空闲会话，默认 30s/60s/1）可配置并下发到 mihomo、sing-box（时长字符串）、分享链接与链式出站，导入的 anytls 链接/Clash/sing-box 节点保留该参数
+
 - 迁移事前审计三处修复：安装脚本递归 chown 排除 sing-box `acme` 证书库（内核属主、私钥 0600），agent 启动递归自愈 acme 子树属主/权限；tune 持久化改为原地截断写（unit 只放行单个 tune 文件，原子 rename/删除在 ProtectSystem=strict 下必失败），restore 清空不删文件；安装脚本检测 `flyx-agent.service.d/*.conf` drop-in 并在改动前中止，启动验证增加 AmbientCapabilities 实测
 
 - 面板一键安装脚本与 `install-agent.sh` 对齐：嵌入同一 canonical agent unit（非 root `flyx-agent` 用户、AmbientCapabilities、完整 CapabilityBoundingSet 含 CAP_CHOWN、sysctl tune 文件与完整沙箱）；存量 root 形态节点重跑安装脚本安全迁移（备份、停服迁移属主、保留同节点 config、启动验证、失败自动回滚），面板内 agent 升级不强制改单元
