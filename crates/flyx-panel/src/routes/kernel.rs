@@ -979,6 +979,90 @@ fn resolve_kernel_type(
     String::new()
 }
 
+/// Keys the inbound form models in settings/security/transport (plus
+/// stored aliases). Mirrors MODELED_*_KEYS in the frontend presets:
+/// on update, a modeled key absent from the payload was cleared by
+/// the user and must not be resurrected from the stored object,
+/// while every unmodeled stored key (fallbacks, imported client
+/// knobs, ...) is preserved so an edit never silently deletes it.
+/// An explicit `null` or `[]` in the payload clears even an
+/// unmodeled key. Derived keys are never preserved: the backend
+/// re-derives or dedicatedly preserves them, and a stale copy would
+/// mismatch a changed private key / provider.
+const MODELED_SETTINGS_KEYS: &[&str] = &[
+    "uuid", "flow", "password", "method", "ssSubscriptionUsers",
+    "snellVersion", "snellMode", "masquerade", "obfsPassword", "obfsType",
+    "obfsMinPacketSize", "obfsMaxPacketSize", "geckoMinPacketSize",
+    "geckoMaxPacketSize", "portHopping", "username",
+    "alterId", "cipher", "decryption", "packetEncoding",
+    "supportX25519Mlkem768", "udp", "udpOverTcp", "udpOverTcpVersion",
+    "multiplex", "tcpFastOpen", "privateKey", "peerPrivateKey",
+    "peerAddress", "mtu", "mieruMultiplexing", "mieruHandshakeMode",
+    "paddingScheme", "idleSessionCheckInterval", "idleSessionTimeout",
+    "minIdleSession", "quic", "congestionControl", "extraHeaders",
+    "insecureConcurrency",
+    "aid", "security", "obfs", "obfs_type", "gecko_min_packet_size",
+    "gecko_max_packet_size", "minPacketSize", "maxPacketSize",
+    "congestion", "congestion_control", "extra_headers",
+    "insecure_concurrency", "udp-over-tcp", "udp_over_tcp",
+];
+const DERIVED_SETTINGS_KEYS: &[&str] = &["publicKey", "peerPublicKey", "encryption"];
+const MODELED_SECURITY_KEYS: &[&str] = &[
+    "type", "sni", "alpn", "fingerprint", "certFingerprint", "certMode",
+    "certFile", "keyFile", "realityDest", "realityPrivateKey",
+    "realityShortIds", "realityMinClientVer", "realityXver",
+    "shadowTlsPassword", "shadowTlsVersion", "shadowTlsHandshakeHost",
+    "shadowTlsFingerprint", "acmeEmail", "acmeDns", "acmeDnsKey",
+    "acmeDnsSecret", "serverName", "pinSHA256",
+];
+const DERIVED_SECURITY_KEYS: &[&str] = &["realityPublicKey", "acmeDnsSet"];
+const MODELED_TRANSPORT_KEYS: &[&str] = &["type", "path", "host", "serviceName", "mode"];
+
+fn merge_preserved_object(
+    cur: &Value,
+    new: Value,
+    modeled: &[&str],
+    derived: &[&str],
+) -> Value {
+    let Some(new_obj) = new.as_object() else {
+        return new;
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(cur_obj) = cur.as_object() {
+        for (k, v) in cur_obj {
+            if modeled.contains(&k.as_str()) || derived.contains(&k.as_str()) {
+                continue;
+            }
+            if v.is_null() {
+                continue;
+            }
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in new_obj {
+        // Explicit clear marker for modeled and unmodeled keys alike.
+        // Empty string is kept: it carries meaning for some fields
+        // (acmeDns "" = HTTP validation, password "" = regenerate).
+        if v.is_null() || v.as_array().is_some_and(|a| a.is_empty()) {
+            out.remove(k);
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Value::Object(out)
+}
+
+/// Drop explicit-clear markers (`null` / `[]`) on create, where there
+/// is nothing stored to clear.
+fn strip_clear_markers(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        obj.retain(|_, val| {
+            !val.is_null() && !val.as_array().is_some_and(|a| a.is_empty())
+        });
+    }
+    v
+}
+
 /// Saved-inbound response. A failed kernel sync (render error,
 /// agent apply failure — e.g. sing-box refusing an ACME config)
 /// must not read as plain success: the row is saved, so this is
@@ -1042,8 +1126,12 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     }
 
     let now = Utc::now().timestamp_millis();
-    let mut settings = req.get("settings").cloned().unwrap_or_else(|| json!({}));
-    let mut security_val = req.get("security").cloned().unwrap_or_else(|| json!({}));
+    let mut settings = strip_clear_markers(
+        req.get("settings").cloned().unwrap_or_else(|| json!({})),
+    );
+    let mut security_val = strip_clear_markers(
+        req.get("security").cloned().unwrap_or_else(|| json!({})),
+    );
     ensure_inbound_credentials(&protocol, &mut settings, &mut security_val, None);
     drop(conn);
     if let Err(e) = ensure_vless_encryption(&state, node_id, &protocol, &mut settings, None).await {
@@ -1059,7 +1147,10 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
             return err_msg(e);
         }
     }
-    let transport = req.get("transport").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+    let transport = strip_clear_markers(
+        req.get("transport").cloned().unwrap_or_else(|| json!({})),
+    )
+    .to_string();
     let security = security_val.to_string();
     let extra = match parse_extra_payload(&req, None) {
         Ok(v) => v,
@@ -1138,8 +1229,29 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
             sync_error = Some(e.to_string());
         }
     }
-    sync_chain_referencers(&state, id).await;
+    let ref_errors = sync_chain_referencers(&state, id).await;
+    if sync_error.is_none() && !ref_errors.is_empty() {
+        sync_error = Some(ref_errors.join("; "));
+    }
     ok_saved(id, sync_error)
+}
+
+/// Transport on update: unmodeled stored keys preserved only when
+/// the transport type is unchanged (they describe that transport).
+fn merged_transport(req: &Value, cur_transport_s: &str) -> Value {
+    let cur: Value = serde_json::from_str(cur_transport_s).unwrap_or_else(|_| json!({}));
+    match req.get("transport") {
+        Some(v) => {
+            let same_type = v.get("type").and_then(|t| t.as_str())
+                == cur.get("type").and_then(|t| t.as_str());
+            if same_type {
+                merge_preserved_object(&cur, v.clone(), MODELED_TRANSPORT_KEYS, &[])
+            } else {
+                strip_clear_markers(v.clone())
+            }
+        }
+        None => cur,
+    }
 }
 
 pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1177,13 +1289,32 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
 
     let cur_settings: Value = serde_json::from_str(&cur_settings_s).unwrap_or_else(|_| json!({}));
     let cur_security: Value = serde_json::from_str(&cur_security_s).unwrap_or_else(|_| json!({}));
-    let mut settings = req.get("settings").cloned().unwrap_or_else(|| cur_settings.clone());
+    // Server-side preservation (double insurance with the frontend
+    // merge): unmodeled stored keys survive, modeled keys the form
+    // cleared stay cleared, explicit null/[] clears anything.
+    let mut settings = match req.get("settings") {
+        Some(v) => merge_preserved_object(
+            &cur_settings,
+            v.clone(),
+            MODELED_SETTINGS_KEYS,
+            DERIVED_SETTINGS_KEYS,
+        ),
+        None => cur_settings.clone(),
+    };
     if protocol == "shadowsocks" && !settings.get("method").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
         if let Some(m) = cur_settings.get("method").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             settings["method"] = json!(m);
         }
     }
-    let mut security_val = req.get("security").cloned().unwrap_or_else(|| cur_security.clone());
+    let mut security_val = match req.get("security") {
+        Some(v) => merge_preserved_object(
+            &cur_security,
+            v.clone(),
+            MODELED_SECURITY_KEYS,
+            DERIVED_SECURITY_KEYS,
+        ),
+        None => cur_security.clone(),
+    };
     ensure_inbound_credentials(&protocol, &mut settings, &mut security_val, Some(&cur_security));
     // Toggling per-subscription SS users changes who knows the server
     // PSK: in shared mode every subscriber held it, in per-user mode
@@ -1262,9 +1393,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             &str_field(&req, &["kernelType"]),
         );
         let extra_val: Value = serde_json::from_str(&extra).unwrap_or_else(|_| json!({}));
-        let transport_val = req.get("transport").cloned().unwrap_or_else(|| {
-            serde_json::from_str(&cur_transport_s).unwrap_or_else(|_| json!({}))
-        });
+        let transport_val = merged_transport(&req, &cur_transport_s);
         if let Err(e) = validate_inbound_combo_pub(
             &ktype, &protocol, &transport_val, &security_val, &settings, &extra_val,
         ) {
@@ -1286,7 +1415,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
                 let l = str_field(&req, &["listen"]);
                 if l.is_empty() { "::".into() } else { l }
             },
-            req.get("transport").map(|v| v.to_string()).unwrap_or_else(|| cur_transport_s.clone()),
+            merged_transport(&req, &cur_transport_s).to_string(),
             security_val.to_string(),
             settings.to_string(),
             str_field(&req, &["shareHost"]),
@@ -1318,6 +1447,10 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             sync_error = Some(e.to_string());
         }
     }
+    let ref_errors = sync_chain_referencers(&state, id).await;
+    if sync_error.is_none() && !ref_errors.is_empty() {
+        sync_error = Some(ref_errors.join("; "));
+    }
     ok_saved(id, sync_error)
 }
 
@@ -1326,19 +1459,23 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
 /// re-render referencers — otherwise their running config keeps the
 /// stale chain outbound (old endpoint/credentials) indefinitely.
 /// A deleted/disabled/SSRF-rejected target renders as block.
-async fn sync_chain_referencers(state: &AppState, target_id: i64) {
+/// Returns one message per failed referencer sync so callers can
+/// surface it instead of claiming the change was delivered.
+async fn sync_chain_referencers(state: &AppState, target_id: i64) -> Vec<String> {
     let kernels: Vec<(i64, i64)> = {
-        let Ok(conn) = state.db.get() else { return };
+        let Ok(conn) = state.db.get() else {
+            return vec!["数据库错误，链式引用入站未下发".into()];
+        };
         let Ok(mut stmt) = conn.prepare(
             "SELECT kernel_id, node_id, outbound_id, split_rules FROM node_inbound WHERE kernel_id > 0 AND id != ?1",
         ) else {
-            return;
+            return vec!["数据库错误，链式引用入站未下发".into()];
         };
         let rows: Vec<(i64, i64, i64, String)> = match stmt.query_map(params![target_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         }) {
             Ok(it) => it.flatten().collect(),
-            Err(_) => return,
+            Err(_) => return vec!["数据库错误，链式引用入站未下发".into()],
         };
         let mut seen = std::collections::HashSet::new();
         rows.into_iter()
@@ -1359,13 +1496,16 @@ async fn sync_chain_referencers(state: &AppState, target_id: i64) {
             .filter(|pair| seen.insert(*pair))
             .collect()
     };
+    let mut errors = Vec::new();
     for (kid, nid) in kernels {
         if state.ws.is_node_online(nid).await {
             if let Err(e) = sync_node_kernel(state, kid).await {
                 tracing::warn!(kernel_id = kid, target = target_id, error = %e, "sync chain referencer failed");
+                errors.push(format!("链式引用入站下发失败: {e}"));
             }
         }
     }
+    errors
 }
 
 pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1435,7 +1575,7 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
             let _ = sync_node_kernel(&state, kid).await;
         }
     }
-    sync_chain_referencers(&state, id).await;
+    let _ = sync_chain_referencers(&state, id).await;
     ok_empty()
 }
 
@@ -1486,7 +1626,7 @@ pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value
             let _ = sync_node_kernel(&state, kid).await;
         }
     }
-    sync_chain_referencers(&state, id).await;
+    let _ = sync_chain_referencers(&state, id).await;
     ok_empty()
 }
 
@@ -1524,37 +1664,121 @@ pub async fn inbound_tags(State(state): State<AppState>, Json(req): Json<Value>)
 
 pub async fn inbound_split(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
-    let rules = req
+    if id <= 0 {
+        return err_msg("入站ID不能为空");
+    }
+    let rules_val = req
         .get("splitRules")
         .or_else(|| req.get("rules"))
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "[]".into());
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let Some(rules_arr) = rules_val.as_array() else {
+        return err_msg("分流规则必须是数组");
+    };
     let default_block = if bool_field(&req, &["defaultBlock"], false) { 1 } else { 0 };
     let outbound_id = i64_field(&req, &["outboundId"], 0);
     let outbound_ip_strategy = {
         let s = str_field(&req, &["outboundIpStrategy"]);
         if s.is_empty() { "auto".into() } else { s }
     };
-    let row = if let Ok(conn) = state.db.get() {
+    // Every chain target named by the default exit or a proxy rule.
+    let mut target_ids: Vec<i64> = Vec::new();
+    if outbound_id > 0 {
+        target_ids.push(outbound_id);
+    }
+    for rule in rules_arr {
+        match rule.get("action").and_then(|a| a.as_str()) {
+            Some("direct") | Some("block") => {}
+            Some("proxy") => {
+                let tid = rule.get("outboundId").and_then(|a| a.as_i64()).unwrap_or(0);
+                if tid <= 0 {
+                    return err_msg("分流规则的 proxy 去向缺少目标入站");
+                }
+                target_ids.push(tid);
+            }
+            _ => return err_msg("分流规则 action 必须是 direct/block/proxy"),
+        }
+    }
+    let chain_configured = default_block == 1 || !target_ids.is_empty() || !rules_arr.is_empty();
+    let (kernel_id, node_id) = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
         let row: Option<(i64, i64)> = conn
             .query_row("SELECT kernel_id, node_id FROM node_inbound WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .ok()
             .flatten();
-        let _ = conn.execute(
+        let Some((kernel_id, node_id)) = row else {
+            return err_msg("入站不存在");
+        };
+        if chain_configured {
+            // Mirror the chain renderer: only xray/sing-box sources can
+            // chain, and snell/mieru/wireguard can never be dialed
+            // (xray also cannot dial hysteria2/tuic/anytls/naive).
+            let source_kernel = resolve_kernel_type(&conn, kernel_id, "");
+            let supported: &[&str] = match source_kernel.as_str() {
+                "xray" => &["vless", "vmess", "trojan", "shadowsocks", "socks", "http"],
+                "singbox" => &[
+                    "vless", "vmess", "trojan", "shadowsocks", "socks", "http",
+                    "hysteria2", "tuic", "anytls", "naive",
+                ],
+                _ => {
+                    return err_msg(
+                        "该入站的内核不支持链式代理/分流（仅 Xray / sing-box 支持），请清空去向与分流规则",
+                    );
+                }
+            };
+            for tid in &target_ids {
+                if *tid == id {
+                    return err_msg("链式代理目标不能是入站自身");
+                }
+                let proto: Option<String> = conn
+                    .query_row(
+                        "SELECT protocol FROM node_inbound WHERE id = ?1",
+                        params![tid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                let Some(proto) = proto else {
+                    return err_msg(format!("链式代理目标入站 {tid} 不存在，请重新选择"));
+                };
+                if !supported.contains(&proto.trim().to_ascii_lowercase().as_str()) {
+                    return err_msg(format!(
+                        "目标入站 {tid} 的协议 {proto} 不能作为 {source_kernel} 链式出站（支持: {}）",
+                        supported.join("/")
+                    ));
+                }
+            }
+        }
+        match conn.execute(
             "UPDATE node_inbound SET split_rules = ?1, default_block = ?2, outbound_id = ?3, outbound_ip_strategy = ?4, updated_time = ?5 WHERE id = ?6",
-            params![rules, default_block, outbound_id, outbound_ip_strategy, Utc::now().timestamp_millis(), id],
-        );
-        row
-    } else {
-        None
+            params![rules_val.to_string(), default_block, outbound_id, outbound_ip_strategy, Utc::now().timestamp_millis(), id],
+        ) {
+            Ok(0) => return err_msg("入站不存在"),
+            Ok(_) => {}
+            Err(e) => return err_code(-2, format!("保存分流失败: {e}")),
+        }
+        (kernel_id, node_id)
     };
-    if let Some((kid, nid)) = row {
-        if kid > 0 && state.ws.is_node_online(nid).await {
-            let _ = sync_node_kernel(&state, kid).await;
+    // A failed sync must not read as success: the row is saved but the
+    // node still runs the old routing, so return an error the UI
+    // toasts (and keeps the dialog open) instead of 已保存并下发.
+    let mut errors: Vec<String> = Vec::new();
+    if kernel_id > 0 && state.ws.is_node_online(node_id).await {
+        if let Err(e) = sync_node_kernel(&state, kernel_id).await {
+            errors.push(e.to_string());
         }
     }
-    sync_chain_referencers(&state, id).await;
+    errors.extend(sync_chain_referencers(&state, id).await);
+    if !errors.is_empty() {
+        return err_msg(format!(
+            "已保存，但下发到节点失败（节点仍运行旧配置）: {}",
+            errors.join("; ")
+        ));
+    }
     ok_empty()
 }
 

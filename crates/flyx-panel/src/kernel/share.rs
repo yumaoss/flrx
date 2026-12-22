@@ -1023,17 +1023,57 @@ pub(crate) fn node_ports(node: &ShareNode) -> String {
     }
 }
 
+/// Security type, lower-cased (`tls` / `reality` / `none` / ...).
+pub(crate) fn node_security_type(node: &ShareNode) -> String {
+    node.security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn node_is_reality(node: &ShareNode) -> bool {
+    node_security_type(node) == "reality"
+}
+
+/// Mieru carrier transport (`TCP` / `UDP`) from whichever field
+/// stored it: transport.type (native + clash import), or the
+/// settings aliases a mierus link / manual entry may carry.
+pub(crate) fn mieru_transport(node: &ShareNode) -> &'static str {
+    let raw = value_str(&node.transport, &["type"])
+        .or_else(|| value_str(&node.settings, &["transport", "mieruTransport", "protocol"]))
+        .unwrap_or("tcp");
+    if raw.trim().eq_ignore_ascii_case("udp") {
+        "UDP"
+    } else {
+        "TCP"
+    }
+}
+
 /// (obfs type, obfs password) for hysteria2 / snell style obfuscation.
+/// The canonical hysteria2 type lives in `settings.obfsType`
+/// (`salamander` | `gecko` | `none`); it wins over the legacy
+/// `obfs` string/object an importer may have stored, so a gecko
+/// node is never re-emitted as salamander. An explicit `none`
+/// disables obfuscation even if a legacy `obfs` value lingers.
 pub(crate) fn node_obfs(node: &ShareNode) -> (String, String) {
-    let ty = value_str(&node.settings, &["obfs"])
-        .or_else(|| {
-            node.settings
-                .get("obfs")
-                .and_then(|o| o.get("type"))
-                .and_then(|v| v.as_str())
-        })
-        .unwrap_or("")
-        .to_string();
+    let ty = match value_str(&node.settings, &["obfsType", "obfs-type", "obfs_type"]) {
+        Some(t) => {
+            let t = t.trim().to_ascii_lowercase();
+            if t == "none" { String::new() } else { t }
+        }
+        None => value_str(&node.settings, &["obfs"])
+            .or_else(|| {
+                node.settings
+                    .get("obfs")
+                    .and_then(|o| o.get("type"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+    };
     let pwd = value_str(&node.settings, &["obfsPassword", "obfs-password"])
         .or_else(|| {
             node.settings
@@ -1138,22 +1178,42 @@ pub fn build_share_uri(
     if node_reality_missing_pbk(node) {
         return None;
     }
+    // No share URI can carry these nodes, so generic/base64 and
+    // Shadowrocket subscriptions skip them instead of handing out a
+    // broken link: WireGuard has no keyless URI form (the generic
+    // `wireguard://host:port` fallback carried no keys at all), and
+    // a token-only TUIC (v4, no uuid) has no tuic:// form clients
+    // accept as v5. Mihomo still emits both (token / wireguard).
+    if node.protocol == "wireguard" {
+        return None;
+    }
+    if node.protocol == "tuic" && effective_uuid(node, uuid_override).is_empty() {
+        return None;
+    }
+    // Hysteria2 obfuscation we cannot name (unknown type, or a type
+    // with no password) must not degrade to plain/salamander.
+    if node.protocol == "hysteria2" {
+        let (obfs_ty, obfs_pwd) = node_obfs(node);
+        if !obfs_ty.is_empty() && (obfs_pwd.is_empty() || !matches!(obfs_ty.as_str(), "salamander" | "gecko")) {
+            return None;
+        }
+    }
     let name_enc = urlencoding::encode(&node.name);
     let uuid = effective_uuid(node, uuid_override);
     let password_owned = effective_client_password(node, pwd_override);
     let password = password_owned.as_str();
     let host = format_host(&node.server);
     let port = node.port;
-    let sec_type = node
-        .security
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("none");
-    let net_type = node
+    let sec_owned = node_security_type(node);
+    let sec_type = sec_owned.as_str();
+    let net_owned = node
         .transport
         .get("type")
         .and_then(|v| v.as_str())
-        .unwrap_or("tcp");
+        .unwrap_or("tcp")
+        .trim()
+        .to_ascii_lowercase();
+    let net_type = net_owned.as_str();
     let sni = node_sni(node);
 
     Some(match node.protocol.as_str() {
@@ -1217,12 +1277,29 @@ pub fn build_share_uri(
                 "type": value_str(&node.transport, &["headerType"]).unwrap_or("none"),
                 "host": transport_host(node),
                 "path": path,
-                "tls": if sec_type == "tls" { "tls" } else { "" },
+                // Reality rides the TLS layer in the vmess JSON:
+                // tls="tls" plus pbk/sid (and security="reality"
+                // for parsers that key off it) instead of the
+                // historical tls="" that dropped Reality entirely.
+                "tls": if sec_type == "tls" || sec_type == "reality" { "tls" } else { "" },
                 "sni": sni,
             });
+            if sec_type == "reality" {
+                obj["security"] = json!("reality");
+                obj["pbk"] = json!(node_public_key(node));
+                let sid = node_short_id(node);
+                if !sid.is_empty() {
+                    obj["sid"] = json!(sid);
+                }
+            }
+            if value_bool(&node.settings, &["udp"]) == Some(false) {
+                obj["udp"] = json!(false);
+            }
             let fp = node_fingerprint(node);
             if !fp.is_empty() {
                 obj["fp"] = json!(fp);
+            } else if sec_type == "reality" {
+                obj["fp"] = json!("chrome");
             }
             if node_insecure(node) {
                 obj["allowInsecure"] = json!(true);
@@ -1241,6 +1318,9 @@ pub fn build_share_uri(
             ];
             push_tls_params(&mut params, node, sec_type);
             push_transport_params(&mut params, node, net_type);
+            if value_bool(&node.settings, &["udp"]) == Some(false) {
+                params.push("udp=0".into());
+            }
             format!(
                 "trojan://{}@{host}:{port}?{}#{name_enc}",
                 urlencoding::encode(password),
@@ -1348,6 +1428,9 @@ pub fn build_share_uri(
             params.push(format!("idle-session-check-interval={check}"));
             params.push(format!("idle-session-timeout={timeout}"));
             params.push(format!("min-idle-session={min_idle}"));
+            if value_bool(&node.settings, &["udp"]) == Some(false) {
+                params.push("udp=0".into());
+            }
             let q = if params.is_empty() {
                 String::new()
             } else {
@@ -1376,13 +1459,60 @@ pub fn build_share_uri(
                 value_str(&node.settings, &["obfsHost", "obfs-host"])
                     .unwrap_or_else(|| transport_host(node)),
             );
+            if value_bool(&node.settings, &["udp"]) == Some(false) {
+                params.push("udp=0".into());
+            }
             format!(
                 "snell://{}@{host}:{port}?{}#{name_enc}",
                 urlencoding::encode(password),
                 params.join("&")
             )
         }
-        "socks" | "http" | "mieru" | "naive" => {
+        "mieru" => {
+            // Official simple sharing link (mieru export config
+            // simple): mierus://user:pass@server?profile=..&port=..
+            // &protocol=TCP|UDP[&multiplexing=..][&handshake-mode=..]
+            // [&mtu=..][&traffic-pattern=..]. The port lives in the
+            // query (a range rides port=9998-9999), not the
+            // authority; the old mieru://user:pass@host:port form is
+            // still accepted on import.
+            let user = node_username(node, username_override);
+            let profile = if node.name.trim().is_empty() {
+                "default".to_string()
+            } else {
+                node.name.trim().to_string()
+            };
+            let port_value = value_str(&node.settings, &["portRange", "port-range"])
+                .map(|v| v.trim().replace(':', "-"))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| port.to_string());
+            let mut params = vec![
+                format!("profile={}", urlencoding::encode(&profile)),
+                format!("port={}", urlencoding::encode(&port_value)),
+                format!("protocol={}", mieru_transport(node)),
+            ];
+            if let Some(mux) = mieru_multiplexing(&node.settings) {
+                push_param(&mut params, "multiplexing", mux);
+            }
+            if let Some(hs) = mieru_handshake_mode(&node.settings) {
+                push_param(&mut params, "handshake-mode", hs);
+            }
+            if let Some(mtu) = value_i64(&node.settings, &["mtu"]).filter(|v| *v > 0) {
+                push_param(&mut params, "mtu", &mtu.to_string());
+            }
+            push_param(
+                &mut params,
+                "traffic-pattern",
+                value_str(&node.settings, &["trafficPattern", "traffic-pattern"]).unwrap_or(""),
+            );
+            format!(
+                "mierus://{}:{}@{host}?{}#{name_enc}",
+                urlencoding::encode(&user),
+                urlencoding::encode(password),
+                params.join("&")
+            )
+        }
+        "socks" | "http" | "naive" => {
             // Kernel accounts are per-client labels (admin/global/sub-N),
             // not the inbound settings username; an imported node with
             // no override keeps the username it was imported with.
@@ -1394,25 +1524,16 @@ pub fn build_share_uri(
                 other => other,
             };
             let mut params = Vec::new();
-            if sec_type == "tls" || node.protocol == "naive" {
+            if node.protocol == "naive" {
+                // sing-box naive TLS supports only server_name /
+                // certificate / ech: never hand out insecure, a
+                // certificate pin, alpn or a uTLS fingerprint.
+                push_param(&mut params, "sni", sni);
+            } else if sec_type == "tls" {
                 push_tls_params(&mut params, node, "tls");
             }
-            if node.protocol == "mieru" {
-                // Client-side mieru knobs ride the link so official /
-                // mihomo clients pick them up; defaults are omitted.
-                if let Some(mux) = mieru_multiplexing(&node.settings) {
-                    if mux != "MULTIPLEXING_LOW" {
-                        push_param(&mut params, "multiplexing", mux);
-                    }
-                }
-                if let Some(hs) = mieru_handshake_mode(&node.settings) {
-                    if hs != "HANDSHAKE_STANDARD" {
-                        push_param(&mut params, "handshake-mode", hs);
-                    }
-                }
-                if let Some(mtu) = value_i64(&node.settings, &["mtu"]).filter(|v| *v > 0) {
-                    push_param(&mut params, "mtu", &mtu.to_string());
-                }
+            if value_bool(&node.settings, &["udp"]) == Some(false) {
+                params.push("udp=0".into());
             }
             let q = if params.is_empty() {
                 String::new()
@@ -1578,7 +1699,7 @@ pub fn parse_import_text(raw: &str) -> Vec<ShareNode> {
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && l.contains("://"))
-        .filter_map(parse_share_link)
+        .flat_map(parse_share_links)
         .collect()
 }
 
@@ -1781,6 +1902,9 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 settings.insert("alterId".into(), json!(aid));
             }
             insert_str(&mut settings, "cipher", value_str(&obj, &["scy", "cipher"]));
+            if let Some(v) = value_bool(&obj, &["udp"]) {
+                settings.insert("udp".into(), json!(v));
+            }
             let mut transport = serde_json::Map::new();
             transport.insert("type".into(), json!(net));
             insert_str(&mut transport, "host", value_str(&obj, &["host", "wsHost"]));
@@ -1794,15 +1918,36 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             }
             insert_str(&mut transport, "headerType", value_str(&obj, &["type"]));
             let mut security = serde_json::Map::new();
-            security.insert(
-                "type".into(),
-                json!(if tls == "tls" { "tls" } else { "none" }),
-            );
+            // Reality vmess JSON: tls="tls" (or "reality") plus
+            // pbk/sid, optionally security="reality". A pbk alone
+            // also marks Reality.
+            let pbk = value_str(&obj, &["pbk", "publicKey", "public-key"]);
+            let sec = if tls == "reality"
+                || value_str(&obj, &["security"]) == Some("reality")
+                || pbk.is_some()
+            {
+                "reality"
+            } else if tls == "tls" || value_bool(&obj, &["tls"]).unwrap_or(false) {
+                "tls"
+            } else {
+                "none"
+            };
+            security.insert("type".into(), json!(sec));
             insert_str(&mut security, "sni", value_str(&obj, &["sni", "serverName"]));
             insert_str(
                 &mut security,
                 "fingerprint",
                 value_str(&obj, &["fp", "fingerprint"]),
+            );
+            insert_str(&mut security, "publicKey", pbk);
+            if let Some(sid) = value_str(&obj, &["sid", "shortId", "short-id"]) {
+                security.insert("shortId".into(), json!(sid));
+                security.insert("realityShortIds".into(), json!([sid]));
+            }
+            insert_str(
+                &mut security,
+                "certFingerprint",
+                value_str(&obj, &["certFingerprint", "pinSHA256", "pcs"]),
             );
             if let Some(v) = value_bool(&obj, &["allowInsecure", "insecure", "skip-cert-verify"]) {
                 security.insert("insecure".into(), json!(v));
@@ -1838,15 +1983,35 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
     let url = Url::parse(&normalized).ok()?;
     let scheme = url.scheme().to_ascii_lowercase();
     let server = url.host_str()?.to_string();
-    let port = url.port().unwrap_or(match scheme.as_str() {
+    // mierus carries the port in the query (port=6666, ranges as
+    // port=9998-9999); the authority normally has none.
+    let mieru_first_port = if matches!(scheme.as_str(), "mieru" | "mierus") {
+        url.query_pairs()
+            .find(|(k, _)| k == "port")
+            .and_then(|(_, v)| {
+                v.split(['-', ':']).next().and_then(|a| a.trim().parse::<u16>().ok())
+            })
+    } else {
+        None
+    };
+    let port = url.port().or(mieru_first_port).unwrap_or(match scheme.as_str() {
         "http" => 80,
         "socks" | "socks5" => 1080,
         _ => 443,
     });
+    let profile_name = if matches!(scheme.as_str(), "mieru" | "mierus") {
+        url.query_pairs()
+            .find(|(k, _)| k == "profile")
+            .map(|(_, v)| v.to_string())
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
     let name = url
         .fragment()
         .map(|f| urlencoding::decode(f).map(|s| s.into_owned()).unwrap_or_else(|_| f.to_string()))
         .filter(|s| !s.is_empty())
+        .or(profile_name)
         .unwrap_or_else(|| format!("{server}:{port}"));
 
     let mut qmap = std::collections::HashMap::new();
@@ -1864,6 +2029,13 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 .unwrap_or_else(|_| p.to_string())
         })
         .unwrap_or_default();
+
+    // Official mieru://<base64-protobuf> has no userinfo and cannot
+    // be modelled here; the simple mierus:// and legacy
+    // mieru://user:pass@host:port forms both carry a username.
+    if matches!(scheme.as_str(), "mieru" | "mierus") && user.is_empty() {
+        return None;
+    }
 
     let node = |protocol: &str,
                 settings: serde_json::Map<String, Value>,
@@ -1942,8 +2114,12 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     }
                 }
             }
+            if let Some(v) = qbool(&qmap, &["udp"]) {
+                settings.insert("udp".into(), json!(v));
+            }
             if scheme == "hysteria2" {
                 insert_str(&mut settings, "obfs", qget(&qmap, &["obfs"]));
+                insert_str(&mut settings, "obfsType", qget(&qmap, &["obfs"]));
                 insert_str(
                     &mut settings,
                     "obfsPassword",
@@ -1955,7 +2131,11 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     qget(&qmap, &["mport", "ports", "port-hopping", "portHopping"]),
                 );
                 insert_str(&mut settings, "up", qget(&qmap, &["up", "upmbps"]));
-                insert_str(&mut settings, "down", qget(&qmap, &["down", "downmbps"]));
+                insert_str(
+                    &mut settings,
+                    "down",
+                    qget(&qmap, &["down", "downmbps", "download-bandwidth", "downloadBandwidth"]),
+                );
             }
             let (default_net, default_sec) = match scheme.as_str() {
                 "hysteria2" => ("quic", "tls"),
@@ -2162,17 +2342,21 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 qget(&qmap, &["obfs-host", "obfsHost", "host"]),
             );
             insert_str(&mut settings, "snellMode", qget(&qmap, &["mode", "snellMode"]));
+            if let Some(v) = qbool(&qmap, &["udp"]) {
+                settings.insert("udp".into(), json!(v));
+            }
             let mut transport = serde_json::Map::new();
             transport.insert("type".into(), json!("tcp"));
             let mut security = serde_json::Map::new();
             security.insert("type".into(), json!("none"));
             Some(node("snell", settings, transport, security))
         }
-        "socks" | "socks5" | "http" | "https" | "naive" | "naive+https" | "mieru" => {
+        "socks" | "socks5" | "http" | "https" | "naive" | "naive+https" | "mieru" | "mierus" => {
             let protocol = match scheme.as_str() {
                 "socks" | "socks5" => "socks",
                 "http" | "https" => "http",
                 "naive" | "naive+https" => "naive",
+                "mieru" | "mierus" => "mieru",
                 other => other,
             };
             let (mut username, mut password) = (user.clone(), pass.clone());
@@ -2211,6 +2395,32 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 if let Some(mtu) = qget(&qmap, &["mtu"]).and_then(|v| v.parse::<i64>().ok()) {
                     settings.insert("mtu".into(), json!(mtu));
                 }
+                insert_str(
+                    &mut settings,
+                    "trafficPattern",
+                    qget(&qmap, &["traffic-pattern", "trafficPattern"]),
+                );
+                // A port range rides port=9998-9999; the node port
+                // is the range start, the range itself is kept.
+                if let Some(range) = qget(&qmap, &["port"]).filter(|v| v.contains('-')) {
+                    settings.insert("portRange".into(), json!(range));
+                }
+            }
+            if protocol == "naive" {
+                if let Some(v) = qbool(&qmap, &["quic"]) {
+                    settings.insert("quic".into(), json!(v));
+                }
+                if let Some(v) = qbool(&qmap, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"]) {
+                    settings.insert("udpOverTcp".into(), json!(v));
+                }
+                insert_str(
+                    &mut settings,
+                    "congestionControl",
+                    qget(&qmap, &["congestionControl", "congestion-control", "quic_congestion_control"]),
+                );
+            }
+            if let Some(v) = qbool(&qmap, &["udp"]) {
+                settings.insert("udp".into(), json!(v));
             }
             let default_sec = if matches!(scheme.as_str(), "https" | "naive" | "naive+https") {
                 "tls"
@@ -2220,10 +2430,87 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             let mut transport = serde_json::Map::new();
             let mut security = serde_json::Map::new();
             fill_transport_security(&qmap, "tcp", default_sec, &mut transport, &mut security);
+            if protocol == "mieru" {
+                // protocol=TCP|UDP is the carrier; transport= is the
+                // legacy spelling. UDP must survive the import.
+                let carrier = qget(&qmap, &["protocol", "transport"])
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .filter(|v| matches!(v.as_str(), "tcp" | "udp"))
+                    .unwrap_or_else(|| "tcp".into());
+                transport.insert("type".into(), json!(carrier));
+            }
             Some(node(protocol, settings, transport, security))
         }
         _ => None,
     }
+}
+
+/// All nodes a share link carries. Only mierus links can carry
+/// more than one: repeated `port=`/`protocol=` pairs pair up
+/// positionally (port=6666&port=6489&protocol=TCP&protocol=UDP is
+/// two endpoints), and each becomes its own node instead of the
+/// last value silently winning. A port range keeps the range in
+/// settings.portRange with the node port at its start.
+pub fn parse_share_links(link: &str) -> Vec<ShareNode> {
+    let Some(base) = parse_share_link(link) else {
+        return Vec::new();
+    };
+    if base.protocol != "mieru" {
+        return vec![base];
+    }
+    let Ok(url) = Url::parse(link.trim()) else {
+        return vec![base];
+    };
+    let ports: Vec<String> = url
+        .query_pairs()
+        .filter(|(k, _)| k == "port")
+        .map(|(_, v)| v.to_string())
+        .collect();
+    let protocols: Vec<String> = url
+        .query_pairs()
+        .filter(|(k, _)| k == "protocol")
+        .map(|(_, v)| v.to_string())
+        .collect();
+    if ports.len() <= 1 && protocols.len() <= 1 {
+        return vec![base];
+    }
+    let count = ports.len().max(protocols.len());
+    let mut out = Vec::new();
+    for i in 0..count {
+        let mut node = base.clone();
+        let port_value = ports.get(i).or_else(|| ports.last());
+        let carrier = protocols
+            .get(i)
+            .or_else(|| protocols.last())
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| matches!(v.as_str(), "tcp" | "udp"))
+            .unwrap_or_else(|| "tcp".into());
+        if let Some(port_value) = port_value {
+            if let Some(start) = port_value
+                .split(['-', ':'])
+                .next()
+                .and_then(|a| a.trim().parse::<u16>().ok())
+            {
+                node.port = start;
+            }
+            if let Some(obj) = node.settings.as_object_mut() {
+                if port_value.contains('-') {
+                    obj.insert("portRange".into(), json!(port_value));
+                } else {
+                    obj.remove("portRange");
+                }
+            }
+        }
+        if let Some(obj) = node.transport.as_object_mut() {
+            obj.insert("type".into(), json!(carrier));
+        }
+        // Disambiguate the expanded endpoints like mihomo's
+        // converter (profile:port/protocol).
+        let label = port_value.cloned().unwrap_or_else(|| node.port.to_string());
+        node.name = format!("{}:{}/{}", base.name, label, carrier.to_ascii_uppercase());
+        out.push(node);
+    }
+    out
 }
 
 fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
@@ -2271,6 +2558,9 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         settings.insert("alterId".into(), json!(aid));
     }
     insert_str(&mut settings, "obfs", value_str(p, &["obfs"]));
+    if protocol == "hysteria2" {
+        insert_str(&mut settings, "obfsType", value_str(p, &["obfs"]));
+    }
     insert_str(
         &mut settings,
         "obfsPassword",
@@ -2336,6 +2626,29 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         if let Some(mtu) = value_i64(p, &["mtu"]) {
             settings.insert("mtu".into(), json!(mtu));
         }
+        insert_str(
+            &mut settings,
+            "portRange",
+            value_str(p, &["port-range", "portRange"]),
+        );
+        insert_str(
+            &mut settings,
+            "trafficPattern",
+            value_str(p, &["traffic-pattern", "trafficPattern"]),
+        );
+    }
+    if protocol == "naive" {
+        if let Some(v) = value_bool(p, &["quic"]) {
+            settings.insert("quic".into(), json!(v));
+        }
+        if let Some(v) = value_bool(p, &["udp-over-tcp", "udpOverTcp", "udp_over_tcp"]) {
+            settings.insert("udpOverTcp".into(), json!(v));
+        }
+        insert_str(
+            &mut settings,
+            "congestionControl",
+            value_str(p, &["quic-congestion-control", "congestionControl", "congestion-control"]),
+        );
     }
     if protocol == "anytls" {
         for (key, aliases) in [
@@ -2637,7 +2950,37 @@ fn parse_singbox_outbound_with_detours(
     }
     if let Some(obfs) = p.get("obfs") {
         insert_str(&mut settings, "obfs", value_str(obfs, &["type"]));
+        if protocol == "hysteria2" {
+            insert_str(&mut settings, "obfsType", value_str(obfs, &["type"]));
+        }
         insert_str(&mut settings, "obfsPassword", value_str(obfs, &["password"]));
+    }
+    if protocol == "naive" {
+        if let Some(v) = value_bool(p, &["quic"]) {
+            settings.insert("quic".into(), json!(v));
+        }
+        match p.get("udp_over_tcp") {
+            Some(Value::Object(uot)) => {
+                settings.insert(
+                    "udpOverTcp".into(),
+                    json!(value_bool(&Value::Object(uot.clone()), &["enabled"]).unwrap_or(true)),
+                );
+                if let Some(v) = value_i64(&Value::Object(uot.clone()), &["version"]) {
+                    settings.insert("udpOverTcpVersion".into(), json!(v));
+                }
+            }
+            Some(_) => {
+                if let Some(v) = value_bool(p, &["udp_over_tcp"]) {
+                    settings.insert("udpOverTcp".into(), json!(v));
+                }
+            }
+            None => {}
+        }
+        insert_str(
+            &mut settings,
+            "congestionControl",
+            value_str(p, &["quic_congestion_control", "congestionControl"]),
+        );
     }
     let server_ports = value_str_list(p, &["server_ports", "serverPorts"]);
     if !server_ports.is_empty() {
@@ -2717,10 +3060,20 @@ fn parse_singbox_outbound_with_detours(
     // network: "tcp" disables UDP relay; "udp" is UDP-only, kept as
     // udp=true (the schema has no tcp-disable field).
     match value_str(p, &["network"]) {
-        Some("tcp") if matches!(protocol.as_str(), "vless" | "shadowsocks") => {
+        Some("tcp")
+            if matches!(
+                protocol.as_str(),
+                "vless" | "vmess" | "trojan" | "shadowsocks" | "socks"
+            ) =>
+        {
             settings.insert("udp".into(), json!(false));
         }
-        Some("udp") if matches!(protocol.as_str(), "vless" | "shadowsocks") => {
+        Some("udp")
+            if matches!(
+                protocol.as_str(),
+                "vless" | "vmess" | "trojan" | "shadowsocks" | "socks"
+            ) =>
+        {
             settings.insert("udp".into(), json!(true));
         }
         _ => {}
@@ -3250,7 +3603,9 @@ proxies:
             let uri = build_share_uri(&n, None, None, None).unwrap();
             assert!(
                 uri.contains("@evil.com%40attacker.com:443")
-                    || uri.contains("://evil.com%40attacker.com:443"),
+                    || uri.contains("://evil.com%40attacker.com:443")
+                    // mierus carries the port in the query.
+                    || uri.contains("@evil.com%40attacker.com?profile="),
                 "{proto}: {uri}"
             );
             assert!(!uri.contains("@attacker.com"), "{proto}: {uri}");
@@ -3892,4 +4247,188 @@ proxies:
         assert_eq!(items[0].security["shadowTlsFingerprint"], "ios");
         assert_eq!(items[0].security["insecure"], true);
     }
+
+    #[test]
+    fn vmess_reality_share_link_carries_pbk_sid_tls() {
+        let n = mk_node(
+            "vmess",
+            json!({ "uuid": "u1", "alterId": 0, "cipher": "auto" }),
+            json!({ "type": "tcp" }),
+            json!({
+                "type": "reality", "sni": "cdn.example.com",
+                "realityPublicKey": "PUBKEY", "realityShortIds": ["abcd"]
+            }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        let decoded = general_purpose::STANDARD
+            .decode(uri.strip_prefix("vmess://").unwrap())
+            .unwrap();
+        let obj: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(obj["tls"], "tls");
+        assert_eq!(obj["security"], "reality");
+        assert_eq!(obj["pbk"], "PUBKEY");
+        assert_eq!(obj["sid"], "abcd");
+        assert_eq!(obj["fp"], "chrome");
+        // And it imports back as Reality, not plain TLS/none.
+        let back = parse_import_text(&uri);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].security["type"], "reality");
+        assert_eq!(back[0].security["publicKey"], "PUBKEY");
+        assert_eq!(back[0].security["shortId"], "abcd");
+        // tls="reality" spelling from other generators also parses.
+        let obj2 = json!({
+            "v": "2", "ps": "vm", "add": "example.com", "port": "443",
+            "id": "u1", "aid": "0", "scy": "auto", "net": "tcp",
+            "type": "none", "host": "", "path": "/", "tls": "reality",
+            "sni": "cdn.example.com", "pbk": "PUBKEY", "sid": "abcd"
+        });
+        let link = format!(
+            "vmess://{}",
+            general_purpose::STANDARD.encode(obj2.to_string())
+        );
+        let back = parse_import_text(&link);
+        assert_eq!(back[0].security["type"], "reality");
+        assert_eq!(back[0].security["publicKey"], "PUBKEY");
+    }
+
+    #[test]
+    fn wireguard_and_token_tuic_have_no_share_uri() {
+        let wg = mk_node(
+            "wireguard",
+            json!({ "publicKey": "SERVER_PUB", "peerPrivateKey": "CLIENT_PRIV" }),
+            json!({ "type": "udp" }),
+            json!({ "type": "none" }),
+        );
+        assert!(build_share_uri(&wg, None, None, None).is_none());
+        let tuic4 = mk_node(
+            "tuic",
+            json!({ "token": "tok", "password": "tok", "uuid": "" }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        assert!(build_share_uri(&tuic4, None, None, None).is_none());
+        let tuic5 = mk_node(
+            "tuic",
+            json!({ "uuid": "u1", "password": "p1" }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        assert!(build_share_uri(&tuic5, None, None, None)
+            .unwrap()
+            .starts_with("tuic://u1:"));
+    }
+
+    #[test]
+    fn hy2_gecko_share_link_and_import_round_trip() {
+        let n = mk_node(
+            "hysteria2",
+            json!({
+                "password": "p1", "obfsType": "gecko",
+                "obfs": "salamander", "obfsPassword": "obfspw"
+            }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("obfs=gecko"), "{uri}");
+        assert!(!uri.contains("obfs=salamander"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["obfsType"], "gecko");
+        assert_eq!(node_obfs(&back[0]).0, "gecko");
+        // Unknown obfs type: no share link rather than a wrong one.
+        let bad = mk_node(
+            "hysteria2",
+            json!({
+                "password": "p1", "obfsType": "bogus",
+                "obfsPassword": "obfspw"
+            }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        assert!(build_share_uri(&bad, None, None, None).is_none());
+    }
+
+    #[test]
+    fn mierus_generation_udp_and_multi_pair_import() {
+        let mut n = mk_node(
+            "mieru",
+            json!({
+                "username": "alice", "password": "wonder", "mtu": 1400,
+                "mieruMultiplexing": "MULTIPLEXING_HIGH",
+                "mieruHandshakeMode": "HANDSHAKE_NO_WAIT"
+            }),
+            json!({ "type": "udp" }),
+            json!({ "type": "none" }),
+        );
+        n.port = 6666;
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.starts_with("mierus://alice:wonder@example.com?"), "{uri}");
+        assert!(uri.contains("port=6666"), "{uri}");
+        assert!(uri.contains("protocol=UDP"), "{uri}");
+        assert!(uri.contains("multiplexing=MULTIPLEXING_HIGH"), "{uri}");
+        assert!(uri.contains("handshake-mode=HANDSHAKE_NO_WAIT"), "{uri}");
+        assert!(uri.contains("mtu=1400"), "{uri}");
+        // UDP carrier survives the import.
+        let back = parse_import_text(&uri);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].protocol, "mieru");
+        assert_eq!(back[0].port, 6666);
+        assert_eq!(back[0].transport["type"], "udp");
+        assert_eq!(mieru_transport(&back[0]), "UDP");
+        // Repeated port/protocol pairs expand positionally,
+        // including a port range.
+        let multi = "mierus://user:pass@1.2.3.4?profile=default&port=6666&port=9998-9999&port=6489&protocol=TCP&protocol=TCP&protocol=UDP&multiplexing=MULTIPLEXING_HIGH";
+        let items = parse_import_text(multi);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].port, 6666);
+        assert_eq!(items[0].transport["type"], "tcp");
+        assert_eq!(items[1].port, 9998);
+        assert_eq!(items[1].settings["portRange"], "9998-9999");
+        assert_eq!(items[2].port, 6489);
+        assert_eq!(items[2].transport["type"], "udp");
+        assert!(items[2].name.contains("6489/UDP"), "{}", items[2].name);
+        // Legacy mieru://user:pass@host:port still imports, and a
+        // protocol=UDP legacy link keeps its carrier.
+        let legacy = parse_import_text(
+            "mieru://alice:wonder@example.com:6666?protocol=UDP#old",
+        );
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].port, 6666);
+        assert_eq!(legacy[0].transport["type"], "udp");
+        // Official base64-protobuf mieru:// cannot be modelled.
+        assert!(parse_import_text("mieru://CpsBCgdkZWZhdWx0").is_empty());
+    }
+
+    #[test]
+    fn udp_false_and_naive_sni_only_share_links() {
+        for proto in ["trojan", "anytls"] {
+            let n = mk_node(
+                proto,
+                json!({ "password": "p1", "udp": false }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "cdn.example.com" }),
+            );
+            let uri = build_share_uri(&n, None, None, None).unwrap();
+            assert!(uri.contains("udp=0"), "{proto} {uri}");
+            let back = parse_import_text(&uri);
+            assert_eq!(back[0].settings["udp"], false, "{proto}");
+        }
+        let naive = mk_node(
+            "naive",
+            json!({ "username": "alice", "password": "p1" }),
+            json!({ "type": "tcp" }),
+            json!({
+                "type": "tls", "sni": "cdn.example.com", "insecure": true,
+                "fingerprint": "chrome", "certFingerprint": "AA:BB",
+                "alpn": ["h2"]
+            }),
+        );
+        let uri = build_share_uri(&naive, None, None, None).unwrap();
+        assert!(uri.contains("sni=cdn.example.com"), "{uri}");
+        assert!(!uri.contains("insecure"), "{uri}");
+        assert!(!uri.contains("fp="), "{uri}");
+        assert!(!uri.contains("alpn"), "{uri}");
+        assert!(!uri.contains("certFingerprint"), "{uri}");
+    }
+
 }

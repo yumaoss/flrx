@@ -1,6 +1,7 @@
 use crate::kernel::share::{
     anytls_idle_session, build_share_uri, effective_client_password, effective_uuid, mieru_handshake_mode,
-    mieru_multiplexing, node_alpn, node_alter_id, node_fingerprint, node_insecure, node_obfs,
+    mieru_multiplexing, mieru_transport, node_alpn, node_alter_id, node_fingerprint, node_insecure,
+    node_is_reality, node_obfs,
     node_cert_fingerprint, node_detour, node_dialer_proxy, node_packet_encoding, node_ports,
     node_public_key, node_reality_missing_pbk, node_short_id, node_sni, node_ss_method,
     node_support_x25519_mlkem768, node_udp_enabled, node_username, node_vless_encryption,
@@ -1251,6 +1252,117 @@ fn snell_version(settings: &Value) -> i64 {
 }
 
 
+/// Transport type, lower-cased, `raw` folded to `tcp`.
+fn node_net(n: &ShareNode) -> String {
+    let net = n
+        .transport
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp")
+        .trim()
+        .to_ascii_lowercase();
+    if net == "raw" || net.is_empty() {
+        "tcp".into()
+    } else {
+        net
+    }
+}
+
+/// Whether mihomo can express this protocol+transport. Anything
+/// else (vmess/trojan xhttp, trojan h2/http, kcp/quic/mkcp, ...)
+/// skips the node instead of degrading to a TCP entry that cannot
+/// connect. VLESS xhttp and vmess/vless http/h2 are supported.
+fn mihomo_transport_supported(protocol: &str, net: &str) -> bool {
+    match protocol {
+        "vless" => matches!(net, "tcp" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp"),
+        "vmess" => matches!(net, "tcp" | "ws" | "httpupgrade" | "grpc" | "h2" | "http"),
+        "trojan" => matches!(net, "tcp" | "ws" | "grpc"),
+        _ => true,
+    }
+}
+
+/// Whether sing-box can express this protocol+transport (its
+/// transport block knows ws/grpc/httpupgrade/http; xhttp, kcp and
+/// quic have no equivalent and must skip, not fall back to TCP).
+fn singbox_transport_supported(protocol: &str, net: &str) -> bool {
+    match protocol {
+        "vless" | "vmess" | "trojan" => {
+            matches!(net, "tcp" | "ws" | "httpupgrade" | "grpc" | "h2" | "http")
+        }
+        _ => true,
+    }
+}
+
+/// Hysteria2 obfuscation for text formats: `None` = skip the node
+/// (unknown obfs type, or a type with no password — neither may
+/// degrade to plain or salamander), `Some(None)` = no obfuscation,
+/// `Some(Some(key))` = the official Surge/Loon/QX key name for the
+/// configured type (`salamander-password` / `gecko-password`). A
+/// password with no stored type keeps the historical salamander.
+fn hy2_obfs_text_key(n: &ShareNode) -> Option<Option<&'static str>> {
+    let (ty, pwd) = node_obfs(n);
+    if ty.is_empty() {
+        return Some(if pwd.is_empty() {
+            None
+        } else {
+            Some("salamander-password")
+        });
+    }
+    if pwd.is_empty() {
+        return None;
+    }
+    match ty.as_str() {
+        "salamander" => Some(Some("salamander-password")),
+        "gecko" => Some(Some("gecko-password")),
+        _ => None,
+    }
+}
+
+/// Whether a hysteria2 node may be emitted at all in formats that
+/// name the obfs type explicitly (mihomo/sing-box/share): unknown
+/// type or type-without-password skips instead of degrading.
+fn hy2_obfs_supported(n: &ShareNode) -> bool {
+    hy2_obfs_text_key(n).is_some()
+}
+
+/// Hysteria2 download bandwidth in Mbps for Surge/Loon/QX
+/// `download-bandwidth`, from whichever alias stored it. Values
+/// may be a number or a string like "100" / "100 Mbps".
+fn hy2_download_mbps(n: &ShareNode) -> Option<i64> {
+    for key in ["down", "downMbps", "down_mbps", "downloadBandwidth", "download-bandwidth"] {
+        match n.settings.get(key) {
+            Some(Value::Number(v)) => {
+                if let Some(v) = v.as_i64().filter(|v| *v > 0) {
+                    return Some(v);
+                }
+            }
+            Some(Value::String(v)) => {
+                let digits: String = v
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(v) = digits.parse::<i64>() {
+                    if v > 0 {
+                        return Some(v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Port list/range value with only digits and range/list
+/// separators kept (the generic kv sanitizer would eat the commas
+/// separating ranges).
+fn sanitize_ports(v: &str) -> String {
+    v.chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | ':' | ';'))
+        .collect()
+}
+
 /// Field order following the mihomo wiki proxy examples
 /// (https://wiki.metacubex.one/config/proxies/): common fields first
 /// (name/type/server/port/udp), then protocol credentials, TLS, and
@@ -1334,17 +1446,20 @@ fn render_clash_yaml_ctx(
         let pwd_owned = effective_client_password(n, pwd_override);
         let pwd = pwd_owned.as_str();
         let sni = resolve_clash_sni(n);
-        let sec = n
-            .security
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("none");
-        let net_raw = n
-            .transport
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("tcp");
+        let sec_owned = crate::kernel::share::node_security_type(n);
+        let sec = sec_owned.as_str();
+        let net_owned = node_net(n);
+        let net_raw = net_owned.as_str();
         let net = if net_raw == "httpupgrade" { "ws" } else { net_raw };
+        // Transports mihomo cannot express for this protocol skip
+        // the node rather than degrading to TCP; same for a
+        // hysteria2 obfs type/password combination we cannot name.
+        if !mihomo_transport_supported(&n.protocol, net_raw) {
+            continue;
+        }
+        if n.protocol == "hysteria2" && !hy2_obfs_supported(n) {
+            continue;
+        }
         let insecure = node_insecure(n);
         let fp = node_fingerprint(n);
         let alpn = node_alpn(n);
@@ -1474,16 +1589,29 @@ fn render_clash_yaml_ctx(
                     json!(value_str(&n.settings, &["cipher", "security"]).unwrap_or("auto")),
                 );
                 p.insert("network".into(), json!(net));
-                if sec == "tls" {
+                if sec == "tls" || sec == "reality" {
                     p.insert("tls".into(), json!(true));
                     if !sni.is_empty() {
                         p.insert("servername".into(), json!(sni));
                     }
                     if !fp.is_empty() {
                         p.insert("client-fingerprint".into(), json!(fp));
+                    } else if sec == "reality" {
+                        p.insert("client-fingerprint".into(), json!("chrome"));
                     }
                     if !alpn.is_empty() {
                         p.insert("alpn".into(), json!(alpn));
+                    }
+                    if sec == "reality" {
+                        let pbk = node_public_key(n);
+                        let sid = node_short_id(n);
+                        if !pbk.is_empty() {
+                            let mut ro = json!({ "public-key": pbk, "support-x25519mlkem768": node_support_x25519_mlkem768(n) });
+                            if !sid.is_empty() {
+                                ro["short-id"] = json!(sid);
+                            }
+                            p.insert("reality-opts".into(), ro);
+                        }
                     }
                 }
                 insert_transport(&mut p);
@@ -1497,9 +1625,22 @@ fn render_clash_yaml_ctx(
                 }
                 if !fp.is_empty() {
                     p.insert("client-fingerprint".into(), json!(fp));
+                } else if sec == "reality" {
+                    p.insert("client-fingerprint".into(), json!("chrome"));
                 }
                 if !alpn.is_empty() {
                     p.insert("alpn".into(), json!(alpn));
+                }
+                if sec == "reality" {
+                    let pbk = node_public_key(n);
+                    let sid = node_short_id(n);
+                    if !pbk.is_empty() {
+                        let mut ro = json!({ "public-key": pbk, "support-x25519mlkem768": node_support_x25519_mlkem768(n) });
+                        if !sid.is_empty() {
+                            ro["short-id"] = json!(sid);
+                        }
+                        p.insert("reality-opts".into(), ro);
+                    }
                 }
                 insert_transport(&mut p);
             }
@@ -1673,7 +1814,15 @@ fn render_clash_yaml_ctx(
                 if !pwd.is_empty() {
                     p.insert("password".into(), json!(pwd));
                 }
-                p.insert("transport".into(), json!(net.to_ascii_uppercase()));
+                p.insert("transport".into(), json!(mieru_transport(n)));
+                if let Some(range) = value_str(&n.settings, &["portRange", "port-range"]) {
+                    p.insert("port-range".into(), json!(range.trim().replace(':', "-")));
+                }
+                if let Some(pattern) =
+                    value_str(&n.settings, &["trafficPattern", "traffic-pattern"])
+                {
+                    p.insert("traffic-pattern".into(), json!(pattern));
+                }
                 if let Some(mux) = mieru_multiplexing(&n.settings) {
                     p.insert("multiplexing".into(), json!(mux));
                 }
@@ -1979,7 +2128,8 @@ fn singbox_cert_pin(fp: &str) -> String {
 }
 
 fn singbox_tls(n: &ShareNode, default_alpn: &[&str]) -> Option<Value> {
-    let sec = n.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
+    let sec_owned = crate::kernel::share::node_security_type(n);
+    let sec = sec_owned.as_str();
     let always_tls = matches!(
         n.protocol.as_str(),
         "trojan" | "hysteria2" | "tuic" | "anytls" | "naive"
@@ -1992,6 +2142,25 @@ fn singbox_tls(n: &ShareNode, default_alpn: &[&str]) -> Option<Value> {
     let sni = node_sni(n);
     if !sni.is_empty() {
         tls.insert("server_name".into(), json!(sni));
+    }
+    if n.protocol == "naive" {
+        // Official naive TLS supports only server_name,
+        // certificate, certificate_path and ech. Never emit
+        // insecure, a certificate pin, alpn or utls for naive,
+        // even when the stored node carries them.
+        if let Some(cert) = n.security.get("certificate").filter(|v| !v.is_null()) {
+            tls.insert("certificate".into(), cert.clone());
+        }
+        if let Some(path) = value_str(
+            &n.security,
+            &["certificatePath", "certificate_path"],
+        ) {
+            tls.insert("certificate_path".into(), json!(path));
+        }
+        if let Some(ech) = n.security.get("ech").filter(|v| !v.is_null()) {
+            tls.insert("ech".into(), ech.clone());
+        }
+        return Some(Value::Object(tls));
     }
     if node_insecure(n) {
         tls.insert("insecure".into(), json!(true));
@@ -2034,7 +2203,8 @@ fn singbox_tls(n: &ShareNode, default_alpn: &[&str]) -> Option<Value> {
 }
 
 fn singbox_transport(n: &ShareNode) -> Option<Value> {
-    let net = n.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
+    let net_owned = node_net(n);
+    let net = net_owned.as_str();
     let path = {
         let p = transport_path(n);
         if p.is_empty() { "/" } else { p }
@@ -2093,10 +2263,16 @@ fn render_singbox_json_ctx(
         let uuid = effective_uuid(n, uuid_override);
         let pwd_owned = effective_client_password(n, pwd_override);
         let pwd = pwd_owned.as_str();
-        let net = n.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
-        if net == "xhttp"
-            && matches!(n.protocol.as_str(), "vless" | "vmess" | "trojan")
-        {
+        let net = node_net(n);
+        if !singbox_transport_supported(&n.protocol, &net) {
+            continue;
+        }
+        // Token-only TUIC (v4, no uuid) has no sing-box outbound
+        // form; hysteria2 obfs we cannot name must not degrade.
+        if n.protocol == "tuic" && uuid.is_empty() {
+            continue;
+        }
+        if n.protocol == "hysteria2" && !hy2_obfs_supported(n) {
             continue;
         }
         // sing-box has no VLESS Encryption, and Reality without a
@@ -2137,6 +2313,9 @@ fn render_singbox_json_ctx(
                     json!(value_str(&n.settings, &["cipher", "security"]).unwrap_or("auto")),
                 );
                 o.insert("alter_id".into(), json!(node_alter_id(n)));
+                if !node_udp_enabled(n) {
+                    o.insert("network".into(), json!("tcp"));
+                }
                 if let Some(tls) = singbox_tls(n, &[]) {
                     o.insert("tls".into(), tls);
                 }
@@ -2147,6 +2326,9 @@ fn render_singbox_json_ctx(
             "trojan" => {
                 o.insert("type".into(), json!("trojan"));
                 o.insert("password".into(), json!(pwd));
+                if !node_udp_enabled(n) {
+                    o.insert("network".into(), json!("tcp"));
+                }
                 if let Some(tls) = singbox_tls(n, &[]) {
                     o.insert("tls".into(), tls);
                 }
@@ -2331,6 +2513,9 @@ fn render_singbox_json_ctx(
             "socks" => {
                 o.insert("type".into(), json!("socks"));
                 o.insert("version".into(), json!("5"));
+                if !node_udp_enabled(n) {
+                    o.insert("network".into(), json!("tcp"));
+                }
                 o.insert("username".into(), json!(node_username(n, username_override)));
                 if !pwd.is_empty() {
                     o.insert("password".into(), json!(pwd));
@@ -2350,6 +2535,48 @@ fn render_singbox_json_ctx(
                 o.insert("type".into(), json!("naive"));
                 o.insert("username".into(), json!(node_username(n, username_override)));
                 o.insert("password".into(), json!(pwd));
+                // Field convention with the render side:
+                // settings.quic (bool), settings.udpOverTcp (bool,
+                // optional settings.udpOverTcpVersion),
+                // settings.congestionControl (string) map to the
+                // official quic / udp_over_tcp /
+                // quic_congestion_control outbound fields.
+                if let Some(v) = value_bool(&n.settings, &["quic"]) {
+                    o.insert("quic".into(), json!(v));
+                }
+                if let Some(v) =
+                    value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
+                {
+                    match value_i64(
+                        &n.settings,
+                        &["udpOverTcpVersion", "udp-over-tcp-version"],
+                    ) {
+                        Some(version) if v => {
+                            o.insert(
+                                "udp_over_tcp".into(),
+                                json!({ "enabled": true, "version": version }),
+                            );
+                        }
+                        _ => {
+                            o.insert("udp_over_tcp".into(), json!(v));
+                        }
+                    }
+                }
+                if let Some(cc) = value_str(
+                    &n.settings,
+                    &["congestionControl", "congestion-control", "quicCongestionControl"],
+                ) {
+                    let cc = match cc.trim().to_ascii_lowercase().as_str() {
+                        "bbr" => Some("bbr"),
+                        "bbr2" => Some("bbr2"),
+                        "cubic" => Some("cubic"),
+                        "reno" | "new_reno" | "new-reno" => Some("reno"),
+                        _ => None,
+                    };
+                    if let Some(cc) = cc {
+                        o.insert("quic_congestion_control".into(), json!(cc));
+                    }
+                }
                 if let Some(tls) = singbox_tls(n, &[]) {
                     o.insert("tls".into(), tls);
                 }
@@ -2522,7 +2749,8 @@ fn node_fields(
     if name.is_empty() || server.is_empty() {
         return None;
     }
-    let sec = n.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
+    let sec_owned = crate::kernel::share::node_security_type(n);
+    let sec = sec_owned.as_str();
     let tls = sec == "tls"
         || sec == "reality"
         || matches!(
@@ -2539,12 +2767,7 @@ fn node_fields(
         sni: sanitize_kv_value(node_sni(n)),
         insecure: node_insecure(n),
         tls,
-        net: n
-            .transport
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("tcp")
-            .to_string(),
+        net: node_net(n),
         host: sanitize_kv_value(transport_host(n)),
         path: sanitize_kv_value(transport_path(n)),
         service_name: sanitize_kv_value(transport_service_name(n)),
@@ -2624,6 +2847,15 @@ fn render_surge_ctx(
         else {
             continue;
         };
+        // Surge has no Trojan Reality and no token-only TUIC (v4)
+        // form; a hysteria2 obfs type we cannot name must not
+        // degrade to plain/salamander.
+        if (n.protocol == "trojan" && node_is_reality(n))
+            || (n.protocol == "tuic" && f.uuid.is_empty())
+            || (n.protocol == "hysteria2" && !hy2_obfs_supported(n))
+        {
+            continue;
+        }
         // Re-check after sanitizing: `A,B`/`AB` and `DIRECT,`/`DIRECT`
         // only collide (or hit a reserved name) at this point.
         let sanitized_base = f.name.clone();
@@ -2650,7 +2882,7 @@ fn render_surge_ctx(
                         value_str(&n.settings, &["obfsHost", "obfs-host"]).unwrap_or(""),
                     ),
                 );
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("{} = snell, {}, {}", f.name, f.server, f.port)
             }
             "trojan" => {
@@ -2672,7 +2904,7 @@ fn render_surge_ctx(
                         parts.push(format!("ws-headers=Host:\"{}\"", f.host));
                     }
                 }
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("{} = trojan, {}, {}", f.name, f.server, f.port)
             }
             "hysteria2" => {
@@ -2682,8 +2914,23 @@ fn render_surge_ctx(
                     parts.push("skip-cert-verify=true".into());
                 }
                 let (_, obfs_pwd) = node_obfs(n);
-                push_kv(&mut parts, "obfs-password", &sanitize_kv_value(&obfs_pwd));
-                push_kv(&mut parts, "port-hopping", &sanitize_kv_value(&node_ports(n)));
+                if let Some(Some(key)) = hy2_obfs_text_key(n) {
+                    push_kv(&mut parts, key, &sanitize_kv_value(&obfs_pwd));
+                }
+                let ports = sanitize_ports(&node_ports(n));
+                if ports.contains(',') {
+                    // Surge separates hopping ports/ranges with
+                    // semicolons inside one quoted argument.
+                    parts.push(format!(
+                        "port-hopping=\"{}\"",
+                        ports.replace(',', ";")
+                    ));
+                } else {
+                    push_kv(&mut parts, "port-hopping", &ports);
+                }
+                if let Some(down) = hy2_download_mbps(n) {
+                    parts.push(format!("download-bandwidth={down}"));
+                }
                 format!("{} = hysteria2, {}, {}", f.name, f.server, f.port)
             }
             "tuic" => {
@@ -2703,7 +2950,7 @@ fn render_surge_ctx(
                         alpn.join(",")
                     }),
                 );
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("{} = tuic, {}, {}", f.name, f.server, f.port)
             }
             "anytls" => {
@@ -2712,7 +2959,7 @@ fn render_surge_ctx(
                 if f.insecure {
                     parts.push("skip-cert-verify=true".into());
                 }
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("{} = anytls, {}, {}", f.name, f.server, f.port)
             }
             "shadowsocks" => {
@@ -2754,7 +3001,7 @@ fn render_surge_ctx(
                         parts.push("skip-cert-verify=true".into());
                     }
                 }
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 let ty = if f.tls { "socks5-tls" } else { "socks5" };
                 format!("{} = {ty}, {}, {}", f.name, f.server, f.port)
             }
@@ -2866,9 +3113,13 @@ fn render_loon_ctx(
     }
     for (n, name) in nodes.iter().zip(names.iter()) {
         // Loon has no VLESS Encryption; Reality needs its key.
+        // Loon has no TUIC node format at all; a hysteria2 obfs
+        // type we cannot name must not degrade.
         if node_vless_encryption(n)
             || node_reality_missing_pbk(n)
             || text_ss_skip(n, "loon")
+            || n.protocol == "tuic"
+            || (n.protocol == "hysteria2" && !hy2_obfs_supported(n))
         {
             continue;
         }
@@ -2893,7 +3144,7 @@ fn render_loon_ctx(
             if f.tls {
                 parts.push("over-tls=true".into());
                 if !f.sni.is_empty() {
-                    parts.push(format!("tls-name={}", f.sni));
+                    parts.push(format!("sni={}", f.sni));
                 }
                 if f.insecure {
                     parts.push("skip-cert-verify=true".into());
@@ -2923,7 +3174,10 @@ fn render_loon_ctx(
                 push_transport(&mut parts);
                 push_tls(&mut parts);
                 push_kv(&mut parts, "flow", valid_vless_flow(n).unwrap_or(""));
-                push_kv(&mut parts, "public-key", &sanitize_kv_value(node_public_key(n)));
+                let pbk = sanitize_kv_value(node_public_key(n));
+                if !pbk.is_empty() {
+                    parts.push(format!("public-key=\"{pbk}\""));
+                }
                 push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
                 parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!("{} = vless, {}, {}, {}", f.name, f.server, f.port, quoted(&f.uuid))
@@ -2934,10 +3188,15 @@ fn render_loon_ctx(
                 }
                 push_transport(&mut parts);
                 push_tls(&mut parts);
-                if node_alter_id(n) != 0 {
-                    parts.push(format!("alterId={}", node_alter_id(n)));
+                if node_is_reality(n) {
+                    let pbk = sanitize_kv_value(node_public_key(n));
+                    if !pbk.is_empty() {
+                        parts.push(format!("public-key=\"{pbk}\""));
+                    }
+                    push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
                 }
-                parts.push("udp=true".into());
+                parts.push(format!("alterId={}", node_alter_id(n)));
+                parts.push(format!("udp={}", node_udp_enabled(n)));
                 let cipher = sanitize_kv_value(
                     value_str(&n.settings, &["cipher", "security"]).unwrap_or("auto"),
                 );
@@ -2956,7 +3215,14 @@ fn render_loon_ctx(
                 }
                 push_transport(&mut parts);
                 push_tls(&mut parts);
-                parts.push("udp=true".into());
+                if node_is_reality(n) {
+                    let pbk = sanitize_kv_value(node_public_key(n));
+                    if !pbk.is_empty() {
+                        parts.push(format!("public-key=\"{pbk}\""));
+                    }
+                    push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
+                }
+                parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!("{} = trojan, {}, {}, {}", f.name, f.server, f.port, quoted(&f.pwd))
             }
             "shadowsocks" => {
@@ -2996,15 +3262,31 @@ fn render_loon_ctx(
             }
             "hysteria2" => {
                 if !f.sni.is_empty() {
-                    parts.push(format!("tls-name={}", f.sni));
+                    parts.push(format!("sni={}", f.sni));
                 }
                 if f.insecure {
                     parts.push("skip-cert-verify=true".into());
                 }
                 let (_, obfs_pwd) = node_obfs(n);
-                push_kv(&mut parts, "obfs-password", &sanitize_kv_value(&obfs_pwd));
-                push_kv(&mut parts, "ports", &sanitize_kv_value(&node_ports(n)));
-                parts.push("udp=true".into());
+                if let Some(Some(key)) = hy2_obfs_text_key(n) {
+                    push_kv(&mut parts, key, &sanitize_kv_value(&obfs_pwd));
+                }
+                let ports = node_ports(n);
+                if !ports.is_empty() {
+                    // Official: server-ports="20000:20100" (colon
+                    // ranges, quoted as one argument).
+                    let ranges = ports
+                        .split(',')
+                        .map(|r| r.trim().replace('-', ":"))
+                        .filter(|r| !r.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    parts.push(format!("server-ports=\"{}\"", sanitize_ports(&ranges)));
+                }
+                if let Some(down) = hy2_download_mbps(n) {
+                    parts.push(format!("download-bandwidth={down}"));
+                }
+                parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!(
                     "{} = hysteria2, {}, {}, {}",
                     f.name,
@@ -3013,33 +3295,14 @@ fn render_loon_ctx(
                     quoted(&f.pwd)
                 )
             }
-            "tuic" => {
-                if !f.sni.is_empty() {
-                    parts.push(format!("tls-name={}", f.sni));
-                }
-                if f.insecure {
-                    parts.push("skip-cert-verify=true".into());
-                }
-                let alpn = node_alpn(n);
-                push_kv(&mut parts, "alpn", &sanitize_kv_value(&alpn.join(",")));
-                parts.push("udp=true".into());
-                format!(
-                    "{} = tuic, {}, {}, {}, {}",
-                    f.name,
-                    f.server,
-                    f.port,
-                    quoted(&f.uuid),
-                    quoted(&f.pwd)
-                )
-            }
             "anytls" => {
                 if !f.sni.is_empty() {
-                    parts.push(format!("tls-name={}", f.sni));
+                    parts.push(format!("sni={}", f.sni));
                 }
                 if f.insecure {
                     parts.push("skip-cert-verify=true".into());
                 }
-                parts.push("udp=true".into());
+                parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!(
                     "{} = anytls, {}, {}, {}",
                     f.name,
@@ -3066,11 +3329,11 @@ fn render_loon_ctx(
                         value_str(&n.settings, &["obfsHost", "obfs-host"]).unwrap_or(""),
                     ),
                 );
-                parts.push("udp=true".into());
+                parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!("{} = snell, {}, {}", f.name, f.server, f.port)
             }
             "socks" => {
-                parts.push("udp=true".into());
+                parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!(
                     "{} = socks5, {}, {}, {}, {}",
                     f.name,
@@ -3158,9 +3421,15 @@ fn render_qx_ctx(
     }
     for (n, name) in nodes.iter().zip(names.iter()) {
         // QX has no VLESS Encryption; Reality needs its key.
+        // QX has no TUIC format and no VMess/Trojan Reality
+        // (VLESS Reality is supported); a hysteria2 obfs type we
+        // cannot name must not degrade.
         if node_vless_encryption(n)
             || node_reality_missing_pbk(n)
             || text_ss_skip(n, "qx")
+            || n.protocol == "tuic"
+            || (matches!(n.protocol.as_str(), "vmess" | "trojan") && node_is_reality(n))
+            || (n.protocol == "hysteria2" && !hy2_obfs_supported(n))
         {
             continue;
         }
@@ -3237,18 +3506,34 @@ fn render_qx_ctx(
                     continue;
                 }
                 let cipher = sanitize_kv_value(
-                    value_str(&n.settings, &["cipher", "security"]).unwrap_or("none"),
+                    value_str(&n.settings, &["cipher", "security"]).unwrap_or("auto"),
                 );
-                // QX vmess method is the cipher; "auto" maps to none.
-                parts.push(format!(
-                    "method={}",
-                    if cipher == "auto" { "none".to_string() } else { cipher }
-                ));
+                // QX vmess method is the cipher, limited to
+                // none/aes-128-gcm/chacha20-poly1305. "auto" must
+                // not downgrade to none (that would drop payload
+                // encryption); it maps to chacha20-poly1305. Any
+                // other cipher skips the node.
+                let method = match cipher.to_ascii_lowercase().as_str() {
+                    "auto" | "chacha20-poly1305" | "chacha20-ietf-poly1305" => {
+                        "chacha20-poly1305"
+                    }
+                    "none" => "none",
+                    "aes-128-gcm" => "aes-128-gcm",
+                    _ => continue,
+                };
+                parts.push(format!("method={method}"));
                 push_kv(&mut parts, "password", &f.uuid);
                 push_kv(&mut parts, "obfs", qx_obfs(&f));
                 push_ws(&mut parts);
                 push_tls(&mut parts);
-                parts.push("udp-relay=true".into());
+                // QX has no alterId key: a non-zero alterId is the
+                // legacy (non-AEAD) header, expressed as
+                // aead=false (official sample.conf); alterId=0 is
+                // the AEAD default and needs no key.
+                if node_alter_id(n) != 0 {
+                    parts.push("aead=false".into());
+                }
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("vmess={addr}")
             }
             "trojan" => {
@@ -3259,7 +3544,7 @@ fn render_qx_ctx(
                 push_kv(&mut parts, "obfs", qx_obfs(&f));
                 push_ws(&mut parts);
                 push_tls(&mut parts);
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("trojan={addr}")
             }
             "shadowsocks" => {
@@ -3282,22 +3567,25 @@ fn render_qx_ctx(
                 push_kv(&mut parts, "password", &f.pwd);
                 push_tls(&mut parts);
                 let (_, obfs_pwd) = node_obfs(n);
-                push_kv(&mut parts, "obfs-password", &sanitize_kv_value(&obfs_pwd));
-                parts.push("udp-relay=true".into());
+                if let Some(Some(key)) = hy2_obfs_text_key(n) {
+                    push_kv(&mut parts, key, &sanitize_kv_value(&obfs_pwd));
+                }
+                push_kv(
+                    &mut parts,
+                    "port-hopping",
+                    &sanitize_ports(&node_ports(n)).replace(',', ";"),
+                );
+                if let Some(down) = hy2_download_mbps(n) {
+                    parts.push(format!("download-bandwidth={down}"));
+                }
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("hysteria2={addr}")
-            }
-            "tuic" => {
-                push_kv(&mut parts, "uuid", &f.uuid);
-                push_kv(&mut parts, "password", &f.pwd);
-                push_tls(&mut parts);
-                parts.push("udp-relay=true".into());
-                format!("tuic={addr}")
             }
             "anytls" => {
                 push_kv(&mut parts, "password", &f.pwd);
                 parts.push("over-tls=true".into());
                 push_tls(&mut parts);
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("anytls={addr}")
             }
             "snell" => {
@@ -3318,7 +3606,7 @@ fn render_qx_ctx(
                         value_str(&n.settings, &["obfsHost", "obfs-host"]).unwrap_or(""),
                     ),
                 );
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("snell={addr}")
             }
             "socks" => {
@@ -3328,7 +3616,7 @@ fn render_qx_ctx(
                     parts.push("over-tls=true".into());
                     push_tls(&mut parts);
                 }
-                parts.push("udp-relay=true".into());
+                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("socks5={addr}")
             }
             "http" => {
@@ -3839,7 +4127,7 @@ mod tests {
         assert!(surge.contains("HY = hysteria2"), "{surge}");
         assert!(surge.contains("sni=cdn.example.com"), "{surge}");
         assert!(surge.contains("skip-cert-verify=true"), "{surge}");
-        assert!(surge.contains("obfs-password=obfspw"), "{surge}");
+        assert!(surge.contains("salamander-password="), "{surge}");
         assert!(surge.contains("port-hopping=20000-30000"), "{surge}");
         assert!(surge.contains("SK = socks5"), "{surge}");
         assert!(surge.contains("username=sub-1"), "{surge}");
@@ -3851,12 +4139,12 @@ mod tests {
         assert!(loon.contains("VL = vless"), "{loon}");
         assert!(loon.contains("transport=ws"), "{loon}");
         assert!(loon.contains("host=ws.example.com"), "{loon}");
-        assert!(loon.contains("public-key=PUBKEY"), "{loon}");
+        assert!(loon.contains("public-key=\"PUBKEY\""), "{loon}");
         assert!(loon.contains("short-id=abcd"), "{loon}");
         assert!(loon.contains("VM = vmess"), "{loon}");
         assert!(loon.contains("alterId=64"), "{loon}");
         assert!(loon.contains("HY = hysteria2"), "{loon}");
-        assert!(loon.contains("obfs-password=obfspw"), "{loon}");
+        assert!(loon.contains("salamander-password="), "{loon}");
         assert!(loon.contains("SK = socks5"), "{loon}");
         assert!(loon.contains("sub-1"), "{loon}");
         assert!(loon.contains("obfs-name=http"), "{loon}");
@@ -4096,6 +4384,254 @@ mod tests {
             assert!(!body(&[n.clone()], "qx").contains("vless-flow"));
             assert!(!decoded_base64(&[n]).contains("flow="));
         }
+    }
+
+
+    #[test]
+    fn trojan_vmess_reality_per_format() {
+        for proto in ["trojan", "vmess"] {
+            let mut n = sample_node("REAL", proto, "JP");
+            n.settings = json!({ "uuid": "u1", "password": "p1", "cipher": "auto" });
+            // sample_node security is reality with PUBKEY/abcd.
+            let yaml = body(&[n.clone()], "clash");
+            assert!(yaml.contains("reality-opts:"), "{proto} {yaml}");
+            assert!(yaml.contains("public-key: PUBKEY"), "{proto} {yaml}");
+            assert!(yaml.contains("short-id: abcd"), "{proto} {yaml}");
+            let loon = body(&[n.clone()], "loon");
+            assert!(loon.contains("public-key=\"PUBKEY\""), "{proto} {loon}");
+            assert!(loon.contains("short-id=abcd"), "{proto} {loon}");
+            // QX / Surge have no vmess/trojan Reality form: skip.
+            assert!(!body(&[n.clone()], "qx").contains("REAL"), "{proto} qx");
+            assert!(!body(&[n.clone()], "surge").contains("REAL"), "{proto} surge");
+            // sing-box carries reality for both.
+            let sb = body(&[n], "singbox");
+            assert!(sb.contains("\"public_key\": \"PUBKEY\""), "{proto} {sb}");
+        }
+    }
+
+    #[test]
+    fn unsupported_transport_skipped_mihomo_singbox_not_degraded_to_tcp() {
+        let mk = |proto: &str, net: &str| {
+            let mut n = sample_node("TR", proto, "JP");
+            n.settings = json!({ "uuid": "u1", "password": "p1", "cipher": "auto" });
+            n.transport = json!({ "type": net, "path": "/x", "host": "ws.example.com" });
+            n.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+            n
+        };
+        // xhttp: only vless in mihomo, nobody in sing-box.
+        assert!(body(&[mk("vless", "xhttp")], "clash").contains("TR"));
+        assert!(!body(&[mk("vmess", "xhttp")], "clash").contains("TR"));
+        assert!(!body(&[mk("trojan", "xhttp")], "clash").contains("TR"));
+        for proto in ["vless", "vmess", "trojan"] {
+            assert!(!body(&[mk(proto, "xhttp")], "singbox").contains("TR"), "{proto}");
+            for net in ["kcp", "quic", "mkcp"] {
+                assert!(!body(&[mk(proto, net)], "clash").contains("TR"), "{proto} {net}");
+                assert!(!body(&[mk(proto, net)], "singbox").contains("TR"), "{proto} {net}");
+            }
+        }
+        // http/h2: vmess/vless in mihomo, all three in sing-box;
+        // trojan http/h2 has no mihomo form.
+        assert!(body(&[mk("vmess", "http")], "clash").contains("TR"));
+        assert!(!body(&[mk("trojan", "http")], "clash").contains("TR"));
+        assert!(!body(&[mk("trojan", "h2")], "clash").contains("TR"));
+        assert!(body(&[mk("trojan", "http")], "singbox").contains("TR"));
+        assert!(body(&[mk("trojan", "grpc")], "clash").contains("TR"));
+    }
+
+    #[test]
+    fn tuic_token_and_loon_qx_tuic_skipped() {
+        let mut token = sample_node("TUIC4", "tuic", "JP");
+        token.settings = json!({ "token": "tok", "password": "tok", "uuid": "" });
+        token.transport = json!({ "type": "quic" });
+        token.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+        // Mihomo expresses token TUIC; the rest skip it.
+        assert!(body(&[token.clone()], "clash").contains("token: tok"));
+        for fmt in ["singbox", "surge", "loon", "qx", "shadowrocket"] {
+            assert!(!body(&[token.clone()], fmt).contains("TUIC4"), "{fmt}");
+        }
+        assert!(!decoded_base64(&[token]).contains("tuic://"));
+        // TUIC v5: Surge/sing-box keep it, Loon/QX have no format.
+        let mut v5 = sample_node("TUIC5", "tuic", "JP");
+        v5.settings = json!({ "uuid": "u1", "password": "p1" });
+        v5.transport = json!({ "type": "quic" });
+        v5.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+        assert!(body(&[v5.clone()], "surge").contains("TUIC5 = tuic"));
+        assert!(body(&[v5.clone()], "singbox").contains("TUIC5"));
+        assert!(!body(&[v5.clone()], "loon").contains("TUIC5"));
+        assert!(!body(&[v5], "qx").contains("TUIC5"));
+    }
+
+    #[test]
+    fn hy2_obfs_keys_ports_and_download_bandwidth_text_formats() {
+        let mk = |settings: Value| {
+            let mut n = sample_node("HY", "hysteria2", "JP");
+            n.settings = settings;
+            n.transport = json!({ "type": "quic" });
+            n.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+            n
+        };
+        // Gecko via the canonical obfsType, even with a stale
+        // legacy obfs=salamander alongside.
+        let gecko = mk(json!({
+            "password": "p1", "obfsType": "gecko", "obfs": "salamander",
+            "obfsPassword": "obfspw", "ports": "20000-30000", "down": 100
+        }));
+        let surge = body(&[gecko.clone()], "surge");
+        assert!(surge.contains("gecko-password="), "{surge}");
+        assert!(!surge.contains("salamander-password="), "{surge}");
+        assert!(!surge.contains("obfs-password="), "{surge}");
+        assert!(surge.contains("port-hopping=20000-30000"), "{surge}");
+        assert!(surge.contains("download-bandwidth=100"), "{surge}");
+        let loon = body(&[gecko.clone()], "loon");
+        assert!(loon.contains("gecko-password="), "{loon}");
+        assert!(loon.contains("sni=cdn.example.com"), "{loon}");
+        assert!(!loon.contains("tls-name="), "{loon}");
+        assert!(loon.contains("server-ports=\"20000:30000\""), "{loon}");
+        assert!(!loon.contains(", ports="), "{loon}");
+        assert!(loon.contains("download-bandwidth=100"), "{loon}");
+        let qx = body(&[gecko.clone()], "qx");
+        assert!(qx.contains("gecko-password="), "{qx}");
+        assert!(qx.contains("port-hopping=20000-30000"), "{qx}");
+        assert!(qx.contains("download-bandwidth=100"), "{qx}");
+        // Mihomo / sing-box name the gecko type too.
+        assert!(body(&[gecko.clone()], "clash").contains("obfs: gecko"));
+        let doc: Value = serde_json::from_str(&body(&[gecko], "singbox")).unwrap();
+        let hy = doc["outbounds"].as_array().unwrap().iter()
+            .find(|o| o["tag"] == "HY").unwrap();
+        assert_eq!(hy["obfs"]["type"], "gecko");
+        // Salamander explicit, and password-only legacy default.
+        for settings in [
+            json!({ "password": "p1", "obfsType": "salamander", "obfsPassword": "obfspw" }),
+            json!({ "password": "p1", "obfsPassword": "obfspw" }),
+        ] {
+            let n = mk(settings);
+            assert!(body(&[n.clone()], "surge").contains("salamander-password="));
+            assert!(body(&[n.clone()], "loon").contains("salamander-password="));
+            assert!(body(&[n], "qx").contains("salamander-password="));
+        }
+        // Unknown obfs type skips everywhere instead of degrading.
+        let bad = mk(json!({
+            "password": "p1", "obfsType": "bogus", "obfsPassword": "obfspw"
+        }));
+        for fmt in ["clash", "singbox", "surge", "loon", "qx", "shadowrocket"] {
+            assert!(!body(&[bad.clone()], fmt).contains("HY"), "{fmt}");
+        }
+        assert!(!decoded_base64(&[bad]).contains("hysteria2://"));
+    }
+
+    #[test]
+    fn udp_false_never_claimed_in_subscriptions() {
+        for proto in ["vmess", "trojan", "socks"] {
+            let mut n = sample_node("NOUDP", proto, "JP");
+            n.settings = json!({
+                "uuid": "u1", "password": "p1", "username": "alice",
+                "cipher": "auto", "udp": false
+            });
+            n.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+            let doc: Value = serde_json::from_str(&body(&[n], "singbox")).unwrap();
+            let o = doc["outbounds"].as_array().unwrap().iter()
+                .find(|o| o["tag"] == "NOUDP").unwrap();
+            assert_eq!(o["network"], "tcp", "{proto}");
+        }
+        for proto in ["trojan", "anytls", "snell", "socks"] {
+            let mut n = sample_node("NOUDP", proto, "JP");
+            n.settings = json!({
+                "password": "p1", "username": "alice", "udp": false,
+                "snellVersion": 5
+            });
+            n.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+            let surge = body(&[n.clone()], "surge");
+            assert!(surge.contains("udp-relay=false"), "{proto} {surge}");
+            assert!(!surge.contains("udp-relay=true"), "{proto} {surge}");
+            let qx = body(&[n.clone()], "qx");
+            assert!(qx.contains("udp-relay=false"), "{proto} {qx}");
+            assert!(!qx.contains("udp-relay=true"), "{proto} {qx}");
+        }
+        for proto in ["vmess", "trojan", "anytls", "snell", "socks"] {
+            let mut n = sample_node("NOUDP", proto, "JP");
+            n.settings = json!({
+                "uuid": "u1", "password": "p1", "username": "alice",
+                "cipher": "auto", "udp": false, "snellVersion": 5
+            });
+            n.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+            let loon = body(&[n], "loon");
+            assert!(loon.contains("udp=false"), "{proto} {loon}");
+            assert!(!loon.contains("udp=true"), "{proto} {loon}");
+        }
+    }
+
+    #[test]
+    fn naive_singbox_tls_narrowed_and_quic_fields() {
+        let mut n = sample_node("NAIVE", "naive", "JP");
+        n.settings = json!({
+            "username": "alice", "password": "p1",
+            "quic": true, "udpOverTcp": true, "congestionControl": "bbr"
+        });
+        n.security = json!({
+            "type": "tls", "sni": "cdn.example.com", "insecure": true,
+            "fingerprint": "chrome", "certFingerprint": "AA:BB",
+            "alpn": ["h2"]
+        });
+        let doc: Value = serde_json::from_str(&body(&[n.clone()], "singbox")).unwrap();
+        let o = doc["outbounds"].as_array().unwrap().iter()
+            .find(|o| o["tag"] == "NAIVE").unwrap();
+        assert_eq!(o["quic"], true);
+        assert_eq!(o["udp_over_tcp"], true);
+        assert_eq!(o["quic_congestion_control"], "bbr");
+        assert_eq!(o["tls"]["server_name"], "cdn.example.com");
+        for banned in ["insecure", "certificate_public_key_sha256", "alpn", "utls"] {
+            assert!(o["tls"].get(banned).is_none(), "{banned}: {o}");
+        }
+        // Share link carries only the sni.
+        let uri = decoded_base64(&[n]);
+        assert!(uri.contains("naive+https://"), "{uri}");
+        assert!(uri.contains("sni=cdn.example.com"), "{uri}");
+        assert!(!uri.contains("insecure"), "{uri}");
+        assert!(!uri.contains("fp="), "{uri}");
+        assert!(!uri.contains("alpn"), "{uri}");
+        assert!(!uri.contains("certFingerprint"), "{uri}");
+    }
+
+    #[test]
+    fn qx_vmess_alter_id_and_cipher_not_downgraded() {
+        let mk = |settings: Value| {
+            let mut n = sample_node("VM", "vmess", "JP");
+            n.settings = settings;
+            n.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+            n
+        };
+        // alterId>0 is the legacy header: aead=false, cipher kept.
+        let qx = body(&[mk(json!({
+            "uuid": "u1", "alterId": 64, "cipher": "aes-128-gcm"
+        }))], "qx");
+        assert!(qx.contains("method=aes-128-gcm"), "{qx}");
+        assert!(qx.contains("aead=false"), "{qx}");
+        // auto must not downgrade to none; alterId=0 needs no aead.
+        let qx = body(&[mk(json!({
+            "uuid": "u1", "alterId": 0, "cipher": "auto"
+        }))], "qx");
+        assert!(qx.contains("method=chacha20-poly1305"), "{qx}");
+        assert!(!qx.contains("method=none"), "{qx}");
+        assert!(!qx.contains("aead="), "{qx}");
+        // Explicit none stays none; unsupported cipher skips.
+        let qx = body(&[mk(json!({ "uuid": "u1", "cipher": "none" }))], "qx");
+        assert!(qx.contains("method=none"), "{qx}");
+        assert!(!body(&[mk(json!({
+            "uuid": "u1", "cipher": "aes-128-cfb"
+        }))], "qx").contains("VM"));
+    }
+
+    #[test]
+    fn wireguard_skipped_in_generic_and_shadowrocket_subscriptions() {
+        let mut wg = sample_node("WG", "wireguard", "JP");
+        wg.settings = json!({
+            "publicKey": "SERVER_PUB", "peerPrivateKey": "CLIENT_PRIV"
+        });
+        wg.security = json!({ "type": "none" });
+        assert!(!decoded_base64(&[wg.clone()]).contains("wireguard://"));
+        assert!(!body(&[wg.clone()], "shadowrocket").contains("wireguard://"));
+        // Mihomo still emits the keyed form.
+        assert!(body(&[wg], "clash").contains("type: wireguard"));
     }
 
 }
