@@ -44,7 +44,11 @@ import {
 } from "@/api";
 import { EmptyHint } from "@/components/page-kit";
 import { useI18n } from "@/i18n";
-import { PROTOCOL_LABELS } from "@/pages/inbound/presets";
+import {
+  PROTOCOL_LABELS,
+  isSS2022Method,
+  ssSubscriptionUsersAllowed,
+} from "@/pages/inbound/presets";
 import { Button } from "@/shadcn-bridge/heroui/button";
 import { Checkbox } from "@/shadcn-bridge/heroui/checkbox";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
@@ -79,7 +83,15 @@ const usesSharedCredentials = (inbound: InboundApiItem) =>
   inbound.external ||
   !(
     MULTI_USER_PROTOCOLS.has(inbound.protocol) ||
-    inbound.settings.ssSubscriptionUsers
+    // Absent flag = pre-switch inbound: SS-2022 multi-user was on
+    // (mirrors the backend default), legacy methods shared.
+    (ssSubscriptionUsersAllowed({
+      kernelType: inbound.kernelType,
+      protocol: inbound.protocol,
+      method: inbound.settings.method ?? "",
+    }) &&
+      (inbound.settings.ssSubscriptionUsers ??
+        isSS2022Method(inbound.settings.method ?? "")))
   );
 
 export const EMPTY_GROUP_OPTIONS: NodeGroupOptions = {

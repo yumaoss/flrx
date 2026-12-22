@@ -2,7 +2,7 @@ use crate::kernel::{capabilities_json, generate_ss2022_password};
 use crate::kernel::render::{
     admin_client_credential, ensure_inbound_credentials, normalize_extra,
     rotate_client_credential, sync_all_kernels, sync_node_kernel, sync_node_port_mux,
-    validate_advanced_extra, validate_inbound_settings,
+    validate_advanced_extra, validate_inbound_combo_pub,
 };
 use crate::kernel::share::{
     build_share_uri, parse_import_text, resolve_share_address, ss_subscription_users_enabled,
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use axum::{extract::{Extension, State}, Json};
 
 type InboundUpdateRow = (
-    i64, i64, String, String, String, i64, String, i32, String, i64, String, String, String,
+    i64, i64, String, String, String, i64, String, i32, String, i64, String, String, String, String,
 );
 type PortMuxDetailRow = (i32, String, i64, String, String, i32, String, String, String, String, i64);
 type PortMuxListRow = (i64, i32, String, i64, String, String, i32, String, String, String, String, i64);
@@ -1072,7 +1072,10 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     {
         let ktype = resolve_kernel_type(&conn, kernel_id, &kernel_type);
         let extra_val: Value = serde_json::from_str(&extra).unwrap_or_else(|_| json!({}));
-        if let Err(e) = validate_inbound_settings(&ktype, &protocol, &settings, &extra_val) {
+        let transport_val: Value = serde_json::from_str(&transport).unwrap_or_else(|_| json!({}));
+        if let Err(e) = validate_inbound_combo_pub(
+            &ktype, &protocol, &transport_val, &security_val, &settings, &extra_val,
+        ) {
             return err_msg(e);
         }
     }
@@ -1154,14 +1157,14 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     };
     let row: Option<InboundUpdateRow> = conn
         .query_row(
-            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host FROM node_inbound WHERE id = ?1",
+            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host, transport FROM node_inbound WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host)) = row else {
+    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host, cur_transport_s)) = row else {
         return err_msg("入站不存在");
     };
     // Port cleared while editing keeps the current port: silently moving
@@ -1259,7 +1262,12 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             &str_field(&req, &["kernelType"]),
         );
         let extra_val: Value = serde_json::from_str(&extra).unwrap_or_else(|_| json!({}));
-        if let Err(e) = validate_inbound_settings(&ktype, &protocol, &settings, &extra_val) {
+        let transport_val = req.get("transport").cloned().unwrap_or_else(|| {
+            serde_json::from_str(&cur_transport_s).unwrap_or_else(|_| json!({}))
+        });
+        if let Err(e) = validate_inbound_combo_pub(
+            &ktype, &protocol, &transport_val, &security_val, &settings, &extra_val,
+        ) {
             return err_msg(e);
         }
         if let Err(e) =
@@ -1278,7 +1286,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
                 let l = str_field(&req, &["listen"]);
                 if l.is_empty() { "::".into() } else { l }
             },
-            req.get("transport").map(|v| v.to_string()).unwrap_or_else(|| "{}".into()),
+            req.get("transport").map(|v| v.to_string()).unwrap_or_else(|| cur_transport_s.clone()),
             security_val.to_string(),
             settings.to_string(),
             str_field(&req, &["shareHost"]),
@@ -1723,7 +1731,7 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
         let uri = if matches!(node.protocol.as_str(), "snell" | "wireguard") {
             String::new()
         } else {
-            build_share_uri(node, cred_uuid, cred_password, cred_username)
+            build_share_uri(node, cred_uuid, cred_password, cred_username).unwrap_or_default()
         };
         let mihomo = crate::kernel::subscription::render_mihomo_proxy_yaml(
             node, cred_uuid, cred_password, cred_username,

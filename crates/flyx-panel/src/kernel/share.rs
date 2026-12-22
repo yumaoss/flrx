@@ -418,17 +418,374 @@ pub(crate) fn node_fingerprint(node: &ShareNode) -> &str {
 }
 
 pub(crate) fn node_insecure(node: &ShareNode) -> bool {
-    value_bool(
-        &node.security,
-        &[
-            "insecure",
-            "allowInsecure",
-            "allow-insecure",
-            "skipCertVerify",
-            "skip-cert-verify",
-        ],
-    )
-    .unwrap_or(false)
+    // A self-signed certificate (certMode=self) can never verify
+    // against a public CA, so every client format must be told to
+    // skip verification even when no explicit insecure flag was stored.
+    let self_signed = value_str(&node.security, &["certMode", "cert-mode"])
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("self"));
+    self_signed
+        || value_bool(
+            &node.security,
+            &[
+                "insecure",
+                "allowInsecure",
+                "allow-insecure",
+                "skipCertVerify",
+                "skip-cert-verify",
+            ],
+        )
+        .unwrap_or(false)
+}
+
+/// Whether a VLESS `flow` value may be handed to clients: only the
+/// universally supported `xtls-rprx-vision`, and only over raw TCP
+/// (`tcp`/`raw`/unset) with TLS or Reality. Anything else (unknown
+/// flow strings, vision over ws/grpc/xhttp, vision without TLS) is
+/// dropped by subscription/share renderers instead of emitting a
+/// combination clients reject or silently mishandle. An empty flow
+/// is not "valid to emit" and returns false.
+pub fn vless_flow_valid(flow: &str, transport: &str, security: &str) -> bool {
+    flow.trim().eq_ignore_ascii_case("xtls-rprx-vision")
+        && matches!(
+            transport.trim().to_ascii_lowercase().as_str(),
+            "" | "tcp" | "raw"
+        )
+        && matches!(
+            security.trim().to_ascii_lowercase().as_str(),
+            "tls" | "reality"
+        )
+}
+
+/// Canonical flow to emit for this node, when it passes
+/// [`vless_flow_valid`]; `None` means omit the field entirely.
+pub(crate) fn valid_vless_flow(node: &ShareNode) -> Option<&'static str> {
+    let flow = value_str(&node.settings, &["flow"]).unwrap_or("");
+    let net = node
+        .transport
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp");
+    let sec = node
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+    vless_flow_valid(flow, net, sec).then_some("xtls-rprx-vision")
+}
+
+/// VLESS Encryption (ML-KEM) node: either half of the key pair is
+/// stored as a non-`none` string. Clients without VLESS Encryption
+/// support (sing-box, Loon, Quantumult X) must skip such nodes
+/// rather than connect without the encryption layer; mihomo and
+/// share links carry the `encryption` half and keep the node.
+pub(crate) fn node_vless_encryption(node: &ShareNode) -> bool {
+    node.protocol == "vless"
+        && ["encryption", "decryption"].iter().any(|key| {
+            node.settings
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        })
+}
+
+/// Reality node without a public key: no client can complete the
+/// Reality handshake, so every format skips the node instead of
+/// emitting a Reality entry with the key silently missing.
+pub(crate) fn node_reality_missing_pbk(node: &ShareNode) -> bool {
+    node.security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("reality"))
+        && node_public_key(node).trim().is_empty()
+}
+
+// ---------- Shadowsocks plugin modelling ----------
+//
+// A plugin can be stored three ways: clash-style `plugin` +
+// `pluginOpts` map, a raw SIP003 string in `pluginRaw`, or (for
+// ShadowTLS) as a `security.type = "shadowtls"` block. Renderers
+// classify through these helpers so a plugin is never silently
+// dropped just because it arrived in a representation a given
+// renderer did not look at.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SsPluginKind {
+    None,
+    Obfs,
+    ShadowTls,
+    Other,
+}
+
+fn ss_plugin_name_kind(name: &str) -> SsPluginKind {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "" => SsPluginKind::None,
+        "obfs" | "obfs-local" | "simple-obfs" => SsPluginKind::Obfs,
+        "shadow-tls" | "shadowtls" => SsPluginKind::ShadowTls,
+        _ => SsPluginKind::Other,
+    }
+}
+
+/// SIP003-escape a plugin option key/value (`\`, `;` and `=` are
+/// backslash-escaped, per SIP003).
+pub(crate) fn sip003_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | ';' | '=') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Split a SIP003 plugin string into (name, [(key, value?)])
+/// honouring backslash escapes: an escaped `\;`/`\=`/`\\` inside a
+/// value is data, not a separator. Bare keys yield `None` values.
+fn sip003_parse(raw: &str) -> (String, Vec<(String, Option<String>)>) {
+    // Segments of (char, was_escaped) so escaped separators survive
+    // the split and can be told apart from structural ones.
+    let mut segments: Vec<Vec<(char, bool)>> = vec![Vec::new()];
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(next) => segments.last_mut().unwrap().push((next, true)),
+                None => segments.last_mut().unwrap().push(('\\', true)),
+            },
+            ';' => segments.push(Vec::new()),
+            _ => segments.last_mut().unwrap().push((c, false)),
+        }
+    }
+    let render = |part: &[(char, bool)]| -> String { part.iter().map(|(c, _)| c).collect() };
+    let mut iter = segments.into_iter();
+    let name = iter.next().map(|s| render(&s)).unwrap_or_default();
+    let mut opts = Vec::new();
+    for segment in iter {
+        if segment.iter().all(|(c, _)| c.is_whitespace()) {
+            continue;
+        }
+        match segment.iter().position(|(c, esc)| *c == '=' && !esc) {
+            Some(idx) => {
+                let key = render(&segment[..idx]).trim().to_string();
+                let value = render(&segment[idx + 1..]);
+                if !key.is_empty() {
+                    opts.push((key, Some(value)));
+                }
+            }
+            None => {
+                let key = render(&segment).trim().to_string();
+                if !key.is_empty() {
+                    opts.push((key, None));
+                }
+            }
+        }
+    }
+    (name.trim().to_string(), opts)
+}
+
+/// Raw SIP003 string stored on the node, whether it lives in
+/// `pluginRaw` or (defensively) inside the `plugin` field itself.
+fn ss_plugin_raw(node: &ShareNode) -> Option<&str> {
+    if let Some(raw) = value_str(&node.settings, &["pluginRaw"]) {
+        return Some(raw);
+    }
+    value_str(&node.settings, &["plugin"]).filter(|p| p.contains(';'))
+}
+
+pub(crate) fn ss_plugin_kind(node: &ShareNode) -> SsPluginKind {
+    if node.protocol != "shadowsocks" {
+        return SsPluginKind::None;
+    }
+    let mut kind = SsPluginKind::None;
+    let plugin_name = value_str(&node.settings, &["plugin"])
+        .map(|p| p.split(';').next().unwrap_or("").to_string());
+    let raw_name = ss_plugin_raw(node).map(|raw| sip003_parse(raw).0);
+    for name in [plugin_name, raw_name].into_iter().flatten() {
+        match ss_plugin_name_kind(&name) {
+            // An unsupported plugin anywhere in the stored forms
+            // wins: the node needs it to connect at all.
+            SsPluginKind::Other => return SsPluginKind::Other,
+            SsPluginKind::ShadowTls => kind = SsPluginKind::ShadowTls,
+            SsPluginKind::Obfs => {
+                if kind == SsPluginKind::None {
+                    kind = SsPluginKind::Obfs;
+                }
+            }
+            SsPluginKind::None => {}
+        }
+    }
+    if node
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("shadowtls"))
+    {
+        kind = SsPluginKind::ShadowTls;
+    }
+    kind
+}
+
+fn ss_plugin_opts_map(node: &ShareNode) -> Option<&Value> {
+    node.settings
+        .get("pluginOpts")
+        .or_else(|| node.settings.get("plugin-opts"))
+        .filter(|v| v.is_object())
+}
+
+/// (mode, host, path) for a simple-obfs plugin, from whichever
+/// representation stored it (clash `mode/host/path` opts or SIP003
+/// `obfs/obfs-host/obfs-uri`). Mode defaults to `http`.
+pub(crate) fn ss_obfs_opts(node: &ShareNode) -> Option<(String, String, String)> {
+    let plugin_is_obfs = value_str(&node.settings, &["plugin"]).is_some_and(|p| {
+        ss_plugin_name_kind(p.split(';').next().unwrap_or("")) == SsPluginKind::Obfs
+    });
+    let raw = ss_plugin_raw(node);
+    let raw_opts = raw
+        .filter(|r| ss_plugin_name_kind(&sip003_parse(r).0) == SsPluginKind::Obfs)
+        .map(|r| sip003_parse(r).1);
+    if !plugin_is_obfs && raw_opts.is_none() {
+        return None;
+    }
+    let opts = ss_plugin_opts_map(node);
+    let pick = |map_keys: &[&str], raw_keys: &[&str]| -> String {
+        if let Some(opts) = opts {
+            if let Some(v) = value_str(opts, map_keys) {
+                return v.to_string();
+            }
+        }
+        if let Some(raw_opts) = &raw_opts {
+            for key in raw_keys {
+                if let Some((_, Some(v))) = raw_opts.iter().find(|(k, _)| k == key) {
+                    if !v.is_empty() {
+                        return v.clone();
+                    }
+                }
+            }
+        }
+        String::new()
+    };
+    let mode = pick(&["mode", "obfs"], &["obfs", "mode"]);
+    Some((
+        if mode.is_empty() { "http".into() } else { mode },
+        pick(&["host", "obfs-host"], &["obfs-host", "host"]),
+        pick(&["path", "obfs-uri"], &["obfs-uri", "path"]),
+    ))
+}
+
+/// (host/SNI, password, version) for a ShadowTLS-wrapped SS node,
+/// from the security block or a shadow-tls plugin representation.
+/// Version defaults to 3 (the native inbound form).
+pub(crate) fn shadowtls_params(node: &ShareNode) -> Option<(String, String, i64)> {
+    if node.protocol != "shadowsocks" {
+        return None;
+    }
+    let sec_is_shadowtls = node
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("shadowtls"));
+    if sec_is_shadowtls {
+        let sni = node_sni(node);
+        return Some((
+            if sni.is_empty() {
+                "www.microsoft.com".into()
+            } else {
+                sni.to_string()
+            },
+            value_str(&node.security, &["shadowTlsPassword", "password"])
+                .unwrap_or("")
+                .to_string(),
+            value_i64(
+                &node.security,
+                &["shadowTlsVersion", "shadow-tls-version", "version"],
+            )
+            .unwrap_or(3),
+        ));
+    }
+    if ss_plugin_kind(node) != SsPluginKind::ShadowTls {
+        return None;
+    }
+    let opts = ss_plugin_opts_map(node);
+    let raw_opts = ss_plugin_raw(node)
+        .filter(|r| ss_plugin_name_kind(&sip003_parse(r).0) == SsPluginKind::ShadowTls)
+        .map(|r| sip003_parse(r).1);
+    let pick = |key: &str| -> String {
+        if let Some(opts) = opts {
+            if let Some(v) = value_str(opts, &[key]) {
+                return v.to_string();
+            }
+        }
+        if let Some(raw_opts) = &raw_opts {
+            if let Some((_, Some(v))) = raw_opts.iter().find(|(k, _)| k == key) {
+                return v.clone();
+            }
+        }
+        String::new()
+    };
+    let host = pick("host");
+    let version = opts
+        .and_then(|o| value_i64(o, &["version"]))
+        .or_else(|| pick("version").trim().parse::<i64>().ok())
+        .unwrap_or(3);
+    Some((
+        if host.is_empty() {
+            "www.microsoft.com".into()
+        } else {
+            host
+        },
+        pick("password"),
+        version,
+    ))
+}
+
+/// Clash/mihomo-style (plugin, plugin-opts) for an SS node, whatever
+/// representation stored the plugin. Obfs is spelled `obfs` with
+/// `mode/host[/path]` opts here (mihomo's dialect), shadow-tls keeps
+/// `host/password/version`.
+pub(crate) fn ss_clash_plugin(node: &ShareNode) -> Option<(String, Value)> {
+    match ss_plugin_kind(node) {
+        SsPluginKind::None => None,
+        SsPluginKind::ShadowTls => {
+            let (host, password, version) = shadowtls_params(node)?;
+            Some((
+                "shadow-tls".into(),
+                json!({ "host": host, "password": password, "version": version }),
+            ))
+        }
+        SsPluginKind::Obfs => {
+            let (mode, host, path) = ss_obfs_opts(node)?;
+            let mut opts = json!({ "mode": mode });
+            if !host.is_empty() {
+                opts["host"] = json!(host);
+            }
+            if !path.is_empty() {
+                opts["path"] = json!(path);
+            }
+            Some(("obfs".into(), opts))
+        }
+        SsPluginKind::Other => {
+            let name = ss_plugin_raw(node)
+                .map(|raw| sip003_parse(raw).0)
+                .or_else(|| {
+                    value_str(&node.settings, &["plugin"])
+                        .map(|p| p.split(';').next().unwrap_or("").trim().to_string())
+                })
+                .filter(|n| !n.is_empty())?;
+            let opts = if let Some(map) = ss_plugin_opts_map(node) {
+                map.clone()
+            } else if let Some(raw) = ss_plugin_raw(node) {
+                let mut map = serde_json::Map::new();
+                for (k, v) in sip003_parse(raw).1 {
+                    map.insert(k, v.map(|v| json!(v)).unwrap_or_else(|| json!(true)));
+                }
+                Value::Object(map)
+            } else {
+                json!({})
+            };
+            Some((name, opts))
+        }
+    }
 }
 
 pub(crate) fn node_alpn(node: &ShareNode) -> Vec<String> {
@@ -590,12 +947,19 @@ fn push_transport_params(params: &mut Vec<String>, node: &ShareNode, net_type: &
     }
 }
 
+/// Share URI for a node, or `None` when no usable link exists
+/// (currently: a Reality node whose public key is missing — a link
+/// without `pbk` cannot connect, so callers skip the node instead
+/// of handing out a broken link).
 pub fn build_share_uri(
     node: &ShareNode,
     uuid_override: Option<&str>,
     pwd_override: Option<&str>,
     username_override: Option<&str>,
-) -> String {
+) -> Option<String> {
+    if node_reality_missing_pbk(node) {
+        return None;
+    }
     let name_enc = urlencoding::encode(&node.name);
     let uuid = effective_uuid(node, uuid_override);
     let password_owned = effective_client_password(node, pwd_override);
@@ -614,7 +978,7 @@ pub fn build_share_uri(
         .unwrap_or("tcp");
     let sni = node_sni(node);
 
-    match node.protocol.as_str() {
+    Some(match node.protocol.as_str() {
         "vless" => {
             let mut params = vec![
                 format!("type={}", urlencoding::encode(net_type)),
@@ -623,11 +987,11 @@ pub fn build_share_uri(
             if let Some(enc) = value_str(&node.settings, &["encryption"]) {
                 params.push(format!("encryption={}", urlencoding::encode(enc)));
             }
-            push_param(
-                &mut params,
-                "flow",
-                value_str(&node.settings, &["flow"]).unwrap_or(""),
-            );
+            // Flow only in the combination clients accept (vision
+            // over tcp+tls/reality); otherwise omit it, keep the node.
+            if let Some(flow) = valid_vless_flow(node) {
+                push_param(&mut params, "flow", flow);
+            }
             push_tls_params(&mut params, node, sec_type);
             push_transport_params(&mut params, node, net_type);
             format!(
@@ -698,15 +1062,25 @@ pub fn build_share_uri(
                 .get("method")
                 .and_then(|v| v.as_str())
                 .unwrap_or("aes-256-gcm");
-            let userinfo = general_purpose::URL_SAFE_NO_PAD.encode(format!("{method}:{password}"));
+            // SIP022: SS-2022 userinfo is the plaintext
+            // `method:password` percent-encoded (the colon becomes
+            // %3A, as do `+`/`/`/`=` in the base64 PSK, and the
+            // serverPSK:userPSK separator colon in multi-user form).
+            // Legacy methods keep SIP002 base64url userinfo.
+            let userinfo = if crate::kernel::ss2022_key_len(method).is_some() {
+                urlencoding::encode(&format!("{method}:{password}")).into_owned()
+            } else {
+                general_purpose::URL_SAFE_NO_PAD.encode(format!("{method}:{password}"))
+            };
             let mut params = Vec::new();
             if let Some(plugin) = ss_plugin_string(node) {
                 push_param(&mut params, "plugin", &plugin);
             }
+            // SIP002: a plugin parameter is preceded by `/?`, not `?`.
             let q = if params.is_empty() {
                 String::new()
             } else {
-                format!("?{}", params.join("&"))
+                format!("/?{}", params.join("&"))
             };
             format!("ss://{userinfo}@{host}:{port}{q}#{name_enc}")
         }
@@ -844,45 +1218,97 @@ pub fn build_share_uri(
             )
         }
         _ => format!("{}://{host}:{port}#{name_enc}", urlencoding::encode(&node.protocol)),
+    })
+}
+
+/// SIP003 plugin string for an ss share link / sing-box plugin_opts,
+/// built from whichever representation stored the plugin:
+/// - ShadowTLS (security block or plugin form) is synthesized as
+///   `shadow-tls;host=..;password=..;version=..`;
+/// - simple-obfs is normalized to SIP003 dialect
+///   `obfs-local;obfs=<mode>;obfs-host=<host>[;obfs-uri=<path>]`
+///   (clash-style `plugin: obfs` + `mode/host` opts must not leak
+///   into a URI or sing-box, which speak SIP003);
+/// - other plugins keep a stored raw SIP003 string verbatim, else
+///   are rebuilt from plugin + pluginOpts.
+/// Constructed option keys/values are SIP003-escaped.
+fn ss_plugin_string(node: &ShareNode) -> Option<String> {
+    match ss_plugin_kind(node) {
+        SsPluginKind::None => None,
+        SsPluginKind::ShadowTls => {
+            let (host, password, version) = shadowtls_params(node)?;
+            Some(format!(
+                "shadow-tls;host={};password={};version={version}",
+                sip003_escape(&host),
+                sip003_escape(&password)
+            ))
+        }
+        SsPluginKind::Obfs => {
+            let (mode, host, path) = ss_obfs_opts(node)?;
+            let mut parts = vec![
+                "obfs-local".to_string(),
+                format!("obfs={}", sip003_escape(&mode)),
+            ];
+            if !host.is_empty() {
+                parts.push(format!("obfs-host={}", sip003_escape(&host)));
+            }
+            if !path.is_empty() {
+                parts.push(format!("obfs-uri={}", sip003_escape(&path)));
+            }
+            // Preserve unknown options a raw string carried.
+            if let Some(raw) = ss_plugin_raw(node) {
+                for (k, v) in sip003_parse(raw).1 {
+                    if matches!(
+                        k.as_str(),
+                        "obfs" | "obfs-host" | "obfs-uri" | "mode" | "host" | "path"
+                    ) {
+                        continue;
+                    }
+                    parts.push(match v {
+                        Some(v) => format!("{}={}", sip003_escape(&k), sip003_escape(&v)),
+                        None => sip003_escape(&k),
+                    });
+                }
+            }
+            Some(parts.join(";"))
+        }
+        SsPluginKind::Other => {
+            if let Some(raw) = ss_plugin_raw(node) {
+                return Some(raw.to_string());
+            }
+            let plugin = value_str(&node.settings, &["plugin"])?;
+            let mut parts = vec![plugin.trim().to_string()];
+            if let Some(opts) = ss_plugin_opts_map(node).and_then(|v| v.as_object()) {
+                for (k, v) in opts {
+                    match v {
+                        Value::Bool(true) => parts.push(sip003_escape(k)),
+                        Value::Bool(false) | Value::Null => {}
+                        Value::String(s) if !s.is_empty() => {
+                            parts.push(format!("{}={}", sip003_escape(k), sip003_escape(s)))
+                        }
+                        Value::String(_) => {}
+                        other => parts.push(format!(
+                            "{}={}",
+                            sip003_escape(k),
+                            sip003_escape(&other.to_string())
+                        )),
+                    }
+                }
+            }
+            Some(parts.join(";"))
+        }
     }
 }
 
-/// SIP003 plugin string for an ss share link: the raw string an
-/// importer preserved, else rebuilt from plugin + pluginOpts, else
-/// synthesized for a native ShadowTLS security block.
-fn ss_plugin_string(node: &ShareNode) -> Option<String> {
-    if let Some(raw) = value_str(&node.settings, &["pluginRaw"]) {
-        return Some(raw.to_string());
-    }
-    if let Some(plugin) = value_str(&node.settings, &["plugin"]) {
-        let mut parts = vec![plugin.to_string()];
-        if let Some(opts) = node
-            .settings
-            .get("pluginOpts")
-            .or_else(|| node.settings.get("plugin-opts"))
-            .and_then(|v| v.as_object())
-        {
-            for (k, v) in opts {
-                match v {
-                    Value::Bool(true) => parts.push(k.clone()),
-                    Value::Bool(false) | Value::Null => {}
-                    Value::String(s) if !s.is_empty() => parts.push(format!("{k}={s}")),
-                    other => parts.push(format!("{k}={other}")),
-                }
-            }
-        }
-        return Some(parts.join(";"));
-    }
-    let sec_type = node.security.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if sec_type == "shadowtls" {
-        let host = {
-            let sni = node_sni(node);
-            if sni.is_empty() { "www.microsoft.com" } else { sni }
-        };
-        let pwd = value_str(&node.security, &["shadowTlsPassword", "password"]).unwrap_or("");
-        return Some(format!("shadow-tls;host={host};password={pwd};version=3"));
-    }
-    None
+/// (plugin name, SIP003 plugin_opts) pair for sing-box, which takes
+/// the two as separate fields (`plugin: "obfs-local"`,
+/// `plugin_opts: "obfs=http;obfs-host=.."`).
+pub(crate) fn ss_plugin_sip003(node: &ShareNode) -> Option<(String, String)> {
+    let raw = ss_plugin_string(node)?;
+    Some(match raw.split_once(';') {
+        Some((name, opts)) => (name.to_string(), opts.to_string()),
+        None => (raw, String::new()),
+    })
 }
 
 pub fn parse_import_text(raw: &str) -> Vec<ShareNode> {
@@ -963,52 +1389,42 @@ fn insert_str(map: &mut serde_json::Map<String, Value>, key: &str, value: Option
 
 /// Parse a SIP003 plugin string ("obfs-local;obfs=http;obfs-host=x",
 /// "v2ray-plugin;mode=websocket;host=x;tls") into the clash-style
-/// plugin name + plugin-opts map. Returns None for shadow-tls, which
-/// is modelled as a security block instead.
+/// plugin name + plugin-opts map. SIP003 backslash escapes in values
+/// are honoured, so a value containing `;`, `=` or `\` round-trips.
+/// Returns None for shadow-tls, which is modelled as a security
+/// block instead.
 fn parse_plugin_string(raw: &str) -> Option<(String, serde_json::Map<String, Value>)> {
-    let mut parts = raw.split(';');
-    let name = parts.next()?.trim().to_ascii_lowercase();
-    let mut opts = serde_json::Map::new();
-    for part in parts {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        match part.split_once('=') {
-            Some((k, v)) => {
-                let v = urlencoding::decode(v)
-                    .map(|s| s.into_owned())
-                    .unwrap_or_else(|_| v.to_string());
-                opts.insert(k.trim().into(), json!(v));
-            }
-            None => {
-                opts.insert(part.into(), json!(true));
-            }
-        }
+    let (name, segments) = sip003_parse(raw);
+    let name = name.to_ascii_lowercase();
+    if name.is_empty() {
+        return None;
     }
-    match name.as_str() {
-        "shadow-tls" | "shadowtls" => None,
-        "obfs-local" | "simple-obfs" | "obfs" => {
+    let mut opts = serde_json::Map::new();
+    for (k, v) in segments {
+        opts.insert(k, v.map(|v| json!(v)).unwrap_or_else(|| json!(true)));
+    }
+    match ss_plugin_name_kind(&name) {
+        SsPluginKind::ShadowTls => None,
+        SsPluginKind::Obfs => {
             // clash/mihomo spell it plugin: obfs, plugin-opts: {mode, host}
             let mut out = serde_json::Map::new();
-            if let Some(mode) = opts.get("obfs").cloned() {
+            if let Some(mode) = opts.get("obfs").or_else(|| opts.get("mode")).cloned() {
                 out.insert("mode".into(), mode);
             }
-            if let Some(host) = opts.get("obfs-host").cloned() {
+            if let Some(host) = opts.get("obfs-host").or_else(|| opts.get("host")).cloned() {
                 out.insert("host".into(), host);
             }
-            if let Some(uri) = opts.get("obfs-uri").cloned() {
+            if let Some(uri) = opts.get("obfs-uri").or_else(|| opts.get("path")).cloned() {
                 out.insert("path".into(), uri);
             }
             Some(("obfs".into(), out))
         }
-        other => Some((other.to_string(), opts)),
+        _ => Some((name, opts)),
     }
 }
 
 fn is_shadow_tls_plugin(raw: &str) -> bool {
-    let name = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    matches!(name.as_str(), "shadow-tls" | "shadowtls")
+    ss_plugin_name_kind(&sip003_parse(raw).0) == SsPluginKind::ShadowTls
 }
 
 /// Fill transport/security maps from share-link query params shared by
@@ -1297,6 +1713,13 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             let raw_user = url.username();
             let (method, password) = if url.password().is_some() {
                 (user.clone(), pass.clone())
+            } else if let Some((m, p)) = user.split_once(':') {
+                // SIP022 SS-2022 userinfo: percent-encoded plaintext
+                // `method%3Apassword`, so the decoded username holds
+                // the colon (further colons belong to a multi-user
+                // serverPSK:userPSK password). Base64 userinfo can
+                // never contain a colon, so this cannot misfire.
+                (m.to_string(), p.to_string())
             } else if let Ok(bytes) = general_purpose::URL_SAFE_NO_PAD
                 .decode(raw_user)
                 .or_else(|_| general_purpose::STANDARD.decode(raw_user))
@@ -1315,10 +1738,12 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             security.insert("type".into(), json!("none"));
             if let Some(plugin_raw) = qget(&qmap, &["plugin"]) {
                 if is_shadow_tls_plugin(plugin_raw) {
+                    // SIP003-aware: escaped \; \= \\ in the password
+                    // or host are data, not separators.
                     let mut opts = serde_json::Map::new();
-                    for part in plugin_raw.split(';').skip(1) {
-                        if let Some((k, v)) = part.split_once('=') {
-                            opts.insert(k.trim().into(), json!(v.trim()));
+                    for (k, v) in sip003_parse(plugin_raw).1 {
+                        if let Some(v) = v {
+                            opts.insert(k, json!(v));
                         }
                     }
                     security.insert("type".into(), json!("shadowtls"));
@@ -1332,6 +1757,13 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                         "shadowTlsPassword",
                         opts.get("password").and_then(|v| v.as_str()),
                     );
+                    if let Some(version) = opts
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                    {
+                        security.insert("shadowTlsVersion".into(), json!(version));
+                    }
                 } else if let Some((plugin, opts)) = parse_plugin_string(plugin_raw) {
                     settings.insert("plugin".into(), json!(plugin));
                     settings.insert("pluginOpts".into(), Value::Object(opts));
@@ -1636,6 +2068,9 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
                 "shadowTlsPassword",
                 value_str(&opts, &["password"]),
             );
+            if let Some(version) = value_i64(&opts, &["version"]) {
+                security.insert("shadowTlsVersion".into(), json!(version));
+            }
         } else {
             settings.insert("plugin".into(), json!(plugin));
             settings.insert("pluginOpts".into(), opts);
@@ -1896,6 +2331,9 @@ fn parse_singbox_outbound_with_detours(
             "shadowTlsPassword",
             value_str(d, &["password"]),
         );
+        if let Some(version) = value_i64(d, &["version"]) {
+            security.insert("shadowTlsVersion".into(), json!(version));
+        }
     }
 
     let tr = p.get("transport");
@@ -2054,7 +2492,7 @@ mod tests {
         assert_eq!(n.security["shortId"], "abcd");
         assert_eq!(n.security["publicKey"], "PUBKEY");
         assert_eq!(n.security["alpn"], json!(["h2", "http/1.1"]));
-        let uri = build_share_uri(n, None, None, None);
+        let uri = build_share_uri(n, None, None, None).unwrap();
         // Stored fingerprint is echoed, not overwritten with chrome.
         assert!(uri.contains("fp=firefox"), "{uri}");
         assert!(uri.contains("sid=abcd"), "{uri}");
@@ -2084,7 +2522,7 @@ mod tests {
         assert_eq!(n.transport["host"], "ws.example.com");
         assert_eq!(n.security["fingerprint"], "safari");
         assert_eq!(n.security["insecure"], true);
-        let uri = build_share_uri(n, None, None, None);
+        let uri = build_share_uri(n, None, None, None).unwrap();
         let decoded = general_purpose::STANDARD
             .decode(uri.strip_prefix("vmess://").unwrap())
             .unwrap();
@@ -2109,7 +2547,7 @@ mod tests {
         assert_eq!(items[0].settings["plugin"], "obfs");
         assert_eq!(items[0].settings["pluginOpts"]["mode"], "http");
         assert_eq!(items[0].settings["pluginOpts"]["host"], "cdn.example.com");
-        let uri = build_share_uri(&items[0], None, None, None);
+        let uri = build_share_uri(&items[0], None, None, None).unwrap();
         assert!(uri.contains("plugin=obfs-local"), "{uri}");
         assert_eq!(items[1].protocol, "socks");
         assert_eq!(items[1].settings["username"], "alice");
@@ -2118,13 +2556,13 @@ mod tests {
         assert_eq!(items[3].protocol, "http");
         assert_eq!(items[3].security["type"], "tls");
         assert_eq!(items[3].security["insecure"], true);
-        let uri = build_share_uri(&items[3], None, None, None);
+        let uri = build_share_uri(&items[3], None, None, None).unwrap();
         assert!(uri.starts_with("https://carol:pw@"), "{uri}");
         assert!(uri.contains("insecure=1"), "{uri}");
         // Username override wins over the imported username.
-        let uri = build_share_uri(&items[1], None, None, Some("sub-1"));
+        let uri = build_share_uri(&items[1], None, None, Some("sub-1")).unwrap();
         assert!(uri.starts_with("socks5://sub-1:"), "{uri}");
-        let uri = build_share_uri(&items[1], None, None, None);
+        let uri = build_share_uri(&items[1], None, None, None).unwrap();
         assert!(uri.starts_with("socks5://alice:"), "{uri}");
     }
 
@@ -2138,19 +2576,19 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].settings["obfsPassword"], "obfspw");
         assert_eq!(items[0].settings["ports"], "20000-30000");
-        let uri = build_share_uri(&items[0], None, None, None);
+        let uri = build_share_uri(&items[0], None, None, None).unwrap();
         assert!(uri.contains("obfs=salamander"), "{uri}");
         assert!(uri.contains("obfs-password=obfspw"), "{uri}");
         assert!(uri.contains("mport=20000-30000"), "{uri}");
         assert!(uri.contains("insecure=1"), "{uri}");
         assert_eq!(items[1].settings["congestionControl"], "cubic");
         assert_eq!(items[1].settings["udpRelayMode"], "native");
-        let uri = build_share_uri(&items[1], None, None, None);
+        let uri = build_share_uri(&items[1], None, None, None).unwrap();
         assert!(uri.contains("congestion_control=cubic"), "{uri}");
         assert!(uri.contains("fp=chrome"), "{uri}");
         assert_eq!(items[2].transport["host"], "ws.example.com");
         assert_eq!(items[2].security["insecure"], true);
-        let uri = build_share_uri(&items[2], None, None, None);
+        let uri = build_share_uri(&items[2], None, None, None).unwrap();
         assert!(uri.contains("host=ws.example.com"), "{uri}");
         assert!(uri.contains("fp=ios"), "{uri}");
     }
@@ -2293,7 +2731,7 @@ proxies:
                 tags: String::new(),
                 remark: String::new(),
             };
-            let uri = build_share_uri(&n, None, None, None);
+            let uri = build_share_uri(&n, None, None, None).unwrap();
             assert!(
                 uri.contains("@evil.com%40attacker.com:443")
                     || uri.contains("://evil.com%40attacker.com:443"),
@@ -2306,9 +2744,9 @@ proxies:
             .into_iter()
             .next()
             .unwrap();
-        assert!(build_share_uri(&n, None, None, None).contains("@[2001:db8::2]:443"));
+        assert!(build_share_uri(&n, None, None, None).unwrap().contains("@[2001:db8::2]:443"));
         n.server = "::1".into();
-        assert!(build_share_uri(&n, None, None, None).contains("@[::1]:443"));
+        assert!(build_share_uri(&n, None, None, None).unwrap().contains("@[::1]:443"));
     }
 
     #[test]
@@ -2328,7 +2766,7 @@ proxies:
             .unwrap();
         n.settings["portHopping"] = json!("20000:30000");
         assert_eq!(node_ports(&n), "20000-30000");
-        let uri = build_share_uri(&n, None, Some("subpw"), None);
+        let uri = build_share_uri(&n, None, Some("subpw"), None).unwrap();
         assert!(uri.contains("mport=20000-30000"), "{uri}");
     }
 
@@ -2389,4 +2827,271 @@ proxies:
         }));
         assert_eq!(effective_client_password(&n, Some("subpw")), server_psk);
     }
+
+    fn mk_node(protocol: &str, settings: Value, transport: Value, security: Value) -> ShareNode {
+        ShareNode {
+            id: 3,
+            name: "N".into(),
+            protocol: protocol.into(),
+            server: "example.com".into(),
+            port: 443,
+            settings,
+            transport,
+            security,
+            extra: json!({}),
+            region: String::new(),
+            tags: String::new(),
+            remark: String::new(),
+        }
+    }
+
+    #[test]
+    fn ss2022_sip022_share_uri_strict_round_trip() {
+        // Single PSK with base64 specials (+/=): plaintext
+        // percent-encoded userinfo, colon as %3A, no base64 wrap.
+        let n = mk_node(
+            "shadowsocks",
+            json!({
+                "method": "2022-blake3-aes-128-gcm",
+                "password": "ab+cd/ef==",
+                "ssSubscriptionUsers": false
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(
+            uri.starts_with("ss://2022-blake3-aes-128-gcm%3Aab%2Bcd%2Fef%3D%3D@example.com:443#"),
+            "{uri}"
+        );
+        let back = parse_import_text(&uri);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].settings["method"], "2022-blake3-aes-128-gcm");
+        assert_eq!(back[0].settings["password"], "ab+cd/ef==");
+
+        // Multi-user serverPSK:userPSK: both colons percent-encoded,
+        // parser restores the full password.
+        let n = mk_node(
+            "shadowsocks",
+            json!({
+                "method": "2022-blake3-aes-256-gcm",
+                "password": "srv+psk/=:usr+psk/=",
+                "ssSubscriptionUsers": false
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(
+            uri.starts_with(
+                "ss://2022-blake3-aes-256-gcm%3Asrv%2Bpsk%2F%3D%3Ausr%2Bpsk%2F%3D@example.com:443#"
+            ),
+            "{uri}"
+        );
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["method"], "2022-blake3-aes-256-gcm");
+        assert_eq!(back[0].settings["password"], "srv+psk/=:usr+psk/=");
+
+        // Derived per-subscription user PSK also round-trips.
+        let server_psk = crate::kernel::generate_ss2022_password("2022-blake3-aes-128-gcm");
+        let n = mk_node(
+            "shadowsocks",
+            json!({ "method": "2022-blake3-aes-128-gcm", "password": server_psk }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&n, None, Some("subpw"), None).unwrap();
+        let back = parse_import_text(&uri);
+        assert_eq!(
+            back[0].settings["password"],
+            json!(effective_client_password(&n, Some("subpw")))
+        );
+
+        // Plugin parameter is preceded by `/?plugin=` (SIP002).
+        let n = mk_node(
+            "shadowsocks",
+            json!({
+                "method": "2022-blake3-chacha20-poly1305",
+                "password": "ab+cd/ef==",
+                "ssSubscriptionUsers": false,
+                "plugin": "obfs",
+                "pluginOpts": { "mode": "http", "host": "cdn.example.com" }
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("@example.com:443/?plugin=obfs-local"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["method"], "2022-blake3-chacha20-poly1305");
+        assert_eq!(back[0].settings["password"], "ab+cd/ef==");
+        assert_eq!(back[0].settings["plugin"], "obfs");
+        assert_eq!(back[0].settings["pluginOpts"]["mode"], "http");
+        assert_eq!(back[0].settings["pluginOpts"]["host"], "cdn.example.com");
+
+        // Legacy method keeps base64url userinfo (SIP002), even with
+        // a colon/specials in the password, and round-trips.
+        let n = mk_node(
+            "shadowsocks",
+            json!({ "method": "aes-256-gcm", "password": "p:a+s/s=" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        let expected_userinfo =
+            general_purpose::URL_SAFE_NO_PAD.encode("aes-256-gcm:p:a+s/s=");
+        assert!(
+            uri.starts_with(&format!("ss://{expected_userinfo}@example.com:443#")),
+            "{uri}"
+        );
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["method"], "aes-256-gcm");
+        assert_eq!(back[0].settings["password"], "p:a+s/s=");
+    }
+
+    #[test]
+    fn ss_plugin_sip003_escaping_and_clash_obfs_conversion() {
+        // Clash-style obfs opts convert to SIP003 in the URI, with
+        // SIP003 escaping of ; = \ inside values, and parse back.
+        let n = mk_node(
+            "shadowsocks",
+            json!({
+                "method": "aes-256-gcm",
+                "password": "secret",
+                "plugin": "obfs",
+                "pluginOpts": { "mode": "tls", "host": "cdn;example=host\\x", "path": "/a;b=c" }
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("/?plugin=obfs-local%3Bobfs%3Dtls"), "{uri}");
+        assert!(!uri.contains("mode%3D"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["plugin"], "obfs");
+        assert_eq!(back[0].settings["pluginOpts"]["mode"], "tls");
+        assert_eq!(back[0].settings["pluginOpts"]["host"], "cdn;example=host\\x");
+        assert_eq!(back[0].settings["pluginOpts"]["path"], "/a;b=c");
+
+        // Other plugin rebuilt from opts: values escaped, bool flag
+        // stays a bare key, everything parses back exactly.
+        let n = mk_node(
+            "shadowsocks",
+            json!({
+                "method": "aes-256-gcm",
+                "password": "secret",
+                "plugin": "v2ray-plugin",
+                "pluginOpts": {
+                    "mode": "websocket",
+                    "host": "cdn;example.com",
+                    "path": "/ws?a=b;c=d\\e",
+                    "tls": true
+                }
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("/?plugin=v2ray-plugin"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["plugin"], "v2ray-plugin");
+        assert_eq!(back[0].settings["pluginOpts"]["mode"], "websocket");
+        assert_eq!(back[0].settings["pluginOpts"]["host"], "cdn;example.com");
+        assert_eq!(back[0].settings["pluginOpts"]["path"], "/ws?a=b;c=d\\e");
+        assert_eq!(back[0].settings["pluginOpts"]["tls"], true);
+
+        // ShadowTLS synthesized plugin string escapes the password
+        // and the importer restores it (plus version).
+        let n = mk_node(
+            "shadowsocks",
+            json!({ "method": "aes-256-gcm", "password": "secret" }),
+            json!({ "type": "tcp" }),
+            json!({
+                "type": "shadowtls",
+                "sni": "www.example.com",
+                "shadowTlsPassword": "st;ls=pw\\x",
+                "shadowTlsVersion": 3
+            }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("/?plugin=shadow-tls"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].security["type"], "shadowtls");
+        assert_eq!(back[0].security["sni"], "www.example.com");
+        assert_eq!(back[0].security["shadowTlsPassword"], "st;ls=pw\\x");
+        assert_eq!(back[0].security["shadowTlsVersion"], 3);
+    }
+
+    #[test]
+    fn vless_flow_gating_and_reality_pbk_and_cert_mode_self() {
+        assert!(vless_flow_valid("xtls-rprx-vision", "tcp", "tls"));
+        assert!(vless_flow_valid("xtls-rprx-vision", "tcp", "reality"));
+        assert!(vless_flow_valid("xtls-rprx-vision", "", "tls"));
+        assert!(!vless_flow_valid("xtls-rprx-vision", "ws", "tls"));
+        assert!(!vless_flow_valid("xtls-rprx-vision", "grpc", "reality"));
+        assert!(!vless_flow_valid("xtls-rprx-vision", "tcp", "none"));
+        assert!(!vless_flow_valid("xtls-rprx-direct", "tcp", "tls"));
+        assert!(!vless_flow_valid("", "tcp", "tls"));
+
+        let mk_vless = |net: &str, security: Value| {
+            mk_node(
+                "vless",
+                json!({ "uuid": "u1", "flow": "xtls-rprx-vision" }),
+                json!({ "type": net, "path": "/ws", "host": "ws.example.com" }),
+                security,
+            )
+        };
+        // tcp+tls keeps flow; ws drops flow but keeps the node.
+        let uri = build_share_uri(
+            &mk_vless("tcp", json!({ "type": "tls", "sni": "cdn.example.com" })),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(uri.contains("flow=xtls-rprx-vision"), "{uri}");
+        let uri = build_share_uri(
+            &mk_vless("ws", json!({ "type": "tls", "sni": "cdn.example.com" })),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!uri.contains("flow="), "{uri}");
+        // tcp without TLS drops flow.
+        let uri = build_share_uri(&mk_vless("tcp", json!({ "type": "none" })), None, None, None)
+            .unwrap();
+        assert!(!uri.contains("flow="), "{uri}");
+
+        // Reality without pbk: no link at all. With pbk: link + flow.
+        let n = mk_vless(
+            "tcp",
+            json!({ "type": "reality", "sni": "cdn.example.com", "shortId": "abcd" }),
+        );
+        assert_eq!(build_share_uri(&n, None, None, None), None);
+        let n = mk_vless(
+            "tcp",
+            json!({
+                "type": "reality", "sni": "cdn.example.com",
+                "realityPublicKey": "PUBKEY", "shortId": "abcd"
+            }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("pbk=PUBKEY"), "{uri}");
+        assert!(uri.contains("flow=xtls-rprx-vision"), "{uri}");
+
+        // certMode=self implies insecure in share links; acme/file do not.
+        for (mode, expect) in [("self", true), ("SELF", true), ("acme", false), ("file", false)] {
+            let n = mk_node(
+                "trojan",
+                json!({ "password": "p1" }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "cdn.example.com", "certMode": mode }),
+            );
+            assert_eq!(node_insecure(&n), expect, "certMode={mode}");
+            let uri = build_share_uri(&n, None, None, None).unwrap();
+            assert_eq!(uri.contains("insecure=1"), expect, "certMode={mode}: {uri}");
+        }
+    }
+
 }

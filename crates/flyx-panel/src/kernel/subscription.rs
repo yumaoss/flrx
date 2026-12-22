@@ -1,9 +1,11 @@
 use crate::kernel::share::{
     anytls_idle_session, build_share_uri, effective_client_password, effective_uuid, mieru_handshake_mode,
     mieru_multiplexing, node_alpn, node_alter_id, node_fingerprint, node_insecure, node_obfs,
-    node_ports, node_public_key, node_short_id, node_sni, node_username, resolve_share_address,
-    snell_mode, transport_host, transport_path, transport_service_name,
-    value_bool, value_i64, value_str, ShareNode,
+    node_ports, node_public_key, node_reality_missing_pbk, node_short_id, node_sni, node_username,
+    node_vless_encryption, resolve_share_address, shadowtls_params, snell_mode, ss_clash_plugin,
+    ss_obfs_opts, ss_plugin_kind, ss_plugin_sip003, transport_host, transport_path,
+    transport_service_name, valid_vless_flow, value_bool, value_i64, value_str, ShareNode,
+    SsPluginKind,
 };
 use base64::{engine::general_purpose, Engine as _};
 use regex::{Regex, RegexBuilder};
@@ -1212,12 +1214,12 @@ fn render_with_ctx(
         }
         "shadowrocket" => {
             let mut lines: Vec<String> = ctx.info_names.iter().map(|n| info_share_uri(n)).collect();
-            lines.extend(nodes.iter().map(|n| build_share_uri(n, uuid_override, pwd_override, username_override)));
+            lines.extend(nodes.iter().filter_map(|n| build_share_uri(n, uuid_override, pwd_override, username_override)));
             (lines.join("\n"), "text/plain; charset=utf-8")
         }
         _ => {
             let mut lines: Vec<String> = ctx.info_names.iter().map(|n| info_share_uri(n)).collect();
-            lines.extend(nodes.iter().map(|n| build_share_uri(n, uuid_override, pwd_override, username_override)));
+            lines.extend(nodes.iter().filter_map(|n| build_share_uri(n, uuid_override, pwd_override, username_override)));
             (general_purpose::STANDARD.encode(lines.join("\n")), "text/plain; charset=utf-8")
         }
     }
@@ -1320,6 +1322,11 @@ fn render_clash_yaml_ctx(
         .collect();
     let chain = chain_active(nodes);
     for n in nodes {
+        // Reality without a public key cannot connect; skip the
+        // node instead of emitting a reality-opts-less entry.
+        if node_reality_missing_pbk(n) {
+            continue;
+        }
         let uuid = effective_uuid(n, uuid_override);
         let pwd_owned = effective_client_password(n, pwd_override);
         let pwd = pwd_owned.as_str();
@@ -1351,7 +1358,8 @@ fn render_clash_yaml_ctx(
         p.insert("name".into(), json!(unique_name));
         p.insert("server".into(), json!(n.server));
         p.insert("port".into(), json!(n.port));
-        p.insert("udp".into(), json!(true));
+        // ShadowTLS is a TCP-only wrapper; do not claim UDP relay.
+        p.insert("udp".into(), json!(shadowtls_params(n).is_none()));
         if insecure {
             p.insert("skip-cert-verify".into(), json!(true));
         }
@@ -1417,12 +1425,9 @@ fn render_clash_yaml_ctx(
                 if let Some(enc) = value_str(&n.settings, &["encryption"]) {
                     p.insert("encryption".into(), json!(enc));
                 }
-                if let Some(flow) = n
-                    .settings
-                    .get("flow")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
+                // Flow only when valid for this transport/security
+                // (vision over tcp+tls/reality); else omit, keep node.
+                if let Some(flow) = valid_vless_flow(n) {
                     p.insert("flow".into(), json!(flow));
                 }
                 if sec == "tls" || sec == "reality" {
@@ -1492,27 +1497,14 @@ fn render_clash_yaml_ctx(
             }
             "shadowsocks" => {
                 p.insert("type".into(), json!("ss"));
-                if sec == "shadowtls" {
-                    p.insert("plugin".into(), json!("shadow-tls"));
-                    p.insert(
-                        "plugin-opts".into(),
-                        json!({
-                            "host": if sni.is_empty() { "www.microsoft.com" } else { sni },
-                            "password": n.security.get("shadowTlsPassword").and_then(|v| v.as_str()).unwrap_or(""),
-                            "version": 3,
-                        }),
-                    );
-                }
-                if sec != "shadowtls" {
-                    if let Some(plugin) = value_str(&n.settings, &["plugin"]) {
-                        p.insert("plugin".into(), json!(plugin));
-                        if let Some(opts) = n
-                            .settings
-                            .get("pluginOpts")
-                            .or_else(|| n.settings.get("plugin-opts"))
-                        {
-                            p.insert("plugin-opts".into(), opts.clone());
-                        }
+                // Plugin from whichever representation stored it
+                // (security block, clash plugin+opts, raw SIP003),
+                // in mihomo dialect (obfs + mode/host, shadow-tls
+                // + host/password/version).
+                if let Some((plugin, opts)) = ss_clash_plugin(n) {
+                    p.insert("plugin".into(), json!(plugin));
+                    if opts.as_object().is_some_and(|o| !o.is_empty()) {
+                        p.insert("plugin-opts".into(), opts);
                     }
                 }
                 p.insert(
@@ -2006,11 +1998,15 @@ fn render_singbox_json_ctx(
         let uuid = effective_uuid(n, uuid_override);
         let pwd_owned = effective_client_password(n, pwd_override);
         let pwd = pwd_owned.as_str();
-        let sec = n.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
         let net = n.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
         if net == "xhttp"
             && matches!(n.protocol.as_str(), "vless" | "vmess" | "trojan")
         {
+            continue;
+        }
+        // sing-box has no VLESS Encryption, and Reality without a
+        // public key cannot connect: skip, do not degrade silently.
+        if node_vless_encryption(n) || node_reality_missing_pbk(n) {
             continue;
         }
         let mut o = serde_json::Map::new();
@@ -2021,7 +2017,7 @@ fn render_singbox_json_ctx(
             "vless" => {
                 o.insert("type".into(), json!("vless"));
                 o.insert("uuid".into(), json!(uuid));
-                if let Some(flow) = value_str(&n.settings, &["flow"]) {
+                if let Some(flow) = valid_vless_flow(n) {
                     o.insert("flow".into(), json!(flow));
                 }
                 if let Some(tls) = singbox_tls(n, &[]) {
@@ -2066,14 +2062,15 @@ fn render_singbox_json_ctx(
                     .unwrap_or("aes-256-gcm");
                 o.insert("method".into(), json!(method));
                 o.insert("password".into(), json!(pwd));
-                if sec == "shadowtls" {
+                if let Some((host, stls_pwd, version)) = shadowtls_params(n) {
                     // sing-box models ShadowTLS as its own outbound the
-                    // ss outbound detours through.
-                    let sni = node_sni(n);
+                    // ss outbound detours through. ShadowTLS is
+                    // TCP-only, so the ss outbound must not claim UDP.
+                    o.insert("network".into(), json!("tcp"));
                     let stls_tag = format!("{name}-shadowtls");
                     let mut tls = json!({
                         "enabled": true,
-                        "server_name": if sni.is_empty() { "www.microsoft.com" } else { sni },
+                        "server_name": host,
                     });
                     let fp = node_fingerprint(n);
                     tls["utls"] = json!({
@@ -2085,37 +2082,20 @@ fn render_singbox_json_ctx(
                         "tag": stls_tag,
                         "server": n.server,
                         "server_port": n.port,
-                        "version": 3,
-                        "password": value_str(&n.security, &["shadowTlsPassword", "password"]).unwrap_or(""),
+                        "version": version,
+                        "password": stls_pwd,
                         "tls": tls,
                     }));
                     o.insert("detour".into(), json!(stls_tag));
                     o.remove("server");
                     o.remove("server_port");
-                } else if let Some(plugin) = value_str(&n.settings, &["plugin"]) {
+                } else if let Some((plugin, plugin_opts)) = ss_plugin_sip003(n) {
+                    // SIP003 dialect: obfs is `obfs-local` with
+                    // `obfs=http;obfs-host=..` opts, never clash's
+                    // `obfs` + `mode=http;host=..`.
                     o.insert("plugin".into(), json!(plugin));
-                    if let Some(raw) = value_str(&n.settings, &["pluginRaw"]) {
-                        if let Some((_, opts)) = raw.split_once(';') {
-                            o.insert("plugin_opts".into(), json!(opts));
-                        }
-                    } else if let Some(opts) = n
-                        .settings
-                        .get("pluginOpts")
-                        .or_else(|| n.settings.get("plugin-opts"))
-                        .and_then(|v| v.as_object())
-                    {
-                        let joined = opts
-                            .iter()
-                            .map(|(k, v)| match v {
-                                Value::Bool(true) => k.clone(),
-                                Value::String(s) => format!("{k}={s}"),
-                                other => format!("{k}={other}"),
-                            })
-                            .collect::<Vec<_>>()
-                            .join(";");
-                        if !joined.is_empty() {
-                            o.insert("plugin_opts".into(), json!(joined));
-                        }
+                    if !plugin_opts.is_empty() {
+                        o.insert("plugin_opts".into(), json!(plugin_opts));
                     }
                 }
             }
@@ -2403,6 +2383,35 @@ fn push_kv(parts: &mut Vec<String>, k: &str, v: &str) {
     }
 }
 
+/// Whether a Shadowsocks node must be skipped in a text format
+/// (Surge/Loon/QX) because its plugin has no equivalent there.
+/// Verified support: all three speak simple-obfs (Surge
+/// `obfs/obfs-host/obfs-uri`, Loon `obfs-name/obfs-host/obfs-uri`,
+/// QX `obfs=http|tls` + `obfs-host/obfs-uri`); Surge and Loon speak
+/// ShadowTLS v2/v3 via `shadow-tls-password/-sni/-version`; QX has
+/// no ShadowTLS syntax. Any other plugin (v2ray-plugin, kcptun,
+/// restls, ...) is skipped rather than emitted as plain SS.
+fn text_ss_skip(n: &ShareNode, format: &str) -> bool {
+    if n.protocol != "shadowsocks" {
+        return false;
+    }
+    match ss_plugin_kind(n) {
+        SsPluginKind::Other => true,
+        SsPluginKind::ShadowTls => {
+            if format == "qx" {
+                return true;
+            }
+            match shadowtls_params(n) {
+                Some((_, password, version)) => {
+                    password.is_empty() || !matches!(version, 2 | 3)
+                }
+                None => true,
+            }
+        }
+        SsPluginKind::None | SsPluginKind::Obfs => false,
+    }
+}
+
 fn render_surge_ctx(
     nodes: &[ShareNode],
     uuid_override: Option<&str>,
@@ -2421,6 +2430,9 @@ fn render_surge_ctx(
     let mut emitted_nodes: Vec<ShareNode> = Vec::new();
     let chain = chain_active(nodes);
     for (n, name) in nodes.iter().zip(names.iter()) {
+        if node_reality_missing_pbk(n) || text_ss_skip(n, "surge") {
+            continue;
+        }
         let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
             continue;
@@ -2525,31 +2537,27 @@ fn render_surge_ctx(
                 );
                 push_kv(&mut parts, "encrypt-method", &method);
                 push_kv(&mut parts, "password", &f.pwd);
-                // simple-obfs plugin -> Surge obfs params; other
-                // plugins (v2ray-plugin, shadow-tls) have no Surge
-                // equivalent and are dropped, not faked.
-                let plugin = value_str(&n.settings, &["plugin"]).unwrap_or("");
-                if plugin == "obfs" {
-                    if let Some(opts) = n
-                        .settings
-                        .get("pluginOpts")
-                        .or_else(|| n.settings.get("plugin-opts"))
-                    {
-                        push_kv(
-                            &mut parts, "obfs",
-                            &sanitize_kv_value(value_str(opts, &["mode"]).unwrap_or("http")),
-                        );
-                        push_kv(
-                            &mut parts, "obfs-host",
-                            &sanitize_kv_value(value_str(opts, &["host"]).unwrap_or("")),
-                        );
-                        push_kv(
-                            &mut parts, "obfs-uri",
-                            &sanitize_kv_value(value_str(opts, &["path"]).unwrap_or("")),
-                        );
-                    }
+                // simple-obfs -> Surge obfs params (any stored
+                // representation); unsupported plugins were skipped
+                // by text_ss_skip instead of being dropped silently.
+                if let Some((mode, host, path)) = ss_obfs_opts(n) {
+                    push_kv(&mut parts, "obfs", &sanitize_kv_value(&mode));
+                    push_kv(&mut parts, "obfs-host", &sanitize_kv_value(&host));
+                    push_kv(&mut parts, "obfs-uri", &sanitize_kv_value(&path));
                 }
-                parts.push("udp-relay=true".into());
+                if let Some((host, password, version)) = shadowtls_params(n) {
+                    // Surge ShadowTLS v2/v3; TCP-only wrapper, so no
+                    // udp-relay claim.
+                    push_kv(
+                        &mut parts,
+                        "shadow-tls-password",
+                        &sanitize_kv_value(&password),
+                    );
+                    push_kv(&mut parts, "shadow-tls-sni", &sanitize_kv_value(&host));
+                    parts.push(format!("shadow-tls-version={version}"));
+                } else {
+                    parts.push("udp-relay=true".into());
+                }
                 format!("{} = ss, {}, {}", f.name, f.server, f.port)
             }
             "socks" => {
@@ -2666,6 +2674,13 @@ fn render_loon_ctx(
         lines.push(format!("{} = Shadowsocks, 127.0.0.1, 1, aes-256-gcm, \"info\"", sanitize_surge_token(info)));
     }
     for (n, name) in nodes.iter().zip(names.iter()) {
+        // Loon has no VLESS Encryption; Reality needs its key.
+        if node_vless_encryption(n)
+            || node_reality_missing_pbk(n)
+            || text_ss_skip(n, "loon")
+        {
+            continue;
+        }
         let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
             continue;
@@ -2708,7 +2723,7 @@ fn render_loon_ctx(
                 }
                 push_transport(&mut parts);
                 push_tls(&mut parts);
-                push_kv(&mut parts, "flow", &sanitize_kv_value(value_str(&n.settings, &["flow"]).unwrap_or("")));
+                push_kv(&mut parts, "flow", valid_vless_flow(n).unwrap_or(""));
                 push_kv(&mut parts, "public-key", &sanitize_kv_value(node_public_key(n)));
                 push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
                 parts.push("udp=true".into());
@@ -2752,19 +2767,27 @@ fn render_loon_ctx(
                         .and_then(|v| v.as_str())
                         .unwrap_or("aes-256-gcm"),
                 );
-                let plugin = value_str(&n.settings, &["plugin"]).unwrap_or("");
-                if plugin == "obfs" {
-                    if let Some(opts) = n
-                        .settings
-                        .get("pluginOpts")
-                        .or_else(|| n.settings.get("plugin-opts"))
-                    {
-                        push_kv(&mut parts, "obfs-name", &sanitize_kv_value(value_str(opts, &["mode"]).unwrap_or("http")));
-                        push_kv(&mut parts, "obfs-host", &sanitize_kv_value(value_str(opts, &["host"]).unwrap_or("")));
-                        push_kv(&mut parts, "obfs-uri", &sanitize_kv_value(value_str(opts, &["path"]).unwrap_or("")));
-                    }
+                // simple-obfs -> Loon obfs-name/host/uri (any stored
+                // representation); unsupported plugins were skipped
+                // by text_ss_skip instead of being dropped silently.
+                if let Some((mode, host, path)) = ss_obfs_opts(n) {
+                    push_kv(&mut parts, "obfs-name", &sanitize_kv_value(&mode));
+                    push_kv(&mut parts, "obfs-host", &sanitize_kv_value(&host));
+                    push_kv(&mut parts, "obfs-uri", &sanitize_kv_value(&path));
                 }
-                parts.push("udp=true".into());
+                if let Some((host, password, version)) = shadowtls_params(n) {
+                    // Loon ShadowTLS v2/v3; TCP-only wrapper, so no
+                    // udp=true claim.
+                    push_kv(
+                        &mut parts,
+                        "shadow-tls-password",
+                        &sanitize_kv_value(&password),
+                    );
+                    push_kv(&mut parts, "shadow-tls-sni", &sanitize_kv_value(&host));
+                    parts.push(format!("shadow-tls-version={version}"));
+                } else {
+                    parts.push("udp=true".into());
+                }
                 format!(
                     "{} = ss, {}, {}, {}, {}",
                     f.name,
@@ -2937,6 +2960,13 @@ fn render_qx_ctx(
         lines.push(format!("shadowsocks=127.0.0.1:1, method=aes-256-gcm, password=info, tag={}", sanitize_surge_token(info)));
     }
     for (n, name) in nodes.iter().zip(names.iter()) {
+        // QX has no VLESS Encryption; Reality needs its key.
+        if node_vless_encryption(n)
+            || node_reality_missing_pbk(n)
+            || text_ss_skip(n, "qx")
+        {
+            continue;
+        }
         let Some(mut f) = node_fields(n, name, uuid_override, pwd_override, username_override)
         else {
             continue;
@@ -2991,10 +3021,7 @@ fn render_qx_ctx(
                 push_kv(&mut parts, "obfs", qx_obfs(&f));
                 push_ws(&mut parts);
                 push_tls(&mut parts);
-                push_kv(
-                    &mut parts, "vless-flow",
-                    &sanitize_kv_value(value_str(&n.settings, &["flow"]).unwrap_or("")),
-                );
+                push_kv(&mut parts, "vless-flow", valid_vless_flow(n).unwrap_or(""));
                 push_kv(&mut parts, "public-key", &sanitize_kv_value(node_public_key(n)));
                 push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
                 parts.push("udp-relay=true".into());
@@ -3039,17 +3066,14 @@ fn render_qx_ctx(
                 );
                 push_kv(&mut parts, "method", &method);
                 push_kv(&mut parts, "password", &f.pwd);
-                let plugin = value_str(&n.settings, &["plugin"]).unwrap_or("");
-                if plugin == "obfs" {
-                    if let Some(opts) = n
-                        .settings
-                        .get("pluginOpts")
-                        .or_else(|| n.settings.get("plugin-opts"))
-                    {
-                        push_kv(&mut parts, "obfs", &sanitize_kv_value(value_str(opts, &["mode"]).unwrap_or("http")));
-                        push_kv(&mut parts, "obfs-host", &sanitize_kv_value(value_str(opts, &["host"]).unwrap_or("")));
-                        push_kv(&mut parts, "obfs-uri", &sanitize_kv_value(value_str(opts, &["path"]).unwrap_or("")));
-                    }
+                // simple-obfs -> QX obfs=http|tls + host/uri (any
+                // stored representation). Other plugins, including
+                // ShadowTLS (no QX syntax), were skipped by
+                // text_ss_skip instead of being dropped silently.
+                if let Some((mode, host, path)) = ss_obfs_opts(n) {
+                    push_kv(&mut parts, "obfs", &sanitize_kv_value(&mode));
+                    push_kv(&mut parts, "obfs-host", &sanitize_kv_value(&host));
+                    push_kv(&mut parts, "obfs-uri", &sanitize_kv_value(&path));
                 }
                 parts.push("udp-relay=true".into());
                 format!("shadowsocks={addr}")
@@ -3601,7 +3625,9 @@ mod tests {
         assert_eq!(sk["type"], "socks");
         assert_eq!(sk["username"], "sub-1");
         let ss = outbounds.iter().find(|o| o["tag"] == "SS").unwrap();
-        assert_eq!(ss["plugin"], "obfs");
+        // Clash-style obfs is normalized to SIP003 for sing-box.
+        assert_eq!(ss["plugin"], "obfs-local");
+        assert_eq!(ss["plugin_opts"], "obfs=http;obfs-host=cdn.example.com");
     }
 
     #[test]
@@ -3641,7 +3667,8 @@ mod tests {
         assert!(qx.contains("obfs-host=ws.example.com"), "{qx}");
         assert!(qx.contains("tls-host=cdn.example.com"), "{qx}");
         assert!(qx.contains("tls-verification=false"), "{qx}");
-        assert!(qx.contains("vless-flow=xtls-rprx-vision"), "{qx}");
+        // Rich vless is ws+vision: flow is dropped, node kept.
+        assert!(!qx.contains("vless-flow"), "{qx}");
         assert!(qx.contains("tag=VL"), "{qx}");
         assert!(qx.contains("vmess=1.2.3.4:443"), "{qx}");
         assert!(qx.contains("hysteria2=1.2.3.4:443"), "{qx}");
@@ -3650,6 +3677,227 @@ mod tests {
         assert!(qx.contains("shadowsocks=1.2.3.4:443"), "{qx}");
         assert!(qx.contains("udp-relay=true"), "{qx}");
     }
+
+    fn body(nodes: &[ShareNode], format: &str) -> String {
+        render_subscription_body(nodes, format, None, None, None).0
+    }
+
+    fn decoded_base64(nodes: &[ShareNode]) -> String {
+        let (b64, _) = render_subscription_body(nodes, "base64", None, None, None);
+        String::from_utf8(general_purpose::STANDARD.decode(b64).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn vless_encryption_skipped_where_unsupported_kept_in_mihomo_and_uri() {
+        for settings in [
+            json!({
+                "uuid": "u1",
+                "encryption": "mlkem768x25519plus.native.600s.clientkey",
+                "decryption": "mlkem768x25519plus.native.600s.serverkey"
+            }),
+            // Decryption half alone still marks an Encryption node.
+            json!({
+                "uuid": "u1",
+                "decryption": "mlkem768x25519plus.native.600s.serverkey"
+            }),
+        ] {
+            let mut n = sample_node("ENC", "vless", "JP");
+            n.settings = settings;
+            n.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+            for fmt in ["singbox", "loon", "qx", "surge"] {
+                assert!(!body(&[n.clone()], fmt).contains("ENC"), "{fmt}");
+            }
+            let yaml = body(&[n.clone()], "clash");
+            assert!(yaml.contains("ENC"), "{yaml}");
+            let uris = decoded_base64(&[n.clone()]);
+            assert!(uris.contains("vless://"), "{uris}");
+            assert!(body(&[n], "shadowrocket").contains("vless://"));
+        }
+        // encryption=none is not an Encryption node.
+        let mut n = sample_node("PLAIN", "vless", "JP");
+        n.settings = json!({ "uuid": "u1", "encryption": "none", "decryption": "none" });
+        n.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+        assert!(body(&[n.clone()], "singbox").contains("PLAIN"));
+        assert!(body(&[n], "loon").contains("PLAIN"));
+    }
+
+    #[test]
+    fn reality_missing_pbk_skipped_everywhere() {
+        let mut n = sample_node("NOPBK", "vless", "JP");
+        n.security = json!({ "type": "reality", "sni": "cdn.example.com", "shortId": "abcd" });
+        for fmt in ["clash", "stash", "singbox", "surge", "loon", "qx", "shadowrocket"] {
+            assert!(!body(&[n.clone()], fmt).contains("NOPBK"), "{fmt}");
+        }
+        assert!(!decoded_base64(&[n.clone()]).contains("vless://"));
+        // With a public key the node is emitted again.
+        n.security = json!({
+            "type": "reality", "sni": "cdn.example.com",
+            "realityPublicKey": "PUBKEY", "shortId": "abcd"
+        });
+        assert!(body(&[n.clone()], "clash").contains("public-key: PUBKEY"));
+        assert!(body(&[n.clone()], "singbox").contains("NOPBK"));
+        assert!(decoded_base64(&[n]).contains("pbk=PUBKEY"));
+    }
+
+    #[test]
+    fn ss_plugin_skipped_in_text_formats_obfs_kept() {
+        let mk_ss = |name: &str, settings: Value| {
+            let mut n = sample_node(name, "shadowsocks", "JP");
+            n.settings = settings;
+            n.security = json!({ "type": "none" });
+            n
+        };
+        // Unsupported plugin, clash-style and raw-only forms alike.
+        for settings in [
+            json!({
+                "method": "aes-256-gcm", "password": "secret",
+                "plugin": "v2ray-plugin",
+                "pluginOpts": { "mode": "websocket", "host": "cdn.example.com", "tls": true }
+            }),
+            json!({
+                "method": "aes-256-gcm", "password": "secret",
+                "pluginRaw": "v2ray-plugin;mode=websocket;host=cdn.example.com;tls"
+            }),
+            json!({
+                "method": "aes-256-gcm", "password": "secret",
+                "plugin": "kcptun", "pluginOpts": { "crypt": "aes" }
+            }),
+        ] {
+            let n = mk_ss("PLUG", settings);
+            for fmt in ["surge", "loon", "qx"] {
+                assert!(!body(&[n.clone()], fmt).contains("PLUG"), "{fmt}");
+            }
+            // Mihomo / sing-box / share links keep the plugin node.
+            assert!(body(&[n.clone()], "clash").contains("PLUG"));
+            assert!(body(&[n.clone()], "singbox").contains("PLUG"));
+            assert!(decoded_base64(&[n]).contains("plugin="));
+        }
+        // simple-obfs is supported by all three text formats, from
+        // clash opts and from a raw-only SIP003 string alike.
+        for settings in [
+            json!({
+                "method": "aes-256-gcm", "password": "secret",
+                "plugin": "obfs",
+                "pluginOpts": { "mode": "http", "host": "cdn.example.com", "path": "/obfs" }
+            }),
+            json!({
+                "method": "aes-256-gcm", "password": "secret",
+                "pluginRaw": "obfs-local;obfs=http;obfs-host=cdn.example.com;obfs-uri=/obfs"
+            }),
+        ] {
+            let n = mk_ss("OBFS", settings);
+            let surge = body(&[n.clone()], "surge");
+            assert!(surge.contains("OBFS = ss"), "{surge}");
+            assert!(surge.contains("obfs=http"), "{surge}");
+            assert!(surge.contains("obfs-host=cdn.example.com"), "{surge}");
+            assert!(surge.contains("obfs-uri=/obfs"), "{surge}");
+            let loon = body(&[n.clone()], "loon");
+            assert!(loon.contains("obfs-name=http"), "{loon}");
+            assert!(loon.contains("obfs-host=cdn.example.com"), "{loon}");
+            assert!(loon.contains("obfs-uri=/obfs"), "{loon}");
+            let qx = body(&[n], "qx");
+            assert!(qx.contains("obfs=http"), "{qx}");
+            assert!(qx.contains("obfs-host=cdn.example.com"), "{qx}");
+            assert!(qx.contains("tag=OBFS"), "{qx}");
+        }
+    }
+
+    #[test]
+    fn shadowtls_never_claims_udp() {
+        let mut n = sample_node("STLS", "shadowsocks", "JP");
+        n.settings = json!({ "method": "aes-256-gcm", "password": "secret" });
+        n.security = json!({
+            "type": "shadowtls", "sni": "www.example.com",
+            "shadowTlsPassword": "stlspw", "shadowTlsVersion": 3
+        });
+        // Mihomo: plugin shadow-tls with udp: false.
+        let yaml = body(&[n.clone()], "clash");
+        assert!(yaml.contains("plugin: shadow-tls"), "{yaml}");
+        assert!(yaml.contains("udp: false"), "{yaml}");
+        // Surge/Loon: native shadow-tls params, no UDP claim.
+        let surge = body(&[n.clone()], "surge");
+        assert!(surge.contains("STLS = ss"), "{surge}");
+        assert!(surge.contains("shadow-tls-password=stlspw"), "{surge}");
+        assert!(surge.contains("shadow-tls-sni=www.example.com"), "{surge}");
+        assert!(surge.contains("shadow-tls-version=3"), "{surge}");
+        assert!(!surge.contains("udp-relay"), "{surge}");
+        let loon = body(&[n.clone()], "loon");
+        assert!(loon.contains("shadow-tls-password=stlspw"), "{loon}");
+        assert!(loon.contains("shadow-tls-version=3"), "{loon}");
+        assert!(!loon.contains("udp=true"), "{loon}");
+        // QX has no ShadowTLS syntax: node skipped, no udp-relay.
+        let qx = body(&[n.clone()], "qx");
+        assert!(!qx.contains("STLS"), "{qx}");
+        assert!(!qx.contains("udp-relay=true"), "{qx}");
+        // sing-box: ss outbound network tcp detouring via shadowtls.
+        let doc: Value = serde_json::from_str(&body(&[n], "singbox")).unwrap();
+        let outbounds = doc["outbounds"].as_array().unwrap();
+        let ss = outbounds.iter().find(|o| o["tag"] == "STLS").unwrap();
+        assert_eq!(ss["network"], "tcp");
+        assert_eq!(ss["detour"], "STLS-shadowtls");
+        let stls = outbounds
+            .iter()
+            .find(|o| o["tag"] == "STLS-shadowtls")
+            .unwrap();
+        assert_eq!(stls["type"], "shadowtls");
+        assert_eq!(stls["version"], 3);
+        assert_eq!(stls["password"], "stlspw");
+    }
+
+    #[test]
+    fn cert_mode_self_emits_insecure_in_all_formats() {
+        let mut n = sample_node("SELF", "trojan", "JP");
+        n.settings = json!({ "password": "p1" });
+        n.security = json!({ "type": "tls", "sni": "cdn.example.com", "certMode": "self" });
+        assert!(body(&[n.clone()], "clash").contains("skip-cert-verify: true"));
+        let doc: Value = serde_json::from_str(&body(&[n.clone()], "singbox")).unwrap();
+        let tj = doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "SELF")
+            .unwrap();
+        assert_eq!(tj["tls"]["insecure"], true);
+        assert!(body(&[n.clone()], "surge").contains("skip-cert-verify=true"));
+        assert!(body(&[n.clone()], "loon").contains("skip-cert-verify=true"));
+        assert!(body(&[n.clone()], "qx").contains("tls-verification=false"));
+        assert!(decoded_base64(&[n]).contains("insecure=1"));
+    }
+
+    #[test]
+    fn flow_only_emitted_for_tcp_tls_or_reality() {
+        let mk = |net: &str, security: Value, flow: &str| {
+            let mut n = sample_node("FLOW", "vless", "JP");
+            n.settings = json!({ "uuid": "u1", "flow": flow });
+            n.transport = json!({ "type": net, "path": "/ws", "host": "ws.example.com" });
+            n.security = security;
+            n
+        };
+        let tls = json!({ "type": "tls", "sni": "cdn.example.com" });
+        // Valid combination: flow present in every format that has it.
+        let n = mk("tcp", tls.clone(), "xtls-rprx-vision");
+        assert!(body(&[n.clone()], "clash").contains("flow: xtls-rprx-vision"));
+        assert!(body(&[n.clone()], "singbox").contains("\"flow\": \"xtls-rprx-vision\""));
+        assert!(body(&[n.clone()], "loon").contains("flow=xtls-rprx-vision"));
+        assert!(body(&[n.clone()], "qx").contains("vless-flow=xtls-rprx-vision"));
+        assert!(decoded_base64(&[n]).contains("flow=xtls-rprx-vision"));
+        // Invalid combinations / values: flow omitted, node kept.
+        for n in [
+            mk("ws", tls.clone(), "xtls-rprx-vision"),
+            mk("tcp", json!({ "type": "none" }), "xtls-rprx-vision"),
+            mk("tcp", tls.clone(), "xtls-rprx-direct"),
+            mk("tcp", tls, "bogus-flow"),
+        ] {
+            let yaml = body(&[n.clone()], "clash");
+            assert!(yaml.contains("FLOW"), "{yaml}");
+            assert!(!yaml.contains("flow:"), "{yaml}");
+            assert!(!body(&[n.clone()], "singbox").contains("\"flow\""));
+            assert!(!body(&[n.clone()], "loon").contains("flow="));
+            assert!(!body(&[n.clone()], "qx").contains("vless-flow"));
+            assert!(!decoded_base64(&[n]).contains("flow="));
+        }
+    }
+
 }
 
 // ---------- subscription templates & icon libraries ----------

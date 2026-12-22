@@ -57,6 +57,26 @@ export const SECURITY_LABELS: Record<string, string> = {
   shadowtls: "ShadowTLS v3",
 };
 
+/** SS-2022 methods: the inbound password is the serverPSK and each
+ * subscription's user PSK is derived from it (serverPSK:userPSK). */
+export const SS2022_METHODS = [
+  "2022-blake3-aes-128-gcm",
+  "2022-blake3-aes-256-gcm",
+  "2022-blake3-chacha20-poly1305",
+];
+
+/** Legacy AEAD methods Xray can also serve per-subscription users for. */
+export const SS_LEGACY_METHODS = [
+  "aes-128-gcm",
+  "aes-256-gcm",
+  "chacha20-ietf-poly1305",
+  "xchacha20-ietf-poly1305",
+];
+
+export function isSS2022Method(method: string): boolean {
+  return SS2022_METHODS.includes(method);
+}
+
 export const CERT_MODE_LABELS: Record<string, string> = {
   self: "自动生成自签证书",
   file: "使用服务器上的证书文件",
@@ -466,11 +486,26 @@ export function applyPreset(
     sni = "";
   }
 
+  // A Shadowsocks template must not resurrect the removed "none"
+  // method (or an empty one) left over from an earlier selection.
+  const methodReset =
+    preset.protocol === "shadowsocks" &&
+    (!form.method || form.method === "none");
+  const method = methodReset
+    ? (caps?.defaults.ssMethod ?? "2022-blake3-aes-128-gcm")
+    : form.method;
+
   return {
     ...form,
     protocol: preset.protocol,
+    method,
+    password: methodReset ? "" : form.password,
     ssSubscriptionUsers:
-      preset.protocol === "shadowsocks" && form.ssSubscriptionUsers,
+      ssSubscriptionUsersAllowed({
+        ...form,
+        protocol: preset.protocol,
+        method,
+      }) && form.ssSubscriptionUsers,
     transportType: preset.transport,
     securityType: preset.security,
     flowVision: Boolean(preset.vision),
@@ -641,26 +676,35 @@ export function vlessEncAllowed(form: InboundForm): boolean {
   return form.protocol === "vless" && form.kernelType === "xray";
 }
 
-export function ssSubscriptionUsersAllowed(form: InboundForm): boolean {
-  return (
-    form.kernelType === "xray" &&
-    form.protocol === "shadowsocks" &&
-    [
-      "aes-128-gcm",
-      "aes-256-gcm",
-      "chacha20-ietf-poly1305",
-      "2022-blake3-aes-128-gcm",
-      "2022-blake3-aes-256-gcm",
-    ].includes(form.method)
-  );
+/**
+ * Per-subscription Shadowsocks users: Xray serves them for every AEAD
+ * method (legacy ones carry the subscription password itself, 2022
+ * ones a derived user PSK); sing-box only renders users for SS-2022
+ * methods, its legacy methods stay shared-password. "none" is not an
+ * option on either kernel.
+ */
+export function ssSubscriptionUsersAllowed(
+  form: Pick<InboundForm, "kernelType" | "protocol" | "method">,
+): boolean {
+  if (form.protocol !== "shadowsocks") return false;
+  if (form.kernelType === "singbox") return isSS2022Method(form.method);
+  if (form.kernelType === "xray") {
+    return (
+      SS_LEGACY_METHODS.includes(form.method) || isSS2022Method(form.method)
+    );
+  }
+
+  return false;
 }
 
 export function toPayload(form: InboundForm): InboundMutationPayload {
   const usesUUID = uuidProtocols.includes(form.protocol);
   const ssSubscriptionUsers =
     ssSubscriptionUsersAllowed(form) && form.ssSubscriptionUsers;
-  const usesPassword =
-    passwordProtocols.includes(form.protocol) && !ssSubscriptionUsers;
+  // Always send the password: for SS-2022 it is the serverPSK (the
+  // per-subscription user PSKs are derived from it), and omitting it
+  // would make the backend generate a fresh one on every save.
+  const usesPassword = passwordProtocols.includes(form.protocol);
 
   return {
     id: form.id,
@@ -677,10 +721,10 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
       password: usesPassword ? form.password.trim() : undefined,
       method: form.protocol === "shadowsocks" ? form.method : undefined,
       // Explicit false matters: it turns per-subscription users off
-      // (shared password). Absent would mean the legacy default.
-      ssSubscriptionUsers: ssSubscriptionUsersAllowed(form)
-        ? ssSubscriptionUsers
-        : undefined,
+      // (shared password). Absent would mean the legacy default, so
+      // send it for every Shadowsocks inbound, supported or not.
+      ssSubscriptionUsers:
+        form.protocol === "shadowsocks" ? ssSubscriptionUsers : undefined,
       snellVersion:
         form.protocol === "snell" && form.snellVersion
           ? Number(form.snellVersion)
@@ -763,6 +807,8 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
       type: form.securityType,
       sni: form.sni.trim() || undefined,
       alpn: form.alpn.trim() ? splitList(form.alpn) : undefined,
+      // Sent as-is so an imported fingerprint survives a save even
+      // when the VLESS fingerprint field is not on screen.
       fingerprint: form.fingerprint.trim() || undefined,
       certMode: form.securityType === "tls" ? form.certMode : undefined,
       certFile: form.certFile.trim() || undefined,

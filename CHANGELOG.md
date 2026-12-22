@@ -33,6 +33,8 @@
 - rc 分支合并 main v4.1.7 + 安全修复（TOTP fail-closed、确认限流、日志脱敏、恢复码熵）并保留拓扑功能（linkscope 前端、拓扑采样、link_anomaly 通知、隧道分段质量）；慢接口聚合、probe null、自升级等 main 修复一并保留
 
 
+- VLESS/SS2022 P1 修复：后端组合校验（保存显式报错）、不支持即跳过、SS2022 分享链接 SIP022、SS 链式凭据按开关选、ShadowTLS 不宣称 UDP、plugin 归一、自签下发 insecure、flow 统一门控；Xray 配置统一现行 schema（users[]/扁平出站），节点 Xray 需 ≥ v26.5.9，旧核心会静默忽略未知字段
+
 - AnyTLS 参数补齐：服务端 `padding_scheme` 可在入站表单配置（逐行校验格式），未配置下发面板默认方案（非 sing-anytls 全网默认，`stop=0` 关闭）；客户端 idle-session（检查间隔/超时/最少空闲会话，默认 30s/60s/1）可配置并下发到 mihomo、sing-box（时长字符串）、分享链接与链式出站，导入的 anytls 链接/Clash/sing-box 节点保留该参数
 
 - 迁移事前审计三处修复：安装脚本递归 chown 排除 sing-box `acme` 证书库（内核属主、私钥 0600），agent 启动递归自愈 acme 子树属主/权限；tune 持久化改为原地截断写（unit 只放行单个 tune 文件，原子 rename/删除在 ProtectSystem=strict 下必失败），restore 清空不删文件；安装脚本检测 `flyx-agent.service.d/*.conf` drop-in 并在改动前中止，启动验证增加 AmbientCapabilities 实测

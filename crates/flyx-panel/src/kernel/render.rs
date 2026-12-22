@@ -5,8 +5,8 @@ use crate::kernel::share::{
 };
 use crate::kernel::subscription::{collect_subscription_nodes, TEMPLATE_CATEGORIES};
 use crate::kernel::{
-    generate_ss2022_password, geo_data_specs, is_valid_ss2022_password, kernel_download_spec,
-    ss2022_key_len, GEODATA_FILES_KEY, KERNEL_SHA256_OVERRIDES_KEY,
+    catalog, generate_ss2022_password, geo_data_specs, is_valid_ss2022_password,
+    kernel_download_spec, ss2022_key_len, GEODATA_FILES_KEY, KERNEL_SHA256_OVERRIDES_KEY,
 };
 use crate::state::AppState;
 use anyhow::{anyhow, Result};
@@ -1196,6 +1196,24 @@ fn validate_chain_target<'a>(
             "入站 {src_id} 链式代理目标入站 {target_id} 为 ShadowTLS，仅 sing-box 源内核可链式连接"
         ));
     }
+    // A Shadowsocks target behind a SIP003 plugin (obfs-local /
+    // simple-obfs / ...) cannot be dialed by a plain SS outbound:
+    // the plugin layer would be silently skipped and the hop would
+    // fail (or worse, speak plain SS to a plugin port). Reject
+    // explicitly. ShadowTLS is the one plugin form the sing-box
+    // chain renderer does express (detour outbound), and only when
+    // it is also the configured security.
+    if proto == "shadowsocks" {
+        if let Some(plugin) = ss_target_plugin(t) {
+            let is_shadowtls = matches!(plugin.as_str(), "shadowtls" | "shadow-tls");
+            if !is_shadowtls || sec != "shadowtls" {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {target_id}（{}）Shadowsocks 启用了 plugin/obfs（{plugin}），链式出站无法表达该插件层，拒绝下发；请改选无插件目标，或将 ShadowTLS 配置为 security=shadowtls 后用 sing-box 源内核链式连接",
+                    t.name
+                ));
+            }
+        }
+    }
     if matches!(proto.as_str(), "trojan" | "anytls" | "naive" | "hysteria2" | "tuic")
         && !matches!(sec.as_str(), "tls" | "reality")
     {
@@ -1420,9 +1438,17 @@ fn require_cred(src_id: i64, t: &ChainTarget, what: &str, value: &str) -> Result
     Ok(())
 }
 
-/// Shadowsocks password to present: SS2022 multi-user form
-/// `serverPSK:userPSK(admin)` for local targets, the stored password
-/// verbatim for imported/legacy.
+/// Shadowsocks password to present to a chain target, following the
+/// same ssSubscriptionUsers switch the inbound renderer and the
+/// subscription share links use (absent switch: 2022 multi-user on,
+/// legacy shared):
+/// - 2022 + switch on:  `serverPSK:userPSK(admin-derived)`
+/// - 2022 + switch off: server PSK alone (no users rendered)
+/// - legacy + switch on: admin subscription password (the per-user
+///   client password rendered into the xray inbound)
+/// - legacy + switch off: shared inbound password
+/// Imported/external targets keep their stored password verbatim:
+/// the admin credential was never rendered into them.
 fn target_ss_password(ctx: &ChainCtx, t: &ChainTarget) -> String {
     let method = t.settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let server_pwd = t
@@ -1430,15 +1456,69 @@ fn target_ss_password(ctx: &ChainCtx, t: &ChainTarget) -> String {
         .get("password")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if t.is_local() {
-        if let Some(key_len) = ss2022_key_len(method) {
-            return format!(
-                "{server_pwd}:{}",
-                derive_ss2022_user_psk(t.id, &ctx.admin.password, key_len)
-            );
+    if !t.is_local() {
+        return server_pwd.to_string();
+    }
+    let users_on = ss_subscription_users_enabled(&t.settings, method);
+    match (ss2022_key_len(method), users_on) {
+        (Some(key_len), true) => format!(
+            "{server_pwd}:{}",
+            derive_ss2022_user_psk(t.id, &ctx.admin.password, key_len)
+        ),
+        (None, true) => ctx.admin.password.clone(),
+        _ => server_pwd.to_string(),
+    }
+}
+
+/// Whether the chain client must skip TLS certificate verification
+/// for this target: explicitly configured insecure, or the target
+/// serves a self-signed certificate (certMode=self), which no chain
+/// client can verify against a public root. Without this, a
+/// self-signed target inbound is reachable by subscription clients
+/// (which get insecure=1) but every chain hop to it fails the TLS
+/// handshake.
+fn chain_tls_insecure(t: &ChainTarget) -> bool {
+    let flag = ["insecure", "allowInsecure", "skipCertVerify", "skip-cert-verify"]
+        .iter()
+        .any(|k| t.security.get(*k).and_then(|v| v.as_bool()).unwrap_or(false));
+    flag
+        || t.security
+            .get("certMode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("self"))
+}
+
+/// SIP003 plugin name carried by an SS target's settings, if any:
+/// `plugin` / `pluginRaw` (string, possibly `name;opts...`) or the
+/// `obfs` alias (string mode or `{type: ...}` object). Returns the
+/// normalized plugin name; an empty/whitespace value is no plugin.
+fn ss_target_plugin(t: &ChainTarget) -> Option<String> {
+    let name_of = |raw: &str| -> Option<String> {
+        let name = raw
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        (!name.is_empty()).then_some(name)
+    };
+    for key in ["plugin", "pluginRaw"] {
+        if let Some(raw) = t.settings.get(key).and_then(|v| v.as_str()) {
+            if let Some(name) = name_of(raw) {
+                return Some(name);
+            }
         }
     }
-    server_pwd.to_string()
+    match t.settings.get("obfs") {
+        Some(Value::String(raw)) => name_of(raw),
+        Some(Value::Object(obj)) => obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .and_then(name_of),
+        Some(Value::Bool(true)) => Some("obfs".to_string()),
+        _ => None,
+    }
 }
 
 fn target_sni_or_host(src_id: i64, t: &ChainTarget, host: &str) -> Result<String> {
@@ -1449,12 +1529,7 @@ fn target_sni_or_host(src_id: i64, t: &ChainTarget, host: &str) -> Result<String
     if host.parse::<std::net::IpAddr>().is_err() {
         return Ok(host.to_string());
     }
-    let insecure = t
-        .security
-        .get("insecure")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if insecure {
+    if chain_tls_insecure(t) {
         return Ok(host.to_string());
     }
     Err(anyhow!(
@@ -1532,11 +1607,7 @@ fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value>
                 "serverName": target_sni_or_host(src_id, t, host)?,
                 "fingerprint": "chrome",
             });
-            if t.security
-                .get("insecure")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
+            if chain_tls_insecure(t) {
                 tls["allowInsecure"] = json!(true);
             }
             if let Some(alpn) = sec_str_array(&t.security, &["alpn"]) {
@@ -1578,6 +1649,20 @@ fn xray_chain_outbound(
     let (host, port) = (ep.dial.clone(), ep.port);
     let cred = target_cred(ctx, t);
     let proto = t.protocol.trim().to_ascii_lowercase();
+    // Current Xray outbound schema is flat (settings.address/port/...
+    // at the top level); the nested vnext[]/servers[] form is removed
+    // in current Xray. Inbound users[] (below) is the matching rename
+    // of clients[]/accounts[].
+    let net = t
+        .transport
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp");
+    let sec = t
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
     let settings = match proto.as_str() {
         "vless" => {
             require_cred(src_id, t, "UUID", &cred.uuid)?;
@@ -1587,24 +1672,24 @@ fn xray_chain_outbound(
                 .and_then(|v| v.as_str())
                 .filter(|s| s.starts_with("mlkem768x25519plus."))
                 .unwrap_or("none");
-            let flow = t.settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
-            json!({ "vnext": [{
-                "address": host, "port": port,
-                "users": [{ "id": cred.uuid, "encryption": encryption, "flow": flow }],
-            }]})
+            json!({
+                "address": host, "port": port, "id": cred.uuid,
+                "encryption": encryption,
+                "flow": gated_vless_flow(&t.settings, net, sec),
+            })
         }
         "vmess" => {
             require_cred(src_id, t, "UUID", &cred.uuid)?;
-            json!({ "vnext": [{
-                "address": host, "port": port,
-                "users": [{ "id": cred.uuid, "alterId": 0, "security": "auto" }],
-            }]})
+            json!({
+                "address": host, "port": port, "id": cred.uuid,
+                "security": "auto",
+            })
         }
         "trojan" => {
             require_cred(src_id, t, "密码", &cred.password)?;
-            json!({ "servers": [{
+            json!({
                 "address": host, "port": port, "password": cred.password,
-            }]})
+            })
         }
         "shadowsocks" => {
             let method = t
@@ -1617,16 +1702,16 @@ fn xray_chain_outbound(
                 })?;
             let password = target_ss_password(ctx, t);
             require_cred(src_id, t, "密码", &password)?;
-            json!({ "servers": [{
+            json!({
                 "address": host, "port": port, "method": method, "password": password,
-            }]})
+            })
         }
         "socks" | "http" => {
             require_cred(src_id, t, "密码", &cred.password)?;
-            json!({ "servers": [{
+            json!({
                 "address": host, "port": port,
-                "users": [{ "user": cred.username, "pass": cred.password }],
-            }]})
+                "user": cred.username, "pass": cred.password,
+            })
         }
         other => return Err(anyhow!("链式目标协议 {other} 不被 xray 支持")),
     };
@@ -1652,11 +1737,7 @@ fn singbox_client_tls(src_id: i64, t: &ChainTarget, host: &str) -> Result<Option
                 "enabled": true,
                 "server_name": target_sni_or_host(src_id, t, host)?,
             });
-            if t.security
-                .get("insecure")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
+            if chain_tls_insecure(t) {
                 tls["insecure"] = json!(true);
             }
             if let Some(alpn) = sec_str_array(&t.security, &["alpn"]) {
@@ -1769,7 +1850,6 @@ fn singbox_chain_outbounds(
                 }
             }
             obj.insert("uuid".into(), json!(cred.uuid));
-            let flow = t.settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
             let net = t
                 .transport
                 .get("type")
@@ -1780,10 +1860,8 @@ fn singbox_chain_outbounds(
                 .get("type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("none");
-            if !flow.is_empty()
-                && (net.is_empty() || net == "tcp")
-                && (sec == "tls" || sec == "reality")
-            {
+            let flow = gated_vless_flow(&t.settings, net, sec);
+            if !flow.is_empty() {
                 obj.insert("flow".into(), json!(flow));
             }
         }
@@ -2302,6 +2380,81 @@ pub fn anytls_padding_scheme(settings: &Value) -> Result<Vec<String>, String> {
     Ok(raw)
 }
 
+/// Whether a VLESS flow (XTLS Vision) may be carried on this
+/// transport/security pair. Vision splices the inner TLS stream, so
+/// it only works on raw TCP (`tcp`/`raw`, empty = panel default tcp)
+/// directly under TLS or REALITY. XHTTP/WebSocket/gRPC and plaintext
+/// (`none`) must not carry a flow: XHTTP already frames the stream
+/// itself, and kernels reject or silently drop Vision elsewhere.
+pub fn vless_flow_allowed(transport: &str, security: &str) -> bool {
+    let net = transport.trim().to_ascii_lowercase();
+    let sec = security.trim().to_ascii_lowercase();
+    matches!(net.as_str(), "" | "tcp" | "raw") && matches!(sec.as_str(), "tls" | "reality")
+}
+
+/// Validate a VLESS `flow` value against the transport/security it
+/// will run on. Empty flow is always fine; the only legal values are
+/// `xtls-rprx-vision` and its client-side `-udp443` variant, and only
+/// where `vless_flow_allowed` holds.
+pub fn validate_vless_flow(flow: &str, transport: &str, security: &str) -> Result<(), String> {
+    let flow = flow.trim();
+    if flow.is_empty() {
+        return Ok(());
+    }
+    if !matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443") {
+        return Err(format!(
+            "VLESS flow 无效: {flow}（仅支持 xtls-rprx-vision / xtls-rprx-vision-udp443，或留空）"
+        ));
+    }
+    if !vless_flow_allowed(transport, security) {
+        return Err(format!(
+            "VLESS flow={flow} 仅支持 TCP(RAW) + TLS/REALITY，当前 transport={} security={}；XHTTP/WebSocket/gRPC 或无加密时请清空 flow",
+            if transport.trim().is_empty() { "tcp" } else { transport.trim() },
+            if security.trim().is_empty() { "none" } else { security.trim() },
+        ));
+    }
+    Ok(())
+}
+
+/// The flow to actually render for a VLESS user/outbound: the
+/// configured value only when it is legal on this transport/security
+/// pair, empty otherwise. Renderers gate through here so a stored
+/// illegal combination (which validate_inbound_combo rejects at
+/// save/render-check time) can never be emitted half-applied.
+fn gated_vless_flow(settings: &Value, transport: &str, security: &str) -> String {
+    let flow = settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+    if validate_vless_flow(flow, transport, security).is_ok() {
+        flow.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Default transport when the stored transport object has no `type`:
+/// QUIC protocols default to quic, WireGuard to udp, everything else
+/// to tcp. An explicit unknown transport is never defaulted away.
+fn default_transport(protocol: &str) -> &'static str {
+    match protocol {
+        "hysteria2" | "tuic" => "quic",
+        "wireguard" => "udp",
+        _ => "tcp",
+    }
+}
+
+/// Extract a normalized `type` field from a transport/security
+/// object. Missing/null/empty falls back to `default`; a non-string
+/// value is an explicit error instead of a silent default.
+fn type_field(obj: &Value, default: &str, what: &str) -> Result<String, String> {
+    match obj.get("type") {
+        None | Some(Value::Null) => Ok(default.to_string()),
+        Some(Value::String(t)) => {
+            let t = t.trim().to_ascii_lowercase();
+            Ok(if t.is_empty() { default.to_string() } else { t })
+        }
+        Some(other) => Err(format!("{what}.type 必须是字符串，当前为 {other}")),
+    }
+}
+
 /// Validate the formerly-cold settings fields against what the
 /// selected kernel/protocol can actually do. Unsupported or malformed
 /// values are explicit errors at save and at render, never stored
@@ -2507,121 +2660,204 @@ pub fn validate_inbound_settings(
 }
 
 /// Reject dangerous or silently-downgrading kernel/protocol/transport/
-/// security combinations at render time instead of shipping a config that
-/// runs weaker than the admin configured (M9/M10).
-fn validate_inbound_combo(kernel_type: &str, ib: &InboundRow) -> Result<()> {
-    let proto = ib.protocol.trim().to_ascii_lowercase();
-    let sec = ib
-        .security
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("none")
-        .trim()
-        .to_ascii_lowercase();
-    let known: &[&str] = match kernel_type {
-        "xray" => &["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "wireguard"],
-        "singbox" => &[
-            "hysteria2", "tuic", "anytls", "naive", "vless", "vmess", "trojan",
-            "shadowsocks", "socks", "http", "wireguard",
-        ],
-        "snell" => &["snell"],
-        "mieru" => &["mieru"],
-        other => return Err(anyhow!("未知内核类型: {other}")),
+/// security combinations instead of shipping a config that runs weaker
+/// than the admin configured (M9/M10). The kernel x protocol x
+/// transport x security whitelist is `catalog()` — the same table the
+/// capabilities API offers the frontend — so anything the UI can pick
+/// renders, and anything else (unknown transport/security included)
+/// is an explicit error here, at save time via
+/// `validate_inbound_combo_pub` and again at render time via
+/// `validate_inbound_combo`.
+#[allow(clippy::too_many_arguments)]
+fn validate_inbound_combo_parts(
+    kernel_type: &str,
+    protocol: &str,
+    transport: &Value,
+    security: &Value,
+    settings: &Value,
+    extra: &Value,
+    mux_port: i64,
+    ctx: &str,
+) -> Result<(), String> {
+    let kernel_type = kernel_type.trim().to_ascii_lowercase();
+    let proto = protocol.trim().to_ascii_lowercase();
+    for (what, obj) in [("transport", transport), ("security", security), ("settings", settings)] {
+        if !obj.is_object() && !obj.is_null() {
+            return Err(format!("{ctx}{what} 必须是 JSON 对象，当前为 {obj}"));
+        }
+    }
+    let net = type_field(transport, default_transport(&proto), "transport")
+        .map_err(|e| format!("{ctx}{e}"))?;
+    // Panel/catalog spelling is tcp/ws; stored rows may carry the
+    // Xray-core aliases raw/websocket for the same transports.
+    let net = match net.as_str() {
+        "raw" => "tcp".to_string(),
+        "websocket" => "ws".to_string(),
+        _ => net,
     };
-    if !known.contains(&proto.as_str()) {
-        return Err(anyhow!(
-            "入站 {} 协议 {proto} 不被内核 {kernel_type} 支持",
-            ib.id
+    let sec = type_field(security, "none", "security").map_err(|e| format!("{ctx}{e}"))?;
+
+    // catalog() whitelist: kernel -> protocol -> transport -> security.
+    let kernels = catalog();
+    let Some(kernel) = kernels.iter().find(|k| k.r#type == kernel_type) else {
+        return Err(format!(
+            "{ctx}未知内核类型: {kernel_type}（支持: {}）",
+            kernels.iter().map(|k| k.r#type.as_str()).collect::<Vec<_>>().join("/")
+        ));
+    };
+    let Some(proto_cap) = kernel.protocols.iter().find(|p| p.protocol == proto) else {
+        return Err(format!(
+            "{ctx}协议 {proto} 不被内核 {kernel_type} 支持（支持: {}）",
+            kernel
+                .protocols
+                .iter()
+                .map(|p| p.protocol.as_str())
+                .collect::<Vec<_>>()
+                .join("/")
+        ));
+    };
+    let Some(transport_cap) = proto_cap.transports.iter().find(|t| t.r#type == net) else {
+        return Err(format!(
+            "{ctx}协议 {proto} 在内核 {kernel_type} 下不支持 transport={net}（支持: {}）",
+            proto_cap
+                .transports
+                .iter()
+                .map(|t| t.r#type.as_str())
+                .collect::<Vec<_>>()
+                .join("/")
+        ));
+    };
+    if !transport_cap.securities.iter().any(|x| x == &sec) {
+        return Err(format!(
+            "{ctx}协议 {proto} + transport={net} 在内核 {kernel_type} 下不支持 security={sec}（支持: {}）",
+            transport_cap.securities.join("/")
         ));
     }
-    validate_inbound_settings(kernel_type, &proto, &ib.settings, &ib.extra)
-        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
-    if proto == "hysteria2" && ib.mux_port > 0 {
-        return Err(anyhow!(
-            "入站 {} Hysteria2 是 QUIC/UDP 协议，不支持 SNI mux，请取消 mux 端口",
-            ib.id
+
+    validate_inbound_settings(&kernel_type, &proto, settings, extra)
+        .map_err(|e| format!("{ctx}{e}"))?;
+    if proto == "hysteria2" && mux_port > 0 {
+        return Err(format!(
+            "{ctx}Hysteria2 是 QUIC/UDP 协议，不支持 SNI mux，请取消 mux 端口"
         ));
     }
     if proto == "shadowsocks" {
-        let method = ib.settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let method = settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
         if method.trim().eq_ignore_ascii_case("none") || method.trim().is_empty() {
-            return Err(anyhow!("入站 {} Shadowsocks method 不得为空或 none", ib.id));
+            return Err(format!("{ctx}Shadowsocks method 不得为空或 none"));
         }
     }
     // Protocols that are meaningless or plaintext without TLS/Reality.
+    // (The catalog whitelist above already excludes security=none for
+    // them; this keeps the actionable message if the catalog changes.)
     if matches!(proto.as_str(), "trojan" | "anytls" | "naive" | "hysteria2" | "tuic")
         && !matches!(sec.as_str(), "tls" | "reality")
     {
-        return Err(anyhow!(
-            "入站 {} 协议 {proto} 必须启用 TLS/Reality，当前 security={sec}",
-            ib.id
+        return Err(format!(
+            "{ctx}协议 {proto} 必须启用 TLS/Reality，当前 security={sec}"
         ));
     }
-    let cert_mode = ib
-        .security
-        .get("certMode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let cert_mode = match security.get("certMode") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(m)) => m.trim().to_ascii_lowercase(),
+        Some(other) => {
+            return Err(format!("{ctx}certMode 必须是字符串，当前为 {other}"));
+        }
+    };
+    if !matches!(cert_mode.as_str(), "" | "self" | "file" | "acme") {
+        return Err(format!(
+            "{ctx}certMode 无效: {cert_mode}（支持 self/file/acme）"
+        ));
+    }
     if cert_mode == "acme" {
         if kernel_type != "singbox" {
-            return Err(anyhow!(
-                "入站 {} ACME 自动证书目前仅支持 sing-box 内核（证书在 agent 所在机器上由 sing-box 申请）",
-                ib.id
+            return Err(format!(
+                "{ctx}ACME 自动证书目前仅支持 sing-box 内核（证书在 agent 所在机器上由 sing-box 申请）"
             ));
         }
-        let sni = resolve_sni(&ib.security);
+        let sni = resolve_sni(security);
         if sni.is_empty() || sni.parse::<std::net::IpAddr>().is_ok() {
-            return Err(anyhow!(
-                "入站 {} ACME 需要填写解析到本节点的域名（SNI），不能是 IP 或空",
-                ib.id
+            return Err(format!(
+                "{ctx}ACME 需要填写解析到本节点的域名（SNI），不能是 IP 或空"
             ));
         }
     }
     if sec == "shadowtls" && !(kernel_type == "singbox" && proto == "shadowsocks") {
-        return Err(anyhow!(
-            "入站 {} ShadowTLS 目前仅支持 sing-box + Shadowsocks 组合",
-            ib.id
+        return Err(format!(
+            "{ctx}ShadowTLS 目前仅支持 sing-box + Shadowsocks 组合"
         ));
     }
     if sec == "shadowtls" {
-        let pwd = ib
-            .security
+        let pwd = security
             .get("shadowTlsPassword")
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if pwd.trim().is_empty() {
-            return Err(anyhow!("入站 {} ShadowTLS 需要设置 shadowTlsPassword", ib.id));
+            return Err(format!("{ctx}ShadowTLS 需要设置 shadowTlsPassword"));
         }
     }
-    if proto == "vless" {
-        // VLESS Encryption (Xray) decryption must be a generated
-        // mlkem768x25519plus string (`xray vlessenc`); the frontend's
-        // "auto" placeholder is not a valid value and crashes Xray at
-        // startup, so reject it here with an actionable message.
-        if let Some(dec) = ib.settings.get("decryption").and_then(|v| v.as_str()) {
-            let dec = dec.trim();
-            if !dec.is_empty()
-                && !dec.eq_ignore_ascii_case("none")
-                && !dec.starts_with("mlkem768x25519plus.")
-            {
-                return Err(anyhow!(
-                    "入站 {} VLESS Encryption 的 decryption 无效（{dec}）：请关闭 Encryption 开关，或填入 xray vlessenc 生成的 mlkem768x25519plus 密钥串",
-                    ib.id
+    // VLESS flow: legal values only, and only on TCP(RAW)+TLS/REALITY
+    // (XHTTP/WebSocket/gRPC/plaintext carry no flow). A flow left on
+    // a non-VLESS protocol is likewise an explicit error, not a
+    // silently ignored field.
+    match settings.get("flow") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(flow)) => {
+            if proto == "vless" {
+                validate_vless_flow(flow, &net, &sec).map_err(|e| format!("{ctx}{e}"))?;
+            } else if !flow.trim().is_empty() {
+                return Err(format!(
+                    "{ctx}flow 仅适用于 VLESS 入站，协议 {proto} 请清空 flow"
                 ));
             }
         }
+        Some(other) => {
+            return Err(format!("{ctx}settings.flow 必须是字符串，当前为 {other}"));
+        }
     }
-    if proto == "mieru" && ib.mux_port > 0 {
-        return Err(anyhow!(
-            "入站 {} Mieru 不支持 SNI mux（无法绑定 loopback），请取消 mux 端口",
-            ib.id
+    // VLESS Encryption is Xray-only: `decryption` is the server-side
+    // mlkem768x25519plus string (`xray vlessenc`), `encryption` the
+    // matching client string stored for share/chain rendering.
+    // sing-box has no VLESS Encryption; accepting either field there
+    // would silently run unencrypted VLESS. The frontend's "auto"
+    // placeholder is not a valid value on Xray either and crashes it
+    // at startup, so reject it with an actionable message.
+    for key in ["decryption", "encryption"] {
+        let Some(raw) = settings.get(key) else { continue };
+        if raw.is_null() {
+            continue;
+        }
+        let Some(val) = raw.as_str() else {
+            return Err(format!("{ctx}settings.{key} 必须是字符串，当前为 {raw}"));
+        };
+        let val = val.trim();
+        if val.is_empty() || val.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        if proto != "vless" {
+            return Err(format!(
+                "{ctx}VLESS Encryption 的 {key} 仅适用于 VLESS 入站，协议 {proto} 请清空该字段"
+            ));
+        }
+        if kernel_type != "xray" {
+            return Err(format!(
+                "{ctx}VLESS Encryption（{key}）仅支持 Xray 内核，{kernel_type} 不支持，请关闭 Encryption 开关或改用 Xray 内核"
+            ));
+        }
+        if !val.starts_with("mlkem768x25519plus.") {
+            return Err(format!(
+                "{ctx}VLESS Encryption 的 {key} 无效（{val}）：请关闭 Encryption 开关，或填入 xray vlessenc 生成的 mlkem768x25519plus 密钥串"
+            ));
+        }
+    }
+    if proto == "mieru" && mux_port > 0 {
+        return Err(format!(
+            "{ctx}Mieru 不支持 SNI mux（无法绑定 loopback），请取消 mux 端口"
         ));
     }
     // Certificate paths: absolute, no traversal, under agreed prefixes.
     for key in ["certFile", "certPath", "keyFile", "keyPath"] {
-        if let Some(path) = ib.security.get(key).and_then(|v| v.as_str()) {
+        if let Some(path) = security.get(key).and_then(|v| v.as_str()) {
             let path = path.trim();
             if path.is_empty() {
                 continue;
@@ -2630,14 +2866,55 @@ fn validate_inbound_combo(kernel_type: &str, ib: &InboundRow) -> Result<()> {
                 .iter()
                 .any(|prefix| path.starts_with(prefix));
             if !allowed || path.split('/').any(|seg| seg == "..") {
-                return Err(anyhow!(
-                    "入站 {} 证书路径不在允许目录内: {path}（允许 /etc/ssl、/etc/letsencrypt、/var/lib/flyx*、/opt/flyx）",
-                    ib.id
+                return Err(format!(
+                    "{ctx}证书路径不在允许目录内: {path}（允许 /etc/ssl、/etc/letsencrypt、/var/lib/flyx*、/opt/flyx）"
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// Render-time combo check for a stored inbound row.
+pub fn validate_inbound_combo(kernel_type: &str, ib: &InboundRow) -> Result<()> {
+    validate_inbound_combo_parts(
+        kernel_type,
+        &ib.protocol,
+        &ib.transport,
+        &ib.security,
+        &ib.settings,
+        &ib.extra,
+        ib.mux_port,
+        &format!("入站 {} ", ib.id),
+    )
+    .map_err(anyhow::Error::msg)
+}
+
+/// Save-time combo check for the inbound create/update routes, which
+/// hold the request's transport/security/settings/extra as separate
+/// values rather than an InboundRow. This is the full
+/// kernel x protocol x transport x security whitelist plus flow and
+/// VLESS-Encryption gating; `validate_inbound_settings` alone does
+/// not see transport/security and cannot reject e.g. VLESS+WS+Reality,
+/// Shadowsocks+WS, sing-box Snell, or flow on XHTTP.
+pub fn validate_inbound_combo_pub(
+    kernel_type: &str,
+    protocol: &str,
+    transport: &Value,
+    security: &Value,
+    settings: &Value,
+    extra: &Value,
+) -> Result<(), String> {
+    validate_inbound_combo_parts(
+        kernel_type,
+        protocol,
+        transport,
+        security,
+        settings,
+        extra,
+        0,
+        "",
+    )
 }
 
 pub fn build_kernel_apply_request(
@@ -2967,6 +3244,13 @@ fn xray_domain_strategy(strategy: &str) -> Option<&'static str> {
     }
 }
 
+/// Xray rendering uses the current config schema throughout:
+/// inbound `settings.users[]` (renamed from clients[]/accounts[]) and
+/// flat chain outbounds (settings.address/port/...; nested
+/// vnext[]/servers[] removed upstream). Nodes must run an Xray
+/// release that accepts both spellings (users[] rename landed
+/// 2026-05; flat outbounds earlier) — older cores silently ignore
+/// unknown fields, which would drop every user.
 fn render_xray(
     inbounds: &[&InboundRow],
     clients: &HashMap<i64, Vec<ClientCred>>,
@@ -3000,8 +3284,18 @@ fn render_xray(
             } else {
                 ib.listen.as_str()
             };
-            let net_type = ib.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
-            let sec_type = ib.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
+            let net_type = ib
+                .transport
+                .get("type")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or("tcp");
+            let sec_type = ib
+                .security
+                .get("type")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or("none");
             let mut stream = json!({
                 "network": net_type,
                 "security": sec_type,
@@ -3116,21 +3410,21 @@ fn render_xray(
             let creds = clients_for(clients, ib);
             let settings = match ib.protocol.as_str() {
                 "vless" => json!({
-                    "clients": creds.iter().map(|c| json!({
+                    "users": creds.iter().map(|c| json!({
                         "id": c.uuid,
                         "email": c.label(),
-                        "flow": ib.settings.get("flow").and_then(|v| v.as_str()).unwrap_or(""),
+                        "flow": gated_vless_flow(&ib.settings, net_type, sec_type),
                     })).collect::<Vec<_>>(),
                     "decryption": ib.settings.get("decryption").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("none"),
                 }),
                 "vmess" => json!({
-                    "clients": creds.iter().map(|c| json!({
+                    "users": creds.iter().map(|c| json!({
                         "id": c.uuid,
                         "email": c.label(),
                     })).collect::<Vec<_>>()
                 }),
                 "trojan" => json!({
-                    "clients": creds.iter().map(|c| json!({
+                    "users": creds.iter().map(|c| json!({
                         "password": c.password,
                         "email": c.label(),
                     })).collect::<Vec<_>>()
@@ -3138,7 +3432,7 @@ fn render_xray(
                 "shadowsocks" => {
                     let method = ib.settings.get("method").and_then(|v| v.as_str()).unwrap_or("aes-256-gcm");
                     let server_pwd = ib.settings.get("password").and_then(|v| v.as_str()).unwrap_or("");
-                    // ssSubscriptionUsers switch: on renders one client
+                    // ssSubscriptionUsers switch: on renders one user
                     // per entitled subscription (2022 derived PSK, or
                     // the subscription password itself for legacy AEAD
                     // methods, which Xray also supports multi-user);
@@ -3154,7 +3448,7 @@ fn render_xray(
                             "method": method,
                             "password": server_pwd,
                             "network": "tcp,udp",
-                            "clients": creds.iter().map(|c| json!({
+                            "users": creds.iter().map(|c| json!({
                                 "password": derive_ss2022_user_psk(ib.id, &c.password, key_len),
                                 "email": c.label(),
                             })).collect::<Vec<_>>(),
@@ -3164,7 +3458,7 @@ fn render_xray(
                             "method": method,
                             "password": server_pwd,
                             "network": "tcp,udp",
-                            "clients": creds.iter().map(|c| json!({
+                            "users": creds.iter().map(|c| json!({
                                 "password": c.password,
                                 "email": c.label(),
                                 "method": method,
@@ -3173,14 +3467,14 @@ fn render_xray(
                     }
                 }
                 "socks" | "http" => {
-                    let accounts: Vec<Value> = creds
+                    let users: Vec<Value> = creds
                         .iter()
                         .map(|c| json!({ "user": c.label(), "pass": c.password }))
                         .collect();
                     if ib.protocol == "socks" {
-                        json!({ "udp": true, "auth": "password", "accounts": accounts })
+                        json!({ "udp": true, "auth": "password", "users": users })
                     } else {
-                        json!({ "accounts": accounts })
+                        json!({ "users": users })
                     }
                 }
                 "wireguard" => json!({
@@ -3493,15 +3787,12 @@ fn render_singbox(
                 "vless" => {
                     let net_type = ib.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
                     let sec_type = ib.security.get("type").and_then(|v| v.as_str()).unwrap_or("none");
-                    let flow = ib.settings.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+                    let flow = gated_vless_flow(&ib.settings, net_type, sec_type);
                     let users: Vec<Value> = creds
                         .iter()
                         .map(|c| {
                             let mut user_obj = json!({ "name": c.label(), "uuid": c.uuid });
-                            if !flow.is_empty()
-                                && (net_type.is_empty() || net_type == "tcp")
-                                && (sec_type == "tls" || sec_type == "reality")
-                            {
+                            if !flow.is_empty() {
                                 user_obj["flow"] = json!(flow);
                             }
                             user_obj
@@ -4665,7 +4956,7 @@ mod tests {
     }
 
     #[test]
-    fn xray_clients_are_per_subscription_not_inbound_credential() {
+    fn xray_users_are_per_subscription_not_inbound_credential() {
         let mut ib = sample_inbound(7, "vless");
         ib.settings = json!({ "uuid": "inbound-shared-uuid", "flow": "" });
         let mut clients = HashMap::new();
@@ -4675,7 +4966,7 @@ mod tests {
         ]);
         let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
-        let rendered = cfg["inbounds"][0]["settings"]["clients"].as_array().unwrap();
+        let rendered = cfg["inbounds"][0]["settings"]["users"].as_array().unwrap();
         assert_eq!(rendered.len(), 2);
         assert_eq!(rendered[1]["id"], "sub-uuid");
         assert_eq!(rendered[1]["email"], "sub-42");
@@ -4991,18 +5282,20 @@ mod tests {
         let outbounds = cfg["outbounds"].as_array().unwrap();
         let chain2 = outbounds.iter().find(|o| o["tag"] == "chain-2").unwrap();
         assert_eq!(chain2["protocol"], "vless");
-        assert_eq!(chain2["settings"]["vnext"][0]["address"], "127.0.0.1");
-        assert_eq!(chain2["settings"]["vnext"][0]["port"], 2443);
-        assert_eq!(chain2["settings"]["vnext"][0]["users"][0]["id"], "admin-uuid");
-        assert_eq!(chain2["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision");
+        assert_eq!(chain2["settings"]["address"], "127.0.0.1");
+        assert_eq!(chain2["settings"]["port"], 2443);
+        assert_eq!(chain2["settings"]["id"], "admin-uuid");
+        assert_eq!(chain2["settings"]["flow"], "xtls-rprx-vision");
+        assert!(chain2["settings"].get("vnext").is_none());
         assert_eq!(chain2["streamSettings"]["realitySettings"]["publicKey"], "pubkey");
         assert_eq!(chain2["streamSettings"]["realitySettings"]["shortId"], "ab");
         assert_eq!(chain2["streamSettings"]["realitySettings"]["serverName"], "www.microsoft.com");
         let chain3 = outbounds.iter().find(|o| o["tag"] == "chain-3").unwrap();
         assert_eq!(chain3["protocol"], "trojan");
-        assert_eq!(chain3["settings"]["servers"][0]["address"], "203.0.113.9");
-        assert_eq!(chain3["settings"]["servers"][0]["port"], 8443);
-        assert_eq!(chain3["settings"]["servers"][0]["password"], "admin-pw");
+        assert_eq!(chain3["settings"]["address"], "203.0.113.9");
+        assert_eq!(chain3["settings"]["port"], 8443);
+        assert_eq!(chain3["settings"]["password"], "admin-pw");
+        assert!(chain3["settings"].get("servers").is_none());
         assert_eq!(chain3["streamSettings"]["wsSettings"]["path"], "/tj");
         assert_eq!(chain3["streamSettings"]["wsSettings"]["host"], "cdn.example.com");
         assert_eq!(chain3["streamSettings"]["tlsSettings"]["serverName"], "jp.example.com");
@@ -5294,6 +5587,8 @@ mod tests {
             json!({ "port": 9999 }),
             json!({ "tag": "evil" }),
             json!({ "settings": { "clients": [] } }),
+            json!({ "settings": { "users": [] } }),
+            json!({ "settings": { "accounts": [] } }),
             json!({ "settings": { "auth": "noauth" } }),
             json!({ "settings": { "fallbacks": [{ "dest": "127.0.0.1:6379" }] } }),
             json!({ "sniffing": { "routeOnly": true } }),
@@ -5357,13 +5652,14 @@ mod tests {
         let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         let settings = &cfg["inbounds"][0]["settings"];
-        assert_eq!(settings["clients"][0]["password"], "admin-pw");
-        assert_eq!(settings["clients"][0]["email"], "admin");
-        // Switch off: shared password only, no clients.
+        assert_eq!(settings["users"][0]["password"], "admin-pw");
+        assert_eq!(settings["users"][0]["email"], "admin");
+        assert!(settings.get("clients").is_none());
+        // Switch off: shared password only, no users.
         ib.settings["ssSubscriptionUsers"] = json!(false);
         let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
-        assert!(cfg["inbounds"][0]["settings"].get("clients").is_none());
+        assert!(cfg["inbounds"][0]["settings"].get("users").is_none());
         // 2022 + switch off on sing-box: no users either.
         let server_psk = generate_ss2022_password("2022-blake3-aes-128-gcm");
         ib.settings = json!({
@@ -5449,7 +5745,7 @@ mod tests {
         ]);
         let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
-        let rendered = cfg["inbounds"][0]["settings"]["clients"].as_array().unwrap();
+        let rendered = cfg["inbounds"][0]["settings"]["users"].as_array().unwrap();
         // Exact repeats and the same-identity variant collapse; the
         // cross-identity UUID conflict is kept, not silently merged.
         let emails: Vec<&str> = rendered.iter().map(|c| c["email"].as_str().unwrap()).collect();
@@ -5463,7 +5759,7 @@ mod tests {
         let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert_eq!(
-            cfg["inbounds"][0]["settings"]["accounts"].as_array().unwrap().len(),
+            cfg["inbounds"][0]["settings"]["users"].as_array().unwrap().len(),
             2
         );
     }
@@ -5719,6 +6015,344 @@ mod tests {
         // Per-user SS keeps its server PSK; ShadowTLS wrapper rotates.
         assert!(get(3, "settings").contains("old-ss"));
         assert!(!get(3, "security").contains("old-st"));
+    }
+
+    #[test]
+    fn combo_catalog_whitelist() {
+        let check = |kernel: &str, proto: &str, transport: Value, security: Value, settings: Value| {
+            validate_inbound_combo_pub(kernel, proto, &transport, &security, &settings, &json!({}))
+        };
+        let ss = json!({ "method": "aes-256-gcm", "password": "shared" });
+        // Transport x security whitelist per kernel (catalog()).
+        assert!(check("xray", "vless", json!({"type":"ws"}), json!({"type":"reality"}), json!({})).is_err());
+        assert!(check("xray", "vless", json!({"type":"ws"}), json!({"type":"tls"}), json!({})).is_ok());
+        assert!(check("xray", "vless", json!({"type":"xhttp"}), json!({"type":"reality"}), json!({})).is_ok());
+        assert!(check("xray", "vless", json!({"type":"grpc"}), json!({"type":"reality"}), json!({})).is_ok());
+        assert!(check("singbox", "vless", json!({"type":"grpc"}), json!({"type":"reality"}), json!({})).is_err());
+        assert!(check("singbox", "vless", json!({"type":"grpc"}), json!({"type":"tls"}), json!({})).is_ok());
+        assert!(check("xray", "trojan", json!({"type":"tcp"}), json!({"type":"none"}), json!({})).is_err());
+        assert!(check("xray", "trojan", json!({"type":"ws"}), json!({"type":"reality"}), json!({})).is_err());
+        assert!(check("xray", "trojan", json!({"type":"grpc"}), json!({"type":"reality"}), json!({})).is_ok());
+        // Snell is a standalone kernel: sing-box must not accept it,
+        // and the snell kernel accepts only snell/tcp/none.
+        assert!(check("singbox", "snell", json!({"type":"tcp"}), json!({"type":"none"}), json!({})).is_err());
+        assert!(check("snell", "snell", json!({}), json!({}), json!({"password":"psk"})).is_ok());
+        assert!(check("snell", "snell", json!({"type":"tcp"}), json!({"type":"shadowtls","shadowTlsPassword":"x"}), json!({})).is_err());
+        assert!(check("snell", "vless", json!({"type":"tcp"}), json!({"type":"none"}), json!({})).is_err());
+        assert!(check("xray", "hysteria2", json!({"type":"quic"}), json!({"type":"tls"}), json!({})).is_err());
+        assert!(check("nope", "vless", json!({}), json!({}), json!({})).is_err());
+        // Unknown transport/security are explicit errors, never defaults.
+        let e = check("xray", "vless", json!({"type":"kcp"}), json!({"type":"tls"}), json!({})).unwrap_err();
+        assert!(e.contains("transport=kcp"), "{e}");
+        let e = check("xray", "vless", json!({"type":"tcp"}), json!({"type":"xtls"}), json!({})).unwrap_err();
+        assert!(e.contains("security=xtls"), "{e}");
+        assert!(check("xray", "vless", json!({"type":42}), json!({}), json!({})).is_err());
+        assert!(check("xray", "vless", json!({}), json!({"type":"tls","certMode":"banana"}), json!({})).is_err());
+        // Missing transport defaults by protocol: quic / udp / tcp.
+        assert!(check("singbox", "hysteria2", json!({}), json!({"type":"tls"}), json!({})).is_ok());
+        assert!(check("singbox", "hysteria2", json!({"type":"tcp"}), json!({"type":"tls"}), json!({})).is_err());
+        assert!(check("singbox", "tuic", json!({}), json!({"type":"tls"}), json!({})).is_ok());
+        assert!(check("xray", "wireguard", json!({}), json!({}), json!({})).is_ok());
+        assert!(check("xray", "wireguard", json!({"type":"tcp"}), json!({}), json!({})).is_err());
+        assert!(check("mieru", "mieru", json!({"type":"udp"}), json!({}), json!({})).is_ok());
+        assert!(check("mieru", "mieru", json!({"type":"ws"}), json!({}), json!({})).is_err());
+        // Shadowsocks: tcp only; xray none only, sing-box none|shadowtls.
+        assert!(check("xray", "shadowsocks", json!({"type":"tcp"}), json!({"type":"none"}), ss.clone()).is_ok());
+        assert!(check("xray", "shadowsocks", json!({"type":"ws"}), json!({"type":"none"}), ss.clone()).is_err());
+        assert!(check("xray", "shadowsocks", json!({"type":"tcp"}), json!({"type":"shadowtls","shadowTlsPassword":"x"}), ss.clone()).is_err());
+        assert!(check("xray", "shadowsocks", json!({"type":"tcp"}), json!({"type":"tls"}), ss.clone()).is_err());
+        assert!(check("singbox", "shadowsocks", json!({}), json!({}), ss.clone()).is_ok());
+        assert!(check("singbox", "shadowsocks", json!({"type":"tcp"}),
+            json!({"type":"shadowtls","shadowTlsPassword":"x"}), ss.clone()).is_ok());
+        assert!(check("singbox", "shadowsocks", json!({"type":"tcp"}), json!({"type":"tls"}), ss).is_err());
+    }
+
+    #[test]
+    fn vless_flow_validation_and_render_gate() {
+        assert!(validate_vless_flow("", "ws", "tls").is_ok());
+        assert!(validate_vless_flow("xtls-rprx-vision", "tcp", "tls").is_ok());
+        assert!(validate_vless_flow("xtls-rprx-vision-udp443", "tcp", "reality").is_ok());
+        assert!(validate_vless_flow("xtls-rprx-vision", "raw", "tls").is_ok());
+        assert!(validate_vless_flow("xtls-rprx-vision", "", "tls").is_ok());
+        // Vision only on raw TCP + TLS/REALITY; XHTTP carries no flow.
+        for (transport, security) in [
+            ("xhttp", "reality"), ("xhttp", "tls"), ("ws", "tls"),
+            ("grpc", "reality"), ("tcp", "none"), ("quic", "tls"),
+        ] {
+            assert!(
+                validate_vless_flow("xtls-rprx-vision", transport, security).is_err(),
+                "{transport}/{security}"
+            );
+            assert!(!vless_flow_allowed(transport, security));
+        }
+        assert!(vless_flow_allowed("tcp", "tls"));
+        assert!(validate_vless_flow("xtls-rprx-direct", "tcp", "tls").is_err());
+        assert!(validate_vless_flow("vision", "tcp", "tls").is_err());
+        // Combo check applies the same rule to settings.flow.
+        let mut ib = sample_inbound(1, "vless");
+        ib.settings = json!({ "flow": "xtls-rprx-vision" });
+        ib.transport = json!({ "type": "xhttp" });
+        ib.security = json!({ "type": "reality" });
+        assert!(validate_inbound_combo("xray", &ib).is_err());
+        ib.transport = json!({ "type": "tcp" });
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+        ib.protocol = "trojan".into();
+        assert!(validate_inbound_combo("xray", &ib).is_err());
+
+        // Render gate: illegal flow is never emitted, legal flow is.
+        let clients = HashMap::from([(1, vec![admin_cred()])]);
+        let mut ib = sample_inbound(1, "vless");
+        ib.settings = json!({ "flow": "xtls-rprx-vision" });
+        ib.transport = json!({ "type": "ws", "path": "/ws" });
+        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["settings"]["users"][0]["flow"], "");
+        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert!(cfg["inbounds"][0]["users"][0].get("flow").is_none());
+        ib.transport = json!({ "type": "tcp" });
+        let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["settings"]["users"][0]["flow"], "xtls-rprx-vision");
+        let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["users"][0]["flow"], "xtls-rprx-vision");
+
+        // Chain outbounds gate the same way.
+        let chain = empty_chain();
+        let mut t = sample_target(2, "vless", 1);
+        t.settings = json!({ "flow": "xtls-rprx-vision" });
+        t.transport = json!({ "type": "xhttp", "path": "/xh" });
+        t.security = json!({
+            "type": "reality", "sni": "www.microsoft.com",
+            "realityPublicKey": "pubkey", "realityShortIds": ["ab"]
+        });
+        let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
+        assert_eq!(ob["settings"]["flow"], "");
+        t.transport = json!({ "type": "ws", "path": "/ws" });
+        t.security = json!({ "type": "tls", "sni": "a.example.com" });
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert!(obs[0].get("flow").is_none());
+    }
+
+    #[test]
+    fn vless_encryption_xray_only() {
+        let mlkem = "mlkem768x25519plus.native.600s.abc";
+        for key in ["decryption", "encryption"] {
+            let settings = json!({ key: mlkem });
+            let e = validate_inbound_combo_pub(
+                "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+                &settings, &json!({}),
+            ).unwrap_err();
+            assert!(e.contains("仅支持 Xray"), "{key}: {e}");
+            assert!(validate_inbound_combo_pub(
+                "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+                &settings, &json!({}),
+            ).is_ok(), "{key}");
+        }
+        // Placeholder / non-VLESS carriers are explicit errors too.
+        assert!(validate_inbound_combo_pub(
+            "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+            &json!({ "encryption": "auto" }), &json!({}),
+        ).is_err());
+        assert!(validate_inbound_combo_pub(
+            "xray", "trojan", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+            &json!({ "decryption": mlkem }), &json!({}),
+        ).is_err());
+        assert!(validate_inbound_combo_pub(
+            "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls"}),
+            &json!({ "decryption": "none", "encryption": "" }), &json!({}),
+        ).is_ok());
+    }
+
+    #[test]
+    fn ss_chain_password_switch_matrix() {
+        let chain = empty_chain();
+        let derived = format!("server-psk:{}", derive_ss2022_user_psk(3, "admin-pw", 16));
+        let cases: Vec<(Value, &str)> = vec![
+            // 2022 on: server:user(admin-derived); off: server PSK;
+            // absent switch keeps the historical 2022 multi-user on.
+            (json!({"method":"2022-blake3-aes-128-gcm","password":"server-psk","ssSubscriptionUsers":true}), derived.as_str()),
+            (json!({"method":"2022-blake3-aes-128-gcm","password":"server-psk","ssSubscriptionUsers":false}), "server-psk"),
+            (json!({"method":"2022-blake3-aes-128-gcm","password":"server-psk"}), derived.as_str()),
+            // Legacy on: admin subscription password; off/absent: shared.
+            (json!({"method":"aes-256-gcm","password":"shared","ssSubscriptionUsers":true}), "admin-pw"),
+            (json!({"method":"aes-256-gcm","password":"shared","ssSubscriptionUsers":false}), "shared"),
+            (json!({"method":"aes-256-gcm","password":"shared"}), "shared"),
+        ];
+        for (settings, want) in cases {
+            let mut t = sample_target(3, "shadowsocks", 1);
+            t.settings = settings;
+            assert_eq!(target_ss_password(&chain, &t), want, "{}", t.settings);
+        }
+        // Imported targets: stored password verbatim, never admin-derived.
+        let mut t = sample_target(3, "shadowsocks", 0);
+        t.external = true;
+        t.source_id = 5;
+        t.settings = json!({"method":"2022-blake3-aes-128-gcm","password":"server-psk","ssSubscriptionUsers":true});
+        assert_eq!(target_ss_password(&chain, &t), "server-psk");
+        t.settings = json!({"method":"aes-256-gcm","password":"shared","ssSubscriptionUsers":true});
+        assert_eq!(target_ss_password(&chain, &t), "shared");
+    }
+
+    #[test]
+    fn ss_chain_plugin_target_rejected() {
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 2;
+        for settings in [
+            json!({"method":"aes-256-gcm","password":"shared","plugin":"obfs"}),
+            json!({"method":"aes-256-gcm","password":"shared","plugin":"obfs-local;obfs=http;obfs-host=cdn.example.com"}),
+            json!({"method":"aes-256-gcm","password":"shared","pluginRaw":"v2ray-plugin;mode=websocket"}),
+            json!({"method":"aes-256-gcm","password":"shared","obfs":"http"}),
+            json!({"method":"aes-256-gcm","password":"shared","obfs":{"type":"salamander"}}),
+            // ShadowTLS named as plugin but not as security: the chain
+            // renderer would not build the detour, so still reject.
+            json!({"method":"aes-256-gcm","password":"shared","plugin":"shadow-tls"}),
+        ] {
+            let mut t = sample_target(2, "shadowsocks", 1);
+            t.settings = settings;
+            let chain = ChainCtx::from_targets(vec![t], admin_cred());
+            let e = expect_err(render_singbox(&[&ib], &HashMap::new(), &chain));
+            assert!(e.contains("plugin/obfs"), "{e}");
+            let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
+            assert!(e.contains("plugin/obfs"), "{e}");
+        }
+        // ShadowTLS as security (sing-box) is expressible and renders.
+        let mut t = sample_target(2, "shadowsocks", 1);
+        t.settings = json!({
+            "method": "2022-blake3-aes-128-gcm", "password": "server-psk",
+            "plugin": "shadow-tls", "ssSubscriptionUsers": false
+        });
+        t.security = json!({
+            "type": "shadowtls", "sni": "www.microsoft.com",
+            "shadowTlsPassword": "st-pw"
+        });
+        let chain = ChainCtx::from_targets(vec![t], admin_cred());
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let ob = cfg["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "chain-2").unwrap();
+        assert_eq!(ob["detour"], "chain-2-st");
+        assert_eq!(ob["password"], "server-psk");
+        // Empty plugin/obfs values are no plugin.
+        let mut t = sample_target(2, "shadowsocks", 1);
+        t.settings = json!({"method":"aes-256-gcm","password":"shared","plugin":"","obfs":""});
+        let chain = ChainCtx::from_targets(vec![t], admin_cred());
+        assert!(render_xray(&[&ib], &HashMap::new(), &chain).is_ok());
+    }
+
+    #[test]
+    fn chain_tls_self_signed_insecure() {
+        let mut t = sample_target(2, "trojan", 2);
+        t.security = json!({ "type": "tls", "certMode": "self" });
+        assert!(chain_tls_insecure(&t));
+        t.security = json!({ "type": "tls", "certMode": "file", "sni": "t.example.com" });
+        assert!(!chain_tls_insecure(&t));
+        t.security = json!({ "type": "tls", "insecure": true });
+        assert!(chain_tls_insecure(&t));
+
+        // certMode=self with an IP dial address and no SNI: both chain
+        // renderers skip verification instead of failing the handshake.
+        let mut ib = sample_inbound(1, "vless");
+        ib.outbound_id = 2;
+        let mut t = sample_target(2, "trojan", 2);
+        t.server_ip = "203.0.113.9".into();
+        t.security = json!({ "type": "tls", "certMode": "self" });
+        let chain = ChainCtx::from_targets(vec![t.clone()], admin_cred());
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let ob = cfg["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "chain-2").unwrap();
+        assert_eq!(ob["streamSettings"]["tlsSettings"]["allowInsecure"], true);
+        assert_eq!(ob["streamSettings"]["tlsSettings"]["serverName"], "203.0.113.9");
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let ob = cfg["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "chain-2").unwrap();
+        assert_eq!(ob["tls"]["insecure"], true);
+        assert_eq!(ob["tls"]["server_name"], "203.0.113.9");
+
+        // certMode=file keeps verification on.
+        t.security = json!({ "type": "tls", "certMode": "file", "sni": "t.example.com" });
+        let chain = ChainCtx::from_targets(vec![t], admin_cred());
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let ob = cfg["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "chain-2").unwrap();
+        assert!(ob["tls"].get("insecure").is_none());
+    }
+
+    #[test]
+    fn xray_users_inbound_and_flat_outbound_schema() {
+        // Inbound: every multi-user protocol renders settings.users[],
+        // never the legacy clients[]/accounts[] spellings.
+        let mut inbounds: Vec<InboundRow> = Vec::new();
+        let mut clients: HashMap<i64, Vec<ClientCred>> = HashMap::new();
+        for (id, proto) in [
+            (1, "vless"), (2, "vmess"), (3, "trojan"),
+            (4, "shadowsocks"), (5, "socks"), (6, "http"),
+        ] {
+            let mut ib = sample_inbound(id, proto);
+            ib.transport = json!({ "type": "tcp" });
+            ib.security = json!({ "type": if proto == "trojan" { "tls" } else { "none" },
+                                   "sni": "t.example.com" });
+            if proto == "shadowsocks" {
+                ib.settings = json!({
+                    "method": "aes-256-gcm", "password": "shared",
+                    "ssSubscriptionUsers": true
+                });
+            }
+            clients.insert(id, vec![admin_cred()]);
+            inbounds.push(ib);
+        }
+        let refs: Vec<&InboundRow> = inbounds.iter().collect();
+        let (files, _, _) = render_xray(&refs, &clients, &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        for inbound in cfg["inbounds"].as_array().unwrap() {
+            let settings = &inbound["settings"];
+            assert_eq!(settings["users"].as_array().unwrap().len(), 1, "{inbound}");
+            assert!(settings.get("clients").is_none(), "{inbound}");
+            assert!(settings.get("accounts").is_none(), "{inbound}");
+        }
+        assert_eq!(cfg["inbounds"][3]["settings"]["users"][0]["password"], "admin-pw");
+        assert_eq!(cfg["inbounds"][4]["settings"]["auth"], "password");
+        assert_eq!(cfg["inbounds"][4]["settings"]["users"][0]["user"], "admin");
+
+        // Chain outbound: flat settings for every protocol, no
+        // vnext[]/servers[] nesting.
+        let chain = empty_chain();
+        for proto in ["vless", "vmess", "trojan", "shadowsocks", "socks", "http"] {
+            let mut t = sample_target(2, proto, 1);
+            t.port = 2443;
+            if proto == "shadowsocks" {
+                t.settings = json!({
+                    "method": "aes-256-gcm", "password": "shared",
+                    "ssSubscriptionUsers": false
+                });
+            }
+            if proto == "trojan" {
+                t.security = json!({ "type": "tls", "sni": "t.example.com" });
+            }
+            let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
+            let settings = &ob["settings"];
+            assert_eq!(settings["address"], "127.0.0.1", "{proto}: {settings}");
+            assert_eq!(settings["port"], 2443, "{proto}: {settings}");
+            assert!(settings.get("vnext").is_none(), "{proto}: {settings}");
+            assert!(settings.get("servers").is_none(), "{proto}: {settings}");
+            match proto {
+                "vless" | "vmess" => assert_eq!(settings["id"], "admin-uuid"),
+                "trojan" => assert_eq!(settings["password"], "admin-pw"),
+                "shadowsocks" => {
+                    assert_eq!(settings["method"], "aes-256-gcm");
+                    assert_eq!(settings["password"], "shared");
+                }
+                _ => {
+                    assert_eq!(settings["user"], "admin");
+                    assert_eq!(settings["pass"], "admin-pw");
+                }
+            }
+        }
     }
 
     #[test]
