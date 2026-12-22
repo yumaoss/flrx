@@ -5,11 +5,18 @@ use crate::kernel::share::{
 };
 use crate::kernel::subscription::{collect_subscription_nodes, TEMPLATE_CATEGORIES};
 use crate::kernel::{
-    catalog, generate_ss2022_password, geo_data_specs, is_valid_ss2022_password,
+    catalog, generate_ss2022_password, geo_data_specs,
     kernel_download_spec, ss2022_key_len, GEODATA_FILES_KEY, KERNEL_SHA256_OVERRIDES_KEY,
 };
 use crate::state::AppState;
 use anyhow::{anyhow, Result};
+use base64::{
+    engine::general_purpose::{
+        STANDARD as B64_STANDARD, STANDARD_NO_PAD as B64_STANDARD_NO_PAD,
+        URL_SAFE as B64_URL_SAFE, URL_SAFE_NO_PAD as B64_URL_SAFE_NO_PAD,
+    },
+    Engine as _,
+};
 use chrono::Utc;
 use flyx_common::crypto::{
     derive_reality_public_key, derive_wireguard_public_key, generate_reality_keypair,
@@ -28,6 +35,223 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use tokio::time::Duration;
 use uuid::Uuid;
+
+/// The one Shadowsocks method default for every layer (ensure,
+/// inbound render, chain, and — via this helper — share/subscription):
+/// a missing/empty `settings.method` means this, never a per-layer
+/// fallback like aes-256-gcm.
+pub(crate) const SS_DEFAULT_METHOD: &str = "2022-blake3-aes-128-gcm";
+
+/// Canonical Shadowsocks method for a stored value, or `None` when
+/// the value is not a method either kernel renders. Aliases other
+/// panels/clients write (`chacha20-poly1305` for the IETF variant)
+/// normalize to the spelling Xray/sing-box/mihomo all accept; the
+/// whitelist is the `ssMethods` list in capabilities (no `none`, no
+/// legacy stream ciphers the kernels dropped).
+pub(crate) fn normalize_ss_method(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "2022-blake3-aes-128-gcm" => Some("2022-blake3-aes-128-gcm"),
+        "2022-blake3-aes-256-gcm" => Some("2022-blake3-aes-256-gcm"),
+        "2022-blake3-chacha20-poly1305" => Some("2022-blake3-chacha20-poly1305"),
+        "aes-256-gcm" => Some("aes-256-gcm"),
+        "aes-128-gcm" => Some("aes-128-gcm"),
+        "chacha20-ietf-poly1305" | "chacha20-poly1305" => Some("chacha20-ietf-poly1305"),
+        "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Some("xchacha20-ietf-poly1305"),
+        _ => None,
+    }
+}
+
+/// Effective SS method from a settings object: missing/empty/non-string
+/// resolves to [`SS_DEFAULT_METHOD`], a known alias to its canonical
+/// spelling, and an unknown value is returned trimmed as-is so
+/// validation can name it in the error instead of silently swapping
+/// the cipher (which would also invalidate the stored PSK length).
+pub(crate) fn ss_method_from_settings(settings: &Value) -> String {
+    match settings.get("method").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => normalize_ss_method(raw)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| raw.trim().to_string()),
+        _ => SS_DEFAULT_METHOD.to_string(),
+    }
+}
+
+/// Normalize a native SS-2022 server PSK to standard base64.
+///
+/// The stored server PSK is a *single* segment: the
+/// `serverPSK:userPSK` pair is a client credential assembled at
+/// share/chain time, so a colon here means a client password was
+/// pasted into the server field and is an explicit error, never
+/// truncated. Base64URL (padded or not) is accepted and re-encoded
+/// as standard base64 — same key bytes, no silent re-key; anything
+/// that does not decode to exactly the method's key length errors.
+/// Legacy (non-2022) passwords pass through verbatim.
+pub(crate) fn normalize_ss2022_server_psk(method: &str, password: &str) -> Result<String, String> {
+    let Some(key_len) = ss2022_key_len(method) else {
+        return Ok(password.to_string());
+    };
+    let pwd = password.trim();
+    if pwd.contains(':') {
+        return Err(
+            "Shadowsocks 2022 serverPSK 只能是单段密钥（serverPSK:userPSK 是客户端凭据，userPSK 由订阅派生），请只填 serverPSK 一段"
+                .into(),
+        );
+    }
+    let decoded = B64_STANDARD
+        .decode(pwd)
+        .or_else(|_| B64_URL_SAFE.decode(pwd))
+        .or_else(|_| B64_STANDARD_NO_PAD.decode(pwd))
+        .or_else(|_| B64_URL_SAFE_NO_PAD.decode(pwd))
+        .map_err(|_| {
+            format!(
+                "Shadowsocks 2022 密码不是合法 base64/base64url（{method} 需要 {key_len} 字节密钥），请重新生成或粘贴正确的 serverPSK"
+            )
+        })?;
+    if decoded.len() != key_len {
+        return Err(format!(
+            "Shadowsocks 2022 密码长度无效（{method} 需要 {key_len} 字节，当前解码 {} 字节），请重新生成或粘贴正确的 serverPSK",
+            decoded.len()
+        ));
+    }
+    Ok(B64_STANDARD.encode(decoded))
+}
+
+/// uTLS fingerprint whitelist. Xray accepts a few sing-box does not
+/// (`360`/`qq`/`unsafe`); `kernel_type` gates those so a value that
+/// would crash the selected kernel is a save-time error. Empty means
+/// "unset" (callers default to chrome); explicit `none` means the
+/// admin turned uTLS off.
+pub(crate) fn normalize_utls_fingerprint(
+    raw: &str,
+    kernel_type: &str,
+) -> Result<Option<String>, String> {
+    let fp = raw.trim().to_ascii_lowercase();
+    match fp.as_str() {
+        "" => Ok(Some("chrome".to_string())),
+        "none" => Ok(None),
+        "chrome" | "firefox" | "safari" | "ios" | "android" | "edge" | "randomized"
+        | "randomizednoalpn" => Ok(Some(fp)),
+        "random" => Ok(Some("randomized".to_string())),
+        "360" | "qq" | "unsafe" if kernel_type == "xray" => Ok(Some(fp)),
+        "360" | "qq" | "unsafe" => Err(format!(
+            "uTLS fingerprint {fp} 仅 Xray 支持，{kernel_type} 请改用 chrome/firefox/safari/ios/android/edge/randomized"
+        )),
+        other => Err(format!(
+            "uTLS fingerprint 无效: {other}（支持 chrome/firefox/safari/ios/android/edge/randomized/randomizednoalpn/none，留空默认 chrome）"
+        )),
+    }
+}
+
+/// Stored `security.fingerprint` for a chain hop: the configured
+/// value wins, unset defaults to chrome, explicit `none` disables
+/// uTLS on that hop. An invalid stored value (imported target) is an
+/// explicit error instead of an emitted fingerprint the source
+/// kernel rejects at startup.
+fn chain_fingerprint(t: &ChainTarget, kernel_type: &str) -> Result<Option<String>> {
+    let raw = sec_str(&t.security, &["fingerprint"]);
+    normalize_utls_fingerprint(raw, kernel_type).map_err(|e| {
+        anyhow!(
+            "入站链式代理目标入站 {}（{}）{e}",
+            t.id, t.name
+        )
+    })
+}
+
+/// Read a boolean settings field that may be stored as bool or 0/1.
+/// Anything else is an explicit error: a string "false" silently
+/// read as truthy/falsy is how toggles end up inverted.
+fn setting_bool(settings: &Value, key: &str) -> Result<Option<bool>, String> {
+    match settings.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(0) => Ok(Some(false)),
+            Some(1) => Ok(Some(true)),
+            _ => Err(format!("settings.{key} 必须是布尔值，当前为 {n}")),
+        },
+        Some(other) => Err(format!("settings.{key} 必须是布尔值，当前为 {other}")),
+    }
+}
+
+/// Render-side bool with default; invalid shapes were already
+/// rejected by validation, so anything unrecognized reads as default.
+fn setting_bool_or(settings: &Value, key: &str, default: bool) -> bool {
+    setting_bool(settings, key).ok().flatten().unwrap_or(default)
+}
+
+/// Effective VLESS UDP packet encoding for a client hop:
+/// `settings.packetEncoding` (`xudp` default / `packetaddr` /
+/// `none`), with `settings.udp=false` forcing `none` regardless of
+/// the stored encoding. Invalid stored values error explicitly.
+pub(crate) fn vless_packet_encoding(settings: &Value) -> Result<String, String> {
+    if !setting_bool_or(settings, "udp", true) {
+        return Ok("none".to_string());
+    }
+    match settings.get("packetEncoding") {
+        None | Some(Value::Null) => Ok("xudp".to_string()),
+        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "xudp" => Ok("xudp".to_string()),
+            "packetaddr" => Ok("packetaddr".to_string()),
+            "none" => Ok("none".to_string()),
+            other => Err(format!(
+                "VLESS packetEncoding 无效: {other}（支持 xudp/packetaddr/none，留空默认 xudp）"
+            )),
+        },
+        Some(other) => Err(format!(
+            "settings.packetEncoding 必须是字符串，当前为 {other}"
+        )),
+    }
+}
+
+/// One Reality shortId: empty is legal (matches any), otherwise
+/// even-length hex, at most 16 chars (8 bytes).
+pub(crate) fn validate_reality_short_id(raw: &str) -> Result<(), String> {
+    let sid = raw.trim();
+    if sid.is_empty() {
+        return Ok(());
+    }
+    if sid.len() > 16 || sid.len() % 2 != 0 || !sid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Reality shortId 无效: {sid}（须为偶数长度、至多 16 位的十六进制）"
+        ));
+    }
+    Ok(())
+}
+
+/// ShadowTLS parameters from `security`: version (default 3),
+/// handshake host (default: SNI, then www.microsoft.com) and
+/// handshake port (default 443). Values are validated in
+/// validate_inbound_combo; unparsable stored values fall back to the
+/// defaults here only for imported rows that never passed it.
+pub(crate) fn shadowtls_params(security: &Value) -> (i64, String, i64) {
+    let version = security
+        .get("shadowTlsVersion")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .filter(|v| (1..=3).contains(v))
+        .unwrap_or(3);
+    let host = sec_str(security, &["shadowTlsHandshakeHost"]).trim();
+    let host = if !host.is_empty() {
+        host.to_string()
+    } else {
+        let sni = resolve_sni(security).trim();
+        if sni.is_empty() {
+            "www.microsoft.com".to_string()
+        } else {
+            sni.to_string()
+        }
+    };
+    let port = security
+        .get("shadowTlsHandshakePort")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .filter(|p| (1..=65535).contains(p))
+        .unwrap_or(443);
+    (version, host, port)
+}
 
 pub(crate) fn ensure_inbound_credentials(
     protocol: &str,
@@ -72,26 +296,61 @@ pub(crate) fn ensure_inbound_credentials(
         }
     }
     if proto == "shadowsocks" {
+        // Present-but-non-string method/password survive ensure so
+        // validation rejects them instead of a silent default/re-key.
+        let malformed: Vec<(&str, Value)> = ["method", "password"]
+            .iter()
+            .filter_map(|k| {
+                settings
+                    .get(*k)
+                    .filter(|v| !v.is_null() && !v.is_string())
+                    .map(|v| (*k, v.clone()))
+            })
+            .collect();
         let cur_method = settings
             .get("method")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let method = cur_method.unwrap_or_else(|| {
+        // Missing method defaults to the one panel-wide default; a
+        // known alias is stored canonically; an unknown method is
+        // kept verbatim so validate_inbound_combo can reject it by
+        // name instead of ensure silently swapping the cipher.
+        let method = match cur_method {
+            Some(raw) => normalize_ss_method(&raw)
+                .map(ToString::to_string)
+                .unwrap_or(raw),
+            None => {
+                changed = true;
+                SS_DEFAULT_METHOD.to_string()
+            }
+        };
+        if settings.get("method").and_then(|v| v.as_str()) != Some(method.as_str()) {
             changed = true;
-            "2022-blake3-aes-128-gcm".to_string()
-        });
+        }
         settings["method"] = json!(&method);
         let pwd = settings
             .get("password")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if pwd.is_empty()
-            || (ss2022_key_len(&method).is_some() && !is_valid_ss2022_password(&method, pwd))
-        {
+            .unwrap_or("")
+            .to_string();
+        if pwd.trim().is_empty() {
             settings["password"] = json!(generate_ss2022_password(&method));
             changed = true;
+        } else if let Ok(normalized) = normalize_ss2022_server_psk(&method, &pwd) {
+            // Base64URL serverPSK -> standard base64, same key bytes.
+            // An invalid/dual-segment PSK is left untouched here:
+            // validate_inbound_combo rejects it explicitly rather
+            // than ensure silently re-keying the inbound (which
+            // would break every issued client without a word).
+            if normalized != pwd {
+                settings["password"] = json!(normalized);
+                changed = true;
+            }
+        }
+        for (key, value) in malformed {
+            settings[key] = value;
         }
     }
     if proto == "wireguard" {
@@ -148,8 +407,18 @@ pub(crate) fn ensure_inbound_credentials(
         .trim()
         .to_ascii_lowercase();
     if sec_type == "reality" {
+        // A present-but-malformed privateKey/shortIds (non-string,
+        // non-array, non-string items) must survive ensure untouched
+        // so validate_inbound_combo can reject it; filling from the
+        // existing row here would silently keep the old key pair
+        // while the admin believes they saved a new one.
+        let priv_malformed = ["realityPrivateKey", "privateKey"].iter().any(|k| {
+            matches!(security.get(*k), Some(v) if !v.is_null() && !v.is_string())
+        });
         let incoming_priv = sec_str(security, &["realityPrivateKey", "privateKey"]).to_string();
-        if incoming_priv.is_empty() {
+        if priv_malformed {
+            // Leave as-is for validation to reject.
+        } else if incoming_priv.is_empty() {
             let existing_priv = existing_security
                 .map(|e| sec_str(e, &["realityPrivateKey", "privateKey"]).to_string())
                 .unwrap_or_default();
@@ -175,9 +444,32 @@ pub(crate) fn ensure_inbound_credentials(
                 security["realityPublicKey"] = json!(derived_pk);
                 changed = true;
             }
+        } else {
+            // Invalid privateKey: never keep the previous publicKey
+            // paired with it (share links would advertise a pbk the
+            // server cannot prove). Validation rejects the save;
+            // clearing here keeps even a bypassed save from shipping
+            // a mismatched pair.
+            if let Some(obj) = security.as_object_mut() {
+                if obj.remove("realityPublicKey").is_some()
+                    | obj.remove("publicKey").is_some()
+                {
+                    changed = true;
+                }
+            }
         }
 
-        let has_short_ids = sec_str_array(security, &["realityShortIds", "shortIds"]).is_some();
+        let short_ids_malformed = ["realityShortIds", "shortIds"].iter().any(|k| {
+            match security.get(*k) {
+                None | Some(Value::Null) => false,
+                Some(Value::Array(items)) => {
+                    items.iter().any(|i| !i.is_string())
+                }
+                Some(_) => true,
+            }
+        });
+        let has_short_ids = short_ids_malformed
+            || sec_str_array(security, &["realityShortIds", "shortIds"]).is_some();
         if !has_short_ids {
             if let Some(ex_sids) =
                 existing_security.and_then(|e| sec_str_array(e, &["realityShortIds", "shortIds"]))
@@ -558,13 +850,9 @@ fn inbound_metered(kernel_type: &str, ib: &InboundRow) -> bool {
     match ib.protocol.as_str() {
         "wireguard" | "snell" | "mieru" => false,
         "shadowsocks" => {
-            let method = ib
-                .settings
-                .get("method")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            ss_subscription_users_enabled(&ib.settings, method)
-                && (kernel_type == "xray" || ss2022_key_len(method).is_some())
+            let method = ss_method_from_settings(&ib.settings);
+            ss_subscription_users_enabled(&ib.settings, &method)
+                && (kernel_type == "xray" || ss2022_key_len(&method).is_some())
         }
         "vless" | "vmess" | "trojan" | "socks" | "http" => {
             matches!(kernel_type, "xray" | "singbox")
@@ -1450,17 +1738,25 @@ fn require_cred(src_id: i64, t: &ChainTarget, what: &str, value: &str) -> Result
 /// Imported/external targets keep their stored password verbatim:
 /// the admin credential was never rendered into them.
 fn target_ss_password(ctx: &ChainCtx, t: &ChainTarget) -> String {
-    let method = t.settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let server_pwd = t
+    let method = ss_method_from_settings(&t.settings);
+    let server_pwd_raw = t
         .settings
         .get("password")
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if !t.is_local() {
-        return server_pwd.to_string();
+        // Imported client credential verbatim: it may legitimately
+        // be the dual-segment serverPSK:userPSK pair.
+        return server_pwd_raw.to_string();
     }
-    let users_on = ss_subscription_users_enabled(&t.settings, method);
-    match (ss2022_key_len(method), users_on) {
+    // Local server PSK in the same standard-base64 form the inbound
+    // renders; an invalid stored value stays verbatim here because
+    // the target's own validate_inbound_combo is where it errors.
+    let server_pwd = normalize_ss2022_server_psk(&method, server_pwd_raw)
+        .unwrap_or_else(|_| server_pwd_raw.to_string());
+    let server_pwd = server_pwd.as_str();
+    let users_on = ss_subscription_users_enabled(&t.settings, &method);
+    match (ss2022_key_len(&method), users_on) {
         (Some(key_len), true) => format!(
             "{server_pwd}:{}",
             derive_ss2022_user_psk(t.id, &ctx.admin.password, key_len)
@@ -1605,8 +1901,10 @@ fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value>
         "tls" => {
             let mut tls = json!({
                 "serverName": target_sni_or_host(src_id, t, host)?,
-                "fingerprint": "chrome",
             });
+            if let Some(fp) = chain_fingerprint(t, "xray")? {
+                tls["fingerprint"] = json!(fp);
+            }
             if chain_tls_insecure(t) {
                 tls["allowInsecure"] = json!(true);
             }
@@ -1626,13 +1924,19 @@ fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value>
             let short_id = sec_str_array(&t.security, &["realityShortIds", "shortIds"])
                 .and_then(|v| v.into_iter().next())
                 .unwrap_or_default();
-            stream["realitySettings"] = json!({
+            let mut reality = json!({
                 "serverName": target_sni_or_host(src_id, t, host)?,
-                "fingerprint": "chrome",
                 "publicKey": public_key,
                 "shortId": short_id,
                 "spiderX": "/",
             });
+            if let Some(fp) = chain_fingerprint(t, "xray")? {
+                reality["fingerprint"] = json!(fp);
+            }
+            if setting_bool_or(&t.settings, "supportX25519Mlkem768", false) {
+                reality["supportX25519Mlkem768"] = json!(true);
+            }
+            stream["realitySettings"] = reality;
         }
         _ => {}
     }
@@ -1676,6 +1980,8 @@ fn xray_chain_outbound(
                 "address": host, "port": port, "id": cred.uuid,
                 "encryption": encryption,
                 "flow": gated_vless_flow(&t.settings, net, sec),
+                "packetEncoding": vless_packet_encoding(&t.settings)
+                    .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?,
             })
         }
         "vmess" => {
@@ -1692,14 +1998,21 @@ fn xray_chain_outbound(
             })
         }
         "shadowsocks" => {
-            let method = t
-                .settings
-                .get("method")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    anyhow!("入站 {src_id} 链式代理目标入站 {} Shadowsocks 缺少 method", t.id)
-                })?;
+            // Missing method defaults like every other layer; an
+            // unknown method is explicit, never passed to the kernel.
+            let method = ss_method_from_settings(&t.settings);
+            if normalize_ss_method(&method).is_none() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {} Shadowsocks method 无效: {method}",
+                    t.id
+                ));
+            }
+            if setting_bool_or(&t.settings, "multiplex", false) {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）Shadowsocks 启用了 multiplex，Xray 出站无法表达 smux，请改用 sing-box 源内核或关闭目标 multiplex",
+                    t.id, t.name
+                ));
+            }
             let password = target_ss_password(ctx, t);
             require_cred(src_id, t, "密码", &password)?;
             json!({
@@ -1737,6 +2050,17 @@ fn singbox_client_tls(src_id: i64, t: &ChainTarget, host: &str) -> Result<Option
                 "enabled": true,
                 "server_name": target_sni_or_host(src_id, t, host)?,
             });
+            // Plain TLS hops get uTLS too (previously only Reality
+            // did), with the stored fingerprint. QUIC protocols
+            // (hysteria2/tuic) have no uTLS layer to shape.
+            if matches!(
+                t.protocol.trim().to_ascii_lowercase().as_str(),
+                "vless" | "vmess" | "trojan" | "anytls"
+            ) {
+                if let Some(fp) = chain_fingerprint(t, "singbox")? {
+                    tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
+                }
+            }
             if chain_tls_insecure(t) {
                 tls["insecure"] = json!(true);
             }
@@ -1758,16 +2082,19 @@ fn singbox_client_tls(src_id: i64, t: &ChainTarget, host: &str) -> Result<Option
             let short_id = sec_str_array(&t.security, &["realityShortIds", "shortIds"])
                 .and_then(|v| v.into_iter().next())
                 .unwrap_or_default();
-            Ok(Some(json!({
+            let mut tls = json!({
                 "enabled": true,
                 "server_name": target_sni_or_host(src_id, t, host)?,
-                "utls": { "enabled": true, "fingerprint": "chrome" },
                 "reality": {
                     "enabled": true,
                     "public_key": public_key,
                     "short_id": short_id,
                 },
-            })))
+            });
+            if let Some(fp) = chain_fingerprint(t, "singbox")? {
+                tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
+            }
+            Ok(Some(tls))
         }
         _ => Ok(None),
     }
@@ -1864,6 +2191,13 @@ fn singbox_chain_outbounds(
             if !flow.is_empty() {
                 obj.insert("flow".into(), json!(flow));
             }
+            let packet_encoding = vless_packet_encoding(&t.settings)
+                .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?;
+            if packet_encoding != "none" {
+                obj.insert("packet_encoding".into(), json!(packet_encoding));
+            } else {
+                obj.insert("network".into(), json!("tcp"));
+            }
         }
         "vmess" => {
             require_cred(src_id, t, "UUID", &cred.uuid)?;
@@ -1911,18 +2245,42 @@ fn singbox_chain_outbounds(
             obj.insert("password".into(), json!(cred.password));
         }
         "shadowsocks" => {
-            let method = t
-                .settings
-                .get("method")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    anyhow!("入站 {src_id} 链式代理目标入站 {} Shadowsocks 缺少 method", t.id)
-                })?;
+            let method = ss_method_from_settings(&t.settings);
+            if normalize_ss_method(&method).is_none() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {} Shadowsocks method 无效: {method}",
+                    t.id
+                ));
+            }
             let password = target_ss_password(ctx, t);
             require_cred(src_id, t, "密码", &password)?;
             obj.insert("method".into(), json!(method));
             obj.insert("password".into(), json!(password));
+            if !setting_bool_or(&t.settings, "udp", true) {
+                obj.insert("network".into(), json!("tcp"));
+            }
+            // Paired with the inbound side: a multiplex/UoT target
+            // must be dialed with the same encapsulation.
+            if setting_bool_or(&t.settings, "multiplex", false) {
+                obj.insert(
+                    "multiplex".into(),
+                    json!({ "enabled": true, "padding": true }),
+                );
+            }
+            if setting_bool_or(&t.settings, "udpOverTcp", false) {
+                let version = t
+                    .settings
+                    .get("udpOverTcpVersion")
+                    .and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                    })
+                    .unwrap_or(2);
+                obj.insert(
+                    "udp_over_tcp".into(),
+                    json!({ "enabled": true, "version": version }),
+                );
+            }
         }
         "socks" => {
             require_cred(src_id, t, "密码", &cred.password)?;
@@ -1963,17 +2321,47 @@ fn singbox_chain_outbounds(
         require_cred(src_id, t, "ShadowTLS 密码", st_pwd)?;
         let st_tag = format!("chain-{}-st", t.id);
         obj.insert("detour".into(), json!(&st_tag));
+        // Version/handshake host/fingerprint/insecure come from the
+        // stored security, matching the inbound wrapper; the
+        // handshake port is server-side only (the client dials the
+        // target's listen port above).
+        let (st_version, st_host, _st_handshake_port) = shadowtls_params(&t.security);
+        let server_name = if sec_str(&t.security, &["shadowTlsHandshakeHost"])
+            .trim()
+            .is_empty()
+        {
+            target_sni_or_host(src_id, t, &ep.name)?
+        } else {
+            st_host
+        };
+        let mut st_tls = json!({
+            "enabled": true,
+            "server_name": server_name,
+        });
+        let fp_raw = {
+            let specific = sec_str(&t.security, &["shadowTlsFingerprint"]);
+            if specific.trim().is_empty() {
+                sec_str(&t.security, &["fingerprint"])
+            } else {
+                specific
+            }
+        };
+        if let Some(fp) = normalize_utls_fingerprint(fp_raw, "singbox")
+            .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
+        {
+            st_tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
+        }
+        if chain_tls_insecure(t) {
+            st_tls["insecure"] = json!(true);
+        }
         let shadow = json!({
             "type": "shadowtls",
             "tag": st_tag,
             "server": host,
             "server_port": port,
-            "version": 3,
+            "version": st_version,
             "password": st_pwd,
-            "tls": {
-                "enabled": true,
-                "server_name": target_sni_or_host(src_id, t, &ep.name)?,
-            },
+            "tls": st_tls,
         });
         return Ok(vec![Value::Object(obj), shadow]);
     }
@@ -2126,7 +2514,7 @@ const EXTRA_PROTECTED_PATHS: &[&str] = &[
     "tag", "listen", "port", "protocol", "type", "listen_port", "users", "detour",
     "settings.clients", "settings.users", "settings.password", "settings.method",
     "settings.decryption", "settings.secretKey", "settings.peers", "settings.accounts",
-    "settings.auth", "settings.fallbacks",
+    "settings.auth",
     "streamSettings.network", "streamSettings.security",
     "streamSettings.sockopt.acceptProxyProtocol",
     "streamSettings.realitySettings.privateKey",
@@ -2145,6 +2533,147 @@ fn extra_path_protected(path: &str) -> bool {
     EXTRA_PROTECTED_PATHS.iter().any(|p| {
         path == *p || path.starts_with(&format!("{p}."))
     })
+}
+
+/// Top-level keys an advanced config may carry: the union of the
+/// Xray and sing-box inbound objects the panel renders. Anything
+/// else is almost certainly a typo or a field for the wrong kernel;
+/// it is warned about (save + render) rather than rejected, because
+/// imported rows legitimately carry kernel fields this panel does
+/// not model yet, and kernels ignore/reject them on their own.
+const EXTRA_KNOWN_TOP_KEYS: &[&str] = &[
+    // Xray inbound
+    "tag", "listen", "port", "protocol", "settings", "streamSettings", "sniffing",
+    "allocate",
+    // sing-box inbound (listen/tag shared above)
+    "type", "listen_port", "listen_interface", "bind_interface", "routing_mark",
+    "reuse_addr", "netns", "tcp_fast_open", "tcp_multi_path", "udp_fragment",
+    "udp_timeout", "detour", "users", "transport", "tls", "multiplex", "network",
+    "method", "password", "private_key", "peers", "masquerade", "padding_scheme",
+    "obfs", "up_mbps", "down_mbps", "congestion_control", "auth_timeout",
+    "zero_rtt_handshake", "heartbeat", "mtu", "address", "auto_route",
+    "strict_route", "endpoint_independent_nat", "stack", "handshake", "version",
+    "strict_mode", "wildcard_sni", "domain_resolver", "fallback", "fallback_delay",
+];
+
+/// Validate one Xray `settings.fallbacks` array (from extra or from
+/// native settings). Structure per Xray FallbackObject; `dest` may
+/// be a bare port, `host:port`, or a unix socket path. Loopback and
+/// RFC1918 dests are the legitimate use (fallback to a local/LAN web
+/// server), but metadata/link-local/CGNAT/reserved dests are
+/// rejected with the same netsec tier as chain egress: an
+/// unauthenticated fallback must not become a metadata oracle.
+pub(crate) fn validate_fallbacks(value: &Value) -> Result<(), String> {
+    let Some(items) = value.as_array() else {
+        return Err("fallbacks 必须是数组".into());
+    };
+    if items.len() > 16 {
+        return Err("fallbacks 条目过多（上限 16）".into());
+    }
+    for (i, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!("fallbacks[{i}] 必须是对象"));
+        };
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "name" | "alpn" | "path" | "dest" | "xver") {
+                return Err(format!(
+                    "fallbacks[{i}] 含未知字段 {key}（支持 name/alpn/path/dest/xver）"
+                ));
+            }
+        }
+        for key in ["name", "alpn", "path"] {
+            if let Some(v) = obj.get(key) {
+                let Some(s) = v.as_str() else {
+                    return Err(format!("fallbacks[{i}].{key} 必须是字符串"));
+                };
+                if key == "path" && !s.is_empty() && !s.starts_with('/') {
+                    return Err(format!("fallbacks[{i}].path 必须以 / 开头: {s}"));
+                }
+            }
+        }
+        if let Some(xver) = obj.get("xver") {
+            match xver.as_i64() {
+                Some(0..=2) => {}
+                _ => return Err(format!("fallbacks[{i}].xver 必须是 0/1/2，当前为 {xver}")),
+            }
+        }
+        let Some(dest) = obj.get("dest") else {
+            return Err(format!("fallbacks[{i}] 缺少 dest"));
+        };
+        validate_fallback_dest(dest).map_err(|e| format!("fallbacks[{i}].dest {e}"))?;
+    }
+    Ok(())
+}
+
+fn validate_fallback_dest(dest: &Value) -> Result<(), String> {
+    if let Some(port) = dest.as_i64() {
+        return if (1..=65535).contains(&port) {
+            Ok(())
+        } else {
+            Err(format!("端口无效: {port}"))
+        };
+    }
+    let Some(raw) = dest.as_str() else {
+        return Err(format!("必须是字符串或端口号，当前为 {dest}"));
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("不能为空".into());
+    }
+    // Unix socket dest (path or @abstract): local by construction.
+    if raw.starts_with('/') || raw.starts_with('@') {
+        if raw.contains(char::is_whitespace) {
+            return Err(format!("unix socket 路径无效: {raw}"));
+        }
+        return Ok(());
+    }
+    if let Ok(port) = raw.parse::<i64>() {
+        return if (1..=65535).contains(&port) {
+            Ok(())
+        } else {
+            Err(format!("端口无效: {port}"))
+        };
+    }
+    // host:port (bracketed IPv6 allowed).
+    let (host, port_s) = if let Some(rest) = raw.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((h, p)) => (h.to_string(), p.to_string()),
+            None => return Err(format!("格式无效（应为 host:port）: {raw}")),
+        }
+    } else {
+        match raw.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h.to_string(), p.to_string()),
+            _ => return Err(format!("格式无效（应为 host:port 或端口号）: {raw}")),
+        }
+    };
+    match port_s.trim().parse::<i64>() {
+        Ok(1..=65535) => {}
+        _ => return Err(format!("端口无效: {raw}")),
+    }
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.contains(|c: char| c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | '_'))
+    {
+        return Err(format!("主机无效: {raw}"));
+    }
+    if matches!(
+        host.as_str(),
+        "metadata" | "metadata.google" | "metadata.google.internal" | "instance-data"
+    ) || host.ends_with(".metadata.google.internal")
+    {
+        return Err(format!("指向云元数据服务 {host}，已拒绝"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        // Loopback is the point of fallbacks; every other
+        // always-forbidden tier (metadata/link-local/CGNAT/
+        // reserved/multicast/unspecified) stays rejected.
+        if !ip.is_loopback() && is_always_forbidden_ip(ip) {
+            return Err(format!(
+                "指向元数据/link-local/CGNAT 等禁止地址 {ip}，已拒绝"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validate an advanced-config object at save time: shape, size, and
@@ -2187,7 +2716,28 @@ pub fn validate_advanced_extra(extra: &Value) -> Result<(), String> {
         }
         Ok(())
     }
-    walk(&Value::Object(obj.clone()), "", 0)
+    walk(&Value::Object(obj.clone()), "", 0)?;
+    // Unknown top-level keys: warn, don't reject (see
+    // EXTRA_KNOWN_TOP_KEYS). Protected paths above still reject.
+    for key in obj.keys() {
+        if !extra_internal_key(key) && !EXTRA_KNOWN_TOP_KEYS.contains(&key.as_str()) {
+            tracing::warn!(
+                key = %key,
+                "advanced extra has unknown top-level key; it will be merged as-is and the kernel may ignore or reject it"
+            );
+        }
+    }
+    // settings.fallbacks is no longer protected, but it is
+    // structure/dest validated wherever it appears; the
+    // kernel/protocol gate lives in validate_inbound_settings,
+    // which knows both.
+    if let Some(fallbacks) = obj.get("settings").and_then(|s| s.get("fallbacks")) {
+        if !fallbacks.is_null() {
+            validate_fallbacks(fallbacks)
+                .map_err(|e| format!("高级配置 settings.{e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn deep_merge_extra(
@@ -2591,7 +3141,7 @@ pub fn validate_inbound_settings(
             return Err("订阅用户开关仅适用于 Shadowsocks 入站".into());
         }
         if on && proto == "shadowsocks" {
-            let method = get_str("method");
+            let method = ss_method_from_settings(settings);
             let is_2022 = crate::kernel::ss2022_key_len(&method).is_some();
             if kernel_type == "singbox" && !is_2022 {
                 return Err(
@@ -2636,6 +3186,102 @@ pub fn validate_inbound_settings(
                     return Err(format!("AnyTLS {label} 应在 {}-{} 之间", range.start(), range.end()));
                 }
             }
+        }
+    }
+
+    // VLESS client knobs stored on the inbound (share/subscription/
+    // chain consume them; the inbound itself has no such fields).
+    if let Some(v) = settings.get("packetEncoding") {
+        if !v.is_null() {
+            if proto != "vless" && !matches!(v.as_str(), Some(s) if s.trim().is_empty()) {
+                return Err("packetEncoding 仅适用于 VLESS 入站".into());
+            }
+            vless_packet_encoding(settings)?;
+        }
+    }
+    for key in ["supportX25519Mlkem768", "udp", "udpOverTcp", "multiplex", "tcpFastOpen"] {
+        let flag = setting_bool(settings, key)?;
+        if flag == Some(true) {
+            match key {
+                "supportX25519Mlkem768" if proto != "vless" => {
+                    return Err("supportX25519Mlkem768 仅适用于 VLESS 入站".into());
+                }
+                "udpOverTcp" | "multiplex" if proto != "shadowsocks" => {
+                    return Err(format!("{key} 仅适用于 Shadowsocks 入站"));
+                }
+                _ => {}
+            }
+        }
+    }
+    // SS udpOverTcp: client-side encapsulation (sing-box outbound
+    // udp_over_tcp / mihomo udp-over-tcp); neither kernel has an
+    // inbound field for it — the plain SS TCP inbound already speaks
+    // the UoT framing. Validate shape here, render nothing inbound.
+    if let Some(v) = settings.get("udpOverTcpVersion") {
+        if !v.is_null() {
+            let version = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|t| t.trim().parse().ok()));
+            match version {
+                Some(1 | 2) => {}
+                _ => {
+                    return Err(format!(
+                        "udpOverTcpVersion 必须是 1 或 2，当前为 {v}"
+                    ));
+                }
+            }
+            if proto != "shadowsocks" {
+                return Err("udpOverTcpVersion 仅适用于 Shadowsocks 入站".into());
+            }
+        }
+    }
+    // SS multiplex is a sing-box inbound field (smux); Xray has no
+    // inbound multiplex, so enabling it there would silently serve
+    // plain SS to smux clients. Explicit error instead.
+    if setting_bool(settings, "multiplex")? == Some(true)
+        && proto == "shadowsocks"
+        && kernel_type != "singbox"
+    {
+        return Err(
+            "Shadowsocks multiplex 仅支持 sing-box 内核（Xray 入站无 smux），请改用 sing-box 或关闭 multiplex"
+                .into(),
+        );
+    }
+    // dialerProxy/detour are client-side dial preferences consumed
+    // by subscription rendering; the native inbound cannot express
+    // them (sing-box inbound detour is panel-managed for ShadowTLS).
+    // Type-check only, never render inbound.
+    for key in ["dialerProxy", "detour"] {
+        if let Some(v) = settings.get(key) {
+            if !v.is_null() && !v.is_string() {
+                return Err(format!("settings.{key} 必须是字符串，当前为 {v}"));
+            }
+        }
+    }
+
+    // fallbacks (native settings or extra): Xray VLESS/Trojan only.
+    // Anywhere else it would merge as an unknown field the kernel
+    // rejects or silently ignores while the admin expects fallback
+    // behavior.
+    let extra_obj_for_fb = normalize_extra(extra);
+    for (where_, fallbacks) in [
+        ("settings", settings.get("fallbacks")),
+        (
+            "高级配置 settings",
+            extra_obj_for_fb.get("settings").and_then(|s| s.get("fallbacks")),
+        ),
+    ] {
+        let Some(fallbacks) = fallbacks else { continue };
+        if fallbacks.is_null()
+            || fallbacks.as_array().is_some_and(|a| a.is_empty())
+        {
+            continue;
+        }
+        validate_fallbacks(fallbacks).map_err(|e| format!("{where_}.{e}"))?;
+        if kernel_type != "xray" || !matches!(proto.as_str(), "vless" | "trojan") {
+            return Err(format!(
+                "fallbacks 仅支持 Xray 内核的 VLESS/Trojan 入站，当前 {kernel_type}/{proto} 请删除 fallbacks"
+            ));
         }
     }
 
@@ -2742,9 +3388,43 @@ fn validate_inbound_combo_parts(
         ));
     }
     if proto == "shadowsocks" {
-        let method = settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        if method.trim().eq_ignore_ascii_case("none") || method.trim().is_empty() {
-            return Err(format!("{ctx}Shadowsocks method 不得为空或 none"));
+        // Missing/empty method resolves to the panel-wide default
+        // (ensure stores it on save); a present method must be on
+        // the whitelist after alias normalization — `none` and
+        // unknown ciphers are explicit errors, never passed through
+        // to a kernel that would reject or downgrade them.
+        match settings.get("method") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(raw)) => {
+                let raw = raw.trim();
+                if !raw.is_empty() && normalize_ss_method(raw).is_none() {
+                    return Err(format!(
+                        "{ctx}Shadowsocks method 无效: {raw}（支持 2022-blake3-aes-128-gcm/2022-blake3-aes-256-gcm/2022-blake3-chacha20-poly1305/aes-256-gcm/aes-128-gcm/chacha20-ietf-poly1305/xchacha20-ietf-poly1305，留空默认 {SS_DEFAULT_METHOD}）"
+                    ));
+                }
+            }
+            Some(other) => {
+                return Err(format!("{ctx}settings.method 必须是字符串，当前为 {other}"));
+            }
+        }
+        // Native server PSK: single segment, base64/base64url of
+        // exactly the key length for 2022 methods. Empty is left to
+        // ensure (it generates on save); a present-but-invalid PSK
+        // errors here instead of being silently re-keyed.
+        let method = ss_method_from_settings(settings);
+        match settings.get("password") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(pwd)) => {
+                if !pwd.trim().is_empty() {
+                    normalize_ss2022_server_psk(&method, pwd)
+                        .map_err(|e| format!("{ctx}{e}"))?;
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "{ctx}settings.password 必须是字符串，当前为 {other}"
+                ));
+            }
         }
     }
     // Protocols that are meaningless or plaintext without TLS/Reality.
@@ -2794,6 +3474,166 @@ fn validate_inbound_combo_parts(
             .unwrap_or("");
         if pwd.trim().is_empty() {
             return Err(format!("{ctx}ShadowTLS 需要设置 shadowTlsPassword"));
+        }
+    }
+    // ShadowTLS parameters, validated whenever present (the form
+    // may carry defaults on other securities; only shadowtls
+    // rendering consumes them).
+    if let Some(v) = security.get("shadowTlsVersion") {
+        if !v.is_null() {
+            let version = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|t| t.trim().parse().ok()));
+            if !matches!(version, Some(1..=3)) {
+                return Err(format!(
+                    "{ctx}shadowTlsVersion 必须是 1/2/3，当前为 {v}"
+                ));
+            }
+        }
+    }
+    if let Some(v) = security.get("shadowTlsHandshakePort") {
+        if !v.is_null() {
+            let port = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|t| t.trim().parse().ok()));
+            if !matches!(port, Some(1..=65535)) {
+                return Err(format!(
+                    "{ctx}shadowTlsHandshakePort 必须是 1-65535，当前为 {v}"
+                ));
+            }
+        }
+    }
+    if let Some(v) = security.get("shadowTlsHandshakeHost") {
+        if !v.is_null() {
+            let Some(host) = v.as_str() else {
+                return Err(format!(
+                    "{ctx}shadowTlsHandshakeHost 必须是字符串，当前为 {v}"
+                ));
+            };
+            let host = host.trim();
+            if !host.is_empty()
+                && (host.contains(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | ':' | '_')
+                }) || host.starts_with('.')
+                    || host.ends_with('.'))
+            {
+                return Err(format!(
+                    "{ctx}shadowTlsHandshakeHost 不是合法主机名/IP: {host}"
+                ));
+            }
+        }
+    }
+    for key in ["fingerprint", "shadowTlsFingerprint"] {
+        if let Some(v) = security.get(key) {
+            if v.is_null() {
+                continue;
+            }
+            let Some(raw) = v.as_str() else {
+                return Err(format!("{ctx}security.{key} 必须是字符串，当前为 {v}"));
+            };
+            if !raw.trim().is_empty() {
+                normalize_utls_fingerprint(raw, &kernel_type)
+                    .map_err(|e| format!("{ctx}{e}"))?;
+            }
+        }
+    }
+    // Certificate pinning fingerprint (client-side; subscription
+    // rendering consumes it): SHA-256 hex, colon-separated allowed.
+    if let Some(v) = security.get("certFingerprint") {
+        if !v.is_null() {
+            let Some(raw) = v.as_str() else {
+                return Err(format!(
+                    "{ctx}security.certFingerprint 必须是字符串，当前为 {v}"
+                ));
+            };
+            let hex: String = raw
+                .trim()
+                .chars()
+                .filter(|c| !matches!(c, ':' | ' ' | '-'))
+                .collect();
+            if !hex.is_empty()
+                && !(hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(format!(
+                    "{ctx}certFingerprint 必须是 64 位 SHA-256 十六进制（可带冒号分隔），当前为 {raw}"
+                ));
+            }
+        }
+    }
+    if let Some(v) = security.get("insecure") {
+        if !v.is_null() && !v.is_boolean() && !matches!(v.as_i64(), Some(0 | 1)) {
+            return Err(format!("{ctx}security.insecure 必须是布尔值，当前为 {v}"));
+        }
+    }
+    // Reality key material: a present privateKey must be base64url
+    // (padded or not) decoding to exactly 32 bytes, and every
+    // shortId must be even-length hex of at most 16 chars. Empty
+    // values are ensure's job (generate/preserve on save); invalid
+    // present values error here rather than pairing a stale pbk or
+    // crashing the kernel at startup.
+    if sec == "reality" {
+        for key in ["realityPrivateKey", "privateKey"] {
+            let Some(v) = security.get(key) else { continue };
+            if v.is_null() {
+                continue;
+            }
+            let Some(raw) = v.as_str() else {
+                return Err(format!(
+                    "{ctx}security.{key} 必须是字符串，当前为 {v}"
+                ));
+            };
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let unpadded = raw.trim_end_matches('=');
+            let decoded = if unpadded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                B64_URL_SAFE_NO_PAD.decode(unpadded).ok()
+            } else {
+                None
+            };
+            match decoded {
+                Some(bytes) if bytes.len() == 32 => {}
+                _ => {
+                    return Err(format!(
+                        "{ctx}Reality privateKey 无效（须为 base64url 编码的 32 字节 X25519 私钥），请重新生成或粘贴正确的私钥"
+                    ));
+                }
+            }
+        }
+        for key in ["realityShortIds", "shortIds"] {
+            let Some(v) = security.get(key) else { continue };
+            if v.is_null() {
+                continue;
+            }
+            let Some(items) = v.as_array() else {
+                return Err(format!(
+                    "{ctx}security.{key} 必须是字符串数组，当前为 {v}"
+                ));
+            };
+            for item in items {
+                let Some(sid) = item.as_str() else {
+                    return Err(format!(
+                        "{ctx}security.{key} 必须是字符串数组，当前含 {item}"
+                    ));
+                };
+                validate_reality_short_id(sid).map_err(|e| format!("{ctx}{e}"))?;
+            }
+        }
+        for key in ["realityShortId", "shortId"] {
+            let Some(v) = security.get(key) else { continue };
+            if v.is_null() {
+                continue;
+            }
+            let Some(sid) = v.as_str() else {
+                return Err(format!(
+                    "{ctx}security.{key} 必须是字符串，当前为 {v}"
+                ));
+            };
+            validate_reality_short_id(sid).map_err(|e| format!("{ctx}{e}"))?;
         }
     }
     // VLESS flow: legal values only, and only on TCP(RAW)+TLS/REALITY
@@ -2960,7 +3800,14 @@ pub fn build_kernel_apply_request(
     let mut ports = Vec::new();
     for ib in &active_inbounds {
         let eff_port = if ib.mux_port > 0 { ib.mux_port } else { ib.port };
-        let network = protocol_network(&ib.protocol);
+        // SS with udp=false must not open the UDP firewall port.
+        let network = if ib.protocol.trim().eq_ignore_ascii_case("shadowsocks")
+            && !setting_bool_or(&ib.settings, "udp", true)
+        {
+            "tcp".to_string()
+        } else {
+            protocol_network(&ib.protocol)
+        };
         let allow = build_allow_list(conn, ib)?;
         let extra_obj = normalize_extra(&ib.extra);
         let mut hop_from = ib
@@ -3300,8 +4147,17 @@ fn render_xray(
                 "network": net_type,
                 "security": sec_type,
             });
-            if ib.accept_proxy_protocol {
-                stream["sockopt"] = json!({ "acceptProxyProtocol": true });
+            if ib.accept_proxy_protocol
+                || setting_bool_or(&ib.settings, "tcpFastOpen", false)
+            {
+                let mut sockopt = json!({});
+                if ib.accept_proxy_protocol {
+                    sockopt["acceptProxyProtocol"] = json!(true);
+                }
+                if setting_bool_or(&ib.settings, "tcpFastOpen", false) {
+                    sockopt["tcpFastOpen"] = json!(true);
+                }
+                stream["sockopt"] = sockopt;
             }
 
             let path = ib.transport.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("/");
@@ -3408,46 +4264,95 @@ fn render_xray(
             }
 
             let creds = clients_for(clients, ib);
+            // Native settings.fallbacks renders here; extra
+            // settings.fallbacks deep-merges over it below. Both
+            // present and different is a conflict, not a silent win.
+            let native_fallbacks = ib
+                .settings
+                .get("fallbacks")
+                .filter(|f| f.as_array().is_some_and(|a| !a.is_empty()))
+                .cloned();
+            if let Some(native) = &native_fallbacks {
+                let extra_fb = normalize_extra(&ib.extra)
+                    .get("settings")
+                    .and_then(|s| s.get("fallbacks"))
+                    .cloned();
+                if let Some(extra_fb) = extra_fb {
+                    if &extra_fb != native {
+                        return Err(anyhow!(
+                            "入站 {} fallbacks 在 settings 与高级配置中不一致，请只保留一处",
+                            ib.id
+                        ));
+                    }
+                }
+            }
             let settings = match ib.protocol.as_str() {
-                "vless" => json!({
-                    "users": creds.iter().map(|c| json!({
-                        "id": c.uuid,
-                        "email": c.label(),
-                        "flow": gated_vless_flow(&ib.settings, net_type, sec_type),
-                    })).collect::<Vec<_>>(),
-                    "decryption": ib.settings.get("decryption").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("none"),
-                }),
+                "vless" => {
+                    let mut s = json!({
+                        "users": creds.iter().map(|c| json!({
+                            "id": c.uuid,
+                            "email": c.label(),
+                            "flow": gated_vless_flow(&ib.settings, net_type, sec_type),
+                        })).collect::<Vec<_>>(),
+                        "decryption": ib.settings.get("decryption").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("none"),
+                    });
+                    if let Some(fb) = &native_fallbacks {
+                        s["fallbacks"] = fb.clone();
+                    }
+                    s
+                }
                 "vmess" => json!({
                     "users": creds.iter().map(|c| json!({
                         "id": c.uuid,
                         "email": c.label(),
                     })).collect::<Vec<_>>()
                 }),
-                "trojan" => json!({
-                    "users": creds.iter().map(|c| json!({
-                        "password": c.password,
-                        "email": c.label(),
-                    })).collect::<Vec<_>>()
-                }),
+                "trojan" => {
+                    let mut s = json!({
+                        "users": creds.iter().map(|c| json!({
+                            "password": c.password,
+                            "email": c.label(),
+                        })).collect::<Vec<_>>()
+                    });
+                    if let Some(fb) = &native_fallbacks {
+                        s["fallbacks"] = fb.clone();
+                    }
+                    s
+                }
                 "shadowsocks" => {
-                    let method = ib.settings.get("method").and_then(|v| v.as_str()).unwrap_or("aes-256-gcm");
-                    let server_pwd = ib.settings.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                    let method = ss_method_from_settings(&ib.settings);
+                    // Standard-base64 server PSK; invalid stored
+                    // values error instead of rendering a config
+                    // Xray rejects at startup. (udpOverTcp has no
+                    // Xray inbound field — UoT framing rides the
+                    // plain TCP inbound; multiplex on Xray is
+                    // rejected in validation.)
+                    let server_pwd = normalize_ss2022_server_psk(
+                        &method,
+                        ib.settings.get("password").and_then(|v| v.as_str()).unwrap_or(""),
+                    )
+                    .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                    let network = if setting_bool_or(&ib.settings, "udp", true) {
+                        "tcp,udp"
+                    } else {
+                        "tcp"
+                    };
                     // ssSubscriptionUsers switch: on renders one user
                     // per entitled subscription (2022 derived PSK, or
                     // the subscription password itself for legacy AEAD
                     // methods, which Xray also supports multi-user);
                     // off renders only the shared inbound password.
-                    if !ss_subscription_users_enabled(&ib.settings, method) {
+                    if !ss_subscription_users_enabled(&ib.settings, &method) {
                         json!({
                             "method": method,
                             "password": server_pwd,
-                            "network": "tcp,udp",
+                            "network": network,
                         })
-                    } else if let Some(key_len) = ss2022_key_len(method) {
+                    } else if let Some(key_len) = ss2022_key_len(&method) {
                         json!({
                             "method": method,
                             "password": server_pwd,
-                            "network": "tcp,udp",
+                            "network": network,
                             "users": creds.iter().map(|c| json!({
                                 "password": derive_ss2022_user_psk(ib.id, &c.password, key_len),
                                 "email": c.label(),
@@ -3457,7 +4362,7 @@ fn render_xray(
                         json!({
                             "method": method,
                             "password": server_pwd,
-                            "network": "tcp,udp",
+                            "network": network,
                             "users": creds.iter().map(|c| json!({
                                 "password": c.password,
                                 "email": c.label(),
@@ -3807,14 +4712,36 @@ fn render_singbox(
                     );
                 }
                 "shadowsocks" => {
-                    let method = ib.settings.get("method").and_then(|v| v.as_str()).unwrap_or("2022-blake3-aes-128-gcm");
-                    obj.insert("method".into(), json!(method));
+                    let method = ss_method_from_settings(&ib.settings);
+                    obj.insert("method".into(), json!(&method));
+                    // Standard-base64 single-segment server PSK;
+                    // invalid stored values error explicitly.
+                    // udpOverTcp has no sing-box inbound field (it
+                    // is outbound-only; UoT framing rides the plain
+                    // TCP inbound), so it is validated but not
+                    // rendered here.
+                    let server_pwd = normalize_ss2022_server_psk(
+                        &method,
+                        ib.settings.get("password").and_then(|v| v.as_str()).unwrap_or(""),
+                    )
+                    .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                    obj.insert("password".into(), json!(server_pwd));
                     obj.insert(
-                        "password".into(),
-                        json!(ib.settings.get("password").and_then(|v| v.as_str()).unwrap_or("")),
+                        "network".into(),
+                        json!(if setting_bool_or(&ib.settings, "udp", true) {
+                            "tcp,udp"
+                        } else {
+                            "tcp"
+                        }),
                     );
-                    if let Some(key_len) = ss2022_key_len(method) {
-                        if ss_subscription_users_enabled(&ib.settings, method) {
+                    if setting_bool_or(&ib.settings, "multiplex", false) {
+                        obj.insert(
+                            "multiplex".into(),
+                            json!({ "enabled": true, "padding": true }),
+                        );
+                    }
+                    if let Some(key_len) = ss2022_key_len(&method) {
+                        if ss_subscription_users_enabled(&ib.settings, &method) {
                             obj.insert(
                                 "users".into(),
                                 json!(creds.iter().map(|c| json!({
@@ -3845,6 +4772,9 @@ fn render_singbox(
                     );
                 }
                 _ => {}
+            }
+            if setting_bool_or(&ib.settings, "tcpFastOpen", false) {
+                obj.insert("tcp_fast_open".into(), json!(true));
             }
 
             let net_type = ib.transport.get("type").and_then(|v| v.as_str()).unwrap_or("tcp");
@@ -4067,8 +4997,12 @@ fn render_singbox(
             if sec_type == "shadowtls" {
                 obj.remove("listen");
                 obj.remove("listen_port");
-                let sni = resolve_sni(&ib.security);
-                let handshake_host = if sni.is_empty() { "www.microsoft.com" } else { sni };
+                // Stored version/handshake host/port win; unset
+                // keeps the historical 3/SNI/443. The fingerprint
+                // is client-side uTLS (chain/subscription), the
+                // sing-box inbound has no such field.
+                let (st_version, handshake_host, handshake_port) =
+                    shadowtls_params(&ib.security);
                 let st_pwd = ib
                     .security
                     .get("shadowTlsPassword")
@@ -4079,12 +5013,12 @@ fn render_singbox(
                     "tag": format!("in-{}-st", ib.id),
                     "listen": eff_listen,
                     "listen_port": eff_port,
-                    "version": 3,
+                    "version": st_version,
                     "users": creds.iter().map(|c| json!({
                         "name": c.label(),
                         "password": st_pwd,
                     })).collect::<Vec<_>>(),
-                    "handshake": { "server": handshake_host, "server_port": 443 },
+                    "handshake": { "server": handshake_host, "server_port": handshake_port },
                     "detour": in_tag,
                 });
                 return Ok(vec![shadow, Value::Object(obj)]);
@@ -4565,16 +5499,11 @@ pub fn rotate_single_credential_inbound_ids(conn: &Connection, ids: &HashSet<i64
                 }
             }
             "shadowsocks" => {
-                let method = settings
-                    .get("method")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let method = ss_method_from_settings(&settings);
                 if !ss_subscription_users_enabled(&settings, &method) && settings.is_object() {
                     // SS-2022 server PSKs are base64 keys of a fixed
                     // length; generate the right form.
-                    let m = if method.is_empty() { "aes-256-gcm" } else { &method };
-                    settings["password"] = json!(generate_ss2022_password(m));
+                    settings["password"] = json!(generate_ss2022_password(&method));
                     changed = true;
                 }
                 // ShadowTLS wrapper password is shared by all clients
@@ -4976,7 +5905,7 @@ mod tests {
     #[test]
     fn ss2022_clients_use_derived_user_psk() {
         let mut ib = sample_inbound(9, "shadowsocks");
-        ib.settings = json!({ "method": "2022-blake3-aes-128-gcm", "password": "c2VydmVyLXBza2tleTEyMzQ1Ng==" });
+        ib.settings = json!({ "method": "2022-blake3-aes-128-gcm", "password": "MDEyMzQ1Njc4OWFiY2RlZg==" });
         let mut clients = HashMap::new();
         clients.insert(9, vec![
             ClientCred { subscription_id: 3, uuid: "u".into(), password: "sub-pw".into() },
@@ -5590,7 +6519,6 @@ mod tests {
             json!({ "settings": { "users": [] } }),
             json!({ "settings": { "accounts": [] } }),
             json!({ "settings": { "auth": "noauth" } }),
-            json!({ "settings": { "fallbacks": [{ "dest": "127.0.0.1:6379" }] } }),
             json!({ "sniffing": { "routeOnly": true } }),
             json!({ "streamSettings": { "network": "ws" } }),
             json!({ "streamSettings": { "tlsSettings": { "allowInsecure": true } } }),
@@ -6353,6 +7281,257 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn p2_fallbacks_extra_open_but_validated() {
+        let mut ib = sample_inbound(1, "vless");
+        ib.transport = json!({ "type": "tcp" });
+        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        // Loopback/LAN dests are the legitimate fallback use.
+        ib.extra = json!({ "settings": { "fallbacks": [
+            { "dest": "127.0.0.1:8080", "xver": 1 },
+            { "name": "b.example.com", "dest": "192.168.1.10:443" },
+            { "path": "/ws", "dest": 8443 },
+        ] } });
+        assert!(validate_advanced_extra(&ib.extra).is_ok());
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(
+            cfg["inbounds"][0]["settings"]["fallbacks"][0]["dest"],
+            "127.0.0.1:8080"
+        );
+        // Metadata/link-local/CGNAT dests and bad shapes reject.
+        for bad in [
+            json!({ "settings": { "fallbacks": [{ "dest": "169.254.169.254:80" }] } }),
+            json!({ "settings": { "fallbacks": [{ "dest": "metadata.google.internal:80" }] } }),
+            json!({ "settings": { "fallbacks": [{ "dest": "100.64.0.1:80" }] } }),
+            json!({ "settings": { "fallbacks": [{ "dest": "[::ffff:169.254.169.254]:80" }] } }),
+            json!({ "settings": { "fallbacks": [{ "name": "x" }] } }),
+            json!({ "settings": { "fallbacks": [{ "dest": "127.0.0.1:99999" }] } }),
+            json!({ "settings": { "fallbacks": [{ "dest": "127.0.0.1:80", "bogus": 1 }] } }),
+            json!({ "settings": { "fallbacks": "127.0.0.1:80" } }),
+        ] {
+            assert!(validate_advanced_extra(&bad).is_err(), "{bad}");
+        }
+        // Wrong kernel/protocol gate.
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        let mut ss = sample_inbound(2, "shadowsocks");
+        ss.settings = json!({ "method": "aes-256-gcm", "password": "pw" });
+        ss.extra = ib.extra.clone();
+        assert!(validate_inbound_combo("xray", &ss).is_err());
+        // Native settings.fallbacks renders; conflicting extra errors.
+        ib.extra = json!({});
+        ib.settings = json!({ "fallbacks": [{ "dest": "127.0.0.1:8080" }] });
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(
+            cfg["inbounds"][0]["settings"]["fallbacks"][0]["dest"],
+            "127.0.0.1:8080"
+        );
+        ib.extra = json!({ "settings": { "fallbacks": [{ "dest": "127.0.0.1:9090" }] } });
+        assert!(render_xray(&[&ib], &HashMap::new(), &empty_chain()).is_err());
+        // Unknown top-level extra keys warn but do not reject;
+        // protected paths still reject.
+        assert!(validate_advanced_extra(&json!({ "bogusTopKey": 1 })).is_ok());
+        assert!(validate_advanced_extra(&json!({ "port": 1 })).is_err());
+    }
+
+    #[test]
+    fn p2_reality_key_validation_and_prepare() {
+        let check = |security: Value| {
+            validate_inbound_combo_pub(
+                "xray", "vless", &json!({ "type": "tcp" }), &security,
+                &json!({}), &json!({}),
+            )
+        };
+        let good_key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        assert!(check(json!({
+            "type": "reality", "realityPrivateKey": good_key,
+            "realityShortIds": ["ab12", ""], "shortId": "00ff",
+        })).is_ok());
+        for bad in [
+            json!({ "type": "reality", "realityPrivateKey": "not-a-key!!" }),
+            json!({ "type": "reality", "realityPrivateKey": "AAECAwQFBgc=" }),
+            json!({ "type": "reality", "privateKey": 42 }),
+            json!({ "type": "reality", "realityShortIds": ["abc"] }),
+            json!({ "type": "reality", "realityShortIds": ["zzzz"] }),
+            json!({ "type": "reality", "realityShortIds": ["001122334455667788"] }),
+            json!({ "type": "reality", "shortIds": "ab12" }),
+            json!({ "type": "reality", "shortId": "xyz" }),
+        ] {
+            assert!(check(bad.clone()).is_err(), "{bad}");
+        }
+        // Prepare: invalid incoming privateKey drops the stale pbk
+        // instead of silently keeping the old pair.
+        let mut settings = json!({});
+        let mut security = json!({
+            "type": "reality", "realityPrivateKey": "bogus!!",
+            "realityPublicKey": "old-pbk",
+        });
+        ensure_inbound_credentials("vless", &mut settings, &mut security, None);
+        assert!(security.get("realityPublicKey").is_none(), "{security}");
+        // Malformed shortIds survive ensure for validation to reject.
+        let mut security = json!({
+            "type": "reality", "realityPrivateKey": good_key,
+            "realityShortIds": [42],
+        });
+        let existing = json!({
+            "type": "reality", "realityShortIds": ["ab12"],
+        });
+        ensure_inbound_credentials("vless", &mut settings, &mut security, Some(&existing));
+        assert_eq!(security["realityShortIds"], json!([42]));
+        assert!(check(security).is_err());
+    }
+
+    #[test]
+    fn p2_ss_method_psk_and_inbound_knobs() {
+        // Alias + default + whitelist.
+        assert_eq!(normalize_ss_method("chacha20-poly1305"), Some("chacha20-ietf-poly1305"));
+        assert_eq!(normalize_ss_method("none"), None);
+        assert_eq!(ss_method_from_settings(&json!({})), SS_DEFAULT_METHOD);
+        assert_eq!(
+            ss_method_from_settings(&json!({ "method": " CHACHA20-POLY1305 " })),
+            "chacha20-ietf-poly1305"
+        );
+        let mut ib = sample_inbound(3, "shadowsocks");
+        ib.settings = json!({ "method": "rc4-md5", "password": "pw" });
+        assert!(validate_inbound_combo("xray", &ib).is_err());
+        // Missing method: default everywhere, no longer an error.
+        let psk = generate_ss2022_password(SS_DEFAULT_METHOD);
+        ib.settings = json!({ "password": psk });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["method"], SS_DEFAULT_METHOD);
+        assert_eq!(cfg["inbounds"][0]["network"], "tcp,udp");
+        // Dual-segment and invalid PSKs reject; base64url normalizes
+        // to standard base64 with identical bytes.
+        ib.settings = json!({
+            "method": SS_DEFAULT_METHOD,
+            "password": format!("{psk}:{psk}"),
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.settings = json!({ "method": SS_DEFAULT_METHOD, "password": "server-psk" });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        assert_eq!(
+            normalize_ss2022_server_psk(SS_DEFAULT_METHOD, "-__-AAAAAAAAAAAAAAAAAA==").unwrap(),
+            "+//+AAAAAAAAAAAAAAAAAA=="
+        );
+        // Ensure normalizes urlsafe, never silently re-keys invalid.
+        let mut settings = json!({
+            "method": "chacha20-poly1305", "password": "pw",
+        });
+        let mut security = json!({ "type": "none" });
+        ensure_inbound_credentials("shadowsocks", &mut settings, &mut security, None);
+        assert_eq!(settings["method"], "chacha20-ietf-poly1305");
+        let mut settings = json!({
+            "method": SS_DEFAULT_METHOD, "password": "not-valid!!",
+        });
+        ensure_inbound_credentials("shadowsocks", &mut settings, &mut security, None);
+        assert_eq!(settings["password"], "not-valid!!");
+        // udp/multiplex/tcpFastOpen/udpOverTcp inbound rendering.
+        ib.settings = json!({
+            "method": SS_DEFAULT_METHOD, "password": psk,
+            "udp": false, "multiplex": true, "tcpFastOpen": true,
+            "udpOverTcp": true, "udpOverTcpVersion": 1,
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        assert!(validate_inbound_combo("xray", &ib).is_err(), "multiplex is sing-box only");
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let inbound = &cfg["inbounds"][0];
+        assert_eq!(inbound["network"], "tcp");
+        assert_eq!(inbound["multiplex"], json!({ "enabled": true, "padding": true }));
+        assert_eq!(inbound["tcp_fast_open"], true);
+        assert!(inbound.get("udp_over_tcp").is_none());
+        ib.settings["multiplex"] = json!(false);
+        let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["inbounds"][0]["settings"]["network"], "tcp");
+        assert_eq!(
+            cfg["inbounds"][0]["streamSettings"]["sockopt"]["tcpFastOpen"],
+            true
+        );
+        ib.settings["udpOverTcpVersion"] = json!(3);
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+    }
+
+    #[test]
+    fn p2_chain_fingerprint_packet_encoding_and_shadowtls() {
+        let chain = empty_chain();
+        // Stored fingerprint wins on both kernels; sing-box plain
+        // TLS gains utls; unset defaults to chrome.
+        let mut t = sample_target(2, "vless", 1);
+        t.security = json!({
+            "type": "tls", "sni": "a.example.com", "fingerprint": "firefox",
+        });
+        t.settings = json!({ "packetEncoding": "packetaddr" });
+        let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
+        assert_eq!(ob["streamSettings"]["tlsSettings"]["fingerprint"], "firefox");
+        assert_eq!(ob["settings"]["packetEncoding"], "packetaddr");
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["tls"]["utls"]["fingerprint"], "firefox");
+        assert_eq!(obs[0]["packet_encoding"], "packetaddr");
+        t.security = json!({ "type": "tls", "sni": "a.example.com" });
+        t.settings = json!({ "udp": false });
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        assert_eq!(obs[0]["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(obs[0]["network"], "tcp");
+        let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
+        assert_eq!(ob["settings"]["packetEncoding"], "none");
+        // Invalid fingerprint / packetEncoding are explicit errors.
+        t.security = json!({
+            "type": "tls", "sni": "a.example.com", "fingerprint": "netscape",
+        });
+        assert!(xray_chain_outbound(&chain, 1, 1, &t).is_err());
+        assert!(validate_inbound_combo_pub(
+            "singbox", "vless", &json!({ "type": "tcp" }), &t.security,
+            &json!({ "packetEncoding": "bogus" }), &json!({}),
+        ).is_err());
+        // certFingerprint shape.
+        assert!(validate_inbound_combo_pub(
+            "xray", "vless", &json!({ "type": "tcp" }),
+            &json!({ "type": "tls", "certFingerprint": "ab:cd" }),
+            &json!({}), &json!({}),
+        ).is_err());
+        // ShadowTLS: inbound version/handshake + chain fingerprint.
+        let mut ib = sample_inbound(4, "shadowsocks");
+        ib.settings = json!({
+            "method": SS_DEFAULT_METHOD,
+            "password": generate_ss2022_password(SS_DEFAULT_METHOD),
+        });
+        ib.security = json!({
+            "type": "shadowtls", "sni": "sni.example.com",
+            "shadowTlsPassword": "st-pw", "shadowTlsVersion": 2,
+            "shadowTlsHandshakeHost": "hs.example.com",
+            "shadowTlsHandshakePort": 8443,
+            "shadowTlsFingerprint": "safari", "insecure": true,
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let shadow = cfg["inbounds"].as_array().unwrap()
+            .iter().find(|i| i["type"] == "shadowtls").unwrap();
+        assert_eq!(shadow["version"], 2);
+        assert_eq!(shadow["handshake"]["server"], "hs.example.com");
+        assert_eq!(shadow["handshake"]["server_port"], 8443);
+        let mut t = sample_target(4, "shadowsocks", 1);
+        t.settings = ib.settings.clone();
+        t.security = ib.security.clone();
+        let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
+        let shadow = obs.iter().find(|o| o["type"] == "shadowtls").unwrap();
+        assert_eq!(shadow["version"], 2);
+        assert_eq!(shadow["tls"]["server_name"], "hs.example.com");
+        assert_eq!(shadow["tls"]["utls"]["fingerprint"], "safari");
+        assert_eq!(shadow["tls"]["insecure"], true);
+        // Bad ShadowTLS parameters reject at save.
+        ib.security["shadowTlsVersion"] = json!(4);
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        ib.security["shadowTlsVersion"] = json!(3);
+        ib.security["shadowTlsHandshakePort"] = json!(70000);
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
     }
 
     #[test]

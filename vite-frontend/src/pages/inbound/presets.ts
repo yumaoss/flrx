@@ -130,6 +130,17 @@ export interface InboundForm {
   /** VLESS Encryption (Xray); decryption keeps the stored server key. */
   vlessEnc: boolean;
   decryption: string;
+  /** VLESS packet encoding; "" leaves the client default. */
+  vlessPacketEncoding: string;
+  vlessSupportX25519Mlkem768: boolean;
+  vlessUdp: boolean;
+  /** Shadowsocks UDP / UDP-over-TCP / multiplex / TCP Fast Open. */
+  ssUdp: boolean;
+  ssUdpOverTcp: boolean;
+  /** "" leaves the default version. */
+  ssUdpOverTcpVersion: string;
+  ssMultiplex: boolean;
+  ssTcpFastOpen: boolean;
   wgPrivateKey: string;
   wgPeerPrivateKey: string;
   wgPeerAddress: string;
@@ -151,6 +162,8 @@ export interface InboundForm {
   sni: string;
   alpn: string;
   fingerprint: string;
+  /** Pinned server certificate fingerprint; "" does not pin. */
+  certFingerprint: string;
   certMode: string;
   certFile: string;
   keyFile: string;
@@ -160,6 +173,10 @@ export interface InboundForm {
   realityMinClientVer: string;
   realityXver: string;
   shadowTlsPassword: string;
+  /** "" leaves the default version (v3). */
+  shadowTlsVersion: string;
+  shadowTlsHandshakeHost: string;
+  shadowTlsFingerprint: string;
   acmeEmail: string;
   acmeDns: string;
   acmeDnsKey: string;
@@ -406,6 +423,14 @@ export function emptyForm(
     username: "",
     vlessEnc: false,
     decryption: "",
+    vlessPacketEncoding: "",
+    vlessSupportX25519Mlkem768: false,
+    vlessUdp: true,
+    ssUdp: true,
+    ssUdpOverTcp: false,
+    ssUdpOverTcpVersion: "",
+    ssMultiplex: false,
+    ssTcpFastOpen: false,
     wgPrivateKey: "",
     wgPeerPrivateKey: "",
     wgPeerAddress: "",
@@ -426,6 +451,7 @@ export function emptyForm(
     sni: caps?.defaults.realitySni ?? "",
     alpn: "",
     fingerprint: caps?.defaults.fingerprint ?? "chrome",
+    certFingerprint: "",
     certMode: "self",
     certFile: "",
     keyFile: "",
@@ -435,6 +461,9 @@ export function emptyForm(
     realityMinClientVer: "",
     realityXver: "0",
     shadowTlsPassword: "",
+    shadowTlsVersion: "",
+    shadowTlsHandshakeHost: "",
+    shadowTlsFingerprint: "",
     acmeEmail: "",
     acmeDns: "",
     acmeDnsKey: "",
@@ -546,6 +575,16 @@ export function formFromItem(item: InboundApiItem): InboundForm {
     username: item.settings.username ?? "",
     vlessEnc: Boolean(item.settings.decryption),
     decryption: item.settings.decryption ?? "",
+    vlessPacketEncoding: item.settings.packetEncoding ?? "",
+    vlessSupportX25519Mlkem768: Boolean(item.settings.supportX25519Mlkem768),
+    vlessUdp: item.settings.udp ?? true,
+    ssUdp: item.settings.udp ?? true,
+    ssUdpOverTcp: Boolean(item.settings.udpOverTcp),
+    ssUdpOverTcpVersion: item.settings.udpOverTcpVersion
+      ? String(item.settings.udpOverTcpVersion)
+      : "",
+    ssMultiplex: Boolean(item.settings.multiplex),
+    ssTcpFastOpen: Boolean(item.settings.tcpFastOpen),
     wgPrivateKey: item.settings.privateKey ?? "",
     wgPeerPrivateKey: item.settings.peerPrivateKey ?? "",
     wgPeerAddress: item.settings.peerAddress ?? "",
@@ -580,6 +619,7 @@ export function formFromItem(item: InboundApiItem): InboundForm {
     sni: item.security.sni ?? "",
     alpn: (item.security.alpn ?? []).join(","),
     fingerprint: item.security.fingerprint ?? "",
+    certFingerprint: item.security.certFingerprint ?? "",
     certMode: item.security.certMode || "self",
     certFile: item.security.certFile ?? "",
     keyFile: item.security.keyFile ?? "",
@@ -589,6 +629,11 @@ export function formFromItem(item: InboundApiItem): InboundForm {
     realityMinClientVer: item.security.realityMinClientVer ?? "",
     realityXver: String(item.security.realityXver ?? 0),
     shadowTlsPassword: item.security.shadowTlsPassword ?? "",
+    shadowTlsVersion: item.security.shadowTlsVersion
+      ? String(item.security.shadowTlsVersion)
+      : "",
+    shadowTlsHandshakeHost: item.security.shadowTlsHandshakeHost ?? "",
+    shadowTlsFingerprint: item.security.shadowTlsFingerprint ?? "",
     acmeEmail: item.security.acmeEmail ?? "",
     acmeDns: item.security.acmeDns ?? "",
     acmeDnsKey: "",
@@ -750,6 +795,29 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
         vlessEncAllowed(form) && form.vlessEnc
           ? form.decryption || "auto"
           : undefined,
+      packetEncoding:
+        form.protocol === "vless"
+          ? form.vlessPacketEncoding || undefined
+          : undefined,
+      supportX25519Mlkem768:
+        form.protocol === "vless" ? form.vlessSupportX25519Mlkem768 : undefined,
+      udp:
+        form.protocol === "vless"
+          ? form.vlessUdp
+          : form.protocol === "shadowsocks"
+            ? form.ssUdp
+            : undefined,
+      udpOverTcp:
+        form.protocol === "shadowsocks" ? form.ssUdpOverTcp : undefined,
+      udpOverTcpVersion:
+        form.protocol === "shadowsocks" &&
+        form.ssUdpOverTcp &&
+        form.ssUdpOverTcpVersion
+          ? Number(form.ssUdpOverTcpVersion)
+          : undefined,
+      multiplex: form.protocol === "shadowsocks" ? form.ssMultiplex : undefined,
+      tcpFastOpen:
+        form.protocol === "shadowsocks" ? form.ssTcpFastOpen : undefined,
       privateKey:
         form.protocol === "wireguard"
           ? form.wgPrivateKey || undefined
@@ -810,6 +878,11 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
       // Sent as-is so an imported fingerprint survives a save even
       // when the VLESS fingerprint field is not on screen.
       fingerprint: form.fingerprint.trim() || undefined,
+      // Kept for VLESS even when the pin field is off screen (no TLS).
+      certFingerprint:
+        form.protocol === "vless"
+          ? form.certFingerprint.trim() || undefined
+          : undefined,
       certMode: form.securityType === "tls" ? form.certMode : undefined,
       certFile: form.certFile.trim() || undefined,
       keyFile: form.keyFile.trim() || undefined,
@@ -829,6 +902,18 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
       shadowTlsPassword:
         form.securityType === "shadowtls"
           ? form.shadowTlsPassword.trim() || undefined
+          : undefined,
+      shadowTlsVersion:
+        form.securityType === "shadowtls" && form.shadowTlsVersion
+          ? Number(form.shadowTlsVersion)
+          : undefined,
+      shadowTlsHandshakeHost:
+        form.securityType === "shadowtls"
+          ? form.shadowTlsHandshakeHost.trim() || undefined
+          : undefined,
+      shadowTlsFingerprint:
+        form.securityType === "shadowtls"
+          ? form.shadowTlsFingerprint.trim() || undefined
           : undefined,
       ...(form.securityType === "tls" && form.certMode === "acme"
         ? {

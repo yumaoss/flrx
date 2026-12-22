@@ -1015,6 +1015,20 @@ export function InboundFormModal({
                           onChange={(e) => set("fingerprint", e.target.value)}
                         />
                       )}
+                    {form.protocol === "vless" &&
+                      (form.securityType === "tls" ||
+                        form.securityType === "reality") && (
+                        <Input
+                          description="客户端钉扎校验服务端证书指纹（pinSHA256），自签证书时防中间人；与上方 uTLS 指纹不是一回事，留空不钉扎"
+                          label="证书指纹钉扎 (certFingerprint)"
+                          placeholder="证书 SHA256 指纹，留空不钉扎"
+                          value={form.certFingerprint}
+                          variant="bordered"
+                          onChange={(e) =>
+                            set("certFingerprint", e.target.value)
+                          }
+                        />
+                      )}
                     {vlessEncAllowed(form) && (
                       <div className="flex items-start gap-2">
                         <Switch
@@ -1042,6 +1056,67 @@ export function InboundFormModal({
                           onValueChange={(v) => set("flowVision", v)}
                         />
                         <span className="text-sm">启用 XTLS Vision 流控</span>
+                      </div>
+                    )}
+                    {form.protocol === "vless" && (
+                      <div className="space-y-3">
+                        <Select
+                          description="客户端 UDP 包编码方式，随分享与订阅下发；packetaddr 需客户端支持，none 为不做编码封装"
+                          label="UDP 包编码 (packet-encoding)"
+                          selectedKeys={[form.vlessPacketEncoding || "default"]}
+                          onSelectionChange={(keys) => {
+                            const v = String(Array.from(keys)[0] ?? "default");
+
+                            set(
+                              "vlessPacketEncoding",
+                              v === "default" ? "" : v,
+                            );
+                          }}
+                        >
+                          <SelectItem key="default" textValue="默认（不下发）">
+                            默认（不下发，用客户端默认）
+                          </SelectItem>
+                          <SelectItem key="xudp" textValue="xudp">
+                            xudp
+                          </SelectItem>
+                          <SelectItem key="packetaddr" textValue="packetaddr">
+                            packetaddr
+                          </SelectItem>
+                          <SelectItem key="none" textValue="none">
+                            none（关闭）
+                          </SelectItem>
+                        </Select>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.vlessUdp}
+                            size="sm"
+                            onValueChange={(v) => set("vlessUdp", v)}
+                          />
+                          <div>
+                            <p className="text-sm">UDP 转发</p>
+                            <p className="text-xs text-default-500">
+                              允许经此节点转发 UDP，随分享与订阅下发；关闭后客户端只走
+                              TCP
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.vlessSupportX25519Mlkem768}
+                            size="sm"
+                            onValueChange={(v) =>
+                              set("vlessSupportX25519Mlkem768", v)
+                            }
+                          />
+                          <div>
+                            <p className="text-sm">
+                              支持 X25519MLKEM768（support-x25519mlkem768）
+                            </p>
+                            <p className="text-xs text-default-500">
+                              Reality 混合密钥交换，需内核与客户端都支持；不懂就保持关闭
+                            </p>
+                          </div>
+                        </div>
                       </div>
                     )}
                     {form.protocol === "shadowsocks" && (
@@ -1104,6 +1179,99 @@ export function InboundFormModal({
                               ? "同一端口按分发订阅统计流量、执行额度。订阅里的密码是 serverPSK:userPSK，每个订阅的用户 PSK 由面板自动派生，不要把 serverPSK 当用户密码分发；客户端必须支持 SS2022 多用户密钥。切换此开关时面板会自动轮换 serverPSK（若你未手动修改），客户端需刷新订阅。"
                               : "同一端口按分发订阅统计流量、执行额度。开启后旧共享密码失效，客户端需刷新订阅。"}
                         </p>
+                      </div>
+                    )}
+                    {form.protocol === "shadowsocks" && (
+                      <div className="space-y-3">
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.ssUdp}
+                            size="sm"
+                            onValueChange={(v) => set("ssUdp", v)}
+                          />
+                          <div>
+                            <p className="text-sm">UDP 转发</p>
+                            <p className="text-xs text-default-500">
+                              同端口同时监听 UDP；关闭后仅 TCP
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.ssUdpOverTcp}
+                            size="sm"
+                            onValueChange={(v) => set("ssUdpOverTcp", v)}
+                          />
+                          <div>
+                            <p className="text-sm">
+                              UDP over TCP（udp-over-tcp）
+                            </p>
+                            <p className="text-xs text-default-500">
+                              UDP 流量封装在 TCP 连接内，需客户端支持（如
+                              sing-box / Mihomo）
+                            </p>
+                          </div>
+                        </div>
+                        {form.ssUdpOverTcp && (
+                          <Select
+                            description="与客户端的 udp-over-tcp-version 保持一致"
+                            label="UDP over TCP 版本"
+                            selectedKeys={[
+                              form.ssUdpOverTcpVersion || "default",
+                            ]}
+                            onSelectionChange={(keys) => {
+                              const v = String(
+                                Array.from(keys)[0] ?? "default",
+                              );
+
+                              set(
+                                "ssUdpOverTcpVersion",
+                                v === "default" ? "" : v,
+                              );
+                            }}
+                          >
+                            <SelectItem
+                              key="default"
+                              textValue="默认（不下发）"
+                            >
+                              默认（不下发，用客户端默认）
+                            </SelectItem>
+                            <SelectItem key="1" textValue="1">
+                              1
+                            </SelectItem>
+                            <SelectItem key="2" textValue="2">
+                              2
+                            </SelectItem>
+                          </Select>
+                        )}
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.ssMultiplex}
+                            size="sm"
+                            onValueChange={(v) => set("ssMultiplex", v)}
+                          />
+                          <div>
+                            <p className="text-sm">多路复用 (multiplex)</p>
+                            <p className="text-xs text-default-500">
+                              一条连接承载多路流量（smux），需客户端开启同样的多路复用
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.ssTcpFastOpen}
+                            size="sm"
+                            onValueChange={(v) => set("ssTcpFastOpen", v)}
+                          />
+                          <div>
+                            <p className="text-sm">
+                              TCP Fast Open (tcp-fast-open)
+                            </p>
+                            <p className="text-xs text-default-500">
+                              服务端开启 TFO 降低建连延迟，需服务器系统内核支持
+                            </p>
+                          </div>
+                        </div>
                       </div>
                     )}
                     {passwordProtocols.includes(form.protocol) &&
@@ -1520,7 +1688,7 @@ export function InboundFormModal({
 
                     {form.securityType === "shadowtls" && (
                       <div className="space-y-3 rounded-lg border border-divider p-3">
-                        <p className="text-sm font-medium">ShadowTLS v3</p>
+                        <p className="text-sm font-medium">ShadowTLS</p>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <Input
                             description="握手转发到该网站的 443 端口，需支持 TLS1.3"
@@ -1539,6 +1707,53 @@ export function InboundFormModal({
                             }
                           />
                         </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <Select
+                            description="客户端需选相同版本；v3 带密码认证，推荐保持默认"
+                            label="协议版本"
+                            selectedKeys={[form.shadowTlsVersion || "default"]}
+                            onSelectionChange={(keys) => {
+                              const v = String(
+                                Array.from(keys)[0] ?? "default",
+                              );
+
+                              set("shadowTlsVersion", v === "default" ? "" : v);
+                            }}
+                          >
+                            <SelectItem key="default" textValue="默认（v3）">
+                              默认（v3）
+                            </SelectItem>
+                            <SelectItem key="3" textValue="v3">
+                              v3
+                            </SelectItem>
+                            <SelectItem key="2" textValue="v2">
+                              v2
+                            </SelectItem>
+                            <SelectItem key="1" textValue="v1">
+                              v1
+                            </SelectItem>
+                          </Select>
+                          <Input
+                            description="握手转发目标域名，留空与伪装网站相同"
+                            label="握手域名 (handshake host)"
+                            placeholder="留空与伪装网站相同"
+                            value={form.shadowTlsHandshakeHost}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("shadowTlsHandshakeHost", e.target.value)
+                            }
+                          />
+                        </div>
+                        <Input
+                          description="客户端 uTLS 指纹，随分享与订阅下发；留空不下发，用客户端默认"
+                          label="TLS 指纹 (fingerprint)"
+                          placeholder="chrome"
+                          value={form.shadowTlsFingerprint}
+                          variant="bordered"
+                          onChange={(e) =>
+                            set("shadowTlsFingerprint", e.target.value)
+                          }
+                        />
                       </div>
                     )}
 
@@ -1766,7 +1981,7 @@ export function InboundFormModal({
                         onChange={(e) => set("remark", e.target.value)}
                       />
                       <Textarea
-                        description="内核原生字段，深度合并到该入站配置中（例如 sniffing、sockopt）"
+                        description="内核原生字段，深度合并到该入站的服务端配置中（例如 sniffing、sockopt）。只影响服务端，不会下发到分享链接与订阅，客户端参数请用上方表单字段。未知键会被服务端警告、可能被内核忽略或拒绝，请只填写当前内核支持的键"
                         label="高级配置 (JSON)"
                         minRows={3}
                         placeholder='{"streamSettings":{"sockopt":{"tcpFastOpen":true}}}'
