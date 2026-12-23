@@ -198,6 +198,18 @@ pub async fn jwt_middleware(
     // Access application that guards the /login page. No-op when the
     // feature is disabled.
     if crate::cf_access::cf_access_protected_path(&path) {
+        let client_ip = crate::routes::helpers::extract_client_ip(
+            req.headers(),
+            req.extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|ci| ci.0),
+        );
+        if !state
+            .check_rate_limit_ns("cf_access_ip", &client_ip, 60, 60)
+            .await
+        {
+            return Json(ApiResponse::<serde_json::Value>::err(429, "请求过于频繁")).into_response();
+        }
         if let Err(msg) = crate::cf_access::verify_request(&state, req.headers()).await {
             return Json(ApiResponse::<serde_json::Value>::err(403, msg)).into_response();
         }

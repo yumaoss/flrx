@@ -812,6 +812,39 @@ pub struct StatusHistoryQuery {
     pub range: String,
 }
 
+/// Short-TTL bounded cache for unauthenticated status history queries
+/// (`public_status_history` and `public_status_ping_history`), capping
+/// SQLite 7-day GROUP BY load under public traffic bursts.
+static STATUS_HISTORY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, (std::time::Instant, Value)>>,
+> = std::sync::OnceLock::new();
+
+fn status_history_cache_get(key: &str) -> Option<Value> {
+    let map = STATUS_HISTORY_CACHE
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?;
+    map.get(key)
+        .filter(|(ts, _)| ts.elapsed() < std::time::Duration::from_secs(15))
+        .map(|(_, v)| v.clone())
+}
+
+fn status_history_cache_put(key: String, val: Value) {
+    if let Ok(mut map) = STATUS_HISTORY_CACHE
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+    {
+        if map.len() >= 256 {
+            let ttl = std::time::Duration::from_secs(15);
+            map.retain(|_, (ts, _)| ts.elapsed() < ttl);
+            if map.len() >= 256 {
+                map.clear();
+            }
+        }
+        map.insert(key, (std::time::Instant::now(), val));
+    }
+}
+
 pub async fn public_status_history(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -854,6 +887,11 @@ pub async fn public_status_history(
         if visible != Some(1) || hidden_nodes.contains(&nid) {
             return err_code(404, "服务器不存在或未公开");
         }
+    }
+
+    let cache_key = format!("hist:{nid}:{range_str}:{show_traffic}");
+    if let Some(cached) = status_history_cache_get(&cache_key) {
+        return ok(cached);
     }
 
     let since = Utc::now().timestamp_millis() - window_ms;
@@ -926,11 +964,14 @@ pub async fn public_status_history(
         .unwrap_or_default();
     points.reverse();
 
-    ok(json!({
+    let body = json!({
+        "nodeId": nid,
         "range": range_str,
         "bucketSec": bucket_sec,
         "points": points,
-    }))
+    });
+    status_history_cache_put(cache_key, body.clone());
+    ok(body)
 }
 
 pub async fn public_status_ping_history(
@@ -976,13 +1017,20 @@ pub async fn public_status_ping_history(
             return err_code(404, "服务器不存在或未公开");
         }
     }
+    let cache_key = format!("ping:{nid}:{range_str}");
+    if let Some(cached) = status_history_cache_get(&cache_key) {
+        return ok(cached);
+    }
     let since = Utc::now().timestamp_millis() - window_ms;
     let points = load_ping_history(&conn, nid, &hidden_nodes, since, bucket_sec * 1000);
-    ok(json!({
+    let body = json!({
+        "nodeId": nid,
         "range": range_str,
         "bucketSec": bucket_sec,
         "points": points,
-    }))
+    });
+    status_history_cache_put(cache_key, body.clone());
+    ok(body)
 }
 
 // ---- Status page themes -------------------------------------------------

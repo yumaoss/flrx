@@ -1210,8 +1210,44 @@ pub async fn gist_restore(
             "明文备份恢复还需单独确认敏感项（confirmSensitive=true）：其中的凭据/危险配置将被写入",
         );
     }
+    // For encrypted envelopes, never trust the unauthenticated outer
+    // `exportedAt` for stale-restore protection: decrypt the AEAD
+    // envelope first (off the Tokio worker) and read `exportedAt` from
+    // the authenticated inner JSON payload.
+    let effective_exported_at = if envelope {
+        let effective_password = if !password.is_empty() {
+            password.clone()
+        } else {
+            stored_password.clone().unwrap_or_default()
+        };
+        if effective_password.is_empty() {
+            return err_msg("这是加密备份，恢复时必须提供备份密码");
+        }
+        let env_obj: flyx_common::crypto::BackupEnvelope =
+            match serde_json::from_value(payload.clone()) {
+                Ok(e) => e,
+                Err(e) => return err_msg(format!("加密备份格式无效: {e}")),
+            };
+        let pwd_dec = effective_password.clone();
+        let plain = match tokio::task::spawn_blocking(move || {
+            flyx_common::crypto::decrypt_backup(&env_obj, &pwd_dec)
+        })
+        .await
+        .map_err(|e| format!("解密任务异常: {e}"))
+        .and_then(|r| r.map_err(|e| e.to_string()))
+        {
+            Ok(p) => p,
+            Err(e) => return err_msg(format!("备份解密失败（口令错误或文件损坏）: {e}")),
+        };
+        serde_json::from_slice::<Value>(&plain)
+            .ok()
+            .and_then(|v| v.get("exportedAt").and_then(|t| t.as_i64()))
+            .unwrap_or(0)
+    } else {
+        payload.get("exportedAt").and_then(|v| v.as_i64()).unwrap_or(0)
+    };
     if let Some(warning) = stale_restore_warning(
-        payload.get("exportedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+        effective_exported_at,
         cfg.last_upload,
         !version.is_empty(),
         chrono::Utc::now().timestamp_millis(),

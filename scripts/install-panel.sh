@@ -103,6 +103,10 @@ if [ -f "$DATA_DIR/flyx.db" ]; then
     systemctl stop flyx-panel 2>/dev/null || true
     cp -p "$DATA_DIR/flyx.db" "$BK_TMP_DIR/flyx.db"
   fi
+  if [ -L "$DATA_DIR" ] || [ -L "$DATA_DIR/flyx.db" ]; then
+    echo "Refusing symlink at $DATA_DIR or $DATA_DIR/flyx.db" >&2
+    exit 1
+  fi
   install -m 0640 -o flyx -g flyx "$BK_TMP_DIR/flyx.db" "$BK_PATH"
   rm -rf "$BK_TMP_DIR"
 fi
