@@ -312,6 +312,7 @@ if [ "$KEEP_CONFIG" = 0 ]; then
   if [ "$HAD_CONFIG" = 1 ]; then
     echo "警告: 现有 config.json 与本次面板地址/密钥/协议不一致，将被重写，allow_private_targets/download_hosts 等本地策略字段会丢失（安装成功后备份即删除，如需保留请先自行备份）" >&2
   fi
+  rm -f /etc/flyx-agent/config.json.tmp
   (
     umask 077
     cat > /etc/flyx-agent/config.json.tmp <<EOF
@@ -322,9 +323,13 @@ if [ "$KEEP_CONFIG" = 0 ]; then
   "data_dir": "/var/lib/flyx-agent"${ALLOW_INSECURE_JSON}
 }
 EOF
-    chmod 600 /etc/flyx-agent/config.json.tmp
-    mv /etc/flyx-agent/config.json.tmp /etc/flyx-agent/config.json
   )
+  if [ -L /etc/flyx-agent/config.json.tmp ]; then
+    echo "Refusing symlink at /etc/flyx-agent/config.json.tmp" >&2
+    exit 1
+  fi
+  chmod 600 /etc/flyx-agent/config.json.tmp
+  mv /etc/flyx-agent/config.json.tmp /etc/flyx-agent/config.json
 fi
 chown flyx-agent:flyx-agent /etc/flyx-agent/config.json
 chmod 600 /etc/flyx-agent/config.json

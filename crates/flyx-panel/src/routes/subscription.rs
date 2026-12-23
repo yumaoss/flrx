@@ -1545,9 +1545,18 @@ pub async fn open_subscription(
         .unwrap_or("");
     let ua_short: String = ua.chars().take(256).collect();
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    // Bucket IPv6 addresses to /64 for rate limiting so rotating /128
+    // interface IDs within a single ISP allocation cannot bypass limits.
+    let rate_limit_key = match client_ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let seg = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", seg[0], seg[1], seg[2], seg[3])
+        }
+        _ => client_ip.clone(),
+    };
     let clean_token = token.trim();
     if !state
-        .check_rate_limit_ns("sub_ip", &client_ip, 60, 60)
+        .check_rate_limit_ns("sub_ip", &rate_limit_key, 60, 60)
         .await
     {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();

@@ -363,13 +363,14 @@ pub async fn login(
         std::env::var("FLYX_ALLOW_PASSWORD_LOGIN").ok().as_deref(),
         role_id,
     ) {
-        state.release_login_attempt(&client_ip, &user_rl_key).await;
+        // Match unknown-user timing and keep rate-limit slot consumed so
+        // unauthenticated attackers cannot enumerate the admin username.
+        let pwd_clone = password.clone();
+        let _ = tokio::task::spawn_blocking(move || verify_password(DUMMY_BCRYPT_HASH, &pwd_clone))
+            .await;
         warn!(username = %username, ip = %client_ip, "login blocked: admin password login disabled");
         audit_event(&state, user_id, &username, "login.blocked", &client_ip, "password_login_disabled");
-        return err_msg(
-            "管理员密码登录已被禁用。如需恢复，请在面板服务环境变量中设置 FLYX_ALLOW_PASSWORD_LOGIN=1 后重启面板，或将数据库 vite_config 表中 admin_password_login_disabled 改为 false",
-        )
-        .into_response();
+        return err_msg("用户名或密码错误").into_response();
     }
 
     let pwd_for_verify = password.clone();

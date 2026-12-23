@@ -559,6 +559,12 @@ pub async fn totp_disable(
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<Value>,
 ) -> ApiResult {
+    if !state
+        .check_rate_limit_ns("totp_mgmt", &auth.username, 15, 60)
+        .await
+    {
+        return err_code(429, "请求过于频繁，请稍后再试");
+    }
     if let Some(remaining) = totp_attempt_locked(&state, &auth.username) {
         return err_code(429, format!("尝试次数过多，请 {remaining} 秒后再试"));
     }
@@ -600,6 +606,12 @@ pub async fn totp_recovery_regenerate(
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<Value>,
 ) -> ApiResult {
+    if !state
+        .check_rate_limit_ns("totp_mgmt", &auth.username, 15, 60)
+        .await
+    {
+        return err_code(429, "请求过于频繁，请稍后再试");
+    }
     if let Some(remaining) = totp_attempt_locked(&state, &auth.username) {
         return err_code(429, format!("尝试次数过多，请 {remaining} 秒后再试"));
     }

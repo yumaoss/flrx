@@ -1474,24 +1474,37 @@ pub async fn forward_update_order(
     Extension(auth): Extension<AuthUser>,
     Json(req): Json<Value>,
 ) -> ApiResult {
-    let Ok(conn) = state.db.get() else {
+    if let Some(resp) = check_forward_write_rate(&state, &auth).await {
+        return resp;
+    }
+    let Some(arr) = req.get("forwards").and_then(|v| v.as_array()) else {
+        return ok_empty();
+    };
+    if arr.len() > 500 {
+        return err_msg("单次排序最多 500 条");
+    }
+    let Ok(mut conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    if let Some(arr) = req.get("forwards").and_then(|v| v.as_array()) {
-        for item in arr {
-            let id = i64_field(item, &["id"], 0);
-            let inx = i64_field(item, &["inx"], 0);
-            if id > 0 {
-                if auth.role_id == 0 {
-                    let _ = conn.execute("UPDATE forward SET inx = ?1 WHERE id = ?2", params![inx, id]);
-                } else {
-                    let _ = conn.execute(
-                        "UPDATE forward SET inx = ?1 WHERE id = ?2 AND user_id = ?3",
-                        params![inx, id, auth.user_id],
-                    );
-                }
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_code(-2, "数据库错误");
+    };
+    for item in arr {
+        let id = i64_field(item, &["id"], 0);
+        let inx = i64_field(item, &["inx"], 0);
+        if id > 0 {
+            if auth.role_id == 0 {
+                let _ = tx.execute("UPDATE forward SET inx = ?1 WHERE id = ?2", params![inx, id]);
+            } else {
+                let _ = tx.execute(
+                    "UPDATE forward SET inx = ?1 WHERE id = ?2 AND user_id = ?3",
+                    params![inx, id, auth.user_id],
+                );
             }
         }
+    }
+    if tx.commit().is_err() {
+        return err_code(-2, "保存排序失败");
     }
     ok_empty()
 }
@@ -1777,6 +1790,12 @@ pub async fn forward_batch_redeploy(
                 fwd_nodes.push(hop_nids);
             }
         }
+    }
+    if auth.role_id != 0 {
+        // Non-admin redeploy goes through per-node sync debouncing
+        // so tenants cannot trigger repeated full-table nft rebuilds.
+        let _ = sync_nodes_after_write(&state, &auth, nodes).await;
+        return ok(json!({ "successCount": fwd_nodes.len(), "failCount": fail_cnt }));
     }
     let mut failed_nodes = HashSet::new();
     for nid in &nodes {
