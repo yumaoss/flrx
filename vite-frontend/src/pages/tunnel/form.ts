@@ -9,7 +9,6 @@ interface TunnelFormInput {
   outNodeId?: TunnelChainNode[];
   chainNodes?: TunnelChainNode[][];
   trafficRatio: number;
-  forwardMode?: "agent" | "nftables";
   probeTargetHost?: string;
   probeTargetPort?: number;
 }
@@ -17,7 +16,6 @@ interface TunnelFormInput {
 interface TunnelNodeInput {
   id: number;
   status: number;
-  forwardMode?: "agent" | "nftables";
 }
 
 const isValidProbeIPv4 = (host: string) => {
@@ -119,12 +117,10 @@ export const createTunnelFormDefaults = () => {
     chainNodes: [],
     flow: 1,
     trafficRatio: 1.0,
-    forwardMode: "agent",
     inIp: "",
     ipPreference: "",
     probeTargetHost: "",
     probeTargetPort: 0,
-    engine: "",
     status: 1,
   };
 };
@@ -186,10 +182,6 @@ export const validateTunnelForm = (
   }
 
   if (form.type === 2) {
-    if (form.forwardMode === "nftables") {
-      errors.type = "nftables 服务器仅支持端口转发";
-    }
-
     const validChainGroups = (form.chainNodes || [])
       .map((group) => group.filter((item) => item.nodeId !== -1))
       .filter((group) => group.length > 0);
@@ -236,23 +228,6 @@ export const validateTunnelForm = (
         errors.outNodeId = "多跳转发模式下，入口和出口不能为同一台服务器";
       } else if (new Set(allHopIds).size !== allHopIds.length) {
         errors.chainNodes = "同一隧道各跳不能重复选择相同服务器";
-      }
-    }
-  }
-
-  if (form.forwardMode === "nftables") {
-    const nftEntryNodes = (form.inNodeId || []).filter((item) => {
-      const node = nodes.find((n) => n.id === item.nodeId);
-
-      return node?.forwardMode === "nftables";
-    });
-
-    if (nftEntryNodes.length > 0) {
-      if (form.inNodeId.length !== 1) {
-        errors.inNodeId = "nftables 服务器仅支持单入口隧道";
-      }
-      if ((form.outNodeId || []).length > 0) {
-        errors.outNodeId = "nftables 服务器不支持出口服务器配置";
       }
     }
   }

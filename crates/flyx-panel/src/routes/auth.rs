@@ -3,7 +3,7 @@ use crate::middleware::{
     build_clear_session_cookie, build_session_cookie, request_is_secure, AuthUser, SessionToken,
 };
 use crate::kernel::render::{
-    reconcile_subscription_access, rotate_single_credential_inbounds, sync_all_kernels,
+    reconcile_subscription_access, sync_all_kernels,
 };
 use crate::nft_sync::{enforce_user_forward_quota, set_forward_port_blocked, sync_node_nft_forwards};
 use crate::routes::helpers::{
@@ -225,6 +225,9 @@ async fn verify_turnstile_token(
     }
     let resp = http
         .post("https://challenges.cloudflare.com/turnstile/v0/siteverify")
+        // Login-path external call: tighter than the shared
+        // client's 30 s so a hung Turnstile cannot pin logins.
+        .timeout(std::time::Duration::from_secs(10))
         .form(&[
             ("secret", secret_key.trim()),
             ("response", token.trim()),
@@ -236,7 +239,9 @@ async fn verify_turnstile_token(
     if !resp.status().is_success() {
         return Err("人机验证服务异常");
     }
-    let body: Value = resp.json().await.map_err(|_| "人机验证响应无效")?;
+    let body: Value = crate::routes::helpers::read_capped_json(resp, 64 * 1024)
+        .await
+        .map_err(|_| "人机验证响应无效")?;
     if body.get("success").and_then(|v| v.as_bool()) == Some(true) {
         Ok(())
     } else {
@@ -585,36 +590,6 @@ pub async fn ws_ticket(
     ok(json!({ "ticket": ticket, "expiresIn": 30 }))
 }
 
-pub async fn verify_captcha(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
-    Json(req): Json<Value>,
-) -> ApiResult {
-    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
-    if !state.check_rate_limit(&format!("cap_ip:{client_ip}"), 30, 60).await {
-        return err_code(429, "请求过于频繁，请稍后再试");
-    }
-    let (enabled, secret_key) = {
-        let Ok(conn) = state.db.get() else {
-            return err_code(-2, "数据库错误");
-        };
-        let enabled = get_config_value(&conn, "captcha_enabled")
-            .map(|v| v == "true")
-            .unwrap_or(false);
-        let secret = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "cloudflare_secret_key").unwrap_or_default();
-        (enabled, secret)
-    };
-    if !enabled || secret_key.trim().is_empty() {
-        return ok(json!({ "valid": true }));
-    }
-    let token = str_field(&req, &["captchaId", "token", "response", "cf-turnstile-response"]);
-    match verify_turnstile_token(&state.http, &secret_key, &token, &client_ip).await {
-        Ok(()) => ok(json!({ "valid": true })),
-        Err(msg) => err_msg(msg),
-    }
-}
-
 pub async fn update_password(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
@@ -931,14 +906,43 @@ pub async fn user_create(
 type UserExistingRow = (String, i32, i32, i64, i64, i64, i64, i64);
 type UserPackageRow = (String, i32, i32, i64, i64, i64, i64, i64, i64, i64);
 
-/// Push subscription access changes to kernels (reconcile rotates
-/// single-credential inbounds and retries until sync succeeds).
-fn spawn_access_sync(state: &AppState) {
-    let st = state.clone();
-    tokio::spawn(async move {
-        reconcile_subscription_access(&st).await;
-        sync_all_kernels(&st).await;
-    });
+/// Await subscription access delivery after a user mutation
+/// (enable/disable/expiry/delete) and report failure honestly,
+/// mirroring routes/subscription.rs. The old fire-and-forget
+/// spawn returned plain success before (and regardless of)
+/// delivery, so a disabled/expired/deleted user's credential
+/// could keep working on an unsynced node under a "saved"
+/// report. Reconcile rotates single-credential inbounds and
+/// leaves `applied_active` pending for retry on failure;
+/// offline nodes fail fast in `send_command` and a hung agent
+/// is bounded by the per-kernel command timeout.
+async fn access_sync_error(state: &AppState) -> Option<String> {
+    reconcile_subscription_access(state).await;
+    if sync_all_kernels(state).await {
+        None
+    } else {
+        Some("部分内核同步失败，旧凭据/旧配置在未同步节点上仍可用".to_string())
+    }
+}
+
+/// Code-0 response whose payload is saved but whose kernel
+/// delivery failed: warning `msg` plus `syncError` in the data.
+fn ok_with_sync_error(mut data: Value, sync_error: Option<String>) -> ApiResult {
+    match sync_error {
+        None => ok(data),
+        Some(e) => {
+            let msg = format!("已保存，但下发到节点失败（节点仍运行旧配置）: {e}");
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("syncError".into(), json!(e));
+            }
+            Json(flyx_common::api::ApiResponse {
+                code: 0,
+                msg,
+                ts: Utc::now().timestamp_millis(),
+                data: Some(data),
+            })
+        }
+    }
 }
 
 pub async fn user_update(
@@ -1166,7 +1170,7 @@ pub async fn user_update(
         }
     }
     enforce_user_forward_quota(&state, id).await;
-    spawn_access_sync(&state);
+    let sync_error = access_sync_error(&state).await;
     if let Ok(conn) = state.db.get() {
         record_audit(
             &conn,
@@ -1177,7 +1181,7 @@ pub async fn user_update(
             &format!("id={id}"),
         );
     }
-    ok_empty()
+    ok_with_sync_error(json!({ "id": id }), sync_error)
 }
 
 pub async fn user_delete(
@@ -1253,7 +1257,7 @@ pub async fn user_delete(
             let _ = sync_node_nft_forwards(&state, nid).await;
         }
     }
-    spawn_access_sync(&state);
+    let sync_error = access_sync_error(&state).await;
     if let Ok(conn) = state.db.get() {
         record_audit(
             &conn,
@@ -1264,7 +1268,61 @@ pub async fn user_delete(
             &format!("id={id}"),
         );
     }
-    ok_empty()
+    ok_with_sync_error(json!({ "id": id, "removed": true }), sync_error)
+}
+
+/// Reset flow counters atomically. `typ == 2` resets one
+/// user_tunnel row; otherwise the user row and all its
+/// user_tunnel rows reset together. The old code ignored every
+/// write result (`let _ =`): a missing id reported success, and
+/// a failure between the user and tunnel updates half-reset
+/// (user quota cleared, tunnel quotas still exhausted, or the
+/// reverse) under a success report. Returns (user_id,
+/// scoped tunnel_id) for the unblock pass.
+fn reset_user_flow_tx(
+    conn: &mut rusqlite::Connection,
+    id: i64,
+    typ: i64,
+    now: i64,
+) -> Result<(i64, Option<i64>), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("数据库错误: {e}"))?;
+    let scope = if typ == 2 {
+        let updated = tx
+            .execute(
+                "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(|e| format!("数据库错误: {e}"))?;
+        if updated != 1 {
+            return Err("用户隧道不存在，未重置".to_string());
+        }
+        tx.query_row(
+            "SELECT user_id, tunnel_id FROM user_tunnel WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, i64>(0)?, Some(r.get::<_, i64>(1)?))),
+        )
+        .map_err(|e| format!("数据库错误: {e}"))?
+    } else {
+        let updated = tx
+            .execute(
+                "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1, updated_time = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(|e| format!("数据库错误: {e}"))?;
+        if updated != 1 {
+            return Err("用户不存在，未重置".to_string());
+        }
+        tx.execute(
+            "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE user_id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| format!("数据库错误: {e}"))?;
+        (id, None)
+    };
+    tx.commit().map_err(|e| format!("数据库错误: {e}"))?;
+    Ok(scope)
 }
 
 pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1274,32 +1332,15 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
         return err_msg("ID 不能为空");
     }
     let to_unblock: Vec<(i64, u16)> = {
-        let Ok(conn) = state.db.get() else {
+        let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
         let now = Utc::now().timestamp_millis();
-        let (uid, scope_tid): (i64, Option<i64>) = if typ == 2 {
-            let _ = conn.execute(
-                "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
-                params![now, id],
-            );
-            conn.query_row(
-                "SELECT user_id, tunnel_id FROM user_tunnel WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, Some(r.get(1)?))),
-            )
-            .unwrap_or((0, None))
-        } else {
-            let _ = conn.execute(
-                "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1, updated_time = ?1 WHERE id = ?2",
-                params![now, id],
-            );
-            let _ = conn.execute(
-                "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE user_id = ?2",
-                params![now, id],
-            );
-            (id, None)
-        };
+        let (uid, scope_tid): (i64, Option<i64>) =
+            match reset_user_flow_tx(&mut conn, id, typ, now) {
+                Ok(scope) => scope,
+                Err(e) => return err_code(-2, format!("重置流量失败：{e}")),
+            };
         if uid > 0 {
             let user_ok = conn
                 .query_row(
@@ -1365,10 +1406,15 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
                             }
                         }
                         for fid in fids_to_restore {
-                            let _ = conn.execute(
+                            // The flow reset already committed;
+                            // a failed status restore must at
+                            // least be visible, not swallowed.
+                            if let Err(e) = conn.execute(
                                 "UPDATE forward SET status = 1, updated_time = ?1 WHERE id = ?2 AND status = 0",
                                 params![now, fid],
-                            );
+                            ) {
+                                warn!(forward_id = fid, error = %e, "flow reset: forward status restore failed");
+                            }
                         }
                     }
                 }
@@ -1380,7 +1426,9 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
     };
     for (nid, port) in to_unblock {
         if state.ws.is_node_online(nid).await {
-            let _ = set_forward_port_blocked(&state, nid, port, false).await;
+            if let Err(e) = set_forward_port_blocked(&state, nid, port, false).await {
+                warn!(node_id = nid, port, error = %e, "flow reset: forward port unblock failed");
+            }
         }
     }
     ok_empty()
@@ -1572,22 +1620,32 @@ pub async fn user_subscription_reset(
     Json(req): Json<Value>,
 ) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
-    let Ok(conn) = state.db.get() else {
+    let Ok(mut conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
+    // Mirror the admin reset, atomically: ownership check,
+    // shared single-credential rotation, and token/uuid/
+    // password rotation in one transaction. Token-only rotation
+    // left every previously distributed client configuration
+    // working; rotating them in separate autocommitted steps
+    // half-reset on any mid-way failure.
     let new_token = Uuid::new_v4().simple().to_string();
     let now = Utc::now().timestamp_millis();
-    let changed = conn
-        .execute(
-            "UPDATE subscription SET token = ?1, updated_time = ?2 WHERE id = ?3 AND user_id = ?4",
-            params![new_token, now, id, auth.user_id],
-        )
-        .unwrap_or(0);
-    if changed == 0 {
-        return err_msg("订阅不存在或无权限");
+    if let Err(e) = crate::routes::subscription::reset_subscription_credentials(
+        &mut conn,
+        id,
+        Some(auth.user_id),
+        &new_token,
+        now,
+        "订阅不存在或无权限",
+    ) {
+        return err_code(-2, format!("重置订阅失败：{e}"));
     }
-    ok(load_user_subscription_item(&conn, id, auth.user_id)
-        .unwrap_or_else(|| json!({ "id": id, "token": new_token })))
+    let item = load_user_subscription_item(&conn, id, auth.user_id)
+        .unwrap_or_else(|| json!({ "id": id, "token": new_token }));
+    drop(conn);
+    let sync_error = access_sync_error(&state).await;
+    ok_with_sync_error(item, sync_error)
 }
 
 pub async fn user_subscription_traffic(
@@ -1653,7 +1711,7 @@ mod tests {
     use super::{
         admin_password_login_blocked, clear_login_lockout, is_weak_password,
         lockout_duration_secs, login_locked_remaining_secs, password_policy_error,
-        record_login_failure, user_list_aggregates, LOCKOUT_THRESHOLD,
+        record_login_failure, reset_user_flow_tx, user_list_aggregates, LOCKOUT_THRESHOLD,
     };
 
     #[test]
@@ -1774,5 +1832,65 @@ mod tests {
         assert_eq!(subs.get(&1), Some(&vec![5, 7]));
         assert_eq!(subs.get(&3), Some(&vec![9]));
         assert!(tunnels.get(&3).is_none());
+    }
+
+    #[test]
+    fn user_flow_reset_is_atomic_and_reports_missing() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE \"user\" (
+                id INTEGER PRIMARY KEY, in_flow INTEGER NOT NULL,
+                out_flow INTEGER NOT NULL, flow_reset_at INTEGER NOT NULL DEFAULT 0,
+                updated_time INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE user_tunnel (
+                id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+                tunnel_id INTEGER NOT NULL, in_flow INTEGER NOT NULL,
+                out_flow INTEGER NOT NULL, flow_reset_at INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO \"user\" VALUES (1, 10, 20, 0, 0), (2, 30, 40, 0, 0);
+             INSERT INTO user_tunnel VALUES
+                (1, 1, 100, 1, 2, 0), (2, 1, 101, 3, 4, 0), (3, 2, 100, 5, 6, 0);",
+        )
+        .unwrap();
+        let flows = |conn: &rusqlite::Connection| -> (i64, i64, i64) {
+            (
+                conn.query_row("SELECT in_flow FROM \"user\" WHERE id = 1", [], |r| r.get(0))
+                    .unwrap(),
+                conn.query_row("SELECT in_flow FROM user_tunnel WHERE id = 2", [], |r| r.get(0))
+                    .unwrap(),
+                conn.query_row("SELECT in_flow FROM user_tunnel WHERE id = 3", [], |r| r.get(0))
+                    .unwrap(),
+            )
+        };
+        // Missing user / tunnel: explicit error, nothing reset.
+        assert!(reset_user_flow_tx(&mut conn, 99, 1, 1000).is_err());
+        assert!(reset_user_flow_tx(&mut conn, 99, 2, 1000).is_err());
+        assert_eq!(flows(&conn), (10, 3, 5));
+        // Whole-user reset clears the user and only its tunnels.
+        assert_eq!(reset_user_flow_tx(&mut conn, 1, 1, 1000).unwrap(), (1, None));
+        assert_eq!(flows(&conn), (0, 0, 5));
+        // Single-tunnel reset reports its scope.
+        assert_eq!(
+            reset_user_flow_tx(&mut conn, 3, 2, 2000).unwrap(),
+            (2, Some(100))
+        );
+        assert_eq!(flows(&conn), (0, 0, 0));
+
+        // Failure after the user update (tunnel table gone)
+        // rolls the user reset back instead of half-resetting.
+        let mut broken = rusqlite::Connection::open_in_memory().unwrap();
+        broken
+            .execute_batch(
+                "CREATE TABLE \"user\" (
+                    id INTEGER PRIMARY KEY, in_flow INTEGER NOT NULL,
+                    out_flow INTEGER NOT NULL, flow_reset_at INTEGER NOT NULL DEFAULT 0,
+                    updated_time INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO \"user\" VALUES (1, 10, 20, 0, 0);",
+            )
+            .unwrap();
+        assert!(reset_user_flow_tx(&mut broken, 1, 1, 1000).is_err());
+        let in_flow: i64 = broken
+            .query_row("SELECT in_flow FROM \"user\" WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(in_flow, 10);
     }
 }

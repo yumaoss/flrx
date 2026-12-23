@@ -14,8 +14,9 @@ import type {
   SubscriptionItem,
 } from "@/api";
 import type { InboundApiItem } from "@/api/types";
+import { showSyncResult } from "@/api/sync-warning";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
   ArrowDown,
@@ -1475,9 +1476,9 @@ function Editor({
                       {preview.scriptError}；订阅会先不经过脚本输出
                     </p>
                   )}
-                  {preview.warnings?.map((w) => (
+                  {preview.warnings?.map((w, i) => (
                     <p
-                      key={w}
+                      key={`${i}-${w}`}
                       className="rounded-lg bg-warning-50 px-3 py-2 text-xs text-warning-700 dark:bg-warning-500/10 dark:text-warning"
                     >
                       {w}
@@ -1489,8 +1490,12 @@ function Editor({
                         另有 {preview.inactiveRelays.length}{" "}
                         条中转未包含在订阅中：
                         {preview.inactiveRelays
+                          .slice(0, 5)
                           .map((r) => `${r.name}（${r.reason}）`)
                           .join("、")}
+                        {preview.inactiveRelays.length > 5
+                          ? ` 等 ${preview.inactiveRelays.length} 条`
+                          : ""}
                         。在中转页恢复转发后会自动加入
                       </p>
                     )}
@@ -1830,8 +1835,10 @@ export default function SubscriptionPage() {
     else toast.success(ok);
   };
 
+  const savingRef = useRef(false);
   const save = async () => {
-    if (!draft) return;
+    if (savingRef.current || !draft) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await saveSubscription(toPayload(draft));
@@ -1848,6 +1855,7 @@ export default function SubscriptionPage() {
       setDraft(null);
       await load();
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -1884,7 +1892,7 @@ export default function SubscriptionPage() {
         toast.error(res.msg || tr("操作失败"));
         await load();
       } else {
-        toast.success(nextPinned ? tr("已置顶") : tr("已取消置顶"));
+        showResult(res.msg, nextPinned ? tr("已置顶") : tr("已取消置顶"));
       }
     } finally {
       setPinningId(null);
@@ -1976,7 +1984,10 @@ export default function SubscriptionPage() {
 
         return;
       }
-      toast.success(detail.overQuota ? "流量已重置，已恢复连接" : "流量已重置");
+      showSyncResult(
+        res,
+        detail.overQuota ? "流量已重置，已恢复连接" : "流量已重置",
+      );
       const updated = res.data;
 
       setSubs((items) =>
@@ -2381,7 +2392,7 @@ export default function SubscriptionPage() {
             ) {
               void rotateClientCredential("admin").then((res) => {
                 if (res.code !== 0) toast.error(res.msg || tr("操作失败"));
-                else toast.success(tr("管理员凭据已轮换"));
+                else showResult(res.msg, tr("管理员凭据已轮换"));
               });
             }
           }}
@@ -2399,7 +2410,7 @@ export default function SubscriptionPage() {
             ) {
               void rotateClientCredential("global").then((res) => {
                 if (res.code !== 0) toast.error(res.msg || tr("操作失败"));
-                else toast.success(tr("全局凭据已轮换"));
+                else showResult(res.msg, tr("全局凭据已轮换"));
               });
             }
           }}

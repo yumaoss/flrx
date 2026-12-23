@@ -1,6 +1,6 @@
 import type { TunnelApiItem } from "@/api/types";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { Plus } from "lucide-react";
 
@@ -109,6 +109,22 @@ function userRowStatus(u: UserApiItem): RowStatus {
   return "ok";
 }
 
+/**
+ * Saved-but-not-delivered (code 0 + syncError / warning msg):
+ * the user change is persisted but some kernels still run the
+ * old config, so toast the warning instead of pure success.
+ */
+function showUserMutationResult(
+  res: { msg: string; data?: { id?: number; syncError?: string } | null },
+  successMsg: string,
+) {
+  if (res.data?.syncError || (res.msg && res.msg !== "操作成功")) {
+    toast(res.msg || res.data?.syncError || successMsg, { icon: "⚠️" });
+  } else {
+    toast.success(successMsg);
+  }
+}
+
 export default function UserPage() {
   const { t } = useI18n();
   const [users, setUsers] = useState<UserApiItem[]>([]);
@@ -182,7 +198,9 @@ export default function UserPage() {
   const toggleId = (list: number[], id: number) =>
     list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
 
+  const savingRef = useRef(false);
   const handleSave = async () => {
+    if (savingRef.current) return;
     const username = form.user.trim();
 
     if (!username) {
@@ -229,6 +247,7 @@ export default function UserPage() {
       subscriptionIds: form.subscriptionIds,
     };
 
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = form.id
@@ -240,12 +259,13 @@ export default function UserPage() {
 
         return;
       }
-      toast.success(form.id ? t("已保存") : t("用户已创建"));
+      showUserMutationResult(res, form.id ? t("已保存") : t("用户已创建"));
       setModalOpen(false);
       await loadAll();
     } catch {
       toast.error(t("保存失败"));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -303,7 +323,10 @@ export default function UserPage() {
 
         return;
       }
-      toast.success(nextStatus === 1 ? t("已启用") : t("已停用并暂停其转发"));
+      showUserMutationResult(
+        res,
+        nextStatus === 1 ? t("已启用") : t("已停用并暂停其转发"),
+      );
       setSheetUser(null);
       await loadAll();
     } catch {
@@ -321,7 +344,7 @@ export default function UserPage() {
 
         return;
       }
-      toast.success(t("用户已删除"));
+      showUserMutationResult(res, t("用户已删除"));
       setDeleteTarget(null);
       setSheetUser(null);
       await loadAll();

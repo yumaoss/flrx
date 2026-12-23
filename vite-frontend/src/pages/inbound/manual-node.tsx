@@ -719,7 +719,7 @@ export function ManualNodeFields({
             placeholder: "没有就留空",
           })}
           <div className="grid grid-cols-2 gap-3">
-            {field("wgAddress", "客户端地址", {
+            {field("wgAddress", "客户端隧道地址 (address)", {
               placeholder: "10.66.66.2/32",
             })}
             {field("wgMtu", "MTU（可选）", {
@@ -735,7 +735,7 @@ export function ManualNodeFields({
             })}
           </div>
           {field("wgDns", "DNS（可选）", { placeholder: "1.1.1.1" })}
-          {field("wgAllowedIps", "allowedIps（可选）", {
+          {field("wgAllowedIps", "客户端允许网段 (allowedIps，可选)", {
             placeholder: "0.0.0.0/0, ::/0",
           })}
         </div>

@@ -1,6 +1,6 @@
 import type { SubIconLibrary, SubIconLibraryIcon } from "@/api";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { ChevronLeft, Search, Trash2 } from "lucide-react";
 
@@ -197,7 +197,10 @@ export function IconPicker({
     onClose();
   };
 
+  const addingRef = useRef(false);
   const addLibrary = async () => {
+    if (addingRef.current) return;
+    addingRef.current = true;
     setAdding(true);
     try {
       const res = await saveSubIconLibrary(newLibrary.trim());
@@ -212,6 +215,7 @@ export function IconPicker({
       setNewLibrary("");
       toast.success("已添加图标库");
     } finally {
+      addingRef.current = false;
       setAdding(false);
     }
   };

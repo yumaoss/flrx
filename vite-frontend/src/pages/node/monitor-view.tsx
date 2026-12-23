@@ -1040,7 +1040,9 @@ export function MonitorView({
     setEditModalOpen(true);
   };
 
+  const submitMonitorRef = useRef(false);
   const handleSubmitMonitor = async () => {
+    if (submitMonitorRef.current) return;
     if (!monitorForm.name || !monitorForm.target) {
       toast.error("请填写完整信息");
 
@@ -1075,6 +1077,7 @@ export function MonitorView({
       return;
     }
 
+    submitMonitorRef.current = true;
     setSubmitLoading(true);
     try {
       const payload: ServiceMonitorMutationPayload = {
@@ -1087,33 +1090,23 @@ export function MonitorView({
         enabled: monitorForm.enabled ? 1 : 0,
       };
 
-      if (editingMonitor) {
-        const response = await updateServiceMonitor({
-          ...payload,
-          id: editingMonitor.id,
-        });
+      const response = editingMonitor
+        ? await updateServiceMonitor({ ...payload, id: editingMonitor.id })
+        : await createServiceMonitor(payload);
 
-        if (response.code === 0) {
-          toast.success("更新成功");
-        } else {
-          toast.error(response.msg || "更新失败");
-        }
+      if (response.code === 0) {
+        toast.success(editingMonitor ? "更新成功" : "创建成功");
+        setEditModalOpen(false);
       } else {
-        const response = await createServiceMonitor(payload);
-
-        if (response.code === 0) {
-          toast.success("创建成功");
-        } else {
-          toast.error(response.msg || "创建失败");
-        }
+        // Keep the form open on failure instead of discarding it.
+        toast.error(response.msg || (editingMonitor ? "更新失败" : "创建失败"));
       }
-
-      setEditModalOpen(false);
       void loadServiceMonitors();
       void loadLatestMonitorResults();
     } catch {
       toast.error("操作失败");
     } finally {
+      submitMonitorRef.current = false;
       setSubmitLoading(false);
     }
   };

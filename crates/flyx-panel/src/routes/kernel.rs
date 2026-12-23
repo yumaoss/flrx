@@ -1,12 +1,15 @@
 use crate::kernel::{capabilities_json, generate_ss2022_password};
 use crate::kernel::render::{
-    admin_client_credential, check_port_overlap, ensure_inbound_credentials,
-    inbound_port_occupancy, normalize_extra, rotate_client_credential, sync_all_kernels,
+    check_port_overlap, ensure_client_credential_result, ensure_inbound_credentials,
+    inbound_port_occupancy, normalize_extra, precheck_enabled_inbounds,
+    rotate_client_credential, sanitize_kernel_last_error, sync_all_kernels,
     sync_node_kernel, sync_node_port_mux, validate_advanced_extra,
-    validate_inbound_combo_pub,
+    validate_inbound_combo_pub, wg_fields, WG_ADDRESS_KEYS,
+    WG_PEER_ADDRESS_KEYS,
 };
 use crate::kernel::share::{
-    build_share_uri, parse_import_text, resolve_share_address, ss_subscription_users_enabled,
+    build_share_uri, parse_import_text_report_split, resolve_share_address,
+    ss_subscription_users_enabled,
     ShareNode,
 };
 use crate::kernel::subscription::render_surge_proxy_line;
@@ -24,7 +27,7 @@ use axum::{extract::{Extension, State}, Json};
 
 type InboundUpdateRow = (
     i64, i64, String, String, String, i64, String, i32, String, i64, String, String, String,
-    String, i64,
+    String, i64, String,
 );
 type PortMuxDetailRow = (i32, String, i64, String, String, i32, String, String, String, String, i64);
 type PortMuxListRow = (i64, i32, String, i64, String, String, i32, String, String, String, String, i64);
@@ -38,6 +41,24 @@ use uuid::Uuid;
 
 pub async fn kernel_capabilities() -> ApiResult {
     ok(capabilities_json())
+}
+
+/// Defense in depth for kernel install/control/logs/precheck:
+/// the JWT middleware already default-denies non-admins on these
+/// paths, but the handlers re-check so a routing/middleware
+/// change can never turn kernel control (start/stop/remove on a
+/// node, log read) into a regular-user operation.
+fn kernel_admin_denied(auth: &Option<Extension<AuthUser>>) -> Option<ApiResult> {
+    match auth {
+        Some(Extension(u)) if u.role_id == 0 => None,
+        _ => Some(err_code(403, "仅管理员可操作内核")),
+    }
+}
+
+const KNOWN_KERNEL_TYPES: [&str; 4] = ["xray", "singbox", "snell", "mieru"];
+
+fn kernel_control_action_valid(action: &str) -> bool {
+    matches!(action, "start" | "stop" | "restart" | "remove" | "uninstall")
 }
 
 /// inboundCount comes from one GROUP BY subquery joined in, not a
@@ -107,7 +128,7 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
                     "version": ver,
                     "installedVersion": inst_ver,
                     "status": db_status,
-                    "lastError": last_err,
+                    "lastError": sanitize_kernel_last_error(&last_err),
                     "synced": !cfg_hash.is_empty() && cfg_hash == app_hash,
                     "enabled": enabled,
                     "inboundCount": ib_count,
@@ -359,15 +380,48 @@ async fn resolve_and_pin_kernel(
     Ok(resolved)
 }
 
-pub async fn kernel_install(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn kernel_install(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(denied) = kernel_admin_denied(&auth) {
+        return denied;
+    }
     let node_id = i64_field(&req, &["nodeId"], 0);
-    let kernel_type = str_field(&req, &["kernelType", "type"]).to_ascii_lowercase();
+    let kernel_type = str_field(&req, &["kernelType", "type"]).trim().to_ascii_lowercase();
     let version = {
-        let v = str_field(&req, &["version"]);
+        let v = str_field(&req, &["version"]).trim().to_string();
         if v.is_empty() { "latest".into() } else { v }
     };
     if node_id <= 0 || kernel_type.is_empty() {
         return err_msg("服务器和内核类型不能为空");
+    }
+    // Unknown kernel types / malformed versions used to land as a
+    // node_kernel row first and only fail at sync, leaving a
+    // polluted record the precheck then had to report forever.
+    if !KNOWN_KERNEL_TYPES.contains(&kernel_type.as_str()) {
+        return err_msg(format!(
+            "不支持的内核类型: {kernel_type}（可选 {}）",
+            KNOWN_KERNEL_TYPES.join("/")
+        ));
+    }
+    if version != "latest" && !valid_kernel_version(&version) {
+        return err_msg(format!("非法内核版本号: {version}"));
+    }
+    {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        match conn.query_row(
+            "SELECT COUNT(*) FROM node WHERE id = ?1",
+            params![node_id],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(1) => {}
+            Ok(_) => return err_msg("服务器不存在，未安装内核"),
+            Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+        }
     }
     // "latest" (or an unpinned concrete version) is resolved against the
     // official release and pinned; the admin never hand-fills hashes.
@@ -381,19 +435,28 @@ pub async fn kernel_install(State(state): State<AppState>, Json(req): Json<Value
             return err_code(-2, "数据库错误");
         };
         let now = Utc::now().timestamp_millis();
-        conn.execute(
+        // Confirmed write: an ignored failure here used to fall
+        // through to the pre-existing row and report the old
+        // version as installed.
+        match conn.execute(
             "INSERT INTO node_kernel (node_id, kernel_type, version, status, enabled, created_time, updated_time)
              VALUES (?1, ?2, ?3, 'pending', 1, ?4, ?4)
-             ON CONFLICT(node_id, kernel_type) DO UPDATE SET version = excluded.version, updated_time = excluded.updated_time",
+             ON CONFLICT(node_id, kernel_type) DO UPDATE SET version = excluded.version, enabled = 1, updated_time = excluded.updated_time",
             params![node_id, kernel_type, version, now],
-        )
-        .ok();
-        conn.query_row(
-            "SELECT id FROM node_kernel WHERE node_id = ?1 AND kernel_type = ?2",
+        ) {
+            Ok(1) => {}
+            Ok(_) => return err_code(-2, "保存内核记录失败：未写入任何行"),
+            Err(e) => return err_code(-2, format!("保存内核记录失败: {e}")),
+        }
+        match conn.query_row(
+            "SELECT id, version FROM node_kernel WHERE node_id = ?1 AND kernel_type = ?2",
             params![node_id, kernel_type],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        ) {
+            Ok((id, stored)) if stored == version => id,
+            Ok(_) => return err_code(-2, "保存内核记录失败：写后校验版本不一致"),
+            Err(e) => return err_code(-2, format!("保存内核记录后读取失败: {e}")),
+        }
     };
 
     if kernel_id <= 0 {
@@ -403,8 +466,16 @@ pub async fn kernel_install(State(state): State<AppState>, Json(req): Json<Value
         if let Err(e) = sync_node_kernel(&state, kernel_id).await {
             return err_msg(format!("安装/同步内核失败: {e}"));
         }
+        ok(json!({ "id": kernel_id }))
+    } else {
+        // Saved but not installed: say so instead of plain success.
+        ok_with_sync_error(
+            json!({ "id": kernel_id }),
+            Some(format!(
+                "节点 {node_id} 离线，内核记录已保存但尚未安装（上线后需重新同步）"
+            )),
+        )
     }
-    ok(json!({ "id": kernel_id }))
 }
 
 pub async fn kernel_versions(Json(req): Json<Value>) -> ApiResult {
@@ -420,9 +491,25 @@ pub async fn kernel_versions(Json(req): Json<Value>) -> ApiResult {
     ok(json!(versions))
 }
 
-pub async fn kernel_control(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn kernel_control(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(denied) = kernel_admin_denied(&auth) {
+        return denied;
+    }
     let id = i64_field(&req, &["id"], 0);
-    let action = str_field(&req, &["action"]).to_ascii_lowercase();
+    let action = str_field(&req, &["action"]).trim().to_ascii_lowercase();
+    // Validate parameters before touching the DB/agent: an
+    // unsupported action must be refused as such even when the
+    // kernel id is also wrong, and never reach the node.
+    if id <= 0 {
+        return err_msg("内核 ID 不能为空");
+    }
+    if !kernel_control_action_valid(&action) {
+        return err_msg("不支持的内核操作（start/stop/restart/remove）");
+    }
     let (node_id, ktype) = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
@@ -444,8 +531,13 @@ pub async fn kernel_control(State(state): State<AppState>, Json(req): Json<Value
     let now = Utc::now().timestamp_millis();
 
     if action == "remove" || action == "uninstall" {
+        // Agent-side removal outcome is reported, not swallowed:
+        // the panel rows are deleted either way (operator intent),
+        // but a failed/offline agent removal means the binary and
+        // its inbounds may still be running on the node.
+        let mut sync_error: Option<String> = None;
         if state.ws.is_node_online(node_id).await {
-            let _ = state
+            match state
                 .ws
                 .send_command(
                     node_id,
@@ -453,25 +545,56 @@ pub async fn kernel_control(State(state): State<AppState>, Json(req): Json<Value
                     json!({ "type": ktype, "action": "remove" }),
                     Duration::from_secs(15),
                 )
-                .await;
-        }
-        if let Ok(mut conn) = state.db.get() {
-            if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-                let ib_ids: Vec<i64> = tx
-                    .prepare("SELECT id FROM node_inbound WHERE kernel_id = ?1")
-                    .ok()
-                    .and_then(|mut s| s.query_map(params![id], |r| r.get(0)).ok().map(|it| it.flatten().collect()))
-                    .unwrap_or_default();
-                for ibid in ib_ids {
-                    let _ = tx.execute("DELETE FROM node_inbound_counter WHERE inbound_id = ?1", params![ibid]);
-                    let _ = tx.execute("DELETE FROM node_inbound_relay WHERE inbound_id = ?1", params![ibid]);
-                }
-                let _ = tx.execute("DELETE FROM node_inbound WHERE kernel_id = ?1", params![id]);
-                let _ = tx.execute("DELETE FROM node_kernel WHERE id = ?1", params![id]);
-                let _ = tx.commit();
+                .await
+            {
+                Ok(r) if r.success => {}
+                Ok(r) => sync_error = Some(format!("节点上移除内核失败: {}", r.message)),
+                Err(e) => sync_error = Some(format!("节点上移除内核失败: {e}")),
             }
+        } else {
+            sync_error = Some(format!(
+                "节点 {node_id} 离线，面板记录已删除但节点上的内核未移除（上线后仍可能运行）"
+            ));
         }
-        return ok_empty();
+        let delete_result = (|| -> Result<(), String> {
+            let mut conn = state.db.get().map_err(|_| "数据库错误".to_string())?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("数据库事务开启失败: {e}"))?;
+            let ib_ids: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare("SELECT id FROM node_inbound WHERE kernel_id = ?1")
+                    .map_err(|e| format!("删除内核失败，未删除: {e}"))?;
+                let mapped = stmt
+                    .query_map(params![id], |r| r.get::<_, i64>(0))
+                    .map_err(|e| format!("删除内核失败，未删除: {e}"))?;
+                mapped
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("删除内核失败，未删除: {e}"))?
+            };
+            for ibid in ib_ids {
+                for sql in [
+                    "DELETE FROM node_inbound_counter WHERE inbound_id = ?1",
+                    "DELETE FROM node_inbound_relay WHERE inbound_id = ?1",
+                ] {
+                    tx.execute(sql, params![ibid])
+                        .map_err(|e| format!("删除内核失败，未删除: {e}"))?;
+                }
+            }
+            tx.execute("DELETE FROM node_inbound WHERE kernel_id = ?1", params![id])
+                .map_err(|e| format!("删除内核失败，未删除: {e}"))?;
+            match tx.execute("DELETE FROM node_kernel WHERE id = ?1", params![id]) {
+                Ok(1) => {}
+                Ok(_) => return Err("内核记录不存在，未删除".to_string()),
+                Err(e) => return Err(format!("删除内核失败，未删除: {e}")),
+            }
+            tx.commit()
+                .map_err(|e| format!("提交内核删除失败: {e}"))
+        })();
+        if let Err(e) = delete_result {
+            return err_code(-2, e);
+        }
+        return ok_with_sync_error(json!({ "id": id, "removed": true }), sync_error);
     }
 
     let resp = state
@@ -485,26 +608,50 @@ pub async fn kernel_control(State(state): State<AppState>, Json(req): Json<Value
         .await;
     match resp {
         Ok(r) if r.success => {
-            if let Ok(conn) = state.db.get() {
-                let new_status = match action.as_str() {
-                    "stop" => "stopped",
-                    _ => "running",
-                };
-                let enabled = if action == "stop" { 0 } else { 1 };
-                let _ = conn.execute(
+            // Persisted enabled/status is what survives a panel
+            // restart; an unrecorded stop would resurrect the
+            // kernel on the next sync under a success report.
+            let new_status = match action.as_str() {
+                "stop" => "stopped",
+                _ => "running",
+            };
+            let enabled = if action == "stop" { 0 } else { 1 };
+            let persisted = (|| -> Result<(), String> {
+                let conn = state.db.get().map_err(|_| "数据库错误".to_string())?;
+                match conn.execute(
                     "UPDATE node_kernel SET status = ?1, enabled = ?2, last_error = '', updated_time = ?3 WHERE id = ?4",
                     params![new_status, enabled, now, id],
-                );
+                ) {
+                    Ok(1) => Ok(()),
+                    Ok(_) => Err("内核记录不存在，状态未保存".to_string()),
+                    Err(e) => Err(format!("内核状态保存失败: {e}")),
+                }
+            })();
+            match persisted {
+                Ok(()) => ok(r.data.unwrap_or_else(|| json!({}))),
+                Err(e) => ok_with_sync_error(
+                    r.data.unwrap_or_else(|| json!({})),
+                    Some(format!("节点已执行 {action}，但{e}（重启后状态可能回退）")),
+                ),
             }
-            ok(r.data.unwrap_or_else(|| json!({})))
         }
         Ok(r) => err_msg(r.message),
         Err(e) => err_msg(e.to_string()),
     }
 }
 
-pub async fn kernel_logs(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+pub async fn kernel_logs(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    if let Some(denied) = kernel_admin_denied(&auth) {
+        return denied;
+    }
     let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("内核 ID 不能为空");
+    }
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
@@ -535,6 +682,146 @@ pub async fn kernel_logs(State(state): State<AppState>, Json(req): Json<Value>) 
         Ok(r) if r.success => ok(r.data.unwrap_or_else(|| json!({ "logs": [] }))),
         Ok(r) => err_msg(r.message),
         Err(e) => err_msg(e.to_string()),
+    }
+}
+
+
+/// Read-only stock check: every enabled local inbound through the
+/// same validation render runs, all problems listed (render itself
+/// stops at the first and blocks the whole kernel sync). Lets the
+/// operator clean legacy rows before/after an upgrade instead of
+/// discovering them one `last_error` at a time.
+/// Authoritative counting口径 for precheck issues, computed
+/// server-side so every client counts the same way: `issueCount`
+/// is per-problem (one inbound can carry several),
+/// `affectedInboundCount` is distinct inboundId>0,
+/// `kernelLevelIssueCount` is inboundId==0 entries (download
+/// spec / stats port / port-mux), and `affectedKernelCount`
+/// dedupes those by (node, kernel, type) — port-mux issues all
+/// share kernelId 0, so deduping on kernelId alone would collapse
+/// different nodes' mux problems into one. `checked` is only the
+/// enabled inbounds on enabled kernels; it is the scope, never
+/// the denominator of the issue counts (orphan/mux/kernel-level
+/// issues sit outside it).
+fn precheck_summary(checked: usize, issues: &[Value]) -> Value {
+    let mut affected_inbounds: HashSet<i64> = HashSet::new();
+    let mut affected_kernels: HashSet<(i64, i64, String)> = HashSet::new();
+    let (mut sync_block, mut start_failure, mut notice, mut other) = (0usize, 0usize, 0usize, 0usize);
+    let mut kernel_level = 0usize;
+    for issue in issues {
+        let inbound_id = issue.get("inboundId").and_then(|v| v.as_i64()).unwrap_or(0);
+        if inbound_id > 0 {
+            affected_inbounds.insert(inbound_id);
+        } else {
+            kernel_level += 1;
+            affected_kernels.insert((
+                issue.get("nodeId").and_then(|v| v.as_i64()).unwrap_or(0),
+                issue.get("kernelId").and_then(|v| v.as_i64()).unwrap_or(0),
+                issue
+                    .get("kernelType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ));
+        }
+        match issue.get("category").and_then(|v| v.as_str()) {
+            Some("sync-block") => sync_block += 1,
+            Some("start-failure") => start_failure += 1,
+            Some("notice") => notice += 1,
+            _ => other += 1,
+        }
+    }
+    json!({
+        "checked": checked,
+        "issueCount": issues.len(),
+        "affectedInboundCount": affected_inbounds.len(),
+        "kernelLevelIssueCount": kernel_level,
+        "affectedKernelCount": affected_kernels.len(),
+        "byCategory": {
+            "syncBlock": sync_block,
+            "startFailure": start_failure,
+            "notice": notice,
+            "other": other,
+        },
+        // Honest coverage boundary: what a clean precheck does
+        // NOT prove. Render-side validation is covered (combo
+        // incl. fingerprint/gecko/congestion aliases, malformed
+        // stock JSON, kernel-type spelling, pinned download
+        // spec, whitelist incl. relay /0, hop conflicts, stats
+        // port, chain targets, Snell version mixing/empty PSK,
+        // SS empty password, fallbacks inconsistency, same-node
+        // port conflicts, port-mux stock, orphan inbounds); the
+        // items below need the node/agent or a real sync. A
+        // clean precheck is not a guarantee the rendered config
+        // starts: only a real sync proves that.
+        "coverage": {
+            "scope": "启用内核上的启用入站（另含孤儿入站与启用端口复用）；禁用内核与禁用入站不检查",
+            "notCovered": [
+                "禁用内核/禁用入站的存量问题（启用后才同步、才检查）",
+                "外部/远程源节点（不在本机内核渲染范围内）",
+                "节点在线状态与 agent 实际下发/应用结果",
+                "内核二进制实际下载（仅校验 pinned 下载规格存在，不联网下载）",
+                "节点上证书文件存在性/过期与 ACME 实际签发",
+                "内核进程实际启动结果（端口被节点上其他进程占用等运行时冲突）",
+            ],
+        },
+    })
+}
+
+/// Cap on issues returned in one precheck response. Counts in
+/// the summary are computed on the full set before truncation,
+/// so the banner totals stay exact while a pathological stock
+/// (thousands of broken inbounds, each with several issues and
+/// long reasons) cannot produce an unbounded response the
+/// inbound page then renders as thousands of DOM rows. The
+/// frontend already renders "list incomplete" when
+/// issueCount > listed; `truncated`/`listedCount` make it
+/// explicit for other clients.
+const PRECHECK_ISSUES_CAP: usize = 200;
+const PRECHECK_REASON_CAP: usize = 512;
+
+fn truncate_precheck_issues(issues: Vec<Value>) -> (Vec<Value>, bool) {
+    let truncated = issues.len() > PRECHECK_ISSUES_CAP;
+    let listed = issues
+        .into_iter()
+        .take(PRECHECK_ISSUES_CAP)
+        .map(|mut issue| {
+            if let Some(reason) = issue.get("reason").and_then(|v| v.as_str()) {
+                if reason.chars().count() > PRECHECK_REASON_CAP {
+                    let cut: String = reason.chars().take(PRECHECK_REASON_CAP).collect();
+                    issue["reason"] = json!(format!("{cut}…（已截断）"));
+                }
+            }
+            issue
+        })
+        .collect();
+    (listed, truncated)
+}
+
+pub async fn inbound_precheck(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+) -> ApiResult {
+    if let Some(denied) = kernel_admin_denied(&auth) {
+        return denied;
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    match precheck_enabled_inbounds(&conn) {
+        Ok((checked, issues)) => {
+            // Summary counts the full set; only the listed
+            // issues are capped.
+            let mut summary = precheck_summary(checked, &issues);
+            let (listed, truncated) = truncate_precheck_issues(issues);
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("listedCount".into(), json!(listed.len()));
+                obj.insert("truncated".into(), json!(truncated));
+                obj.insert("issues".into(), json!(listed));
+            }
+            ok(summary)
+        }
+        Err(e) => err_code(-2, e),
     }
 }
 
@@ -671,6 +958,165 @@ pub async fn inbound_list(State(state): State<AppState>) -> ApiResult {
 /// `decryption` for the server inbound, `encryption` for clients
 /// (share links / subscriptions / mihomo preview). An existing stored
 /// pair is kept, so edits don't rotate keys silently.
+///
+/// Reconcile the submitted halves against the stored row first.
+/// Returns `Ok(true)` only when a fresh pair must be generated on
+/// the node. The edit shapes that must never silently rotate or
+/// downgrade:
+/// - pair submitted: kept verbatim;
+/// - decryption-only edit of the stored decryption: the stored
+///   pair is restored, or — when the stock row itself is
+///   decryption-only — the decryption is kept as-is (no new pair,
+///   clients keep working; subscriptions skip the node until the
+///   client half is supplied);
+/// - encryption-only edit matching the stored client half: the
+///   stored decryption is restored; supplying the missing client
+///   half for a decryption-only row pairs the two;
+/// - a *new* decryption (or encryption) submitted without its
+///   paired half is an explicit error, never overwritten by the
+///   stored pair and never silently re-keyed;
+/// - `decryption: "none"` is an explicit off, even when a stale
+///   `encryption` or the toggle rides along.
+fn reconcile_vless_encryption(
+    settings: &mut Value,
+    cur_settings: Option<&Value>,
+) -> Result<bool, String> {
+    let valid = |v: Option<&Value>| {
+        v.and_then(|x| x.as_str())
+            .map(str::trim)
+            .is_some_and(|x| x.starts_with("mlkem768x25519plus."))
+    };
+    let text = |v: Option<&Value>| {
+        v.and_then(|x| x.as_str()).map(str::trim).unwrap_or("").to_string()
+    };
+    let dec = text(settings.get("decryption"));
+    let enc = text(settings.get("encryption"));
+    // The bare toggle in any stored spelling (bool, 0/1,
+    // "true"/"false"/...): reading only `as_bool` silently
+    // dropped a `"true"` flag and saved plaintext VLESS.
+    // A malformed flag is an explicit error, never guessed.
+    let toggle = match settings.get("vlessEncryption") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Err("settings.vlessEncryption 必须是布尔值".into()),
+        },
+        Some(Value::String(t)) => match t.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "no" | "off" | "none" => false,
+            "1" | "true" | "yes" | "on" => true,
+            _ => return Err("settings.vlessEncryption 必须是布尔值".into()),
+        },
+        Some(_) => return Err("settings.vlessEncryption 必须是布尔值".into()),
+    };
+    let cur_dec = cur_settings.map(|c| text(c.get("decryption"))).unwrap_or_default();
+    let cur_enc = cur_settings.map(|c| text(c.get("encryption"))).unwrap_or_default();
+    let cur_dec_valid = valid(cur_settings.and_then(|c| c.get("decryption")));
+    let cur_enc_valid = valid(cur_settings.and_then(|c| c.get("encryption")));
+    let dec_valid = valid(settings.get("decryption"));
+    let enc_valid = valid(settings.get("encryption"));
+
+    // Malformed (non-string) halves are validate_inbound_combo's
+    // to reject by field name; do not paper over them here.
+    for key in ["decryption", "encryption"] {
+        if matches!(settings.get(key), Some(v) if !v.is_null() && !v.is_string()) {
+            if let Some(obj) = settings.as_object_mut() {
+                obj.remove("vlessEncryption");
+            }
+            return Ok(false);
+        }
+    }
+
+    if dec.eq_ignore_ascii_case("none") {
+        // Explicit off wins over a stale client half and the toggle.
+        if let Some(obj) = settings.as_object_mut() {
+            obj.remove("vlessEncryption");
+            obj.remove("encryption");
+            obj.insert("decryption".into(), json!("none"));
+        }
+        return Ok(false);
+    }
+    if let Some(obj) = settings.as_object_mut() {
+        obj.remove("vlessEncryption");
+    }
+
+    if dec_valid && enc_valid {
+        return Ok(false);
+    }
+    if dec_valid {
+        // Decryption-only submission. An invalid non-empty client
+        // half is left for combo validation to reject.
+        if !enc.is_empty() && !enc.eq_ignore_ascii_case("none") {
+            return Ok(false);
+        }
+        if cur_dec_valid && cur_dec == dec {
+            if cur_enc_valid {
+                settings["encryption"] = json!(cur_enc);
+            } else if let Some(obj) = settings.as_object_mut() {
+                // Stock decryption-only row: keep it exactly,
+                // never generate a replacement pair on edit.
+                obj.remove("encryption");
+            }
+            return Ok(false);
+        }
+        return Err(
+            "提交了新的 VLESS Encryption decryption 但缺少配对的 encryption，已拒绝保存（不会用存量密钥覆盖，也不会静默换钥）；请同时提交配对的 encryption，或清空 decryption 后开启 Encryption 重新生成"
+                .into(),
+        );
+    }
+    if enc_valid {
+        // Encryption-only submission. A garbage decryption is left
+        // for combo validation; "auto"/absent means "pair it up".
+        if !dec.is_empty() && dec != "auto" {
+            return Ok(false);
+        }
+        if cur_enc_valid && cur_enc == enc && cur_dec_valid {
+            settings["decryption"] = json!(cur_dec);
+            return Ok(false);
+        }
+        if cur_dec_valid && !cur_enc_valid {
+            // Operator supplies the missing client half for a
+            // decryption-only row: keep both, no downgrade.
+            settings["decryption"] = json!(cur_dec);
+            return Ok(false);
+        }
+        return Err(
+            "提交了 VLESS Encryption encryption 但缺少配对的 decryption，已拒绝保存（不会用存量密钥覆盖，也不会静默换钥）；请同时提交配对的 decryption，或清空 encryption 后开启 Encryption 重新生成"
+                .into(),
+        );
+    }
+    if dec == "auto" || toggle {
+        if cur_dec_valid && cur_enc_valid {
+            // Toggle stayed on across an edit: keep the stored pair.
+            settings["decryption"] = json!(cur_dec);
+            settings["encryption"] = json!(cur_enc);
+            return Ok(false);
+        }
+        if toggle && dec != "auto" && cur_dec_valid && !cur_enc_valid {
+            // Edit of a decryption-only row with the toggle on and
+            // no explicit regeneration request: keep the decryption.
+            settings["decryption"] = json!(cur_dec);
+            if let Some(obj) = settings.as_object_mut() {
+                obj.remove("encryption");
+            }
+            return Ok(false);
+        }
+        if toggle && dec != "auto" && cur_enc_valid && !cur_dec_valid {
+            return Err(
+                "存量入站只有 VLESS Encryption encryption、缺少 decryption，无法配对，已拒绝保存；请提交配对的 decryption，或关闭 Encryption 后重新开启生成新密钥对"
+                    .into(),
+            );
+        }
+        // Explicit "auto" (or a fresh toggle with nothing stored)
+        // is the one shape that generates a new pair.
+        return Ok(true);
+    }
+    // No halves, no toggle: Encryption off (or an invalid half
+    // combo validation will reject). Nothing to reconcile.
+    Ok(false)
+}
+
 async fn ensure_vless_encryption(
     state: &AppState,
     node_id: i64,
@@ -681,38 +1127,8 @@ async fn ensure_vless_encryption(
     if protocol != "vless" {
         return Ok(());
     }
-    let dec = settings.get("decryption").and_then(|v| v.as_str()).unwrap_or("");
-    // Editing an existing Encryption inbound resubmits the stored
-    // `decryption` (not "auto") and no `encryption` half; that must still
-    // count as wanted so the stored pair is restored below instead of
-    // saving settings with the client half dropped.
-    let want = dec == "auto"
-        || dec.starts_with("mlkem768x25519plus.")
-        || settings
-            .get("encryption")
-            .and_then(|v| v.as_str())
-            .is_some_and(|v| v.starts_with("mlkem768x25519plus."))
-        || settings.get("vlessEncryption").and_then(|v| v.as_bool()).unwrap_or(false);
-    if let Some(obj) = settings.as_object_mut() {
-        obj.remove("vlessEncryption");
-    }
-    if !want {
+    if !reconcile_vless_encryption(settings, cur_settings)? {
         return Ok(());
-    }
-    let valid = |v: &Value, key: &str| {
-        v.get(key)
-            .and_then(|x| x.as_str())
-            .is_some_and(|x| x.starts_with("mlkem768x25519plus."))
-    };
-    if valid(settings, "decryption") && valid(settings, "encryption") {
-        return Ok(());
-    }
-    if let Some(cur) = cur_settings {
-        if valid(cur, "decryption") && valid(cur, "encryption") {
-            settings["decryption"] = cur["decryption"].clone();
-            settings["encryption"] = cur["encryption"].clone();
-            return Ok(());
-        }
     }
     if node_id <= 0 {
         return Err("启用 VLESS Encryption 需要先选择服务器".into());
@@ -996,7 +1412,7 @@ const MODELED_SETTINGS_KEYS: &[&str] = &[
     "snellVersion", "snellMode", "masquerade", "obfsPassword", "obfsType",
     "obfsMinPacketSize", "obfsMaxPacketSize", "geckoMinPacketSize",
     "geckoMaxPacketSize", "portHopping", "username",
-    "alterId", "cipher", "decryption", "packetEncoding",
+    "alterId", "cipher", "decryption", "encryption", "packetEncoding",
     "supportX25519Mlkem768", "udp", "udpOverTcp", "udpOverTcpVersion",
     "multiplex", "tcpFastOpen", "privateKey", "peerPrivateKey",
     "peerAddress", "mtu", "mieruMultiplexing", "mieruHandshakeMode",
@@ -1005,9 +1421,11 @@ const MODELED_SETTINGS_KEYS: &[&str] = &[
     "insecureConcurrency", "reuse", "userkey",
     "globalPadding", "authenticatedLength",
     "up", "down", "ignoreClientBandwidth", "bbrProfile", "hopInterval",
-    "authTimeout", "zeroRtt", "heartbeat", "udpOverStream",
+    "authTimeout", "zeroRtt", "heartbeat", "heartbeat-interval",
+    "heartbeat_interval", "udpOverStream",
     "portRange", "trafficPattern", "dnsStrategy", "listen",
-    "preSharedKey", "reserved", "keepalive", "dns", "allowedIps",
+    "preSharedKey", "address", "obfsHost", "udpRelayMode", "disableSni",
+    "reserved", "keepalive", "dns", "allowedIps",
     "aid", "security", "obfs", "obfs_type", "gecko_min_packet_size",
     "gecko_max_packet_size", "minPacketSize", "maxPacketSize",
     "congestion", "congestion_control", "extra_headers",
@@ -1018,22 +1436,98 @@ const MODELED_SETTINGS_KEYS: &[&str] = &[
     "udp_over_stream", "port-range", "traffic-pattern",
     "dns_strategy", "dns-strategy", "presharedKey", "pre_shared_key",
     "persistentKeepalive", "persistent-keepalive", "allowed_ips",
-    "allowedIPs",
+    "allowedIPs", "localAddress", "addresses", "obfsMode", "obfs-mode",
+    "obfs-host", "udp_relay_mode", "disable-sni", "disable_sni",
+    "packet-encoding", "packet_encoding", "support-x25519mlkem768",
+    "tcp-fast-open", "tfo",
+    // Stored aliases the render/import paths still read: clearing
+    // the modeled field in the form must clear these too, or the
+    // alias resurrects the cleared value on the next render.
+    "obfs-password", "obfs_password", "obfs-type",
+    "obfs_min_packet_size", "obfs_max_packet_size",
+    "ports", "mport", "global-padding", "authenticated-length",
+    "hop-interval", "auth-timeout", "zeroRttHandshake",
+    "zero_rtt_handshake", "zero-rtt", "udp-over-stream",
+    "padding_scheme", "version", "dualStack", "dual_stack", "dual-stack",
+    "listenIPAddress",
+    "peerPreSharedKey", "persistentKeepaliveInterval", "dnsServers",
+    "upMbps", "up_mbps", "up-mbps", "downMbps", "down_mbps",
+    "down-mbps", "multiplexOpts", "multiplex-opts", "multiplex_opts",
+    "smux", "psk", "port-hopping", "port_hopping",
+    "idle_session_check_interval", "idle-session-check-interval",
+    "idle_session_timeout", "idle-session-timeout",
+    "min_idle_session", "min-idle-session", "alter_id", "alter-id",
+    // Frontend alias spellings (presets.ts *_ALIAS_KEYS): the form
+    // loads these into the canonical field, so a cleared field
+    // must strip the alias too or it resurrects on render.
+    "allowed-ips", "allowedips", "bbr-profile", "congestion-control",
+    // Congestion aliases render now reads (mihomo
+    // congestion-controller, sing-box quic_congestion_control):
+    // clearing the form field must strip these too.
+    "congestion-controller", "congestion_controller",
+    "quicCongestionControl", "quic_congestion_control",
+    "quic-congestion-control",
+    "dns-server", "dns-servers", "dnsServer", "dns_servers", "extra-headers",
+    "gecko-max-packet-size", "gecko-min-packet-size", "handshake-mode",
+    "handshakeMode", "ignore-client-bandwidth", "insecure-concurrency",
+    "max-packet-size", "max_packet_size", "mieru-handshake-mode",
+    "mieru-multiplexing", "mieru_handshake_mode", "mieru_multiplexing",
+    "min-packet-size", "min_packet_size", "mode", "multiplexing",
+    "obfs-max-packet-size", "obfs-min-packet-size", "peer-address",
+    "peer-private-key", "peer_address", "persistent-keepalive-interval",
+    "persistent_keepalive_interval", "pre-shared-key", "preshared-key",
+    "presharedkey", "peer-pre-shared-key", "private-key", "snell-mode", "snell_mode",
+    "ss-subscription-users", "ss_subscription_users",
+    "supportX25519MLKEM768", "support_x25519_mlkem768", "tcp_fast_open",
+    // Type-specific obfs passwords + bandwidth unit aliases the
+    // render/subscription layers read: clearing the modeled
+    // field must strip these or they resurrect on render.
+    "geckoPassword", "gecko-password", "gecko_password",
+    "salamanderPassword", "salamander-password", "salamander_password",
+    "uploadBandwidth", "upload-bandwidth", "upload_bandwidth",
+    "downloadBandwidth", "download-bandwidth", "download_bandwidth",
+    "traffic_pattern", "udp-over-tcp-version", "udp-relay-mode",
+    "udp_over_tcp_version", "user", "user-key", "user_key",
 ];
-const DERIVED_SETTINGS_KEYS: &[&str] = &["publicKey", "peerPublicKey", "encryption"];
+const DERIVED_SETTINGS_KEYS: &[&str] = &["publicKey", "peerPublicKey"];
 const MODELED_SECURITY_KEYS: &[&str] = &[
     "type", "sni", "alpn", "fingerprint", "certFingerprint", "certMode",
     "certFile", "keyFile", "realityDest", "realityPrivateKey",
     "realityShortIds", "realityMinClientVer", "realityXver",
     "shadowTlsPassword", "shadowTlsVersion", "shadowTlsHandshakeHost",
-    "shadowTlsFingerprint", "acmeEmail", "acmeDns", "acmeDnsKey",
-    "acmeDnsSecret", "serverName", "pinSHA256",
+    "shadowTlsHandshakePort", "shadowTlsFingerprint", "acmeEmail",
+    "acmeDns", "acmeDnsKey", "acmeDnsSecret", "serverName", "pinSHA256",
+    "shortIds",
+    // Stored aliases of the modeled security fields above.
+    "dest", "privateKey", "minClientVer", "certPath", "keyPath",
+    "serverNames", "realityShortId", "shortId",
+    // Frontend alias spellings (presets.ts *_ALIAS_KEYS): the form
+    // loads these into the canonical field, so a cleared field
+    // must strip the alias too or it resurrects on render.
+    "cert-fingerprint", "cert-mode", "certificateFingerprint",
+    "client-fingerprint", "clientFingerprint", "fp", "password", "pcs",
+    "servername", "shadow-tls-fingerprint", "shadow-tls-handshake-host",
+    "shadow-tls-handshake-port", "shadow-tls-version", "shadow_tls_version",
+    "shadow_tls_password", "shadow-tls-password", "tlsHost", "version",
+    "shadow_tls_handshake_host", "shadow_tls_handshake_port",
+    "shadow_tls_fingerprint",
+    // Skip-verify flag aliases (form models `insecure`).
+    "insecure", "allowInsecure", "allow-insecure", "skipCertVerify",
+    "skip-cert-verify",
+    "xver",
 ];
-const DERIVED_SECURITY_KEYS: &[&str] = &["realityPublicKey", "acmeDnsSet"];
+const DERIVED_SECURITY_KEYS: &[&str] = &["realityPublicKey", "publicKey", "acmeDnsSet"];
 const MODELED_TRANSPORT_KEYS: &[&str] = &[
     "type", "path", "host", "headers", "maxEarlyData", "serviceName",
     "authority", "multiMode", "mode",
     "max_early_data", "max-early-data", "multi_mode",
+    "grpcAuthority", "multi-mode",
+    // Frontend alias spellings (presets.ts *_ALIAS_KEYS): the form
+    // loads these into the canonical field, so a cleared field
+    // must strip the alias too or it resurrects on render.
+    "grpc-service-name", "service-name", "service_name", "ws-path", "wsHost",
+    "ws_path", "ws-host", "ws_host", "grpc-authority",
+    "grpc_authority", "multimode",
 ];
 
 fn merge_preserved_object(
@@ -1087,24 +1581,95 @@ fn strip_clear_markers(mut v: Value) -> Value {
 /// code 0 with a warning `msg` (the form toasts non-default msg)
 /// plus `syncError`, instead of silently keeping the old running
 /// config while the UI claims 已下发.
+/// Code-0 response with a warning `msg` (the form toasts
+/// non-default msg) for partial/warning outcomes that are not
+/// kernel-delivery failures.
+fn ok_with_warning(mut data: Value, warning: Option<String>) -> ApiResult {
+    match warning {
+        None => ok(data),
+        Some(w) => {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("warning".into(), json!(w));
+            }
+            Json(flyx_common::api::ApiResponse {
+                code: 0,
+                msg: w,
+                ts: Utc::now().timestamp_millis(),
+                data: Some(data),
+            })
+        }
+    }
+}
+
 fn ok_saved(id: i64, sync_error: Option<String>) -> ApiResult {
+    ok_with_sync_error(json!({ "id": id }), sync_error)
+}
+
+/// Code-0 response whose payload is saved but whose kernel
+/// delivery failed: warning `msg` plus `syncError` in the data,
+/// so no caller can read it as plain success.
+fn ok_with_sync_error(mut data: Value, sync_error: Option<String>) -> ApiResult {
     match sync_error {
-        None => ok(json!({ "id": id })),
-        Some(e) => Json(flyx_common::api::ApiResponse {
-            code: 0,
-            msg: format!("已保存，但下发到节点失败（节点仍运行旧配置）: {e}"),
-            ts: Utc::now().timestamp_millis(),
-            data: Some(json!({ "id": id, "syncError": e })),
-        }),
+        None => ok(data),
+        Some(e) => {
+            let msg = format!("已保存，但下发到节点失败（节点仍运行旧配置）: {e}");
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("syncError".into(), json!(e));
+            }
+            Json(flyx_common::api::ApiResponse {
+                code: 0,
+                msg,
+                ts: Utc::now().timestamp_millis(),
+                data: Some(data),
+            })
+        }
+    }
+}
+
+/// Sync one kernel and report the outcome honestly: an
+/// offline node is a sync error, not a silent skip — the row
+/// is saved but the node keeps running the old config until
+/// it reconnects and something re-syncs it. `kernel_id <= 0`
+/// (external/manual rows) has nothing to sync.
+async fn sync_kernel_reporting(
+    state: &AppState,
+    kernel_id: i64,
+    node_id: i64,
+) -> Option<String> {
+    if kernel_id <= 0 {
+        return None;
+    }
+    if !state.ws.is_node_online(node_id).await {
+        return Some(format!(
+            "节点 {node_id} 离线，配置未下发（节点仍运行旧配置，上线后需重新同步）"
+        ));
+    }
+    sync_node_kernel(state, kernel_id)
+        .await
+        .err()
+        .map(|e| e.to_string())
+}
+
+/// Fold a primary sync error and chain-referencer errors into
+/// the single `syncError` the save responses carry.
+fn merge_sync_errors(primary: Option<String>, others: Vec<String>) -> Option<String> {
+    let mut all: Vec<String> = primary.into_iter().collect();
+    all.extend(others);
+    if all.is_empty() {
+        None
+    } else {
+        Some(all.join("; "))
     }
 }
 
 /// Save-time same-node port overlap check: the candidate's main
-/// port, Hysteria2 hopping range and Mieru portRange against
-/// every other local inbound on the node (main/mux ports and
-/// ranges). Enabled-vs-enabled and network-aware (TCP/UDP claims
-/// on one number coexist; mux-backed inbounds share the public
-/// mux port) — see render::check_port_overlap.
+/// port, port-hopping ranges (settings, transport and
+/// `extra.hopFrom/hopTo`) and Mieru portRange against every
+/// other local inbound on the node (main/mux ports and ranges,
+/// their `extra` included) — the same occupancy the stock
+/// precheck uses. Enabled-vs-enabled and network-aware (TCP/UDP
+/// claims on one number coexist; mux-backed inbounds share the
+/// public mux port) — see render::check_port_overlap.
 #[allow(clippy::too_many_arguments)]
 fn validate_port_overlap(
     conn: &rusqlite::Connection,
@@ -1116,6 +1681,7 @@ fn validate_port_overlap(
     mux_port: i64,
     transport: &Value,
     settings: &Value,
+    extra: &Value,
     enabled: bool,
 ) -> Result<(), String> {
     if node_id <= 0 {
@@ -1146,10 +1712,10 @@ fn validate_port_overlap(
         }
     }
     let candidate_occ =
-        inbound_port_occupancy(protocol, port, mux_port, transport, settings)?;
+        inbound_port_occupancy(protocol, port, mux_port, transport, settings, extra)?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, protocol, port, mux_port, transport, settings, enabled
+            "SELECT id, name, protocol, port, mux_port, transport, settings, enabled, extra
              FROM node_inbound
              WHERE node_id = ?1 AND source_id = 0 AND COALESCE(external, 0) = 0
                AND id != ?2",
@@ -1166,23 +1732,29 @@ fn validate_port_overlap(
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, i32>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })
         .map_err(|e| format!("端口冲突检查失败: {e}"))?;
     let mut others = Vec::new();
     for row in rows {
-        let (id, other_name, other_proto, other_port, other_mux, transport_s, settings_s, other_enabled) =
+        let (id, other_name, other_proto, other_port, other_mux, transport_s, settings_s, other_enabled, extra_s) =
             row.map_err(|e| format!("端口冲突检查失败: {e}"))?;
         let other_transport: Value =
             serde_json::from_str(&transport_s).unwrap_or_else(|_| json!({}));
         let other_settings: Value =
             serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
+        // Keep a string-encoded extra as a Value::String:
+        // occupancy's normalize_extra unwraps it, as render does.
+        let other_extra: Value =
+            serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({}));
         let occ = inbound_port_occupancy(
             &other_proto,
             other_port,
             other_mux,
             &other_transport,
             &other_settings,
+            &other_extra,
         )
         .map_err(|e| format!("同节点入站 {id}（{other_name}）{e}"))?;
         others.push((id, other_name, other_enabled != 0, other_mux, occ));
@@ -1193,12 +1765,49 @@ fn validate_port_overlap(
     )
 }
 
+/// A present numeric request field must actually be an integer
+/// (number or numeric string): `i64_field` alone folds garbage
+/// (`"abc"`, `443.9`, `true`) to the default, which for `port`
+/// silently auto-allocates/keeps a different port than asked.
+fn validate_int_field(req: &Value, key: &str) -> Result<(), String> {
+    match req.get(key) {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Number(n)) => {
+            if n.as_i64().is_some()
+                || n.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            {
+                Ok(())
+            } else {
+                Err(format!("{key} 必须是整数"))
+            }
+        }
+        Some(Value::String(t)) => {
+            let t = t.trim();
+            if t.is_empty() || t.parse::<i64>().is_ok() {
+                Ok(())
+            } else {
+                Err(format!("{key} 必须是整数"))
+            }
+        }
+        Some(_) => Err(format!("{key} 必须是整数")),
+    }
+}
+
 pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let mut kernel_id = i64_field(&req, &["kernelId"], 0);
     let mut node_id = i64_field(&req, &["nodeId"], 0);
     let kernel_type = str_field(&req, &["kernelType"]).to_ascii_lowercase();
     let name = str_field(&req, &["name"]);
-    let protocol = str_field(&req, &["protocol"]);
+    // Store the canonical lowercase protocol: validation and
+    // render lowercase before matching, but subscription/share
+    // layers match the stored spelling, so a "VLESS" create
+    // must not persist as a row only half the layers recognize.
+    let protocol = str_field(&req, &["protocol"]).to_ascii_lowercase();
+    for key in ["port", "sharePort", "rateUpMbps", "rateDownMbps"] {
+        if let Err(e) = validate_int_field(&req, key) {
+            return err_msg(e);
+        }
+    }
     let mut port = i64_field(&req, &["port"], 0);
     if name.is_empty() || protocol.is_empty() || !(0..=65535).contains(&port) {
         return err_msg("入站名称、协议不能为空，且端口需在 1-65535 之间（留空自动分配）");
@@ -1208,18 +1817,64 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
         return err_code(-2, "数据库错误");
     };
     if kernel_id <= 0 && node_id > 0 && !kernel_type.is_empty() {
-        kernel_id = conn
+        kernel_id = match conn
             .query_row(
                 "SELECT id FROM node_kernel WHERE node_id = ?1 AND kernel_type = ?2 LIMIT 1",
                 params![node_id, kernel_type],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+        {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                return err_msg(format!(
+                    "服务器 {node_id} 上不存在 {kernel_type} 内核，请先安装内核"
+                ));
+            }
+            Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+        };
+    }
+    // A create naming a kernel/node that does not exist (or a
+    // mismatched pair) would insert an orphan inbound that
+    // never syncs while reporting success: reject up front.
+    if kernel_id > 0 {
+        let kernel_node: Option<i64> = match conn
+            .query_row(
+                "SELECT node_id FROM node_kernel WHERE id = ?1",
+                params![kernel_id],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .optional()
+        {
+            Ok(row) => row,
+            Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+        };
+        let Some(kernel_node) = kernel_node else {
+            return err_msg(format!("内核 {kernel_id} 不存在，请重新选择"));
+        };
+        if node_id > 0 && node_id != kernel_node {
+            return err_msg(format!(
+                "内核 {kernel_id} 属于服务器 {kernel_node}，与所选服务器 {node_id} 不一致"
+            ));
+        }
+        node_id = kernel_node;
     }
-    if kernel_id > 0 && node_id == 0 {
-        node_id = conn
-            .query_row("SELECT node_id FROM node_kernel WHERE id = ?1", params![kernel_id], |r| r.get(0))
-            .unwrap_or(0);
+    if node_id > 0 {
+        let node_exists: Option<i64> = match conn
+            .query_row("SELECT id FROM node WHERE id = ?1", params![node_id], |r| {
+                r.get(0)
+            })
+            .optional()
+        {
+            Ok(row) => row,
+            Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+        };
+        if node_exists.is_none() {
+            return err_msg(format!("服务器 {node_id} 不存在，请重新选择"));
+        }
+    }
+    if kernel_id <= 0 || node_id <= 0 {
+        return err_msg("请选择服务器和内核（入站必须归属一个已安装的内核）");
     }
 
     // Port left empty in the UI: auto-allocate a free port from the
@@ -1291,6 +1946,7 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
             0,
             &transport_val,
             &settings,
+            &extra_val,
             bool_field(&req, &["enabled"], true),
         ) {
             return err_msg(e);
@@ -1349,17 +2005,9 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     let id = conn.last_insert_rowid();
     drop(conn);
 
-    let mut sync_error = None;
-    if kernel_id > 0 && state.ws.is_node_online(node_id).await {
-        if let Err(e) = sync_node_kernel(&state, kernel_id).await {
-            sync_error = Some(e.to_string());
-        }
-    }
+    let sync_error = sync_kernel_reporting(&state, kernel_id, node_id).await;
     let ref_errors = sync_chain_referencers(&state, id).await;
-    if sync_error.is_none() && !ref_errors.is_empty() {
-        sync_error = Some(ref_errors.join("; "));
-    }
-    ok_saved(id, sync_error)
+    ok_saved(id, merge_sync_errors(sync_error, ref_errors))
 }
 
 /// Transport on update: unmodeled stored keys preserved only when
@@ -1368,8 +2016,23 @@ fn merged_transport(req: &Value, cur_transport_s: &str) -> Value {
     let cur: Value = serde_json::from_str(cur_transport_s).unwrap_or_else(|_| json!({}));
     match req.get("transport") {
         Some(v) => {
-            let same_type = v.get("type").and_then(|t| t.as_str())
-                == cur.get("type").and_then(|t| t.as_str());
+            // Case/alias-insensitive: a stored "WS"/"websocket"
+            // is the same transport as a payload "ws", and its
+            // unmodeled keys must survive the edit.
+            let canon = |o: &Value| {
+                let t = o
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                match t.as_str() {
+                    "raw" => "tcp".to_string(),
+                    "websocket" => "ws".to_string(),
+                    _ => t,
+                }
+            };
+            let same_type = canon(v) == canon(&cur);
             if same_type {
                 merge_preserved_object(&cur, v.clone(), MODELED_TRANSPORT_KEYS, &[])
             } else {
@@ -1380,12 +2043,87 @@ fn merged_transport(req: &Value, cur_transport_s: &str) -> Value {
     }
 }
 
+/// Security on update: unmodeled stored keys preserved only when
+/// the security type is unchanged (they describe that security,
+/// e.g. Reality dest aliases or ShadowTLS knobs) — the same rule
+/// `merged_transport` applies, so switching tls -> reality (or
+/// back) cannot resurrect the old type's unmodeled residue.
+fn merged_security(req: &Value, cur_security: &Value) -> Value {
+    match req.get("security") {
+        Some(v) => {
+            let type_of = |o: &Value| {
+                let t = o
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if t.is_empty() { "none".to_string() } else { t }
+            };
+            if type_of(v) == type_of(cur_security) {
+                merge_preserved_object(
+                    cur_security,
+                    v.clone(),
+                    MODELED_SECURITY_KEYS,
+                    DERIVED_SECURITY_KEYS,
+                )
+            } else {
+                strip_clear_markers(v.clone())
+            }
+        }
+        None => cur_security.clone(),
+    }
+}
+
+/// An update payload naming a different protocol than the stored
+/// row is an explicit error, never a silent ignore (the row would
+/// keep the old protocol while the operator believes it changed)
+/// and never a protocol rewrite (credentials/settings shapes are
+/// protocol-specific). Absent/empty protocol keeps the stored one.
+fn validate_update_protocol(req: &Value, stored: &str) -> Result<(), String> {
+    match req.get("protocol") {
+        None | Some(Value::Null) => Ok(()),
+        Some(v) => {
+            let Some(submitted) = v.as_str() else {
+                return Err("protocol 必须是字符串".into());
+            };
+            let submitted = submitted.trim();
+            if submitted.is_empty()
+                || submitted.eq_ignore_ascii_case(stored.trim())
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "入站协议不可修改：存量协议为 {}，提交协议为 {}，已拒绝保存（请新建入站）",
+                    stored.trim(),
+                    submitted
+                ))
+            }
+        }
+    }
+}
+
+/// Tags on update: an absent `tags` field keeps the stored tags
+/// (partial API edits must not wipe them), while an explicitly
+/// submitted value — including an empty array — replaces them.
+fn resolve_update_tags(req: &Value, stored: &str) -> String {
+    match req.get("tags") {
+        None => stored.to_string(),
+        Some(_) => encode_tags_field(req),
+    }
+}
+
 pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     if id <= 0 {
         return err_msg("入站ID不能为空");
     }
     let name = str_field(&req, &["name"]);
+    for key in ["port", "sharePort", "rateUpMbps", "rateDownMbps"] {
+        if let Err(e) = validate_int_field(&req, key) {
+            return err_msg(e);
+        }
+    }
     let mut port = i64_field(&req, &["port"], 0);
     if name.is_empty() || !(0..=65535).contains(&port) {
         return err_msg("入站名称不能为空且端口需在 1-65535 之间（留空保留原端口）");
@@ -1395,16 +2133,19 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     };
     let row: Option<InboundUpdateRow> = conn
         .query_row(
-            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host, transport, mux_port FROM node_inbound WHERE id = ?1",
+            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host, transport, mux_port, tags FROM node_inbound WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host, cur_transport_s, cur_mux_port)) = row else {
+    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host, cur_transport_s, cur_mux_port, cur_tags)) = row else {
         return err_msg("入站不存在");
     };
+    if let Err(e) = validate_update_protocol(&req, &protocol) {
+        return err_msg(e);
+    }
     // Port cleared while editing keeps the current port: silently moving
     // an existing inbound would break every issued share link/subscription.
     // (Create is the path where an empty port auto-allocates.)
@@ -1427,26 +2168,18 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
         ),
         None => cur_settings.clone(),
     };
-    if protocol == "shadowsocks" && !settings.get("method").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+    if protocol.eq_ignore_ascii_case("shadowsocks") && !settings.get("method").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
         if let Some(m) = cur_settings.get("method").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             settings["method"] = json!(m);
         }
     }
-    let mut security_val = match req.get("security") {
-        Some(v) => merge_preserved_object(
-            &cur_security,
-            v.clone(),
-            MODELED_SECURITY_KEYS,
-            DERIVED_SECURITY_KEYS,
-        ),
-        None => cur_security.clone(),
-    };
+    let mut security_val = merged_security(&req, &cur_security);
     ensure_inbound_credentials(&protocol, &mut settings, &mut security_val, Some(&cur_security));
     // Toggling per-subscription SS users changes who knows the server
     // PSK: in shared mode every subscriber held it, in per-user mode
     // it must not remain valid for them (and vice versa). Rotate the
     // server password unless the operator already changed it.
-    if protocol == "shadowsocks" {
+    if protocol.eq_ignore_ascii_case("shadowsocks") {
         let cur_method = cur_settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let new_method = settings.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let was = ss_subscription_users_enabled(&cur_settings, cur_method);
@@ -1535,6 +2268,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             cur_mux_port,
             &transport_val,
             &settings,
+            &extra_val,
             bool_field(&req, &["enabled"], true),
         ) {
             return err_msg(e);
@@ -1546,7 +2280,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
         }
     }
 
-    let _ = conn.execute(
+    let update_res = conn.execute(
         "UPDATE node_inbound SET name = ?1, port = ?2, listen = ?3, transport = ?4, security = ?5, settings = ?6, share_host = ?7, share_port = ?8, remark = ?9, relay_only = ?10, accept_proxy_protocol = ?11, relay_whitelist = ?12, whitelist_extra = ?13, enabled = ?14, rate_up_mbps = ?15, rate_down_mbps = ?16, tags = ?17, outbound_id = ?18, split_rules = ?19, default_block = ?20, outbound_ip_strategy = ?21, updated_time = ?22, extra = ?23, share_address_mode = ?24 WHERE id = ?25",
         params![
             name,
@@ -1568,7 +2302,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
             i64_field(&req, &["rateUpMbps"], 0),
             i64_field(&req, &["rateDownMbps"], 0),
-            encode_tags_field(&req),
+            resolve_update_tags(&req, &cur_tags),
             outbound_id,
             split_rules,
             default_block,
@@ -1579,19 +2313,16 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             id,
         ],
     );
+    match update_res {
+        Ok(1) => {}
+        Ok(_) => return err_msg("入站不存在，未保存"),
+        Err(e) => return err_code(-2, format!("更新入站失败，未保存: {e}")),
+    }
     drop(conn);
 
-    let mut sync_error = None;
-    if kernel_id > 0 && state.ws.is_node_online(node_id).await {
-        if let Err(e) = sync_node_kernel(&state, kernel_id).await {
-            sync_error = Some(e.to_string());
-        }
-    }
+    let sync_error = sync_kernel_reporting(&state, kernel_id, node_id).await;
     let ref_errors = sync_chain_referencers(&state, id).await;
-    if sync_error.is_none() && !ref_errors.is_empty() {
-        sync_error = Some(ref_errors.join("; "));
-    }
-    ok_saved(id, sync_error)
+    ok_saved(id, merge_sync_errors(sync_error, ref_errors))
 }
 
 /// Re-sync kernels whose inbounds chain to `target_id` (default
@@ -1614,7 +2345,10 @@ async fn sync_chain_referencers(state: &AppState, target_id: i64) -> Vec<String>
         let rows: Vec<(i64, i64, i64, String)> = match stmt.query_map(params![target_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         }) {
-            Ok(it) => it.flatten().collect(),
+            Ok(it) => match it.collect::<Result<Vec<_>, _>>() {
+                Ok(rows) => rows,
+                Err(_) => return vec!["数据库错误，链式引用入站未下发".into()],
+            },
             Err(_) => return vec!["数据库错误，链式引用入站未下发".into()],
         };
         let mut seen = std::collections::HashSet::new();
@@ -1638,11 +2372,11 @@ async fn sync_chain_referencers(state: &AppState, target_id: i64) -> Vec<String>
     };
     let mut errors = Vec::new();
     for (kid, nid) in kernels {
-        if state.ws.is_node_online(nid).await {
-            if let Err(e) = sync_node_kernel(state, kid).await {
-                tracing::warn!(kernel_id = kid, target = target_id, error = %e, "sync chain referencer failed");
-                errors.push(format!("链式引用入站下发失败: {e}"));
-            }
+        // Offline referencer nodes keep the stale chain
+        // outbound: that is a sync error to surface, not a skip.
+        if let Some(e) = sync_kernel_reporting(state, kid, nid).await {
+            tracing::warn!(kernel_id = kid, target = target_id, error = %e, "sync chain referencer failed");
+            errors.push(format!("链式引用入站下发失败: {e}"));
         }
     }
     errors
@@ -1658,42 +2392,62 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
             Ok(t) => t,
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        let row: Option<(i64, i64)> = tx
+        let row: Option<(i64, i64)> = match tx
             .query_row("SELECT kernel_id, node_id FROM node_inbound WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
-            .ok()
-            .flatten();
-
-        let relays: Vec<(i64, i64)> = tx
-            .prepare(
+        {
+            Ok(row) => row,
+            Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+        };
+        if row.is_none() {
+            return err_msg("入站不存在");
+        }
+        let relays: Vec<(i64, i64)> = {
+            let mut stmt = match tx.prepare(
                 "SELECT nir.forward_id, COALESCE(fp.node_id, 0)
                  FROM node_inbound_relay nir
                  LEFT JOIN forward_port fp ON fp.forward_id = nir.forward_id
                  WHERE nir.inbound_id = ?1 AND nir.managed = 1",
-            )
-            .ok()
-            .and_then(|mut s| {
-                s.query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-                    .ok()
-                    .map(|it| it.flatten().collect())
-            })
-            .unwrap_or_default();
+            ) {
+                Ok(stmt) => stmt,
+                Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+            };
+            let mapped = match stmt.query_map(params![id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                Ok(mapped) => mapped,
+                Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+            };
+            match mapped.collect::<Result<Vec<_>, _>>() {
+                Ok(rows) => rows,
+                Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+            }
+        };
 
         let mut r_nodes = HashSet::new();
         for (fid, nid) in relays {
             if nid > 0 {
                 r_nodes.insert(nid);
             }
-            let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![fid]);
-            let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![fid]);
-            let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![fid]);
-            let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![fid]);
+            for sql in [
+                "DELETE FROM forward_port WHERE forward_id = ?1",
+                "DELETE FROM nft_rule_binding WHERE forward_id = ?1",
+                "DELETE FROM nft_counter_state WHERE forward_id = ?1",
+                "DELETE FROM forward WHERE id = ?1",
+            ] {
+                if let Err(e) = tx.execute(sql, params![fid]) {
+                    return err_code(-2, format!("删除入站中继失败，未删除: {e}"));
+                }
+            }
         }
-        if row.is_none() {
-            return err_msg("入站不存在");
+        for sql in [
+            "DELETE FROM node_inbound_relay WHERE inbound_id = ?1",
+            "DELETE FROM node_inbound_counter WHERE inbound_id = ?1",
+        ] {
+            if let Err(e) = tx.execute(sql, params![id]) {
+                return err_code(-2, format!("删除入站失败，未删除: {e}"));
+            }
         }
-        let _ = tx.execute("DELETE FROM node_inbound_relay WHERE inbound_id = ?1", params![id]);
-        let _ = tx.execute("DELETE FROM node_inbound_counter WHERE inbound_id = ?1", params![id]);
         match tx.execute("DELETE FROM node_inbound WHERE id = ?1", params![id]) {
             Ok(0) => return err_msg("入站不存在"),
             Ok(_) => {}
@@ -1705,37 +2459,68 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
         (row, r_nodes)
     };
 
+    // The row is deleted; a failed/offline re-sync means the
+    // node still serves the deleted inbound (and chain
+    // referencers still dial it). Report syncError instead of
+    // plain success.
+    let mut sync_errors: Vec<String> = Vec::new();
     for nid in relay_nodes {
-        if state.ws.is_node_online(nid).await {
-            let _ = sync_node_nft_forwards(&state, nid).await;
+        if !state.ws.is_node_online(nid).await {
+            sync_errors.push(format!(
+                "节点 {nid} 离线，中继转发规则未下发删除（节点仍运行旧规则）"
+            ));
+        } else if let Err(e) = sync_node_nft_forwards(&state, nid).await {
+            sync_errors.push(format!("中继转发规则下发删除失败: {e}"));
         }
     }
     if let Some((kid, nid)) = row {
-        if kid > 0 && state.ws.is_node_online(nid).await {
-            let _ = sync_node_kernel(&state, kid).await;
+        if let Some(e) = sync_kernel_reporting(&state, kid, nid).await {
+            sync_errors.push(e);
         }
     }
-    let _ = sync_chain_referencers(&state, id).await;
-    ok_empty()
+    sync_errors.extend(sync_chain_referencers(&state, id).await);
+    ok_saved(id, merge_sync_errors(None, sync_errors))
 }
 
 pub async fn inbound_batch_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let ids = i64_vec_field(&req, "ids");
     let mut success_count = 0usize;
     let mut failures: Vec<Value> = Vec::new();
+    let mut sync_errors: Vec<Value> = Vec::new();
     for id in ids {
         let resp = inbound_delete(State(state.clone()), Json(json!({"id": id}))).await;
         if resp.0.code == 0 {
             success_count += 1;
+            if let Some(e) = resp
+                .0
+                .data
+                .as_ref()
+                .and_then(|d| d.get("syncError"))
+                .and_then(|v| v.as_str())
+            {
+                sync_errors.push(json!({ "id": id, "message": e }));
+            }
         } else {
             failures.push(json!({ "id": id, "message": resp.0.msg }));
         }
     }
-    ok(json!({
-        "successCount": success_count,
-        "failCount": failures.len(),
-        "failures": failures,
-    }))
+    let warning = if sync_errors.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "已保存，但 {} 个入站下发到节点失败（节点仍运行旧配置）",
+            sync_errors.len()
+        ))
+    };
+    ok_with_warning(
+        json!({
+            "successCount": success_count,
+            "failCount": failures.len(),
+            "failures": failures,
+            "syncErrors": sync_errors,
+        }),
+        warning,
+    )
 }
 
 pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1761,13 +2546,16 @@ pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value
         Err(e) => return err_code(-2, format!("更新入站状态失败: {e}")),
     }
     drop(conn);
+    // Saved but not delivered (offline / apply failure) must
+    // not read as success: the node keeps the old enabled state.
+    let mut sync_errors: Vec<String> = Vec::new();
     if let Some((kid, nid)) = row {
-        if kid > 0 && state.ws.is_node_online(nid).await {
-            let _ = sync_node_kernel(&state, kid).await;
+        if let Some(e) = sync_kernel_reporting(&state, kid, nid).await {
+            sync_errors.push(e);
         }
     }
-    let _ = sync_chain_referencers(&state, id).await;
-    ok_empty()
+    sync_errors.extend(sync_chain_referencers(&state, id).await);
+    ok_saved(id, merge_sync_errors(None, sync_errors))
 }
 
 pub async fn inbound_batch_toggle(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1775,31 +2563,78 @@ pub async fn inbound_batch_toggle(State(state): State<AppState>, Json(req): Json
     let enabled = bool_field(&req, &["enabled"], true);
     let mut success_count = 0usize;
     let mut failures: Vec<Value> = Vec::new();
+    let mut sync_errors: Vec<Value> = Vec::new();
     for id in ids {
         let resp =
             inbound_toggle(State(state.clone()), Json(json!({"id": id, "enabled": enabled}))).await;
         if resp.0.code == 0 {
             success_count += 1;
+            if let Some(e) = resp
+                .0
+                .data
+                .as_ref()
+                .and_then(|d| d.get("syncError"))
+                .and_then(|v| v.as_str())
+            {
+                sync_errors.push(json!({ "id": id, "message": e }));
+            }
         } else {
             failures.push(json!({ "id": id, "message": resp.0.msg }));
         }
     }
-    ok(json!({
-        "successCount": success_count,
-        "failCount": failures.len(),
-        "failures": failures,
-    }))
+    let warning = if sync_errors.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "已保存，但 {} 个入站下发到节点失败（节点仍运行旧配置）",
+            sync_errors.len()
+        ))
+    };
+    ok_with_warning(
+        json!({
+            "successCount": success_count,
+            "failCount": failures.len(),
+            "failures": failures,
+            "syncErrors": sync_errors,
+        }),
+        warning,
+    )
 }
 
 pub async fn inbound_tags(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let ids = i64_vec_field(&req, "ids");
-    let tags = encode_tags_field(&req);
-    if let Ok(conn) = state.db.get() {
-        for id in ids {
-            let _ = conn.execute("UPDATE node_inbound SET tags = ?1 WHERE id = ?2", params![tags, id]);
-        }
+    if ids.is_empty() {
+        return err_msg("入站 ID 不能为空，未保存标签");
     }
-    ok_empty()
+    let tags = encode_tags_field(&req);
+    let Ok(mut conn) = state.db.get() else {
+        return err_code(-2, "数据库错误，标签未保存");
+    };
+    let result = (|| -> Result<(usize, usize), String> {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("数据库事务开启失败，标签未保存: {e}"))?;
+        let mut updated = 0usize;
+        for id in &ids {
+            updated += tx
+                .execute(
+                    "UPDATE node_inbound SET tags = ?1 WHERE id = ?2",
+                    params![tags, id],
+                )
+                .map_err(|e| format!("保存标签失败，已回滚: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("提交标签保存失败: {e}"))?;
+        Ok((updated, ids.len() - updated))
+    })();
+    match result {
+        Ok((updated, 0)) => ok(json!({ "updated": updated, "failed": 0 })),
+        Ok((updated, failed)) => ok_with_warning(
+            json!({ "updated": updated, "failed": failed }),
+            Some(format!("标签已保存 {updated} 个，{failed} 个入站不存在")),
+        ),
+        Err(e) => err_code(-2, e),
+    }
 }
 
 pub async fn inbound_split(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1907,10 +2742,8 @@ pub async fn inbound_split(State(state): State<AppState>, Json(req): Json<Value>
     // node still runs the old routing, so return an error the UI
     // toasts (and keeps the dialog open) instead of 已保存并下发.
     let mut errors: Vec<String> = Vec::new();
-    if kernel_id > 0 && state.ws.is_node_online(node_id).await {
-        if let Err(e) = sync_node_kernel(&state, kernel_id).await {
-            errors.push(e.to_string());
-        }
+    if let Some(e) = sync_kernel_reporting(&state, kernel_id, node_id).await {
+        errors.push(e);
     }
     errors.extend(sync_chain_referencers(&state, id).await);
     if !errors.is_empty() {
@@ -1924,13 +2757,179 @@ pub async fn inbound_split(State(state): State<AppState>, Json(req): Json<Value>
 
 pub async fn inbound_reset_traffic(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
-    if let Ok(conn) = state.db.get() {
-        let _ = conn.execute(
-            "UPDATE node_inbound SET upload_bytes = 0, download_bytes = 0 WHERE id = ?1",
-            params![id],
-        );
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    match conn.execute(
+        "UPDATE node_inbound SET upload_bytes = 0, download_bytes = 0 WHERE id = ?1",
+        params![id],
+    ) {
+        Ok(0) => err_msg("入站不存在，未重置"),
+        Ok(_) => ok_empty(),
+        Err(e) => err_code(-2, format!("重置入站流量失败: {e}")),
     }
-    ok_empty()
+}
+
+/// Rotate every credential half stored on a local inbound, in
+/// place. Returns false when the protocol has no inbound
+/// credential to rotate (naive/mieru authenticate
+/// per-subscription; a stray imported `password` key on such a
+/// row is not a server credential and rotating it would claim
+/// a revocation that never happened).
+///
+/// Alias spellings that other paths still read (`psk`,
+/// `obfs-password`, security `password`, reality
+/// `privateKey`/`publicKey`/`shortId(s)`, WG `peerPublicKey`)
+/// are updated to the new value when present: rotating only
+/// the canonical key left the old credential readable — and,
+/// where a reader prefers the alias, still valid.
+fn rotate_inbound_credentials(
+    protocol: &str,
+    settings: &mut Value,
+    security: &mut Value,
+) -> bool {
+    let proto = protocol.trim().to_ascii_lowercase();
+    if matches!(proto.as_str(), "naive" | "mieru") {
+        return false;
+    }
+    let set_aliases = |obj: &mut Value, canonical: &str, aliases: &[&str], value: Value| {
+        if let Some(map) = obj.as_object_mut() {
+            for alias in aliases {
+                if map.contains_key(*alias) {
+                    map.insert(alias.to_string(), value.clone());
+                }
+            }
+            map.insert(canonical.to_string(), value);
+        }
+    };
+    let mut rotated = false;
+    if settings.get("uuid").is_some() || matches!(proto.as_str(), "vless" | "vmess" | "tuic") {
+        settings["uuid"] = json!(Uuid::new_v4().to_string());
+        rotated = true;
+    }
+    if proto == "shadowsocks" {
+        let method = settings
+            .get("method")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("2022-blake3-aes-128-gcm")
+            .to_string();
+        settings["method"] = json!(&method);
+        let password = generate_ss2022_password(&method);
+        set_aliases(settings, "password", &["psk"], json!(password));
+        rotated = true;
+    } else if proto == "wireguard" {
+        // Server keypair. `peerPublicKey` is the client half's
+        // public key on a native row (derived, see
+        // DERIVED_SETTINGS_KEYS): it is not the server public
+        // key, so it must not be overwritten with the new
+        // server key — but a stale copy under the server-key
+        // aliases must follow the rotation.
+        let (sk, pk) = generate_wireguard_keypair();
+        set_aliases(settings, "privateKey", &["private-key"], json!(sk));
+        settings["publicKey"] = json!(pk);
+        rotated = true;
+    } else if settings.get("password").is_some()
+        || settings.get("psk").is_some()
+        || matches!(
+            proto.as_str(),
+            "trojan" | "hysteria2" | "tuic" | "anytls" | "snell" | "socks" | "http"
+        )
+    {
+        let password = Uuid::new_v4().simple().to_string();
+        set_aliases(settings, "password", &["psk"], json!(password));
+        rotated = true;
+    }
+    // Hysteria2 obfs password is a shared credential handed to
+    // every client alongside the auth password; rotating only
+    // the latter left half the distributed secret valid. Every
+    // spelling (incl. type-specific gecko/salamander keys and
+    // the nested obfs object) follows the rotation.
+    const OBFS_PWD_ALIASES: &[&str] = &[
+        "obfs-password",
+        "obfs_password",
+        "geckoPassword",
+        "gecko-password",
+        "gecko_password",
+        "salamanderPassword",
+        "salamander-password",
+        "salamander_password",
+    ];
+    let obfs_obj_has_pwd = settings
+        .get("obfs")
+        .and_then(|o| o.as_object())
+        .is_some_and(|o| {
+            o.contains_key("password")
+                || OBFS_PWD_ALIASES.iter().any(|k| o.contains_key(*k))
+                || o.contains_key("obfsPassword")
+        });
+    if settings.get("obfsPassword").is_some()
+        || OBFS_PWD_ALIASES.iter().any(|k| settings.get(k).is_some())
+        || obfs_obj_has_pwd
+    {
+        let obfs_password = Uuid::new_v4().simple().to_string();
+        set_aliases(
+            settings,
+            "obfsPassword",
+            OBFS_PWD_ALIASES,
+            json!(obfs_password.clone()),
+        );
+        if let Some(obj) = settings
+            .get_mut("obfs")
+            .and_then(|o| o.as_object_mut())
+        {
+            for alias in ["password", "obfsPassword"]
+                .into_iter()
+                .chain(OBFS_PWD_ALIASES.iter().copied())
+            {
+                if obj.contains_key(alias) {
+                    obj.insert(alias.to_string(), json!(obfs_password));
+                }
+            }
+        }
+        rotated = true;
+    }
+    let security_type = security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if security_type == "reality" {
+        let (sk, pk) = generate_reality_keypair();
+        let short_id = generate_reality_short_id();
+        set_aliases(security, "realityPrivateKey", &["privateKey"], json!(sk));
+        set_aliases(
+            security,
+            "realityPublicKey",
+            &["publicKey", "public-key", "pbk"],
+            json!(pk),
+        );
+        set_aliases(
+            security,
+            "realityShortIds",
+            &["shortIds"],
+            json!([short_id.clone()]),
+        );
+        // Singular short-id spellings hold one id, not a list.
+        if let Some(map) = security.as_object_mut() {
+            for alias in ["realityShortId", "shortId", "sid"] {
+                if map.contains_key(alias) {
+                    map.insert(alias.to_string(), json!(short_id));
+                }
+            }
+        }
+        rotated = true;
+    } else if security_type == "shadowtls" {
+        let password = Uuid::new_v4().simple().to_string();
+        set_aliases(
+            security,
+            "shadowTlsPassword",
+            &["password", "shadow-tls-password", "shadow_tls_password"],
+            json!(password),
+        );
+        rotated = true;
+    }
+    rotated
 }
 
 pub async fn inbound_regenerate(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1938,63 +2937,62 @@ pub async fn inbound_regenerate(State(state): State<AppState>, Json(req): Json<V
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let row: Option<(i64, i64, String, String, String)> = conn
+    let row: Option<(i64, i64, String, String, String, i64, i32)> = match conn
         .query_row(
-            "SELECT kernel_id, node_id, protocol, settings, security FROM node_inbound WHERE id = ?1",
+            "SELECT kernel_id, node_id, protocol, settings, security, source_id, COALESCE(external, 0) FROM node_inbound WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()
-        .ok()
-        .flatten();
-    if let Some((kid, nid, protocol, settings_s, security_s)) = row {
+    {
+        Ok(row) => row,
+        Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+    };
+    let Some((kid, nid, protocol, settings_s, security_s, source_id, external)) = row else {
+        return err_msg("入站不存在，未重新生成凭据");
+    };
+    // Imported/remote nodes carry the *upstream* credential:
+    // rotating it locally only diverges from the source (the
+    // next refresh overwrites it, and meanwhile subscriptions
+    // hand out a credential the upstream server rejects).
+    if external != 0 || source_id > 0 || kid <= 0 {
+        return err_msg(
+            "外部导入/远程源节点不能在本地重新生成凭据（凭据由上游决定，刷新会覆盖）；如需吊销请在上游轮换后刷新订阅源",
+        );
+    }
+    {
         let mut settings: Value = serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
         let mut security: Value = serde_json::from_str(&security_s).unwrap_or_else(|_| json!({}));
-        if settings.get("uuid").is_some() {
-            settings["uuid"] = json!(Uuid::new_v4().to_string());
+        if !settings.is_object() || !security.is_object() {
+            return err_msg("入站 settings/security 不是对象，未重新生成凭据");
         }
-        if protocol == "shadowsocks" {
-            let method = settings
-                .get("method")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("2022-blake3-aes-128-gcm")
-                .to_string();
-            settings["method"] = json!(&method);
-            settings["password"] = json!(generate_ss2022_password(&method));
-        } else if protocol == "wireguard" {
-            let (sk, pk) = generate_wireguard_keypair();
-            settings["privateKey"] = json!(sk);
-            settings["publicKey"] = json!(pk);
-        } else if settings.get("password").is_some() {
-            settings["password"] = json!(Uuid::new_v4().simple().to_string());
+        if !rotate_inbound_credentials(&protocol, &mut settings, &mut security) {
+            // Naive/Mieru authenticate per-subscription; there is
+            // no inbound credential to rotate. Reporting success
+            // here would claim a revocation that never happened.
+            return err_msg(format!(
+                "协议 {protocol} 没有可重新生成的入站凭据（凭据由订阅下发），未做任何轮换；如需吊销请重置对应订阅"
+            ));
         }
-        if security
-            .get("type")
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| t.eq_ignore_ascii_case("reality"))
-        {
-            let (sk, pk) = generate_reality_keypair();
-            security["realityPrivateKey"] = json!(sk);
-            security["realityPublicKey"] = json!(pk);
-            security["realityShortIds"] = json!([generate_reality_short_id()]);
-        } else if security
-            .get("type")
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| t.eq_ignore_ascii_case("shadowtls"))
-        {
-            security["shadowTlsPassword"] = json!(Uuid::new_v4().simple().to_string());
-        }
-        let _ = conn.execute(
+        match conn.execute(
             "UPDATE node_inbound SET settings = ?1, security = ?2, updated_time = ?3 WHERE id = ?4",
             params![settings.to_string(), security.to_string(), Utc::now().timestamp_millis(), id],
-        );
-        drop(conn);
-        if kid > 0 && state.ws.is_node_online(nid).await {
-            let _ = sync_node_kernel(&state, kid).await;
+        ) {
+            Ok(0) => return err_msg("入站不存在，未重新生成凭据"),
+            Ok(_) => {}
+            Err(e) => return err_code(-2, format!("重新生成凭据回写失败: {e}")),
         }
+        drop(conn);
+        // New credentials saved but not delivered: the node (and
+        // chain referencers dialing this inbound) still use the
+        // old ones. Surface syncError, never plain success.
+        let mut sync_errors: Vec<String> = Vec::new();
+        if let Some(e) = sync_kernel_reporting(&state, kid, nid).await {
+            sync_errors.push(e);
+        }
+        sync_errors.extend(sync_chain_referencers(&state, id).await);
+        ok_saved(id, merge_sync_errors(None, sync_errors))
     }
-    ok_empty()
 }
 
 pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -2010,8 +3008,11 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
                     ib.relay_only, ib.accept_proxy_protocol,
                     COALESCE(ib.share_address_mode, 'auto'),
                     COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
-                    COALESCE(n.server_ip_v6, ''), ib.source_id, COALESCE(ib.external, 0)
-             FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id WHERE ib.id = ?1",
+                    COALESCE(n.server_ip_v6, ''), ib.source_id, COALESCE(ib.external, 0),
+                    COALESCE(rs.relay_only, 0)
+             FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id
+             LEFT JOIN remote_source rs ON rs.id = ib.source_id
+             WHERE ib.id = ?1",
             params![id],
             |r| {
                 Ok((
@@ -2032,6 +3033,7 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
                     r.get::<_, String>(14)?,
                     r.get::<_, i64>(15)?,
                     r.get::<_, i32>(16)? != 0,
+                    r.get::<_, i32>(17)? != 0,
                 ))
             },
         )
@@ -2041,16 +3043,18 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
     let Some((
         name, protocol, share_host, port, settings_s, transport_s, security_s, extra_s, remark,
         relay_only_flag, accept_proxy_protocol, share_mode, server_ip, server_ip_v4, server_ip_v6,
-        source_id, external_flag,
+        source_id, external_flag, source_relay_only,
     )) = row
     else {
         return err_msg("入站不存在");
     };
-    // Same口径 as subscriptions: relayOnly (or PROXY-protocol accept)
-    // must never expose the direct address, including to the admin
-    // share preview — otherwise the preview leaks exactly what the
-    // relay is meant to hide.
-    let relay_only = relay_only_flag || accept_proxy_protocol;
+    // Same口径 as subscriptions: relayOnly (or PROXY-protocol accept,
+    // or a relay-only remote source) must never expose the direct
+    // address, including to the admin share preview — otherwise the
+    // preview leaks exactly what the relay is meant to hide.
+    let relay_only = relay_only_flag
+        || accept_proxy_protocol
+        || (source_id > 0 && source_relay_only);
     let settings: Value = serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
     let mut extra = normalize_extra(&serde_json::from_str(&extra_s).unwrap_or_else(|_| json!({})));
     // Imported/external nodes keep their upstream credential; the
@@ -2080,7 +3084,10 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
     // Direct-share links use the dedicated admin client credential, which
     // is rendered into every inbound's client list; the inbound's own
     // settings credential is no longer a usable client credential.
-    let admin_cred = admin_client_credential(&conn);
+    let admin_cred = match ensure_client_credential_result(&conn, "admin") {
+        Ok(cred) => cred,
+        Err(e) => return err_code(-2, format!("生成分享链接失败: {e}")),
+    };
     let (cred_uuid, cred_password, cred_username): (Option<&str>, Option<&str>, Option<&str>) =
         if is_external {
             (None, None, None)
@@ -2210,31 +3217,74 @@ pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>
 /// WireGuard client config for the inbound's single peer (the peer
 /// private key is the client half, rendered only into admin share /
 /// subscriptions the admin entitled — same as before).
+///
+/// Every field reads through render::wg_fields, the same unified
+/// alias table the kernel render applies: PSK / allowedIps / DNS /
+/// keepalive / address aliases cannot diverge between what the
+/// kernel enforces and what the conf tells the client. DNS and
+/// PersistentKeepalive are emitted only when stored — hardcoding
+/// 1.1.1.1 / 25 would silently override the operator's (or the
+/// upstream's) choice. Invalid stored fields yield no conf rather
+/// than a broken one.
 fn wireguard_client_conf(node: &ShareNode) -> String {
-    let get = |key: &str| {
-        node.settings
-            .get(key)
-            .and_then(|v| v.as_str())
+    let external = node
+        .extra
+        .get("_external")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || node
+            .extra
+            .get("_sourceId")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|id| id > 0);
+    let get = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| node.settings.get(*key).and_then(|v| v.as_str()))
             .unwrap_or("")
             .trim()
             .to_string()
     };
-    let client_key = get("peerPrivateKey");
-    let server_key = get("publicKey");
+    // Client half: peerPrivateKey; privateKey only on external
+    // nodes (on a native inbound it is the server key).
+    let mut client_key = get(&["peerPrivateKey"]);
+    if client_key.is_empty() && external {
+        client_key = get(&["privateKey"]);
+    }
+    // Server half: publicKey; peerPublicKey is the *client* half
+    // on a native inbound, so it is only a fallback externally.
+    let mut server_key = get(&["publicKey", "public-key"]);
+    if server_key.is_empty() && external {
+        server_key = get(&["peerPublicKey"]);
+    }
     if client_key.is_empty() || server_key.is_empty() {
         return String::new();
     }
-    let address = {
-        let a = get("peerAddress");
-        if a.is_empty() {
-            "10.0.0.2/32".to_string()
-        } else if a.contains('/') {
-            a
-        } else if a.contains(':') {
-            format!("{a}/128")
-        } else {
-            format!("{a}/32")
+    // On an external node the stored `address` list is the client
+    // interface address, not the server tunnel address wg_fields
+    // reads it as: move it to peerAddress (when no peer address is
+    // stored) and drop the server-side spelling, so the unified
+    // reader sees native semantics and no server==client collision.
+    let mut settings = node.settings.clone();
+    if external {
+        if let Some(obj) = settings.as_object_mut() {
+            let has_peer_address = WG_PEER_ADDRESS_KEYS
+                .iter()
+                .any(|key| obj.get(*key).is_some_and(|v| !v.is_null()));
+            let stored_address = WG_ADDRESS_KEYS
+                .iter()
+                .find_map(|key| obj.get(*key).cloned());
+            for key in WG_ADDRESS_KEYS {
+                obj.remove(*key);
+            }
+            if !has_peer_address {
+                if let Some(address) = stored_address {
+                    obj.insert("peerAddress".into(), address);
+                }
+            }
         }
+    }
+    let Ok(wg) = wg_fields(&settings) else {
+        return String::new();
     };
     let endpoint = if node.server.contains(':') && !node.server.starts_with('[') {
         format!("[{}]:{}", node.server, node.port)
@@ -2242,24 +3292,96 @@ fn wireguard_client_conf(node: &ShareNode) -> String {
         format!("{}:{}", node.server, node.port)
     };
     let mut conf = format!(
-        "[Interface]\nPrivateKey = {client_key}\nAddress = {address}\nDNS = 1.1.1.1\n"
+        "[Interface]\nPrivateKey = {client_key}\nAddress = {}\n",
+        wg.client_address.join(", ")
     );
-    if let Some(mtu) = node.settings.get("mtu").and_then(|v| v.as_i64()).filter(|v| *v > 0) {
+    if !wg.dns.is_empty() {
+        conf.push_str(&format!("DNS = {}\n", wg.dns.join(", ")));
+    }
+    if let Some(mtu) = wg.mtu {
         conf.push_str(&format!("MTU = {mtu}\n"));
     }
+    conf.push_str(&format!("\n[Peer]\nPublicKey = {server_key}\n"));
+    if let Some(psk) = &wg.pre_shared_key {
+        conf.push_str(&format!("PresharedKey = {psk}\n"));
+    }
     conf.push_str(&format!(
-        "\n[Peer]\nPublicKey = {server_key}\nEndpoint = {endpoint}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n"
+        "Endpoint = {endpoint}\nAllowedIPs = {}\n",
+        wg.client_allowed_ips.join(", ")
     ));
+    if let Some(keepalive) = wg.keepalive {
+        conf.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
+    }
     conf
+}
+
+/// Total warnings a collapsed list represents (`×N` entries
+/// count N, not 1): the count fields and messages must agree
+/// with the lists they summarize.
+fn import_warning_total(warnings: &[String]) -> usize {
+    crate::routes::subscription::import_warning_total(warnings)
 }
 
 pub async fn inbound_import(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let text = str_field(&req, &["text", "content", "links"]);
-    let parsed = parse_import_text(&text);
-    if parsed.is_empty() {
-        return err_msg("未识别到有效的代理节点");
+    let (parsed, mut skipped, mut degraded) = parse_import_text_report_split(&text);
+    let parsed_total = parsed.len();
+    // Same hard caps as a remote source (count, field sizes):
+    // a manual paste previously inserted an unbounded number
+    // of rows with unbounded JSON. Dropped/truncated nodes are
+    // reported as skipped, never silently swallowed.
+    let (parsed, sanitize_counts) =
+        crate::routes::subscription::sanitize_manual_import_nodes(parsed);
+    let dropped = sanitize_counts.total();
+    if let Some(note) =
+        sanitize_counts.note(parsed_total, parsed.len(), true, "单次上限")
+    {
+        // `×N` suffix: skippedCount expands collapses, so the
+        // dropped nodes must ride the suffix or the count field
+        // would report this summary as a single skip. Per-reason
+        // counts (去重/无效/超上限); the cap figure appears only
+        // when the cap actually dropped a node.
+        if dropped > 1 {
+            skipped.push(format!("[skipped] {note} ×{dropped}"));
+        } else {
+            skipped.push(format!("[skipped] {note}"));
+        }
     }
-    let Ok(conn) = state.db.get() else {
+    if parsed.is_empty() && !degraded.is_empty() {
+        // Sanitize/cap dropped every parsed node: nothing was
+        // imported, so degraded-but-imported notes are skips.
+        for w in degraded.drain(..) {
+            skipped.push(w.replacen("[degraded] ", "[skipped] ", 1));
+        }
+    }
+    if parsed.is_empty() {
+        // Surface why everything was skipped instead of a bare
+        // "nothing recognized" the operator cannot act on.
+        // Counts expand the importer's ×N collapses.
+        if skipped.is_empty() && degraded.is_empty() {
+            return err_msg("未识别到有效的代理节点");
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if !skipped.is_empty() {
+            parts.push(format!(
+                "{} 个跳过: {}",
+                import_warning_total(&skipped),
+                crate::routes::subscription::bound_import_warnings(&skipped).join("; ")
+            ));
+        }
+        if !degraded.is_empty() {
+            parts.push(format!(
+                "{} 条降级提示: {}",
+                import_warning_total(&degraded),
+                crate::routes::subscription::bound_import_warnings(&degraded).join("; ")
+            ));
+        }
+        return err_msg(format!(
+            "未识别到有效的代理节点（{}）",
+            parts.join("；")
+        ));
+    }
+    let Ok(mut conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
     let now = Utc::now().timestamp_millis();
@@ -2276,33 +3398,91 @@ pub async fn inbound_import(State(state): State<AppState>, Json(req): Json<Value
                 .join(",")
         })
         .unwrap_or_else(|| str_field(&req, &["tags"]));
+    // All-or-nothing: a DB failure mid-import must not report a
+    // partial import as success (or a total failure as "skipped").
+    let tx = match conn.transaction() {
+        Ok(tx) => tx,
+        Err(_) => return err_code(-2, "数据库错误：导入失败，未写入任何节点"),
+    };
     let mut created = Vec::new();
     for node in parsed {
         let extra = json!({ "server": node.server });
-        if conn
-            .execute(
-                "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_host, enabled, external, relay_only, tags, created_time, updated_time)
-                 VALUES (0, 0, ?1, ?2, '::', ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?10, ?11, ?11)",
-                params![
-                    node.name,
-                    node.protocol,
-                    node.port as i64,
-                    node.transport.to_string(),
-                    node.security.to_string(),
-                    node.settings.to_string(),
-                    extra.to_string(),
-                    node.server,
-                    relay_only,
-                    tags,
-                    now,
-                ],
-            )
-            .is_ok()
-        {
-            created.push(conn.last_insert_rowid());
+        match tx.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_host, enabled, external, relay_only, tags, created_time, updated_time)
+             VALUES (0, 0, ?1, ?2, '::', ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?10, ?11, ?11)",
+            params![
+                node.name,
+                node.protocol,
+                node.port as i64,
+                node.transport.to_string(),
+                node.security.to_string(),
+                node.settings.to_string(),
+                extra.to_string(),
+                node.server,
+                relay_only,
+                tags,
+                now,
+            ],
+        ) {
+            Ok(1) => created.push(tx.last_insert_rowid()),
+            _ => {
+                return err_code(
+                    -2,
+                    "数据库错误：导入写入失败，已回滚，未写入任何节点",
+                )
+            }
         }
     }
-    ok(json!({ "created": created, "errors": [] }))
+    if tx.commit().is_err() {
+        return err_code(-2, "数据库错误：导入提交失败，未写入任何节点");
+    }
+    // errors = actually skipped, warnings = degraded-but-imported;
+    // mirroring one list into both double-counted every issue.
+    // The *Count fields expand ×N collapses so a caller does
+    // not have to re-parse the lists to count truthfully.
+    let created_count = created.len();
+    ok(json!({
+        "created": created,
+        "createdCount": created_count,
+        "errors": crate::routes::subscription::bound_import_warnings(&skipped),
+        "skippedCount": import_warning_total(&skipped),
+        "warnings": crate::routes::subscription::bound_import_warnings(&degraded),
+        "degradedCount": import_warning_total(&degraded),
+        // False when sanitize dropped parsed nodes: a degraded
+        // note may belong to a dropped node, not an imported one.
+        "degradedAllImported": dropped == 0,
+    }))
+}
+
+/// Parse the replacement link for an external-node edit: exactly
+/// one usable node, or an error that says why without echoing
+/// the link (share links carry credentials). Degraded notes
+/// ride along so the caller can surface them.
+fn parse_external_link_replacement(
+    link: &str,
+) -> Result<(ShareNode, Vec<String>), String> {
+    let (parsed, skipped, degraded) = parse_import_text_report_split(link);
+    if parsed.len() > 1 {
+        return Err(format!(
+            "替换链接解析出 {} 个节点，只能粘贴一个节点的分享链接，未保存",
+            parsed.len()
+        ));
+    }
+    let (mut kept, counts) =
+        crate::routes::subscription::sanitize_manual_import_nodes(parsed);
+    if kept.is_empty() {
+        let skipped_total = import_warning_total(&skipped);
+        return Err(if counts.invalid > 0 {
+            "替换链接的节点无效（地址/端口或参数不合法），未保存".to_string()
+        } else if skipped_total > 0 {
+            format!(
+                "替换链接未识别到有效的代理节点（{skipped_total} 条跳过），未保存"
+            )
+        } else {
+            "替换链接未识别到有效的代理节点，未保存".to_string()
+        });
+    }
+    Ok((kept.remove(0), degraded))
 }
 
 pub async fn inbound_external_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -2324,31 +3504,124 @@ pub async fn inbound_external_update(State(state): State<AppState>, Json(req): J
                 .join(",")
         })
         .unwrap_or_else(|| str_field(&req, &["tags"]));
-    if let Ok(conn) = state.db.get() {
-        let now = Utc::now().timestamp_millis();
-        let existing_settings: String = conn
-            .query_row(
-                "SELECT settings FROM node_inbound WHERE id = ?1 AND (COALESCE(external, 0) = 1 OR source_id > 0)",
-                params![id],
-                |r| r.get(0),
+    // A non-empty link really replaces the node's parameters:
+    // parse it before any write and fail the whole save when it
+    // does not yield exactly one usable node (the old handler
+    // ignored `link` and reported success with old parameters).
+    let link = str_field(&req, &["link"]);
+    let replacement = if link.trim().is_empty() {
+        None
+    } else {
+        match parse_external_link_replacement(link.trim()) {
+            Ok(r) => Some(r),
+            Err(e) => return err_msg(e),
+        }
+    };
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let now = Utc::now().timestamp_millis();
+    let existing: Option<(String, String)> = match conn
+        .query_row(
+            "SELECT settings, COALESCE(extra, '{}') FROM node_inbound WHERE id = ?1 AND (COALESCE(external, 0) = 1 OR source_id > 0)",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    {
+        Ok(row) => row,
+        Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+    };
+    let Some((existing_settings, existing_extra)) = existing else {
+        return err_msg("外部入站不存在，未保存");
+    };
+    let mut settings: Value = serde_json::from_str(&existing_settings).unwrap_or_else(|_| json!({}));
+    if !settings.is_object() {
+        return err_msg("外部入站 settings 不是对象，未保存");
+    }
+    let method = str_field(&req, &["method"]);
+    let password = str_field(&req, &["password"]);
+    if !method.is_empty() {
+        settings["method"] = json!(method);
+    }
+    if !password.is_empty() {
+        settings["password"] = json!(password);
+    }
+    // With a replacement link, endpoint/protocol/transport/
+    // security/settings come from the link (the form's host/port
+    // still hold the old values); the operator's name, remark,
+    // relay flag and tags are kept. Without one, only the
+    // form fields change, as before.
+    let (eff_name, eff_host, eff_port, degraded_notes) = match &replacement {
+        Some((node, degraded)) => (
+            if name.trim().is_empty() { node.name.clone() } else { name.clone() },
+            node.server.clone(),
+            node.port as i64,
+            degraded.clone(),
+        ),
+        None => (name.clone(), host.clone(), port, Vec::new()),
+    };
+    let update_result = match &replacement {
+        Some((node, _)) => {
+            let mut extra: Value =
+                serde_json::from_str(&existing_extra).unwrap_or_else(|_| json!({}));
+            if !extra.is_object() {
+                extra = json!({});
+            }
+            extra["server"] = json!(node.server);
+            conn.execute(
+                "UPDATE node_inbound SET name = ?1, share_host = ?2, port = ?3, remark = ?4, relay_only = ?5, protocol = ?6, transport = ?7, security = ?8, settings = ?9, extra = ?10, imported_name = ?11, tags = CASE WHEN ?12 != '' THEN ?12 ELSE tags END, updated_time = ?13
+                 WHERE id = ?14 AND (COALESCE(external, 0) = 1 OR source_id > 0)",
+                params![
+                    eff_name, eff_host, eff_port, remark, relay_only,
+                    node.protocol, node.transport.to_string(),
+                    node.security.to_string(), node.settings.to_string(),
+                    extra.to_string(), node.name, tags, now, id
+                ],
             )
-            .unwrap_or_else(|_| "{}".into());
-        let mut settings: Value = serde_json::from_str(&existing_settings).unwrap_or_else(|_| json!({}));
-        let method = str_field(&req, &["method"]);
-        let password = str_field(&req, &["password"]);
-        if !method.is_empty() {
-            settings["method"] = json!(method);
         }
-        if !password.is_empty() {
-            settings["password"] = json!(password);
-        }
-        let _ = conn.execute(
+        None => conn.execute(
             "UPDATE node_inbound SET name = ?1, share_host = ?2, port = ?3, remark = ?4, relay_only = ?5, settings = ?6, tags = CASE WHEN ?7 != '' THEN ?7 ELSE tags END, updated_time = ?8
              WHERE id = ?9 AND (COALESCE(external, 0) = 1 OR source_id > 0)",
-            params![name, host, port, remark, relay_only, settings.to_string(), tags, now, id],
+            params![eff_name, eff_host, eff_port, remark, relay_only, settings.to_string(), tags, now, id],
+        ),
+    };
+    match update_result {
+        Ok(0) => return err_msg("外部入站不存在，未保存"),
+        Ok(_) => {}
+        Err(e) => return err_code(-2, format!("保存外部入站失败: {e}")),
+    }
+    drop(conn);
+    // Endpoint/credential edits change what chain referencers
+    // dial; a failed/offline referencer re-sync keeps the stale
+    // outbound running and must surface as syncError.
+    let ref_errors = sync_chain_referencers(&state, id).await;
+    let mut sync_error = merge_sync_errors(None, ref_errors);
+    if sync_error.is_some() && !degraded_notes.is_empty() {
+        // Both facts ride the one syncError message.
+        let base = sync_error.take().unwrap_or_default();
+        sync_error = Some(format!(
+            "{base}；替换链接另有 {} 条降级提示（参数被忽略或降级）",
+            import_warning_total(&degraded_notes)
+        ));
+    }
+    if sync_error.is_none() && !degraded_notes.is_empty() {
+        // Replacement landed with degraded/ignored parameters:
+        // say so instead of a plain success.
+        return ok_with_warning(
+            json!({
+                "id": id,
+                "warnings": crate::routes::subscription::bound_import_warnings(&degraded_notes),
+                "degradedCount": import_warning_total(&degraded_notes),
+                "degradedAllImported": true,
+            }),
+            Some(format!(
+                "已保存，替换链接有 {} 条降级提示（参数被忽略或降级）",
+                import_warning_total(&degraded_notes)
+            )),
         );
     }
-    ok_empty()
+    ok_saved(id, sync_error)
 }
 
 /// UDP-only inbounds have no honest TCP connect probe from the
@@ -2371,11 +3644,40 @@ fn inbound_probe_skipped(protocol: &str, transport_json: &str) -> bool {
 /// "节点连不上"口径: from the panel server). Results persist in
 /// inbound_probe_result so inbound_list / Dashboard show the last
 /// check without a manual probe, across panel restarts.
+/// One probe round covers at most this many inbounds (the
+/// empty-ids round already limited itself to 200; an explicit
+/// ids list was unbounded — 10k ids at 20-way concurrency and
+/// up to 7 s each (DNS + connect) pinned the request for the
+/// better part of an hour and spawned 10k tasks).
+const MAX_PROBE_IDS: usize = 200;
+
+/// Dedupe + cap a requested probe id list. Returns
+/// (to_probe, over_cap): over-cap ids are reported per-id as
+/// skipped, never silently dropped.
+fn cap_probe_ids(ids: &[i64]) -> (Vec<i64>, Vec<i64>) {
+    let mut seen = HashSet::new();
+    let mut to_probe = Vec::new();
+    let mut over_cap = Vec::new();
+    for id in ids {
+        if seen.insert(*id) {
+            if to_probe.len() < MAX_PROBE_IDS {
+                to_probe.push(*id);
+            } else {
+                over_cap.push(*id);
+            }
+        }
+    }
+    (to_probe, over_cap)
+}
+
 pub(crate) async fn probe_and_store_inbounds(
     state: &AppState,
     ids: &[i64],
-) -> serde_json::Map<String, Value> {
+) -> (serde_json::Map<String, Value>, Option<String>) {
+    let (probe_ids, over_cap_ids) = cap_probe_ids(ids);
+    let ids = &probe_ids[..];
     // (id, host, port, protocol, transport)
+    let mut load_error: Option<String> = None;
     let targets: Vec<(i64, String, i64, String, String)> = if let Ok(conn) = state.db.get() {
         let base = "SELECT ib.id,
                            COALESCE(NULLIF(ib.share_host, ''), NULLIF(n.server_ip_v4, ''), n.server_ip, ''),
@@ -2386,16 +3688,27 @@ pub(crate) async fn probe_and_store_inbounds(
                     FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id
                     WHERE ib.enabled = 1";
         if ids.is_empty() {
-            conn.prepare(&format!("{base} ORDER BY ib.id ASC LIMIT 200"))
-                .ok()
-                .and_then(|mut stmt| {
-                    stmt.query_map([], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })
-                    .ok()
-                    .map(|it| it.flatten().collect())
-                })
-                .unwrap_or_default()
+            match conn.prepare(&format!("{base} ORDER BY ib.id ASC LIMIT 200")) {
+                Ok(mut stmt) => match stmt.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                }) {
+                    Ok(rows) => match rows.collect::<Result<Vec<_>, _>>() {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            load_error = Some(format!("读取待探测入站失败: {e}"));
+                            Vec::new()
+                        }
+                    },
+                    Err(e) => {
+                        load_error = Some(format!("读取待探测入站失败: {e}"));
+                        Vec::new()
+                    }
+                },
+                Err(e) => {
+                    load_error = Some(format!("读取待探测入站失败: {e}"));
+                    Vec::new()
+                }
+            }
         } else {
             ids.iter()
                 .filter_map(|id| {
@@ -2409,6 +3722,7 @@ pub(crate) async fn probe_and_store_inbounds(
                 .collect()
         }
     } else {
+        load_error = Some("数据库错误，未探测任何入站".to_string());
         Vec::new()
     };
 
@@ -2467,9 +3781,34 @@ pub(crate) async fn probe_and_store_inbounds(
             out.insert(id.to_string(), probe);
         }
     }
-    if let Ok(conn) = state.db.get() {
-        for (id, probe) in &out {
-            let _ = conn.execute(
+    // Requested ids that produced no probe (missing/disabled)
+    // are named per-id instead of vanishing from the result.
+    for id in ids {
+        out.entry(id.to_string()).or_insert_with(|| {
+            json!({
+                "ok": false, "skipped": true, "checkedAt": checked_at,
+                "error": "入站不存在或已停用，未探测",
+            })
+        });
+    }
+    for id in &over_cap_ids {
+        out.entry(id.to_string()).or_insert_with(|| {
+            json!({
+                "ok": false, "skipped": true, "checkedAt": checked_at,
+                "error": format!("超出单次探测上限 {MAX_PROBE_IDS} 个，未探测"),
+            })
+        });
+    }
+    let mut store_error: Option<String> = load_error;
+    match state.db.get() {
+        Ok(conn) => {
+            for (id, probe) in &out {
+                // Over-cap placeholders were not probed; storing
+                // them would clobber the last real result.
+                if id.parse::<i64>().is_ok_and(|n| over_cap_ids.contains(&n)) {
+                    continue;
+                }
+                if let Err(e) = conn.execute(
                 "INSERT INTO inbound_probe_result
                     (inbound_id, ok, skipped, latency_ms, loss_pct, error, checked_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -2486,10 +3825,16 @@ pub(crate) async fn probe_and_store_inbounds(
                     probe["error"].as_str().unwrap_or(""),
                     checked_at,
                 ],
-            );
+                ) {
+                    store_error = Some(format!("探测结果落库失败: {e}"));
+                }
+            }
+        }
+        Err(e) => {
+            store_error = Some(format!("探测结果落库失败: 数据库错误 {e}"));
         }
     }
-    out
+    (out, store_error)
 }
 
 static LAST_INBOUND_PROBE_ROUND_MS: std::sync::atomic::AtomicI64 =
@@ -2514,12 +3859,22 @@ pub(crate) async fn probe_inbounds_periodic(state: &AppState) {
     {
         return;
     }
-    let _ = probe_and_store_inbounds(state, &[]).await;
+    let (_probes, store_error) = probe_and_store_inbounds(state, &[]).await;
+    if let Some(e) = store_error {
+        tracing::warn!(error = %e, "periodic inbound probe store failed");
+    }
 }
 
 pub async fn inbound_probe(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let ids = i64_vec_field(&req, "ids");
-    ok(Value::Object(probe_and_store_inbounds(&state, &ids).await))
+    let (probes, store_error) = probe_and_store_inbounds(&state, &ids).await;
+    // Warning rides msg only: a "warning" entry inside the probe
+    // map would be counted as a probe result by the frontend.
+    let mut resp = ok_with_warning(Value::Object(probes), store_error);
+    if let Some(obj) = resp.0.data.as_mut().and_then(|d| d.as_object_mut()) {
+        obj.remove("warning");
+    }
+    resp
 }
 
 pub async fn inbound_sub_info(
@@ -2535,32 +3890,76 @@ pub async fn inbound_sub_info(
     if reset {
         // Resetting only the token left previously distributed global
         // client configurations working; rotate the credential too
-        // and push it to kernels.
-        rotate_client_credential(&conn, "global");
+        // and push it to kernels. Every write is confirmed before
+        // returning: an unpersisted token/credential handed back as
+        // the new one would strand subscribers on a dead link while
+        // the old credential keeps working.
+        if let Err(e) = rotate_client_credential(&conn, "global") {
+            return err_code(-2, format!("重置全局订阅失败，凭据未轮换: {e}"));
+        }
+        token = Uuid::new_v4().simple().to_string();
+        let enc = match state
+            .master_key
+            .encrypt_config_value("global_sub_token", &token)
+        {
+            Ok(enc) => enc,
+            Err(e) => {
+                return err_code(-2, format!("重置全局订阅失败，token 加密失败: {e}"));
+            }
+        };
+        if let Err(e) = crate::db::set_config_value(&conn, "global_sub_token", &enc) {
+            return err_code(-2, format!("重置全局订阅失败，token 未落库: {e}"));
+        }
+        if crate::master_key::get_secret_config(
+            &state.master_key,
+            &state.jwt_secret,
+            &conn,
+            "global_sub_token",
+        )
+        .as_deref()
+            != Some(token.as_str())
+        {
+            return err_code(-2, "重置全局订阅失败，token 写后校验未确认落库");
+        }
         if let Some(Extension(u)) = &auth {
             crate::db::record_audit(&conn, u.user_id, &u.username, "global_subscription.reset", "", "");
         }
         drop(conn);
-        let st = state.clone();
-        tokio::spawn(async move {
-            sync_all_kernels(&st).await;
-        });
-        let Ok(conn) = state.db.get() else {
-            return err_code(-2, "数据库错误");
+        let sync_error = if sync_all_kernels(&state).await {
+            None
+        } else {
+            Some("部分内核同步失败，旧全局凭据在未同步节点上仍可用".to_string())
         };
-        token = Uuid::new_v4().simple().to_string();
-        if let Ok(enc) = state.master_key.encrypt_config_value("global_sub_token", &token) {
-            let _ = crate::db::set_config_value(&conn, "global_sub_token", &enc);
-        }
-        return ok(json!({
-            "token": token,
-            "path": format!("/api/v1/open_api/sub/{token}"),
-        }));
+        return ok_with_sync_error(
+            json!({
+                "token": token,
+                "path": format!("/api/v1/open_api/sub/{token}"),
+            }),
+            sync_error,
+        );
     }
     if token.is_empty() {
         token = Uuid::new_v4().simple().to_string();
-        if let Ok(enc) = state.master_key.encrypt_config_value("global_sub_token", &token) {
-            let _ = crate::db::set_config_value(&conn, "global_sub_token", &enc);
+        let enc = match state
+            .master_key
+            .encrypt_config_value("global_sub_token", &token)
+        {
+            Ok(enc) => enc,
+            Err(e) => return err_code(-2, format!("生成全局订阅 token 失败: {e}")),
+        };
+        if let Err(e) = crate::db::set_config_value(&conn, "global_sub_token", &enc) {
+            return err_code(-2, format!("生成全局订阅 token 失败，未落库: {e}"));
+        }
+        if crate::master_key::get_secret_config(
+            &state.master_key,
+            &state.jwt_secret,
+            &conn,
+            "global_sub_token",
+        )
+        .as_deref()
+            != Some(token.as_str())
+        {
+            return err_code(-2, "生成全局订阅 token 失败，写后校验未确认落库");
         }
     }
     ok(json!({
@@ -2587,16 +3986,26 @@ pub async fn credential_rotate(
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    rotate_client_credential(&conn, prefix);
+    // Write-confirmed rotation, then await delivery: reporting
+    // rotated while the write or the kernel sync silently
+    // failed would leave the old credential working under a
+    // false sense of revocation.
+    if let Err(e) = rotate_client_credential(&conn, prefix) {
+        return err_code(-2, format!("凭据轮换失败，未轮换: {e}"));
+    }
     if let Some(Extension(u)) = &auth {
         crate::db::record_audit(&conn, u.user_id, &u.username, "credential.rotate", "", prefix);
     }
     drop(conn);
-    let st = state.clone();
-    tokio::spawn(async move {
-        sync_all_kernels(&st).await;
-    });
-    ok(json!({ "target": prefix, "rotated": true }))
+    let sync_error = if sync_all_kernels(&state).await {
+        None
+    } else {
+        Some("部分内核同步失败，旧凭据在未同步节点上仍可用".to_string())
+    };
+    ok_with_sync_error(
+        json!({ "target": prefix, "rotated": true }),
+        sync_error,
+    )
 }
 
 /// One leg of a relay line to probe on demand.
@@ -3054,35 +4463,62 @@ pub async fn inbound_relay_create(
         (rid, sync_nids)
     };
 
+    let mut sync_errors: Vec<String> = Vec::new();
     for nid in sync_nids {
-        if nid > 0 && state.ws.is_node_online(nid).await {
-            let _ = sync_node_nft_forwards(&state, nid).await;
+        if nid <= 0 {
+            continue;
+        }
+        if !state.ws.is_node_online(nid).await {
+            sync_errors.push(format!(
+                "节点 {nid} 离线，中继转发规则未下发（节点仍运行旧规则）"
+            ));
+        } else if let Err(e) = sync_node_nft_forwards(&state, nid).await {
+            sync_errors.push(format!("中继转发规则下发失败: {e}"));
         }
     }
-    ok(json!({ "id": relay_id }))
+    ok_with_sync_error(
+        json!({ "id": relay_id }),
+        merge_sync_errors(None, sync_errors),
+    )
 }
 
 pub async fn inbound_relay_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
+    if id <= 0 {
+        return err_msg("中转 ID 不能为空，未保存");
+    }
     let name = str_field(&req, &["name"]);
     let share_host = str_field(&req, &["shareHost"]);
-    if let Ok(mut conn) = state.db.get() {
-        if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-            let now = Utc::now().timestamp_millis();
-            let _ = tx.execute(
-                "UPDATE node_inbound_relay SET name = ?1, share_host = ?2 WHERE id = ?3",
-                params![name, share_host, id],
-            );
-            if !name.is_empty() {
-                let _ = tx.execute(
-                    "UPDATE forward SET name = ?1, updated_time = ?2 WHERE id = (SELECT forward_id FROM node_inbound_relay WHERE id = ?3 AND managed = 1)",
-                    params![name, now, id],
-                );
-            }
-            let _ = tx.commit();
+    let Ok(mut conn) = state.db.get() else {
+        return err_code(-2, "数据库错误，中转未保存");
+    };
+    let result = (|| -> Result<(), String> {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("数据库事务开启失败，中转未保存: {e}"))?;
+        let now = Utc::now().timestamp_millis();
+        match tx.execute(
+            "UPDATE node_inbound_relay SET name = ?1, share_host = ?2 WHERE id = ?3",
+            params![name, share_host, id],
+        ) {
+            Ok(1) => {}
+            Ok(_) => return Err("中转不存在，未保存".to_string()),
+            Err(e) => return Err(format!("保存中转失败，未保存: {e}")),
         }
+        if !name.is_empty() {
+            tx.execute(
+                "UPDATE forward SET name = ?1, updated_time = ?2 WHERE id = (SELECT forward_id FROM node_inbound_relay WHERE id = ?3 AND managed = 1)",
+                params![name, now, id],
+            )
+            .map_err(|e| format!("保存中转转发名称失败，已回滚: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("提交中转保存失败: {e}"))
+    })();
+    match result {
+        Ok(()) => ok_empty(),
+        Err(e) => err_code(-2, e),
     }
-    ok_empty()
 }
 
 pub async fn inbound_relay_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -3095,39 +4531,86 @@ pub async fn inbound_relay_delete(State(state): State<AppState>, Json(req): Json
             Ok(t) => t,
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        let info: Option<(i64, i32)> = tx
+        let info: Option<(i64, i32)> = match tx
             .query_row(
                 "SELECT forward_id, managed FROM node_inbound_relay WHERE id = ?1",
                 params![id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .ok()
-            .flatten();
-        let _ = tx.execute("DELETE FROM node_inbound_relay WHERE id = ?1", params![id]);
+        {
+            Ok(info) => info,
+            Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+        };
+        if info.is_none() {
+            return err_msg("中转不存在，未删除");
+        }
+        match tx.execute("DELETE FROM node_inbound_relay WHERE id = ?1", params![id]) {
+            Ok(1) => {}
+            Ok(_) => return err_msg("中转不存在，未删除"),
+            Err(e) => return err_code(-2, format!("删除中转失败，未删除: {e}")),
+        }
         let mut nids = Vec::new();
         if let Some((fid, managed)) = info {
             if managed != 0 && fid > 0 {
-                if let Ok(mut s) = tx.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1") {
-                    if let Ok(rows) = s.query_map(params![fid], |r| r.get::<_, i64>(0)) {
-                        nids = rows.flatten().filter(|&n| n > 0).collect();
+                {
+                    let mut stmt = match tx
+                        .prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1")
+                    {
+                        Ok(stmt) => stmt,
+                        Err(e) => {
+                            return err_code(-2, format!("删除中转失败，未删除: {e}"))
+                        }
+                    };
+                    let mapped = match stmt.query_map(params![fid], |r| r.get::<_, i64>(0)) {
+                        Ok(mapped) => mapped,
+                        Err(e) => {
+                            return err_code(-2, format!("删除中转失败，未删除: {e}"))
+                        }
+                    };
+                    match mapped.collect::<Result<Vec<_>, _>>() {
+                        Ok(rows) => {
+                            nids = rows.into_iter().filter(|&n| n > 0).collect()
+                        }
+                        Err(e) => {
+                            return err_code(-2, format!("删除中转失败，未删除: {e}"))
+                        }
                     }
                 }
-                let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![fid]);
-                let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![fid]);
-                let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![fid]);
-                let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![fid]);
+                for sql in [
+                    "DELETE FROM forward_port WHERE forward_id = ?1",
+                    "DELETE FROM nft_rule_binding WHERE forward_id = ?1",
+                    "DELETE FROM nft_counter_state WHERE forward_id = ?1",
+                    "DELETE FROM forward WHERE id = ?1",
+                ] {
+                    if let Err(e) = tx.execute(sql, params![fid]) {
+                        return err_code(-2, format!("删除中转转发失败，未删除: {e}"));
+                    }
+                }
             }
         }
-        let _ = tx.commit();
+        if let Err(e) = tx.commit() {
+            return err_code(-2, format!("提交中转删除失败: {e}"));
+        }
         nids
     };
+    let mut sync_errors: Vec<String> = Vec::new();
     for sync_nid in sync_nids {
-        if sync_nid > 0 && state.ws.is_node_online(sync_nid).await {
-            let _ = sync_node_nft_forwards(&state, sync_nid).await;
+        if sync_nid <= 0 {
+            continue;
+        }
+        if !state.ws.is_node_online(sync_nid).await {
+            sync_errors.push(format!(
+                "节点 {sync_nid} 离线，中继转发规则未下发删除（节点仍运行旧规则）"
+            ));
+        } else if let Err(e) = sync_node_nft_forwards(&state, sync_nid).await {
+            sync_errors.push(format!("中继转发规则下发删除失败: {e}"));
         }
     }
-    ok_empty()
+    ok_with_sync_error(
+        json!({ "id": id, "removed": true }),
+        merge_sync_errors(None, sync_errors),
+    )
 }
 
 pub async fn inbound_relay_probe(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -3245,7 +4728,7 @@ pub async fn port_mux_get(State(state): State<AppState>, Json(req): Json<Value>)
                 "fallbackTarget": fb_t,
                 "fallbackProxy": fb_p != 0,
                 "status": status,
-                "lastError": last_err,
+                "lastError": sanitize_kernel_last_error(&last_err),
                 "synced": !cfg_hash.is_empty() && cfg_hash == app_hash,
                 "updatedTime": updated_time,
                 "inbounds": inbounds,
@@ -3310,7 +4793,7 @@ pub async fn port_mux_list(State(state): State<AppState>) -> ApiResult {
                 "fallbackTarget": fb_t,
                 "fallbackProxy": fb_p != 0,
                 "status": status,
-                "lastError": last_err,
+                "lastError": sanitize_kernel_last_error(&last_err),
                 "synced": !cfg_hash.is_empty() && cfg_hash == app_hash,
                 "updatedTime": updated_time,
                 "inbounds": inbounds,
@@ -3382,7 +4865,15 @@ pub async fn port_mux_save(State(state): State<AppState>, Json(req): Json<Value>
     // Validate + normalize mux targets before persisting: routes and
     // fallback alike must be loopback (agent enforces the same).
     let mut rules_val = req.get("rules").cloned().unwrap_or_else(|| json!([]));
+    if !rules_val.is_array() {
+        return err_msg("SNI mux rules 必须是数组，未保存");
+    }
     if let Some(arr) = rules_val.as_array_mut() {
+        for rule in arr.iter() {
+            if !rule.is_object() {
+                return err_msg("SNI mux rules 每条必须是对象，未保存");
+            }
+        }
         for rule in arr.iter_mut() {
             if let Some(target) = rule.get("target").and_then(|v| v.as_str()) {
                 if !target.trim().is_empty() {
@@ -3409,25 +4900,166 @@ pub async fn port_mux_save(State(state): State<AppState>, Json(req): Json<Value>
 
     {
         let Ok(conn) = state.db.get() else {
-            return err_code(-2, "数据库错误");
+            return err_code(-2, "数据库错误，端口复用未保存");
         };
-        let _ = conn.execute(
+        match conn.execute(
             "INSERT INTO node_port_mux (node_id, enabled, listen, port, rules, fallback_target, fallback_proxy, created_time, updated_time)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
              ON CONFLICT(node_id) DO UPDATE SET enabled = excluded.enabled, listen = excluded.listen, port = excluded.port, rules = excluded.rules, fallback_target = excluded.fallback_target, fallback_proxy = excluded.fallback_proxy, updated_time = excluded.updated_time",
             params![node_id, enabled, listen, port, rules, fb_target, fb_proxy, now],
-        );
+        ) {
+            Ok(1) => {}
+            Ok(_) => return err_code(-2, "保存端口复用失败：未写入任何行"),
+            Err(e) => return err_code(-2, format!("保存端口复用失败，未保存: {e}")),
+        }
     }
 
-    if state.ws.is_node_online(node_id).await {
-        let _ = sync_node_port_mux(&state, node_id).await;
+    let sync_error = if !state.ws.is_node_online(node_id).await {
+        Some(format!(
+            "节点 {node_id} 离线，端口复用配置已保存但未下发（节点仍运行旧配置）"
+        ))
+    } else {
+        sync_node_port_mux(&state, node_id)
+            .await
+            .err()
+            .map(|e| e.to_string())
+    };
+    let saved = port_mux_get(State(state), Json(json!({ "nodeId": node_id }))).await;
+    match sync_error {
+        None => saved,
+        Some(e) => ok_with_sync_error(
+            saved.0.data.unwrap_or_else(|| json!({ "nodeId": node_id })),
+            Some(e),
+        ),
     }
-    port_mux_get(State(state), Json(json!({ "nodeId": node_id }))).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotate_credentials_covers_aliases_and_refuses_per_subscription() {
+        // Hysteria2: auth password, psk alias and obfs password
+        // (both spellings) all rotate together.
+        let mut settings = json!({
+            "password": "old-pw", "psk": "old-pw",
+            "obfsPassword": "old-obfs", "obfs-password": "old-obfs",
+        });
+        let mut security = json!({ "type": "tls" });
+        assert!(rotate_inbound_credentials("hysteria2", &mut settings, &mut security));
+        for key in ["password", "psk"] {
+            assert_ne!(settings[key], "old-pw", "{key}");
+        }
+        assert_eq!(settings["password"], settings["psk"]);
+        for key in ["obfsPassword", "obfs-password"] {
+            assert_ne!(settings[key], "old-obfs", "{key}");
+        }
+        assert_eq!(settings["obfsPassword"], settings["obfs-password"]);
+
+        // Reality + shadowtls alias spellings follow.
+        let mut settings = json!({ "uuid": "old-uuid" });
+        let mut security = json!({
+            "type": "reality", "realityPrivateKey": "old-sk",
+            "privateKey": "old-sk", "realityPublicKey": "old-pk",
+            "publicKey": "old-pk", "realityShortIds": ["old-sid"],
+            "shortIds": ["old-sid"], "shortId": "old-sid",
+        });
+        assert!(rotate_inbound_credentials("vless", &mut settings, &mut security));
+        assert_ne!(settings["uuid"], "old-uuid");
+        assert_eq!(security["realityPrivateKey"], security["privateKey"]);
+        assert_ne!(security["realityPrivateKey"], "old-sk");
+        assert_eq!(security["realityPublicKey"], security["publicKey"]);
+        assert_ne!(security["realityPublicKey"], "old-pk");
+        assert_eq!(security["realityShortIds"], security["shortIds"]);
+        assert_eq!(security["realityShortIds"][0], security["shortId"]);
+        assert_ne!(security["shortId"], "old-sid");
+
+        let mut settings = json!({ "password": "old-pw" });
+        let mut security = json!({
+            "type": "shadowtls", "shadowTlsPassword": "old-st",
+            "password": "old-st",
+        });
+        assert!(rotate_inbound_credentials("trojan", &mut settings, &mut security));
+        assert_eq!(security["shadowTlsPassword"], security["password"]);
+        assert_ne!(security["shadowTlsPassword"], "old-st");
+
+        // Naive/mieru: no inbound credential, even with a stray
+        // imported password key — refuse, mutate nothing.
+        for proto in ["naive", "mieru"] {
+            let mut settings = json!({ "password": "imported-pw" });
+            let mut security = json!({ "type": "tls" });
+            assert!(!rotate_inbound_credentials(proto, &mut settings, &mut security));
+            assert_eq!(settings["password"], "imported-pw");
+        }
+    }
+
+    #[test]
+    fn import_warning_total_expands_collapses() {
+        assert_eq!(import_warning_total(&[]), 0);
+        assert_eq!(
+            import_warning_total(&[
+                "[skipped] a".into(),
+                "[skipped] b ×10".into(),
+                "[skipped] c ×1".into(),
+            ]),
+            12
+        );
+    }
+
+    #[test]
+    fn probe_ids_deduped_and_capped_with_over_cap_reported() {
+        let ids: Vec<i64> = (0..250).chain([0, 1, 2]).collect();
+        let (to_probe, over_cap) = cap_probe_ids(&ids);
+        assert_eq!(to_probe.len(), MAX_PROBE_IDS);
+        assert_eq!(over_cap.len(), 50);
+        assert_eq!(over_cap[0], 200);
+        let (to_probe, over_cap) = cap_probe_ids(&[5, 5, 6]);
+        assert_eq!(to_probe, vec![5, 6]);
+        assert!(over_cap.is_empty());
+    }
+
+    #[test]
+    fn external_link_replacement_parses_exactly_one_node() {
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let link = format!("vless://{uuid}@example.com:8443?security=tls#new-name");
+        let (node, _degraded) = parse_external_link_replacement(&link).unwrap();
+        assert_eq!(node.protocol, "vless");
+        assert_eq!(node.server, "example.com");
+        assert_eq!(node.port, 8443);
+        // Two nodes: refuse, never pick one silently.
+        let two = format!("{link}\n{link}");
+        let err = parse_external_link_replacement(&two).unwrap_err();
+        assert!(err.contains("只能粘贴一个"), "{err}");
+        assert!(!err.contains(uuid), "{err}");
+        // Garbage: refuse without echoing the input.
+        let err = parse_external_link_replacement("not a link secret-token").unwrap_err();
+        assert!(err.contains("未识别"), "{err}");
+        assert!(!err.contains("secret-token"), "{err}");
+    }
+
+    #[test]
+    fn p2_warning_and_sync_error_responses_are_not_plain_success() {
+        let plain = ok_with_warning(json!({ "updated": 2 }), None);
+        assert_eq!(plain.0.code, 0);
+        assert_eq!(plain.0.msg, "操作成功");
+        let warned = ok_with_warning(
+            json!({ "updated": 1, "failed": 1 }),
+            Some("标签已保存 1 个，1 个入站不存在".into()),
+        );
+        assert_eq!(warned.0.code, 0);
+        assert!(warned.0.msg.contains("不存在"), "{}", warned.0.msg);
+        assert_eq!(warned.0.data.unwrap()["failed"], 1);
+        let sync = ok_with_sync_error(
+            json!({ "id": 7 }),
+            Some("节点 1 离线，配置未下发".into()),
+        );
+        assert!(sync.0.msg.contains("下发到节点失败"), "{}", sync.0.msg);
+        assert_eq!(
+            sync.0.data.unwrap()["syncError"],
+            "节点 1 离线，配置未下发"
+        );
+    }
 
     fn acme_security() -> Value {
         json!({
@@ -3537,6 +5169,126 @@ mod tests {
     }
 
     #[test]
+    fn save_port_overlap_sees_extra_hop_range_both_ways() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_inbound (
+                id INTEGER PRIMARY KEY, node_id INTEGER, source_id INTEGER,
+                external INTEGER, name TEXT, protocol TEXT, port INTEGER,
+                mux_port INTEGER, transport TEXT, settings TEXT,
+                extra TEXT, enabled INTEGER);
+             INSERT INTO node_inbound VALUES
+                (2, 1, 0, 0, 'udp-in', 'tuic', 20015, 0, '{}', '{}', '{}', 1),
+                (3, 1, 0, 0, 'hop-in', 'hysteria2', 21000, 0, '{}', '{}',
+                 '{\"hopFrom\":21010,\"hopTo\":21020}', 1);",
+        )
+        .unwrap();
+        let check = |port: i64, extra: Value| {
+            validate_port_overlap(
+                &conn,
+                1,
+                0,
+                "cand",
+                "hysteria2",
+                port,
+                0,
+                &json!({}),
+                &json!({}),
+                &extra,
+                true,
+            )
+        };
+        // Candidate's extra hop range covering a stock UDP port.
+        let e = check(20000, json!({ "hopFrom": 20010, "hopTo": 20020 }))
+            .unwrap_err();
+        assert!(e.contains("端口跳跃范围 20010-20020"), "{e}");
+        assert!(e.contains("udp-in"), "{e}");
+        // Stock row's extra hop range covering the candidate.
+        let e = check(21015, json!({})).unwrap_err();
+        assert!(e.contains("hop-in"), "{e}");
+        assert!(e.contains("端口跳跃范围 21010-21020"), "{e}");
+        // No overlap either way passes; a malformed candidate
+        // range is refused at save, not stored to fail at sync.
+        check(22000, json!({ "hopFrom": 22010, "hopTo": 22020 })).unwrap();
+        assert!(check(22000, json!({ "hopFrom": 22010 })).is_err());
+    }
+
+    #[test]
+    fn precheck_summary_counting_and_coverage() {
+        let issues = vec![
+            json!({"nodeId":1,"kernelId":10,"kernelType":"xray","inboundId":5,"category":"sync-block","reason":"a"}),
+            json!({"nodeId":1,"kernelId":10,"kernelType":"xray","inboundId":5,"category":"notice","reason":"b"}),
+            json!({"nodeId":1,"kernelId":10,"kernelType":"xray","inboundId":6,"category":"start-failure","reason":"c"}),
+            // Kernel-level: download spec on kernel 10.
+            json!({"nodeId":1,"kernelId":10,"kernelType":"xray","inboundId":0,"category":"sync-block","reason":"d"}),
+            // Port-mux on two nodes shares kernelId 0 but is two
+            // affected kernels, not one.
+            json!({"nodeId":1,"kernelId":0,"kernelType":"port-mux","inboundId":0,"category":"sync-block","reason":"e"}),
+            json!({"nodeId":2,"kernelId":0,"kernelType":"port-mux","inboundId":0,"category":"sync-block","reason":"f"}),
+        ];
+        let sum = precheck_summary(7, &issues);
+        assert_eq!(sum["checked"], 7);
+        assert_eq!(sum["issueCount"], 6);
+        assert_eq!(sum["affectedInboundCount"], 2);
+        assert_eq!(sum["kernelLevelIssueCount"], 3);
+        assert_eq!(sum["affectedKernelCount"], 3);
+        assert_eq!(sum["byCategory"]["syncBlock"], 4);
+        assert_eq!(sum["byCategory"]["startFailure"], 1);
+        assert_eq!(sum["byCategory"]["notice"], 1);
+        assert_eq!(sum["byCategory"]["other"], 0);
+        let not_covered = sum["coverage"]["notCovered"].as_array().unwrap();
+        assert!(not_covered.len() >= 5);
+        assert!(sum["coverage"]["scope"].as_str().unwrap().contains("禁用"));
+        // Clean precheck: zero counts, coverage still stated.
+        let clean = precheck_summary(3, &[]);
+        assert_eq!(clean["issueCount"], 0);
+        assert_eq!(clean["affectedInboundCount"], 0);
+    }
+
+    #[test]
+    fn precheck_issues_truncated_counts_stay_full() {
+        let issues: Vec<Value> = (0..PRECHECK_ISSUES_CAP + 5)
+            .map(|i| json!({"inboundId": i + 1, "category": "sync-block", "reason": "x".repeat(600)}))
+            .collect();
+        let sum = precheck_summary(0, &issues);
+        assert_eq!(sum["issueCount"], PRECHECK_ISSUES_CAP + 5);
+        let (listed, truncated) = truncate_precheck_issues(issues);
+        assert!(truncated);
+        assert_eq!(listed.len(), PRECHECK_ISSUES_CAP);
+        let reason = listed[0]["reason"].as_str().unwrap();
+        assert!(reason.chars().count() <= PRECHECK_REASON_CAP + 8, "{reason}");
+        assert!(reason.ends_with("（已截断）"));
+        let (listed, truncated) = truncate_precheck_issues(vec![json!({"reason": "short"})]);
+        assert!(!truncated);
+        assert_eq!(listed[0]["reason"], "short");
+    }
+
+    #[test]
+    fn kernel_control_params_and_admin_guard() {
+        for ok in ["start", "stop", "restart", "remove", "uninstall"] {
+            assert!(kernel_control_action_valid(ok), "{ok}");
+        }
+        for bad in ["", "kill", "logs", "start;rm", "START"] {
+            assert!(!kernel_control_action_valid(bad), "{bad}");
+        }
+        let admin = Some(Extension(AuthUser {
+            user_id: 1,
+            username: "admin".into(),
+            role_id: 0,
+        }));
+        assert!(kernel_admin_denied(&admin).is_none());
+        let user = Some(Extension(AuthUser {
+            user_id: 2,
+            username: "u".into(),
+            role_id: 1,
+        }));
+        assert!(kernel_admin_denied(&user).is_some());
+        assert!(kernel_admin_denied(&None).is_some());
+        assert!(KNOWN_KERNEL_TYPES.contains(&"singbox"));
+        assert!(!KNOWN_KERNEL_TYPES.contains(&"bogus"));
+    }
+
+    #[test]
     fn kernel_version_charset() {
         assert!(valid_kernel_version("25.1.1"));
         assert!(valid_kernel_version("v1.11.0-beta.1"));
@@ -3594,5 +5346,429 @@ mod tests {
             counts(KERNEL_LIST_SQL_BY_NODE, Some(1)),
             vec![(10, 2), (11, 0)]
         );
+    }
+
+    #[test]
+    fn modeled_mirror_cleared_keys_do_not_resurrect() {
+        // Table-driven: every modeled key and stored alias, when
+        // absent from the update payload (cleared in the form),
+        // must not resurrect from the stored object; derived keys
+        // likewise. Only the unmodeled knob survives. The alias
+        // lists are spelled out here so dropping one from the
+        // MODELED_* constants fails this test.
+        let settings_aliases = [
+            "uuid", "flow", "password", "psk", "method",
+            "ssSubscriptionUsers", "snellVersion", "version",
+            "snellMode", "masquerade", "obfsPassword", "obfs-password",
+            "obfs_password", "obfsType", "obfs_type", "obfs-type",
+            "obfsMinPacketSize", "obfsMaxPacketSize",
+            "obfs_min_packet_size", "obfs_max_packet_size",
+            "geckoMinPacketSize", "geckoMaxPacketSize",
+            "gecko_min_packet_size", "gecko_max_packet_size",
+            "minPacketSize", "maxPacketSize", "portHopping",
+            "port-hopping", "port_hopping", "ports", "mport",
+            "username", "alterId", "aid", "alter_id", "alter-id",
+            "cipher", "security", "decryption", "packetEncoding",
+            "packet-encoding", "packet_encoding",
+            "supportX25519Mlkem768", "support-x25519mlkem768", "udp",
+            "udpOverTcp", "udp-over-tcp", "udp_over_tcp",
+            "udpOverTcpVersion", "multiplex", "multiplexOpts",
+            "multiplex-opts", "multiplex_opts", "smux", "tcpFastOpen",
+            "tcp-fast-open", "tfo", "privateKey", "peerPrivateKey",
+            "peerAddress", "mtu", "mieruMultiplexing",
+            "mieruHandshakeMode", "paddingScheme", "padding_scheme",
+            "idleSessionCheckInterval", "idle_session_check_interval",
+            "idle-session-check-interval", "idleSessionTimeout",
+            "idle_session_timeout", "idle-session-timeout",
+            "minIdleSession", "min_idle_session", "min-idle-session",
+            "quic", "congestionControl", "congestion_control",
+            "congestion", "extraHeaders", "extra_headers",
+            "insecureConcurrency", "insecure_concurrency", "reuse",
+            "userkey", "userKey", "globalPadding", "global_padding",
+            "global-padding", "authenticatedLength",
+            "authenticated_length", "authenticated-length", "up",
+            "down", "upMbps", "up_mbps", "up-mbps", "downMbps",
+            "down_mbps", "down-mbps", "ignoreClientBandwidth",
+            "ignore_client_bandwidth", "bbrProfile", "bbr_profile",
+            "hopInterval", "hop_interval", "hop-interval",
+            "authTimeout", "auth_timeout", "auth-timeout", "zeroRtt",
+            "zero_rtt", "zero-rtt", "zeroRttHandshake",
+            "zero_rtt_handshake", "reduceRtt", "reduce-rtt",
+            "heartbeat", "udpOverStream", "udp_over_stream",
+            "udp-over-stream", "portRange", "port-range",
+            "trafficPattern", "traffic-pattern", "dnsStrategy",
+            "dns_strategy", "dns-strategy", "dualStack", "dual_stack",
+            "dual-stack", "listen",
+            "listenIPAddress", "preSharedKey", "presharedKey",
+            "pre_shared_key", "peerPreSharedKey", "address",
+            "localAddress", "addresses", "obfsHost", "obfs-host",
+            "udpRelayMode", "udp_relay_mode", "disableSni",
+            "disable-sni", "disable_sni", "reserved", "keepalive",
+            "persistentKeepalive", "persistent-keepalive",
+            "persistentKeepaliveInterval", "dns", "dnsServers",
+            "allowedIps", "allowed_ips", "allowedIPs", "obfs",
+            "obfsMode", "obfs-mode",
+            // Frontend alias spellings: must be stripped, not
+            // resurrected from the stored object.
+            "allowed-ips", "allowedips", "bbr-profile", "congestion-control",
+            "congestion-controller", "congestion_controller",
+            "quicCongestionControl", "quic_congestion_control",
+            "quic-congestion-control",
+            "dns-server", "dns-servers", "dnsServer", "dns_servers",
+            "extra-headers", "gecko-max-packet-size",
+            "gecko-min-packet-size", "handshake-mode", "handshakeMode",
+            "ignore-client-bandwidth", "insecure-concurrency",
+            "max-packet-size", "max_packet_size", "mieru-handshake-mode",
+            "mieru-multiplexing", "mieru_handshake_mode",
+            "mieru_multiplexing", "min-packet-size", "min_packet_size",
+            "mode", "multiplexing", "obfs-max-packet-size",
+            "obfs-min-packet-size", "peer-address", "peer-private-key",
+            "peer_address", "persistent-keepalive-interval",
+            "persistent_keepalive_interval", "pre-shared-key",
+            "preshared-key", "presharedkey", "private-key", "snell-mode",
+            "snell_mode", "ss-subscription-users", "ss_subscription_users",
+            "supportX25519MLKEM768", "support_x25519_mlkem768",
+            "tcp_fast_open", "traffic_pattern", "udp-over-tcp-version",
+            "udp-relay-mode", "udp_over_tcp_version", "user", "user-key",
+            "user_key",
+            // Derived: never preserved.
+            "publicKey", "peerPublicKey", "encryption",
+        ];
+        let mut cur = serde_json::Map::new();
+        for key in settings_aliases {
+            cur.insert(key.to_string(), json!("stored"));
+        }
+        cur.insert("unmodeledKnob".into(), json!(7));
+        let out = merge_preserved_object(
+            &Value::Object(cur),
+            json!({ "uuid": "u" }),
+            MODELED_SETTINGS_KEYS,
+            DERIVED_SETTINGS_KEYS,
+        );
+        assert_eq!(out, json!({ "uuid": "u", "unmodeledKnob": 7 }));
+
+        let security_aliases = [
+            "type", "sni", "serverName", "serverNames", "alpn",
+            "fingerprint", "certFingerprint", "pinSHA256", "certMode",
+            "certFile", "certPath", "keyFile", "keyPath",
+            "realityDest", "dest", "realityPrivateKey", "privateKey",
+            "realityShortIds", "shortIds", "realityShortId", "shortId",
+            "realityMinClientVer", "minClientVer", "realityXver",
+            "shadowTlsPassword", "shadowTlsVersion",
+            "shadowTlsHandshakeHost", "shadowTlsHandshakePort",
+            "shadowTlsFingerprint", "acmeEmail", "acmeDns",
+            "acmeDnsKey", "acmeDnsSecret",
+            // Frontend alias spellings: must be stripped, not
+            // resurrected from the stored object.
+            "cert-fingerprint", "cert-mode", "certificateFingerprint",
+            "client-fingerprint", "clientFingerprint", "fp", "password",
+            "pcs", "servername", "shadow-tls-fingerprint",
+            "shadow_tls_fingerprint", "shadow_tls_version",
+            "shadow_tls_password", "shadow-tls-password",
+            "shadow_tls_handshake_host", "shadow_tls_handshake_port",
+            "shadow-tls-handshake-host", "shadow-tls-handshake-port",
+            "shadow-tls-version", "tlsHost", "version", "xver",
+            // Derived: never preserved.
+            "realityPublicKey", "publicKey", "acmeDnsSet",
+        ];
+        let mut cur = serde_json::Map::new();
+        for key in security_aliases {
+            cur.insert(key.to_string(), json!("stored"));
+        }
+        cur.insert("unmodeledKnob".into(), json!(1));
+        let out = merge_preserved_object(
+            &Value::Object(cur),
+            json!({ "type": "tls" }),
+            MODELED_SECURITY_KEYS,
+            DERIVED_SECURITY_KEYS,
+        );
+        assert_eq!(out, json!({ "type": "tls", "unmodeledKnob": 1 }));
+
+        let transport_aliases = [
+            "type", "path", "host", "headers", "maxEarlyData",
+            "max_early_data", "max-early-data", "serviceName",
+            "authority", "grpcAuthority", "multiMode", "multi_mode",
+            "multi-mode", "mode",
+            // Frontend alias spellings: must be stripped, not
+            // resurrected from the stored object.
+            "grpc-service-name", "service-name", "service_name", "ws-path",
+            "wsHost",
+        ];
+        let mut cur = serde_json::Map::new();
+        for key in transport_aliases {
+            cur.insert(key.to_string(), json!("stored"));
+        }
+        cur.insert("unmodeledKnob".into(), json!(2));
+        let out = merge_preserved_object(
+            &Value::Object(cur),
+            json!({ "type": "ws" }),
+            MODELED_TRANSPORT_KEYS,
+            &[],
+        );
+        assert_eq!(out, json!({ "type": "ws", "unmodeledKnob": 2 }));
+    }
+
+    #[test]
+    fn update_protocol_mismatch_rejected_and_tags_distinguish_absent() {
+        // Protocol: absent/empty/same (any case) keep, different
+        // is an explicit error so nothing is saved under a lie.
+        assert!(validate_update_protocol(&json!({}), "vless").is_ok());
+        assert!(validate_update_protocol(&json!({"protocol": ""}), "vless").is_ok());
+        assert!(validate_update_protocol(&json!({"protocol": "VLESS"}), "vless").is_ok());
+        let e = validate_update_protocol(&json!({"protocol": "trojan"}), "vless")
+            .unwrap_err();
+        assert!(e.contains("协议不可修改"), "{e}");
+        assert!(validate_update_protocol(&json!({"protocol": 42}), "vless").is_err());
+
+        // Tags: absent keeps stored, explicit empty array clears,
+        // explicit list replaces.
+        let stored = "[\"a\",\"b\"]";
+        assert_eq!(resolve_update_tags(&json!({}), stored), stored);
+        assert_eq!(resolve_update_tags(&json!({"tags": []}), stored), "[]");
+        assert_eq!(
+            resolve_update_tags(&json!({"tags": [" c ", ""]}), stored),
+            "[\"c\"]"
+        );
+    }
+
+    #[test]
+    fn merged_security_preserves_only_on_same_type() {
+        let cur = json!({
+            "type": "reality", "sni": "a.example.com",
+            "realityDest": "a.example.com:443", "unmodeledKnob": 3,
+        });
+        // Same type: unmodeled survives, modeled cleared stays clear.
+        let out = merged_security(
+            &json!({ "security": { "type": "reality", "sni": "b.example.com" } }),
+            &cur,
+        );
+        assert_eq!(out["unmodeledKnob"], 3);
+        assert!(out.get("realityDest").is_none(), "{out}");
+        // Type change: old type's unmodeled residue is dropped.
+        let out = merged_security(
+            &json!({ "security": { "type": "tls", "sni": "b.example.com" } }),
+            &cur,
+        );
+        assert!(out.get("unmodeledKnob").is_none(), "{out}");
+        assert_eq!(out["type"], "tls");
+        // Absent security keeps the stored object whole.
+        assert_eq!(merged_security(&json!({}), &cur), cur);
+    }
+
+    #[test]
+    fn vless_encryption_reconcile_never_rotates_or_downgrades() {
+        let dec = "mlkem768x25519plus.native.600s.server-key";
+        let enc = "mlkem768x25519plus.native.0rtt.client-key";
+        let pair = json!({ "decryption": dec, "encryption": enc });
+
+        // Encryption-only edit matching the stored pair restores
+        // the decryption instead of downgrading to plaintext.
+        let mut s = json!({ "encryption": enc });
+        assert!(!reconcile_vless_encryption(&mut s, Some(&pair)).unwrap());
+        assert_eq!(s["decryption"], dec);
+        assert_eq!(s["encryption"], enc);
+
+        // Decryption-only edit of a decryption-only stock row keeps
+        // the decryption and does not generate a new pair.
+        let stock = json!({ "decryption": dec });
+        let mut s = json!({ "decryption": dec });
+        assert!(!reconcile_vless_encryption(&mut s, Some(&stock)).unwrap());
+        assert_eq!(s, json!({ "decryption": dec }));
+
+        // Decryption-only edit of a paired row restores the client half.
+        let mut s = json!({ "decryption": dec });
+        assert!(!reconcile_vless_encryption(&mut s, Some(&pair)).unwrap());
+        assert_eq!(s["encryption"], enc);
+
+        // Supplying the missing client half pairs it with the
+        // stored decryption.
+        let mut s = json!({ "encryption": enc });
+        assert!(!reconcile_vless_encryption(&mut s, Some(&stock)).unwrap());
+        assert_eq!(s["decryption"], dec);
+
+        // A new decryption without its pair errors and is not
+        // overwritten by the stored pair.
+        let new_dec = "mlkem768x25519plus.native.600s.other-key";
+        let mut s = json!({ "decryption": new_dec });
+        let e = reconcile_vless_encryption(&mut s, Some(&pair)).unwrap_err();
+        assert!(e.contains("缺少配对的 encryption"), "{e}");
+        assert_eq!(s["decryption"], new_dec);
+        assert!(s.get("encryption").is_none(), "{s}");
+        // Same on create (no stored row to pair with).
+        let mut s = json!({ "decryption": dec });
+        assert!(reconcile_vless_encryption(&mut s, None).is_err());
+        let mut s = json!({ "encryption": enc });
+        assert!(reconcile_vless_encryption(&mut s, None).is_err());
+
+        // decryption=none is off even with a stale client half and
+        // the toggle set; the stale half is dropped.
+        let mut s = json!({
+            "decryption": "none", "encryption": enc, "vlessEncryption": true,
+        });
+        assert!(!reconcile_vless_encryption(&mut s, Some(&pair)).unwrap());
+        assert_eq!(s, json!({ "decryption": "none" }));
+
+        // Toggle/auto across an edit of a paired row keeps the pair
+        // (no generation, no rotation).
+        let mut s = json!({ "decryption": "auto" });
+        assert!(!reconcile_vless_encryption(&mut s, Some(&pair)).unwrap());
+        assert_eq!(s, pair);
+        // Toggle on a decryption-only row keeps the decryption.
+        let mut s = json!({ "vlessEncryption": true });
+        assert!(!reconcile_vless_encryption(&mut s, Some(&stock)).unwrap());
+        assert_eq!(s, stock);
+        // Fresh auto with nothing stored is the generate shape.
+        let mut s = json!({ "decryption": "auto" });
+        assert!(reconcile_vless_encryption(&mut s, None).unwrap());
+        // Bare flag in string/number spelling is the same
+        // generate shape (not silently dropped to plaintext);
+        // a malformed flag errors.
+        for flag in [json!("true"), json!(1), json!("yes")] {
+            let mut s = json!({ "vlessEncryption": flag });
+            assert!(reconcile_vless_encryption(&mut s, None).unwrap());
+            assert!(s.get("vlessEncryption").is_none(), "{s}");
+        }
+        let mut s = json!({ "vlessEncryption": "maybe" });
+        assert!(reconcile_vless_encryption(&mut s, None).is_err());
+        let mut s = json!({ "vlessEncryption": "false" });
+        assert!(!reconcile_vless_encryption(&mut s, None).unwrap());
+    }
+
+    #[test]
+    fn wireguard_conf_uses_unified_fields() {
+        let client = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let server = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
+        let node = |settings: Value, extra: Value| ShareNode {
+            id: 1,
+            name: "wg".into(),
+            protocol: "wireguard".into(),
+            server: "wg.example.com".into(),
+            port: 51820,
+            settings,
+            transport: json!({ "type": "udp" }),
+            security: json!({}),
+            extra,
+            region: String::new(),
+            tags: String::new(),
+            remark: String::new(),
+        };
+        // Alias spellings + dual-stack bare addresses: each
+        // address gains its own prefix, PSK/allowedIps/DNS/
+        // keepalive all come from the stored fields.
+        let conf = wireguard_client_conf(&node(
+            json!({
+                "peerPrivateKey": client, "publicKey": server,
+                "peer-address": "10.66.66.2, fd00::2",
+                "pre-shared-key": client,
+                "allowed-ips": ["10.0.0.0/8", "fd00::/8"],
+                "dnsServers": ["9.9.9.9"],
+                "persistent-keepalive": 30,
+                "mtu": 1280,
+            }),
+            json!({}),
+        ));
+        assert!(conf.contains("Address = 10.66.66.2/32, fd00::2/128"), "{conf}");
+        assert!(conf.contains("DNS = 9.9.9.9"), "{conf}");
+        assert!(conf.contains("MTU = 1280"), "{conf}");
+        assert!(conf.contains(&format!("PresharedKey = {client}")), "{conf}");
+        assert!(conf.contains("AllowedIPs = 10.0.0.0/8, fd00::/8"), "{conf}");
+        assert!(conf.contains("PersistentKeepalive = 30"), "{conf}");
+        assert!(conf.contains("Endpoint = wg.example.com:51820"), "{conf}");
+
+        // Unset DNS/keepalive/PSK are omitted, never hardcoded.
+        let conf = wireguard_client_conf(&node(
+            json!({ "peerPrivateKey": client, "publicKey": server }),
+            json!({}),
+        ));
+        assert!(conf.contains("Address = 10.0.0.2/32"), "{conf}");
+        assert!(conf.contains("AllowedIPs = 0.0.0.0/0, ::/0"), "{conf}");
+        assert!(!conf.contains("DNS ="), "{conf}");
+        assert!(!conf.contains("PersistentKeepalive"), "{conf}");
+        assert!(!conf.contains("PresharedKey"), "{conf}");
+
+        // External node: privateKey is the client half and the
+        // stored address list is the client interface address.
+        let conf = wireguard_client_conf(&node(
+            json!({
+                "privateKey": client, "publicKey": server,
+                "address": ["10.8.0.2", "fd00::2/128"],
+                "presharedKey": server,
+            }),
+            json!({ "_external": true }),
+        ));
+        assert!(conf.contains(&format!("PrivateKey = {client}")), "{conf}");
+        assert!(conf.contains("Address = 10.8.0.2/32, fd00::2/128"), "{conf}");
+        assert!(conf.contains(&format!("PresharedKey = {server}")), "{conf}");
+
+        // Invalid stored key: no conf rather than a broken one.
+        let conf = wireguard_client_conf(&node(
+            json!({ "peerPrivateKey": "bogus", "publicKey": server }),
+            json!({}),
+        ));
+        assert!(conf.is_empty(), "{conf}");
+    }
+
+    #[test]
+    fn residual_merge_case_and_modeled_aliases() {
+        // Stored uppercase/alias transport type is the same
+        // transport: unmodeled keys survive the edit.
+        let merged = merged_transport(
+            &json!({ "transport": { "type": "ws", "path": "/new" } }),
+            r#"{"type":"WebSocket","path":"/old","customKnob":1}"#,
+        );
+        assert_eq!(merged["customKnob"], 1);
+        assert_eq!(merged["path"], "/new");
+        // Security missing type == none.
+        let merged = merged_security(
+            &json!({ "security": { "type": "none" } }),
+            &json!({ "customKnob": 2 }),
+        );
+        assert_eq!(merged["customKnob"], 2);
+        // Modeled alias tables cover every spelling the render
+        // layer reads, so clearing a form field strips them.
+        for key in [
+            "geckoPassword",
+            "salamander_password",
+            "uploadBandwidth",
+            "download_bandwidth",
+            "heartbeat-interval",
+        ] {
+            assert!(MODELED_SETTINGS_KEYS.contains(&key), "{key}");
+        }
+        for key in [
+            "insecure",
+            "allowInsecure",
+            "skip-cert-verify",
+            "shadow_tls_handshake_port",
+        ] {
+            assert!(MODELED_SECURITY_KEYS.contains(&key), "{key}");
+        }
+        // Port numeric-string forms validate; garbage/fractional
+        // values error instead of silently auto-allocating.
+        assert!(validate_int_field(&json!({ "port": "8443" }), "port").is_ok());
+        assert!(validate_int_field(&json!({ "port": 8443.0 }), "port").is_ok());
+        assert!(validate_int_field(&json!({ "port": "" }), "port").is_ok());
+        assert!(validate_int_field(&json!({ "port": "abc" }), "port").is_err());
+        assert!(validate_int_field(&json!({ "port": 8443.9 }), "port").is_err());
+        assert!(validate_int_field(&json!({ "port": true }), "port").is_err());
+        // Rotation follows gecko/obfs-object/WG/shadowtls aliases.
+        let mut settings = json!({
+            "password": "old-pw", "geckoPassword": "old-obfs",
+            "obfs": { "type": "gecko", "password": "old-obfs" }
+        });
+        let mut security = json!({ "type": "tls" });
+        assert!(rotate_inbound_credentials("hysteria2", &mut settings, &mut security));
+        assert_ne!(settings["geckoPassword"], "old-obfs");
+        assert_eq!(settings["geckoPassword"], settings["obfsPassword"]);
+        assert_eq!(settings["obfs"]["password"], settings["obfsPassword"]);
+        let mut settings = json!({ "private-key": "old-sk" });
+        let mut security = json!({
+            "type": "shadowtls", "shadow_tls_password": "old-st"
+        });
+        assert!(rotate_inbound_credentials("wireguard", &mut settings, &mut security));
+        assert_ne!(settings["private-key"], "old-sk");
+        assert_eq!(settings["private-key"], settings["privateKey"]);
+        assert_ne!(security["shadow_tls_password"], "old-st");
+        assert_eq!(security["shadow_tls_password"], security["shadowTlsPassword"]);
     }
 }

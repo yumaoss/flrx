@@ -14,6 +14,14 @@
 
 - TOTP 两步验证：个人资料页扫码添加（二维码本地生成）、一次性恢复码、密码登录叠加验证码（通行证/GitHub 不叠加）、管理员可重置他人两步验证；secret 主密钥加密存储，加密备份含、明文备份掩码
 
+## v4.2.1 (2026-12-23)
+
+- 存量入站预检：入站页列出全部违规存量入站（与渲染同口径收集多错），升级前可先清理；违规入站会阻断其所在内核同步（旧配置继续运行）
+- 协议完整性复查 P1+P2 清零：ShadowTLS v2 认证、WireGuard 字段语义、前端编辑保存清字段、packetEncoding 口径、sing-box/mihomo ShadowTLS 与 ws/grpc 不再静默降级、dialer-proxy/detour 悬空只跳该节点、链式 decryption-only 不降级明文、远程源 0 节点/骤降不清空存量
+- 导入警告接线：导入/远程源跳过原因可见，last_error 只存分类计数不落凭据；decryption-only 节点全格式跳过带注释
+- 行为变化：encryption-only/裸 vlessEncryption 标志、relay 白名单开启但无中转出口等存量形态保存/渲染显式报错，需按预检清单清理；死字段与死接口删除
+- 同步并行化+总截止、config key 大小写 canonical、master_key 迁移不删不可解密恢复行
+
 ## v4.2.0 (2026-12-22)
 
 - AnyTLS padding_scheme/idle-session；VLESS/SS2022 与八协议 P1+P2 配置完整性

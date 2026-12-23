@@ -143,7 +143,6 @@ fn build_tunnel_json(conn: &rusqlite::Connection, t: TunnelRowTuple) -> Value {
         "probeTargetHost": probe_host,
         "probeTargetPort": probe_port,
         "engine": "nft",
-        "forwardMode": "agent",
         "inNodeId": in_nodes,
         "outNodeId": out_nodes,
         "chainNodes": chain_nodes,

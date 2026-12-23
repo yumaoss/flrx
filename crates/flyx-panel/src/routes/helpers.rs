@@ -483,7 +483,7 @@ fn build_pinned_public_client(
         // pinned, checked address below, voiding the SSRF screen.
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(FETCH_HOP_TIMEOUT_SECS))
         .user_agent(
             user_agent
                 .map(str::trim)
@@ -507,9 +507,34 @@ pub async fn fetch_public_http_bytes(
     fetch_http_bytes(raw_url, user_agent, max_bytes, false).await
 }
 
+/// Per-hop request timeout inside `fetch_http_bytes`.
+const FETCH_HOP_TIMEOUT_SECS: u64 = 30;
+/// Overall deadline for one fetch, all redirect hops and DNS
+/// included. Without it, six hops at (4 s DNS + 30 s request)
+/// could pin a refresh/template/icon request for ~3.5 minutes;
+/// a legitimate multi-hop fetch answers each hop in well under
+/// the per-hop bound, so 60 s total is still generous.
+pub(crate) const FETCH_OVERALL_TIMEOUT_SECS: u64 = 60;
+
 /// Fetch with the admin `fetch_allow_local` opt-in applied to the
-/// initial URL and every redirect hop.
+/// initial URL and every redirect hop, under one overall deadline.
 pub async fn fetch_http_bytes(
+    raw_url: &str,
+    user_agent: Option<&str>,
+    max_bytes: usize,
+    allow_local: bool,
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap), String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(FETCH_OVERALL_TIMEOUT_SECS),
+        fetch_http_bytes_inner(raw_url, user_agent, max_bytes, allow_local),
+    )
+    .await
+    .map_err(|_| {
+        format!("拉取超时（超过 {FETCH_OVERALL_TIMEOUT_SECS} 秒，含重定向与 DNS），已放弃")
+    })?
+}
+
+async fn fetch_http_bytes_inner(
     raw_url: &str,
     user_agent: Option<&str>,
     max_bytes: usize,
@@ -560,6 +585,17 @@ pub async fn fetch_http_bytes(
 }
 
 pub async fn post_public_json(raw_url: &str, payload: &Value) -> Result<reqwest::StatusCode, String> {
+    // DNS (4 s) + request (30 s) under one deadline, same shape
+    // as fetch_http_bytes.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(FETCH_HOP_TIMEOUT_SECS + 5),
+        post_public_json_inner(raw_url, payload),
+    )
+    .await
+    .map_err(|_| "发送超时，已放弃".to_string())?
+}
+
+async fn post_public_json_inner(raw_url: &str, payload: &Value) -> Result<reqwest::StatusCode, String> {
     let (url, host, addr) = validate_public_http_target(raw_url).await?;
     let client = build_pinned_public_client(&host, addr, None)?;
     let resp = client
@@ -569,6 +605,44 @@ pub async fn post_public_json(raw_url: &str, payload: &Value) -> Result<reqwest:
         .await
         .map_err(|e| format!("发送失败: {e}"))?;
     Ok(resp.status())
+}
+
+/// Append one streamed chunk refusing to grow past `cap`, so an
+/// oversized external-API body is aborted while reading instead
+/// of buffered whole by `resp.json()` (a request timeout bounds
+/// time, not memory).
+pub(crate) fn append_capped_bytes(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
+    if buf.len().saturating_add(chunk.len()) > cap {
+        return false;
+    }
+    buf.extend_from_slice(chunk);
+    true
+}
+
+/// Read a JSON response body with a hard byte cap. For fixed-host
+/// external APIs (Turnstile, GitHub OAuth) whose replies are a
+/// few hundred bytes; anything larger is an error, not a parse.
+pub(crate) async fn read_capped_json(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err("外部服务响应过大".into());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取外部服务响应失败: {e}"))?
+    {
+        if !append_capped_bytes(&mut buf, &chunk, max_bytes) {
+            return Err("外部服务响应过大".into());
+        }
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("外部服务响应不是合法 JSON: {e}"))
 }
 
 static TRUSTED_PROXIES: std::sync::RwLock<Option<Vec<std::net::IpAddr>>> =
@@ -819,6 +893,24 @@ mod tests {
         ] {
             assert!(shape(bad).is_err(), "expected {bad} to be refused");
         }
+    }
+
+    #[test]
+    fn fetch_overall_deadline_bounds_all_hops() {
+        // 6 hops x (4 s DNS + per-hop timeout) must not be the
+        // worst case a caller can be pinned for.
+        assert!(FETCH_OVERALL_TIMEOUT_SECS < 6 * (4 + FETCH_HOP_TIMEOUT_SECS));
+        assert!(FETCH_OVERALL_TIMEOUT_SECS >= FETCH_HOP_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn append_capped_bytes_enforces_cap() {
+        let mut buf = Vec::new();
+        assert!(append_capped_bytes(&mut buf, b"12345", 8));
+        assert!(!append_capped_bytes(&mut buf, b"6789", 8));
+        assert_eq!(buf, b"12345");
+        assert!(append_capped_bytes(&mut buf, b"678", 8));
+        assert_eq!(buf.len(), 8);
     }
 
     #[test]

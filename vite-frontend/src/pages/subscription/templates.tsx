@@ -205,9 +205,9 @@ export function TemplateGroups({
 }) {
   return (
     <div className="space-y-2">
-      {warnings?.map((w) => (
+      {warnings?.map((w, i) => (
         <p
-          key={w}
+          key={`${i}-${w}`}
           className="rounded-xl bg-warning-50 px-3 py-2 text-xs text-warning-700 dark:bg-warning-500/10"
         >
           {w}
@@ -341,7 +341,10 @@ function Editor({
     }
   };
 
+  const savingRef = useRef(false);
   const save = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await saveSubTemplate({
@@ -360,6 +363,7 @@ function Editor({
     } catch {
       toast.error("保存失败");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };

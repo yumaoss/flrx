@@ -68,6 +68,9 @@ function Preview({ theme }: { theme: StatusTheme }) {
 export function StatusThemeManager() {
   const [themes, setThemes] = useState<StatusTheme[]>([]);
   const [busy, setBusy] = useState("");
+  // Enter in the repo input calls install() directly, bypassing
+  // the disabled buttons; guard synchronously here.
+  const busyRef = useRef(false);
   const [repoUrl, setRepoUrl] = useState("");
   const [settingsFor, setSettingsFor] = useState<StatusTheme | null>(null);
   const closeSettings = useCallback(() => setSettingsFor(null), []);
@@ -89,6 +92,8 @@ export function StatusThemeManager() {
     action: () => Promise<{ code: number; msg: string }>,
     done: string | (() => string),
   ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(key);
     try {
       const res = await action();
@@ -100,6 +105,7 @@ export function StatusThemeManager() {
         toast.error(res.msg || "操作失败");
       }
     } finally {
+      busyRef.current = false;
       setBusy("");
     }
   };
@@ -118,6 +124,8 @@ export function StatusThemeManager() {
   };
 
   const update = async (t: StatusTheme) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(`upd:${t.short}`);
     try {
       const res = await updateStatusTheme(t.short);
@@ -131,6 +139,7 @@ export function StatusThemeManager() {
         toast.success(`已是最新版本 ${res.data.version}`);
       }
     } finally {
+      busyRef.current = false;
       setBusy("");
     }
   };

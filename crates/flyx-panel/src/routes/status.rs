@@ -1797,7 +1797,24 @@ fn github_asset_url_bound(url: &str, owner: &str, repo: &str, asset_name: &str) 
 /// public-target validation (DNS answers checked, connection pinned to
 /// the validated address), so this keeps the SSRF/rebinding posture of
 /// `fetch_public_http_bytes` while refusing plaintext.
+/// Overall deadline for one theme fetch: six hops at
+/// (4 s DNS + 60 s request) could otherwise pin the request
+/// for ~6.5 minutes. 120 s still leaves a 32 MB package ample
+/// time on a slow link while bounding the worst case.
+const THEME_FETCH_OVERALL_TIMEOUT_SECS: u64 = 120;
+
 async fn fetch_https_bytes(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(THEME_FETCH_OVERALL_TIMEOUT_SECS),
+        fetch_https_bytes_inner(raw_url, max_bytes),
+    )
+    .await
+    .map_err(|_| {
+        format!("主题下载超时（超过 {THEME_FETCH_OVERALL_TIMEOUT_SECS} 秒，含重定向与 DNS），已放弃")
+    })?
+}
+
+async fn fetch_https_bytes_inner(raw_url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut current = raw_url.trim().to_string();
     for _hop in 0..=5 {
         if !current.starts_with("https://") {

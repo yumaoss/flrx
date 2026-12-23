@@ -95,7 +95,6 @@ import {
 } from "@/pages/tunnel/types";
 import {
   getTunnelDiagnosisTarget,
-  getTunnelForwardMode,
   createTypedTunnelFormDefaults,
   TUNNEL_ORDER_KEY,
   renderBestExitState,
@@ -429,14 +428,7 @@ export default function TunnelPage({
 
   // 表单验证
   const validateForm = (): boolean => {
-    const newErrors = validateTunnelForm(
-      {
-        ...form,
-        forwardMode: getTunnelForwardMode(form.inNodeId, nodes),
-      },
-      nodes,
-      isEdit,
-    );
+    const newErrors = validateTunnelForm(form, nodes, isEdit);
 
     setErrors(newErrors);
 
@@ -460,7 +452,6 @@ export default function TunnelPage({
       id: tunnel.id,
       name: tunnel.name,
       type: tunnel.type,
-      forwardMode: tunnel.forwardMode === "nftables" ? "nftables" : "agent",
       inNodeId: tunnel.inNodeId || [],
       outNodeId: tunnel.outNodeId || [],
       chainNodes: tunnel.chainNodes || [],
@@ -475,7 +466,6 @@ export default function TunnelPage({
       ipPreference: tunnel.ipPreference || "",
       probeTargetHost: tunnel.probeTargetHost || "",
       probeTargetPort: tunnel.probeTargetPort || 0,
-      engine: tunnel.engine || "",
       status: tunnel.status,
     });
     setErrors({});
@@ -550,8 +540,13 @@ export default function TunnelPage({
         } | null;
 
         if ((deleteResult?.warnings?.length ?? 0) > 0) {
+          const warnings = deleteResult?.warnings ?? [];
+          const shown = warnings.slice(0, 3).join("；");
+          const rest = warnings.length - Math.min(3, warnings.length);
+
           toast.success(
-            `删除成功，另有 ${deleteResult?.warnings?.length ?? 0} 条服务器清理提示`,
+            `删除成功，服务器清理提示：${shown}${rest > 0 ? `；另有 ${rest} 条` : ""}`,
+            { duration: 8000 },
           );
         } else {
           toast.success("删除成功");
@@ -732,9 +727,11 @@ export default function TunnelPage({
   };
 
   // 提交表单
+  const submitRef = useRef(false);
   const handleSubmit = async () => {
-    if (!validateForm()) return;
+    if (submitRef.current || !validateForm()) return;
 
+    submitRef.current = true;
     setSubmitLoading(true);
     try {
       // 过滤掉占位节点（nodeId === -1 的节点）
@@ -760,18 +757,11 @@ export default function TunnelPage({
 
       const data = {
         ...form,
-        forwardMode: getTunnelForwardMode(form.inNodeId, nodes),
         inIp: inIpString,
         outNodeId: cleanedOutNodeId,
         chainNodes: cleanedChainNodes,
         probeTargetHost,
         probeTargetPort,
-        // nftables entries forward by themselves.
-        engine:
-          form.type === 1 &&
-          getTunnelForwardMode(form.inNodeId, nodes) !== "nftables"
-            ? form.engine || ""
-            : "",
       };
 
       const response = isEdit
@@ -789,6 +779,7 @@ export default function TunnelPage({
     } catch {
       toast.error("网络错误，请重试");
     } finally {
+      submitRef.current = false;
       setSubmitLoading(false);
     }
   };
@@ -1146,10 +1137,17 @@ export default function TunnelPage({
         const warningCount = result?.warnings?.length ?? 0;
 
         if (result.failCount === 0) {
+          const shownWarnings = (result.warnings ?? [])
+            .slice(0, 3)
+            .join("；");
+          const restWarnings =
+            warningCount - Math.min(3, warningCount);
+
           toast.success(
             warningCount > 0
-              ? `成功删除 ${result.successCount} 项，另有 ${warningCount} 条服务器清理提示`
+              ? `成功删除 ${result.successCount} 项，服务器清理提示：${shownWarnings}${restWarnings > 0 ? `；另有 ${restWarnings} 条` : ""}`
               : `成功删除 ${result.successCount} 项`,
+            warningCount > 0 ? { duration: 8000 } : undefined,
           );
           setBatchProgress({
             active: true,
@@ -1570,16 +1568,6 @@ export default function TunnelPage({
         >
           {getTunnelTypeDisplay(tunnel.type).text}
         </Chip>
-        {tunnel.forwardMode === "nftables" && (
-          <Chip className="shrink-0" size="sm" variant="flat">
-            nftables
-          </Chip>
-        )}
-        {tunnel.engine === "realm" && (
-          <Chip className="shrink-0" color="primary" size="sm" variant="flat">
-            realm
-          </Chip>
-        )}
         {bestExit && (
           <Chip
             className="shrink-0"
@@ -2040,9 +2028,9 @@ export default function TunnelPage({
         isOpen={Boolean(sheetTunnel)}
         subtitle={
           sheetTunnel &&
-          `${getTunnelTypeDisplay(sheetTunnel.type).text}${
-            sheetTunnel.engine === "realm" ? " · realm" : ""
-          } · ${sheetTunnel.status === 1 ? tr("正常") : tr("不可用")}`
+          `${getTunnelTypeDisplay(sheetTunnel.type).text} · ${
+            sheetTunnel.status === 1 ? tr("正常") : tr("不可用")
+          }`
         }
         title={sheetTunnel?.name ?? ""}
         onClose={() => setSheetTunnelId(null)}

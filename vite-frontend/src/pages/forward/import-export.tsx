@@ -197,6 +197,7 @@ export interface ImportModalProps {
   executeImport: () => Promise<void>;
   importData: string;
   importFormat: ImportFormat;
+  importDone: boolean;
   importLoading: boolean;
   importModalOpen: boolean;
   importResults: {
@@ -228,6 +229,7 @@ export function ImportModal({
   executeImport,
   importData,
   importFormat,
+  importDone,
   importLoading,
   importModalOpen,
   importResults,
@@ -433,11 +435,13 @@ export function ImportModal({
           </Button>
           <Button
             color="warning"
-            isDisabled={!importData.trim() || !selectedTunnelForImport}
+            isDisabled={
+              !importData.trim() || !selectedTunnelForImport || importDone
+            }
             isLoading={importLoading}
             onPress={executeImport}
           >
-            开始导入
+            {importDone ? "已导入（改动内容后可再导入）" : "开始导入"}
           </Button>
         </ModalFooter>
       </ModalContent>

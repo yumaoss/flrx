@@ -110,15 +110,9 @@ pub fn effective_client_password(node: &ShareNode, pwd_override: Option<&str>) -
 /// boolean for Xray Shadowsocks, and defaults the form from the same
 /// rule, so editing a legacy inbound does not silently flip it.
 pub fn ss_subscription_users_enabled(settings: &Value, method: &str) -> bool {
-    match settings.get("ssSubscriptionUsers") {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
-        Some(Value::String(v)) => matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        _ => crate::kernel::ss2022_key_len(&normalize_ss_method(method)).is_some(),
-    }
+    value_bool(settings, &["ssSubscriptionUsers", "ss-subscription-users", "ss_subscription_users"]).unwrap_or_else(|| {
+        crate::kernel::ss2022_key_len(&normalize_ss_method(method)).is_some()
+    })
 }
 
 /// Parse a Hysteria2 port-hopping range ("20000-30000" / "20000:30000").
@@ -218,7 +212,10 @@ pub fn resolve_share_address(
 /// (`portHopping`), validated. Imported nodes use `ports`/`mport`
 /// client fields instead and are not re-validated here.
 pub fn settings_port_hopping(settings: &Value) -> Result<Option<(u16, u16)>, String> {
-    match settings.get("portHopping") {
+    match ["portHopping", "port-hopping", "port_hopping"]
+        .iter()
+        .find_map(|k| settings.get(*k))
+    {
         Some(Value::String(v)) => parse_port_hopping(v),
         Some(Value::Null) | None => Ok(None),
         Some(_) => Err("端口跳跃必须是起始-结束字符串".into()),
@@ -230,6 +227,8 @@ pub fn settings_port_hopping(settings: &Value) -> Result<Option<(u16, u16)>, Str
 pub fn snell_mode(settings: &Value) -> Option<&'static str> {
     match settings
         .get("snellMode")
+        .or_else(|| settings.get("snell-mode"))
+        .or_else(|| settings.get("snell_mode"))
         .or_else(|| settings.get("mode"))
         .and_then(|v| v.as_str())
         .map(|v| v.trim().to_ascii_lowercase())
@@ -247,6 +246,8 @@ pub fn snell_mode(settings: &Value) -> Option<&'static str> {
 pub fn mieru_multiplexing(settings: &Value) -> Option<&'static str> {
     match settings
         .get("mieruMultiplexing")
+        .or_else(|| settings.get("mieru-multiplexing"))
+        .or_else(|| settings.get("mieru_multiplexing"))
         .or_else(|| settings.get("multiplexing"))
         .and_then(|v| v.as_str())
         .map(|v| v.trim().to_ascii_uppercase())
@@ -264,6 +265,8 @@ pub fn mieru_multiplexing(settings: &Value) -> Option<&'static str> {
 pub fn mieru_handshake_mode(settings: &Value) -> Option<&'static str> {
     match settings
         .get("mieruHandshakeMode")
+        .or_else(|| settings.get("mieru-handshake-mode"))
+        .or_else(|| settings.get("mieru_handshake_mode"))
         .or_else(|| settings.get("handshakeMode"))
         .or_else(|| settings.get("handshake-mode"))
         .and_then(|v| v.as_str())
@@ -332,17 +335,43 @@ pub(crate) fn value_bool(v: &Value, keys: &[&str]) -> Option<bool> {
     for k in keys {
         match v.get(k) {
             Some(Value::Bool(b)) => return Some(*b),
-            Some(Value::Number(n)) => return Some(n.as_i64().unwrap_or(0) != 0),
+            // Only 0/1 are booleans in numeric form; any other
+            // number (2, 1.5) is garbage, not a truthy value.
+            Some(Value::Number(n)) => match n.as_i64() {
+                Some(0) => return Some(false),
+                Some(1) => return Some(true),
+                _ => {}
+            },
+            // An unparsable string ("maybe", "") is absent, not
+            // false: it must not shadow a real alias behind it or
+            // flip a default-on switch off.
             Some(Value::String(s)) => {
-                return Some(matches!(
-                    s.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                ))
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "1" | "1.0" | "true" | "t" | "yes" | "y" | "on" => return Some(true),
+                    "0" | "0.0" | "false" | "f" | "no" | "n" | "off" => return Some(false),
+                    _ => {}
+                }
             }
             _ => {}
         }
     }
     None
+}
+
+pub(crate) fn parse_i64_str(raw: &str) -> Option<i64> {
+    let t = raw.trim();
+    let t = t.strip_prefix(['v', 'V']).unwrap_or(t).trim();
+    if let Ok(i) = t.parse::<i64>() {
+        return Some(i);
+    }
+    // Integral float spellings ("3.0" from a YAML/JSON round-trip)
+    // are the integer they name; a fractional value is not.
+    let f = t.parse::<f64>().ok()?;
+    if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+        Some(f as i64)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn value_i64(v: &Value, keys: &[&str]) -> Option<i64> {
@@ -352,9 +381,14 @@ pub(crate) fn value_i64(v: &Value, keys: &[&str]) -> Option<i64> {
                 if let Some(i) = n.as_i64() {
                     return Some(i);
                 }
+                if let Some(f) = n.as_f64() {
+                    if f.is_finite() && f.fract() == 0.0 {
+                        return Some(f as i64);
+                    }
+                }
             }
             Some(Value::String(s)) => {
-                if let Ok(i) = s.trim().trim_start_matches('v').parse::<i64>() {
+                if let Some(i) = parse_i64_str(s) {
                     return Some(i);
                 }
             }
@@ -392,54 +426,442 @@ pub(crate) fn value_str_list(v: &Value, keys: &[&str]) -> Vec<String> {
     Vec::new()
 }
 
+pub(crate) const SNI_SCALAR_KEYS: &[&str] =
+    &["sni", "serverName", "servername", "server-name", "tlsHost", "tls-host"];
+pub(crate) const SERVER_NAMES_KEYS: &[&str] =
+    &["serverNames", "server-names", "server_names"];
+
 pub(crate) fn node_sni(node: &ShareNode) -> &str {
-    value_str(&node.security, &["sni", "serverName", "servername", "tlsHost"])
-        .or_else(|| {
-            node.security
-                .get("serverNames")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("")
+    if let Some(s) = value_str(&node.security, SNI_SCALAR_KEYS) {
+        return s.trim();
+    }
+    // serverNames: first non-empty entry (value_str_list already
+    // drops blanks / non-strings and splits the string form).
+    // Leak-free: the list is recomputed, so borrow from the
+    // stored array when possible and fall back to "" otherwise;
+    // the string form is handled by node_sni_owned callers via
+    // the conflict check + importers storing `sni` alongside.
+    for key in SERVER_NAMES_KEYS {
+        match node.security.get(key) {
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if let Some(v) = item.as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                        return v;
+                    }
+                }
+            }
+            Some(Value::String(v)) => {
+                let first = v.split(',').next().unwrap_or("").trim();
+                if !first.is_empty() {
+                    // Return a slice of the stored string.
+                    let start = v.find(first).unwrap_or(0);
+                    return &v[start..start + first.len()];
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// SNI aliases that disagree: scalar spellings naming different
+/// hosts, a scalar outside the stored `serverNames` list, or a
+/// non-string scalar / serverNames entry. Picking the first
+/// silently would dial with an SNI the other spelling contradicts
+/// (Reality rejects an SNI outside serverNames outright), so
+/// renderers skip such a node instead.
+pub(crate) fn node_sni_invalid(node: &ShareNode) -> bool {
+    let mut scalar: Option<String> = None;
+    for key in SNI_SCALAR_KEYS {
+        match node.security.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) => {
+                let v = v.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                match &scalar {
+                    Some(prev) if !prev.eq_ignore_ascii_case(v) => return true,
+                    _ => scalar = Some(v.to_string()),
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    for key in SERVER_NAMES_KEYS {
+        match node.security.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    match item.as_str().map(str::trim) {
+                        Some(v) if !v.is_empty() => names.push(v.to_string()),
+                        Some(_) => {}
+                        None => return true,
+                    }
+                }
+            }
+            Some(Value::String(v)) => {
+                names.extend(
+                    v.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string),
+                );
+            }
+            Some(_) => return true,
+        }
+    }
+    if let Some(sni) = &scalar {
+        if !names.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(sni)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stored generic fingerprint verbatim (trimmed), keeping an
+/// explicit `none`: blank / whitespace-only values count as
+/// missing in every format (and must not shadow a real alias
+/// behind them), so "no fingerprint stored" has one meaning
+/// everywhere, while `none` wins over any stale alias behind
+/// it. Callers that must tell "unset" (chrome default) apart
+/// from "uTLS off" (`none`) use this; the rest use
+/// `node_fingerprint`.
+pub(crate) fn node_fingerprint_raw(node: &ShareNode) -> &str {
+    for key in FINGERPRINT_KEYS {
+        if let Some(v) = node.security.get(key).and_then(|v| v.as_str()) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    ""
+}
+
+pub(crate) const FINGERPRINT_KEYS: &[&str] =
+    &["fingerprint", "fp", "clientFingerprint", "client-fingerprint"];
+pub(crate) const SHADOWTLS_FINGERPRINT_KEYS: &[&str] = &[
+    "shadowTlsFingerprint",
+    "shadow-tls-fingerprint",
+    "shadow_tls_fingerprint",
+];
+
+/// Fingerprint aliases that disagree (case-insensitively) or
+/// carry a non-string: taking the first spelling silently would
+/// dial with a uTLS profile another spelling contradicts (or
+/// drop a garbage value to the chrome default). The generic
+/// group and the ShadowTLS-specific group are separate fields
+/// (the specific one intentionally overrides the generic for
+/// the handshake), so each group is checked on its own; the ss
+/// plugin-opts fingerprint belongs to the ShadowTLS group.
+pub(crate) fn node_fingerprint_invalid(node: &ShareNode) -> bool {
+    // Aliases must agree, with one exception: an explicit
+    // canonical `none` (uTLS off, the form's switch) wins over
+    // a stale alias behind it (`fingerprint: none` + `fp:
+    // chrome` keeps uTLS off). Two different real fingerprints
+    // (`fingerprint: chrome` + `fp: firefox`) or a non-string
+    // are invalid — first-wins would dial with a profile
+    // another spelling contradicts. Mirrors render.rs
+    // `fingerprint_priority`.
+    fn group_invalid<'a>(values: Vec<Option<&'a Value>>) -> bool {
+        if matches!(values.first(), Some(Some(Value::String(v))) if v.trim().eq_ignore_ascii_case("none")) {
+            return false;
+        }
+        let mut seen: Option<String> = None;
+        for v in values {
+            match v {
+                None | Some(Value::Null) => {}
+                Some(Value::String(raw)) => {
+                    let raw = raw.trim().to_ascii_lowercase();
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    match &seen {
+                        Some(prev) if *prev != raw => return true,
+                        _ => seen = Some(raw),
+                    }
+                }
+                Some(_) => return true,
+            }
+        }
+        false
+    }
+    if group_invalid(
+        FINGERPRINT_KEYS
+            .iter()
+            .map(|k| node.security.get(k))
+            .collect(),
+    ) {
+        return true;
+    }
+    if group_invalid(
+        SHADOWTLS_FINGERPRINT_KEYS
+            .iter()
+            .map(|k| node.security.get(k))
+            .collect(),
+    ) {
+        return true;
+    }
+    if shadowtls_wrapper_params(node).is_some() {
+        if let Some(opts) = ss_plugin_opts_map(node) {
+            let mut values: Vec<Option<&Value>> = SHADOWTLS_FINGERPRINT_KEYS
+                .iter()
+                .map(|k| node.security.get(k))
+                .collect();
+            values.extend(
+                ["fingerprint", "client-fingerprint", "fp"]
+                    .iter()
+                    .map(|k| opts.get(k)),
+            );
+            if group_invalid(values) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn node_fingerprint(node: &ShareNode) -> &str {
-    value_str(
-        &node.security,
-        &["fingerprint", "fp", "clientFingerprint", "client-fingerprint"],
+    // Explicit `none` reads as "no fingerprint" here; the
+    // tri-state distinction lives in `node_fingerprint_raw` /
+    // `shadowtls_utls_fingerprint`.
+    let fp = node_fingerprint_raw(node);
+    if fp.eq_ignore_ascii_case("none") {
+        ""
+    } else {
+        fp
+    }
+}
+
+/// uTLS fingerprint normalized for one output format, or `None`
+/// when that format has no such fingerprint (the caller skips
+/// the node with a comment instead of emitting a value the
+/// client rejects or silently reinterprets). Empty/`none`
+/// normalize to `Some("")` (no fingerprint; reality callers
+/// substitute their chrome default). ShadowTLS callers must
+/// not use this directly: for them empty (chrome default) and
+/// explicit `none` (uTLS off, matching the chained-outbound
+/// rendering) differ — see `shadowtls_utls_fingerprint`.
+///
+/// Whitelists follow each kernel's known spellings: mihomo /
+/// Stash `client-fingerprint` and sing-box `utls.fingerprint`
+/// share chrome/firefox/safari/ios/android/edge/360/qq/
+/// randomized, with the xray spelling `random` mapped to
+/// `randomized` (that mapping is only known for those two);
+/// Surge `tls-profile` knows the browser profiles without
+/// 360/qq/random/unsafe; share-link `fp` (xray) also accepts
+/// 360/qq/random/randomized/unsafe. `netscape` and anything
+/// else is unknown everywhere.
+pub(crate) fn normalize_fingerprint(raw: &str, format: &str) -> Option<String> {
+    let fp = raw.trim().to_ascii_lowercase();
+    if fp.is_empty() || fp == "none" {
+        return Some(String::new());
+    }
+    let browser = matches!(
+        fp.as_str(),
+        "chrome" | "firefox" | "safari" | "ios" | "android" | "edge"
+    );
+    match format {
+        "mihomo" | "stash" | "singbox" => {
+            if browser || matches!(fp.as_str(), "360" | "qq" | "randomized") {
+                Some(fp)
+            } else if fp == "random" {
+                Some("randomized".into())
+            } else {
+                None
+            }
+        }
+        "surge" => browser.then_some(fp),
+        "share" => {
+            if browser
+                || matches!(fp.as_str(), "360" | "qq" | "random" | "randomized" | "unsafe")
+            {
+                Some(fp)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// TUIC UDP-over-stream from whichever spelling stored it
+/// (`udpOverStream` / `udp-over-stream` / `udp_over_stream`):
+/// one helper so mihomo, sing-box, share links and the text
+/// formats cannot disagree about the same node.
+pub(crate) fn node_tuic_udp_over_stream(node: &ShareNode) -> bool {
+    value_bool(
+        &node.settings,
+        &["udpOverStream", "udp-over-stream", "udp_over_stream"],
     )
-    .unwrap_or("")
+    .unwrap_or(false)
+}
+
+/// WireGuard remote-DNS-resolve from whichever alias stored it.
+pub(crate) fn wg_remote_dns_resolve(node: &ShareNode) -> Option<bool> {
+    value_bool(
+        &node.settings,
+        &["remoteDnsResolve", "remote-dns-resolve", "remote_dns_resolve"],
+    )
 }
 
 /// Certificate pin (security.certFingerprint), distinct from the
 /// uTLS client fingerprint in security.fingerprint. Clash spells the
 /// pin `fingerprint:` and the uTLS value `client-fingerprint:`.
-pub(crate) fn node_cert_fingerprint(node: &ShareNode) -> &str {
-    value_str(
-        &node.security,
-        &[
-            "certFingerprint",
-            "cert-fingerprint",
-            "certificateFingerprint",
-            "pinSHA256",
-            "pcs",
-        ],
-    )
-    .unwrap_or("")
+pub(crate) const CERT_FINGERPRINT_KEYS: &[&str] = &[
+    "certFingerprint",
+    "cert-fingerprint",
+    "cert_fingerprint",
+    "certificateFingerprint",
+    "certificate-fingerprint",
+    "server-cert-fingerprint",
+    "serverCertFingerprint",
+    "tls-cert-sha256",
+    "pinSHA256",
+    "pin-sha256",
+    "pcs",
+];
+
+
+/// Canonical hex form of a certificate pin stored as hex (with
+/// optional separators) or base64/base64url of the 32 pin bytes
+/// (sing-box spelling). `None` when neither shape parses; the
+/// raw value is then compared/emitted verbatim by callers.
+pub(crate) fn canonical_cert_pin_hex(raw: &str) -> Option<String> {
+    let stripped: String = raw.chars().filter(|c| !matches!(c, ':' | '-' | ' ')).collect();
+    if stripped.len() == 64 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(stripped.to_ascii_lowercase());
+    }
+    let v = raw.trim();
+    for engine in [general_purpose::STANDARD, general_purpose::URL_SAFE, general_purpose::URL_SAFE_NO_PAD] {
+        if let Ok(bytes) = engine.decode(v) {
+            if bytes.len() == 32 {
+                return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
+            }
+        }
+    }
+    None
 }
 
+pub(crate) fn node_cert_fingerprint(node: &ShareNode) -> &str {
+    for key in CERT_FINGERPRINT_KEYS {
+        if let Some(v) = node.security.get(key).and_then(|v| v.as_str()) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    // sing-box spelling stored verbatim: a string, or a list whose
+    // first pin is the one every format here can carry.
+    match node.security.get("certificate_public_key_sha256") {
+        Some(Value::String(v)) if !v.trim().is_empty() => v.trim(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .find(|v| !v.is_empty())
+            .unwrap_or(""),
+        _ => "",
+    }
+}
+
+/// Certificate-pin aliases that disagree, a non-string pin, or a
+/// pin list naming several distinct pins: emitting the first
+/// would pin a different certificate than another spelling
+/// demands, so renderers skip instead of silently taking one.
+pub(crate) fn node_cert_fingerprint_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<String> = None;
+    let mut push = |v: &str| -> bool {
+        let v = v.trim();
+        if v.is_empty() {
+            return true;
+        }
+        let canon = canonical_cert_pin_hex(v).unwrap_or_else(|| v.to_ascii_lowercase());
+        match &seen {
+            Some(prev) if *prev != canon => false,
+            _ => {
+                seen = Some(canon);
+                true
+            }
+        }
+    };
+    for key in CERT_FINGERPRINT_KEYS {
+        match node.security.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) => {
+                if !push(v) {
+                    return true;
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    match node.security.get("certificate_public_key_sha256") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(v)) => {
+            if !push(v) {
+                return true;
+            }
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item.as_str() {
+                    Some(v) => {
+                        if !push(v) {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+            }
+        }
+        Some(_) => return true,
+    }
+    false
+}
+
+pub(crate) const TCP_FAST_OPEN_KEYS: &[&str] =
+    &["tcpFastOpen", "tcp-fast-open", "tcp_fast_open", "tfo"];
+pub(crate) const PACKET_ENCODING_KEYS: &[&str] =
+    &["packetEncoding", "packet-encoding", "packet_encoding"];
+pub(crate) const SUPPORT_X25519_MLKEM768_KEYS: &[&str] = &[
+    "supportX25519Mlkem768",
+    "support-x25519mlkem768",
+    "supportX25519MLKEM768",
+    "support_x25519_mlkem768",
+];
+pub(crate) const DIALER_PROXY_KEYS: &[&str] =
+    &["dialerProxy", "dialer-proxy", "dialer_proxy"];
+pub(crate) const WG_ALLOWED_IPS_KEYS: &[&str] = &[
+    "allowedIps",
+    "allowedIPs",
+    "allowed-ips",
+    "allowed_ips",
+    "allowedips",
+];
+pub(crate) const GRPC_AUTHORITY_KEYS: &[&str] = &[
+    "authority",
+    "grpcAuthority",
+    "grpc-authority",
+    "grpc_authority",
+];
+pub(crate) const GRPC_MULTI_MODE_KEYS: &[&str] =
+    &["multiMode", "multi-mode", "multi_mode", "multimode"];
+
 /// Canonical VLESS packet encoding: "xudp" (default), "packetaddr"
-/// or "none" (explicitly disabled, also stored as an empty string).
-/// Unknown values are lower-cased and passed through rather than
-/// silently rewritten.
+/// or "none" (explicitly disabled). An empty string is the form's
+/// untouched default and means xudp, matching the chained-outbound
+/// rendering; only an explicit none/off/false disables it.
+/// Unknown values pass through here only so
+/// `node_packet_encoding_invalid` can name them; renderers must
+/// skip such a node instead of emitting the bogus value (mihomo /
+/// sing-box reject the whole profile for it).
 pub(crate) fn normalize_packet_encoding(raw: Option<&str>) -> String {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None => "xudp".into(),
-        Some("") | Some("none") | Some("off") | Some("false") => "none".into(),
+        None | Some("") => "xudp".into(),
+        Some("none") | Some("off") | Some("false") => "none".into(),
         Some("xudp") => "xudp".into(),
-        Some("packetaddr") | Some("packet-addr") | Some("packet_addr") => {
+        Some("packetaddr") | Some("packet-addr") | Some("packet_addr") | Some("packet") => {
             "packetaddr".into()
         }
         Some(other) => other.to_string(),
@@ -447,26 +869,86 @@ pub(crate) fn normalize_packet_encoding(raw: Option<&str>) -> String {
 }
 
 pub(crate) fn node_packet_encoding(node: &ShareNode) -> String {
-    for key in ["packetEncoding", "packet-encoding", "packet_encoding"] {
-        if let Some(v) = node.settings.get(key) {
-            return normalize_packet_encoding(v.as_str());
+    // An empty alias is the untouched default and must not
+    // shadow a real value stored under a later alias.
+    for key in PACKET_ENCODING_KEYS {
+        if let Some(v) = node
+            .settings
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+        {
+            return normalize_packet_encoding(Some(v));
         }
     }
     "xudp".into()
 }
 
+/// A stored packetEncoding no client accepts: a non-string
+/// (`true`, `123`, `{...}` — previously folded to the xudp
+/// default), an unknown string (`bogus` — previously emitted
+/// verbatim into clash/sing-box/share output), or aliases that
+/// disagree (`packetEncoding: xudp` + `packet-encoding:
+/// packetaddr` — previously the second was silently dropped).
+/// An empty string is the untouched form default and never
+/// conflicts. Only VLESS/VMess carry the field.
+pub(crate) fn node_packet_encoding_invalid(node: &ShareNode) -> bool {
+    if !matches!(node.protocol.as_str(), "vless" | "vmess") {
+        return false;
+    }
+    let mut seen: Option<String> = None;
+    for key in PACKET_ENCODING_KEYS {
+        match node.settings.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) if v.trim().is_empty() => {}
+            Some(Value::String(v)) => {
+                let canon = normalize_packet_encoding(Some(v));
+                if !matches!(canon.as_str(), "xudp" | "packetaddr" | "none") {
+                    return true;
+                }
+                match &seen {
+                    Some(prev) if *prev != canon => return true,
+                    _ => seen = Some(canon),
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    false
+}
+
 /// Reality X25519MLKEM768 support (settings.supportX25519Mlkem768,
 /// default true; mihomo reality-opts.support-x25519mlkem768).
 pub(crate) fn node_support_x25519_mlkem768(node: &ShareNode) -> bool {
-    value_bool(
-        &node.settings,
-        &[
-            "supportX25519Mlkem768",
-            "support-x25519mlkem768",
-            "supportX25519MLKEM768",
-        ],
-    )
-    .unwrap_or(true)
+    value_bool(&node.settings, SUPPORT_X25519_MLKEM768_KEYS).unwrap_or(true)
+}
+
+/// A stored support-x25519mlkem768 value that is present but
+/// unparsable (`"maybe"`, `2`, `{...}` — previously folded to
+/// the default-on) or aliases that disagree. Renderers skip
+/// such a Reality node instead of silently flipping the hybrid
+/// key exchange on. (The snake_case alias itself was missing
+/// from the accessor: `support_x25519_mlkem768: false` used to
+/// render as true everywhere.)
+pub(crate) fn node_support_x25519_mlkem768_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<bool> = None;
+    for key in SUPPORT_X25519_MLKEM768_KEYS {
+        match node.settings.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) if v.trim().is_empty() => {}
+            Some(v) => {
+                let probe = json!({ "v": v.clone() });
+                match value_bool(&probe, &["v"]) {
+                    Some(b) => match seen {
+                        Some(prev) if prev != b => return true,
+                        _ => seen = Some(b),
+                    },
+                    None => return true,
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether UDP relay may be claimed for this node: settings.udp
@@ -477,16 +959,1097 @@ pub(crate) fn node_udp_enabled(node: &ShareNode) -> bool {
         && shadowtls_params(node).is_none()
 }
 
-/// Clash dialer-proxy target name stored on the node, if any.
+/// Clash dialer-proxy target name stored on the node, if any
+/// (trimmed: `" RELAY "` must name the same target the emit-set
+/// checks look up, not a distinct unresolvable name).
 pub(crate) fn node_dialer_proxy(node: &ShareNode) -> &str {
-    value_str(&node.settings, &["dialerProxy", "dialer-proxy"]).unwrap_or("")
+    value_str(&node.settings, DIALER_PROXY_KEYS)
+        .unwrap_or("")
+        .trim()
 }
 
 /// sing-box detour target tag stored on the node, if any. A detour
 /// naming a shadowtls outbound is modelled as the security block
 /// instead and is not stored here.
 pub(crate) fn node_detour(node: &ShareNode) -> &str {
-    value_str(&node.settings, &["detour"]).unwrap_or("")
+    value_str(&node.settings, &["detour"]).unwrap_or("").trim()
+}
+
+/// A stored chain target that cannot be honoured as written: a
+/// non-string dialer/detour (`dialerProxy: true` — previously
+/// folded to direct) or dialer aliases that name different
+/// targets. `dialerProxy` vs `detour` naming different targets
+/// is NOT a conflict: they are the clash and sing-box spellings
+/// and each format reads its own.
+pub(crate) fn node_chain_target_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<&str> = None;
+    for key in DIALER_PROXY_KEYS {
+        match node.settings.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) => {
+                let v = v.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                match seen {
+                    Some(prev) if prev != v => return true,
+                    _ => seen = Some(v),
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    matches!(node.settings.get("detour"), Some(v) if !v.is_null() && !v.is_string())
+}
+
+/// Stored chain target (clash dialer-proxy name, else sing-box
+/// detour tag), trimmed; empty when the node dials direct.
+pub(crate) fn node_chain_target(node: &ShareNode) -> &str {
+    let d = node_dialer_proxy(node).trim();
+    if d.is_empty() {
+        node_detour(node).trim()
+    } else {
+        d
+    }
+}
+
+/// Gecko obfs packet sizes `(min, max)` from whichever alias
+/// stored them (canonical `obfsMinPacketSize` /
+/// `obfsMaxPacketSize`, mihomo `obfs-min-packet-size`, sing-box
+/// object `min_packet_size`, ...). Only stored values are
+/// returned; the protocol defaults (512 / 1200) stay implicit.
+/// `None` overall when a stored size is unusable (<= 0, > 2048,
+/// or effective min > effective max): emitting it would make
+/// clients reject the whole profile, so callers skip the node.
+pub(crate) fn node_gecko_packet_sizes(
+    node: &ShareNode,
+) -> Option<(Option<i64>, Option<i64>)> {
+    let obfs_obj = node.settings.get("obfs").filter(|v| v.is_object());
+    // A size that is present but unparsable (`"abc"`, `3000.5`,
+    // `true`, an object) is invalid, not absent, and aliases
+    // that disagree (`obfsMinPacketSize: 512` +
+    // `gecko-min-packet-size: 600`, settings vs the sing-box
+    // obfs object) are invalid too: taking the first parseable
+    // alias silently would emit packet sizes another spelling
+    // contradicts.
+    let pick = |keys: &[&str], obj_keys: &[&str]| -> Option<Option<i64>> {
+        let mut seen: Option<i64> = None;
+        let mut invalid = false;
+        let mut scan = |obj: &Value, ks: &[&str], seen: &mut Option<i64>, invalid: &mut bool| {
+            for k in ks {
+                match obj.get(k) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(s)) if s.trim().is_empty() => {}
+                    Some(v) => {
+                        let probe = json!({ "v": v.clone() });
+                        match value_i64(&probe, &["v"]) {
+                            Some(i) => match seen {
+                                Some(prev) if *prev != i => *invalid = true,
+                                _ => *seen = Some(i),
+                            },
+                            None => *invalid = true,
+                        }
+                    }
+                }
+            }
+        };
+        scan(&node.settings, keys, &mut seen, &mut invalid);
+        if let Some(o) = obfs_obj {
+            scan(o, obj_keys, &mut seen, &mut invalid);
+        }
+        if invalid {
+            None
+        } else {
+            Some(seen)
+        }
+    };
+    let min = pick(
+        &[
+            "obfsMinPacketSize",
+            "geckoMinPacketSize",
+            "minPacketSize",
+            "obfs-min-packet-size",
+            "gecko-min-packet-size",
+            "min-packet-size",
+            "obfs_min_packet_size",
+            "gecko_min_packet_size",
+            "min_packet_size",
+        ],
+        &[
+            "min_packet_size",
+            "minPacketSize",
+            "min-packet-size",
+            "obfsMinPacketSize",
+            "geckoMinPacketSize",
+            "obfs-min-packet-size",
+            "gecko-min-packet-size",
+            "obfs_min_packet_size",
+            "gecko_min_packet_size",
+        ],
+    );
+    let max = pick(
+        &[
+            "obfsMaxPacketSize",
+            "geckoMaxPacketSize",
+            "maxPacketSize",
+            "obfs-max-packet-size",
+            "gecko-max-packet-size",
+            "max-packet-size",
+            "obfs_max_packet_size",
+            "gecko_max_packet_size",
+            "max_packet_size",
+        ],
+        &[
+            "max_packet_size",
+            "maxPacketSize",
+            "max-packet-size",
+            "obfsMaxPacketSize",
+            "geckoMaxPacketSize",
+            "obfs-max-packet-size",
+            "gecko-max-packet-size",
+            "obfs_max_packet_size",
+            "gecko_max_packet_size",
+        ],
+    );
+    let (min, max) = (min?, max?);
+    if min.is_none() && max.is_none() {
+        return Some((None, None));
+    }
+    let eff_min = min.unwrap_or(512);
+    let eff_max = max.unwrap_or(1200);
+    if eff_min <= 0 || eff_max <= 0 || eff_min > 2048 || eff_max > 2048 || eff_min > eff_max {
+        return None;
+    }
+    Some((min, max))
+}
+
+/// Whether a hysteria2 node's obfs form can be handed to clients:
+/// a named type needs its password, and gecko packet sizes must
+/// be in range. (Unknown types are rejected by callers too.)
+/// Obfs type aliases that disagree (`obfsType: gecko` +
+/// `obfs_type: salamander`, canonical vs legacy `obfs`
+/// string/object type), or a non-string type: first-wins would
+/// emit one obfuscation while another spelling demands the
+/// other. An explicit canonical `none` wins over legacy
+/// spellings (render.rs semantics) and is not a conflict.
+pub(crate) fn node_obfs_type_conflict(node: &ShareNode) -> bool {
+    let mut canonical: Option<String> = None;
+    for key in ["obfsType", "obfs-type", "obfs_type"] {
+        match node.settings.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) => {
+                let v = v.trim().to_ascii_lowercase();
+                if v.is_empty() {
+                    continue;
+                }
+                match &canonical {
+                    Some(prev) if *prev != v => return true,
+                    _ => canonical = Some(v),
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    // Canonical obfsType wins over a stale legacy obfs
+    // string/object type (the share/render口径: switching the
+    // form to gecko must not be undone by a lingering
+    // obfs=salamander). Only canonical-alias disagreement
+    // (above) and legacy-internal disagreement (below, when
+    // no canonical type is stored) are conflicts.
+    if canonical.is_some() {
+        return false;
+    }
+    let mut legacy: Option<String> = None;
+    match node.settings.get("obfs") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(v)) => {
+            let v = v.trim().to_ascii_lowercase();
+            if !v.is_empty() {
+                legacy = Some(v);
+            }
+        }
+        Some(Value::Object(o)) => {
+            for key in ["type", "obfsType", "obfs-type", "obfs_type"] {
+                match o.get(key) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(v)) => {
+                        let v = v.trim().to_ascii_lowercase();
+                        if v.is_empty() {
+                            continue;
+                        }
+                        match &legacy {
+                            Some(prev) if *prev != v => return true,
+                            _ => legacy = Some(v),
+                        }
+                    }
+                    Some(_) => return true,
+                }
+            }
+        }
+        Some(_) => return true,
+    }
+    let _ = legacy;
+    false
+}
+
+pub(crate) fn hy2_obfs_usable(node: &ShareNode) -> bool {
+    if node_obfs_password_conflict(node) || node_obfs_type_conflict(node) {
+        return false;
+    }
+    // Explicit `none` with a lingering password: render runs
+    // plain, so handing the password out would resurrect
+    // salamander on the client (share default) and break the
+    // handshake. Skip instead of guessing which wins.
+    if value_str(&node.settings, &["obfsType", "obfs-type", "obfs_type"])
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("none"))
+        && !node_obfs(node).1.is_empty()
+    {
+        return false;
+    }
+    let (ty, pwd) = node_obfs(node);
+    if ty.is_empty() {
+        return node_gecko_packet_sizes(node)
+            .is_some_and(|(min, max)| min.is_none() && max.is_none());
+    }
+    if pwd.is_empty() || !matches!(ty.as_str(), "salamander" | "gecko") {
+        return false;
+    }
+    if ty == "gecko" {
+        node_gecko_packet_sizes(node).is_some()
+    } else {
+        // Packet sizes are gecko-only; carrying them on a
+        // salamander node would silently change its shape.
+        node_gecko_packet_sizes(node)
+            .is_some_and(|(min, max)| min.is_none() && max.is_none())
+    }
+}
+
+/// Multiplex switch under every stored form, mirroring render:
+/// `multiplex` / `smux`, each bool/string/number or an object
+/// (`{enabled, protocol, padding, brutal, ...}` — the sing-box /
+/// mihomo shape). An object with options but no `enabled` is on;
+/// an empty object is unset. Render honoured the object form
+/// while subscription/share read only a bool, so an object-form
+/// node served smux but was handed out plain.
+pub(crate) fn node_multiplex_enabled(node: &ShareNode) -> Option<bool> {
+    let mut found: Option<bool> = None;
+    for key in ["multiplex", "smux"] {
+        let value = match node.settings.get(key) {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(obj)) => {
+                if obj.is_empty() {
+                    None
+                } else {
+                    Some(value_bool(&Value::Object(obj.clone()), &["enabled"]).unwrap_or(true))
+                }
+            }
+            Some(_) => value_bool(&node.settings, &[key]),
+        };
+        if let Some(v) = value {
+            match found {
+                None => found = Some(v),
+                Some(prev) if prev != v => return None,
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Stored multiplex form no renderer can honour as written:
+/// aliases disagreeing, a garbage switch, unknown option keys,
+/// an unknown protocol, or out-of-range stream/bandwidth
+/// numbers. Emitting the node plain (or with folded defaults)
+/// would silently change its shape, so callers skip it.
+pub(crate) fn node_multiplex_invalid(node: &ShareNode) -> bool {
+    let mut seen_enabled: Option<bool> = None;
+    for key in ["multiplex", "smux"] {
+        match node.settings.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(obj)) => {
+                if obj.is_empty() {
+                    continue;
+                }
+                let v = match obj.get("enabled") {
+                    None | Some(Value::Null) => true,
+                    Some(_) => match value_bool(&Value::Object(obj.clone()), &["enabled"]) {
+                        Some(v) => v,
+                        None => return true,
+                    },
+                };
+                match seen_enabled {
+                    Some(prev) if prev != v => return true,
+                    _ => seen_enabled = Some(v),
+                }
+            }
+            Some(_) => match value_bool(&node.settings, &[key]) {
+                Some(v) => match seen_enabled {
+                    Some(prev) if prev != v => return true,
+                    _ => seen_enabled = Some(v),
+                },
+                None => return true,
+            },
+        }
+    }
+    // Option objects: multiplexOpts spellings plus the
+    // multiplex/smux object forms themselves.
+    let mut seen_opts: Option<String> = None;
+    for key in ["multiplexOpts", "multiplex-opts", "multiplex_opts", "multiplex", "smux"] {
+        let Some(raw) = node.settings.get(key) else { continue };
+        if raw.is_null() {
+            continue;
+        }
+        let Some(obj) = raw.as_object() else {
+            if key.starts_with("multiplexOpts") || key.contains("opts") {
+                return true;
+            }
+            continue;
+        };
+        if obj.is_empty() {
+            continue;
+        }
+        const KNOWN: &[&str] = &[
+            "enabled", "protocol", "padding", "maxConnections", "max-connections",
+            "max_connections", "minStreams", "min-streams", "min_streams",
+            "maxStreams", "max-streams", "max_streams", "brutal", "brutal-opts",
+            "brutal_opts",
+        ];
+        if obj.keys().any(|k| !KNOWN.contains(&k.as_str())) {
+            return true;
+        }
+        if let Some(proto) = obj.get("protocol") {
+            match proto.as_str().map(|v| v.trim().to_ascii_lowercase()) {
+                Some(v) if matches!(v.as_str(), "smux" | "yamux" | "h2mux") => {}
+                _ => return true,
+            }
+        }
+        if obj.get("padding").is_some_and(|v| !v.is_null())
+            && value_bool(raw, &["padding"]).is_none()
+        {
+            return true;
+        }
+        for keys in [
+            &["maxConnections", "max-connections", "max_connections"][..],
+            &["minStreams", "min-streams", "min_streams"][..],
+            &["maxStreams", "max-streams", "max_streams"][..],
+        ] {
+            if keys.iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null())) {
+                match value_i64(raw, keys) {
+                    Some(v) if (1..=65535).contains(&v) => {}
+                    _ => return true,
+                }
+            }
+        }
+        for bkey in ["brutal", "brutal-opts", "brutal_opts"] {
+            let Some(brutal) = obj.get(bkey) else { continue };
+            if brutal.is_null() {
+                continue;
+            }
+            let Some(bobj) = brutal.as_object() else { return true };
+            if bobj.is_empty() {
+                continue;
+            }
+            const BKNOWN: &[&str] = &[
+                "enabled", "upMbps", "up_mbps", "up-mbps", "up",
+                "downMbps", "down_mbps", "down-mbps", "down",
+            ];
+            if bobj.keys().any(|k| !BKNOWN.contains(&k.as_str())) {
+                return true;
+            }
+            if bobj.get("enabled").is_some_and(|v| !v.is_null())
+                && value_bool(brutal, &["enabled"]).is_none()
+            {
+                return true;
+            }
+            for keys in [
+                &["upMbps", "up_mbps", "up-mbps", "up"][..],
+                &["downMbps", "down_mbps", "down-mbps", "down"][..],
+            ] {
+                if keys.iter().any(|k| bobj.get(*k).is_some_and(|v| !v.is_null())) {
+                    match value_i64(brutal, keys) {
+                        Some(v) if (1..=100000).contains(&v) => {}
+                        _ => return true,
+                    }
+                }
+            }
+        }
+        // Two non-empty option spellings that differ conflict
+        // (render errors); identical copies are one shape.
+        let canon = {
+            let (proto, padding, max_conn, min_streams, max_streams) =
+                multiplex_opts_from(raw);
+            let (bon, bup, bdown) = multiplex_brutal_from(raw);
+            format!("{proto:?}|{padding:?}|{max_conn:?}|{min_streams:?}|{max_streams:?}|{bon:?}|{bup:?}|{bdown:?}")
+        };
+        if canon != "None|None|None|None|None|None|None|None" {
+            match &seen_opts {
+                Some(prev) if *prev != canon => return true,
+                _ => seen_opts = Some(canon),
+            }
+        }
+    }
+    false
+}
+
+fn multiplex_opts_from(
+    opts: &Value,
+) -> (Option<String>, Option<bool>, Option<i64>, Option<i64>, Option<i64>) {
+    (
+        value_str(opts, &["protocol"]).map(|v| v.trim().to_ascii_lowercase()),
+        value_bool(opts, &["padding"]),
+        value_i64(opts, &["maxConnections", "max-connections", "max_connections"]),
+        value_i64(opts, &["minStreams", "min-streams", "min_streams"]),
+        value_i64(opts, &["maxStreams", "max-streams", "max_streams"]),
+    )
+}
+
+fn multiplex_brutal_from(opts: &Value) -> (Option<bool>, Option<i64>, Option<i64>) {
+    let Some(brutal) = opts
+        .get("brutal")
+        .or_else(|| opts.get("brutal-opts"))
+        .or_else(|| opts.get("brutal_opts"))
+    else {
+        return (None, None, None);
+    };
+    (
+        value_bool(brutal, &["enabled"]),
+        value_i64(brutal, &["upMbps", "up_mbps", "up-mbps", "up"]),
+        value_i64(brutal, &["downMbps", "down_mbps", "down-mbps", "down"]),
+    )
+}
+
+/// Option objects in priority order: multiplexOpts spellings,
+/// then the multiplex/smux object forms.
+fn multiplex_option_objects(node: &ShareNode) -> Vec<&Value> {
+    ["multiplexOpts", "multiplex-opts", "multiplex_opts", "multiplex", "smux"]
+        .iter()
+        .filter_map(|k| node.settings.get(k))
+        .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+        .collect()
+}
+
+/// Multiplex (smux) options, whichever spelling stored them
+/// (multiplexOpts or the multiplex/smux object form):
+/// (protocol, padding, max-connections, min-streams, max-streams).
+pub(crate) fn node_multiplex_opts(
+    node: &ShareNode,
+) -> (Option<String>, Option<bool>, Option<i64>, Option<i64>, Option<i64>) {
+    for opts in multiplex_option_objects(node) {
+        let parsed = multiplex_opts_from(opts);
+        if parsed != (None, None, None, None, None) {
+            return parsed;
+        }
+    }
+    (None, None, None, None, None)
+}
+
+/// Multiplex brutal options: (enabled, up_mbps, down_mbps).
+pub(crate) fn node_multiplex_brutal(
+    node: &ShareNode,
+) -> (Option<bool>, Option<i64>, Option<i64>) {
+    for opts in multiplex_option_objects(node) {
+        let parsed = multiplex_brutal_from(opts);
+        if parsed != (None, None, None) {
+            return parsed;
+        }
+    }
+    (None, None, None)
+}
+
+/// Naive extra headers from whichever alias stored them
+/// (`extraHeaders` / clash `extra-headers` / sing-box
+/// `extra_headers`); only a non-empty object counts.
+pub(crate) const NAIVE_EXTRA_HEADERS_KEYS: &[&str] =
+    &["extraHeaders", "extra-headers", "extra_headers"];
+
+/// Naive extra headers that must not be handed out as stored:
+/// aliases naming different header maps, a non-object form
+/// (`"X-Test: 1"`, `[...]`, `123`), a non-string value, an
+/// invalid/duplicate (case-insensitive) header name, or a
+/// value with CR/LF/NUL / over the render cap. Mirrors
+/// render.rs `naive_extra_headers` + `validate_header_map`, so
+/// subscription/share skip exactly what save/render reject
+/// instead of first-alias-wins or splicing garbage into the
+/// client profile. Empty spellings (`{}`, `""`, `[]`, null)
+/// shadow nothing.
+pub(crate) fn naive_extra_headers_invalid(node: &ShareNode) -> bool {
+    let mut found: Option<Vec<(String, String)>> = None;
+    for key in NAIVE_EXTRA_HEADERS_KEYS {
+        let Some(value) = node.settings.get(key) else {
+            continue;
+        };
+        if value.is_null()
+            || value.as_str().is_some_and(|t| t.trim().is_empty())
+            || value.as_array().is_some_and(|a| a.is_empty())
+        {
+            continue;
+        }
+        let Some(map) = value.as_object() else {
+            return true;
+        };
+        if map.is_empty() {
+            continue;
+        }
+        if map.len() > 32 {
+            return true;
+        }
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for (k, v) in map {
+            let name = k.trim();
+            let token = !name.is_empty()
+                && name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(
+                            b,
+                            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+'
+                                | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                        )
+                });
+            if !token {
+                return true;
+            }
+            let Some(val) = v.as_str() else {
+                return true;
+            };
+            if val.contains(['\r', '\n', '\0']) || val.len() > 4096 {
+                return true;
+            }
+            if entries
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(name))
+            {
+                return true;
+            }
+            entries.push((name.to_string(), val.to_string()));
+        }
+        entries.sort_by(|a, b| {
+            a.0.to_ascii_lowercase()
+                .cmp(&b.0.to_ascii_lowercase())
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        match &found {
+            None => found = Some(entries),
+            Some(prev) if *prev != entries => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn naive_extra_headers(node: &ShareNode) -> Option<&Value> {
+    NAIVE_EXTRA_HEADERS_KEYS
+        .iter()
+        .filter_map(|k| node.settings.get(k))
+        .find(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+}
+
+/// WireGuard allowed-ips from whichever alias stored them
+/// (including Xray's `allowedIPs`, previously missing here, so
+/// a split tunnel stored under that spelling silently widened
+/// to the full tunnel in every subscription); defaults to the
+/// dual-stack full tunnel only when no alias is stored at all.
+/// Bare IPs gain their host prefix and stray spaces are
+/// normalised (`10.0.0.1`, `10.0.0.0 / 8`): mihomo/sing-box
+/// parse allowed-ips as prefixes and reject the bare/spaced
+/// forms wholesale. Unparseable entries pass through trimmed so
+/// `wg_allowed_ips_invalid` / the renderers can skip the node.
+pub(crate) fn wg_allowed_ips(node: &ShareNode) -> Vec<String> {
+    let allowed = value_str_list(&node.settings, WG_ALLOWED_IPS_KEYS);
+    if allowed.is_empty() {
+        vec!["0.0.0.0/0".to_string(), "::/0".to_string()]
+    } else {
+        allowed
+            .iter()
+            .flat_map(|a| a.split(','))
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty())
+            .map(|a| wg_cidr(a).unwrap_or_else(|| a.to_string()))
+            .collect()
+    }
+}
+
+/// A stored allowed-ips value that must not silently become
+/// the full-tunnel default or lose entries: present but empty
+/// (`[]`, `[""]`, `" , "`), a non-list/non-string (`123`,
+/// `{...}`), non-string entries mixed into the list
+/// (`["10.0.0.0/8", 123]`), or aliases that disagree. Absent
+/// entirely is the documented full-tunnel default and is fine.
+pub(crate) fn wg_allowed_ips_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<Vec<String>> = None;
+    for key in WG_ALLOWED_IPS_KEYS {
+        match node.settings.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                let mut list: Vec<String> = Vec::new();
+                for item in items {
+                    match item.as_str() {
+                        Some(v) if !v.trim().is_empty() => {
+                            for part in v.split(',') {
+                                let part = part.trim();
+                                if !part.is_empty() {
+                                    list.push(
+                                        wg_cidr(part)
+                                            .unwrap_or_else(|| part.to_string()),
+                                    );
+                                }
+                            }
+                        }
+                        _ => return true,
+                    }
+                }
+                if list.is_empty() {
+                    return true;
+                }
+                list.sort();
+                list.dedup();
+                match &seen {
+                    Some(prev) if *prev != list => return true,
+                    _ => seen = Some(list),
+                }
+            }
+            Some(Value::String(v)) => {
+                let mut list: Vec<String> = v
+                    .split(',')
+                    .map(|x| x.trim())
+                    .filter(|x| !x.is_empty())
+                    .map(|x| wg_cidr(x).unwrap_or_else(|| x.to_string()))
+                    .collect();
+                if list.is_empty() {
+                    return true;
+                }
+                list.sort();
+                list.dedup();
+                match &seen {
+                    Some(prev) if *prev != list => return true,
+                    _ => seen = Some(list),
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    false
+}
+
+/// WireGuard DNS servers: the stored form may be a list
+/// (clash/sing-box) or a comma-separated string; both survive.
+pub(crate) const WG_DNS_KEYS: &[&str] = &[
+    "dns",
+    "dnsServers",
+    "dns-servers",
+    "dns_servers",
+    "dns-server",
+    "dnsServer",
+];
+
+/// A stored WG DNS value that must not silently lose entries or
+/// fall back to no DNS: present but empty (`[]`, `[""]`, `" , "`),
+/// a non-list/non-string (`123`, `{...}`), non-string entries,
+/// aliases that disagree, more than the render cap (8), or a
+/// non-IP entry. Absent entirely is fine (no DNS override).
+/// Mirrors render.rs `wg_aliased_list` validation.
+pub(crate) fn wg_dns_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<Vec<String>> = None;
+    for key in WG_DNS_KEYS {
+        let list: Vec<String> = match node.settings.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(items)) => {
+                let mut out = Vec::new();
+                for item in items {
+                    match item.as_str() {
+                        Some(v) if !v.trim().is_empty() => {
+                            out.extend(
+                                v.split(',')
+                                    .map(|x| x.trim().to_string())
+                                    .filter(|x| !x.is_empty()),
+                            );
+                        }
+                        _ => return true,
+                    }
+                }
+                out
+            }
+            Some(Value::String(v)) => v
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            Some(_) => return true,
+        };
+        if list.is_empty() || list.len() > 8 {
+            return true;
+        }
+        if list
+            .iter()
+            .any(|d| d.parse::<std::net::IpAddr>().is_err())
+        {
+            return true;
+        }
+        let mut sorted = list.clone();
+        sorted.sort();
+        sorted.dedup();
+        match &seen {
+            Some(prev) if *prev != sorted => return true,
+            _ => seen = Some(sorted),
+        }
+    }
+    false
+}
+
+pub(crate) fn wg_dns_list(node: &ShareNode) -> Vec<String> {
+    // Array entries may themselves be comma lists (the form
+    // wg_dns_invalid and render's wg_aliased_list accept):
+    // value_str_list kept "1.1.1.1,8.8.8.8" as one entry, which
+    // then failed the subscription IP check and skipped the
+    // whole node. Split, trim and dedupe like the validators.
+    let mut out: Vec<String> = Vec::new();
+    for entry in value_str_list(&node.settings, WG_DNS_KEYS) {
+        for part in entry.split(',') {
+            let part = part.trim();
+            if !part.is_empty() && !out.iter().any(|v| v == part) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// AnyTLS idle-session knobs only when explicitly stored (the
+/// defaults are implicit and need no spelling in formats that
+/// cannot express them).
+pub(crate) fn anytls_idle_explicit(settings: &Value) -> Option<(i64, i64, i64)> {
+    const KEYS: &[&str] = &[
+        "idleSessionCheckInterval",
+        "idle-session-check-interval",
+        "idle_session_check_interval",
+        "idleSessionTimeout",
+        "idle-session-timeout",
+        "idle_session_timeout",
+        "minIdleSession",
+        "min-idle-session",
+        "min_idle_session",
+    ];
+    if KEYS.iter().any(|k| settings.get(k).is_some_and(|v| !v.is_null())) {
+        Some(anytls_idle_session(settings))
+    } else {
+        None
+    }
+}
+
+/// Mieru traffic pattern in the base64 protobuf string form
+/// share links / mihomo / Loon carry. The stored form may be
+/// that string or the official object form; the object is
+/// encoded here (field numbers mirror the appctl
+/// TrafficPattern message) instead of being dropped.
+/// `None` = no pattern stored; `Some(None)` = a pattern is
+/// stored but cannot be encoded (unknown/invalid fields), so
+/// callers skip the node rather than emit it pattern-less.
+pub(crate) fn mieru_traffic_pattern_string(
+    settings: &Value,
+) -> Option<Option<String>> {
+    // Every non-empty spelling must describe the same pattern:
+    // first-wins emitted one alias while render/precheck
+    // rejected the row for the conflicting other spelling.
+    // A conflict (or an unencodable spelling) is `Some(None)`
+    // so callers skip the node instead of emitting it with
+    // whichever pattern happened to be read first.
+    let mut found: Option<String> = None;
+    for key in ["trafficPattern", "traffic-pattern", "traffic_pattern"] {
+        let encoded = match settings.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(t)) => {
+                let t = t.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                t.to_string()
+            }
+            Some(Value::Object(obj)) => {
+                if obj.is_empty() {
+                    continue;
+                }
+                match encode_traffic_pattern_object(obj) {
+                    Some(s) => s,
+                    None => return Some(None),
+                }
+            }
+            Some(_) => return Some(None),
+        };
+        match &found {
+            None => found = Some(encoded),
+            Some(prev) if *prev != encoded => return Some(None),
+            _ => {}
+        }
+    }
+    found.map(Some)
+}
+
+
+/// Normalize snake/kebab aliases inside a Mieru trafficPattern
+/// object to the canonical camelCase mita spellings, so a pattern
+/// stored by another layer is not rejected/dropped for its
+/// spelling. Unknown keys pass through (callers reject them).
+fn normalize_traffic_pattern_aliases(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<serde_json::Map<String, Value>> {
+    fn canon(key: &str) -> &str {
+        match key {
+            "unlock_all" | "unlock-all" => "unlockAll",
+            "tcp_fragment" | "tcp-fragment" => "tcpFragment",
+            "low_entropy" | "low-entropy" => "lowEntropy",
+            "max_sleep_ms" | "max-sleep-ms" => "maxSleepMs",
+            "min_len" | "min-len" => "minLen",
+            "max_len" | "max-len" => "maxLen",
+            "max_fragments" | "max-fragments" => "maxFragments",
+            "apply_to_all_udp_packet" | "apply-to-all-udp-packet" => {
+                "applyToAllUDPPacket"
+            }
+            "custom_hex_strings" | "custom-hex-strings" => "customHexStrings",
+            "max_middle_padding_len" | "max-middle-padding-len" => {
+                "maxMiddlePaddingLen"
+            }
+            "max_end_padding_len" | "max-end-padding-len" => "maxEndPaddingLen",
+            "mask_rotation" | "mask-rotation" => "maskRotation",
+            other => other,
+        }
+    }
+    // Conflicting spellings of one field are unencodable
+    // (`None` -> caller skips the node), never last-wins by
+    // map iteration order. A null spelling is unset.
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        let v = match v {
+            Value::Object(sub) => {
+                Value::Object(normalize_traffic_pattern_aliases(sub)?)
+            }
+            other => other.clone(),
+        };
+        let key = canon(k);
+        match out.get(key) {
+            None => {
+                out.insert(key.to_string(), v);
+            }
+            Some(prev) if *prev != v => return None,
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn encode_traffic_pattern_object(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<String> {
+    let normalized = normalize_traffic_pattern_aliases(obj)?;
+    let obj = &normalized;
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn tag(out: &mut Vec<u8>, field: u64, wire: u64) {
+        varint(out, (field << 3) | wire);
+    }
+    fn int_field(
+        out: &mut Vec<u8>,
+        obj: &serde_json::Map<String, Value>,
+        key: &str,
+        field: u64,
+    ) -> Option<()> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Some(()),
+            Some(v) => {
+                let n = v.as_i64()?;
+                tag(out, field, 0);
+                // int32: sign-extend negatives like protobuf does.
+                varint(out, n as i32 as i64 as u64);
+                Some(())
+            }
+        }
+    }
+    fn bool_field(
+        out: &mut Vec<u8>,
+        obj: &serde_json::Map<String, Value>,
+        key: &str,
+        field: u64,
+    ) -> Option<()> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Some(()),
+            Some(Value::Bool(b)) => {
+                tag(out, field, 0);
+                varint(out, u64::from(*b));
+                Some(())
+            }
+            Some(_) => None,
+        }
+    }
+    fn enum_field(
+        out: &mut Vec<u8>,
+        obj: &serde_json::Map<String, Value>,
+        key: &str,
+        field: u64,
+        table: &[(&str, u64)],
+    ) -> Option<()> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Some(()),
+            Some(Value::String(t)) => {
+                let v = table.iter().find(|(name, _)| *name == t.trim())?.1;
+                tag(out, field, 0);
+                varint(out, v);
+                Some(())
+            }
+            Some(_) => None,
+        }
+    }
+    fn sub<'a>(
+        obj: &'a serde_json::Map<String, Value>,
+        key: &str,
+        allowed: &[&str],
+    ) -> Option<Option<&'a serde_json::Map<String, Value>>> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::Object(m)) => {
+                if m.keys().any(|k| !allowed.contains(&k.as_str())) {
+                    None
+                } else {
+                    Some(Some(m))
+                }
+            }
+            Some(_) => None,
+        }
+    }
+    fn message(out: &mut Vec<u8>, field: u64, body: &[u8]) {
+        tag(out, field, 2);
+        varint(out, body.len() as u64);
+        out.extend_from_slice(body);
+    }
+
+    if obj.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "seed" | "unlockAll" | "tcpFragment" | "nonce" | "padding" | "lowEntropy"
+        )
+    }) {
+        return None;
+    }
+    let mut out = Vec::new();
+    int_field(&mut out, obj, "seed", 1)?;
+    bool_field(&mut out, obj, "unlockAll", 2)?;
+    if let Some(m) = sub(
+        obj,
+        "tcpFragment",
+        &["enable", "maxSleepMs", "target", "minLen", "maxLen", "maxFragments"],
+    )? {
+        let mut body = Vec::new();
+        bool_field(&mut body, m, "enable", 1)?;
+        int_field(&mut body, m, "maxSleepMs", 2)?;
+        enum_field(
+            &mut body,
+            m,
+            "target",
+            3,
+            &[
+                ("TCP_FRAGMENT_TARGET_SESSION", 0),
+                ("TCP_FRAGMENT_TARGET_FIRST_WRITE", 1),
+            ],
+        )?;
+        int_field(&mut body, m, "minLen", 4)?;
+        int_field(&mut body, m, "maxLen", 5)?;
+        int_field(&mut body, m, "maxFragments", 6)?;
+        message(&mut out, 3, &body);
+    }
+    if let Some(m) = sub(
+        obj,
+        "nonce",
+        &["type", "applyToAllUDPPacket", "minLen", "maxLen", "customHexStrings"],
+    )? {
+        let mut body = Vec::new();
+        enum_field(
+            &mut body,
+            m,
+            "type",
+            1,
+            &[
+                ("NONCE_TYPE_RANDOM", 0),
+                ("NONCE_TYPE_PRINTABLE", 1),
+                ("NONCE_TYPE_PRINTABLE_SUBSET", 2),
+                ("NONCE_TYPE_FIXED", 3),
+            ],
+        )?;
+        bool_field(&mut body, m, "applyToAllUDPPacket", 2)?;
+        int_field(&mut body, m, "minLen", 3)?;
+        int_field(&mut body, m, "maxLen", 4)?;
+        match m.get("customHexStrings") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let t = item.as_str()?;
+                    tag(&mut body, 5, 2);
+                    varint(&mut body, t.len() as u64);
+                    body.extend_from_slice(t.as_bytes());
+                }
+            }
+            Some(_) => return None,
+        }
+        message(&mut out, 4, &body);
+    }
+    if let Some(m) = sub(obj, "padding", &["maxMiddlePaddingLen", "maxEndPaddingLen"])? {
+        let mut body = Vec::new();
+        int_field(&mut body, m, "maxMiddlePaddingLen", 1)?;
+        int_field(&mut body, m, "maxEndPaddingLen", 2)?;
+        message(&mut out, 5, &body);
+    }
+    if let Some(m) = sub(obj, "lowEntropy", &["mode", "maskRotation"])? {
+        let mut body = Vec::new();
+        enum_field(
+            &mut body,
+            m,
+            "mode",
+            1,
+            &[
+                ("LOW_ENTROPY_MODE_OFF", 0),
+                ("LOW_ENTROPY_MODE_32", 1),
+                ("LOW_ENTROPY_MODE_40", 2),
+                ("LOW_ENTROPY_MODE_48", 3),
+                ("LOW_ENTROPY_MODE_56", 4),
+            ],
+        )?;
+        match m.get("maskRotation") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(t)) => {
+                let t = t.trim();
+                let v = if t == "LOW_ENTROPY_MASK_NO_ROTATION" {
+                    0
+                } else if let Some(n) = t
+                    .strip_prefix("LOW_ENTROPY_MASK_ROTATE_RIGHT_")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .filter(|n| (1..=15).contains(n))
+                {
+                    n
+                } else if let Some(n) = t
+                    .strip_prefix("LOW_ENTROPY_MASK_ROTATE_LEFT_")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .filter(|n| (1..=15).contains(n))
+                {
+                    16 * n
+                } else {
+                    return None;
+                };
+                tag(&mut body, 2, 0);
+                varint(&mut body, v);
+            }
+            Some(_) => return None,
+        }
+        message(&mut out, 6, &body);
+    }
+    Some(general_purpose::STANDARD.encode(out))
 }
 
 /// Parse a bandwidth hint to Mbps: a bare number, or a string like
@@ -592,16 +2155,31 @@ pub(crate) fn hop_interval_string(min: i64, max: i64) -> String {
 
 /// TUIC 0-RTT: canonical `zeroRtt`, honouring the historical
 /// `zeroRttHandshake` / `reduceRtt` spellings on read.
+pub(crate) const TUIC_CONGESTION_KEYS: &[&str] = &[
+    "congestionControl", "congestion_control", "congestion-control",
+    "congestion", "congestion-controller", "congestion_controller",
+    "quic_congestion_control", "quic-congestion-control",
+];
+pub(crate) const TUIC_UDP_RELAY_KEYS: &[&str] =
+    &["udpRelayMode", "udp_relay_mode", "udp-relay-mode"];
+pub(crate) const TUIC_HEARTBEAT_KEYS: &[&str] =
+    &["heartbeat", "heartbeat-interval", "heartbeat_interval", "heartbeatInterval"];
+pub(crate) const TUIC_AUTH_TIMEOUT_KEYS: &[&str] =
+    &["authTimeout", "auth_timeout", "auth-timeout"];
+
 pub(crate) fn node_zero_rtt(node: &ShareNode) -> Option<bool> {
     value_bool(
         &node.settings,
         &[
             "zeroRtt",
             "zero_rtt",
+            "zero-rtt",
             "zeroRttHandshake",
             "zero_rtt_handshake",
+            "zero-rtt-handshake",
             "reduceRtt",
             "reduce-rtt",
+            "reduce_rtt",
         ],
     )
 }
@@ -652,81 +2230,561 @@ pub(crate) fn transport_early_data_header(node: &ShareNode) -> &str {
     .unwrap_or("")
 }
 
-/// gRPC `:authority` (`transport.authority`).
+/// gRPC `:authority` (`transport.authority`, also stored as
+/// `grpcAuthority` by the form / Xray dialect — previously
+/// unread here, so the authority was silently dropped from
+/// every subscription and share link, and the clash/sing-box
+/// skip gates never saw it).
 pub(crate) fn transport_authority(node: &ShareNode) -> &str {
-    value_str(&node.transport, &["authority"]).unwrap_or("")
+    value_str(&node.transport, GRPC_AUTHORITY_KEYS)
+        .unwrap_or("")
+        .trim()
 }
 
 /// gRPC multi-mode (`transport.multiMode`, Xray `multiMode`).
 pub(crate) fn transport_multi_mode(node: &ShareNode) -> bool {
-    value_bool(&node.transport, &["multiMode", "multi-mode", "multi_mode"])
-        .unwrap_or(false)
+    value_bool(&node.transport, GRPC_MULTI_MODE_KEYS).unwrap_or(false)
+}
+
+/// Stored gRPC authority/multi-mode that cannot be honoured as
+/// written: a non-string authority, authority aliases that
+/// disagree, or a multi-mode value that is present but
+/// unparsable (`"maybe"`, `2`) / aliases that disagree.
+/// Previously all of these folded to "no authority, single
+/// mode" and the node dialed with different gRPC parameters
+/// than stored.
+pub(crate) fn transport_grpc_opts_invalid(node: &ShareNode) -> bool {
+    let mut seen_authority: Option<&str> = None;
+    for key in GRPC_AUTHORITY_KEYS {
+        match node.transport.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) => {
+                let v = v.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                match seen_authority {
+                    Some(prev) if prev != v => return true,
+                    _ => seen_authority = Some(v),
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    let mut seen_mode: Option<bool> = None;
+    for key in GRPC_MULTI_MODE_KEYS {
+        match node.transport.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(v)) if v.trim().is_empty() => {}
+            Some(v) => {
+                let probe = json!({ "v": v.clone() });
+                match value_bool(&probe, &["v"]) {
+                    Some(b) => match seen_mode {
+                        Some(prev) if prev != b => return true,
+                        _ => seen_mode = Some(b),
+                    },
+                    None => return true,
+                }
+            }
+        }
+    }
+    false
+}
+
+/// ECH alias keys in `security`, canonical first.
+pub(crate) const ECH_KEYS: &[&str] = &["ech", "echOpts", "ech-opts", "ech_opts"];
+
+/// One ECH alias object normalised to (enabled, config, query);
+/// `None` when the stored form is malformed (not an object, an
+/// unparsable `enabled`, a non-string config/query) instead of
+/// folding to a default the node does not carry.
+fn ech_alias_form(v: &Value) -> Option<(bool, String, String)> {
+    if !v.is_object() {
+        return None;
+    }
+    let enabled = match (v.get("enabled"), v.get("enable")) {
+        (None, None) => true,
+        _ => value_bool(v, &["enabled", "enable"])?,
+    };
+    let config = match v.get("config") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(c)) => c.trim().to_string(),
+        Some(Value::Array(items)) => {
+            let mut parts: Vec<&str> = Vec::new();
+            for item in items {
+                parts.push(item.as_str()?.trim());
+            }
+            parts.retain(|c| !c.is_empty());
+            if parts.len() > 1 {
+                // Several distinct configs cannot collapse to one.
+                return None;
+            }
+            parts.first().copied().unwrap_or("").to_string()
+        }
+        Some(_) => return None,
+    };
+    let query = match ["query_server_name", "queryServerName", "query-server-name"]
+        .iter()
+        .find_map(|k| v.get(k).filter(|x| !x.is_null()))
+    {
+        None => String::new(),
+        Some(Value::String(q)) => q.trim().to_string(),
+        Some(_) => return None,
+    };
+    Some((enabled, config, query))
 }
 
 /// ECH options from `security.ech` (sing-box form
 /// `{enabled, config, query_server_name}`) or the clash
 /// `security.echOpts` alias. Returns `(config, query_server_name)`
-/// when ECH is enabled; config may be empty (DNS discovery).
+/// when ECH is enabled; config may be empty (DNS discovery via
+/// the query name alone — a query-only ECH is still ECH and must
+/// never be stripped by an arm that only checks the config).
+/// Malformed or conflicting-alias forms return `None` here and
+/// are named by `node_ech_invalid`, so callers skip the node.
 pub(crate) fn node_ech(node: &ShareNode) -> Option<(String, String)> {
-    let ech = node
-        .security
-        .get("ech")
-        .or_else(|| node.security.get("echOpts"))
-        .or_else(|| node.security.get("ech-opts"))?;
-    let enabled = value_bool(ech, &["enabled", "enable"]).unwrap_or(true);
+    let mut seen: Option<(bool, String, String)> = None;
+    for key in ECH_KEYS {
+        let Some(v) = node.security.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let form = ech_alias_form(v)?;
+        match &seen {
+            Some(prev) if *prev != form => return None,
+            _ => seen = Some(form),
+        }
+    }
+    let (enabled, config, query) = seen?;
     if !enabled {
         return None;
     }
-    let config = value_str_list(ech, &["config"])
-        .into_iter()
-        .next()
-        .or_else(|| value_str(ech, &["config"]).map(|s| s.to_string()))
-        .unwrap_or_default();
-    let query = value_str(
-        ech,
-        &["query_server_name", "queryServerName", "query-server-name"],
-    )
-    .unwrap_or("")
-    .to_string();
     Some((config, query))
 }
 
+/// A stored ECH form no format can honour as written: malformed
+/// (string/bool/number instead of the object, garbage `enabled`,
+/// non-string config/query, several configs) or aliases that
+/// disagree. `enabled: false` is a clean disable, not invalid.
+pub(crate) fn node_ech_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<(bool, String, String)> = None;
+    for key in ECH_KEYS {
+        let Some(v) = node.security.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(form) = ech_alias_form(v) else {
+            return true;
+        };
+        match &seen {
+            Some(prev) if *prev != form => return true,
+            _ => seen = Some(form),
+        }
+    }
+    false
+}
+
+/// Wrapper alias keys for restls / jls in `security`.
+pub(crate) const RESTLS_KEYS: &[&str] =
+    &["restls", "restlsOpts", "restls-opts", "restls_opts"];
+pub(crate) const JLS_KEYS: &[&str] = &["jls", "jlsOpts", "jls-opts", "jls_opts"];
+
+/// Enabled state of a wrapper object: `Some(true/false)` when a
+/// parsable enabled/enable is stored, `None` when absent, and
+/// `Err(())` when present but unparsable (garbage must not fold
+/// to either on or off).
+fn wrapper_enabled(v: &Value) -> Result<Option<bool>, ()> {
+    if v.get("enabled").is_none() && v.get("enable").is_none() {
+        return Ok(None);
+    }
+    value_bool(v, &["enabled", "enable"]).map(Some).ok_or(())
+}
+
 /// Restls wrapper (`security.restls`): (password, version hint).
+/// `enabled: false` is a clean disable and returns `None`; an
+/// empty/missing password or malformed form also returns `None`
+/// here and is named by `node_restls_invalid` so callers skip
+/// instead of dialing without the wrapper.
 pub(crate) fn node_restls(node: &ShareNode) -> Option<(String, String)> {
-    let r = node.security.get("restls")?;
-    let password = value_str(r, &["password"])?.to_string();
+    let r = RESTLS_KEYS
+        .iter()
+        .find_map(|k| node.security.get(k).filter(|v| !v.is_null()))?;
+    if wrapper_enabled(r).ok()? == Some(false) {
+        return None;
+    }
+    let password = value_str(r, &["password"])?.trim().to_string();
+    if password.is_empty() {
+        return None;
+    }
     let hint = value_str(r, &["versionHint", "version-hint", "version_hint"])
         .unwrap_or("")
         .to_string();
     Some((password, hint))
 }
 
-/// JLS wrapper (`security.jls`): (username, password).
+/// A stored restls form that must skip rather than strip:
+/// malformed (non-object, garbage `enabled`, non-string
+/// version-hint/script), or enabled with an empty/missing/
+/// non-string password. Disabled (`enabled: false`) is fine.
+pub(crate) fn node_restls_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<&Value> = None;
+    for key in RESTLS_KEYS {
+        let Some(v) = node.security.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        match seen {
+            Some(prev) if prev != v => return true,
+            _ => seen = Some(v),
+        }
+    }
+    let Some(r) = seen else { return false };
+    if !r.is_object() {
+        return true;
+    }
+    match wrapper_enabled(r) {
+        Err(()) => return true,
+        Ok(Some(false)) => return false,
+        _ => {}
+    }
+    if value_str(r, &["password"]).is_none_or(|p| p.trim().is_empty()) {
+        return true;
+    }
+    ["versionHint", "version-hint", "version_hint", "script"]
+        .iter()
+        .any(|k| matches!(r.get(k), Some(v) if !v.is_null() && !v.is_string()))
+}
+
+/// JLS wrapper (`security.jls`): (username, password), with the
+/// same enabled/malformed contract as `node_restls`.
 pub(crate) fn node_jls(node: &ShareNode) -> Option<(String, String)> {
-    let j = node.security.get("jls")?;
+    let j = JLS_KEYS
+        .iter()
+        .find_map(|k| node.security.get(k).filter(|v| !v.is_null()))?;
+    if wrapper_enabled(j).ok()? == Some(false) {
+        return None;
+    }
+    let password = value_str(j, &["password"])?.trim().to_string();
+    if password.is_empty() {
+        return None;
+    }
     Some((
         value_str(j, &["username", "user"]).unwrap_or("").to_string(),
-        value_str(j, &["password"])?.to_string(),
+        password,
     ))
 }
 
-/// Trojan-go SS layer (`settings.ssOpts`): (method, password) when
-/// enabled. Formats without an equivalent must skip the node.
+/// A stored jls form that must skip rather than strip (see
+/// `node_restls_invalid`).
+pub(crate) fn node_jls_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<&Value> = None;
+    for key in JLS_KEYS {
+        let Some(v) = node.security.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        match seen {
+            Some(prev) if prev != v => return true,
+            _ => seen = Some(v),
+        }
+    }
+    let Some(j) = seen else { return false };
+    if !j.is_object() {
+        return true;
+    }
+    match wrapper_enabled(j) {
+        Err(()) => return true,
+        Ok(Some(false)) => return false,
+        _ => {}
+    }
+    if value_str(j, &["password"]).is_none_or(|p| p.trim().is_empty()) {
+        return true;
+    }
+    ["username", "user"]
+        .iter()
+        .any(|k| matches!(j.get(k), Some(v) if !v.is_null() && !v.is_string()))
+}
+
+/// Trojan-go SS layer alias keys in `settings`.
+pub(crate) const TROJAN_SS_KEYS: &[&str] = &["ssOpts", "ss-opts", "ss_opts"];
+
+fn trojan_ss_raw(node: &ShareNode) -> Option<&Value> {
+    TROJAN_SS_KEYS
+        .iter()
+        .find_map(|k| node.settings.get(k).filter(|v| !v.is_null()))
+}
+
+/// Trojan-go SS layer (`settings.ssOpts`, aliases `ss-opts` /
+/// `ss_opts`): (method, password) when enabled. Formats without
+/// an equivalent must skip the node. An empty password or
+/// malformed form returns `None` here and is named by
+/// `node_trojan_ss_invalid`.
 pub(crate) fn node_trojan_ss(node: &ShareNode) -> Option<(String, String)> {
     if node.protocol != "trojan" {
         return None;
     }
-    let ss = node
-        .settings
-        .get("ssOpts")
-        .or_else(|| node.settings.get("ss-opts"))?;
-    if !value_bool(ss, &["enabled", "enable"]).unwrap_or(true) {
+    let ss = trojan_ss_raw(node)?;
+    if wrapper_enabled(ss).ok()? == Some(false) {
+        return None;
+    }
+    let password = value_str(ss, &["password"])?.trim().to_string();
+    if password.is_empty() {
         return None;
     }
     Some((
         value_str(ss, &["method", "cipher"]).unwrap_or("aes-128-gcm").to_string(),
-        value_str(ss, &["password"]).unwrap_or("").to_string(),
+        password,
     ))
+}
+
+/// A stored trojan ss-opts form that must skip rather than
+/// strip: malformed, enabled with an empty/missing password, a
+/// non-string method, conflicting aliases, or the layer stored
+/// on a non-trojan protocol (no format emits it there).
+pub(crate) fn node_trojan_ss_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<&Value> = None;
+    for key in TROJAN_SS_KEYS {
+        let Some(v) = node.settings.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        match seen {
+            Some(prev) if prev != v => return true,
+            _ => seen = Some(v),
+        }
+    }
+    let Some(ss) = seen else { return false };
+    if !ss.is_object() {
+        return true;
+    }
+    match wrapper_enabled(ss) {
+        Err(()) => return true,
+        Ok(Some(false)) => return false,
+        _ => {}
+    }
+    if node.protocol != "trojan" {
+        return true;
+    }
+    if value_str(ss, &["password"]).is_none_or(|p| p.trim().is_empty()) {
+        return true;
+    }
+    ["method", "cipher"]
+        .iter()
+        .any(|k| matches!(ss.get(k), Some(v) if !v.is_null() && !v.is_string()))
+}
+
+/// Why the stored security layer (unknown `security.type`, a
+/// tls/reality layer on a protocol/format arm that does not emit
+/// that field, ECH on an arm with no ech spelling, or a
+/// malformed restls/jls/trojan-ss wrapper) cannot be expressed
+/// in `format`, if so. One gate for every renderer and the
+/// share URI so a layer is never silently stripped to plain:
+/// the caller skips the node (with a comment where the format
+/// has one). `format` is one of mihomo / stash / sing-box /
+/// surge / loon / qx / share.
+pub(crate) fn security_layer_skip_reason(
+    node: &ShareNode,
+    format: &str,
+) -> Option<String> {
+    let label = match format {
+        "mihomo" => "mihomo",
+        "stash" => "Stash",
+        "sing-box" => "sing-box",
+        "surge" => "Surge",
+        "loon" => "Loon",
+        "qx" => "Quantumult X",
+        _ => "a share URI",
+    };
+    // Malformed wrappers first: they are invalid in every format,
+    // including the ones that would otherwise emit them.
+    if node_restls_invalid(node) {
+        return Some(format!(
+            "restls form invalid or password empty cannot be expressed in {label}"
+        ));
+    }
+    if node_jls_invalid(node) {
+        return Some(format!(
+            "jls form invalid or password empty cannot be expressed in {label}"
+        ));
+    }
+    if node_trojan_ss_invalid(node) {
+        return Some(format!(
+            "trojan ss-opts form invalid or password empty cannot be expressed in {label}"
+        ));
+    }
+    if node_ech_invalid(node) {
+        return Some(format!(
+            "ECH form invalid or conflicting cannot be expressed in {label}"
+        ));
+    }
+    // Unknown security.type (including a non-string type, which
+    // the plain reader folds to "none"): no arm emits it.
+    let sec = match node.security.get("type") {
+        None | Some(Value::Null) => "none".to_string(),
+        Some(Value::String(t)) => {
+            let t = t.trim().to_ascii_lowercase();
+            if t.is_empty() { "none".to_string() } else { t }
+        }
+        Some(_) => {
+            return Some(format!(
+                "security type invalid cannot be expressed in {label}"
+            ));
+        }
+    };
+    if !matches!(sec.as_str(), "none" | "tls" | "reality" | "shadowtls") {
+        return Some(format!(
+            "security type {} cannot be expressed in {label}",
+            sec.chars().take(32).collect::<String>()
+        ));
+    }
+    let proto = node.protocol.as_str();
+    if sec == "reality" {
+        // Reality rides only the vless/vmess/trojan TLS layer.
+        // QUIC (hy2/tuic), anytls/naive (own TLS), socks/http
+        // (plain TLS only) and ss/snell/mieru/wireguard have no
+        // reality field in any format; Surge/QX additionally
+        // have no vmess/trojan reality spelling.
+        let ok = match proto {
+            "vless" => true,
+            "vmess" | "trojan" => !matches!(format, "surge" | "qx"),
+            _ => false,
+        };
+        if !ok {
+            return Some(format!(
+                "{proto} reality cannot be expressed in {label}"
+            ));
+        }
+    }
+    if sec == "tls" {
+        // ss/snell/mieru/wireguard have no tls field anywhere
+        // (snell obfs-tls is a settings mode, not this layer);
+        // Loon socks has no TLS form.
+        let ok = !matches!(proto, "shadowsocks" | "snell" | "mieru" | "wireguard")
+            && !(format == "loon" && proto == "socks");
+        if !ok {
+            return Some(format!(
+                "{proto} tls cannot be expressed in {label}"
+            ));
+        }
+    }
+    // ECH: `node_ech().is_some()` is the gate — a query-only ECH
+    // (empty config, query name set) is still ECH. Arms with no
+    // ech spelling skip; the share URI carries only the config,
+    // so a query name (with or without a config) cannot ride it.
+    if let Some((config, query)) = node_ech(node) {
+        let tls_layer = matches!(sec.as_str(), "tls" | "reality");
+        let ok = match format {
+            "mihomo" => match proto {
+                "vless" | "vmess" => tls_layer,
+                "trojan" | "hysteria2" | "tuic" | "anytls" => true,
+                "socks" | "http" => sec == "tls",
+                _ => false,
+            },
+            "stash" => match proto {
+                "vless" | "vmess" => tls_layer,
+                "trojan" | "hysteria2" | "tuic" | "anytls" | "naive" => true,
+                _ => false,
+            },
+            "sing-box" => match proto {
+                "vless" | "vmess" => tls_layer,
+                "trojan" | "hysteria2" | "tuic" | "anytls" | "naive" => true,
+                "http" => sec == "tls",
+                _ => false,
+            },
+            "share" => {
+                if config.is_empty() || !query.is_empty() {
+                    false
+                } else {
+                    match proto {
+                        "vless" | "vmess" => tls_layer,
+                        "trojan" | "hysteria2" | "tuic" | "anytls" | "naive" => {
+                            true
+                        }
+                        "socks" | "http" => sec == "tls",
+                        _ => false,
+                    }
+                }
+            }
+            // Surge/Loon/QX have no ECH spelling at all.
+            _ => false,
+        };
+        if !ok {
+            return Some(format!("{proto} ECH cannot be expressed in {label}"));
+        }
+    }
+    None
+}
+
+/// Why the node's effective credential is empty, if so: a
+/// vless/vmess/tuic node with no uuid or a trojan/ss/anytls/
+/// hy2/snell/mieru/naive node with no password cannot connect
+/// and must skip instead of emitting a credential-less entry.
+/// socks/http without authentication are legitimate and pass.
+/// SS-2022 additionally needs the inbound PSK half of its
+/// `serverPSK:userPSK` form.
+pub(crate) fn empty_credential_reason(
+    node: &ShareNode,
+    uuid_override: Option<&str>,
+    pwd_override: Option<&str>,
+) -> Option<String> {
+    match node.protocol.as_str() {
+        "vless" | "vmess" => {
+            if effective_uuid(node, uuid_override).trim().is_empty() {
+                return Some(format!("{} uuid empty", node.protocol));
+            }
+        }
+        "tuic" => {
+            // Token-only TUIC (v4) is a real credential in the
+            // clash-family forms; formats with no token spelling
+            // (sing-box, share URI, text) skip it in their own
+            // gates. Neither uuid nor token cannot connect.
+            if effective_uuid(node, uuid_override).trim().is_empty()
+                && value_str(&node.settings, &["token"])
+                    .is_none_or(|t| t.trim().is_empty())
+            {
+                return Some("tuic uuid empty".to_string());
+            }
+        }
+        "trojan" | "shadowsocks" | "anytls" | "hysteria2" | "snell" | "mieru"
+        | "naive" => {
+            if effective_client_password(node, pwd_override)
+                .trim()
+                .is_empty()
+            {
+                return Some(format!("{} password empty", node.protocol));
+            }
+            if node.protocol == "shadowsocks"
+                && crate::kernel::ss2022_key_len(&node_ss_method(node)).is_some()
+                && node
+                    .settings
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|p| p.trim().is_empty())
+            {
+                return Some("shadowsocks password empty".to_string());
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Orphan multiplexOpts on an external shadowsocks node: opts
+/// stored without `multiplex: true` describe a smux shape the
+/// upstream dials with, but no renderer hands orphan opts out,
+/// so emitting the node plain would silently change its shape.
+/// External ss nodes skip (with a comment / import warning);
+/// a native inbound's orphan opts are the operator's own
+/// residue and stay ignored, as before.
+pub(crate) fn ss_orphan_multiplex_opts(node: &ShareNode) -> bool {
+    if node.protocol != "shadowsocks" || !node_is_remote(node) {
+        return false;
+    }
+    if node_multiplex_enabled(node) == Some(true) {
+        return false;
+    }
+    ["multiplexOpts", "multiplex-opts", "multiplex_opts"]
+        .iter()
+        .any(|k| {
+            node.settings
+                .get(k)
+                .is_some_and(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+        })
 }
 
 /// Snell multi-user userkey (`settings.userkey`, sing-box spelling;
@@ -751,53 +2809,106 @@ pub(crate) fn wg_client_private_key(node: &ShareNode) -> &str {
     ""
 }
 
-/// WireGuard client tunnel addresses: `peerAddress` (single, the
-/// historical client-address field) first, then the `address`
-/// list an importer stored. A native inbound's `address` is the
-/// server side, so it is only used for external nodes or when it
-/// differs from the server defaults and no peerAddress is set.
-pub(crate) fn wg_client_addresses(node: &ShareNode) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let push = |out: &mut Vec<String>, raw: &str| {
-        let raw = raw.trim();
-        if raw.is_empty() {
-            return;
+/// One WireGuard tunnel address as a validated CIDR: a bare IP
+/// gains its host prefix (/32 or /128); a CIDR must parse as an
+/// IP plus an in-range prefix length. Hostnames, out-of-range
+/// prefixes ("10.0.0.2/33") and garbage are `None`, never handed
+/// to a client as an address it will reject wholesale.
+pub(crate) fn wg_cidr(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.split_once('/') {
+        Some((ip, prefix)) => {
+            let ip: std::net::IpAddr = ip.trim().parse().ok()?;
+            let prefix: u32 = prefix.trim().parse().ok()?;
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            (prefix <= max).then(|| format!("{ip}/{prefix}"))
         }
-        let with_prefix = if raw.contains('/') {
-            raw.to_string()
-        } else if raw.contains(':') {
-            format!("{raw}/128")
-        } else {
-            format!("{raw}/32")
-        };
-        if !out.contains(&with_prefix) {
-            out.push(with_prefix);
-        }
-    };
-    if let Some(peer) = value_str(&node.settings, &["peerAddress"]) {
-        // peerAddress is the client tunnel address in every
-        // subscription renderer; a bare hostname here is the
-        // render-side endpoint override, not an address.
-        if peer.parse::<std::net::IpAddr>().is_ok() || peer.contains('/') {
-            push(&mut out, peer);
+        None => {
+            let ip: std::net::IpAddr = raw.parse().ok()?;
+            Some(format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
         }
     }
-    if node_is_remote(node) || out.is_empty() {
-        for addr in value_str_list(&node.settings, &["address", "localAddress", "addresses"]) {
-            // Skip the native server-side defaults when they are
-            // all we have on a native inbound.
-            if !node_is_remote(node)
-                && matches!(addr.as_str(), "10.0.0.1/32" | "fd00::1/128")
-            {
-                continue;
+}
+
+/// WireGuard client tunnel addresses: `peerAddress` (the client
+/// tunnel address) first; the `address`/`localAddress` list an
+/// importer stored only for external/remote nodes, where it is
+/// the client side. On a native inbound `address` is the SERVER
+/// tunnel address and must never be handed out as the client's
+/// (a custom server address like 172.16.0.1/24 is not a client
+/// address just because it is not the default).
+pub(crate) fn wg_client_addresses(node: &ShareNode) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        // A comma-separated dual-stack value
+        // ("10.0.0.2/32,fd00::2/128") is two addresses, not one.
+        for part in raw.split(',') {
+            if let Some(cidr) = wg_cidr(part) {
+                if !out.contains(&cidr) {
+                    out.push(cidr);
+                }
             }
-            push(&mut out, &addr);
+        }
+    };
+    // peerAddress may also be stored as a list by an importer.
+    for peer in value_str_list(
+        &node.settings,
+        &["peerAddress", "peer-address", "peer_address"],
+    ) {
+        push(&peer);
+    }
+    if node_is_remote(node) {
+        for addr in value_str_list(&node.settings, &["address", "localAddress", "addresses"]) {
+            push(&addr);
         }
     }
     if out.is_empty() {
         out.push("10.0.0.2/32".into());
     }
     out
+}
+
+/// WireGuard pre-shared key from whichever alias stored it, so
+/// every format reads the same key instead of each renderer
+/// knowing a different subset of spellings.
+#[allow(dead_code)] // for subscription renderers to adopt
+pub(crate) fn wg_preshared_key(node: &ShareNode) -> &str {
+    value_str(
+        &node.settings,
+        &[
+            "preSharedKey",
+            "presharedKey",
+            "peerPreSharedKey",
+            "pre-shared-key",
+            "preshared-key",
+            "peer-pre-shared-key",
+            "presharedkey",
+            "pre_shared_key",
+            "psk",
+        ],
+    )
+    .unwrap_or("")
+}
+
+/// WireGuard persistent keepalive (seconds) from whichever alias
+/// stored it. Non-positive values are absent, not a keepalive.
+#[allow(dead_code)] // for subscription renderers to adopt
+pub(crate) fn wg_keepalive(node: &ShareNode) -> Option<i64> {
+    value_i64(
+        &node.settings,
+        &[
+            "keepalive",
+            "persistentKeepalive",
+            "persistent-keepalive",
+            "persistentKeepaliveInterval",
+            "persistent_keepalive_interval",
+            "persistent-keepalive-interval",
+        ],
+    )
+    .filter(|v| *v > 0)
 }
 
 /// WireGuard reserved bytes (3) from array / "a,b,c" / base64.
@@ -900,15 +3011,23 @@ pub(crate) fn node_insecure(node: &ShareNode) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a VLESS `flow` value may be handed to clients: only the
-/// universally supported `xtls-rprx-vision`, and only over raw TCP
+/// Whether a VLESS `flow` value may be handed to clients: only
+/// `xtls-rprx-vision` and its client-side `-udp443` variant (same
+/// wire flow, UDP/443 not intercepted), and only over raw TCP
 /// (`tcp`/`raw`/unset) with TLS or Reality. Anything else (unknown
 /// flow strings, vision over ws/grpc/xhttp, vision without TLS) is
 /// dropped by subscription/share renderers instead of emitting a
 /// combination clients reject or silently mishandle. An empty flow
-/// is not "valid to emit" and returns false.
+/// is not "valid to emit" and returns false. Formats whose flow
+/// grammar knows only plain Vision (mihomo/Stash, sing-box, QX)
+/// skip a `-udp443` node with a comment rather than rewriting it
+/// to plain Vision, which would silently re-enable UDP/443
+/// interception the stored value opted out of.
 pub fn vless_flow_valid(flow: &str, transport: &str, security: &str) -> bool {
-    flow.trim().eq_ignore_ascii_case("xtls-rprx-vision")
+    matches!(
+        flow.trim().to_ascii_lowercase().as_str(),
+        "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+    )
         && matches!(
             transport.trim().to_ascii_lowercase().as_str(),
             "" | "tcp" | "raw"
@@ -933,23 +3052,217 @@ pub(crate) fn valid_vless_flow(node: &ShareNode) -> Option<&'static str> {
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("none");
-    vless_flow_valid(flow, net, sec).then_some("xtls-rprx-vision")
+    if !vless_flow_valid(flow, net, sec) {
+        return None;
+    }
+    Some(
+        if flow.trim().eq_ignore_ascii_case("xtls-rprx-vision-udp443") {
+            "xtls-rprx-vision-udp443"
+        } else {
+            "xtls-rprx-vision"
+        },
+    )
+}
+
+/// Stored flow is the `-udp443` Vision variant in a combination
+/// where Vision itself is valid: share links, Surge and Loon
+/// carry it verbatim; mihomo/Stash, sing-box and QX skip.
+pub(crate) fn node_flow_udp443(node: &ShareNode) -> bool {
+    valid_vless_flow(node) == Some("xtls-rprx-vision-udp443")
+}
+
+/// Canonical protocol name for a stored/imported spelling
+/// (`VLESS`, `hy2`, `ss`, `socks5`, ...). Renderers match on the
+/// canonical form only, so a case/alias variant stock row must
+/// not fall into the unknown-protocol skip (or the generic
+/// `proto://host:port` share fallback that carries no credential).
+pub(crate) fn normalize_protocol(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ss" | "shadowsocks" => "shadowsocks".into(),
+        "hy2" | "hysteria2" | "hysteria" => "hysteria2".into(),
+        "socks5" | "socks" => "socks".into(),
+        "https" | "http" => "http".into(),
+        "naive+https" | "naive" => "naive".into(),
+        "mierus" | "mieru" => "mieru".into(),
+        "wg" | "wireguard" => "wireguard".into(),
+        other => other.to_string(),
+    }
+}
+
+/// VMess cipher, canonical lower-case (`AES-128-GCM` stored by an
+/// importer is the same cipher; emitting it verbatim makes
+/// strict clients reject the profile).
+pub(crate) fn node_vmess_cipher(node: &ShareNode) -> String {
+    value_str(&node.settings, &["cipher", "security"])
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// One half of a VLESS Encryption pair is stored as a usable
+/// (non-empty, non-`none`) string.
+fn vless_encryption_setting(node: &ShareNode, key: &str) -> bool {
+    node.settings
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+}
+
+/// A half/parts key is present in a non-string form that still
+/// means "encryption is on" (`encryption: true`, `123`, `{...}`
+/// from a Clash/YAML import). `false`/`0`/null/empty mean off.
+/// A non-string value is never a client string, so an external
+/// node carrying one is missing-client, not plain VLESS.
+fn vless_encryption_setting_non_string(node: &ShareNode, key: &str) -> bool {
+    match node.settings.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        _ => false,
+    }
+}
+
+/// Structural shape of an `xray vlessenc` string:
+/// `mlkem768x25519plus.<mode>.<rtt>.<key>[.<key>...]` with mode
+/// native/xorpub/random and an rtt token (`0rtt`, `600s`, ...).
+/// A bare prefix, a missing mode/rtt/key segment, whitespace or
+/// an unknown mode is not a string any client can use, however
+/// plausible the prefix looks.
+pub(crate) fn valid_mlkem_string(s: &str) -> bool {
+    // No trimming: renderers emit the stored string verbatim, so
+    // a padded paste (`" mlkem... "`) would reach clients with
+    // the spaces and be rejected; it is invalid, not cleaned up.
+    if s != s.trim()
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
+        return false;
+    }
+    if !matches!(parts[1], "native" | "xorpub" | "random") {
+        return false;
+    }
+    let rtt = parts[2];
+    let rtt_ok = ["rtt", "ms", "s", "m", "h"].iter().any(|suffix| {
+        rtt.strip_suffix(suffix).is_some_and(|n| {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+        })
+    });
+    // Key / padding segments are base64url (or a padding range
+    // like `100-1000`): anything else (`key!!`, `a/b`, `x,y`)
+    // is a paste error clients reject wholesale, not a key.
+    rtt_ok
+        && parts[3..].iter().all(|k| {
+            !k.is_empty()
+                && k.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '=')
+                })
+        })
+}
+
+/// A stored half is a real `xray vlessenc` string. Anything else
+/// (`auto` from a VMess-cipher mix-up, a truncated paste) is not
+/// a client string clients can use.
+fn vless_encryption_setting_valid(node: &ShareNode, key: &str) -> bool {
+    node.settings
+        .get(key)
+        .and_then(|v| v.as_str())
+        .is_some_and(valid_mlkem_string)
 }
 
 /// VLESS Encryption (ML-KEM) node: either half of the key pair is
 /// stored as a non-`none` string. Clients without VLESS Encryption
 /// support (sing-box, Loon, Quantumult X) must skip such nodes
-/// rather than connect without the encryption layer; mihomo and
-/// share links carry the `encryption` half and keep the node.
+/// rather than connect without the encryption layer; mihomo, Surge
+/// and share links carry the `encryption` (client) half and keep
+/// the node only when that half is present.
+/// Surge/Loon spell VLESS Encryption as separate
+/// encryption-mode / encryption-rtt / encryption-public-keys
+/// parameters (stored `encryptionMode` / `encryptionRtt` /
+/// `encryptionPublicKeys`). Those parts alone are not a client
+/// string: without a valid `encryption` string no format can
+/// connect, and the parts must never be spliced into a
+/// fabricated `mlkem768x25519plus...` string.
+fn vless_encryption_parts(node: &ShareNode) -> bool {
+    [
+        "encryptionMode",
+        "encryption-mode",
+        "encryption_mode",
+        "encryptionRtt",
+        "encryption-rtt",
+        "encryption_rtt",
+        "encryptionPublicKeys",
+        "encryption-public-keys",
+        "encryption_public_keys",
+    ]
+    .iter()
+    .any(|key| {
+        vless_encryption_setting(node, key)
+            || vless_encryption_setting_non_string(node, key)
+    })
+}
+
+/// The bare `vlessEncryption` toggle in a truthy stored form
+/// (bool, non-zero number, `"true"`/`"yes"`/`"on"`/`"1"`, or a
+/// non-empty array/object from import). `false`/`0`/`"false"`/
+/// `"none"`/blank mean off. A bare flag with no client string
+/// is Encryption-on with nothing to hand out: every format
+/// must skip the node instead of emitting plain VLESS.
+fn vless_encryption_bare_flag(node: &ShareNode) -> bool {
+    match node.settings.get("vlessEncryption") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(s)) => {
+            let s = s.trim().to_ascii_lowercase();
+            !s.is_empty()
+                && !matches!(s.as_str(), "false" | "0" | "no" | "off" | "none")
+        }
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        _ => false,
+    }
+}
+
 pub(crate) fn node_vless_encryption(node: &ShareNode) -> bool {
     node.protocol == "vless"
-        && ["encryption", "decryption"].iter().any(|key| {
-            node.settings
-                .get(key)
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim())
-                .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-        })
+        && (vless_encryption_setting(node, "encryption")
+            || vless_encryption_setting_non_string(node, "encryption")
+            || vless_encryption_setting(node, "decryption")
+            || vless_encryption_setting_non_string(node, "decryption")
+            || vless_encryption_parts(node)
+            || vless_encryption_bare_flag(node))
+}
+
+/// Decryption-only VLESS Encryption node: the server half is set
+/// but the client (`encryption`) string clients need is missing,
+/// empty or `none`. No client format can connect to such a node,
+/// so every renderer skips it instead of degrading it to plain
+/// VLESS. (`encryption=none` + `decryption=none` is not an
+/// Encryption node at all; an `encryption`-only node is fine.)
+pub(crate) fn node_vless_encryption_missing_client(node: &ShareNode) -> bool {
+    if node.protocol != "vless" {
+        return false;
+    }
+    // An invalid client string (`encryption=auto`, with or
+    // without a decryption half) must never be handed out: it
+    // either breaks the client or silently degrades the node.
+    // A non-string client half (`encryption: true` in YAML) is
+    // the same: encryption is on, no usable client string.
+    if (vless_encryption_setting(node, "encryption")
+        || vless_encryption_setting_non_string(node, "encryption"))
+        && !vless_encryption_setting_valid(node, "encryption")
+    {
+        return true;
+    }
+    (vless_encryption_setting(node, "decryption")
+        || vless_encryption_setting_non_string(node, "decryption")
+        || vless_encryption_parts(node)
+        || vless_encryption_bare_flag(node))
+        && !vless_encryption_setting_valid(node, "encryption")
 }
 
 /// Reality node without a public key: no client can complete the
@@ -1136,6 +3449,24 @@ pub(crate) fn ss_obfs_opts(node: &ShareNode) -> Option<(String, String, String)>
     ))
 }
 
+pub(crate) const SHADOWTLS_PASSWORD_KEYS: &[&str] = &[
+    "shadowTlsPassword",
+    "shadow-tls-password",
+    "shadow_tls_password",
+    "shadowTlsPass",
+    "shadow-tls-pass",
+    "password",
+];
+pub(crate) const SHADOWTLS_HOST_KEYS: &[&str] = &[
+    "shadowTlsHandshakeHost",
+    "shadow-tls-handshake-host",
+    "shadow_tls_handshake_host",
+    "shadowTlsSni",
+    "shadow-tls-sni",
+    "handshakeHost",
+    "handshake-host",
+];
+
 /// (host/SNI, password, version) for a ShadowTLS-wrapped SS node,
 /// from the security block or a shadow-tls plugin representation.
 /// Version defaults to 3 (the native inbound form).
@@ -1153,7 +3484,7 @@ pub(crate) fn shadowtls_params(node: &ShareNode) -> Option<(String, String, i64)
         // for nodes stored before it existed.
         let host = value_str(
             &node.security,
-            &["shadowTlsHandshakeHost", "shadow-tls-handshake-host"],
+            SHADOWTLS_HOST_KEYS,
         )
         .unwrap_or_else(|| node_sni(node));
         return Some((
@@ -1162,12 +3493,12 @@ pub(crate) fn shadowtls_params(node: &ShareNode) -> Option<(String, String, i64)
             } else {
                 host.to_string()
             },
-            value_str(&node.security, &["shadowTlsPassword", "password"])
+            value_str(&node.security, SHADOWTLS_PASSWORD_KEYS)
                 .unwrap_or("")
                 .to_string(),
             value_i64(
                 &node.security,
-                &["shadowTlsVersion", "shadow-tls-version", "version"],
+                &["shadowTlsVersion", "shadow-tls-version", "shadow_tls_version", "version"],
             )
             .unwrap_or(3),
         ));
@@ -1196,6 +3527,10 @@ pub(crate) fn shadowtls_params(node: &ShareNode) -> Option<(String, String, i64)
         let h = pick("host");
         if h.is_empty() { pick("handshake-host") } else { h }
     };
+    let password = {
+        let pw = pick("password");
+        if pw.is_empty() { pick("shadow-tls-password") } else { pw }
+    };
     let version = opts
         .and_then(|o| value_i64(o, &["version"]))
         .or_else(|| pick("version").trim().parse::<i64>().ok())
@@ -1206,27 +3541,261 @@ pub(crate) fn shadowtls_params(node: &ShareNode) -> Option<(String, String, i64)
         } else {
             host
         },
-        pick("password"),
+        password,
         version,
     ))
 }
 
+/// ShadowTLS wrapper fields for any protocol: (handshake host,
+/// password, version). `shadowtls_params` is ss-only (plugin
+/// forms); other protocols carry the wrapper in the security
+/// block. `None` when the node has no ShadowTLS wrapper; the
+/// password may be empty, which callers must treat as
+/// unusable (skip), never as plain.
+pub(crate) fn shadowtls_wrapper_params(
+    node: &ShareNode,
+) -> Option<(String, String, i64)> {
+    if node.protocol == "shadowsocks" {
+        // Covers the security-block and plugin representations.
+        return shadowtls_params(node);
+    }
+    if node_security_type(node) != "shadowtls" {
+        return None;
+    }
+    let host = value_str(
+        &node.security,
+        SHADOWTLS_HOST_KEYS,
+    )
+    .unwrap_or_else(|| node_sni(node));
+    Some((
+        if host.is_empty() {
+            "www.microsoft.com".into()
+        } else {
+            host.to_string()
+        },
+        // Credential: exact, never trimmed (a padded password
+        // is a different password).
+        value_str(&node.security, SHADOWTLS_PASSWORD_KEYS)
+            .unwrap_or("")
+            .to_string(),
+        value_i64(
+            &node.security,
+            &["shadowTlsVersion", "shadow-tls-version", "shadow_tls_version", "version"],
+        )
+        .unwrap_or(3),
+    ))
+}
+
+/// ShadowTLS password / handshake-host spellings that disagree
+/// across representations (security block aliases, plugin-opts,
+/// raw SIP003 string): taking the first silently would dial
+/// with a credential/host another spelling contradicts. The
+/// generic `sni` is NOT compared: it may legitimately differ
+/// from the handshake host on non-ss wrappers.
+pub(crate) fn shadowtls_params_conflict(node: &ShareNode) -> bool {
+    if shadowtls_wrapper_params(node).is_none() {
+        return false;
+    }
+    let mut passwords: Vec<String> = Vec::new();
+    let mut hosts: Vec<String> = Vec::new();
+    let push = |list: &mut Vec<String>, v: &str, exact: bool| {
+        let v = if exact { v.to_string() } else { v.trim().to_ascii_lowercase() };
+        if !v.is_empty() && !list.contains(&v) {
+            list.push(v);
+        }
+    };
+    for key in SHADOWTLS_PASSWORD_KEYS {
+        if let Some(v) = node.security.get(key).and_then(|v| v.as_str()) {
+            push(&mut passwords, v, true);
+        } else if matches!(node.security.get(key), Some(v) if !v.is_null() && !v.is_string()) {
+            return true;
+        }
+    }
+    for key in SHADOWTLS_HOST_KEYS {
+        if let Some(v) = node.security.get(key).and_then(|v| v.as_str()) {
+            push(&mut hosts, v, false);
+        }
+    }
+    if ss_plugin_kind(node) == SsPluginKind::ShadowTls {
+        if let Some(opts) = ss_plugin_opts_map(node) {
+            for key in ["password", "shadow-tls-password", "shadowTlsPassword"] {
+                if let Some(v) = opts.get(key).and_then(|v| v.as_str()) {
+                    push(&mut passwords, v, true);
+                }
+            }
+            for key in ["host", "handshake-host", "shadowTlsHandshakeHost"] {
+                if let Some(v) = opts.get(key).and_then(|v| v.as_str()) {
+                    push(&mut hosts, v, false);
+                }
+            }
+        }
+        if let Some(raw) = ss_plugin_raw(node) {
+            for (k, v) in sip003_parse(raw).1 {
+                if let Some(v) = v {
+                    match k.as_str() {
+                        "password" | "shadow-tls-password" => {
+                            push(&mut passwords, &v, true)
+                        }
+                        "host" | "handshake-host" => push(&mut hosts, &v, false),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    passwords.len() > 1 || hosts.len() > 1
+}
+
+/// ShadowTLS version as stored, when a version key is present
+/// at all: `Some(Ok(v))` parsed, `Some(Err(()))` present but
+/// unparsable (`version: "x"`, `version: true`), `None` absent
+/// (the v3 default). Covers the security block and the ss
+/// plugin representations, so an illegal version cannot hide
+/// behind a representation the params reader defaults to 3.
+pub(crate) fn shadowtls_version_raw(node: &ShareNode) -> Option<Result<i64, ()>> {
+    let parse = |v: &Value| -> Option<Result<i64, ()>> {
+        match v {
+            Value::Null => None,
+            // An empty string is the untouched form default.
+            Value::String(v) if v.trim().is_empty() => None,
+            Value::Number(_) | Value::String(_) => {
+                Some(value_i64(&json!({ "v": v.clone() }), &["v"]).ok_or(()))
+            }
+            _ => Some(Err(())),
+        }
+    };
+    if shadowtls_wrapper_params(node).is_none() {
+        return None;
+    }
+    // Collect every representation: aliases that disagree
+    // (`shadowTlsVersion: 3` + `version: 1`, security block vs
+    // plugin opts) are invalid, not first-wins — the losing
+    // spelling would otherwise be silently dropped.
+    let mut seen: Option<Result<i64, ()>> = None;
+    let mut push = |r: Result<i64, ()>| -> bool {
+        match &seen {
+            Some(prev) if *prev != r => false,
+            _ => {
+                seen = Some(r);
+                true
+            }
+        }
+    };
+    for key in [
+        "shadowTlsVersion",
+        "shadow-tls-version",
+        "shadow_tls_version",
+        "version",
+    ] {
+        if let Some(v) = node.security.get(key) {
+            if let Some(r) = parse(v) {
+                if !push(r) {
+                    return Some(Err(()));
+                }
+            }
+        }
+    }
+    if ss_plugin_kind(node) == SsPluginKind::ShadowTls {
+        if let Some(opts) = ss_plugin_opts_map(node) {
+            if let Some(v) = opts.get("version") {
+                if let Some(r) = parse(v) {
+                    if !push(r) {
+                        return Some(Err(()));
+                    }
+                }
+            }
+        }
+        if let Some(raw) = ss_plugin_raw(node) {
+            for (k, v) in sip003_parse(raw).1 {
+                if k == "version" {
+                    let raw_v = v.as_deref().unwrap_or("").trim();
+                    if raw_v.is_empty() {
+                        continue;
+                    }
+                    let r = raw_v
+                        .trim_start_matches('v')
+                        .parse::<i64>()
+                        .map_err(|_| ());
+                    if !push(r) {
+                        return Some(Err(()));
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// A ShadowTLS wrapper whose stored version is not 2 or 3
+/// (v1 has no password authentication and the panel always
+/// sets a password; 0/4/garbage are not versions). Such a node
+/// must be skipped with a warning, never silently re-versioned
+/// to v3 or handed out at the stored value. Absent = v3, fine.
+pub(crate) fn shadowtls_version_invalid(node: &ShareNode) -> bool {
+    match shadowtls_version_raw(node) {
+        Some(Ok(v)) => !(2..=3).contains(&v),
+        Some(Err(())) => true,
+        None => false,
+    }
+}
+
+
+/// Store an imported ShadowTLS version: parsed when numeric,
+/// verbatim when present but unparsable, so the post-import
+/// invalid-version warning sees it instead of the node silently
+/// defaulting to v3.
+fn insert_shadowtls_version(
+    security: &mut serde_json::Map<String, Value>,
+    raw: Option<&Value>,
+) {
+    if let Some(raw) = raw.filter(|v| !v.is_null()) {
+        let probe = json!({ "v": raw.clone() });
+        match value_i64(&probe, &["v"]) {
+            Some(v) => {
+                security.insert("shadowTlsVersion".into(), json!(v));
+            }
+            None => {
+                security.insert("shadowTlsVersion".into(), raw.clone());
+            }
+        }
+    }
+}
+
 /// uTLS fingerprint for the ShadowTLS handshake
 /// (security.shadowTlsFingerprint), falling back to the generic
-/// client fingerprint. Empty when neither is stored.
+/// client fingerprint. Empty when neither is stored; an
+/// explicit `none` is preserved as `"none"` (uTLS off, the
+/// chained-outbound semantics), never folded into empty —
+/// empty means the chrome default, so folding the two would
+/// silently re-enable uTLS the admin turned off. Emission
+/// goes through `shadowtls_utls_fingerprint`.
 pub(crate) fn shadowtls_fingerprint(node: &ShareNode) -> String {
+    let clean = |fp: &str| -> Option<String> {
+        let fp = fp.trim();
+        if fp.eq_ignore_ascii_case("none") {
+            Some("none".to_string())
+        } else if fp.is_empty() {
+            None
+        } else {
+            Some(fp.to_string())
+        }
+    };
     if let Some(fp) = value_str(
         &node.security,
-        &["shadowTlsFingerprint", "shadow-tls-fingerprint"],
+        &["shadowTlsFingerprint", "shadow-tls-fingerprint", "shadow_tls_fingerprint"],
     ) {
-        return fp.to_string();
+        if let Some(fp) = clean(fp) {
+            return fp;
+        }
     }
     if let Some(opts) = ss_plugin_opts_map(node) {
         if let Some(fp) = value_str(
             opts,
             &["fingerprint", "client-fingerprint", "fp"],
         ) {
-            return fp.to_string();
+            if let Some(fp) = clean(fp) {
+                return fp;
+            }
         }
     }
     if let Some(raw_opts) = ss_plugin_raw(node)
@@ -1235,13 +3804,50 @@ pub(crate) fn shadowtls_fingerprint(node: &ShareNode) -> String {
     {
         for key in ["fingerprint", "client-fingerprint", "fp"] {
             if let Some((_, Some(v))) = raw_opts.iter().find(|(k, _)| k == key) {
-                if !v.is_empty() {
-                    return v.clone();
+                if !v.trim().is_empty() {
+                    return if v.trim().eq_ignore_ascii_case("none") {
+                        "none".to_string()
+                    } else {
+                        v.trim().to_string()
+                    };
                 }
             }
         }
     }
-    node_fingerprint(node).to_string()
+    // Generic fallback keeps `none` too (the chained rendering
+    // reads security.fingerprint the same way when no
+    // shadowTlsFingerprint is stored).
+    let generic = node_fingerprint_raw(node);
+    if generic.eq_ignore_ascii_case("none") {
+        "none".to_string()
+    } else {
+        generic.to_string()
+    }
+}
+
+/// ShadowTLS uTLS fingerprint resolved for one output format,
+/// tri-state so empty and explicit `none` cannot be conflated:
+///
+/// - `Some(Some(fp))`: emit `fp` (unset resolves to the chrome
+///   default every format spells out for ShadowTLS);
+/// - `Some(None)`: explicit `none` — emit no fingerprint /
+///   `utls` / `tls-profile` at all (uTLS off);
+/// - `None`: a value this format does not know — the caller
+///   skips the node with a comment instead of degrading it to
+///   the chrome default.
+pub(crate) fn shadowtls_utls_fingerprint(
+    node: &ShareNode,
+    format: &str,
+) -> Option<Option<String>> {
+    let raw = shadowtls_fingerprint(node);
+    if raw.trim().eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    match normalize_fingerprint(&raw, format) {
+        Some(fp) if fp.is_empty() => Some(Some("chrome".to_string())),
+        Some(fp) => Some(Some(fp)),
+        None => None,
+    }
 }
 
 /// Clash/mihomo-style (plugin, plugin-opts) for an SS node, whatever
@@ -1255,9 +3861,21 @@ pub(crate) fn ss_clash_plugin(node: &ShareNode) -> Option<(String, Value)> {
             let (host, password, version) = shadowtls_params(node)?;
             let mut opts =
                 json!({ "host": host, "password": password, "version": version });
-            let fp = shadowtls_fingerprint(node);
-            if !fp.is_empty() {
-                opts["fingerprint"] = json!(fp);
+            // Unset means the chrome default (spelled out in
+            // plugin-opts); explicit `none` omits the key (uTLS
+            // off). An unknown value is skipped at node level
+            // by the mihomo renderer before this runs; keep it
+            // verbatim rather than silently substituting chrome
+            // if reached standalone.
+            match shadowtls_utls_fingerprint(node, "mihomo") {
+                Some(Some(fp)) => {
+                    opts["fingerprint"] = json!(fp);
+                }
+                Some(None) => {}
+                None => {
+                    opts["fingerprint"] =
+                        json!(shadowtls_fingerprint(node).trim().to_string());
+                }
             }
             if node_insecure(node) {
                 opts["skip-cert-verify"] = json!(true);
@@ -1328,7 +3946,7 @@ pub(crate) fn node_short_id(node: &ShareNode) -> &str {
 }
 
 pub(crate) fn node_alter_id(node: &ShareNode) -> i64 {
-    value_i64(&node.settings, &["alterId", "aid"]).unwrap_or(0)
+    value_i64(&node.settings, &["alterId", "aid", "alter_id", "alter-id"]).unwrap_or(0)
 }
 
 /// Username for socks/http/mieru/naive: the per-subscription override
@@ -1426,16 +4044,155 @@ pub(crate) fn node_obfs(node: &ShareNode) -> (String, String) {
             .trim()
             .to_ascii_lowercase(),
     };
-    let pwd = value_str(&node.settings, &["obfsPassword", "obfs-password"])
-        .or_else(|| {
-            node.settings
-                .get("obfs")
-                .and_then(|o| o.get("password"))
-                .and_then(|v| v.as_str())
+    let pwd = value_str(
+        &node.settings,
+        &[
+            "obfsPassword",
+            "obfs-password",
+            "obfs_password",
+            "geckoPassword",
+            "gecko-password",
+            "gecko_password",
+            "salamanderPassword",
+            "salamander-password",
+            "salamander_password",
+        ],
+    )
+    .or_else(|| {
+        node.settings.get("obfs").and_then(|o| {
+            value_str(
+                o,
+                &[
+                    "password",
+                    "obfsPassword",
+                    "obfs-password",
+                    "obfs_password",
+                    "geckoPassword",
+                    "gecko-password",
+                    "gecko_password",
+                    "salamanderPassword",
+                    "salamander-password",
+                    "salamander_password",
+                ],
+            )
         })
-        .unwrap_or("")
-        .to_string();
+    })
+    .unwrap_or("")
+    .to_string();
+    // A type-specific password key names its type when no type
+    // was stored (`geckoPassword` alone is a gecko node, not a
+    // salamander one and not plain).
+    let ty = if ty.is_empty()
+        && !pwd.is_empty()
+        && value_str(&node.settings, &["obfsType", "obfs-type", "obfs_type"]).is_none()
+    {
+        if value_str(
+            &node.settings,
+            &["geckoPassword", "gecko-password", "gecko_password"],
+        )
+        .is_some()
+        {
+            "gecko".to_string()
+        } else if value_str(
+            &node.settings,
+            &[
+                "salamanderPassword",
+                "salamander-password",
+                "salamander_password",
+            ],
+        )
+        .is_some()
+        {
+            "salamander".to_string()
+        } else {
+            ty
+        }
+    } else {
+        ty
+    };
     (ty, pwd)
+}
+
+/// Obfs password aliases naming different passwords, or both
+/// type-specific passwords present (`geckoPassword` +
+/// `salamanderPassword`), or a type-specific password for the
+/// other type (`obfsType: salamander` + `geckoPassword`):
+/// taking one silently would authenticate with a credential /
+/// obfuscation the other spelling contradicts.
+pub(crate) fn node_obfs_password_conflict(node: &ShareNode) -> bool {
+    // Exact comparison: a padded password is a different
+    // credential, not the same one trimmed.
+    let mut seen: Option<String> = None;
+    let mut check = |v: Option<&str>| -> bool {
+        match v.filter(|v| !v.is_empty()) {
+            Some(v) => match &seen {
+                Some(prev) if prev != v => false,
+                _ => {
+                    seen = Some(v.to_string());
+                    true
+                }
+            },
+            None => true,
+        }
+    };
+    for key in [
+        "obfsPassword",
+        "obfs-password",
+        "obfs_password",
+        "geckoPassword",
+        "gecko-password",
+        "gecko_password",
+        "salamanderPassword",
+        "salamander-password",
+        "salamander_password",
+    ] {
+        if !check(node.settings.get(key).and_then(|v| v.as_str())) {
+            return true;
+        }
+        if matches!(node.settings.get(key), Some(v) if !v.is_null() && !v.is_string()) {
+            return true;
+        }
+    }
+    if let Some(o) = node.settings.get("obfs").filter(|v| v.is_object()) {
+        for key in [
+            "password",
+            "obfsPassword",
+            "obfs-password",
+            "obfs_password",
+            "geckoPassword",
+            "gecko-password",
+            "gecko_password",
+            "salamanderPassword",
+            "salamander-password",
+            "salamander_password",
+        ] {
+            if !check(o.get(key).and_then(|v| v.as_str())) {
+                return true;
+            }
+            if matches!(o.get(key), Some(v) if !v.is_null() && !v.is_string()) {
+                return true;
+            }
+        }
+    }
+    let gecko_pwd = value_str(
+        &node.settings,
+        &["geckoPassword", "gecko-password", "gecko_password"],
+    )
+    .is_some();
+    let salamander_pwd = value_str(
+        &node.settings,
+        &[
+            "salamanderPassword",
+            "salamander-password",
+            "salamander_password",
+        ],
+    )
+    .is_some();
+    if gecko_pwd && salamander_pwd {
+        return true;
+    }
+    let (ty, _) = node_obfs(node);
+    (gecko_pwd && ty == "salamander") || (salamander_pwd && ty == "gecko")
 }
 
 pub(crate) fn transport_host(node: &ShareNode) -> &str {
@@ -1455,10 +4212,23 @@ pub(crate) fn transport_path(node: &ShareNode) -> &str {
 }
 
 pub(crate) fn transport_service_name(node: &ShareNode) -> &str {
+    // gRPC rows imported from share links / vmess forms often
+    // carry the service name in `path` only (the URI spelling);
+    // subscription/share already fell back to it, text formats
+    // and render did not, so the same node dialed a different
+    // (empty) service depending on the format.
     value_str(
         &node.transport,
-        &["serviceName", "service-name", "grpcServiceName"],
+        &["serviceName", "service-name", "grpcServiceName", "grpc-service-name", "service_name"],
     )
+    .or_else(|| {
+        let ty = value_str(&node.transport, &["type"]).unwrap_or("");
+        if ty.eq_ignore_ascii_case("grpc") {
+            value_str(&node.transport, &["path", "ws-path", "ws_path"])
+        } else {
+            None
+        }
+    })
     .unwrap_or("")
 }
 
@@ -1478,8 +4248,11 @@ fn push_tls_params(params: &mut Vec<String>, node: &ShareNode, sec_type: &str) {
     // fingerprint is stored.
     let quic = matches!(node.protocol.as_str(), "hysteria2" | "tuic");
     let fp = node_fingerprint(node);
+    // Invalid fingerprints never reach here (build_share_uri
+    // skips the node); normalize case/spelling for the link.
+    let fp = normalize_fingerprint(fp, "share").unwrap_or_default();
     if !quic && !fp.is_empty() {
-        push_param(params, "fp", fp);
+        push_param(params, "fp", &fp);
     } else if !quic && sec_type == "reality" {
         params.push("fp=chrome".into());
     }
@@ -1552,17 +4325,159 @@ fn push_transport_params(params: &mut Vec<String>, node: &ShareNode, net_type: &
     }
 }
 
+/// Multiplex (smux) share-link parameters for any TCP protocol,
+/// not just ss: the bool plus, when multiplex is actually on,
+/// the multiplexOpts shape (protocol/padding/streams/brutal).
+/// Orphan opts on a multiplex=false/unset node are not handed
+/// out; they would imply a smux shape the node does not dial.
+fn push_multiplex_params(params: &mut Vec<String>, node: &ShareNode) {
+    if let Some(v) = node_multiplex_enabled(node) {
+        params.push(format!("multiplex={}", if v { 1 } else { 0 }));
+    }
+    if node_multiplex_enabled(node) != Some(true) {
+        return;
+    }
+    let (proto, padding, max_conn, min_streams, max_streams) =
+        node_multiplex_opts(node);
+    push_param(params, "multiplexProtocol", proto.as_deref().unwrap_or(""));
+    if let Some(v) = padding {
+        params.push(format!("multiplexPadding={}", if v { 1 } else { 0 }));
+    }
+    if let Some(v) = max_conn {
+        params.push(format!("multiplexMaxConnections={v}"));
+    }
+    if let Some(v) = min_streams {
+        params.push(format!("multiplexMinStreams={v}"));
+    }
+    if let Some(v) = max_streams {
+        params.push(format!("multiplexMaxStreams={v}"));
+    }
+    let (brutal_on, brutal_up, brutal_down) = node_multiplex_brutal(node);
+    if let Some(v) = brutal_on {
+        params.push(format!("multiplexBrutal={}", if v { 1 } else { 0 }));
+    }
+    if let Some(v) = brutal_up {
+        params.push(format!("multiplexBrutalUp={v}"));
+    }
+    if let Some(v) = brutal_down {
+        params.push(format!("multiplexBrutalDown={v}"));
+    }
+}
+
+/// Explicit Reality mlkem-support as a share-link query param,
+/// for every Reality protocol (vless/vmess/trojan): an explicit
+/// false must ride the link or a re-import flips it back to the
+/// default-on. Unset stays unset; non-Reality residue is not
+/// handed out as if it meant something.
+fn push_support_param(params: &mut Vec<String>, node: &ShareNode, _sec_type: &str) {
+    // Explicit stored value rides the link even on a non-Reality
+    // node (round-trip fidelity for residue); unset stays unset.
+    if let Some(v) = value_bool(&node.settings, SUPPORT_X25519_MLKEM768_KEYS) {
+        params.push(format!("supportX25519Mlkem768={}", if v { 1 } else { 0 }));
+    }
+}
+
 /// Share URI for a node, or `None` when no usable link exists
-/// (currently: a Reality node whose public key is missing — a link
-/// without `pbk` cannot connect, so callers skip the node instead
-/// of handing out a broken link).
+/// (a Reality node whose public key is missing — a link without
+/// `pbk` cannot connect — or a decryption-only VLESS Encryption
+/// node, whose link would silently degrade to plain VLESS;
+/// callers skip the node instead of handing out a broken link).
 pub fn build_share_uri(
     node: &ShareNode,
     uuid_override: Option<&str>,
     pwd_override: Option<&str>,
     username_override: Option<&str>,
 ) -> Option<String> {
-    if node_reality_missing_pbk(node) {
+    // Stored protocol case/alias variants (`VLESS`, `hy2`, `ss`)
+    // render as their canonical protocol, never the generic
+    // credential-less fallback.
+    let normalized;
+    let node = if normalize_protocol(&node.protocol) != node.protocol {
+        normalized = {
+            let mut n = node.clone();
+            n.protocol = normalize_protocol(&node.protocol);
+            n
+        };
+        &normalized
+    } else {
+        node
+    };
+    // Unknown protocol: no share URI form exists. Never hand out
+    // a generic credential-less `proto://host:port` link.
+    if !matches!(
+        node.protocol.as_str(),
+        "vless"
+            | "vmess"
+            | "trojan"
+            | "shadowsocks"
+            | "hysteria2"
+            | "tuic"
+            | "anytls"
+            | "snell"
+            | "mieru"
+            | "socks"
+            | "http"
+            | "naive"
+            | "wireguard"
+    ) {
+        return None;
+    }
+    // Unknown security.type, a tls/reality/ECH layer this link
+    // form does not emit (hy2/tuic/anytls reality, ss/snell/
+    // mieru tls/reality, socks/http reality, query-only ECH,
+    // ...), or a malformed restls/jls/trojan-ss wrapper: skip
+    // instead of handing out a link stripped to plain.
+    if security_layer_skip_reason(node, "share").is_some() {
+        return None;
+    }
+    // Empty credential (uuid/password) cannot connect; socks/
+    // http without authentication stay legitimate.
+    if empty_credential_reason(node, uuid_override, pwd_override).is_some() {
+        return None;
+    }
+    if ss_orphan_multiplex_opts(node) || node_multiplex_invalid(node) {
+        return None;
+    }
+    if node_reality_missing_pbk(node) || node_vless_encryption_missing_client(node) {
+        return None;
+    }
+    // Conflicting SNI / cert-pin / ShadowTLS spellings: no link
+    // can carry both values, and taking one silently would dial
+    // with parameters another spelling contradicts.
+    if node_sni_invalid(node)
+        || node_cert_fingerprint_invalid(node)
+        || node_fingerprint_invalid(node)
+        || shadowtls_params_conflict(node)
+    {
+        return None;
+    }
+    if node.protocol == "naive" && naive_extra_headers_invalid(node) {
+        return None;
+    }
+    // A certificate pin on a protocol whose share link has no
+    // pin parameter (ss/snell/mieru) would be silently dropped,
+    // un-pinning the node; skip instead. (Naive keeps its
+    // documented narrowed TLS form.)
+    if !node_cert_fingerprint(node).is_empty()
+        && matches!(node.protocol.as_str(), "shadowsocks" | "snell" | "mieru")
+    {
+        return None;
+    }
+    // Stored values no share link can carry as written (illegal
+    // packetEncoding, garbage/conflicting mlkem-support or gRPC
+    // authority/multi-mode, non-string/conflicting dialer):
+    // skip the node instead of handing out a link that dials
+    // with different parameters than stored.
+    if node_packet_encoding_invalid(node)
+        || (node_is_reality(node) && node_support_x25519_mlkem768_invalid(node))
+        || node_chain_target_invalid(node)
+        || (node
+            .transport
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("grpc"))
+            && transport_grpc_opts_invalid(node))
+    {
         return None;
     }
     // No share URI can carry these nodes, so generic/base64 and
@@ -1577,13 +4492,49 @@ pub fn build_share_uri(
     if node.protocol == "tuic" && effective_uuid(node, uuid_override).is_empty() {
         return None;
     }
-    // Hysteria2 obfuscation we cannot name (unknown type, or a type
-    // with no password) must not degrade to plain/salamander.
-    if node.protocol == "hysteria2" {
-        let (obfs_ty, obfs_pwd) = node_obfs(node);
-        if !obfs_ty.is_empty() && (obfs_pwd.is_empty() || !matches!(obfs_ty.as_str(), "salamander" | "gecko")) {
+    // Hysteria2 obfuscation we cannot name (unknown type, a type
+    // with no password, gecko sizes out of range) must not
+    // degrade to plain/salamander.
+    if node.protocol == "hysteria2" && !hy2_obfs_usable(node) {
+        return None;
+    }
+    // ShadowTLS with an empty password (any protocol, ss
+    // included) cannot connect; never hand out a plain link.
+    if let Some((_, password, _)) = shadowtls_wrapper_params(node) {
+        if password.is_empty() || shadowtls_version_invalid(node) {
             return None;
         }
+    }
+    // A fingerprint no share-link client knows (netscape, ...)
+    // must not ride the link or be silently dropped to the
+    // chrome default: skip the node. QUIC fingerprints are
+    // stale residue and stay ignored.
+    {
+        let quic = matches!(node.protocol.as_str(), "hysteria2" | "tuic");
+        let sec = node_security_type(node);
+        let fp_relevant = !quic
+            && (matches!(sec.as_str(), "tls" | "reality" | "shadowtls")
+                || matches!(node.protocol.as_str(), "trojan" | "anytls"));
+        if fp_relevant
+            && normalize_fingerprint(node_fingerprint(node), "share").is_none()
+        {
+            return None;
+        }
+        // ShadowTLS tri-state: unset -> chrome in the plugin
+        // string, explicit `none` -> no fingerprint option,
+        // unknown value -> skip the node here.
+        if shadowtls_wrapper_params(node).is_some()
+            && shadowtls_utls_fingerprint(node, "share").is_none()
+        {
+            return None;
+        }
+    }
+    // A mieru traffic pattern we cannot encode must not be
+    // dropped silently from the link.
+    if node.protocol == "mieru"
+        && matches!(mieru_traffic_pattern_string(&node.settings), Some(None))
+    {
+        return None;
     }
     // TLS wrappers / layers no share URI can carry: skip instead
     // of handing out a link that connects without them. (SS +
@@ -1612,8 +4563,29 @@ pub fn build_share_uri(
         .to_ascii_lowercase();
     let net_type = net_owned.as_str();
     let sni = node_sni(node);
+    // Transports no share URI for this protocol can carry
+    // (ss/socks/http/anytls over ws/grpc, QUIC protocols over
+    // ws, ...) skip instead of handing out a direct TCP link.
+    // SS plugin forms (obfs/shadow-tls/v2ray-plugin) ride the
+    // plugin parameter and keep their own transport spelling.
+    let transport_ok = match node.protocol.as_str() {
+        "vless" | "vmess" | "trojan" => matches!(
+            net_type,
+            "tcp" | "raw" | "" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp"
+        ),
+        "hysteria2" | "tuic" => matches!(net_type, "quic" | "udp" | "tcp" | "raw" | ""),
+        "mieru" => matches!(net_type, "tcp" | "udp" | "raw" | ""),
+        "shadowsocks" => {
+            matches!(net_type, "tcp" | "raw" | "")
+                || ss_plugin_kind(node) == SsPluginKind::Other
+        }
+        _ => matches!(net_type, "tcp" | "raw" | ""),
+    };
+    if !transport_ok {
+        return None;
+    }
 
-    Some(match node.protocol.as_str() {
+    let uri = match node.protocol.as_str() {
         "vless" => {
             let mut params = vec![
                 format!("type={}", urlencoding::encode(net_type)),
@@ -1631,17 +4603,12 @@ pub fn build_share_uri(
             if value_bool(&node.settings, &["udp"]) == Some(false) {
                 params.push("udp=0".into());
             }
-            if !node_support_x25519_mlkem768(node) {
-                params.push("supportX25519Mlkem768=0".into());
-            } else if value_bool(
-                &node.settings,
-                &["supportX25519Mlkem768", "support-x25519mlkem768"],
-            ) == Some(true)
-            {
-                params.push("supportX25519Mlkem768=1".into());
-            }
+            push_support_param(&mut params, node, sec_type);
             push_tls_params(&mut params, node, sec_type);
             push_transport_params(&mut params, node, net_type);
+            push_multiplex_params(&mut params, node);
+            push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
+            push_param(&mut params, "detour", node_detour(node));
             format!(
                 "vless://{}@{host}:{port}?{}#{name_enc}",
                 urlencoding::encode(uuid),
@@ -1669,7 +4636,7 @@ pub fn build_share_uri(
                 "port": port.to_string(),
                 "id": uuid,
                 "aid": node_alter_id(node).to_string(),
-                "scy": value_str(&node.settings, &["cipher", "security"]).unwrap_or("auto"),
+                "scy": node_vmess_cipher(node),
                 "net": net_type,
                 "type": value_str(&node.transport, &["headerType"]).unwrap_or("none"),
                 "host": transport_host(node),
@@ -1684,6 +4651,11 @@ pub fn build_share_uri(
             if sec_type == "reality" {
                 obj["security"] = json!("reality");
                 obj["pbk"] = json!(node_public_key(node));
+                if let Some(v) =
+                    value_bool(&node.settings, SUPPORT_X25519_MLKEM768_KEYS)
+                {
+                    obj["supportX25519Mlkem768"] = json!(v);
+                }
                 let sid = node_short_id(node);
                 if !sid.is_empty() {
                     obj["sid"] = json!(sid);
@@ -1744,7 +4716,8 @@ pub fn build_share_uri(
             if transport_multi_mode(node) {
                 obj["multiMode"] = json!(true);
             }
-            let fp = node_fingerprint(node);
+            let fp = normalize_fingerprint(node_fingerprint(node), "share")
+                .unwrap_or_default();
             if !fp.is_empty() {
                 obj["fp"] = json!(fp);
             } else if sec_type == "reality" {
@@ -1757,6 +4730,20 @@ pub fn build_share_uri(
             if !alpn.is_empty() {
                 obj["alpn"] = json!(alpn.join(","));
             }
+            if let Some(v) = node_multiplex_enabled(node) {
+                obj["multiplex"] = json!(v);
+                if v {
+                    if let Some(opts) = multiplex_option_objects(node).first() {
+                        obj["multiplexOpts"] = (*opts).clone();
+                    }
+                }
+            }
+            if !node_dialer_proxy(node).is_empty() {
+                obj["dialerProxy"] = json!(node_dialer_proxy(node));
+            }
+            if !node_detour(node).is_empty() {
+                obj["detour"] = json!(node_detour(node));
+            }
             let b64 = general_purpose::STANDARD.encode(obj.to_string());
             format!("vmess://{b64}")
         }
@@ -1765,8 +4752,12 @@ pub fn build_share_uri(
                 format!("type={}", urlencoding::encode(net_type)),
                 format!("security={}", urlencoding::encode(sec_type)),
             ];
+            push_support_param(&mut params, node, sec_type);
             push_tls_params(&mut params, node, sec_type);
             push_transport_params(&mut params, node, net_type);
+            push_multiplex_params(&mut params, node);
+            push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
+            push_param(&mut params, "detour", node_detour(node));
             if value_bool(&node.settings, &["udp"]) == Some(false) {
                 params.push("udp=0".into());
             }
@@ -1797,9 +4788,8 @@ pub fn build_share_uri(
             // emitted so a plain node stays a plain SIP002 link.
             for (param, keys) in [
                 ("udp", &["udp"][..]),
-                ("udpOverTcp", &["udpOverTcp", "udp-over-tcp"][..]),
-                ("multiplex", &["multiplex"][..]),
-                ("tcpFastOpen", &["tcpFastOpen", "tcp-fast-open", "tfo"][..]),
+                ("udpOverTcp", &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"][..]),
+                ("tcpFastOpen", TCP_FAST_OPEN_KEYS),
             ] {
                 if let Some(v) = value_bool(&node.settings, keys) {
                     params.push(format!("{param}={}", if v { 1 } else { 0 }));
@@ -1807,10 +4797,11 @@ pub fn build_share_uri(
             }
             if let Some(v) = value_i64(
                 &node.settings,
-                &["udpOverTcpVersion", "udp-over-tcp-version"],
+                &["udpOverTcpVersion", "udp-over-tcp-version", "udp_over_tcp_version"],
             ) {
                 params.push(format!("udpOverTcpVersion={v}"));
             }
+            push_multiplex_params(&mut params, node);
             push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
             push_param(&mut params, "detour", node_detour(node));
             // SIP002: a plugin parameter is preceded by `/?`, not `?`.
@@ -1837,11 +4828,11 @@ pub fn build_share_uri(
             if let Some((lo, hi)) = node_hop_interval(node) {
                 push_param(&mut params, "hop-interval", &hop_interval_string(lo, hi));
             }
-            if let Some(up) = value_bandwidth_mbps(&node.settings, &["up", "upMbps", "up_mbps"]) {
+            if let Some(up) = value_bandwidth_mbps(&node.settings, &["up", "upMbps", "up_mbps", "up-mbps", "uploadBandwidth", "upload-bandwidth", "upload_bandwidth"]) {
                 params.push(format!("up={up}"));
             }
             if let Some(down) =
-                value_bandwidth_mbps(&node.settings, &["down", "downMbps", "down_mbps"])
+                value_bandwidth_mbps(&node.settings, &["down", "downMbps", "down_mbps", "down-mbps", "downloadBandwidth", "download-bandwidth", "download_bandwidth"])
             {
                 params.push(format!("down={down}"));
             }
@@ -1853,11 +4844,25 @@ pub fn build_share_uri(
             );
             if value_bool(
                 &node.settings,
-                &["ignoreClientBandwidth", "ignore-client-bandwidth"],
+                &[
+                    "ignoreClientBandwidth",
+                    "ignore-client-bandwidth",
+                    "ignore_client_bandwidth",
+                ],
             ) == Some(true)
             {
                 params.push("ignore-client-bandwidth=1".into());
             }
+            if let Some((min, max)) = node_gecko_packet_sizes(node) {
+                if let Some(min) = min {
+                    params.push(format!("obfs-min-packet-size={min}"));
+                }
+                if let Some(max) = max {
+                    params.push(format!("obfs-max-packet-size={max}"));
+                }
+            }
+            push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
+            push_param(&mut params, "detour", node_detour(node));
             let q = if params.is_empty() {
                 String::new()
             } else {
@@ -1869,39 +4874,34 @@ pub fn build_share_uri(
             )
         }
         "tuic" => {
-            let congestion = value_str(
-                &node.settings,
-                &["congestionControl", "congestion_control", "congestion"],
-            )
+            let congestion = value_str(&node.settings, TUIC_CONGESTION_KEYS)
             .unwrap_or("bbr");
             let mut params = vec![format!(
                 "congestion_control={}",
                 urlencoding::encode(congestion)
             )];
             push_tls_params(&mut params, node, "tls");
-            if value_bool(&node.settings, &["udpOverStream", "udp_over_stream"])
-                .unwrap_or(false)
-            {
+            if node_tuic_udp_over_stream(node) {
                 params.push("udp_over_stream=1".into());
             } else {
                 push_param(
                     &mut params,
                     "udp_relay_mode",
-                    value_str(&node.settings, &["udpRelayMode", "udp_relay_mode"])
+                    value_str(&node.settings, TUIC_UDP_RELAY_KEYS)
                         .unwrap_or(""),
                 );
             }
-            if value_bool(&node.settings, &["disableSni", "disable-sni"]).unwrap_or(false) {
+            if value_bool(&node.settings, &["disableSni", "disable-sni", "disable_sni"]).unwrap_or(false) {
                 params.push("disable_sni=1".into());
             }
             if node_zero_rtt(node) == Some(true) {
                 params.push("reduce_rtt=1".into());
             }
-            if let Some(secs) = value_duration_secs(&node.settings, &["heartbeat"]) {
+            if let Some(secs) = value_duration_secs(&node.settings, TUIC_HEARTBEAT_KEYS) {
                 params.push(format!("heartbeat={secs}s"));
             }
             if let Some(secs) =
-                value_duration_secs(&node.settings, &["authTimeout", "auth_timeout"])
+                value_duration_secs(&node.settings, TUIC_AUTH_TIMEOUT_KEYS)
             {
                 params.push(format!("auth-timeout={secs}s"));
             }
@@ -1909,6 +4909,8 @@ pub fn build_share_uri(
             if let Some((lo, hi)) = node_hop_interval(node) {
                 push_param(&mut params, "hop-interval", &hop_interval_string(lo, hi));
             }
+            push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
+            push_param(&mut params, "detour", node_detour(node));
             format!(
                 "tuic://{}:{}@{host}:{port}?{}#{name_enc}",
                 urlencoding::encode(uuid),
@@ -1926,6 +4928,9 @@ pub fn build_share_uri(
             if value_bool(&node.settings, &["udp"]) == Some(false) {
                 params.push("udp=0".into());
             }
+            push_multiplex_params(&mut params, node);
+            push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
+            push_param(&mut params, "detour", node_detour(node));
             let q = if params.is_empty() {
                 String::new()
             } else {
@@ -1966,6 +4971,8 @@ pub fn build_share_uri(
             if value_bool(&node.settings, &["udp"]) == Some(false) {
                 params.push("udp=0".into());
             }
+            push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
+            push_param(&mut params, "detour", node_detour(node));
             format!(
                 "snell://{}@{host}:{port}?{}#{name_enc}",
                 urlencoding::encode(password),
@@ -1986,7 +4993,7 @@ pub fn build_share_uri(
             } else {
                 node.name.trim().to_string()
             };
-            let port_value = value_str(&node.settings, &["portRange", "port-range"])
+            let port_value = value_str(&node.settings, &["portRange", "port-range", "port_range"])
                 .map(|v| v.trim().replace(':', "-"))
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| port.to_string());
@@ -2007,18 +5014,34 @@ pub fn build_share_uri(
             push_param(
                 &mut params,
                 "traffic-pattern",
-                value_str(&node.settings, &["trafficPattern", "traffic-pattern"]).unwrap_or(""),
+                mieru_traffic_pattern_string(&node.settings)
+                    .flatten()
+                    .as_deref()
+                    .unwrap_or(""),
             );
             push_param(
                 &mut params,
                 "dns-strategy",
-                value_str(&node.settings, &["dnsStrategy", "dns-strategy"]).unwrap_or(""),
+                value_str(
+                    &node.settings,
+                    &[
+                        "dnsStrategy",
+                        "dns_strategy",
+                        "dns-strategy",
+                        "dualStack",
+                        "dual_stack",
+                        "dual-stack",
+                    ],
+                )
+                .unwrap_or(""),
             );
             push_param(
                 &mut params,
                 "listen",
                 value_str(&node.settings, &["listen"]).unwrap_or(""),
             );
+            push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
+            push_param(&mut params, "detour", node_detour(node));
             format!(
                 "mierus://{}:{}@{host}?{}#{name_enc}",
                 urlencoding::encode(&user),
@@ -2056,7 +5079,7 @@ pub fn build_share_uri(
                     "congestionControl",
                     value_str(
                         &node.settings,
-                        &["congestionControl", "quic_congestion_control"],
+                        &["congestionControl", "quic_congestion_control", "congestion-control", "congestion_control", "quic-congestion-control"],
                     )
                     .unwrap_or(""),
                 );
@@ -2066,8 +5089,14 @@ pub fn build_share_uri(
                 ) {
                     params.push(format!("udpOverTcp={}", if v { 1 } else { 0 }));
                 }
-                if let Some(v) = value_i64(&node.settings, &["insecureConcurrency"]) {
+                if let Some(v) = value_i64(&node.settings, &["insecureConcurrency", "insecure_concurrency", "insecure-concurrency"]) {
                     params.push(format!("insecureConcurrency={v}"));
+                }
+                if let Some(v) = value_i64(&node.settings, &["streamReceiveWindow", "stream_receive_window", "stream-receive-window"]) {
+                    params.push(format!("streamReceiveWindow={v}"));
+                }
+                if let Some(headers) = naive_extra_headers(node) {
+                    push_param(&mut params, "extraHeaders", &headers.to_string());
                 }
             } else if sec_type == "tls" {
                 push_tls_params(&mut params, node, "tls");
@@ -2075,6 +5104,9 @@ pub fn build_share_uri(
             if value_bool(&node.settings, &["udp"]) == Some(false) {
                 params.push("udp=0".into());
             }
+            push_multiplex_params(&mut params, node);
+            push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
+            push_param(&mut params, "detour", node_detour(node));
             let q = if params.is_empty() {
                 String::new()
             } else {
@@ -2086,8 +5118,11 @@ pub fn build_share_uri(
                 urlencoding::encode(password)
             )
         }
-        _ => format!("{}://{host}:{port}#{name_enc}", urlencoding::encode(&node.protocol)),
-    })
+        // No generic credential-less fallback: an unlisted
+        // protocol has no share URI form.
+        _ => return None,
+    };
+    Some(uri)
 }
 
 /// SIP003 plugin string for an ss share link / sing-box plugin_opts,
@@ -2111,9 +5146,23 @@ fn ss_plugin_string(node: &ShareNode) -> Option<String> {
                 sip003_escape(&host),
                 sip003_escape(&password)
             );
-            let fp = shadowtls_fingerprint(node);
-            if !fp.is_empty() {
-                out.push_str(&format!(";fingerprint={}", sip003_escape(&fp)));
+            out.push_str(&format!(";version={version}"));
+            // Unset -> chrome; explicit `none` -> no
+            // fingerprint option (uTLS off); unknown values
+            // are skipped by build_share_uri before this runs
+            // and stay verbatim rather than degrading to chrome
+            // if reached standalone.
+            match shadowtls_utls_fingerprint(node, "share") {
+                Some(Some(fp)) => {
+                    out.push_str(&format!(";fingerprint={}", sip003_escape(&fp)));
+                }
+                Some(None) => {}
+                None => {
+                    out.push_str(&format!(
+                        ";fingerprint={}",
+                        sip003_escape(shadowtls_fingerprint(node).trim())
+                    ));
+                }
             }
             if node_insecure(node) {
                 out.push_str(";insecure=1");
@@ -2244,22 +5293,37 @@ fn unquote(s: &str) -> String {
 type TextKv = Vec<(String, String)>;
 
 fn kv_get<'a>(kv: &'a TextKv, keys: &[&str]) -> Option<&'a str> {
+    // Keys are lower-cased when parsed, so lookup is
+    // case-insensitive: a camelCase key in the line
+    // (packetEncoding=, globalPadding=, alterId=, multiMode=,
+    // maxEarlyData=, udpOverStream=, ...) matches the camelCase
+    // spelling in the lookup list, and vice versa.
     kv.iter()
-        .find(|(k, v)| keys.contains(&k.as_str()) && !v.is_empty())
+        .find(|(k, v)| {
+            keys.iter().any(|key| key.eq_ignore_ascii_case(k)) && !v.is_empty()
+        })
         .map(|(_, v)| v.as_str())
 }
 
 fn kv_bool(kv: &TextKv, keys: &[&str]) -> Option<bool> {
-    kv_get(kv, keys).map(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    // Garbage ("maybe") is absent, not false, and does not
+    // shadow a parsable alias behind it.
+    for key in keys {
+        for (k, v) in kv {
+            if k.eq_ignore_ascii_case(key) {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "1.0" | "true" | "t" | "yes" | "y" | "on" => return Some(true),
+                    "0" | "0.0" | "false" | "f" | "no" | "n" | "off" => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
 }
 
 fn kv_i64(kv: &TextKv, keys: &[&str]) -> Option<i64> {
-    kv_get(kv, keys).and_then(|v| v.trim().parse::<i64>().ok())
+    kv_get(kv, keys).and_then(parse_i64_str)
 }
 
 /// "20000-30000;443" (Surge) / "20000:20100,30000:30100" (Loon)
@@ -2334,7 +5398,7 @@ fn text_transport(kv: &TextKv) -> Result<serde_json::Map<String, Value>, String>
             kv_get(kv, &["authority", "host"]),
         );
         if kv_get(kv, &["grpc-mode"]) == Some("multi")
-            || kv_bool(kv, &["multi-mode", "multiMode"]).unwrap_or(false)
+            || kv_bool(kv, &["multi-mode", "multiMode", "multimode"]).unwrap_or(false)
         {
             transport.insert("multiMode".into(), json!(true));
         }
@@ -2379,7 +5443,7 @@ fn text_transport(kv: &TextKv) -> Result<serde_json::Map<String, Value>, String>
         insert_str(
             &mut transport,
             "earlyDataHeaderName",
-            kv_get(kv, &["early-data-header-name"]),
+            kv_get(kv, &["early-data-header-name", "earlyDataHeaderName"]),
         );
         return Ok(transport);
     }
@@ -2418,7 +5482,24 @@ fn text_security(
         default_sec
     };
     security.insert("type".into(), json!(sec));
-    insert_str(&mut security, "sni", kv_get(kv, &["sni"]));
+    insert_str(
+        &mut security,
+        "sni",
+        kv_get(kv, &["sni", "server-name", "serverName", "servername"]),
+    );
+    if let Some(names) = kv_get(kv, &["server-names", "serverNames", "server_names"]) {
+        let list: Vec<&str> = names
+            .split(['|', ';'])
+            .map(|x| x.trim())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if !list.is_empty() {
+            if security.get("sni").is_none() {
+                security.insert("sni".into(), json!(list[0]));
+            }
+            security.insert("serverNames".into(), json!(list));
+        }
+    }
     if sec == "reality" {
         insert_str(&mut security, "publicKey", pbk);
         if let Some(sid) = kv_get(kv, &["reality-short-id", "short-id", "shortId", "sid"]) {
@@ -2468,12 +5549,25 @@ fn apply_text_common(
 ) {
     const COMMON: &[&str] = &[
         "sni",
+        "server-name",
+        "serverName",
+        "servername",
+        "server-names",
+        "serverNames",
+        "server_names",
+        "support-x25519mlkem768",
+        "supportX25519Mlkem768",
+        "support_x25519_mlkem768",
+        "cert-fingerprint",
+        "certFingerprint",
+        "pinSHA256",
         "skip-cert-verify",
         "alpn",
         "server-cert-fingerprint-sha256",
         "tls-cert-sha256",
         "tls-pubkey-sha256",
         "shadow-tls-password",
+        "shadow-tls-pass",
         "shadow-tls-sni",
         "shadow-tls-version",
         "udp",
@@ -2498,6 +5592,7 @@ fn apply_text_common(
         "host",
         "grpc-service-name",
         "grpc-mode",
+        "multi-mode",
         "authority",
         "max-early-data",
         "early-data-header-name",
@@ -2506,8 +5601,44 @@ fn apply_text_common(
         "reality-short-id",
         "short-id",
     ];
-    if let Some(sni) = kv_get(kv, &["sni"]) {
+    if let Some(sni) = kv_get(kv, &["sni", "server-name", "serverName", "servername"]) {
+        // A scalar SNI outside a stored serverNames list is kept
+        // as-is: node_sni_invalid then skips the node in
+        // subscriptions and the post-import warning names it,
+        // instead of one spelling silently winning here.
         security.insert("sni".into(), json!(sni));
+    }
+    if let Some(v) = kv_bool(
+        kv,
+        &[
+            "support-x25519mlkem768",
+            "supportX25519Mlkem768",
+            "support_x25519_mlkem768",
+        ],
+    ) {
+        settings.insert("supportX25519Mlkem768".into(), json!(v));
+    } else if kv_get(
+        kv,
+        &[
+            "support-x25519mlkem768",
+            "supportX25519Mlkem768",
+            "support_x25519_mlkem768",
+        ],
+    )
+    .is_some()
+    {
+        // Present but unparsable: keep verbatim so the invalid
+        // check skips/warns instead of defaulting on.
+        let raw = kv_get(
+            kv,
+            &[
+                "support-x25519mlkem768",
+                "supportX25519Mlkem768",
+                "support_x25519_mlkem768",
+            ],
+        )
+        .unwrap();
+        settings.insert("supportX25519Mlkem768".into(), json!(raw));
     }
     if let Some(v) = kv_bool(kv, &["skip-cert-verify"]) {
         security.insert("insecure".into(), json!(v));
@@ -2522,31 +5653,53 @@ fn apply_text_common(
             security.insert("alpn".into(), json!(list));
         }
     }
-    // Certificate pin: tls-pubkey-sha256 wins over the cert pin.
-    if let Some(pin) = kv_get(
-        kv,
-        &[
+    // Certificate pin aliases: agreeing values collapse to the
+    // canonical key; disagreeing values are both kept so the
+    // conflict check skips/warns instead of one silently winning.
+    {
+        let pins: Vec<&str> = [
             "tls-pubkey-sha256",
             "server-cert-fingerprint-sha256",
             "tls-cert-sha256",
-        ],
-    ) {
-        security.insert("certFingerprint".into(), json!(pin));
+            "cert-fingerprint",
+            "certFingerprint",
+            "pinSHA256",
+        ]
+        .iter()
+        .filter_map(|k| kv_get(kv, &[k]))
+        .collect();
+        if let Some(pin) = pins.first() {
+            security.insert("certFingerprint".into(), json!(pin));
+            if let Some(other) = pins.iter().find(|p| !p.eq_ignore_ascii_case(pin)) {
+                security.insert("pinSHA256".into(), json!(other));
+            }
+        }
     }
     if let Some(ech) = kv_get(kv, &["ech", "ech-config"]) {
         security.insert("ech".into(), json!({ "enabled": true, "config": ech }));
     }
-    if let Some(profile) = kv_get(kv, &["tls-profile"]) {
-        if !matches!(protocol, "hysteria2" | "tuic" | "naive") {
-            let fp = profile
-                .split(['-', '_'])
-                .next()
-                .unwrap_or(profile)
-                .to_ascii_lowercase();
-            security.insert("fingerprint".into(), json!(fp));
+    if let Some(profile) = kv_get(kv, &["tls-profile", "tlsProfile"]) {
+        if matches!(protocol, "hysteria2" | "tuic" | "naive") {
+            warnings.push(format!("{name}: tls-profile ignored on import"));
+        } else {
+            // Whole-value whitelist, never truncated:
+            // `chrome-120` is not `chrome`, and an unknown
+            // profile (netscape, ...) is warned about instead
+            // of being stored as a fingerprint no client knows.
+            let fp = profile.trim().to_ascii_lowercase();
+            if fp == "none" {
+                // Explicit none = no fingerprint.
+            } else if normalize_fingerprint(&fp, "share").is_some() {
+                security.insert("fingerprint".into(), json!(fp));
+            } else {
+                warnings.push(format!(
+                    "{name}: unknown tls-profile {} ignored on import",
+                    warning_token(profile)
+                ));
+            }
         }
     }
-    if let Some(password) = kv_get(kv, &["shadow-tls-password"]) {
+    if let Some(password) = kv_get(kv, &["shadow-tls-password", "shadow-tls-pass"]) {
         let handshake = kv_get(kv, &["shadow-tls-sni", "sni"]).unwrap_or("");
         security.insert("type".into(), json!("shadowtls"));
         if !handshake.is_empty() {
@@ -2554,14 +5707,15 @@ fn apply_text_common(
             security.insert("shadowTlsHandshakeHost".into(), json!(handshake));
         }
         security.insert("shadowTlsPassword".into(), json!(password));
-        if let Some(version) = kv_i64(kv, &["shadow-tls-version"]) {
-            security.insert("shadowTlsVersion".into(), json!(version));
-        }
+        insert_shadowtls_version(
+            security,
+            kv_get(kv, &["shadow-tls-version"]).map(|v| json!(v)).as_ref(),
+        );
     }
     if let Some(v) = kv_bool(kv, &["udp", "udp-relay"]) {
         settings.entry("udp".to_string()).or_insert_with(|| json!(v));
     }
-    if let Some(v) = kv_bool(kv, &["fast-open", "tfo"]) {
+    if let Some(v) = kv_bool(kv, &["fast-open", "tfo", "tcpFastOpen", "tcp-fast-open", "tcp_fast_open"]) {
         settings.insert("tcpFastOpen".into(), json!(v));
     }
     insert_str(
@@ -2579,48 +5733,114 @@ fn apply_text_common(
         };
         if !strategy.is_empty() {
             settings.insert("dnsStrategy".into(), json!(strategy));
+        } else if !mode.trim().is_empty() {
+            warnings.push(format!("{name}: ip-mode ignored on import"));
         }
     }
+    // Handled/common comparison ignores case and -/_ spelling
+    // differences, matching kv_get: packetEncoding consumed via
+    // the packet-encoding entry is not an unknown parameter.
+    let norm_key = |k: &str| -> String {
+        k.chars()
+            .filter(|c| !matches!(c, '-' | '_'))
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
     for (k, _) in kv {
-        if !handled.contains(&k.as_str())
-            && !COMMON.contains(&k.as_str())
-            && !TEXT_IGNORE_KEYS.contains(&k.as_str())
+        let nk = norm_key(k);
+        if !handled.iter().any(|h| norm_key(h) == nk)
+            && !COMMON.iter().any(|h| norm_key(h) == nk)
+            && !TEXT_IGNORE_KEYS.iter().any(|h| norm_key(h) == nk)
         {
             warnings.push(format!(
-                "{name}: unknown parameter {k} ignored on import"
+                "{name}: unknown parameter {} ignored on import",
+                warning_token(k)
             ));
         }
     }
 }
 
 fn wg_text_settings(
+    name: &str,
     client_key: &str,
     addresses: &[String],
     dns: &str,
     mtu: Option<i64>,
     peer: &TextKv,
+    warnings: &mut Vec<String>,
 ) -> Option<(String, u16, serde_json::Map<String, Value>)> {
+    // Peer keys nobody consumes must warn, not vanish (the
+    // interface-level handled check never sees inside peer=()).
+    const PEER_HANDLED: &[&str] = &[
+        "endpoint",
+        "public-key",
+        "publickey",
+        "public_key",
+        "preshared-key",
+        "pre-shared-key",
+        "peer-pre-shared-key",
+        "presharedkey",
+        "preshared_key",
+        "pre_shared_key",
+        "psk",
+        "allowed-ips",
+        "allowedips",
+        "allowed_ips",
+        "dns",
+        "dns-server",
+        "dnsserver",
+        "dns-servers",
+        "dnsservers",
+        "dns_servers",
+        "reserved",
+        "keepalive",
+        "persistent-keepalive",
+        "persistent_keepalive",
+    ];
+    for (k, _) in peer {
+        if !PEER_HANDLED.iter().any(|h| h.eq_ignore_ascii_case(k)) {
+            warnings.push(format!(
+                "{name}: unknown WireGuard peer parameter {} ignored on import",
+                warning_token(k)
+            ));
+        }
+    }
     let (host, port) = split_endpoint(kv_get(peer, &["endpoint"])?)?;
     let mut settings = serde_json::Map::new();
     if !client_key.is_empty() {
         settings.insert("peerPrivateKey".into(), json!(client_key));
         settings.insert("privateKey".into(), json!(client_key));
     }
-    if let Some(pk) = kv_get(peer, &["public-key", "publicKey"]) {
+    if let Some(pk) = kv_get(peer, &["public-key", "publicKey", "public_key"]) {
         settings.insert("publicKey".into(), json!(pk));
         settings.insert("peerPublicKey".into(), json!(pk));
     }
     insert_str(
         &mut settings,
         "preSharedKey",
-        kv_get(peer, &["preshared-key", "pre-shared-key", "presharedkey"]),
+        kv_get(peer, &["preshared-key", "pre-shared-key", "peer-pre-shared-key", "presharedkey", "preSharedKey", "presharedKey", "peerPreSharedKey", "pre_shared_key", "psk"]),
     );
     if !addresses.is_empty() {
         settings.insert("address".into(), json!(addresses));
         settings.insert("peerAddress".into(), json!(addresses[0]));
     }
-    insert_str(&mut settings, "dns", Some(dns).filter(|s| !s.is_empty()));
-    if let Some(allowed) = kv_get(peer, &["allowed-ips", "allowedips"]) {
+    // Interface DNS wins; a peer-level dns alias fills the gap
+    // instead of being dropped.
+    let peer_dns = kv_get(
+        peer,
+        &[
+            "dns", "dns-server", "dnsServer", "dns-servers", "dnsServers",
+            "dns_servers",
+        ],
+    )
+    .unwrap_or("");
+    let effective_dns = if dns.is_empty() { peer_dns } else { dns };
+    insert_str(
+        &mut settings,
+        "dns",
+        Some(effective_dns).filter(|s| !s.is_empty()),
+    );
+    if let Some(allowed) = kv_get(peer, &["allowed-ips", "allowedips", "allowed_ips"]) {
         let list: Vec<&str> = allowed
             .split(',')
             .map(|x| x.trim())
@@ -2636,7 +5856,10 @@ fn wg_text_settings(
             settings.insert("reserved".into(), json!(bytes));
         }
     }
-    if let Some(v) = kv_i64(peer, &["keepalive", "persistent-keepalive"]) {
+    if let Some(v) = kv_i64(
+        peer,
+        &["keepalive", "persistent-keepalive", "persistent_keepalive"],
+    ) {
         settings.insert("keepalive".into(), json!(v));
     }
     if let Some(v) = mtu {
@@ -2680,7 +5903,7 @@ fn parse_text_node_line(
     warnings: &mut Vec<String>,
 ) -> Vec<ShareNode> {
     let Some((name_raw, rest)) = line.split_once('=') else {
-        warnings.push(format!("line skipped (unrecognized): {line}"));
+        warnings.push("line skipped (unrecognized)".to_string());
         return Vec::new();
     };
     let name = name_raw.trim();
@@ -2704,6 +5927,26 @@ fn parse_text_node_line(
     }
     let proto = tokens[0].trim().to_ascii_lowercase();
     let (positional, kv) = parse_kv_tokens(&tokens[1..]);
+    // A repeated key with a different value (`sni=a, sni=b`,
+    // `password=x, password=y`) has no honest winner: skip the
+    // node with a warning instead of first-wins silently
+    // changing its SNI/credential. Identical repeats are fine.
+    {
+        let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (k, v) in &kv {
+            if let Some(prev) = seen.get(k.as_str()) {
+                if *prev != v.as_str() && !prev.is_empty() && !v.is_empty() {
+                    warnings.push(format!(
+                        "{name}: duplicate parameter {} with conflicting values, node skipped",
+                        warning_token(k)
+                    ));
+                    return Vec::new();
+                }
+            } else {
+                seen.insert(k.as_str(), v.as_str());
+            }
+        }
+    }
     let host_port = |positional: &[String]| -> Option<(String, u16)> {
         let host = positional.first()?.clone();
         let port = positional.get(1)?.trim().parse::<u16>().ok()?;
@@ -2761,13 +6004,63 @@ fn parse_text_node_line(
                     settings.insert("pluginOpts".into(), Value::Object(opts));
                 } else {
                     warnings.push(format!(
-                        "{name}: ss obfs={obfs} not supported, node skipped"
+                        "{name}: ss obfs={} not supported, node skipped",
+                        warning_token(obfs)
                     ));
                     return Vec::new();
                 }
             }
-            if let Some(v) = kv_bool(&kv, &["udp-over-tcp"]) {
+            if let Some(v) = kv_bool(&kv, &["udp-over-tcp", "udpOverTcp", "udp_over_tcp"]) {
                 settings.insert("udpOverTcp".into(), json!(v));
+            }
+            if let Some(v) = kv_i64(
+                &kv,
+                &[
+                    "udp-over-tcp-version",
+                    "udpOverTcpVersion",
+                    "udp_over_tcp_version",
+                ],
+            ) {
+                settings.insert("udpOverTcpVersion".into(), json!(v));
+            }
+            if let Some(v) = kv_bool(&kv, &["multiplex", "smux"]) {
+                settings.insert("multiplex".into(), json!(v));
+            }
+            // multiplexOpts flat spellings (camel/kebab/snake),
+            // same shape the share-link query carries.
+            {
+                let mut opts = serde_json::Map::new();
+                insert_str(&mut opts, "protocol", kv_get(&kv, &["multiplexProtocol", "multiplex-protocol", "multiplex_protocol"]));
+                if let Some(v) = kv_bool(&kv, &["multiplexPadding", "multiplex-padding", "multiplex_padding"]) {
+                    opts.insert("padding".into(), json!(v));
+                }
+                for (key, aliases) in [
+                    ("maxConnections", &["multiplexMaxConnections", "multiplex-max-connections", "multiplex_max_connections"][..]),
+                    ("minStreams", &["multiplexMinStreams", "multiplex-min-streams", "multiplex_min_streams"][..]),
+                    ("maxStreams", &["multiplexMaxStreams", "multiplex-max-streams", "multiplex_max_streams"][..]),
+                ] {
+                    if let Some(v) = kv_i64(&kv, aliases) {
+                        opts.insert(key.into(), json!(v));
+                    }
+                }
+                let mut brutal = serde_json::Map::new();
+                if let Some(v) = kv_bool(&kv, &["multiplexBrutal", "multiplex-brutal", "multiplex_brutal"]) {
+                    brutal.insert("enabled".into(), json!(v));
+                }
+                for (key, aliases) in [
+                    ("upMbps", &["multiplexBrutalUp", "multiplex-brutal-up", "multiplex_brutal_up"][..]),
+                    ("downMbps", &["multiplexBrutalDown", "multiplex-brutal-down", "multiplex_brutal_down"][..]),
+                ] {
+                    if let Some(v) = kv_i64(&kv, aliases) {
+                        brutal.insert(key.into(), json!(v));
+                    }
+                }
+                if !brutal.is_empty() {
+                    opts.insert("brutal".into(), Value::Object(brutal));
+                }
+                if !opts.is_empty() {
+                    settings.insert("multiplexOpts".into(), Value::Object(opts));
+                }
             }
             let mut transport = serde_json::Map::new();
             transport.insert("type".into(), json!("tcp"));
@@ -2789,6 +6082,20 @@ fn parse_text_node_line(
                     "obfs-host",
                     "obfs-uri",
                     "udp-over-tcp",
+                    "udp-over-tcp-version",
+                    "multiplex",
+                    "smux",
+                    "multiplexProtocol", "multiplex-protocol", "multiplex_protocol",
+                    "multiplexPadding", "multiplex-padding", "multiplex_padding",
+                    "multiplexMaxConnections", "multiplex-max-connections",
+                    "multiplex_max_connections", "multiplexMinStreams",
+                    "multiplex-min-streams", "multiplex_min_streams",
+                    "multiplexMaxStreams", "multiplex-max-streams",
+                    "multiplex_max_streams", "multiplexBrutal",
+                    "multiplex-brutal", "multiplex_brutal", "multiplexBrutalUp",
+                    "multiplex-brutal-up", "multiplex_brutal_up",
+                    "multiplexBrutalDown", "multiplex-brutal-down",
+                    "multiplex_brutal_down",
                 ],
                 warnings,
             )
@@ -2806,9 +6113,9 @@ fn parse_text_node_line(
             settings.insert("password".into(), json!(password));
             if proto == "anytls" {
                 for (key, aliases) in [
-                    ("idleSessionCheckInterval", &["idle-session-check-interval"][..]),
-                    ("idleSessionTimeout", &["idle-session-timeout"][..]),
-                    ("minIdleSession", &["min-idle-session"][..]),
+                    ("idleSessionCheckInterval", &["idle-session-check-interval", "idleSessionCheckInterval", "idle_session_check_interval"][..]),
+                    ("idleSessionTimeout", &["idle-session-timeout", "idleSessionTimeout", "idle_session_timeout"][..]),
+                    ("minIdleSession", &["min-idle-session", "minIdleSession", "min_idle_session"][..]),
                 ] {
                     if let Some(v) = kv_i64(&kv, aliases) {
                         settings.insert(key.into(), json!(v));
@@ -2861,16 +6168,23 @@ fn parse_text_node_line(
                     .map(|s| s.to_string())
                     .or_else(|| positional.get(2).cloned());
                 insert_str(&mut settings, "cipher", cipher.as_deref());
-                if let Some(aid) = kv_i64(&kv, &["alterid", "alter-id", "alterId"]) {
+                if let Some(aid) = kv_i64(&kv, &["alterid", "alter-id", "alterId", "alter_id"]) {
                     settings.insert("alterId".into(), json!(aid));
-                } else if kv_bool(&kv, &["vmess-aead"]) == Some(true) {
+                } else if kv_bool(&kv, &["vmess-aead", "aead"]) == Some(true) {
                     settings.insert("alterId".into(), json!(0));
+                } else if kv_bool(&kv, &["vmess-aead", "aead"]) == Some(false) {
+                    // QX/Surge legacy header flag: the numeric
+                    // alterId is not carried, 64 is the legacy
+                    // convention aead=false stands for. Without
+                    // this the import defaulted to AEAD (0) and
+                    // the node silently changed auth mode.
+                    settings.insert("alterId".into(), json!(64));
                 }
-                if let Some(v) = kv_bool(&kv, &["global-padding", "globalPadding"]) {
+                if let Some(v) = kv_bool(&kv, &["global-padding", "globalPadding", "global_padding"]) {
                     settings.insert("globalPadding".into(), json!(v));
                 }
                 if let Some(v) =
-                    kv_bool(&kv, &["authenticated-length", "authenticatedLength"])
+                    kv_bool(&kv, &["authenticated-length", "authenticatedLength", "authenticated_length"])
                 {
                     settings.insert("authenticatedLength".into(), json!(v));
                 }
@@ -2881,26 +6195,41 @@ fn parse_text_node_line(
                         settings.insert("encryption".into(), json!(enc));
                     }
                 }
-                if let Some(mode) = kv_get(&kv, &["encryption-mode"]) {
-                    if mode != "none" {
+                // Surge/Loon encryption parts, with or without
+                // each other: preserved as parts, never spliced
+                // into a fabricated client string. Without a
+                // valid `encryption` string the node is
+                // missing-client and every subscription skips it.
+                let enc_mode = kv_get(&kv, &["encryption-mode", "encryptionMode", "encryption_mode"]);
+                let enc_rtt = kv_get(&kv, &["encryption-rtt", "encryptionRtt", "encryption_rtt"]);
+                let enc_keys =
+                    kv_get(&kv, &["encryption-public-keys", "encryptionPublicKeys", "encryption_public_keys"]);
+                if enc_mode.is_some_and(|m| m != "none")
+                    || enc_rtt.is_some()
+                    || enc_keys.is_some()
+                {
+                    if let Some(mode) = enc_mode.filter(|m| *m != "none") {
                         settings.insert("encryptionMode".into(), json!(mode));
-                        insert_str(
-                            &mut settings,
-                            "encryptionRtt",
-                            kv_get(&kv, &["encryption-rtt"]),
-                        );
-                        insert_str(
-                            &mut settings,
-                            "encryptionPublicKeys",
-                            kv_get(&kv, &["encryption-public-keys"]),
-                        );
+                    }
+                    insert_str(&mut settings, "encryptionRtt", enc_rtt);
+                    insert_str(&mut settings, "encryptionPublicKeys", enc_keys);
+                    // With no valid client string the post-import
+                    // missing-client warning already covers this
+                    // node; a second degraded warning for the same
+                    // fact would double-count it.
+                    if kv_get(&kv, &["encryption"])
+                        .is_some_and(valid_mlkem_string)
+                    {
                         warnings.push(format!(
-                            "{name}: vless encryption-mode={mode} preserved but may not be emitted by every subscription format"
+                            "{name}: vless encryption-mode parts preserved but may not be emitted by every subscription format"
                         ));
                     }
                 }
             }
-            if let Some(pe) = kv_get(&kv, &["packet-encoding", "packetEncoding"]) {
+            if let Some(pe) = kv_get(
+                &kv,
+                &["packet-encoding", "packetEncoding", "packet_encoding"],
+            ) {
                 settings.insert(
                     "packetEncoding".into(),
                     json!(normalize_packet_encoding(Some(pe))),
@@ -2929,6 +6258,7 @@ fn parse_text_node_line(
                     "alterid",
                     "alter-id",
                     "vmess-aead",
+                    "aead",
                     "global-padding",
                     "authenticated-length",
                     "flow",
@@ -2952,6 +6282,21 @@ fn parse_text_node_line(
                 .or_else(|| positional.get(2).cloned())
                 .unwrap_or_default();
             settings.insert("password".into(), json!(password));
+            // Both type-specific passwords, or an `obfs=` type
+            // contradicting the password key, cannot both win.
+            let salamander_pw = kv_get(&kv, &["salamander-password"]);
+            let gecko_pw = kv_get(&kv, &["gecko-password", "gecko-password-base64"]);
+            let declared_obfs = kv_get(&kv, &["obfs", "obfs-type"])
+                .map(|v| v.trim().to_ascii_lowercase());
+            if (salamander_pw.is_some() && gecko_pw.is_some())
+                || (declared_obfs.as_deref() == Some("gecko") && salamander_pw.is_some())
+                || (declared_obfs.as_deref() == Some("salamander") && gecko_pw.is_some())
+            {
+                warnings.push(format!(
+                    "{name}: conflicting hysteria2 obfs passwords, node skipped"
+                ));
+                return Vec::new();
+            }
             let (obfs_type, obfs_password) =
                 if let Some(p) = kv_get(&kv, &["salamander-password"]) {
                     (Some("salamander"), Some(p.to_string()))
@@ -2967,6 +6312,27 @@ fn parse_text_node_line(
                         None => {
                             warnings.push(format!(
                                 "{name}: gecko-password-base64 is not valid UTF-8, node skipped"
+                            ));
+                            return Vec::new();
+                        }
+                    }
+                } else if let Some(ty) = declared_obfs.as_deref() {
+                    // `obfs=gecko, obfs-password=...` spelling.
+                    match (ty, kv_get(&kv, &["obfs-password", "obfsPassword"])) {
+                        ("gecko" | "salamander", Some(p)) => {
+                            (Some(if ty == "gecko" { "gecko" } else { "salamander" }), Some(p.to_string()))
+                        }
+                        ("gecko" | "salamander", None) => {
+                            warnings.push(format!(
+                                "{name}: hysteria2 obfs={ty} without password, node skipped"
+                            ));
+                            return Vec::new();
+                        }
+                        ("none" | "", _) => (None, None),
+                        (other, _) => {
+                            warnings.push(format!(
+                                "{name}: hysteria2 obfs={} not supported, node skipped",
+                                warning_token(other)
                             ));
                             return Vec::new();
                         }
@@ -2988,8 +6354,8 @@ fn parse_text_node_line(
                 }
             }
             for (key, aliases) in [
-                ("down", &["download-bandwidth", "down"][..]),
-                ("up", &["upload-bandwidth", "up"][..]),
+                ("down", &["download-bandwidth", "downloadBandwidth", "download_bandwidth", "down", "down_mbps", "downMbps", "down-mbps"][..]),
+                ("up", &["upload-bandwidth", "uploadBandwidth", "upload_bandwidth", "up", "up_mbps", "upMbps", "up-mbps"][..]),
             ] {
                 if let Some(raw) = kv_get(&kv, aliases) {
                     if let Some(mbps) = parse_bandwidth_mbps(&json!(raw)) {
@@ -3000,8 +6366,30 @@ fn parse_text_node_line(
             insert_str(
                 &mut settings,
                 "bbrProfile",
-                kv_get(&kv, &["bbr-profile"]),
+                kv_get(&kv, &["bbr-profile", "bbrProfile", "bbr_profile"]),
             );
+            if let Some(v) = kv_bool(&kv, &["ignore-client-bandwidth", "ignoreClientBandwidth", "ignore_client_bandwidth"]) {
+                settings.insert("ignoreClientBandwidth".into(), json!(v));
+            }
+            for (key, aliases) in [
+                (
+                    "obfsMinPacketSize",
+                    &["gecko-min-packet-size", "obfs-min-packet-size", "obfsMinPacketSize", "geckoMinPacketSize", "minPacketSize", "obfs_min_packet_size", "gecko_min_packet_size", "min_packet_size", "min-packet-size"][..],
+                ),
+                (
+                    "obfsMaxPacketSize",
+                    &["gecko-max-packet-size", "obfs-max-packet-size", "obfsMaxPacketSize", "geckoMaxPacketSize", "maxPacketSize", "obfs_max_packet_size", "gecko_max_packet_size", "max_packet_size", "max-packet-size"][..],
+                ),
+            ] {
+                if let Some(v) = kv_i64(&kv, aliases) {
+                    settings.insert(key.into(), json!(v));
+                } else if let Some(raw) = kv_get(&kv, aliases) {
+                    // Present but unparsable: keep it verbatim so
+                    // the obfs-usable check skips/warns instead of
+                    // silently using default packet sizes.
+                    settings.insert(key.into(), json!(raw));
+                }
+            }
             let mut transport = serde_json::Map::new();
             transport.insert("type".into(), json!("quic"));
             let security = text_security(&kv, "hysteria2", "tls");
@@ -3017,16 +6405,34 @@ fn parse_text_node_line(
                     "salamander-password",
                     "gecko-password",
                     "gecko-password-base64",
+                    "obfs",
+                    "obfs-type",
+                    "obfs-password",
                     "port-hopping",
                     "server-ports",
                     "ports",
                     "port-hopping-interval",
                     "hop-interval",
                     "download-bandwidth",
+                    "downloadBandwidth",
+                    "download_bandwidth",
                     "upload-bandwidth",
+                    "uploadBandwidth",
+                    "upload_bandwidth",
                     "up",
                     "down",
+                    "up_mbps",
+                    "down_mbps",
+                    "upMbps",
+                    "downMbps",
+                    "up-mbps",
+                    "down-mbps",
                     "bbr-profile",
+                    "ignore-client-bandwidth",
+                    "gecko-min-packet-size",
+                    "gecko-max-packet-size",
+                    "obfs-min-packet-size",
+                    "obfs-max-packet-size",
                 ],
                 warnings,
             )
@@ -3048,8 +6454,33 @@ fn parse_text_node_line(
             insert_str(
                 &mut settings,
                 "congestionControl",
-                kv_get(&kv, &["congestion-control", "congestion-controller"]),
+                kv_get(&kv, &["congestion-control", "congestion-controller", "congestionControl", "congestion_control"]),
             );
+            insert_str(
+                &mut settings,
+                "udpRelayMode",
+                kv_get(&kv, &["udp-relay-mode", "udpRelayMode", "udp_relay_mode"]),
+            );
+            if let Some(v) = kv_bool(&kv, &["disable-sni", "disableSni", "disable_sni"]) {
+                settings.insert("disableSni".into(), json!(v));
+            }
+            if let Some(v) = kv_bool(&kv, &["reduce-rtt", "zero-rtt", "zero_rtt", "reduceRtt"]) {
+                settings.insert("zeroRtt".into(), json!(v));
+                settings.insert("reduceRtt".into(), json!(v));
+            }
+            if let Some(v) = kv_bool(&kv, &["udp-over-stream", "udpOverStream", "udp_over_stream"]) {
+                settings.insert("udpOverStream".into(), json!(v));
+            }
+            for (key, aliases) in [
+                ("heartbeat", &["heartbeat", "heartbeat-interval", "heartbeat_interval"][..]),
+                ("authTimeout", &["auth-timeout", "auth_timeout", "authTimeout"][..]),
+            ] {
+                if let Some(raw) = kv_get(&kv, aliases) {
+                    if let Some(secs) = parse_duration_secs(&json!(raw)) {
+                        settings.insert(key.into(), json!(secs));
+                    }
+                }
+            }
             if let Some(ports) = kv_get(&kv, &["port-hopping", "server-ports"]) {
                 settings.insert("ports".into(), json!(normalize_ports_str(ports)));
             }
@@ -3075,6 +6506,14 @@ fn parse_text_node_line(
                     "password",
                     "congestion-control",
                     "congestion-controller",
+                    "udp-relay-mode",
+                    "disable-sni",
+                    "reduce-rtt",
+                    "zero-rtt",
+                    "udp-over-stream",
+                    "heartbeat",
+                    "heartbeat-interval",
+                    "auth-timeout",
                     "port-hopping",
                     "server-ports",
                     "port-hopping-interval",
@@ -3102,9 +6541,9 @@ fn parse_text_node_line(
                 settings.insert("reuse".into(), json!(v));
             }
             insert_str(&mut settings, "obfs", kv_get(&kv, &["obfs"]));
-            insert_str(&mut settings, "obfsHost", kv_get(&kv, &["obfs-host"]));
-            insert_str(&mut settings, "obfsUri", kv_get(&kv, &["obfs-uri"]));
-            insert_str(&mut settings, "userkey", kv_get(&kv, &["userkey"]));
+            insert_str(&mut settings, "obfsHost", kv_get(&kv, &["obfs-host", "obfs_host", "obfsHost"]));
+            insert_str(&mut settings, "obfsUri", kv_get(&kv, &["obfs-uri", "obfs_uri", "obfsUri"]));
+            insert_str(&mut settings, "userkey", kv_get(&kv, &["userkey", "user-key", "user_key", "userKey"]));
             let mut transport = serde_json::Map::new();
             transport.insert("type".into(), json!("tcp"));
             let mut security = serde_json::Map::new();
@@ -3133,7 +6572,7 @@ fn parse_text_node_line(
         "mieru" => {
             let host = positional.first().cloned().unwrap_or_default();
             let port_token = positional.get(1).cloned().unwrap_or_default();
-            let port_range = kv_get(&kv, &["port-range"])
+            let port_range = kv_get(&kv, &["port-range", "port_range", "portRange"])
                 .map(|s| s.to_string())
                 .or_else(|| {
                     if port_token.contains('-') {
@@ -3173,7 +6612,7 @@ fn parse_text_node_line(
             insert_str(
                 &mut settings,
                 "trafficPattern",
-                kv_get(&kv, &["traffic-pattern"]),
+                kv_get(&kv, &["traffic-pattern", "trafficPattern", "traffic_pattern"]),
             );
             insert_str(
                 &mut settings,
@@ -3183,8 +6622,17 @@ fn parse_text_node_line(
             insert_str(
                 &mut settings,
                 "mieruHandshakeMode",
-                kv_get(&kv, &["handshake-mode"]),
+                kv_get(&kv, &["handshake-mode", "handshake_mode", "handshakeMode"]),
             );
+            if let Some(mtu) = kv_i64(&kv, &["mtu"]) {
+                settings.insert("mtu".into(), json!(mtu));
+            }
+            insert_str(
+                &mut settings,
+                "dnsStrategy",
+                kv_get(&kv, &["dns-strategy", "dns_strategy", "dnsStrategy"]),
+            );
+            insert_str(&mut settings, "listen", kv_get(&kv, &["listen"]));
             let mut transport = serde_json::Map::new();
             let carrier = if kv_bool(&kv, &["udp"]).unwrap_or(false) {
                 "udp"
@@ -3205,9 +6653,15 @@ fn parse_text_node_line(
                     "username",
                     "password",
                     "port-range",
+                    "port_range",
+                    "portRange",
                     "traffic-pattern",
                     "multiplexing",
                     "handshake-mode",
+                    "handshake_mode",
+                    "mtu",
+                    "dns-strategy",
+                    "listen",
                 ],
                 warnings,
             )
@@ -3276,31 +6730,66 @@ fn parse_text_node_line(
                 if let Some(ip) = kv_get(&section_kv, &["self-ip-v6"]) {
                     addresses.push(ip.to_string());
                 }
-                let dns = kv_get(&section_kv, &["dns-server"]).unwrap_or("").to_string();
+                let dns = kv_get(
+                    &section_kv,
+                    &[
+                        "dns-server", "dnsServer", "dnsServers", "dns-servers",
+                        "dns_servers", "dns",
+                    ],
+                )
+                .unwrap_or("")
+                .to_string();
+                for (k, _) in &section_kv {
+                    if !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "private-key" | "self-ip" | "self-ip-v6" | "dns-server"
+                            | "dnsserver" | "dnsservers" | "dns-servers"
+                            | "dns_servers" | "dns" | "mtu"
+                    ) {
+                        warnings.push(format!(
+                            "{name}: unknown WireGuard section parameter {} ignored on import",
+                            warning_token(k)
+                        ));
+                    }
+                }
                 let mtu = kv_i64(&section_kv, &["mtu"]);
                 let mut nodes = Vec::new();
+                let mut peer_skipped = 0usize;
                 for (k, v) in section {
                     if k != "peer" {
                         continue;
                     }
                     let inner = v.trim().trim_start_matches('(').trim_end_matches(')');
                     let (_, peer_kv) = parse_kv_tokens(&split_top_level(inner));
-                    match wg_text_settings(&client_key, &addresses, &dns, mtu, &peer_kv) {
-                        Some((host, port, settings)) => nodes.push(text_node(
-                            name,
-                            "wireguard",
-                            host,
-                            port,
-                            settings,
-                            transport.clone(),
-                            security.clone(),
-                        )),
-                        None => warnings.push(format!(
-                            "{name}: WireGuard peer without endpoint skipped"
-                        )),
+                    match wg_text_settings(name, &client_key, &addresses, &dns, mtu, &peer_kv, warnings) {
+                        Some((host, port, mut settings)) => {
+                            insert_str(
+                                &mut settings,
+                                "dialerProxy",
+                                kv_get(&kv, &["underlying-proxy", "chain"]),
+                            );
+                            nodes.push(text_node(
+                                name,
+                                "wireguard",
+                                host,
+                                port,
+                                settings,
+                                transport.clone(),
+                                security.clone(),
+                            ))
+                        }
+                        None => {
+                            peer_skipped += 1;
+                            warnings.push(format!(
+                                "{name}: WireGuard peer without endpoint skipped"
+                            ));
+                        }
                     }
                 }
-                if nodes.is_empty() {
+                // The per-peer warnings already count every lost
+                // peer; the section summary is only for a section
+                // with no peers at all, else it double-counts.
+                if nodes.is_empty() && peer_skipped == 0 {
                     warnings.push(format!(
                         "{name}: WireGuard section {section_name} has no usable peer"
                     ));
@@ -3316,11 +6805,38 @@ fn parse_text_node_line(
             if let Some(ip) = kv_get(&kv, &["interface-ipv6"]) {
                 addresses.push(ip.to_string());
             }
-            let dns = [kv_get(&kv, &["dns"]), kv_get(&kv, &["dnsv6"])]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(",");
+            let dns = [
+                kv_get(
+                    &kv,
+                    &[
+                        "dns", "dnsServers", "dns-servers", "dns-server",
+                        "dnsServer", "dns_servers",
+                    ],
+                ),
+                kv_get(&kv, &["dnsv6"]),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(",");
+            // Top-level Loon WG keys nobody consumes warn too.
+            for (k, _) in &kv {
+                if !matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "private-key" | "interface-ip" | "interface-ipv6" | "dns"
+                        | "dnsservers" | "dns-servers" | "dns-server"
+                        | "dnsserver" | "dns_servers" | "dnsv6" | "mtu" | "peers"
+                        | "keepalive" | "udp" | "underlying-proxy" | "chain"
+                ) && !TEXT_IGNORE_KEYS
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(k))
+                {
+                    warnings.push(format!(
+                        "{name}: unknown parameter {} ignored on import",
+                        warning_token(k)
+                    ));
+                }
+            }
             let mtu = kv_i64(&kv, &["mtu"]);
             let Some(peers_raw) = kv_get(&kv, &["peers"]) else {
                 warnings.push(format!(
@@ -3330,6 +6846,7 @@ fn parse_text_node_line(
             };
             let inner = peers_raw.trim().trim_start_matches('[').trim_end_matches(']');
             let mut nodes = Vec::new();
+            let mut peer_skipped = 0usize;
             for group in split_top_level(inner) {
                 let group = group.trim().trim_start_matches('{').trim_end_matches('}');
                 if group.is_empty() {
@@ -3341,28 +6858,163 @@ fn parse_text_node_line(
                         peer_kv.push(("keepalive".into(), ka.to_string()));
                     }
                 }
-                match wg_text_settings(&client_key, &addresses, &dns, mtu, &peer_kv) {
-                    Some((host, port, settings)) => nodes.push(text_node(
-                        name,
-                        "wireguard",
-                        host,
-                        port,
-                        settings,
-                        transport.clone(),
-                        security.clone(),
-                    )),
-                    None => warnings.push(format!(
-                        "{name}: WireGuard peer without endpoint skipped"
-                    )),
+                match wg_text_settings(name, &client_key, &addresses, &dns, mtu, &peer_kv, warnings) {
+                    Some((host, port, mut settings)) => {
+                        insert_str(
+                            &mut settings,
+                            "dialerProxy",
+                            kv_get(&kv, &["underlying-proxy", "chain"]),
+                        );
+                        nodes.push(text_node(
+                            name,
+                            "wireguard",
+                            host,
+                            port,
+                            settings,
+                            transport.clone(),
+                            security.clone(),
+                        ))
+                    }
+                    None => {
+                        peer_skipped += 1;
+                        warnings.push(format!(
+                            "{name}: WireGuard peer without endpoint skipped"
+                        ));
+                    }
                 }
+            }
+            if nodes.is_empty() && peer_skipped == 0 {
+                warnings.push(format!(
+                    "{name}: wireguard line without section-name or peers skipped"
+                ));
             }
             nodes
         }
         other => {
-            warnings.push(format!(
-                "{name}: protocol {other} is not supported on import, node skipped"
-            ));
+            // Only a node-shaped line (protocol word + host/port)
+            // earns the unsupported-protocol warning naming both.
+            // Anything else is an unrecognized line: echoing its
+            // tokens would leak whatever followed the first '='
+            // (e.g. `password=...` in a stray text line) into
+            // persisted import warnings.
+            let proto_word = !other.is_empty()
+                && other.len() <= 32
+                && other
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '_' | '-'));
+            if proto_word && host_port(&positional).is_some() {
+                warnings.push(format!(
+                    "{name}: protocol {other} is not supported on import, node skipped"
+                ));
+            } else {
+                warnings.push("line skipped (unrecognized)".to_string());
+            }
             Vec::new()
+        }
+    }
+}
+
+/// Warn about keys an importer did not consume, by name only
+/// (never the value: values may be credentials). These are
+/// degraded warnings: the node is imported, the key is not.
+fn warn_unknown_keys(
+    warnings: &mut Vec<String>,
+    name: &str,
+    source: &str,
+    keys: impl Iterator<Item = String>,
+    known: &[&str],
+) {
+    for k in keys {
+        if !known.contains(&k.as_str()) {
+            warnings.push(format!(
+                "{name}: unknown {source} key {} ignored on import",
+                warning_token(&k)
+            ));
+        }
+    }
+}
+
+fn object_keys(v: &Value) -> Vec<String> {
+    v.as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Sanitize an upstream-controlled value echoed into an import
+/// warning (unknown key name, obfs mode, tls-profile, proxy
+/// type): only a short word-shaped token survives. Anything
+/// else — a credential pasted into a key name, a token in a
+/// type field, an over-long blob — becomes a placeholder, so
+/// warnings can never carry secret material into responses or
+/// persisted summaries. Node *names* are labels the operator
+/// already sees and are not routed through here.
+fn warning_token(value: &str) -> String {
+    let v = value.trim();
+    if !v.is_empty()
+        && v.chars().count() <= 64
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+'))
+    {
+        v.to_string()
+    } else {
+        "[已脱敏]".to_string()
+    }
+}
+
+/// Redacted label for a skipped import line: scheme / protocol
+/// word only, never the line itself (it may carry credentials).
+fn redacted_line_label(line: &str) -> String {
+    if let Some((scheme, _)) = line.split_once("://") {
+        let scheme: String = scheme
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .take(32)
+            .collect();
+        if !scheme.is_empty() {
+            return format!("{scheme} link");
+        }
+    }
+    "line".to_string()
+}
+
+/// A warning is degraded (node imported, something ignored or
+/// preserved-but-unemittable) vs a skip (no node). The two are
+/// counted separately by callers, so they are tagged apart.
+fn warning_is_degraded(w: &str) -> bool {
+    // Suffix-anchored on the importer's reason shapes, never a
+    // substring: a node *named* "ignored on import" whose line
+    // was skipped must stay a skip.
+    let w = w.trim_end();
+    w.ends_with("ignored on import")
+        || w.ends_with("node imported but will be skipped in subscriptions")
+        || w.ends_with("preserved but may not be emitted by every subscription format")
+}
+
+/// Warn about keys an importer recognizes (so they are not
+/// "unknown") but does not consume: known-but-swallowed keys
+/// get the same degraded warning instead of vanishing. Only
+/// meaningful values warn; null/empty/false is no loss.
+fn warn_swallowed_keys(
+    warnings: &mut Vec<String>,
+    name: &str,
+    source: &str,
+    obj: &Value,
+    keys: &[&str],
+) {
+    for k in keys {
+        let meaningful = match obj.get(k) {
+            Some(Value::Null) | None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(v)) => !v.trim().is_empty(),
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::Object(o)) => !o.is_empty(),
+            Some(Value::Number(_)) => true,
+        };
+        if meaningful {
+            warnings.push(format!(
+                "{name}: {source} key {} ignored on import",
+                warning_token(k)
+            ));
         }
     }
 }
@@ -3374,7 +7026,143 @@ pub fn parse_import_text(raw: &str) -> Vec<ShareNode> {
 /// Import with an explicit account of what was skipped or degraded:
 /// unsupported protocols/transports and unknown parameters are
 /// reported in the warnings instead of vanishing silently.
+/// Warnings are tagged `[skipped]` (no node) or `[degraded]`
+/// (node imported, a field ignored) so the two are never counted
+/// as one; identical warnings collapse into one entry carrying a
+/// `×N` count suffix so totals stay truthful.
 pub fn parse_import_text_report(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
+    let (nodes, skipped, degraded) = parse_import_text_report_split(raw);
+    let mut warnings = skipped;
+    warnings.extend(degraded);
+    (nodes, warnings)
+}
+
+/// Like [`parse_import_text_report`], with skip warnings and
+/// degraded warnings as disjoint lists (a warning is in exactly
+/// one of them, never both).
+pub fn parse_import_text_report_split(
+    raw: &str,
+) -> (Vec<ShareNode>, Vec<String>, Vec<String>) {
+    let (nodes, mut raw_warnings) = parse_import_text_inner(raw);
+    // Nodes that import fine but no subscription can emit get a
+    // degraded warning up front instead of vanishing later.
+    for n in &nodes {
+        if node_vless_encryption_missing_client(n) {
+            raw_warnings.push(format!(
+                "{}: vless encryption client string missing or invalid; node imported but will be skipped in subscriptions",
+                n.name
+            ));
+        }
+        if n.protocol == "hysteria2" && !hy2_obfs_usable(n) {
+            raw_warnings.push(format!(
+                "{}: hysteria2 obfs form unusable; node imported but will be skipped in subscriptions",
+                n.name
+            ));
+        }
+        if let Some((_, password, _)) = shadowtls_wrapper_params(n) {
+            if password.is_empty() {
+                raw_warnings.push(format!(
+                    "{}: shadow-tls password empty; node imported but will be skipped in subscriptions",
+                    n.name
+                ));
+            }
+            if shadowtls_version_invalid(n) {
+                raw_warnings.push(format!(
+                    "{}: shadow-tls version invalid (only 2/3 supported); node imported but will be skipped in subscriptions",
+                    n.name
+                ));
+            }
+        }
+        // Orphan multiplexOpts on an imported (external) ss
+        // node: subscriptions skip it rather than dial plain,
+        // so name that at import time.
+        if n.protocol == "shadowsocks"
+            && node_multiplex_enabled(n) != Some(true)
+            && ["multiplexOpts", "multiplex-opts", "multiplex_opts"]
+                .iter()
+                .any(|k| {
+                    n.settings
+                        .get(k)
+                        .is_some_and(|v| {
+                            v.as_object().is_some_and(|o| !o.is_empty())
+                        })
+                })
+        {
+            raw_warnings.push(format!(
+                "{}: shadowsocks multiplexOpts without multiplex; node imported but will be skipped in subscriptions",
+                n.name
+            ));
+        }
+        if n.protocol == "mieru"
+            && matches!(mieru_traffic_pattern_string(&n.settings), Some(None))
+        {
+            raw_warnings.push(format!(
+                "{}: mieru traffic-pattern cannot be encoded; node imported but will be skipped in subscriptions",
+                n.name
+            ));
+        }
+        // Stored forms no subscription can emit as written:
+        // name them at import time, not only as a later skip.
+        for (bad, what) in [
+            (node_packet_encoding_invalid(n), "packetEncoding invalid or conflicting"),
+            (
+                node_is_reality(n) && node_support_x25519_mlkem768_invalid(n),
+                "support-x25519mlkem768 invalid or conflicting",
+            ),
+            (node_cert_fingerprint_invalid(n), "certificate pin invalid or conflicting"),
+            (node_sni_invalid(n), "SNI/serverNames invalid or conflicting"),
+            (
+                shadowtls_params_conflict(n),
+                "shadow-tls password/host spellings conflict",
+            ),
+            (node_reality_missing_pbk(n), "reality public key missing"),
+        ] {
+            if bad {
+                raw_warnings.push(format!(
+                    "{}: {what}; node imported but will be skipped in subscriptions",
+                    n.name
+                ));
+            }
+        }
+    }
+    let mut skipped: Vec<(String, usize)> = Vec::new();
+    let mut degraded: Vec<(String, usize)> = Vec::new();
+    for w in raw_warnings {
+        let (list, tag) = if warning_is_degraded(&w) {
+            (&mut degraded, "[degraded] ")
+        } else {
+            (&mut skipped, "[skipped] ")
+        };
+        let tagged = format!("{tag}{w}");
+        if let Some(entry) = list.iter_mut().find(|(t, _)| *t == tagged) {
+            entry.1 += 1;
+        } else {
+            list.push((tagged, 1));
+        }
+    }
+    // Nothing was imported at all: a "degraded" note (node
+    // imported, field ignored) cannot be true of any node, so
+    // it is a skip. Without this, a wholly-failed import/refresh
+    // reported degraded-but-imported nodes that do not exist.
+    if nodes.is_empty() && !degraded.is_empty() {
+        for (tagged, n) in degraded.drain(..) {
+            let retagged = tagged.replacen("[degraded] ", "[skipped] ", 1);
+            if let Some(entry) = skipped.iter_mut().find(|(t, _)| *t == retagged) {
+                entry.1 += n;
+            } else {
+                skipped.push((retagged, n));
+            }
+        }
+    }
+    let finish = |list: Vec<(String, usize)>| -> Vec<String> {
+        list.into_iter()
+            .map(|(t, n)| if n > 1 { format!("{t} ×{n}") } else { t })
+            .collect()
+    };
+    (nodes, finish(skipped), finish(degraded))
+}
+
+fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return (Vec::new(), Vec::new());
@@ -3406,21 +7194,31 @@ pub fn parse_import_text_report(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
                     ) {
                         continue;
                     }
-                    match parse_singbox_outbound_with_detours(o, &by_tag) {
+                    match parse_singbox_outbound_report(o, &by_tag, &mut warnings) {
                         Some(node) => nodes.push(node),
                         None => warnings.push(format!(
-                            "{}: sing-box {ty} outbound skipped (unsupported or incomplete)",
-                            value_str(o, &["tag"]).unwrap_or(ty)
+                            "{}: sing-box {} outbound skipped (unsupported or incomplete)",
+                            value_str(o, &["tag"]).unwrap_or(ty),
+                            warning_token(ty)
                         )),
                     }
                 }
                 for e in endpoints.unwrap_or(&empty) {
                     let ty = value_str(e, &["type"]).unwrap_or("");
-                    let parsed = parse_singbox_endpoint(e);
-                    if parsed.is_empty() {
+                    let before = warnings.len();
+                    let parsed = parse_singbox_endpoint_report(e, &mut warnings);
+                    // Per-peer warnings already count the lost
+                    // peers; the endpoint summary only covers an
+                    // endpoint with no peer warnings (no peers /
+                    // unsupported type), else it double-counts.
+                    let peer_warned = warnings[before..]
+                        .iter()
+                        .any(|w| w.ends_with("WireGuard peer without endpoint skipped"));
+                    if parsed.is_empty() && !peer_warned {
                         warnings.push(format!(
-                            "{}: sing-box {ty} endpoint skipped (unsupported or incomplete)",
-                            value_str(e, &["tag"]).unwrap_or(ty)
+                            "{}: sing-box {} endpoint skipped (unsupported or incomplete)",
+                            value_str(e, &["tag"]).unwrap_or(ty),
+                            warning_token(ty)
                         ));
                     }
                     nodes.extend(parsed);
@@ -3436,12 +7234,12 @@ pub fn parse_import_text_report(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
             if let Some(proxies) = yaml.get("proxies").and_then(|v| v.as_array()) {
                 let mut nodes = Vec::new();
                 for p in proxies {
-                    match parse_clash_proxy(p) {
+                    match parse_clash_proxy_report(p, &mut warnings) {
                         Some(node) => nodes.push(node),
                         None => warnings.push(format!(
                             "{}: clash {} proxy skipped (unsupported or incomplete)",
                             value_str(p, &["name"]).unwrap_or("?"),
-                            value_str(p, &["type"]).unwrap_or("?")
+                            warning_token(value_str(p, &["type"]).unwrap_or("?"))
                         )),
                     }
                 }
@@ -3503,15 +7301,22 @@ pub fn parse_import_text_report(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
     let mut nodes = Vec::new();
     for line in &lines {
         if line.contains("://") {
-            let parsed = parse_share_links(line);
-            if parsed.is_empty() {
-                warnings.push(format!("share link skipped (unsupported): {line}"));
+            let before = warnings.len();
+            let parsed = parse_share_links_report(line, &mut warnings);
+            // A specific skip warning (duplicate parameter, ...)
+            // already counts this node; the generic line would
+            // double-count it.
+            if parsed.is_empty() && warnings.len() == before {
+                warnings.push(format!(
+                    "share link skipped (unsupported): {}",
+                    redacted_line_label(line)
+                ));
             }
             nodes.extend(parsed);
         } else if line.contains('=') {
             nodes.extend(parse_text_node_line(line, &wg_sections, &mut warnings));
         } else {
-            warnings.push(format!("line skipped (unrecognized): {line}"));
+            warnings.push("line skipped (unrecognized)".to_string());
         }
     }
     (nodes, warnings)
@@ -3524,12 +7329,58 @@ fn qget<'a>(q: &'a std::collections::HashMap<String, String>, keys: &[&str]) -> 
 }
 
 fn qbool(q: &std::collections::HashMap<String, String>, keys: &[&str]) -> Option<bool> {
-    qget(q, keys).map(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    for key in keys {
+        if let Some(v) = q.get(*key) {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "1.0" | "true" | "t" | "yes" | "y" | "on" => return Some(true),
+                "0" | "0.0" | "false" | "f" | "no" | "n" | "off" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// MultiplexOpts from share-link query parameters
+/// (multiplexProtocol/Padding/MaxConnections/MinStreams/
+/// MaxStreams/Brutal*), for every protocol that carries them.
+fn multiplex_opts_from_query(
+    qmap: &std::collections::HashMap<String, String>,
+) -> Option<Value> {
+    let mut opts = serde_json::Map::new();
+    insert_str(&mut opts, "protocol", qget(qmap, &["multiplexProtocol", "multiplex-protocol", "multiplex_protocol"]));
+    if let Some(v) = qbool(qmap, &["multiplexPadding", "multiplex-padding", "multiplex_padding"]) {
+        opts.insert("padding".into(), json!(v));
+    }
+    for (key, params) in [
+        ("maxConnections", &["multiplexMaxConnections", "multiplex-max-connections", "multiplex_max_connections"][..]),
+        ("minStreams", &["multiplexMinStreams", "multiplex-min-streams", "multiplex_min_streams"][..]),
+        ("maxStreams", &["multiplexMaxStreams", "multiplex-max-streams", "multiplex_max_streams"][..]),
+    ] {
+        if let Some(v) = qget(qmap, params).and_then(parse_i64_str) {
+            opts.insert(key.into(), json!(v));
+        }
+    }
+    let mut brutal = serde_json::Map::new();
+    if let Some(v) = qbool(qmap, &["multiplexBrutal", "multiplex-brutal", "multiplex_brutal"]) {
+        brutal.insert("enabled".into(), json!(v));
+    }
+    for (key, params) in [
+        ("upMbps", &["multiplexBrutalUp", "multiplex-brutal-up", "multiplex_brutal_up"][..]),
+        ("downMbps", &["multiplexBrutalDown", "multiplex-brutal-down", "multiplex_brutal_down"][..]),
+    ] {
+        if let Some(v) = qget(qmap, params).and_then(parse_i64_str) {
+            brutal.insert(key.into(), json!(v));
+        }
+    }
+    if !brutal.is_empty() {
+        opts.insert("brutal".into(), Value::Object(brutal));
+    }
+    if opts.is_empty() {
+        None
+    } else {
+        Some(Value::Object(opts))
+    }
 }
 
 fn insert_str(map: &mut serde_json::Map<String, Value>, key: &str, value: Option<&str>) {
@@ -3599,7 +7450,11 @@ fn fill_transport_security_for(
     security: &mut serde_json::Map<String, Value>,
 ) {
     let quic = matches!(protocol, "hysteria2" | "tuic");
-    let net = qget(q, &["type", "net", "network", "transport"]).unwrap_or(default_net);
+    let net_owned = qget(q, &["type", "net", "network", "transport"])
+        .unwrap_or(default_net)
+        .trim()
+        .to_ascii_lowercase();
+    let net = net_owned.as_str();
     transport.insert("type".into(), json!(net));
     insert_str(
         transport,
@@ -3688,7 +7543,7 @@ fn fill_transport_security_for(
         q,
         &["maxEarlyData", "max-early-data", "max_early_data", "ed"],
     )
-    .and_then(|v| v.trim().parse::<i64>().ok())
+    .and_then(parse_i64_str)
     .filter(|v| *v > 0)
     {
         transport.insert("maxEarlyData".into(), json!(ed));
@@ -3712,7 +7567,10 @@ fn fill_transport_security_for(
         transport.insert("multiMode".into(), json!(true));
     }
 
-    let mut sec = qget(q, &["security"]).unwrap_or(default_sec).to_string();
+    let mut sec = qget(q, &["security"])
+        .unwrap_or(default_sec)
+        .trim()
+        .to_ascii_lowercase();
     if quic {
         // Reality/uTLS do not exist on QUIC; the caller rejects a
         // reality-flavoured hy2/tuic link outright, and a stray fp
@@ -3734,6 +7592,27 @@ fn fill_transport_security_for(
         "sni",
         qget(q, &["sni", "servername", "serverName", "peer", "tls-host", "tls-name"]),
     );
+    if let (Some(a), Some(b)) = (
+        qget(q, &["sni"]),
+        qget(q, &["servername", "serverName", "peer", "tls-host", "tls-name"]),
+    ) {
+        if !a.trim().eq_ignore_ascii_case(b.trim()) {
+            security.insert("serverName".into(), json!(b));
+        }
+    }
+    if let Some(names) = qget(q, &["serverNames", "server-names", "server_names"]) {
+        let list: Vec<&str> = names
+            .split(',')
+            .map(|x| x.trim())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if !list.is_empty() {
+            if security.get("sni").is_none() {
+                security.insert("sni".into(), json!(list[0]));
+            }
+            security.insert("serverNames".into(), json!(list));
+        }
+    }
     if !quic {
         insert_str(
             security,
@@ -3745,20 +7624,26 @@ fn fill_transport_security_for(
     // only the explicit pin spellings land in certFingerprint, and
     // only when no uTLS fp was given does it act as the uTLS value
     // (historical links from this panel used fp= for uTLS).
-    insert_str(
-        security,
-        "certFingerprint",
-        qget(
-            q,
-            &[
-                "certFingerprint",
-                "cert-fingerprint",
-                "certificateFingerprint",
-                "pinSHA256",
-                "pcs",
-            ],
-        ),
-    );
+    {
+        let pins: Vec<&str> = [
+            "certFingerprint",
+            "cert-fingerprint",
+            "cert_fingerprint",
+            "certificateFingerprint",
+            "server-cert-fingerprint",
+            "pinSHA256",
+            "pcs",
+        ]
+        .iter()
+        .filter_map(|k| qget(q, &[k]))
+        .collect();
+        if let Some(pin) = pins.first() {
+            security.insert("certFingerprint".into(), json!(pin));
+            if let Some(other) = pins.iter().find(|p| !p.eq_ignore_ascii_case(pin)) {
+                security.insert("pinSHA256".into(), json!(other));
+            }
+        }
+    }
     if !quic
         && security.get("fingerprint").is_none()
         && security.get("certFingerprint").is_none()
@@ -3776,11 +7661,29 @@ fn fill_transport_security_for(
             security.insert("realityShortIds".into(), json!([sid]));
         }
     }
-    if let Some(ech) = qget(q, &["ech", "ech-config", "echConfig"]) {
-        security.insert(
-            "ech".into(),
-            json!({ "enabled": true, "config": ech }),
+    {
+        let ech_config = qget(
+            q,
+            &["ech", "ech-config", "echConfig", "ech-opts", "echOpts", "ech_opts"],
         );
+        let ech_query = qget(
+            q,
+            &[
+                "ech-query",
+                "echQuery",
+                "ech_query",
+                "queryServerName",
+                "query-server-name",
+                "query_server_name",
+            ],
+        );
+        if ech_config.is_some() || ech_query.is_some() {
+            let mut ech = serde_json::Map::new();
+            ech.insert("enabled".into(), json!(true));
+            insert_str(&mut ech, "config", ech_config);
+            insert_str(&mut ech, "query_server_name", ech_query);
+            security.insert("ech".into(), Value::Object(ech));
+        }
     }
     let insecure = qbool(
         q,
@@ -3805,7 +7708,19 @@ fn fill_transport_security_for(
 }
 
 pub fn parse_share_link(link: &str) -> Option<ShareNode> {
-    if let Some(rest) = link.strip_prefix("vmess://") {
+    parse_share_link_report(link, &mut Vec::new())
+}
+
+fn parse_share_link_report(
+    link: &str,
+    warnings: &mut Vec<String>,
+) -> Option<ShareNode> {
+    let vmess_rest = if link.len() >= 8 && link[..8].eq_ignore_ascii_case("vmess://") {
+        Some(&link[8..])
+    } else {
+        None
+    };
+    if let Some(rest) = vmess_rest {
         let rest = rest.split('#').next().unwrap_or(rest).trim();
         // URL-style vmess (vmess://uuid@host:port?...) falls through to
         // the generic parser below; only base64 JSON is handled here.
@@ -3816,26 +7731,51 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 .ok()?;
             let obj: Value = serde_json::from_slice(&decoded).ok()?;
             let server = obj.get("add")?.as_str()?.to_string();
-            let port = obj
-                .get("port")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))? as u16;
+            let port = value_i64(&obj, &["port"])
+                .filter(|v| (1..=65535).contains(v))? as u16;
             let name = obj
                 .get("ps")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&server)
                 .to_string();
-            let net = obj.get("net").and_then(|v| v.as_str()).unwrap_or("tcp");
-            let tls = obj.get("tls").and_then(|v| v.as_str()).unwrap_or("");
+            let net_owned = obj
+                .get("net")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp")
+                .trim()
+                .to_ascii_lowercase();
+            let net = net_owned.as_str();
+            let tls_owned = obj
+                .get("tls")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let tls = tls_owned.as_str();
             let mut settings = serde_json::Map::new();
             settings.insert(
                 "uuid".into(),
                 json!(obj.get("id").and_then(|v| v.as_str()).unwrap_or("")),
             );
-            if let Some(aid) = value_i64(&obj, &["aid", "alterId"]) {
+            if let Some(aid) = value_i64(&obj, &["aid", "alterId", "alter_id", "alter-id"]) {
                 settings.insert("alterId".into(), json!(aid));
             }
-            insert_str(&mut settings, "cipher", value_str(&obj, &["scy", "cipher"]));
+            if let Some(c) = value_str(&obj, &["scy", "cipher"]) {
+                settings.insert(
+                    "cipher".into(),
+                    json!(c.trim().to_ascii_lowercase()),
+                );
+            }
+            if let Some(v) = value_bool(&obj, SUPPORT_X25519_MLKEM768_KEYS) {
+                settings.insert("supportX25519Mlkem768".into(), json!(v));
+            } else if let Some(raw) = SUPPORT_X25519_MLKEM768_KEYS
+                .iter()
+                .find_map(|k| obj.get(*k))
+                .filter(|v| !v.is_null())
+            {
+                settings.insert("supportX25519Mlkem768".into(), raw.clone());
+            }
             if let Some(v) = value_bool(&obj, &["udp"]) {
                 settings.insert("udp".into(), json!(v));
             }
@@ -3909,7 +7849,8 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             // also marks Reality.
             let pbk = value_str(&obj, &["pbk", "publicKey", "public-key"]);
             let sec = if tls == "reality"
-                || value_str(&obj, &["security"]) == Some("reality")
+                || value_str(&obj, &["security"])
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("reality"))
                 || pbk.is_some()
             {
                 "reality"
@@ -3920,6 +7861,26 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             };
             security.insert("type".into(), json!(sec));
             insert_str(&mut security, "sni", value_str(&obj, &["sni", "serverName"]));
+            if let (Some(a), Some(b)) = (
+                value_str(&obj, &["sni"]),
+                value_str(&obj, &["serverName"]),
+            ) {
+                if !a.trim().eq_ignore_ascii_case(b.trim()) {
+                    security.insert("serverName".into(), json!(b));
+                }
+            }
+            {
+                let names = value_str_list(
+                    &obj,
+                    &["serverNames", "server-names", "server_names"],
+                );
+                if !names.is_empty() {
+                    if security.get("sni").is_none() {
+                        security.insert("sni".into(), json!(names[0]));
+                    }
+                    security.insert("serverNames".into(), json!(names));
+                }
+            }
             // fp is the uTLS fingerprint; a bare `fingerprint`
             // field is the certificate pin (clash spelling).
             insert_str(&mut security, "fingerprint", value_str(&obj, &["fp"]));
@@ -3928,14 +7889,26 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 security.insert("shortId".into(), json!(sid));
                 security.insert("realityShortIds".into(), json!([sid]));
             }
-            insert_str(
-                &mut security,
-                "certFingerprint",
-                value_str(
-                    &obj,
-                    &["certFingerprint", "pinSHA256", "pcs", "fingerprint"],
-                ),
-            );
+            {
+                let pins: Vec<&str> = [
+                    "certFingerprint",
+                    "cert-fingerprint",
+                    "pinSHA256",
+                    "pcs",
+                    "fingerprint",
+                ]
+                .iter()
+                .filter_map(|k| value_str(&obj, &[k]))
+                .collect();
+                if let Some(pin) = pins.first() {
+                    security.insert("certFingerprint".into(), json!(pin));
+                    if let Some(other) =
+                        pins.iter().find(|p| !p.eq_ignore_ascii_case(pin))
+                    {
+                        security.insert("pinSHA256".into(), json!(other));
+                    }
+                }
+            }
             if let Some(ech) = value_str(&obj, &["ech", "ech-config", "echConfig"]) {
                 security.insert(
                     "ech".into(),
@@ -3949,6 +7922,44 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             if !alpn.is_empty() {
                 security.insert("alpn".into(), json!(alpn));
             }
+            if let Some(v) = value_bool(&obj, &["multiplex", "smux"]) {
+                settings.insert("multiplex".into(), json!(v));
+            }
+            if let Some(opts) = obj
+                .get("multiplexOpts")
+                .or_else(|| obj.get("multiplex-opts"))
+                .or_else(|| obj.get("multiplex_opts"))
+                .filter(|o| o.is_object())
+            {
+                settings.insert("multiplexOpts".into(), opts.clone());
+            }
+            insert_str(&mut settings, "dialerProxy", value_str(&obj, &["dialerProxy", "dialer-proxy"]));
+            insert_str(&mut settings, "detour", value_str(&obj, &["detour"]));
+            warn_unknown_keys(
+                warnings,
+                &name,
+                "vmess link",
+                object_keys(&obj).into_iter(),
+                &[
+                    "v", "ps", "add", "port", "id", "aid", "alterId", "scy", "cipher",
+                    "net", "type", "host", "wsHost", "path", "tls", "sni", "serverName",
+                    "security", "pbk", "publicKey", "public-key", "sid", "shortId",
+                    "short-id", "udp", "packetEncoding", "packet-encoding",
+                    "packet_encoding", "globalPadding", "global-padding",
+                    "global_padding", "authenticatedLength", "authenticated-length",
+                    "authenticated_length", "headers", "maxEarlyData", "max-early-data",
+                    "max_early_data", "earlyDataHeaderName", "early-data-header-name",
+                    "early_data_header_name", "authority", "multiMode", "multi-mode",
+                    "multi_mode", "fp", "certFingerprint", "pinSHA256", "pcs",
+                    "fingerprint", "ech", "ech-config", "echConfig", "allowInsecure",
+                    "insecure", "skip-cert-verify", "alpn", "serviceName",
+                    "dialerProxy", "dialer-proxy", "detour", "multiplex", "smux",
+                    "multiplexOpts", "multiplex-opts", "multiplex_opts",
+                    "supportX25519Mlkem768", "support-x25519mlkem768",
+                    "support_x25519_mlkem768", "serverNames", "server-names",
+                    "server_names", "cert-fingerprint",
+                ],
+            );
             return Some(ShareNode {
                 id: 0,
                 name,
@@ -3966,12 +7977,16 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
         }
     }
 
-    let normalized = if let Some(rest) = link.strip_prefix("hy2://") {
-        format!("hysteria2://{rest}")
-    } else if let Some(rest) = link.strip_prefix("shadowsocks://") {
-        format!("ss://{rest}")
-    } else {
-        link.to_string()
+    let normalized = {
+        let (scheme_raw, rest) = link.split_once("://").unwrap_or(("", link));
+        match scheme_raw.trim().to_ascii_lowercase().as_str() {
+            "hy2" | "hysteria2" => format!("hysteria2://{rest}"),
+            "shadowsocks" | "ss" => format!("ss://{rest}"),
+            "socks5" => format!("socks://{rest}"),
+            "naive+https" => format!("naive://{rest}"),
+            other if !other.is_empty() => format!("{other}://{rest}"),
+            _ => link.to_string(),
+        }
     };
     let url = Url::parse(&normalized).ok()?;
     let scheme = url.scheme().to_ascii_lowercase();
@@ -3980,7 +7995,9 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
     // port=9998-9999); the authority normally has none.
     let mieru_first_port = if matches!(scheme.as_str(), "mieru" | "mierus") {
         url.query_pairs()
-            .find(|(k, _)| k == "port")
+            .find(|(k, _)| {
+                matches!(k.as_ref(), "port" | "port_range" | "portRange" | "port-range")
+            })
             .and_then(|(_, v)| {
                 v.split(['-', ':']).next().and_then(|a| a.trim().parse::<u16>().ok())
             })
@@ -4007,9 +8024,167 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
         .or(profile_name)
         .unwrap_or_else(|| format!("{server}:{port}"));
 
-    let mut qmap = std::collections::HashMap::new();
+    let mut qmap: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for (k, v) in url.query_pairs() {
+        // A repeated parameter with a different value has no
+        // honest winner (sni=a&sni=b, password=x&password=y):
+        // skip with a warning naming only the key. Mieru
+        // port=/protocol= repeats are the multi-endpoint form.
+        if let Some(prev) = qmap.get(k.as_ref()) {
+            let mieru_multi = matches!(scheme.as_str(), "mieru" | "mierus")
+                && matches!(k.as_ref(), "port" | "protocol");
+            if !mieru_multi && prev != v.as_ref() && !prev.is_empty() && !v.is_empty() {
+                warnings.push(format!(
+                    "{name}: duplicate parameter {} with conflicting values, node skipped",
+                    warning_token(&k)
+                ));
+                return None;
+            }
+        }
         qmap.insert(k.to_string(), v.to_string());
+    }
+    // Unknown-key degraded warnings are held back until the node
+    // actually parses: a skipped node must count once (skipped),
+    // not once degraded and once skipped.
+    let mut unknown_warnings: Vec<String> = Vec::new();
+    {
+        // Unknown query keys are named in a degraded warning
+        // instead of vanishing; values are never echoed.
+        const GENERIC: &[&str] = &[
+            "type", "net", "network", "transport", "host", "wsHost", "ws-host",
+            "obfs-host", "path", "obfs-uri", "serviceName", "service-name",
+            "grpc-service-name", "headerType", "mode", "headers", "ws-headers",
+            "wsHeaders", "maxEarlyData", "max-early-data", "max_early_data", "ed",
+            "earlyDataHeaderName", "early-data-header-name",
+            "early_data_header_name", "authority", "multiMode", "multi-mode",
+            "multi_mode", "grpc-mode", "grpcMode", "security", "sni", "servername",
+            "serverName", "serverNames", "server-names", "server_names",
+            "peer", "tls-host", "tls-name", "fp",
+            "client-fingerprint", "clientFingerprint", "certFingerprint",
+            "cert-fingerprint", "cert_fingerprint", "certificateFingerprint",
+            "server-cert-fingerprint", "pinSHA256", "pcs",
+            "fingerprint", "pbk", "public-key", "publicKey", "sid", "short-id",
+            "shortId", "ech", "ech-config", "echConfig", "ech-opts", "echOpts",
+            "ech_opts", "ech-query", "echQuery", "ech_query", "queryServerName",
+            "query-server-name", "query_server_name", "insecure",
+            "allowInsecure", "allow-insecure", "skip-cert-verify",
+            "skipCertVerify", "tls-verification", "alpn", "tls", "udp",
+            "dialerProxy", "dialer-proxy", "detour", "multiplex", "smux",
+            "multiplexProtocol", "multiplex-protocol", "multiplex_protocol",
+            "multiplexPadding", "multiplex-padding", "multiplex_padding",
+            "multiplexMaxConnections", "multiplex-max-connections",
+            "multiplex_max_connections", "multiplexMinStreams",
+            "multiplex-min-streams", "multiplex_min_streams",
+            "multiplexMaxStreams", "multiplex-max-streams",
+            "multiplex_max_streams", "multiplexBrutal", "multiplex-brutal",
+            "multiplex_brutal", "multiplexBrutalUp", "multiplex-brutal-up",
+            "supportX25519Mlkem768", "support-x25519mlkem768",
+            "support_x25519_mlkem768", "supportX25519MLKEM768",
+            "multiplex_brutal_up", "multiplexBrutalDown",
+            "multiplex-brutal-down", "multiplex_brutal_down",
+        ];
+        let extra: &[&str] = match scheme.as_str() {
+            "vless" => &[
+                "flow", "encryption", "decryption", "encryption-mode",
+                "encryptionMode", "encryption_mode", "encryption-rtt",
+                "encryptionRtt", "encryption_rtt", "encryption-public-keys",
+                "encryptionPublicKeys", "encryption_public_keys",
+                "packetEncoding", "packet-encoding",
+                "packet_encoding", "supportX25519Mlkem768",
+                "support-x25519mlkem768", "supportX25519MLKEM768",
+            ],
+            "vmess" => &[
+                "alterId", "aid", "scy", "cipher", "encryption", "packetEncoding",
+                "packet-encoding", "packet_encoding", "globalPadding",
+                "global-padding", "global_padding", "authenticatedLength",
+                "authenticated-length", "authenticated_length",
+            ],
+            "hysteria2" => &[
+                "obfs", "obfs-password", "obfsPassword", "obfs_password",
+                "gecko-password", "geckoPassword", "salamander-password",
+                "salamanderPassword", "mport", "ports",
+                "port-hopping", "portHopping", "up", "upmbps", "upMbps",
+                "up_mbps", "up-mbps", "upload-bandwidth", "uploadBandwidth",
+                "upload_bandwidth", "down", "downmbps", "downMbps",
+                "down_mbps", "down-mbps", "download-bandwidth",
+                "downloadBandwidth", "download_bandwidth",
+                "hop-interval", "hopInterval", "hop_interval",
+                "port-hopping-interval", "bbr-profile", "bbrProfile", "bbr_profile",
+                "ignore-client-bandwidth", "ignoreClientBandwidth",
+                "ignore_client_bandwidth", "obfs-min-packet-size",
+                "obfs-max-packet-size", "gecko-min-packet-size",
+                "gecko-max-packet-size", "minPacketSize", "maxPacketSize",
+                "obfsMinPacketSize", "obfsMaxPacketSize", "geckoMinPacketSize",
+                "geckoMaxPacketSize", "obfs_min_packet_size",
+                "obfs_max_packet_size", "gecko_min_packet_size",
+                "gecko_max_packet_size", "min_packet_size", "max_packet_size",
+                "min-packet-size", "max-packet-size",
+            ],
+            "anytls" => &[
+                "idle-session-check-interval", "idle_session_check_interval",
+                "idleSessionCheckInterval", "idle-session-timeout",
+                "idle_session_timeout", "idleSessionTimeout", "min-idle-session",
+                "min_idle_session", "minIdleSession",
+            ],
+            "ss" => &[
+                "plugin", "obfs", "udpOverTcp", "udp-over-tcp", "udp_over_tcp",
+                "uot", "tcpFastOpen", "tcp-fast-open", "tcp_fast_open", "tfo",
+                "udpOverTcpVersion", "udp-over-tcp-version",
+                "udp_over_tcp_version", "uotVersion", "multiplexProtocol",
+                "multiplexPadding", "multiplexMaxConnections",
+                "multiplexMinStreams", "multiplexMaxStreams",
+            ],
+            "tuic" => &[
+                "congestion_control", "congestionControl", "congestion",
+                "udp_relay_mode", "udpRelayMode", "disable_sni", "disable-sni",
+                "disableSni", "reduce_rtt", "reduce-rtt", "zero_rtt", "zeroRtt",
+                "zero_rtt_handshake", "udp_over_stream", "udp-over-stream",
+                "udpOverStream", "heartbeat", "heartbeat-interval", "auth-timeout",
+                "auth_timeout", "authTimeout", "mport", "ports", "port-hopping",
+                "hop-interval", "hopInterval",
+            ],
+            "snell" => &[
+                "psk", "password", "version", "snellVersion", "obfs", "obfsHost",
+                "mode", "snellMode", "obfsUri", "reuse", "userkey", "userKey",
+                "user-key",
+            ],
+            "naive" | "naive+https" => &[
+                "username", "user", "quic", "udpOverTcp", "udp-over-tcp",
+                "udp_over_tcp", "congestionControl", "congestion-control",
+                "quic_congestion_control", "extraHeaders", "extra-headers",
+                "extra_headers", "insecureConcurrency", "insecure-concurrency",
+                "insecure_concurrency", "streamReceiveWindow",
+                "stream-receive-window", "stream_receive_window",
+            ],
+            "mieru" | "mierus" => &[
+                "profile", "port", "port_range", "portRange", "port-range",
+                "protocol", "multiplexing",
+                "mieruMultiplexing", "handshake-mode", "handshakeMode",
+                "mieruHandshakeMode", "mtu", "traffic-pattern", "trafficPattern",
+                "traffic_pattern",
+                "dns-strategy", "dnsStrategy", "listen", "username", "user",
+            ],
+            "wireguard" | "wg" => &[
+                "publickey", "peerPublicKey", "presharedkey", "preSharedKey",
+                "presharedKey", "peerPreSharedKey", "pre-shared-key",
+                "preshared-key", "peer-pre-shared-key", "pre_shared_key", "psk", "address", "ip", "peerAddress", "self-ip",
+                "dns", "dns-server", "dnsServer", "dnsServers", "dns-servers",
+                "dns_servers", "allowedips", "allowedIps", "allowedIPs",
+                "allowed-ips", "allowed_ips",
+                "reserved", "mtu", "keepalive", "persistentKeepalive",
+                "persistent-keepalive",
+            ],
+            _ => &["username", "user"],
+        };
+        let known: Vec<&str> = GENERIC.iter().chain(extra.iter()).copied().collect();
+        warn_unknown_keys(
+            &mut unknown_warnings,
+            &name,
+            "share link",
+            qmap.keys().cloned(),
+            &known,
+        );
     }
     let user = urlencoding::decode(url.username())
         .map(|s| s.into_owned())
@@ -4048,7 +8223,7 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
         remark: String::new(),
     };
 
-    match scheme.as_str() {
+    let mut parsed = match scheme.as_str() {
         "vless" | "vmess" | "trojan" | "hysteria2" | "anytls" => {
             let mut settings = serde_json::Map::new();
             match scheme.as_str() {
@@ -4056,6 +8231,18 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     settings.insert("uuid".into(), json!(user));
                     insert_str(&mut settings, "flow", qget(&qmap, &["flow"]));
                     insert_str(&mut settings, "encryption", qget(&qmap, &["encryption"]));
+                    // Encryption parts (any alias) preserved as
+                    // parts, never spliced into a client string;
+                    // without `encryption` the node is
+                    // missing-client and subscriptions skip it.
+                    for (key, aliases) in [
+                        ("decryption", &["decryption"][..]),
+                        ("encryptionMode", &["encryption-mode", "encryptionMode", "encryption_mode"][..]),
+                        ("encryptionRtt", &["encryption-rtt", "encryptionRtt", "encryption_rtt"][..]),
+                        ("encryptionPublicKeys", &["encryption-public-keys", "encryptionPublicKeys", "encryption_public_keys"][..]),
+                    ] {
+                        insert_str(&mut settings, key, qget(&qmap, aliases));
+                    }
                     if let Some(v) = qget(
                         &qmap,
                         &["packetEncoding", "packet-encoding", "packet_encoding"],
@@ -4081,16 +8268,17 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 }
                 "vmess" => {
                     settings.insert("uuid".into(), json!(user));
-                    if let Some(aid) = qget(&qmap, &["alterId", "aid"])
-                        .and_then(|v| v.parse::<i64>().ok())
+                    if let Some(aid) = qget(&qmap, &["alterId", "aid", "alter_id", "alter-id"])
+                        .and_then(parse_i64_str)
                     {
                         settings.insert("alterId".into(), json!(aid));
                     }
-                    insert_str(
-                        &mut settings,
-                        "cipher",
-                        qget(&qmap, &["scy", "cipher", "encryption"]),
-                    );
+                    if let Some(c) = qget(&qmap, &["scy", "cipher", "encryption"]) {
+                        settings.insert(
+                            "cipher".into(),
+                            json!(c.trim().to_ascii_lowercase()),
+                        );
+                    }
                     if let Some(v) = qget(
                         &qmap,
                         &["packetEncoding", "packet-encoding", "packet_encoding"],
@@ -4130,6 +8318,21 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     settings.insert("password".into(), json!(password));
                 }
             }
+            if matches!(scheme.as_str(), "vless" | "vmess" | "trojan") {
+                const SUPPORT_PARAMS: &[&str] = &[
+                    "supportX25519Mlkem768",
+                    "support-x25519mlkem768",
+                    "support_x25519_mlkem768",
+                    "supportX25519MLKEM768",
+                ];
+                if let Some(v) = qbool(&qmap, SUPPORT_PARAMS) {
+                    settings.insert("supportX25519Mlkem768".into(), json!(v));
+                } else if let Some(raw) = qget(&qmap, SUPPORT_PARAMS) {
+                    // Unparsable stays verbatim: the invalid check
+                    // skips/warns instead of defaulting on.
+                    settings.insert("supportX25519Mlkem768".into(), json!(raw));
+                }
+            }
             if scheme == "anytls" {
                 for (key, aliases) in [
                     ("idleSessionCheckInterval", &["idle-session-check-interval", "idle_session_check_interval", "idleSessionCheckInterval"][..]),
@@ -4147,17 +8350,42 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             if scheme == "hysteria2" {
                 // Reality does not exist on QUIC: reject the link
                 // instead of importing a node that cannot connect.
-                if qget(&qmap, &["security"]) == Some("reality")
+                if qget(&qmap, &["security"])
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("reality"))
                     || qget(&qmap, &["pbk", "public-key", "publicKey"]).is_some()
                 {
                     return None;
                 }
-                insert_str(&mut settings, "obfs", qget(&qmap, &["obfs"]));
-                insert_str(&mut settings, "obfsType", qget(&qmap, &["obfs"]));
+                // Type-specific password spellings imply their
+                // type; both present (or contradicting obfs=) is
+                // kept as a conflict for the unusable check
+                // instead of one silently winning.
+                let gecko_pw = qget(&qmap, &["gecko-password", "geckoPassword"]);
+                let salamander_pw =
+                    qget(&qmap, &["salamander-password", "salamanderPassword"]);
+                if let Some(pw) = gecko_pw {
+                    settings.insert("geckoPassword".into(), json!(pw));
+                }
+                if let Some(pw) = salamander_pw {
+                    settings.insert("salamanderPassword".into(), json!(pw));
+                }
+                let declared_obfs = qget(&qmap, &["obfs"])
+                    .map(|v| v.trim().to_ascii_lowercase());
+                let obfs_type = declared_obfs.clone().or_else(|| {
+                    if gecko_pw.is_some() && salamander_pw.is_none() {
+                        Some("gecko".into())
+                    } else if salamander_pw.is_some() && gecko_pw.is_none() {
+                        Some("salamander".into())
+                    } else {
+                        None
+                    }
+                });
+                insert_str(&mut settings, "obfs", obfs_type.as_deref());
+                insert_str(&mut settings, "obfsType", obfs_type.as_deref());
                 insert_str(
                     &mut settings,
                     "obfsPassword",
-                    qget(&qmap, &["obfs-password", "obfsPassword"]),
+                    qget(&qmap, &["obfs-password", "obfsPassword", "obfs_password"]),
                 );
                 insert_str(
                     &mut settings,
@@ -4165,10 +8393,10 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     qget(&qmap, &["mport", "ports", "port-hopping", "portHopping"]),
                 );
                 for (key, aliases) in [
-                    ("up", &["up", "upmbps", "upload-bandwidth"][..]),
+                    ("up", &["up", "upmbps", "upMbps", "up_mbps", "up-mbps", "upload-bandwidth", "uploadBandwidth", "upload_bandwidth"][..]),
                     (
                         "down",
-                        &["down", "downmbps", "download-bandwidth", "downloadBandwidth"][..],
+                        &["down", "downmbps", "downMbps", "down_mbps", "down-mbps", "download-bandwidth", "downloadBandwidth", "download_bandwidth"][..],
                     ),
                 ] {
                     if let Some(raw) = qget(&qmap, aliases) {
@@ -4199,14 +8427,62 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 );
                 if let Some(v) = qbool(
                     &qmap,
-                    &["ignore-client-bandwidth", "ignoreClientBandwidth"],
+                    &[
+                        "ignore-client-bandwidth",
+                        "ignoreClientBandwidth",
+                        "ignore_client_bandwidth",
+                    ],
                 ) {
                     settings.insert("ignoreClientBandwidth".into(), json!(v));
+                }
+                for (key, aliases) in [
+                    (
+                        "obfsMinPacketSize",
+                        &[
+                            "obfs-min-packet-size", "gecko-min-packet-size",
+                            "minPacketSize", "obfsMinPacketSize",
+                            "geckoMinPacketSize", "obfs_min_packet_size",
+                            "gecko_min_packet_size", "min_packet_size",
+                            "min-packet-size",
+                        ][..],
+                    ),
+                    (
+                        "obfsMaxPacketSize",
+                        &[
+                            "obfs-max-packet-size", "gecko-max-packet-size",
+                            "maxPacketSize", "obfsMaxPacketSize",
+                            "geckoMaxPacketSize", "obfs_max_packet_size",
+                            "gecko_max_packet_size", "max_packet_size",
+                            "max-packet-size",
+                        ][..],
+                    ),
+                ] {
+                    if let Some(raw) = qget(&qmap, aliases) {
+                        // Unparsable sizes stay verbatim so the
+                        // obfs-usable check skips/warns.
+                        match raw.trim().parse::<i64>() {
+                            Ok(v) => {
+                                settings.insert(key.into(), json!(v));
+                            }
+                            Err(_) => {
+                                settings.insert(key.into(), json!(raw));
+                            }
+                        }
+                    }
                 }
             }
             if let Some(v) = qbool(&qmap, &["multiplex", "smux"]) {
                 settings.insert("multiplex".into(), json!(v));
             }
+            if let Some(opts) = multiplex_opts_from_query(&qmap) {
+                settings.insert("multiplexOpts".into(), opts);
+            }
+            insert_str(
+                &mut settings,
+                "dialerProxy",
+                qget(&qmap, &["dialerProxy", "dialer-proxy"]),
+            );
+            insert_str(&mut settings, "detour", qget(&qmap, &["detour"]));
             let (default_net, default_sec) = match scheme.as_str() {
                 "hysteria2" => ("quic", "tls"),
                 "vless" | "vmess" => ("tcp", "none"),
@@ -4274,7 +8550,7 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     "uotVersion",
                 ],
             )
-            .and_then(|v| v.trim().parse::<i64>().ok())
+            .and_then(parse_i64_str)
             {
                 settings.insert("udpOverTcpVersion".into(), json!(v));
             }
@@ -4284,6 +8560,9 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 qget(&qmap, &["dialerProxy", "dialer-proxy"]),
             );
             insert_str(&mut settings, "detour", qget(&qmap, &["detour"]));
+            if let Some(opts) = multiplex_opts_from_query(&qmap) {
+                settings.insert("multiplexOpts".into(), opts);
+            }
             let mut security = serde_json::Map::new();
             security.insert("type".into(), json!("none"));
             if let Some(plugin_raw) = qget(&qmap, &["plugin"]) {
@@ -4336,13 +8615,7 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                         "shadowTlsPassword",
                         opts.get("password").and_then(|v| v.as_str()),
                     );
-                    if let Some(version) = opts
-                        .get("version")
-                        .and_then(|v| v.as_str())
-                        .and_then(|v| v.trim().parse::<i64>().ok())
-                    {
-                        security.insert("shadowTlsVersion".into(), json!(version));
-                    }
+                    insert_shadowtls_version(&mut security, opts.get("version"));
                 } else if let Some((plugin, opts)) = parse_plugin_string(plugin_raw) {
                     settings.insert("plugin".into(), json!(plugin));
                     settings.insert("pluginOpts".into(), Value::Object(opts));
@@ -4432,6 +8705,12 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     settings.insert("hopInterval".into(), json!(format!("{secs}s")));
                 }
             }
+            insert_str(
+                &mut settings,
+                "dialerProxy",
+                qget(&qmap, &["dialerProxy", "dialer-proxy"]),
+            );
+            insert_str(&mut settings, "detour", qget(&qmap, &["detour"]));
             let mut transport = serde_json::Map::new();
             let mut security = serde_json::Map::new();
             fill_transport_security_for(
@@ -4484,6 +8763,12 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             if let Some(v) = qbool(&qmap, &["udp"]) {
                 settings.insert("udp".into(), json!(v));
             }
+            insert_str(
+                &mut settings,
+                "dialerProxy",
+                qget(&qmap, &["dialerProxy", "dialer-proxy"]),
+            );
+            insert_str(&mut settings, "detour", qget(&qmap, &["detour"]));
             let mut transport = serde_json::Map::new();
             transport.insert("type".into(), json!("tcp"));
             let mut security = serde_json::Map::new();
@@ -4531,13 +8816,13 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     "mieruHandshakeMode",
                     qget(&qmap, &["handshake-mode", "handshakeMode", "mieruHandshakeMode"]),
                 );
-                if let Some(mtu) = qget(&qmap, &["mtu"]).and_then(|v| v.parse::<i64>().ok()) {
+                if let Some(mtu) = qget(&qmap, &["mtu"]).and_then(parse_i64_str) {
                     settings.insert("mtu".into(), json!(mtu));
                 }
                 insert_str(
                     &mut settings,
                     "trafficPattern",
-                    qget(&qmap, &["traffic-pattern", "trafficPattern"]),
+                    qget(&qmap, &["traffic-pattern", "trafficPattern", "traffic_pattern"]),
                 );
                 insert_str(
                     &mut settings,
@@ -4545,9 +8830,23 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     qget(&qmap, &["dns-strategy", "dnsStrategy"]),
                 );
                 insert_str(&mut settings, "listen", qget(&qmap, &["listen"]));
-                // A port range rides port=9998-9999; the node port
-                // is the range start, the range itself is kept.
-                if let Some(range) = qget(&qmap, &["port"]).filter(|v| v.contains('-')) {
+                // A port range rides port=9998-9999 (or the
+                // port_range/portRange/port-range aliases, all
+                // normalised to settings.portRange); the node
+                // port is the range start, the range is kept.
+                if let Some(range) = qget(
+                    &qmap,
+                    &["port_range", "portRange", "port-range"],
+                )
+                .filter(|v| !v.trim().is_empty())
+                {
+                    settings.insert(
+                        "portRange".into(),
+                        json!(range.trim().replace(':', "-")),
+                    );
+                } else if let Some(range) =
+                    qget(&qmap, &["port"]).filter(|v| v.contains('-'))
+                {
                     settings.insert("portRange".into(), json!(range));
                 }
             }
@@ -4563,20 +8862,42 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     "congestionControl",
                     qget(&qmap, &["congestionControl", "congestion-control", "quic_congestion_control"]),
                 );
-                if let Some(raw) = qget(&qmap, &["extraHeaders", "extra-headers"]) {
+                if let Some(raw) = qget(&qmap, &["extraHeaders", "extra-headers", "extra_headers"]) {
                     if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) {
                         settings.insert("extraHeaders".into(), Value::Object(obj));
                     }
                 }
-                if let Some(v) = qget(&qmap, &["insecureConcurrency", "insecure-concurrency"])
-                    .and_then(|v| v.parse::<i64>().ok())
+                if let Some(v) = qget(&qmap, &["insecureConcurrency", "insecure-concurrency", "insecure_concurrency"])
+                    .and_then(parse_i64_str)
                 {
                     settings.insert("insecureConcurrency".into(), json!(v));
+                }
+                if let Some(v) = qget(
+                    &qmap,
+                    &["streamReceiveWindow", "stream-receive-window", "stream_receive_window"],
+                )
+                .and_then(parse_i64_str)
+                {
+                    settings.insert("streamReceiveWindow".into(), json!(v));
                 }
             }
             if let Some(v) = qbool(&qmap, &["udp"]) {
                 settings.insert("udp".into(), json!(v));
             }
+            if protocol != "mieru" {
+                if let Some(v) = qbool(&qmap, &["multiplex", "smux"]) {
+                    settings.insert("multiplex".into(), json!(v));
+                }
+                if let Some(opts) = multiplex_opts_from_query(&qmap) {
+                    settings.insert("multiplexOpts".into(), opts);
+                }
+            }
+            insert_str(
+                &mut settings,
+                "dialerProxy",
+                qget(&qmap, &["dialerProxy", "dialer-proxy"]),
+            );
+            insert_str(&mut settings, "detour", qget(&qmap, &["detour"]));
             let default_sec = if matches!(scheme.as_str(), "https" | "naive" | "naive+https") {
                 "tls"
             } else {
@@ -4623,7 +8944,7 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                 "preSharedKey",
                 qget(
                     &qmap,
-                    &["presharedkey", "preSharedKey", "pre-shared-key", "psk"],
+                    &["presharedkey", "preSharedKey", "presharedKey", "peerPreSharedKey", "pre-shared-key", "preshared-key", "peer-pre-shared-key", "pre_shared_key", "psk"],
                 ),
             );
             if let Some(addr) = qget(&qmap, &["address", "ip", "peerAddress", "self-ip"]) {
@@ -4637,8 +8958,24 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     settings.insert("peerAddress".into(), json!(list[0]));
                 }
             }
-            insert_str(&mut settings, "dns", qget(&qmap, &["dns", "dns-server"]));
-            if let Some(allowed) = qget(&qmap, &["allowedips", "allowedIps", "allowed-ips"]) {
+            insert_str(
+                &mut settings,
+                "dns",
+                qget(
+                    &qmap,
+                    &[
+                        "dns", "dns-server", "dnsServer", "dnsServers",
+                        "dns-servers", "dns_servers",
+                    ],
+                ),
+            );
+            if let Some(allowed) = qget(
+                &qmap,
+                &[
+                    "allowedips", "allowedIps", "allowedIPs", "allowed-ips",
+                    "allowed_ips",
+                ],
+            ) {
                 let list: Vec<&str> = allowed
                     .split(',')
                     .map(|x| x.trim())
@@ -4660,7 +8997,7 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
                     &["keepalive", "persistentKeepalive", "persistent-keepalive"][..],
                 ),
             ] {
-                if let Some(v) = qget(&qmap, aliases).and_then(|v| v.parse::<i64>().ok()) {
+                if let Some(v) = qget(&qmap, aliases).and_then(parse_i64_str) {
                     settings.insert(key.into(), json!(v));
                 }
             }
@@ -4674,7 +9011,26 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
             Some(node("wireguard", settings, transport, security))
         }
         _ => None,
+    };
+    if parsed.is_some() {
+        warnings.extend(unknown_warnings);
     }
+    if let Some(node) = parsed.as_mut() {
+        // Chain target rides every scheme, not just ss.
+        if let Some(obj) = node.settings.as_object_mut() {
+            if obj.get("dialerProxy").is_none() {
+                if let Some(v) = qget(&qmap, &["dialerProxy", "dialer-proxy"]) {
+                    obj.insert("dialerProxy".into(), json!(v));
+                }
+            }
+            if obj.get("detour").is_none() {
+                if let Some(v) = qget(&qmap, &["detour"]) {
+                    obj.insert("detour".into(), json!(v));
+                }
+            }
+        }
+    }
+    parsed
 }
 
 /// All nodes a share link carries. Only mierus links can carry
@@ -4684,7 +9040,14 @@ pub fn parse_share_link(link: &str) -> Option<ShareNode> {
 /// last value silently winning. A port range keeps the range in
 /// settings.portRange with the node port at its start.
 pub fn parse_share_links(link: &str) -> Vec<ShareNode> {
-    let Some(base) = parse_share_link(link) else {
+    parse_share_links_report(link, &mut Vec::new())
+}
+
+fn parse_share_links_report(
+    link: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<ShareNode> {
+    let Some(base) = parse_share_link_report(link, warnings) else {
         return Vec::new();
     };
     if base.protocol != "mieru" {
@@ -4746,14 +9109,25 @@ pub fn parse_share_links(link: &str) -> Vec<ShareNode> {
 }
 
 fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
-    let typ = p.get("type")?.as_str()?.to_ascii_lowercase();
+    parse_clash_proxy_report(p, &mut Vec::new())
+}
+
+fn parse_clash_proxy_report(
+    p: &Value,
+    warnings_out: &mut Vec<String>,
+) -> Option<ShareNode> {
+    // Held back until the node parses: a skipped entry counts
+    // once (skipped), not degraded + skipped.
+    let mut local_warnings: Vec<String> = Vec::new();
+    let warnings = &mut local_warnings;
+    let typ = p.get("type")?.as_str()?.trim().to_ascii_lowercase();
     let server = p.get("server")?.as_str()?.to_string();
     // mieru may carry only port-range (mihomo allows omitting
     // port); hysteria2/tuic only ports. The node port is the
     // range start, the range itself is kept in settings.
     let port = match value_i64(p, &["port"]) {
         Some(port) => port as u16,
-        None => value_str(p, &["port-range", "portRange", "ports", "mport"])
+        None => value_str(p, &["port-range", "portRange", "port_range", "ports", "mport"])
             .and_then(|r| {
                 r.split(['-', ':', ','])
                     .next()
@@ -4778,7 +9152,186 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         other => other,
     }
     .to_string();
+    warn_unknown_keys(
+        warnings,
+        &name,
+        "clash",
+        object_keys(p).into_iter(),
+        &[
+            "name", "type", "server", "port", "ports", "port-range", "portRange",
+            "mport", "udp", "uuid", "alterId", "alter-id", "alter_id", "aid", "token", "cipher",
+            "method", "password", "psk", "username", "user", "flow",
+            "packet-encoding", "packetEncoding", "packet_encoding", "encryption",
+            "decryption", "encryptionMode", "encryption-mode", "encryption_mode",
+            "encryptionRtt", "encryption-rtt", "encryption_rtt",
+            "encryptionPublicKeys", "encryption-public-keys",
+            "encryption_public_keys",
+            "transport", "network", "multiplexing", "mieruMultiplexing",
+            "handshake-mode", "handshakeMode", "mieruHandshakeMode", "private-key",
+            "privateKey", "public-key", "publicKey", "peerPublicKey", "peerAddress",
+            "ip", "ipv6", "address", "allowed-ips", "allowedIps", "allowedIPs",
+            "allowed_ips", "mtu", "tls",
+            "servername", "sni", "serverName", "serverNames", "server-names",
+            "server_names", "alpn", "fingerprint",
+            "client-fingerprint", "fp", "certFingerprint", "cert-fingerprint",
+            "server-cert-fingerprint", "pinSHA256", "pcs",
+            "gecko-password", "geckoPassword", "salamander-password",
+            "salamanderPassword", "shadow-tls-password", "shadow-tls-pass",
+            "shadow-tls-host", "support_x25519_mlkem768",
+            "skip-cert-verify", "insecure", "obfs", "obfs-password", "obfsPassword", "obfs_password",
+            "obfs-opts", "obfs-min-packet-size", "obfs-max-packet-size",
+            "gecko-min-packet-size", "gecko-max-packet-size", "up", "down",
+            "up_mbps", "down_mbps", "upMbps", "downMbps", "up-mbps", "down-mbps",
+            "upload-bandwidth", "download-bandwidth", "uploadBandwidth",
+            "downloadBandwidth", "upload_bandwidth", "download_bandwidth",
+            "obfsMinPacketSize", "obfsMaxPacketSize", "geckoMinPacketSize",
+            "geckoMaxPacketSize", "minPacketSize", "maxPacketSize",
+            "obfs_min_packet_size", "obfs_max_packet_size",
+            "gecko_min_packet_size", "gecko_max_packet_size",
+            "min_packet_size", "max_packet_size", "min-packet-size",
+            "max-packet-size", "congestion-controller", "congestionControl",
+            "congestion-control", "udp-relay-mode", "udpRelayMode", "reduce-rtt",
+            "reduceRtt", "zeroRtt", "disable-sni", "disableSni", "disable_sni",
+            "heartbeat-interval", "heartbeat", "auth-timeout", "authTimeout",
+            "request-timeout", "udp-over-stream", "udpOverStream", "udp_over_stream",
+            "idle-session-check-interval", "idle_session_check_interval",
+            "idleSessionCheckInterval", "idle-session-timeout",
+            "idle_session_timeout", "idleSessionTimeout", "min-idle-session",
+            "min_idle_session", "minIdleSession", "plugin", "plugin-opts", "host",
+            "wsHost", "version", "snellVersion", "mode", "snellMode", "reuse",
+            "userkey", "userKey", "user-key", "reality-opts", "short-id",
+            "support-x25519mlkem768", "supportX25519Mlkem768", "ws-opts",
+            "h2-opts", "http-opts", "path", "headers", "grpc-opts",
+            "grpc-service-name", "serviceName", "xhttp-opts", "udp-over-tcp",
+            "udpOverTcp", "udp_over_tcp", "udp-over-tcp-version",
+            "udp_over_tcp_version",
+            "udpOverTcpVersion", "smux", "multiplex", "tfo", "tcpFastOpen",
+            "tcp-fast-open", "tcp_fast_open", "fast-open", "dialer-proxy", "dialerProxy",
+            "ip-version", "ech-opts", "echOpts", "ech_opts", "ech", "shadow-tls-opts",
+            "restls-opts", "restlsOpts", "restls_opts", "jls-opts", "jlsOpts",
+            "jls_opts", "ss-opts", "ss_opts", "ssOpts", "port_range", "global-padding", "globalPadding", "global_padding",
+            "authenticated-length", "authenticatedLength", "authenticated_length",
+            "bbr-profile", "bbrProfile", "bbr_profile", "ignore-client-bandwidth",
+            "ignoreClientBandwidth", "ignore_client_bandwidth", "hop-interval",
+            "hopInterval", "pre-shared-key", "preSharedKey", "preshared-key",
+            "reserved", "persistent-keepalive", "keepalive", "persistentKeepalive",
+            "dns", "dnsServers", "dns-servers", "dns_servers", "dns-server", "dnsServer",
+            "remote-dns-resolve", "remoteDnsResolve", "remote_dns_resolve",
+            "traffic-pattern",
+            "trafficPattern", "traffic_pattern", "dns-strategy", "dnsStrategy",
+            "listen", "quic",
+            "quic-congestion-control", "extra-headers", "extraHeaders",
+            "extra_headers", "insecure-concurrency", "insecureConcurrency",
+            "insecure_concurrency", "stream-receive-window",
+            "streamReceiveWindow", "stream_receive_window", "interface-name",
+            "routing-mark", "multiplexOpts", "multiplex-opts",
+            "multiplex_opts",
+        ],
+    );
+    warn_swallowed_keys(
+        warnings,
+        &name,
+        "clash",
+        p,
+        &["interface-name", "routing-mark"],
+    );
+    if let Some(opts) = p.get("ws-opts") {
+        warn_swallowed_keys(
+            warnings,
+            &name,
+            "clash ws-opts",
+            opts,
+            &["v2ray-http-upgrade-fast-open"],
+        );
+    }
+    if let Some(opts) = p.get("http-opts") {
+        warn_swallowed_keys(warnings, &name, "clash http-opts", opts, &["method"]);
+    }
+    for (opts_key, known) in [
+        (
+            "ws-opts",
+            &[
+                "path", "headers", "max-early-data", "maxEarlyData",
+                "early-data-header-name", "earlyDataHeaderName",
+                "v2ray-http-upgrade", "v2ray-http-upgrade-fast-open",
+            ][..],
+        ),
+        (
+            "grpc-opts",
+            &[
+                "grpc-service-name", "serviceName", "authority", "grpc-authority",
+                "multi-mode", "multiMode", "grpc-user-agent", "user-agent",
+            ][..],
+        ),
+        ("h2-opts", &["path", "host"][..]),
+        ("http-opts", &["path", "host", "headers", "method"][..]),
+        ("xhttp-opts", &["path", "host", "mode"][..]),
+        (
+            "reality-opts",
+            &[
+                "public-key", "publicKey", "short-id", "shortId",
+                "support-x25519mlkem768", "supportX25519Mlkem768",
+                "support_x25519_mlkem768",
+            ][..],
+        ),
+        (
+            "ech-opts",
+            &["enable", "enabled", "config", "query-server-name", "query_server_name"][..],
+        ),
+        (
+            "shadow-tls-opts",
+            &[
+                "password", "shadow-tls-password", "shadow-tls-pass", "version",
+                "host", "handshake-host", "sni", "fingerprint",
+                "client-fingerprint", "fp",
+            ][..],
+        ),
+        (
+            "restls-opts",
+            &["password", "version-hint", "versionHint", "script", "host"][..],
+        ),
+        ("jls-opts", &["username", "user", "password", "host"][..]),
+        ("ss-opts", &["enabled", "enable", "method", "password"][..]),
+        (
+            "smux",
+            &[
+                "enabled", "protocol", "padding", "max-connections",
+                "min-streams", "max-streams", "maxConnections", "minStreams",
+                "maxStreams", "max_connections", "min_streams", "max_streams",
+                "brutal-opts", "brutal", "brutal_opts",
+            ][..],
+        ),
+    ] {
+        if let Some(opts) = p.get(opts_key) {
+            warn_unknown_keys(
+                warnings,
+                &name,
+                &format!("clash {opts_key}"),
+                object_keys(opts).into_iter(),
+                known,
+            );
+        }
+    }
 
+    // smux brutal sub-keys and an obfs-opts block on a protocol
+    // that does not consume it (only snell does) must warn, not
+    // vanish behind the top-level known-key list.
+    if let Some(smux) = p.get("smux") {
+        for brutal_key in ["brutal-opts", "brutal", "brutal_opts"] {
+            if let Some(brutal) = smux.get(brutal_key) {
+                warn_unknown_keys(
+                    warnings,
+                    &name,
+                    "clash smux brutal-opts",
+                    object_keys(brutal).into_iter(),
+                    &["enabled", "up", "down", "up_mbps", "down_mbps", "upMbps", "downMbps", "up-mbps", "down-mbps"],
+                );
+            }
+        }
+    }
+    if protocol != "snell" {
+        warn_swallowed_keys(warnings, &name, "clash", p, &["obfs-opts"]);
+    }
     let mut settings = serde_json::Map::new();
     insert_str(&mut settings, "uuid", value_str(p, &["uuid"]));
     insert_str(
@@ -4797,21 +9350,77 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
     } else {
         insert_str(&mut settings, "method", value_str(p, &["cipher", "method"]));
     }
-    insert_str(&mut settings, "cipher", value_str(p, &["cipher"]));
+    if let Some(c) = value_str(p, &["cipher"]) {
+        // VMess cipher names are lower-case in every client;
+        // ss methods keep their canonical form via method above.
+        let c = if protocol == "vmess" {
+            c.trim().to_ascii_lowercase()
+        } else {
+            c.to_string()
+        };
+        settings.insert("cipher".into(), json!(c));
+    }
     insert_str(&mut settings, "username", value_str(p, &["username", "user"]));
     insert_str(&mut settings, "flow", value_str(p, &["flow"]));
     insert_str(&mut settings, "encryption", value_str(p, &["encryption"]));
-    if let Some(aid) = value_i64(p, &["alterId", "alter-id", "aid"]) {
+    // A non-string encryption/decryption/parts value (YAML
+    // `encryption: true`) is kept verbatim so the missing-client
+    // check can see encryption is on; dropping it here would
+    // silently import the node as plain VLESS.
+    for key in [
+        "encryption",
+        "decryption",
+        "encryptionMode",
+        "encryptionRtt",
+        "encryptionPublicKeys",
+    ] {
+        if settings.get(key).is_none() {
+            if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                settings.insert(key.into(), v.clone());
+            }
+        }
+    }
+    for (alias, key) in [
+        ("encryption-mode", "encryptionMode"),
+        ("encryption_mode", "encryptionMode"),
+        ("encryption-rtt", "encryptionRtt"),
+        ("encryption_rtt", "encryptionRtt"),
+        ("encryption-public-keys", "encryptionPublicKeys"),
+        ("encryption_public_keys", "encryptionPublicKeys"),
+    ] {
+        if settings.get(key).is_none() {
+            if let Some(v) = p.get(alias).filter(|v| !v.is_null()) {
+                settings.insert(key.into(), v.clone());
+            }
+        }
+    }
+    if let Some(aid) = value_i64(p, &["alterId", "alter-id", "alter_id", "aid"]) {
         settings.insert("alterId".into(), json!(aid));
     }
     insert_str(&mut settings, "obfs", value_str(p, &["obfs"]));
     if protocol == "hysteria2" {
         insert_str(&mut settings, "obfsType", value_str(p, &["obfs"]));
+        // Type-specific password spellings imply their type;
+        // both present stays a conflict (node_obfs_password_conflict).
+        if let Some(pw) = value_str(p, &["gecko-password", "geckoPassword"]) {
+            settings.insert("geckoPassword".into(), json!(pw));
+            if settings.get("obfsType").is_none() {
+                settings.insert("obfs".into(), json!("gecko"));
+                settings.insert("obfsType".into(), json!("gecko"));
+            }
+        }
+        if let Some(pw) = value_str(p, &["salamander-password", "salamanderPassword"]) {
+            settings.insert("salamanderPassword".into(), json!(pw));
+            if settings.get("obfsType").is_none() {
+                settings.insert("obfs".into(), json!("salamander"));
+                settings.insert("obfsType".into(), json!("salamander"));
+            }
+        }
     }
     insert_str(
         &mut settings,
         "obfsPassword",
-        value_str(p, &["obfs-password", "obfsPassword"]),
+        value_str(p, &["obfs-password", "obfsPassword", "obfs_password"]),
     );
     insert_str(
         &mut settings,
@@ -4821,24 +9430,27 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
     insert_str(
         &mut settings,
         "congestionControl",
-        value_str(p, &["congestion-controller", "congestionControl"]),
+        value_str(p, TUIC_CONGESTION_KEYS),
     );
     insert_str(
         &mut settings,
         "udpRelayMode",
-        value_str(p, &["udp-relay-mode", "udpRelayMode"]),
+        value_str(p, TUIC_UDP_RELAY_KEYS),
     );
-    if let Some(v) = value_bool(p, &["disable-sni", "disableSni"]) {
+    if let Some(v) = value_bool(p, &["disable-sni", "disableSni", "disable_sni"]) {
         settings.insert("disableSni".into(), json!(v));
     }
-    if let Some(v) = value_bool(p, &["reduce-rtt", "reduceRtt", "zeroRtt"]) {
+    if let Some(v) = value_bool(p, &["reduce-rtt", "reduceRtt", "reduce_rtt", "zeroRtt", "zero_rtt", "zero-rtt", "zeroRttHandshake", "zero_rtt_handshake", "zero-rtt-handshake"]) {
         settings.insert("zeroRtt".into(), json!(v));
         settings.insert("reduceRtt".into(), json!(v));
     }
     // Bandwidth: integer Mbps or a "30 Mbps" string; stored as the
     // canonical Mbps string.
-    for key in ["up", "down"] {
-        if let Some(raw) = p.get(key) {
+    for (key, aliases) in [
+        ("up", &["up", "up_mbps", "upMbps", "up-mbps", "upload-bandwidth", "uploadBandwidth", "upload_bandwidth"][..]),
+        ("down", &["down", "down_mbps", "downMbps", "down-mbps", "download-bandwidth", "downloadBandwidth", "download_bandwidth"][..]),
+    ] {
+        if let Some(raw) = aliases.iter().find_map(|a| p.get(a)) {
             if let Some(mbps) = parse_bandwidth_mbps(raw) {
                 settings.insert(key.into(), json!(mbps.to_string()));
             } else if let Some(s) = raw.as_str().filter(|s| !s.is_empty()) {
@@ -4876,10 +9488,35 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         insert_str(
             &mut settings,
             "bbrProfile",
-            value_str(p, &["bbr-profile", "bbrProfile"]),
+            value_str(p, &["bbr-profile", "bbrProfile", "bbr_profile"]),
         );
-        if let Some(v) = value_bool(p, &["ignore-client-bandwidth", "ignoreClientBandwidth"]) {
+        if let Some(v) = value_bool(
+            p,
+            &[
+                "ignore-client-bandwidth",
+                "ignoreClientBandwidth",
+                "ignore_client_bandwidth",
+            ],
+        ) {
             settings.insert("ignoreClientBandwidth".into(), json!(v));
+        }
+        for (key, aliases) in [
+            (
+                "obfsMinPacketSize",
+                &["obfs-min-packet-size", "gecko-min-packet-size", "obfsMinPacketSize", "geckoMinPacketSize", "minPacketSize", "obfs_min_packet_size", "gecko_min_packet_size", "min_packet_size", "min-packet-size"][..],
+            ),
+            (
+                "obfsMaxPacketSize",
+                &["obfs-max-packet-size", "gecko-max-packet-size", "obfsMaxPacketSize", "geckoMaxPacketSize", "maxPacketSize", "obfs_max_packet_size", "gecko_max_packet_size", "max_packet_size", "max-packet-size"][..],
+            ),
+        ] {
+            if let Some(v) = value_i64(p, aliases) {
+                settings.insert(key.into(), json!(v));
+            } else if let Some(raw) =
+                aliases.iter().find_map(|a| p.get(a)).filter(|v| !v.is_null())
+            {
+                settings.insert(key.into(), raw.clone());
+            }
         }
     }
     if protocol == "tuic" {
@@ -4896,32 +9533,63 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
                 settings.insert("authTimeout".into(), json!(secs));
             }
         }
-        if let Some(v) = value_bool(p, &["udp-over-stream", "udpOverStream"]) {
+        if let Some(v) = value_bool(p, &["udp-over-stream", "udpOverStream", "udp_over_stream"]) {
             settings.insert("udpOverStream".into(), json!(v));
         }
+        // mihomo request-timeout is milliseconds.
+        if settings.get("authTimeout").is_none() {
+            if let Some(ms) = value_i64(p, &["request-timeout"]) {
+                settings.insert("authTimeout".into(), json!((ms / 1000).max(1)));
+            }
+        }
+        insert_str(
+            &mut settings,
+            "bbrProfile",
+            value_str(p, &["bbr-profile", "bbrProfile", "bbr_profile"]),
+        );
     }
     if protocol == "vmess" {
-        if let Some(v) = value_str(p, &["packet-encoding", "packetEncoding"]) {
+        if let Some(v) = value_str(
+            p,
+            &["packet-encoding", "packetEncoding", "packet_encoding"],
+        ) {
             settings.insert(
                 "packetEncoding".into(),
                 json!(normalize_packet_encoding(Some(v))),
             );
         }
-        if let Some(v) = value_bool(p, &["global-padding", "globalPadding"]) {
+        if let Some(v) = value_bool(
+            p,
+            &["global-padding", "globalPadding", "global_padding"],
+        ) {
             settings.insert("globalPadding".into(), json!(v));
         }
-        if let Some(v) = value_bool(p, &["authenticated-length", "authenticatedLength"]) {
+        if let Some(v) = value_bool(
+            p,
+            &[
+                "authenticated-length",
+                "authenticatedLength",
+                "authenticated_length",
+            ],
+        ) {
             settings.insert("authenticatedLength".into(), json!(v));
         }
     }
     if protocol == "trojan" {
-        if let Some(opts) = p.get("ss-opts") {
+        if let Some(opts) = ["ss-opts", "ss_opts", "ssOpts"]
+            .iter()
+            .find_map(|k| p.get(k).filter(|v| !v.is_null()))
+        {
             let mut ss = serde_json::Map::new();
             ss.insert(
                 "enabled".into(),
-                json!(value_bool(opts, &["enabled"]).unwrap_or(true)),
+                json!(value_bool(opts, &["enabled", "enable"]).unwrap_or(true)),
             );
-            insert_str(&mut ss, "method", value_str(opts, &["method"]));
+            insert_str(
+                &mut ss,
+                "method",
+                value_str(opts, &["method", "cipher"]),
+            );
             insert_str(&mut ss, "password", value_str(opts, &["password"]));
             settings.insert("ssOpts".into(), Value::Object(ss));
         }
@@ -4941,6 +9609,15 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         if let Some(ip) = value_str(p, &["ipv6"]) {
             addresses.push(ip.to_string());
         }
+        // A comma-separated dual-stack peerAddress splits into
+        // its v4/v6 halves instead of one unusable address.
+        if let Some(peer) = value_str(p, &["peerAddress"]) {
+            for addr in peer.split(',').map(|a| a.trim()).filter(|a| !a.is_empty()) {
+                if !addresses.iter().any(|a| a == addr) {
+                    addresses.push(addr.to_string());
+                }
+            }
+        }
         for addr in value_str_list(p, &["address"]) {
             if !addresses.contains(&addr) {
                 addresses.push(addr);
@@ -4955,7 +9632,7 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         insert_str(
             &mut settings,
             "preSharedKey",
-            value_str(p, &["pre-shared-key", "preSharedKey", "preshared-key"]),
+            value_str(p, &["pre-shared-key", "preSharedKey", "preshared-key", "presharedKey", "peerPreSharedKey", "peer-pre-shared-key", "presharedkey", "pre_shared_key", "psk"]),
         );
         if let Some(reserved) = p.get("reserved") {
             let bytes = match reserved {
@@ -4980,15 +9657,27 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         ) {
             settings.insert("keepalive".into(), json!(v));
         }
-        let dns_list = value_str_list(p, &["dns"]);
+        let dns_list = value_str_list(
+            p,
+            &[
+                "dns", "dnsServers", "dns-servers", "dns_servers", "dns-server",
+                "dnsServer",
+            ],
+        );
         if !dns_list.is_empty() {
             settings.insert("dns".into(), json!(dns_list.join(",")));
         }
-        let allowed = value_str_list(p, &["allowed-ips", "allowedIps"]);
+        let allowed = value_str_list(
+            p,
+            &["allowed-ips", "allowedIps", "allowedIPs", "allowed_ips"],
+        );
         if !allowed.is_empty() {
             settings.insert("allowedIps".into(), json!(allowed));
         }
-        if let Some(v) = value_bool(p, &["remote-dns-resolve", "remoteDnsResolve"]) {
+        if let Some(v) = value_bool(
+            p,
+            &["remote-dns-resolve", "remoteDnsResolve", "remote_dns_resolve"],
+        ) {
             settings.insert("remoteDnsResolve".into(), json!(v));
         }
         if let Some(mtu) = value_i64(p, &["mtu"]) {
@@ -5009,12 +9698,34 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
             value_str(p, &["userkey", "userKey", "user-key"]),
         );
         if let Some(opts) = p.get("obfs-opts") {
-            insert_str(&mut settings, "obfs", value_str(opts, &["mode", "obfs"]));
-            insert_str(&mut settings, "obfsHost", value_str(opts, &["host"]));
-            insert_str(
-                &mut settings,
-                "obfsUri",
-                value_str(opts, &["path", "uri", "obfs-uri"]),
+            let mode = value_str(opts, &["mode", "obfs"]).unwrap_or("");
+            if matches!(mode, "shadow-tls" | "shadowtls" | "restls" | "jls") {
+                // Wrapper forms live in the security block; the
+                // raw opts ride along until it is built below.
+                settings.insert(
+                    "_snellObfsOpts".into(),
+                    json!({ "mode": mode, "opts": opts.clone() }),
+                );
+            } else {
+                insert_str(&mut settings, "obfs", value_str(opts, &["mode", "obfs"]));
+                insert_str(&mut settings, "obfsHost", value_str(opts, &["host"]));
+                insert_str(
+                    &mut settings,
+                    "obfsUri",
+                    value_str(opts, &["path", "uri", "obfs-uri"]),
+                );
+            }
+            warn_unknown_keys(
+                warnings,
+                &name,
+                "clash obfs-opts",
+                object_keys(opts).into_iter(),
+                &[
+                    "mode", "obfs", "host", "path", "uri", "obfs-uri", "password",
+                    "version", "alpn", "username", "user", "version-hint",
+                    "versionHint", "script", "fingerprint", "client-fingerprint",
+                    "fp",
+                ],
             );
         }
     }
@@ -5035,13 +9746,18 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         insert_str(
             &mut settings,
             "portRange",
-            value_str(p, &["port-range", "portRange"]),
+            value_str(p, &["port-range", "portRange", "port_range"]),
         );
-        insert_str(
-            &mut settings,
-            "trafficPattern",
-            value_str(p, &["traffic-pattern", "trafficPattern"]),
-        );
+        match p.get("traffic-pattern").or_else(|| p.get("trafficPattern")).or_else(|| p.get("traffic_pattern")) {
+            Some(Value::Object(obj)) => {
+                settings.insert("trafficPattern".into(), Value::Object(obj.clone()));
+            }
+            _ => insert_str(
+                &mut settings,
+                "trafficPattern",
+                value_str(p, &["traffic-pattern", "trafficPattern", "traffic_pattern"]),
+            ),
+        }
         insert_str(
             &mut settings,
             "dnsStrategy",
@@ -5061,6 +9777,20 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
             "congestionControl",
             value_str(p, &["quic-congestion-control", "congestionControl", "congestion-control"]),
         );
+        if let Some(headers) = p
+            .get("extra-headers")
+            .or_else(|| p.get("extraHeaders"))
+            .or_else(|| p.get("extra_headers"))
+            .filter(|v| v.is_object())
+        {
+            settings.insert("extraHeaders".into(), headers.clone());
+        }
+        if let Some(v) = value_i64(p, &["insecure-concurrency", "insecureConcurrency", "insecure_concurrency"]) {
+            settings.insert("insecureConcurrency".into(), json!(v));
+        }
+        if let Some(v) = value_i64(p, &["stream-receive-window", "streamReceiveWindow", "stream_receive_window"]) {
+            settings.insert("streamReceiveWindow".into(), json!(v));
+        }
     }
     if protocol == "anytls" {
         for (key, aliases) in [
@@ -5076,7 +9806,7 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
     if let Some(v) = value_bool(p, &["udp"]) {
         settings.insert("udp".into(), json!(v));
     }
-    if protocol == "vless" {
+    if matches!(protocol.as_str(), "vless" | "vmess") {
         if let Some(v) = value_str(
             p,
             &["packet-encoding", "packetEncoding", "packet_encoding"],
@@ -5085,19 +9815,38 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
                 "packetEncoding".into(),
                 json!(normalize_packet_encoding(Some(v))),
             );
-        }
-        if let Some(v) = value_bool(
-            p,
-            &["support-x25519mlkem768", "supportX25519Mlkem768"],
-        ) {
-            settings.insert("supportX25519Mlkem768".into(), json!(v));
+        } else if let Some(raw) = ["packet-encoding", "packetEncoding", "packet_encoding"]
+            .iter()
+            .find_map(|k| p.get(*k))
+            .filter(|v| !v.is_null())
+        {
+            settings.insert("packetEncoding".into(), raw.clone());
         }
     }
+    // Top-level mlkem support applies to every Reality protocol
+    // (vless/vmess/trojan), not just vless; garbage is kept
+    // verbatim so the invalid check skips/warns.
+    if let Some(v) = value_bool(p, SUPPORT_X25519_MLKEM768_KEYS) {
+        settings.insert("supportX25519Mlkem768".into(), json!(v));
+    } else if let Some(raw) = SUPPORT_X25519_MLKEM768_KEYS
+        .iter()
+        .find_map(|k| p.get(*k))
+        .filter(|v| !v.is_null())
+    {
+        settings.insert("supportX25519Mlkem768".into(), raw.clone());
+    }
     if protocol == "shadowsocks" {
-        if let Some(v) = value_bool(p, &["udp-over-tcp", "udpOverTcp"]) {
+        if let Some(v) = value_bool(p, &["udp-over-tcp", "udpOverTcp", "udp_over_tcp"]) {
             settings.insert("udpOverTcp".into(), json!(v));
         }
-        if let Some(v) = value_i64(p, &["udp-over-tcp-version", "udpOverTcpVersion"]) {
+        if let Some(v) = value_i64(
+            p,
+            &[
+                "udp-over-tcp-version",
+                "udpOverTcpVersion",
+                "udp_over_tcp_version",
+            ],
+        ) {
             settings.insert("udpOverTcpVersion".into(), json!(v));
         }
     }
@@ -5113,22 +9862,85 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         if let Some(v) = value_bool(smux, &["padding"]) {
             opts.insert("padding".into(), json!(v));
         }
-        for (key, alias) in [
-            ("maxConnections", "max-connections"),
-            ("minStreams", "min-streams"),
-            ("maxStreams", "max-streams"),
+        for (key, aliases) in [
+            ("maxConnections", &["max-connections", "max_connections"][..]),
+            ("minStreams", &["min-streams", "min_streams"][..]),
+            ("maxStreams", &["max-streams", "max_streams"][..]),
         ] {
-            if let Some(v) = value_i64(smux, &[alias, key]) {
+            if let Some(v) = value_i64(smux, &[aliases[0], aliases[1], key]) {
                 opts.insert(key.into(), json!(v));
+            }
+        }
+        if let Some(brutal) = smux.get("brutal-opts").or_else(|| smux.get("brutal")).or_else(|| smux.get("brutal_opts")) {
+            let mut b = serde_json::Map::new();
+            if let Some(v) = value_bool(brutal, &["enabled"]) {
+                b.insert("enabled".into(), json!(v));
+            }
+            for (key, aliases) in [
+                ("upMbps", &["up", "up_mbps", "upMbps", "up-mbps"][..]),
+                ("downMbps", &["down", "down_mbps", "downMbps", "down-mbps"][..]),
+            ] {
+                if let Some(v) = value_i64(brutal, aliases) {
+                    b.insert(key.into(), json!(v));
+                }
+            }
+            if !b.is_empty() {
+                opts.insert("brutal".into(), Value::Object(b));
+            }
+        }
+        // smux and a stored multiplexOpts block can coexist:
+        // merge them (stored fills gaps) instead of silently
+        // dropping the stored block; disagreeing values warn.
+        if let Some(stored) = p
+            .get("multiplexOpts")
+            .or_else(|| p.get("multiplex-opts"))
+            .or_else(|| p.get("multiplex_opts"))
+            .and_then(|o| o.as_object())
+        {
+            for (k, v) in stored {
+                match opts.get(k) {
+                    None => {
+                        opts.insert(k.clone(), v.clone());
+                    }
+                    Some(existing) if existing != v => {
+                        warnings.push(format!(
+                            "{name}: clash smux and multiplexOpts disagree on {} ignored on import",
+                            warning_token(k)
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let (Some(smux_on), Some(mux_on)) = (
+            settings.get("multiplex").and_then(|v| v.as_bool()),
+            value_bool(p, &["multiplex"]),
+        ) {
+            if smux_on != mux_on {
+                warnings.push(format!(
+                    "{name}: clash smux enabled and multiplex disagree ignored on import"
+                ));
             }
         }
         if !opts.is_empty() {
             settings.insert("multiplexOpts".into(), Value::Object(opts));
         }
-    } else if let Some(v) = value_bool(p, &["multiplex"]) {
-        settings.insert("multiplex".into(), json!(v));
+    } else {
+        if let Some(v) = value_bool(p, &["multiplex"]) {
+            settings.insert("multiplex".into(), json!(v));
+        }
+        // Stored multiplexOpts shape (any alias) imported via
+        // Clash YAML: keep verbatim; readers normalize aliases.
+        if let Some(opts) = p
+            .get("multiplexOpts")
+            .or_else(|| p.get("multiplex-opts"))
+            .or_else(|| p.get("multiplex_opts"))
+            .filter(|o| o.is_object())
+        {
+            settings.insert("multiplexOpts".into(), opts.clone());
+        }
     }
-    if let Some(v) = value_bool(p, &["tfo", "tcpFastOpen", "tcp-fast-open"]) {
+    if let Some(v) = value_bool(p, &["tfo", "tcpFastOpen", "tcp-fast-open", "tcp_fast_open", "fast-open"]) {
         settings.insert("tcpFastOpen".into(), json!(v));
     }
     if settings.get("dnsStrategy").is_none() {
@@ -5169,6 +9981,23 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         "sni",
         value_str(p, &["servername", "sni", "serverName"]),
     );
+    if let (Some(a), Some(b)) = (
+        value_str(p, &["sni"]),
+        value_str(p, &["servername", "serverName"]),
+    ) {
+        if !a.trim().eq_ignore_ascii_case(b.trim()) {
+            security.insert("serverName".into(), json!(b));
+        }
+    }
+    {
+        let names = value_str_list(p, &["serverNames", "server-names", "server_names"]);
+        if !names.is_empty() {
+            if security.get("sni").is_none() {
+                security.insert("sni".into(), json!(names[0]));
+            }
+            security.insert("serverNames".into(), json!(names));
+        }
+    }
     // mihomo: client-fingerprint is the uTLS value, fingerprint is
     // the certificate pin. They must not collapse into one field.
     // QUIC protocols have no uTLS: drop it instead of storing a
@@ -5180,11 +10009,25 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
             value_str(p, &["client-fingerprint", "fp"]),
         );
     }
-    insert_str(
-        &mut security,
-        "certFingerprint",
-        value_str(p, &["fingerprint", "certFingerprint", "cert-fingerprint"]),
-    );
+    {
+        let pins: Vec<&str> = [
+            "fingerprint",
+            "certFingerprint",
+            "cert-fingerprint",
+            "server-cert-fingerprint",
+            "pinSHA256",
+            "pcs",
+        ]
+        .iter()
+        .filter_map(|k| value_str(p, &[k]))
+        .collect();
+        if let Some(pin) = pins.first() {
+            security.insert("certFingerprint".into(), json!(pin));
+            if let Some(other) = pins.iter().find(|x| !x.eq_ignore_ascii_case(pin)) {
+                security.insert("pinSHA256".into(), json!(other));
+            }
+        }
+    }
     if let Some(v) = value_bool(p, &["skip-cert-verify", "insecure"]) {
         security.insert("insecure".into(), json!(v));
     }
@@ -5193,11 +10036,28 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         security.insert("alpn".into(), json!(alpn));
     }
     if let Some(ro) = reality {
-        if let Some(v) = value_bool(
-            ro,
-            &["support-x25519mlkem768", "supportX25519Mlkem768"],
-        ) {
-            settings.insert("supportX25519Mlkem768".into(), json!(v));
+        if let Some(v) = value_bool(ro, SUPPORT_X25519_MLKEM768_KEYS) {
+            // reality-opts vs top-level disagreement is kept as
+            // two spellings so the invalid check skips/warns
+            // instead of reality-opts silently winning.
+            match settings.get("supportX25519Mlkem768") {
+                Some(existing) if existing.as_bool() != Some(v) => {
+                    settings.insert("support-x25519mlkem768".into(), json!(v));
+                }
+                _ => {
+                    settings.insert("supportX25519Mlkem768".into(), json!(v));
+                }
+            }
+        } else if let Some(raw) = SUPPORT_X25519_MLKEM768_KEYS
+            .iter()
+            .find_map(|k| ro.get(*k))
+            .filter(|v| !v.is_null())
+        {
+            if settings.get("supportX25519Mlkem768").is_none() {
+                settings.insert("supportX25519Mlkem768".into(), raw.clone());
+            } else {
+                settings.insert("support-x25519mlkem768".into(), raw.clone());
+            }
         }
         insert_str(&mut security, "publicKey", value_str(ro, &["public-key", "publicKey"]));
         if let Some(sid) = value_str(ro, &["short-id", "shortId"]) {
@@ -5208,7 +10068,10 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
 
     // TLS-layer wrappers mihomo spells as *-opts: keep them all
     // instead of silently importing a node that cannot connect.
-    if let Some(opts) = p.get("ech-opts") {
+    if let Some(opts) = ["ech-opts", "echOpts", "ech_opts", "ech"]
+        .iter()
+        .find_map(|k| p.get(k).filter(|v| !v.is_null()))
+    {
         let mut ech = serde_json::Map::new();
         ech.insert(
             "enabled".into(),
@@ -5218,7 +10081,10 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         insert_str(
             &mut ech,
             "query_server_name",
-            value_str(opts, &["query-server-name", "query_server_name"]),
+            value_str(
+                opts,
+                &["query-server-name", "query_server_name", "queryServerName"],
+            ),
         );
         security.insert("ech".into(), Value::Object(ech));
     }
@@ -5227,13 +10093,29 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         insert_str(
             &mut security,
             "shadowTlsPassword",
-            value_str(opts, &["password"]),
+            value_str(
+                opts,
+                &["password", "shadow-tls-password", "shadow-tls-pass"],
+            )
+            .or_else(|| value_str(p, &["shadow-tls-password", "shadow-tls-pass"])),
         );
-        if let Some(version) = value_i64(opts, &["version"]) {
-            security.insert("shadowTlsVersion".into(), json!(version));
+        // A disagreeing top-level spelling is kept for the
+        // conflict check instead of being silently dropped.
+        if let (Some(a), Some(b)) = (
+            value_str(opts, &["password", "shadow-tls-password", "shadow-tls-pass"]),
+            value_str(p, &["shadow-tls-password", "shadow-tls-pass"]),
+        ) {
+            if a != b {
+                security.insert("shadow-tls-password".into(), json!(b));
+            }
         }
-        let handshake = value_str(p, &["servername", "sni", "serverName"])
+        insert_shadowtls_version(&mut security, opts.get("version"));
+        let handshake = value_str(opts, &["host", "handshake-host", "sni"])
             .map(|s| s.to_string())
+            .or_else(|| value_str(p, &["shadow-tls-host"]).map(|s| s.to_string()))
+            .or_else(|| {
+                value_str(p, &["servername", "sni", "serverName"]).map(|s| s.to_string())
+            })
             .or_else(|| {
                 security
                     .get("sni")
@@ -5249,22 +10131,84 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
             security.insert("shadowTlsFingerprint".into(), json!(fp));
         }
     }
-    if let Some(opts) = p.get("restls-opts") {
+    if let Some(opts) = ["restls-opts", "restlsOpts", "restls_opts"]
+        .iter()
+        .find_map(|k| p.get(k).filter(|v| !v.is_null()))
+    {
         let mut restls = serde_json::Map::new();
+        if let Some(v) = value_bool(opts, &["enabled", "enable"]) {
+            restls.insert("enabled".into(), json!(v));
+        }
         insert_str(&mut restls, "password", value_str(opts, &["password"]));
         insert_str(
             &mut restls,
             "versionHint",
-            value_str(opts, &["version-hint", "versionHint"]),
+            value_str(opts, &["version-hint", "versionHint", "version_hint"]),
         );
         insert_str(&mut restls, "script", value_str(opts, &["script"]));
         security.insert("restls".into(), Value::Object(restls));
     }
-    if let Some(opts) = p.get("jls-opts") {
+    if let Some(opts) = ["jls-opts", "jlsOpts", "jls_opts"]
+        .iter()
+        .find_map(|k| p.get(k).filter(|v| !v.is_null()))
+    {
         let mut jls = serde_json::Map::new();
+        if let Some(v) = value_bool(opts, &["enabled", "enable"]) {
+            jls.insert("enabled".into(), json!(v));
+        }
         insert_str(&mut jls, "username", value_str(opts, &["username", "user"]));
         insert_str(&mut jls, "password", value_str(opts, &["password"]));
         security.insert("jls".into(), Value::Object(jls));
+    }
+
+    if let Some(marker) = settings.remove("_snellObfsOpts") {
+        let mode = value_str(&marker, &["mode"]).unwrap_or("");
+        let opts = marker.get("opts").cloned().unwrap_or_else(|| json!({}));
+        match mode {
+            "shadow-tls" | "shadowtls" => {
+                security.insert("type".into(), json!("shadowtls"));
+                insert_str(&mut security, "sni", value_str(&opts, &["host"]));
+                insert_str(
+                    &mut security,
+                    "shadowTlsHandshakeHost",
+                    value_str(&opts, &["host"]),
+                );
+                insert_str(
+                    &mut security,
+                    "shadowTlsPassword",
+                    value_str(&opts, &["password"]),
+                );
+                insert_shadowtls_version(&mut security, opts.get("version"));
+                insert_str(
+                    &mut security,
+                    "shadowTlsFingerprint",
+                    value_str(&opts, &["fingerprint", "client-fingerprint", "fp"]),
+                );
+                let alpn = value_str_list(&opts, &["alpn"]);
+                if !alpn.is_empty() {
+                    security.insert("alpn".into(), json!(alpn));
+                }
+            }
+            "restls" => {
+                let mut restls = serde_json::Map::new();
+                insert_str(&mut restls, "password", value_str(&opts, &["password"]));
+                insert_str(
+                    &mut restls,
+                    "versionHint",
+                    value_str(&opts, &["version-hint", "versionHint"]),
+                );
+                insert_str(&mut restls, "script", value_str(&opts, &["script"]));
+                security.insert("restls".into(), Value::Object(restls));
+                insert_str(&mut security, "sni", value_str(&opts, &["host"]));
+            }
+            _ => {
+                let mut jls = serde_json::Map::new();
+                insert_str(&mut jls, "username", value_str(&opts, &["username", "user"]));
+                insert_str(&mut jls, "password", value_str(&opts, &["password"]));
+                security.insert("jls".into(), Value::Object(jls));
+                insert_str(&mut security, "sni", value_str(&opts, &["host"]));
+            }
+        }
     }
 
     // ss plugin: shadow-tls becomes a security block, the rest is
@@ -5284,9 +10228,7 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
                 "shadowTlsPassword",
                 value_str(&opts, &["password"]),
             );
-            if let Some(version) = value_i64(&opts, &["version"]) {
-                security.insert("shadowTlsVersion".into(), json!(version));
-            }
+            insert_shadowtls_version(&mut security, opts.get("version"));
             // Handshake uTLS fingerprint: plugin-opts first, then a
             // top-level client-fingerprint (already in
             // security.fingerprint) applies to the handshake too.
@@ -5457,6 +10399,7 @@ fn parse_clash_proxy(p: &Value) -> Option<ShareNode> {
         );
     }
 
+    warnings_out.extend(local_warnings);
     Some(ShareNode {
         id: 0,
         name,
@@ -5482,7 +10425,17 @@ fn parse_singbox_outbound_with_detours(
     p: &Value,
     by_tag: &std::collections::HashMap<String, Value>,
 ) -> Option<ShareNode> {
-    let typ = p.get("type")?.as_str()?.to_ascii_lowercase();
+    parse_singbox_outbound_report(p, by_tag, &mut Vec::new())
+}
+
+fn parse_singbox_outbound_report(
+    p: &Value,
+    by_tag: &std::collections::HashMap<String, Value>,
+    warnings_out: &mut Vec<String>,
+) -> Option<ShareNode> {
+    let mut local_warnings: Vec<String> = Vec::new();
+    let warnings = &mut local_warnings;
+    let typ = p.get("type")?.as_str()?.trim().to_ascii_lowercase();
     if matches!(
         typ.as_str(),
         "direct" | "block" | "dns" | "selector" | "urltest" | "shadowtls"
@@ -5523,7 +10476,151 @@ fn parse_singbox_outbound_with_detours(
         other => other,
     }
     .to_string();
+    warn_unknown_keys(
+        warnings,
+        &name,
+        "sing-box",
+        object_keys(p).into_iter(),
+        &[
+            "type", "tag", "server", "server_port", "uuid", "password", "psk",
+            "method", "security", "cipher", "username", "user", "flow", "alter_id",
+            "alterId", "obfs", "quic", "udp_over_tcp", "quic_congestion_control",
+            "congestionControl", "extra_headers", "extraHeaders",
+            "extra-headers", "insecure_concurrency", "insecureConcurrency",
+            "insecure-concurrency", "stream_receive_window",
+            "streamReceiveWindow", "stream-receive-window", "version",
+            "mode", "obfs_mode", "obfs_host", "reuse", "userkey", "user_key",
+            "bbr_profile", "bbrProfile", "bbr-profile",
+            "ignore_client_bandwidth", "ignoreClientBandwidth",
+            "ignore-client-bandwidth", "hop_interval", "hop_interval_max",
+            "encryption", "decryption", "encryptionMode", "encryption-mode",
+            "encryption_mode", "encryptionRtt", "encryption-rtt",
+            "encryption_rtt", "encryptionPublicKeys",
+            "encryption-public-keys", "encryption_public_keys",
+            "multiplexOpts", "multiplex-opts", "multiplex_opts", "up",
+            "down", "upMbps", "downMbps", "up-mbps", "down-mbps",
+            "upload-bandwidth", "download-bandwidth", "uploadBandwidth",
+            "downloadBandwidth", "upload_bandwidth", "download_bandwidth",
+            "udp_over_stream", "udp-over-stream", "udpOverStream", "heartbeat",
+            "auth_timeout", "server_ports",
+            "serverPorts", "up_mbps", "down_mbps", "congestion_control",
+            "udp_relay_mode", "zero_rtt_handshake", "zero_rtt",
+            "idle_session_check_interval", "idle_session_timeout",
+            "min_idle_session", "plugin", "plugin_opts", "pluginOpts",
+            "packet_encoding", "packetEncoding", "packet-encoding",
+            "global_padding", "globalPadding", "global-padding",
+            "authenticated_length", "authenticatedLength", "authenticated-length",
+            "network", "multiplex", "tcp_fast_open", "tcpFastOpen",
+            "domain_strategy", "detour", "tls", "transport", "private_key",
+            "peer_public_key", "pre_shared_key", "local_address", "address",
+            "mtu", "reserved", "persistent_keepalive_interval", "bind_interface",
+            "routing_mark", "netns", "dns", "dns_server", "dnsServer",
+            "allowed_ips", "allowedIPs", "allowed-ips", "port_range",
+            "portRange", "port-range",
+        ],
+    );
+    warn_swallowed_keys(
+        warnings,
+        &name,
+        "sing-box",
+        p,
+        &["bind_interface", "routing_mark", "netns"],
+    );
+    for (opts_key, known) in [
+        (
+            "tls",
+            &[
+                "enabled", "server_name", "server_names", "sni", "disable_sni",
+                "insecure", "alpn",
+                "certificate_public_key_sha256", "utls", "ech", "reality",
+                "certificate", "certificate_path",
+            ][..],
+        ),
+        (
+            "transport",
+            &[
+                "type", "path", "host", "headers", "service_name", "serviceName",
+                "max_early_data", "maxEarlyData", "early_data_header_name",
+                "earlyDataHeaderName", "authority", "multi_mode", "multiMode",
+            ][..],
+        ),
+        (
+            "obfs",
+            &[
+                "type", "password", "gecko-password", "geckoPassword",
+                "salamander-password", "salamanderPassword",
+                "min_packet_size", "max_packet_size",
+                "minPacketSize", "maxPacketSize", "min-packet-size",
+                "max-packet-size",
+            ][..],
+        ),
+        (
+            "multiplex",
+            &[
+                "enabled", "protocol", "padding", "max_connections",
+                "min_streams", "max_streams", "maxConnections", "minStreams",
+                "maxStreams", "max-connections", "min-streams",
+                "max-streams", "brutal", "brutal-opts", "brutal_opts",
+            ][..],
+        ),
+    ] {
+        if let Some(opts) = p.get(opts_key) {
+            warn_unknown_keys(
+                warnings,
+                &name,
+                &format!("sing-box {opts_key}"),
+                object_keys(opts).into_iter(),
+                known,
+            );
+        }
+    }
+    if let Some(tls) = p.get("tls") {
+        for (opts_key, known) in [
+            ("utls", &["enabled", "fingerprint", "fp"][..]),
+            ("ech", &["enabled", "config", "query_server_name"][..]),
+            (
+                "reality",
+                &[
+                    "enabled", "public_key", "publicKey", "short_id", "shortId",
+                    "support-x25519mlkem768", "supportX25519Mlkem768",
+                    "support_x25519_mlkem768",
+                ][..],
+            ),
+        ] {
+            if let Some(opts) = tls.get(opts_key) {
+                warn_unknown_keys(
+                    warnings,
+                    &name,
+                    &format!("sing-box tls.{opts_key}"),
+                    object_keys(opts).into_iter(),
+                    known,
+                );
+            }
+        }
+    }
 
+    if let Some(mux) = p.get("multiplex") {
+        for brutal_key in ["brutal", "brutal-opts", "brutal_opts"] {
+            if let Some(brutal) = mux.get(brutal_key) {
+                warn_unknown_keys(
+                    warnings,
+                    &name,
+                    "sing-box multiplex brutal",
+                    object_keys(brutal).into_iter(),
+                    &["enabled", "up_mbps", "down_mbps", "up", "down", "upMbps", "downMbps", "up-mbps", "down-mbps"],
+                );
+            }
+        }
+    }
+    if let Some(uot) = p.get("udp_over_tcp").filter(|v| v.is_object()) {
+        warn_unknown_keys(
+            warnings,
+            &name,
+            "sing-box udp_over_tcp",
+            object_keys(uot).into_iter(),
+            &["enabled", "version"],
+        );
+    }
     if protocol == "wireguard" {
         // Legacy outbound form (pre-endpoint sing-box): private_key
         // is the client key, peer_public_key the server's,
@@ -5559,11 +10656,34 @@ fn parse_singbox_outbound_with_detours(
         if let Some(v) = value_i64(p, &["persistent_keepalive_interval"]) {
             settings.insert("keepalive".into(), json!(v));
         }
+        // Old-style legacy fields: dns / allowed_ips ride the
+        // outbound directly instead of an endpoint peer.
+        let dns_list = value_str_list(
+            p,
+            &[
+                "dns", "dns_server", "dnsServer", "dnsServers", "dns-servers",
+                "dns_servers", "dns-server",
+            ],
+        );
+        if !dns_list.is_empty() {
+            settings.insert("dns".into(), json!(dns_list.join(",")));
+        }
+        let allowed = value_str_list(
+            p,
+            &["allowed_ips", "allowedIPs", "allowedIps", "allowed-ips"],
+        );
+        if !allowed.is_empty() {
+            settings.insert("allowedIps".into(), json!(allowed));
+        }
+        insert_str(&mut settings, "detour", value_str(p, &["detour"]));
         settings.insert("udp".into(), json!(true));
         let mut transport = serde_json::Map::new();
         transport.insert("type".into(), json!("udp"));
         let mut security = serde_json::Map::new();
         security.insert("type".into(), json!("none"));
+        // Degraded warnings collected above (unknown/swallowed
+        // keys) must not be lost on this early return.
+        warnings_out.extend(local_warnings);
         return Some(text_node(
             &name,
             "wireguard",
@@ -5586,7 +10706,9 @@ fn parse_singbox_outbound_with_detours(
     } else {
         insert_str(&mut settings, "method", value_str(p, &["method"]));
     }
-    insert_str(&mut settings, "cipher", value_str(p, &["security", "cipher"]));
+    if let Some(c) = value_str(p, &["security", "cipher"]) {
+        settings.insert("cipher".into(), json!(c.trim().to_ascii_lowercase()));
+    }
     insert_str(&mut settings, "username", value_str(p, &["username", "user"]));
     insert_str(&mut settings, "flow", value_str(p, &["flow"]));
     if let Some(aid) = value_i64(p, &["alter_id", "alterId"]) {
@@ -5598,6 +10720,28 @@ fn parse_singbox_outbound_with_detours(
             insert_str(&mut settings, "obfsType", value_str(obfs, &["type"]));
         }
         insert_str(&mut settings, "obfsPassword", value_str(obfs, &["password"]));
+        if let Some(pw) = value_str(obfs, &["gecko-password", "geckoPassword"]) {
+            settings.insert("geckoPassword".into(), json!(pw));
+        }
+        if let Some(pw) =
+            value_str(obfs, &["salamander-password", "salamanderPassword"])
+        {
+            settings.insert("salamanderPassword".into(), json!(pw));
+        }
+        if protocol == "hysteria2" {
+            for (key, aliases) in [
+                ("obfsMinPacketSize", &["min_packet_size", "minPacketSize", "min-packet-size"][..]),
+                ("obfsMaxPacketSize", &["max_packet_size", "maxPacketSize", "max-packet-size"][..]),
+            ] {
+                if let Some(v) = value_i64(obfs, aliases) {
+                    settings.insert(key.into(), json!(v));
+                } else if let Some(raw) =
+                    aliases.iter().find_map(|a| obfs.get(a)).filter(|v| !v.is_null())
+                {
+                    settings.insert(key.into(), raw.clone());
+                }
+            }
+        }
     }
     if protocol == "naive" {
         if let Some(v) = value_bool(p, &["quic"]) {
@@ -5625,13 +10769,18 @@ fn parse_singbox_outbound_with_detours(
             "congestionControl",
             value_str(p, &["quic_congestion_control", "congestionControl"]),
         );
-        if let Some(headers) = p.get("extra_headers").filter(|v| v.is_object()) {
+        if let Some(headers) = p
+            .get("extra_headers")
+            .or_else(|| p.get("extraHeaders"))
+            .or_else(|| p.get("extra-headers"))
+            .filter(|v| v.is_object())
+        {
             settings.insert("extraHeaders".into(), headers.clone());
         }
-        if let Some(v) = value_i64(p, &["insecure_concurrency"]) {
+        if let Some(v) = value_i64(p, &["insecure_concurrency", "insecureConcurrency", "insecure-concurrency"]) {
             settings.insert("insecureConcurrency".into(), json!(v));
         }
-        if let Some(v) = value_i64(p, &["stream_receive_window"]) {
+        if let Some(v) = value_i64(p, &["stream_receive_window", "streamReceiveWindow", "stream-receive-window"]) {
             settings.insert("streamReceiveWindow".into(), json!(v));
         }
     }
@@ -5652,8 +10801,11 @@ fn parse_singbox_outbound_with_detours(
         );
     }
     if protocol == "hysteria2" {
-        insert_str(&mut settings, "bbrProfile", value_str(p, &["bbr_profile"]));
-        if let Some(v) = value_bool(p, &["ignore_client_bandwidth"]) {
+        insert_str(&mut settings, "bbrProfile", value_str(p, &["bbr_profile", "bbrProfile", "bbr-profile"]));
+        if let Some(v) = value_bool(
+            p,
+            &["ignore_client_bandwidth", "ignoreClientBandwidth", "ignore-client-bandwidth"],
+        ) {
             settings.insert("ignoreClientBandwidth".into(), json!(v));
         }
         let lo = p.get("hop_interval").and_then(parse_duration_secs);
@@ -5666,7 +10818,10 @@ fn parse_singbox_outbound_with_detours(
         }
     }
     if protocol == "tuic" {
-        if let Some(v) = value_bool(p, &["udp_over_stream"]) {
+        if let Some(v) = value_bool(
+            p,
+            &["udp_over_stream", "udp-over-stream", "udpOverStream"],
+        ) {
             settings.insert("udpOverStream".into(), json!(v));
         }
         if let Some(raw) = p.get("heartbeat") {
@@ -5697,23 +10852,29 @@ fn parse_singbox_outbound_with_detours(
                 .join(",")),
         );
     }
-    if let Some(v) = value_i64(p, &["up_mbps"]) {
+    if let Some(v) = value_bandwidth_mbps(
+        p,
+        &["up_mbps", "up", "upMbps", "up-mbps", "upload-bandwidth", "uploadBandwidth", "upload_bandwidth"],
+    ) {
         settings.insert("up".into(), json!(v.to_string()));
     }
-    if let Some(v) = value_i64(p, &["down_mbps"]) {
+    if let Some(v) = value_bandwidth_mbps(
+        p,
+        &["down_mbps", "down", "downMbps", "down-mbps", "download-bandwidth", "downloadBandwidth", "download_bandwidth"],
+    ) {
         settings.insert("down".into(), json!(v.to_string()));
     }
     insert_str(
         &mut settings,
         "congestionControl",
-        value_str(p, &["congestion_control", "congestionControl"]),
+        value_str(p, TUIC_CONGESTION_KEYS),
     );
     insert_str(
         &mut settings,
         "udpRelayMode",
-        value_str(p, &["udp_relay_mode", "udpRelayMode"]),
+        value_str(p, TUIC_UDP_RELAY_KEYS),
     );
-    if let Some(v) = value_bool(p, &["zero_rtt_handshake", "zero_rtt"]) {
+    if let Some(v) = value_bool(p, &["zero_rtt_handshake", "zero_rtt", "zero-rtt", "zeroRtt", "zeroRttHandshake", "zero-rtt-handshake", "reduce_rtt", "reduce-rtt", "reduceRtt"]) {
         settings.insert("zeroRtt".into(), json!(v));
         settings.insert("reduceRtt".into(), json!(v));
     }
@@ -5762,10 +10923,20 @@ fn parse_singbox_outbound_with_detours(
         }
     }
     if protocol == "vmess" {
-        if let Some(v) = value_bool(p, &["global_padding"]) {
+        if let Some(v) = value_bool(
+            p,
+            &["global_padding", "globalPadding", "global-padding"],
+        ) {
             settings.insert("globalPadding".into(), json!(v));
         }
-        if let Some(v) = value_bool(p, &["authenticated_length"]) {
+        if let Some(v) = value_bool(
+            p,
+            &[
+                "authenticated_length",
+                "authenticatedLength",
+                "authenticated-length",
+            ],
+        ) {
             settings.insert("authenticatedLength".into(), json!(v));
         }
     }
@@ -5791,13 +10962,30 @@ fn parse_singbox_outbound_with_detours(
         if let Some(v) = value_bool(mux, &["padding"]) {
             opts.insert("padding".into(), json!(v));
         }
-        for (key, alias) in [
-            ("maxConnections", "max_connections"),
-            ("minStreams", "min_streams"),
-            ("maxStreams", "max_streams"),
+        for (key, aliases) in [
+            ("maxConnections", &["max_connections", "max-connections"][..]),
+            ("minStreams", &["min_streams", "min-streams"][..]),
+            ("maxStreams", &["max_streams", "max-streams"][..]),
         ] {
-            if let Some(v) = value_i64(mux, &[alias, key]) {
+            if let Some(v) = value_i64(mux, &[aliases[0], aliases[1], key]) {
                 opts.insert(key.into(), json!(v));
+            }
+        }
+        if let Some(brutal) = mux.get("brutal").or_else(|| mux.get("brutal-opts")).or_else(|| mux.get("brutal_opts")) {
+            let mut b = serde_json::Map::new();
+            if let Some(v) = value_bool(brutal, &["enabled"]) {
+                b.insert("enabled".into(), json!(v));
+            }
+            for (key, aliases) in [
+                ("upMbps", &["up_mbps", "up", "upMbps", "up-mbps"][..]),
+                ("downMbps", &["down_mbps", "down", "downMbps", "down-mbps"][..]),
+            ] {
+                if let Some(v) = value_i64(brutal, aliases) {
+                    b.insert(key.into(), json!(v));
+                }
+            }
+            if !b.is_empty() {
+                opts.insert("brutal".into(), Value::Object(b));
             }
         }
         if !opts.is_empty() {
@@ -5840,6 +11028,43 @@ fn parse_singbox_outbound_with_detours(
             settings.insert("tcpFastOpen".into(), json!(v));
         }
     }
+    // VLESS Encryption strings/parts (any alias) kept verbatim:
+    // dropping them would import the node as plain VLESS.
+    // Parts without a client string stay missing-client.
+    if protocol == "vless" {
+        for (key, aliases) in [
+            ("encryption", &["encryption"][..]),
+            ("decryption", &["decryption"][..]),
+            ("encryptionMode", &["encryptionMode", "encryption-mode", "encryption_mode"][..]),
+            ("encryptionRtt", &["encryptionRtt", "encryption-rtt", "encryption_rtt"][..]),
+            ("encryptionPublicKeys", &["encryptionPublicKeys", "encryption-public-keys", "encryption_public_keys"][..]),
+        ] {
+            if let Some(v) = aliases
+                .iter()
+                .find_map(|a| p.get(a))
+                .filter(|v| !v.is_null())
+            {
+                settings.insert(key.into(), v.clone());
+            }
+        }
+    }
+    if protocol == "mieru" {
+        insert_str(
+            &mut settings,
+            "portRange",
+            value_str(p, &["port_range", "portRange", "port-range"]),
+        );
+    }
+    if settings.get("multiplexOpts").is_none() {
+        if let Some(opts) = p
+            .get("multiplexOpts")
+            .or_else(|| p.get("multiplex-opts"))
+            .or_else(|| p.get("multiplex_opts"))
+            .filter(|o| o.is_object())
+        {
+            settings.insert("multiplexOpts".into(), opts.clone());
+        }
+    }
     // A detour that is not the shadowtls half is a plain outbound
     // chain: keep the target tag instead of dropping it (which
     // would silently turn the node direct). The shadowtls detour
@@ -5878,6 +11103,27 @@ fn parse_singbox_outbound_with_detours(
     security.insert("type".into(), json!(sec_type));
     if let Some(t) = tls {
         insert_str(&mut security, "sni", value_str(t, &["server_name", "sni"]));
+        if let (Some(a), Some(b)) =
+            (value_str(t, &["sni"]), value_str(t, &["server_name"]))
+        {
+            if !a.trim().eq_ignore_ascii_case(b.trim()) {
+                security.insert("serverName".into(), json!(b));
+            }
+        }
+        {
+            let names = value_str_list(t, &["server_names", "serverNames"]);
+            if !names.is_empty() {
+                if security.get("sni").is_none() {
+                    security.insert("sni".into(), json!(names[0]));
+                }
+                security.insert("serverNames".into(), json!(names));
+            }
+        }
+        if protocol == "tuic" {
+            if let Some(v) = value_bool(t, &["disable_sni", "disable-sni", "disableSni"]) {
+                settings.insert("disableSni".into(), json!(v));
+            }
+        }
         if let Some(v) = value_bool(t, &["insecure"]) {
             security.insert("insecure".into(), json!(v));
         }
@@ -5885,13 +11131,36 @@ fn parse_singbox_outbound_with_detours(
         if !alpn.is_empty() {
             security.insert("alpn".into(), json!(alpn));
         }
-        let cert_pin = value_str_list(t, &["certificate_public_key_sha256"])
-            .into_iter()
-            .next()
-            .or_else(|| {
+        // Multiple distinct pins are kept as a list so the
+        // conflict check skips/warns instead of first-wins.
+        let cert_pins = value_str_list(t, &["certificate_public_key_sha256"]);
+        if cert_pins.len() > 1 {
+            security.insert(
+                "certificate_public_key_sha256".into(),
+                json!(cert_pins),
+            );
+            insert_str(
+                &mut security,
+                "certFingerprint",
+                cert_pins.first().map(|v| v.as_str()),
+            );
+        } else {
+            let cert_pin = cert_pins.into_iter().next().or_else(|| {
                 value_str(t, &["certificate_public_key_sha256"]).map(|v| v.to_string())
             });
-        insert_str(&mut security, "certFingerprint", cert_pin.as_deref());
+            insert_str(&mut security, "certFingerprint", cert_pin.as_deref());
+        }
+        // A pinned CA certificate / path is carried verbatim
+        // (the sing-box renderer re-emits it); dropping it here
+        // would silently un-pin the node.
+        if let Some(cert) = t.get("certificate").filter(|v| !v.is_null()) {
+            security.insert("certificate".into(), cert.clone());
+        }
+        insert_str(
+            &mut security,
+            "certificatePath",
+            value_str(t, &["certificate_path", "certificatePath"]),
+        );
         if let Some(utls) = t.get("utls") {
             if !matches!(protocol.as_str(), "hysteria2" | "tuic" | "naive") {
                 insert_str(
@@ -5916,6 +11185,15 @@ fn parse_singbox_outbound_with_detours(
             security.insert("ech".into(), Value::Object(out));
         }
         if let Some(r) = reality {
+            if let Some(v) = value_bool(r, SUPPORT_X25519_MLKEM768_KEYS) {
+                settings.insert("supportX25519Mlkem768".into(), json!(v));
+            } else if let Some(raw) = SUPPORT_X25519_MLKEM768_KEYS
+                .iter()
+                .find_map(|k| r.get(*k))
+                .filter(|v| !v.is_null())
+            {
+                settings.insert("supportX25519Mlkem768".into(), raw.clone());
+            }
             insert_str(&mut security, "publicKey", value_str(r, &["public_key", "publicKey"]));
             if let Some(sid) = value_str(r, &["short_id", "shortId"]) {
                 security.insert("shortId".into(), json!(sid));
@@ -5927,11 +11205,9 @@ fn parse_singbox_outbound_with_detours(
         insert_str(
             &mut security,
             "shadowTlsPassword",
-            value_str(d, &["password"]),
+            value_str(d, &["password", "shadow-tls-password", "shadow-tls-pass"]),
         );
-        if let Some(version) = value_i64(d, &["version"]) {
-            security.insert("shadowTlsVersion".into(), json!(version));
-        }
+        insert_shadowtls_version(&mut security, d.get("version"));
         // Handshake host / uTLS fingerprint live on the shadowtls
         // outbound's tls block (already read into sni/fingerprint
         // above); mirror them into the shadowtls-specific fields.
@@ -6020,6 +11296,7 @@ fn parse_singbox_outbound_with_detours(
         }
     }
 
+    warnings_out.extend(local_warnings);
     Some(ShareNode {
         id: 0,
         name,
@@ -6040,10 +11317,35 @@ fn parse_singbox_outbound_with_detours(
 /// the panel model is one server per node. private_key is the
 /// client key, address the client tunnel addresses.
 fn parse_singbox_endpoint(e: &Value) -> Vec<ShareNode> {
+    parse_singbox_endpoint_report(e, &mut Vec::new())
+}
+
+fn parse_singbox_endpoint_report(
+    e: &Value,
+    warnings: &mut Vec<String>,
+) -> Vec<ShareNode> {
     if value_str(e, &["type"]) != Some("wireguard") {
         return Vec::new();
     }
     let name = value_str(e, &["tag"]).unwrap_or("wireguard").to_string();
+    warn_unknown_keys(
+        warnings,
+        &name,
+        "sing-box endpoint",
+        object_keys(e).into_iter(),
+        &[
+            "type", "tag", "private_key", "address", "mtu", "peers", "detour",
+            "bind_interface", "routing_mark", "netns", "dns", "dns_server",
+            "dnsServer",
+        ],
+    );
+    warn_swallowed_keys(
+        warnings,
+        &name,
+        "sing-box endpoint",
+        e,
+        &["bind_interface", "routing_mark", "netns"],
+    );
     let client_key = value_str(e, &["private_key"]).unwrap_or("").to_string();
     let addresses = value_str_list(e, &["address"]);
     let mtu = value_i64(e, &["mtu"]);
@@ -6054,10 +11356,13 @@ fn parse_singbox_endpoint(e: &Value) -> Vec<ShareNode> {
         .cloned()
         .unwrap_or_default();
     for (idx, peer) in peers.iter().enumerate() {
-        let Some(server) = value_str(peer, &["address"]).map(|s| s.to_string()) else {
-            continue;
-        };
-        let Some(port) = value_i64(peer, &["port"]) else {
+        let (Some(server), Some(port)) = (
+            value_str(peer, &["address"]).map(|s| s.to_string()),
+            value_i64(peer, &["port"]).filter(|p| (1..=65535).contains(p)),
+        ) else {
+            warnings.push(format!(
+                "{name}: WireGuard peer without endpoint skipped"
+            ));
             continue;
         };
         let mut settings = serde_json::Map::new();
@@ -6096,6 +11401,24 @@ fn parse_singbox_endpoint(e: &Value) -> Vec<ShareNode> {
         if let Some(mtu) = mtu {
             settings.insert("mtu".into(), json!(mtu));
         }
+        insert_str(&mut settings, "detour", value_str(e, &["detour"]));
+        let dns_list = value_str_list(
+            e,
+            &["dns", "dns_server", "dnsServer", "dnsServers", "dns-servers"],
+        );
+        if !dns_list.is_empty() {
+            settings.insert("dns".into(), json!(dns_list.join(",")));
+        }
+        warn_unknown_keys(
+            warnings,
+            &name,
+            "sing-box endpoint peer",
+            object_keys(peer).into_iter(),
+            &[
+                "address", "port", "public_key", "pre_shared_key", "allowed_ips",
+                "reserved", "persistent_keepalive_interval",
+            ],
+        );
         settings.insert("udp".into(), json!(true));
         let mut transport = serde_json::Map::new();
         transport.insert("type".into(), json!("udp"));
@@ -6456,9 +11779,20 @@ proxies:
         assert_eq!(format_host("x\r\ny.com"), "xy.com");
         // Every protocol URI goes through format_host: a hostile
         // server cannot move the authority in any of them.
+        // Unknown protocols have no generic URI arm at all.
+        let unknown = ShareNode {
+            id: 1, name: "n".into(), protocol: "unknownproto".into(),
+            server: "evil.com@attacker.com".into(), port: 443,
+            settings: json!({"password": "p"}),
+            transport: json!({"type": "tcp"}),
+            security: json!({"type": "none"}),
+            extra: json!({}), region: String::new(),
+            tags: String::new(), remark: String::new(),
+        };
+        assert!(build_share_uri(&unknown, None, None, None).is_none());
         for proto in [
             "vless", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls",
-            "snell", "socks", "http", "mieru", "naive", "unknownproto",
+            "snell", "socks", "http", "mieru", "naive",
         ] {
             let n = ShareNode {
                 id: 1,
@@ -6468,7 +11802,11 @@ proxies:
                 port: 443,
                 settings: json!({"uuid": "u", "password": "p", "username": "user"}),
                 transport: json!({"type": "tcp"}),
-                security: json!({"type": "tls"}),
+                security: if matches!(proto, "shadowsocks" | "snell" | "mieru") {
+                    json!({"type": "none"})
+                } else {
+                    json!({"type": "tls"})
+                },
                 extra: json!({}),
                 region: String::new(),
                 tags: String::new(),
@@ -6868,10 +12206,20 @@ proxies:
         assert_eq!(node_packet_encoding(&plain), "xudp");
         let uri = build_share_uri(&plain, None, None, None).unwrap();
         assert!(uri.contains("packetEncoding=xudp"), "{uri}");
-        // Explicit none / empty disables, and survives the link.
-        let off = mk_node(
+        // Empty string is the default (xudp), like the chain
+        // path; only an explicit none disables.
+        let empty = mk_node(
             "vless",
             json!({ "uuid": "u1", "packetEncoding": "" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        assert_eq!(node_packet_encoding(&empty), "xudp");
+        let uri = build_share_uri(&empty, None, None, None).unwrap();
+        assert!(uri.contains("packetEncoding=xudp"), "{uri}");
+        let off = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "packetEncoding": "none" }),
             json!({ "type": "tcp" }),
             json!({ "type": "none" }),
         );
@@ -7190,6 +12538,16 @@ proxies:
         assert!(build_share_uri(&tuic5, None, None, None)
             .unwrap()
             .starts_with("tuic://u1:"));
+        // Unknown protocol: no generic credential-less link.
+        for proto in ["bogusproto", "", "openvpn"] {
+            let n = mk_node(
+                proto,
+                json!({ "password": "p1" }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "none" }),
+            );
+            assert!(build_share_uri(&n, None, None, None).is_none(), "{proto}");
+        }
     }
 
     #[test]
@@ -7348,6 +12706,17 @@ Proxy = select, SS1, DIRECT
         assert_eq!(by_name("SN").settings["reuse"], true);
         assert_eq!(by_name("SN").settings["obfsUri"], "/sn");
         assert_eq!(by_name("VM").settings["alterId"], 0);
+        // QX aead=false / Surge vmess-aead=false is the legacy
+        // header (alterId 64), never an AEAD default.
+        for line in [
+            "VM2 = vmess, example.com, 443, username=u2, encrypt-method=aes-128-gcm, aead=false",
+            "VM2 = vmess, example.com, 443, username=u2, encrypt-method=aes-128-gcm, vmess-aead=false",
+        ] {
+            let (nodes, warnings) = parse_import_text_report(line);
+            assert_eq!(nodes.len(), 1, "{warnings:?}");
+            assert_eq!(nodes[0].settings["alterId"], 64, "{line}");
+            assert!(!warnings.iter().any(|w| w.contains("aead")), "{warnings:?}");
+        }
         assert_eq!(by_name("VL").security["type"], "reality");
         assert_eq!(by_name("VL").security["publicKey"], "PUBKEY");
         let wg = by_name("WG");
@@ -7731,4 +13100,1939 @@ proxies:
         assert_eq!(b.security["certFingerprint"], "AA:BB");
     }
 
+    #[test]
+    fn invalid_encryption_string_never_shared() {
+        for settings in [
+            json!({ "uuid": "u1", "encryption": "auto", "decryption": "mlkem768x25519plus.native.0rtt.k" }),
+            json!({ "uuid": "u1", "encryption": "auto" }),
+            json!({ "uuid": "u1", "decryption": "mlkem768x25519plus.native.0rtt.k" }),
+        ] {
+            let n = mk_node(
+                "vless",
+                settings,
+                json!({ "type": "tcp" }),
+                json!({ "type": "none" }),
+            );
+            assert!(node_vless_encryption_missing_client(&n));
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+    }
+
+    #[test]
+    fn support_x25519_mlkem768_defaults_true() {
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "reality", "realityPublicKey": "PK" }),
+        );
+        assert!(node_support_x25519_mlkem768(&n));
+        let off = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "supportX25519Mlkem768": false }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "reality", "realityPublicKey": "PK" }),
+        );
+        assert!(!node_support_x25519_mlkem768(&off));
+    }
+
+    #[test]
+    fn gecko_packet_sizes_share_and_import_round_trip() {
+        let n = mk_node(
+            "hysteria2",
+            json!({
+                "password": "p1", "obfs": "gecko", "obfsPassword": "op",
+                "obfsMinPacketSize": 600, "obfsMaxPacketSize": 1100
+            }),
+            json!({ "type": "udp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("obfs-min-packet-size=600"), "{uri}");
+        assert!(uri.contains("obfs-max-packet-size=1100"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["obfsMinPacketSize"], 600);
+        assert_eq!(back[0].settings["obfsMaxPacketSize"], 1100);
+        // Clash / sing-box spellings import too.
+        let clash = "proxies:\n  - name: hy\n    type: hysteria2\n    server: example.com\n    port: 443\n    password: p1\n    obfs: gecko\n    obfs-password: op\n    obfs-min-packet-size: 600\n    obfs-max-packet-size: 1100\n    up_mbps: 20\n    bbr_profile: aggressive\n    ignore-client-bandwidth: true\n";
+        let (nodes, _) = parse_import_text_report(clash);
+        assert_eq!(nodes[0].settings["obfsMinPacketSize"], 600);
+        assert_eq!(nodes[0].settings["obfsMaxPacketSize"], 1100);
+        // Bandwidth canonicalizes to the Mbps string in `up`
+        // (the same form every other clash/sing-box import uses).
+        assert_eq!(nodes[0].settings["up"], "20");
+        assert_eq!(nodes[0].settings["bbrProfile"], "aggressive");
+        assert_eq!(nodes[0].settings["ignoreClientBandwidth"], true);
+        let sb = r#"{"outbounds":[{"type":"hysteria2","tag":"hy","server":"example.com","server_port":443,"password":"p1","obfs":{"type":"gecko","password":"op","min_packet_size":600,"max_packet_size":1100}}]}"#;
+        let (nodes, _) = parse_import_text_report(sb);
+        assert_eq!(nodes[0].settings["obfsMinPacketSize"], 600);
+        assert_eq!(nodes[0].settings["obfsMaxPacketSize"], 1100);
+    }
+
+    #[test]
+    fn alias_spellings_import_uri_clash_singbox_text() {
+        // URI: hy2 snake bandwidth/gecko, naive snake headers,
+        // mieru traffic_pattern, vless encryption parts snake,
+        // ss multiplex kebab query keys.
+        let (nodes, warnings) = parse_import_text_report(
+            "hysteria2://p1@example.com:443?sni=cdn.example.com&up_mbps=30&download_bandwidth=100&obfs=gecko&obfs-password=op&obfs_min_packet_size=600&max-packet-size=1100&bbr_profile=aggressive&ignore_client_bandwidth=1#HY",
+        );
+        assert_eq!(nodes[0].settings["up"], "30", "{warnings:?}");
+        assert_eq!(nodes[0].settings["down"], "100");
+        assert_eq!(nodes[0].settings["obfsMinPacketSize"], 600);
+        assert_eq!(nodes[0].settings["obfsMaxPacketSize"], 1100);
+        assert_eq!(nodes[0].settings["bbrProfile"], "aggressive");
+        assert_eq!(nodes[0].settings["ignoreClientBandwidth"], true);
+
+        let nodes = parse_import_text(
+            "naive+https://u:p1@example.com:443?sni=cdn.example.com&extra_headers=%7B%22X-Test%22%3A%221%22%7D&insecure_concurrency=3&stream_receive_window=65536#NV",
+        );
+        assert_eq!(nodes[0].settings["extraHeaders"]["X-Test"], "1");
+        assert_eq!(nodes[0].settings["insecureConcurrency"], 3);
+        assert_eq!(nodes[0].settings["streamReceiveWindow"], 65536);
+        // Share round-trip keeps the headers.
+        let uri = build_share_uri(&nodes[0], None, None, None).unwrap();
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["extraHeaders"]["X-Test"], "1");
+
+        let nodes = parse_import_text(
+            "mierus://u:p1@example.com:9999?traffic_pattern=pattern1#MR",
+        );
+        assert_eq!(nodes[0].settings["trafficPattern"], "pattern1");
+
+        let nodes = parse_import_text(
+            "vless://u1@example.com:443?security=tls&sni=cdn.example.com&encryption_mode=native&encryption_rtt=0rtt&encryption_public_keys=KEY#VL",
+        );
+        assert_eq!(nodes[0].settings["encryptionMode"], "native");
+        assert!(node_vless_encryption_missing_client(&nodes[0]));
+        assert!(build_share_uri(&nodes[0], None, None, None).is_none());
+
+        let nodes = parse_import_text(
+            "ss://YWVzLTI1Ni1nY206cDE@example.com:443/?multiplex=1&multiplex-protocol=yamux&multiplex-max-connections=4&multiplex-brutal-up=10#SS",
+        );
+        assert_eq!(nodes[0].settings["multiplexOpts"]["protocol"], "yamux");
+        assert_eq!(nodes[0].settings["multiplexOpts"]["maxConnections"], 4);
+        assert_eq!(
+            nodes[0].settings["multiplexOpts"]["brutal"]["upMbps"], 10
+        );
+
+        // Clash: snake/kebab hy2 + naive extra_headers + mieru
+        // traffic_pattern object + top-level multiplex_opts.
+        let clash = "proxies:\n  - name: hy\n    type: hysteria2\n    server: example.com\n    port: 443\n    password: p1\n    obfs: gecko\n    obfs-password: op\n    obfs_min_packet_size: 600\n    maxPacketSize: 1100\n    up-mbps: 20\n    download_bandwidth: 90\n    bbr_profile: aggressive\n    ignore_client_bandwidth: true\n  - name: nv\n    type: naive\n    server: example.com\n    port: 443\n    username: u\n    password: p1\n    extra_headers: { X-Test: '1' }\n  - name: mr\n    type: mieru\n    server: example.com\n    port: 9999\n    username: u\n    password: p1\n    traffic_pattern: { seed: 42, unlock_all: true }\n  - name: ss\n    type: ss\n    server: example.com\n    port: 443\n    cipher: aes-256-gcm\n    password: p1\n    multiplex: true\n    multiplex_opts: { protocol: yamux, brutal_opts: { enabled: true, up-mbps: 10 } }\n";
+        let (nodes, warnings) = parse_import_text_report(clash);
+        assert_eq!(nodes.len(), 4, "{warnings:?}");
+        assert_eq!(nodes[0].settings["obfsMinPacketSize"], 600);
+        assert_eq!(nodes[0].settings["obfsMaxPacketSize"], 1100);
+        assert_eq!(nodes[0].settings["up"], "20");
+        assert_eq!(nodes[0].settings["down"], "90");
+        assert_eq!(nodes[1].settings["extraHeaders"]["X-Test"], "1");
+        assert_eq!(nodes[2].settings["trafficPattern"]["seed"], 42);
+        assert_eq!(nodes[3].settings["multiplexOpts"]["protocol"], "yamux");
+        // Object pattern with snake inner keys still encodes.
+        assert!(mieru_traffic_pattern_string(&nodes[2].settings)
+            .flatten()
+            .is_some());
+
+        // sing-box JSON: camel/kebab aliases + encryption parts
+        // preserved (missing-client, not plain).
+        let sb = r#"{"outbounds":[
+          {"type":"hysteria2","tag":"hy","server":"example.com","server_port":443,"password":"p1","upMbps":30,"download-bandwidth":100,"bbrProfile":"aggressive","ignore-client-bandwidth":true,"obfs":{"type":"gecko","password":"op","minPacketSize":600,"max-packet-size":1100},"tls":{"enabled":true,"server_name":"cdn.example.com"}},
+          {"type":"naive","tag":"nv","server":"example.com","server_port":443,"username":"u","password":"p1","extraHeaders":{"X-Test":"1"},"insecureConcurrency":3,"tls":{"enabled":true,"server_name":"cdn.example.com"}},
+          {"type":"vless","tag":"vl","server":"example.com","server_port":443,"uuid":"u1","encryption_mode":"native","encryption_public_keys":"KEY","tls":{"enabled":true,"server_name":"cdn.example.com"}},
+          {"type":"shadowsocks","tag":"ss","server":"example.com","server_port":443,"method":"aes-256-gcm","password":"p1","multiplex":{"enabled":true,"protocol":"yamux","max-connections":4,"brutal_opts":{"enabled":true,"up-mbps":10}}}
+        ]}"#;
+        let (nodes, warnings) = parse_import_text_report(sb);
+        assert_eq!(nodes.len(), 4, "{warnings:?}");
+        assert_eq!(nodes[0].settings["up"], "30");
+        assert_eq!(nodes[0].settings["down"], "100");
+        assert_eq!(nodes[0].settings["bbrProfile"], "aggressive");
+        assert_eq!(nodes[0].settings["ignoreClientBandwidth"], true);
+        assert_eq!(nodes[0].settings["obfsMinPacketSize"], 600);
+        assert_eq!(nodes[0].settings["obfsMaxPacketSize"], 1100);
+        assert_eq!(nodes[1].settings["extraHeaders"]["X-Test"], "1");
+        assert_eq!(nodes[1].settings["insecureConcurrency"], 3);
+        assert_eq!(nodes[2].settings["encryptionMode"], "native");
+        assert!(node_vless_encryption_missing_client(&nodes[2]));
+        assert_eq!(nodes[3].settings["multiplexOpts"]["maxConnections"], 4);
+        assert_eq!(
+            nodes[3].settings["multiplexOpts"]["brutal"]["upMbps"], 10
+        );
+
+        // Text: ss multiplex flat keys, hy2 snake gecko,
+        // mieru traffic_pattern.
+        let (nodes, _) = parse_import_text_report(
+            "SS = ss, example.com, 443, aes-256-gcm, \"p1\", multiplex=true, multiplex-protocol=yamux, multiplex_max_connections=4\nHY = hysteria2, example.com, 443, password=<redacted>, sni=cdn.example.com, gecko-password=<redacted>, obfs_min_packet_size=600, max_packet_size=1100\nMR = mieru, example.com, 9999, \"u\", \"p1\", traffic_pattern=pattern1\n",
+        );
+        assert_eq!(nodes[0].settings["multiplexOpts"]["protocol"], "yamux");
+        assert_eq!(nodes[0].settings["multiplexOpts"]["maxConnections"], 4);
+        assert_eq!(nodes[1].settings["obfsMinPacketSize"], 600);
+        assert_eq!(nodes[1].settings["obfsMaxPacketSize"], 1100);
+        assert_eq!(nodes[2].settings["trafficPattern"], "pattern1");
+    }
+
+    #[test]
+    fn ss_multiplex_opts_and_naive_headers_share_round_trip() {
+        let ss = mk_node(
+            "shadowsocks",
+            json!({
+                "method": "aes-256-gcm", "password": "p1", "multiplex": true,
+                "multiplexOpts": { "protocol": "yamux", "padding": false, "maxConnections": 4 }
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&ss, None, None, None).unwrap();
+        assert!(uri.contains("multiplexProtocol=yamux"), "{uri}");
+        assert!(uri.contains("multiplexMaxConnections=4"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["multiplexOpts"]["protocol"], "yamux");
+        assert_eq!(back[0].settings["multiplexOpts"]["maxConnections"], 4);
+
+        let naive = mk_node(
+            "naive",
+            json!({
+                "username": "u", "password": "p1",
+                "extraHeaders": { "X-Test": "1" }, "streamReceiveWindow": 65536
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        let uri = build_share_uri(&naive, None, None, None).unwrap();
+        assert!(uri.contains("extraHeaders="), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["extraHeaders"]["X-Test"], "1");
+        assert_eq!(back[0].settings["streamReceiveWindow"], 65536);
+    }
+
+    #[test]
+    fn ss_multiplex_brutal_and_warning_counts_round_trip() {
+        let ss = mk_node(
+            "shadowsocks",
+            json!({
+                "method": "aes-256-gcm", "password": "p1", "multiplex": true,
+                "multiplexOpts": { "protocol": "yamux", "padding": false,
+                    "brutal": { "enabled": true, "upMbps": 100, "downMbps": 200 } }
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&ss, None, None, None).unwrap();
+        assert!(uri.contains("multiplexBrutal=1"), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["multiplexOpts"]["brutal"]["upMbps"], 100);
+        assert_eq!(back[0].settings["multiplexOpts"]["brutal"]["downMbps"], 200);
+        // Clash smux brutal-opts and sing-box multiplex brutal import.
+        let clash = "proxies:\n  - name: s\n    type: ss\n    server: example.com\n    port: 443\n    cipher: aes-256-gcm\n    password: p1\n    smux:\n      enabled: true\n      brutal-opts:\n        enabled: true\n        up: 50\n        down: 60\n";
+        let (nodes, _) = parse_import_text_report(clash);
+        assert_eq!(nodes[0].settings["multiplexOpts"]["brutal"]["upMbps"], 50);
+        // Identical warnings collapse with a truthful count.
+        let (_, skipped, _) =
+            parse_import_text_report_split("garbage one\ngarbage two\ngarbage three\n");
+        assert!(
+            skipped.iter().any(|w| w.ends_with("×3")),
+            "{skipped:?}"
+        );
+    }
+
+    #[test]
+    fn mieru_traffic_pattern_object_encoded_not_dropped() {
+        let n = mk_node(
+            "mieru",
+            json!({
+                "username": "u", "password": "p1",
+                "trafficPattern": { "seed": 42, "unlockAll": true }
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let encoded = mieru_traffic_pattern_string(&n.settings)
+            .flatten()
+            .expect("object pattern encodes");
+        assert!(!encoded.is_empty());
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("traffic-pattern="), "{uri}");
+        let back = parse_import_text(&uri);
+        assert_eq!(back[0].settings["trafficPattern"], encoded);
+        // Unknown object fields cannot encode: no share link.
+        let bad = mk_node(
+            "mieru",
+            json!({
+                "username": "u", "password": "p1",
+                "trafficPattern": { "nope": 1 }
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        assert!(build_share_uri(&bad, None, None, None).is_none());
+    }
+
+    #[test]
+    fn import_warnings_redacted_split_and_unknown_keys() {
+        let raw = "vless://secret-uuid@example.com:443?bogusKey=secret-value#n\nnot a proxy line with password=hunter2\n";
+        let (nodes, skipped, degraded) = parse_import_text_report_split(raw);
+        assert_eq!(nodes.len(), 1);
+        assert!(degraded.iter().any(|w| w.contains("bogusKey")), "{degraded:?}");
+        assert!(skipped.iter().any(|w| w.contains("unrecognized")), "{skipped:?}");
+        for w in skipped.iter().chain(degraded.iter()) {
+            assert!(!w.contains("secret-uuid"), "{w}");
+            assert!(!w.contains("secret-value"), "{w}");
+            assert!(!w.contains("hunter2"), "{w}");
+        }
+        // Clash unknown key warns (degraded), value never echoed.
+        let clash = "proxies:\n  - name: vl\n    type: vless\n    server: example.com\n    port: 443\n    uuid: u1\n    mystery-key: secret-value\n";
+        let (_, skipped, degraded) = parse_import_text_report_split(clash);
+        assert!(degraded.iter().any(|w| w.contains("mystery-key")), "{degraded:?}");
+        assert!(degraded.iter().all(|w| !w.contains("secret-value")));
+        assert!(skipped.iter().all(|w| !w.contains("mystery-key")));
+        // sing-box unknown key warns too.
+        let sb = r#"{"outbounds":[{"type":"vless","tag":"vl","server":"example.com","server_port":443,"uuid":"u1","mystery_key":"secret-value"}]}"#;
+        let (_, _, degraded) = parse_import_text_report_split(sb);
+        assert!(degraded.iter().any(|w| w.contains("mystery_key")), "{degraded:?}");
+        // A node-shaped line with an unknown protocol still
+        // names it; a bare key=value stray line echoes nothing.
+        let (_, skipped, _) =
+            parse_import_text_report_split("X = foo, example.com, 443\ntoken=secret-value\n");
+        assert!(
+            skipped.iter().any(|w| w.contains("protocol foo")),
+            "{skipped:?}"
+        );
+        assert!(
+            skipped.iter().any(|w| w.contains("unrecognized")),
+            "{skipped:?}"
+        );
+        assert!(skipped.iter().all(|w| !w.contains("secret-value")));
+    }
+
+    #[test]
+    fn warning_values_sanitized_and_zero_nodes_never_degraded() {
+        // A credential smuggled into a key name / type field /
+        // obfs value must not ride out in a warning.
+        assert_eq!(warning_token("mystery-key"), "mystery-key");
+        assert_eq!(warning_token("token=<redacted>"), "[已脱敏]");
+        assert_eq!(warning_token("a b c"), "[已脱敏]");
+        assert_eq!(warning_token(&"x".repeat(200)), "[已脱敏]");
+        let clash = "proxies:\n  - name: vl\n    type: vless\n    server: example.com\n    port: 443\n    uuid: u1\n    \"evil key with secret\": v\n";
+        let (nodes, _, degraded) = parse_import_text_report_split(clash);
+        assert_eq!(nodes.len(), 1);
+        assert!(
+            degraded.iter().all(|w| !w.contains("evil key")),
+            "{degraded:?}"
+        );
+        // Zero imported nodes: nothing can be degraded-but-
+        // imported, so every warning is a skip.
+        let (nodes, skipped, degraded) = parse_import_text_report_split(
+            "proxies:\n  - name: bad\n    type: vless\n    mystery-key: v\n",
+        );
+        assert!(nodes.is_empty());
+        assert!(degraded.is_empty(), "{degraded:?}");
+        assert!(!skipped.is_empty(), "{skipped:?}");
+        assert!(
+            skipped.iter().all(|w| w.starts_with("[skipped] ")),
+            "{skipped:?}"
+        );
+    }
+
+    #[test]
+    fn vmess_snake_padding_and_hy2_alias_import() {
+        let clash = "proxies:\n  - name: vm\n    type: vmess\n    server: example.com\n    port: 443\n    uuid: u1\n    alterId: 0\n    cipher: auto\n    packet_encoding: packetaddr\n    global_padding: true\n    authenticated_length: true\n";
+        let (nodes, _) = parse_import_text_report(clash);
+        assert_eq!(nodes[0].settings["packetEncoding"], "packetaddr");
+        assert_eq!(nodes[0].settings["globalPadding"], true);
+        assert_eq!(nodes[0].settings["authenticatedLength"], true);
+        // Text lines carrying snake/camel spellings import too:
+        // hy2 up_mbps/bbr_profile, vmess global_padding.
+        let line = "HY = hysteria2, example.com, 443, password=p1, sni=cdn.example.com, up_mbps=30, downMbps=100, bbr_profile=aggressive, ignore_client_bandwidth=true";
+        let (nodes, _) = parse_import_text_report(line);
+        assert_eq!(nodes[0].settings["up"], "30");
+        assert_eq!(nodes[0].settings["down"], "100");
+        assert_eq!(nodes[0].settings["bbrProfile"], "aggressive");
+        assert_eq!(nodes[0].settings["ignoreClientBandwidth"], true);
+        let line = "VM = vmess, example.com, 443, aes-128-gcm, \"u1\", alterId=0, global_padding=true, authenticated_length=true";
+        let (nodes, _) = parse_import_text_report(line);
+        assert_eq!(nodes[0].settings["globalPadding"], true);
+        assert_eq!(nodes[0].settings["authenticatedLength"], true);
+    }
+
+    #[test]
+    fn clash_tuic_disable_sni_snake_alias_import() {
+        let clash = "proxies:\n  - name: tu\n    type: tuic\n    server: example.com\n    port: 443\n    uuid: u1\n    password: p1\n    disable_sni: true\n    udp_over_stream: true\n";
+        let (nodes, warnings) = parse_import_text_report(clash);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].settings["disableSni"], true);
+        assert_eq!(nodes[0].settings["udpOverStream"], true);
+        assert!(
+            !warnings.iter().any(|w| w.contains("disable_sni")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn ss_share_multiplex_opts_only_when_multiplex_on() {
+        for multiplex in [json!(false), json!(null)] {
+            let mut settings = json!({
+                "method": "aes-256-gcm", "password": "p1",
+                "multiplexOpts": { "protocol": "yamux", "padding": false,
+                    "maxConnections": 4,
+                    "brutal": { "enabled": true, "upMbps": 100, "downMbps": 200 } }
+            });
+            if !multiplex.is_null() {
+                settings["multiplex"] = multiplex;
+            }
+            let n = mk_node(
+                "shadowsocks",
+                settings,
+                json!({ "type": "tcp" }),
+                json!({ "type": "none" }),
+            );
+            let uri = build_share_uri(&n, None, None, None).unwrap();
+            assert!(!uri.contains("multiplexProtocol"), "{uri}");
+            assert!(!uri.contains("multiplexBrutal"), "{uri}");
+            assert!(!uri.contains("multiplexMaxConnections"), "{uri}");
+        }
+        // multiplex=true still carries opts + brutal.
+        let n = mk_node(
+            "shadowsocks",
+            json!({
+                "method": "aes-256-gcm", "password": "p1", "multiplex": true,
+                "multiplexOpts": { "protocol": "yamux",
+                    "brutal": { "enabled": true, "upMbps": 100 } }
+            }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("multiplexProtocol=yamux"), "{uri}");
+        assert!(uri.contains("multiplexBrutalUp=100"), "{uri}");
+    }
+
+    #[test]
+    fn vless_encryption_parts_without_client_string_missing_client() {
+        for settings in [
+            json!({ "uuid": "u1", "encryptionMode": "native" }),
+            json!({ "uuid": "u1", "encryptionRtt": "0rtt" }),
+            json!({ "uuid": "u1", "encryptionPublicKeys": "KEY" }),
+            json!({ "uuid": "u1", "encryption-mode": "native",
+                    "encryption-rtt": "600s",
+                    "encryption-public-keys": "KEY" }),
+        ] {
+            let n = mk_node(
+                "vless",
+                settings,
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "cdn.example.com" }),
+            );
+            assert!(node_vless_encryption(&n));
+            assert!(node_vless_encryption_missing_client(&n));
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        // Parts plus a valid client string: normal node.
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "encryptionMode": "native",
+                    "encryption": "mlkem768x25519plus.native.600s.clientkey" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        assert!(!node_vless_encryption_missing_client(&n));
+        assert!(build_share_uri(&n, None, None, None)
+            .unwrap()
+            .contains("encryption=mlkem768x25519plus"));
+        // Text import: parts alone preserved, node flagged.
+        let line = "VL = vless, example.com, 443, username=u1, tls=true, sni=cdn.example.com, encryption-mode=native, encryption-rtt=0rtt, encryption-public-keys=KEY";
+        let (nodes, warnings) = parse_import_text_report(line);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].settings["encryptionMode"], "native");
+        assert_eq!(nodes[0].settings["encryptionRtt"], "0rtt");
+        assert_eq!(nodes[0].settings["encryptionPublicKeys"], "KEY");
+        assert!(node_vless_encryption_missing_client(&nodes[0]));
+        assert!(
+            warnings.iter().any(|w| w.contains("encryption")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn vless_encryption_bare_flag_missing_client_and_traffic_alias_conflict() {
+        // Bare flag in every truthy spelling: Encryption node,
+        // missing client, no share URI (never plain VLESS).
+        for flag in [json!(true), json!("true"), json!(1), json!("yes")] {
+            let n = mk_node(
+                "vless",
+                json!({ "uuid": "u1", "vlessEncryption": flag }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "cdn.example.com" }),
+            );
+            assert!(node_vless_encryption(&n), "{flag}");
+            assert!(node_vless_encryption_missing_client(&n), "{flag}");
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        // Off spellings are a plain node; flag + valid client
+        // string is a normal Encryption node.
+        for flag in [json!(false), json!("false"), json!(0), json!("none")] {
+            let n = mk_node(
+                "vless",
+                json!({ "uuid": "u1", "vlessEncryption": flag }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "cdn.example.com" }),
+            );
+            assert!(!node_vless_encryption(&n), "{flag}");
+            assert!(!node_vless_encryption_missing_client(&n), "{flag}");
+        }
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "vlessEncryption": true,
+                    "encryption": "mlkem768x25519plus.native.600s.clientkey" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        assert!(node_vless_encryption(&n));
+        assert!(!node_vless_encryption_missing_client(&n));
+
+        // trafficPattern alias conflicts are unencodable
+        // (skip), agreeing spellings encode.
+        assert_eq!(
+            mieru_traffic_pattern_string(&json!({
+                "trafficPattern": { "seed": 7 },
+                "traffic_pattern": { "seed": 8 }
+            })),
+            Some(None)
+        );
+        assert_eq!(
+            mieru_traffic_pattern_string(&json!({
+                "trafficPattern": { "unlockAll": true, "unlock_all": false }
+            })),
+            Some(None)
+        );
+        assert!(matches!(
+            mieru_traffic_pattern_string(&json!({
+                "trafficPattern": { "seed": 7 },
+                "traffic_pattern": { "seed": 7 }
+            })),
+            Some(Some(_))
+        ));
+        assert!(matches!(
+            mieru_traffic_pattern_string(&json!({
+                "trafficPattern": { "unlockAll": true, "unlock_all": true }
+            })),
+            Some(Some(_))
+        ));
+        // dual_stack spelling reaches the mierus share link.
+        let n = mk_node(
+            "mieru",
+            json!({ "username": "alice", "password": "pw",
+                    "dual_stack": "PREFER_IPv4" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("dns-strategy=PREFER_IPv4"), "{uri}");
+    }
+
+    #[test]
+    fn wg_peer_address_dual_stack_and_aliases() {
+        let mut n = mk_node(
+            "wireguard",
+            json!({
+                "peerPrivateKey": "CLIENT_PRIV", "publicKey": "SERVER_PUB",
+                "peerAddress": "10.0.0.2/32, fd00::2/128",
+                "dnsServers": "1.1.1.1,8.8.8.8",
+                "remote_dns_resolve": true
+            }),
+            json!({ "type": "udp" }),
+            json!({ "type": "none" }),
+        );
+        n.extra = json!({ "_external": true });
+        assert_eq!(
+            wg_client_addresses(&n),
+            vec!["10.0.0.2/32".to_string(), "fd00::2/128".to_string()]
+        );
+        assert_eq!(wg_dns_list(&n), vec!["1.1.1.1", "8.8.8.8"]);
+        assert_eq!(wg_remote_dns_resolve(&n), Some(true));
+        // Clash import splits a dual-stack peerAddress and
+        // honours dnsServers / remote_dns_resolve aliases.
+        let clash = "proxies:\n  - name: wg\n    type: wireguard\n    server: example.com\n    port: 51820\n    private-key: CLIENT_PRIV\n    public-key: SERVER_PUB\n    peerAddress: 10.0.0.2/32,fd00::2/128\n    dnsServers: [1.1.1.1]\n    remote_dns_resolve: true\n";
+        let (nodes, warnings) = parse_import_text_report(clash);
+        assert_eq!(nodes.len(), 1, "{warnings:?}");
+        assert_eq!(
+            nodes[0].settings["address"],
+            json!(["10.0.0.2/32", "fd00::2/128"])
+        );
+        assert_eq!(nodes[0].settings["dns"], "1.1.1.1");
+        assert_eq!(nodes[0].settings["remoteDnsResolve"], true);
+    }
+
+    #[test]
+    fn tuic_udp_over_stream_spellings_and_text_kv_case() {
+        for key in ["udpOverStream", "udp-over-stream", "udp_over_stream"] {
+            let mut settings = json!({ "uuid": "u1", "password": "p1" });
+            settings[key] = json!(true);
+            let n = mk_node(
+                "tuic",
+                settings,
+                json!({ "type": "quic" }),
+                json!({ "type": "tls", "sni": "cdn.example.com" }),
+            );
+            assert!(node_tuic_udp_over_stream(&n), "{key}");
+            let uri = build_share_uri(&n, None, None, None).unwrap();
+            assert!(uri.contains("udp_over_stream=1"), "{key}: {uri}");
+        }
+        // Text import camelCase keys match case-insensitively.
+        let line = "VM = vmess, example.com, 443, aes-128-gcm, \"u1\", alterId=0, packetEncoding=packetaddr, globalPadding=true, authenticatedLength=true, transport=ws, path=/ws, host=cdn.example.com, maxEarlyData=2048, tls=true, sni=cdn.example.com";
+        let (nodes, warnings) = parse_import_text_report(line);
+        assert_eq!(nodes.len(), 1, "{warnings:?}");
+        assert_eq!(nodes[0].settings["packetEncoding"], "packetaddr");
+        assert_eq!(nodes[0].settings["globalPadding"], true);
+        assert_eq!(nodes[0].settings["authenticatedLength"], true);
+        assert_eq!(nodes[0].settings["alterId"], 0);
+        assert_eq!(nodes[0].transport["maxEarlyData"], 2048);
+        assert!(
+            !warnings.iter().any(|w| w.contains("unknown parameter")),
+            "{warnings:?}"
+        );
+        let line = "VL = vless, example.com, 443, username=u1, transport=grpc, grpc-service-name=svc, multiMode=true, tls=true, sni=cdn.example.com";
+        let (nodes, _) = parse_import_text_report(line);
+        assert_eq!(nodes[0].transport["multiMode"], true);
+        let line = "TU = tuic-v5, example.com, 443, uuid=u1, password=p1, sni=cdn.example.com, udpOverStream=true, disableSni=true";
+        let (nodes, _) = parse_import_text_report(line);
+        assert_eq!(nodes[0].settings["udpOverStream"], true);
+        assert_eq!(nodes[0].settings["disableSni"], true);
+    }
+
+    #[test]
+    fn fingerprint_none_and_format_whitelists() {
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com",
+                    "fingerprint": "none", "fp": "chrome" }),
+        );
+        assert_eq!(node_fingerprint(&n), "");
+        assert_eq!(node_fingerprint_raw(&n), "none");
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(!uri.contains("fp="), "{uri}");
+        // ShadowTLS explicit none is preserved (uTLS off, as in
+        // the chained rendering), never folded into the empty
+        // chrome default; the share link carries no
+        // fingerprint option for it.
+        let stls = |security: Value| {
+            mk_node(
+                "shadowsocks",
+                json!({ "method": "aes-256-gcm", "password": "p1" }),
+                json!({ "type": "tcp" }),
+                security,
+            )
+        };
+        let base = json!({ "type": "shadowtls", "sni": "cdn.example.com",
+                "shadowTlsPassword": "sp", "shadowTlsVersion": 3,
+                "shadowTlsHandshakeHost": "cdn.example.com" });
+        let mut sec = base.clone();
+        sec["shadowTlsFingerprint"] = json!("none");
+        let n = stls(sec);
+        assert_eq!(shadowtls_fingerprint(&n), "none");
+        for fmt in ["mihomo", "stash", "singbox", "surge", "share"] {
+            assert_eq!(shadowtls_utls_fingerprint(&n, fmt), Some(None), "{fmt}");
+        }
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(!uri.contains("fingerprint"), "{uri}");
+        // Unset -> chrome default in every format.
+        let n = stls(base.clone());
+        assert_eq!(shadowtls_fingerprint(&n), "");
+        for fmt in ["mihomo", "singbox", "surge", "share"] {
+            assert_eq!(
+                shadowtls_utls_fingerprint(&n, fmt),
+                Some(Some("chrome".to_string())),
+                "{fmt}"
+            );
+        }
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("fingerprint%3Dchrome"), "{uri}");
+        // Generic fingerprint=none fallback also means uTLS off.
+        let mut sec = base.clone();
+        sec["fingerprint"] = json!("none");
+        let n = stls(sec);
+        assert_eq!(shadowtls_fingerprint(&n), "none");
+        assert_eq!(shadowtls_utls_fingerprint(&n, "singbox"), Some(None));
+        // Unknown value -> None (callers skip the node).
+        let mut sec = base;
+        sec["shadowTlsFingerprint"] = json!("netscape");
+        let n = stls(sec);
+        assert_eq!(shadowtls_utls_fingerprint(&n, "mihomo"), None);
+        assert!(build_share_uri(&n, None, None, None).is_none());
+        // Per-format normalization.
+        assert_eq!(
+            normalize_fingerprint("random", "mihomo").as_deref(),
+            Some("randomized")
+        );
+        assert_eq!(
+            normalize_fingerprint("random", "singbox").as_deref(),
+            Some("randomized")
+        );
+        assert_eq!(
+            normalize_fingerprint("360", "mihomo").as_deref(),
+            Some("360")
+        );
+        assert_eq!(normalize_fingerprint("360", "surge"), None);
+        assert_eq!(normalize_fingerprint("qq", "surge"), None);
+        assert_eq!(normalize_fingerprint("unsafe", "mihomo"), None);
+        assert_eq!(
+            normalize_fingerprint("unsafe", "share").as_deref(),
+            Some("unsafe")
+        );
+        assert_eq!(normalize_fingerprint("netscape", "share"), None);
+        assert_eq!(
+            normalize_fingerprint("none", "surge").as_deref(),
+            Some("")
+        );
+        // netscape share link skips instead of degrading.
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com",
+                    "fingerprint": "netscape" }),
+        );
+        assert!(build_share_uri(&n, None, None, None).is_none());
+        // Text tls-profile: whole-value whitelist, no truncation.
+        let line = "VL = vless, example.com, 443, username=u1, tls=true, sni=cdn.example.com, tls-profile=chrome-120";
+        let (nodes, warnings) = parse_import_text_report(line);
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].security.get("fingerprint").is_none());
+        assert!(
+            warnings.iter().any(|w| w.contains("tls-profile")),
+            "{warnings:?}"
+        );
+        let line = "VL = vless, example.com, 443, username=u1, tls=true, sni=cdn.example.com, tls-profile=firefox";
+        let (nodes, _) = parse_import_text_report(line);
+        assert_eq!(nodes[0].security["fingerprint"], "firefox");
+        let line = "VL = vless, example.com, 443, username=u1, tls=true, sni=cdn.example.com, tls-profile=netscape";
+        let (nodes, warnings) = parse_import_text_report(line);
+        assert!(nodes[0].security.get("fingerprint").is_none());
+        assert!(warnings.iter().any(|w| w.contains("tls-profile")));
+    }
+
+    #[test]
+    fn non_string_encryption_is_missing_client() {
+        for enc in [json!(true), json!(123), json!({ "mode": "native" })] {
+            let n = mk_node(
+                "vless",
+                json!({ "uuid": "u1", "encryption": enc }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "cdn.example.com" }),
+            );
+            assert!(node_vless_encryption(&n));
+            assert!(node_vless_encryption_missing_client(&n));
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        // Explicit off is not an Encryption node.
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "encryption": false }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        assert!(!node_vless_encryption_missing_client(&n));
+        // Clash YAML `encryption: true` survives import as a
+        // missing-client node with one degraded warning, not as
+        // plain VLESS.
+        let clash = "proxies:\n  - name: VL\n    type: vless\n    server: example.com\n    port: 443\n    uuid: u1\n    tls: true\n    servername: cdn.example.com\n    encryption: true\n";
+        let (nodes, skipped, degraded) = parse_import_text_report_split(clash);
+        assert_eq!(nodes.len(), 1, "{skipped:?} {degraded:?}");
+        assert!(node_vless_encryption_missing_client(&nodes[0]));
+        assert_eq!(
+            degraded
+                .iter()
+                .filter(|w| w.contains("encryption client string"))
+                .count(),
+            1,
+            "{degraded:?}"
+        );
+    }
+
+    #[test]
+    fn warning_classification_is_suffix_anchored_and_encryption_deduped() {
+        assert!(!warning_is_degraded(
+            "ignored on import: protocol bogus is not supported on import, node skipped"
+        ));
+        assert!(warning_is_degraded(
+            "node: unknown clash key x ignored on import"
+        ));
+        // Encryption parts without a client string: exactly one
+        // degraded warning (missing-client), not two.
+        let line = "VL = vless, example.com, 443, username=u1, tls=true, sni=cdn.example.com, encryption-mode=native, encryption-rtt=0rtt, encryption-public-keys=KEY";
+        let (nodes, skipped, degraded) = parse_import_text_report_split(line);
+        assert_eq!(nodes.len(), 1);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(degraded.len(), 1, "{degraded:?}");
+        assert!(degraded[0].contains("missing or invalid"), "{degraded:?}");
+    }
+
+    #[test]
+    fn wg_peer_warnings_count_each_peer_once() {
+        // Surge: two endpoint-less peers = two skips, no extra
+        // section summary on top.
+        let surge = "[Proxy]\nWG = wireguard, section-name=wg1\n[WireGuard wg1]\nprivate-key = CLIENTKEY=\npeer = (public-key = SERVERKEY=)\npeer = (public-key = SERVERKEY2=)\n";
+        let (nodes, skipped, _) = parse_import_text_report_split(surge);
+        assert!(nodes.is_empty());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].ends_with("×2"), "{skipped:?}");
+        // Loon: empty peers list still warns once.
+        let loon = "WG = WireGuard,private-key=\"CLIENTKEY=\",peers=[]";
+        let (nodes, skipped, _) = parse_import_text_report_split(loon);
+        assert!(nodes.is_empty());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        // sing-box endpoint: per-peer warnings, no endpoint summary.
+        let sb = r#"{"endpoints":[{"type":"wireguard","tag":"WG","private_key":"CLIENTKEY=","address":["10.0.0.2/32"],"peers":[{"public_key":"K1="},{"public_key":"K2="}]}]}"#;
+        let (nodes, skipped, _) = parse_import_text_report_split(sb);
+        assert!(nodes.is_empty());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].ends_with("×2"), "{skipped:?}");
+    }
+
+    #[test]
+    fn value_bool_garbage_is_absent() {
+        let v = json!({ "a": "maybe", "b": true, "c": 2, "d": "off", "e": 1.5 });
+        assert_eq!(value_bool(&v, &["a", "b"]), Some(true));
+        assert_eq!(value_bool(&v, &["a"]), None);
+        assert_eq!(value_bool(&v, &["c"]), None);
+        assert_eq!(value_bool(&v, &["e"]), None);
+        assert_eq!(value_bool(&v, &["d"]), Some(false));
+        assert_eq!(value_bool(&json!({ "x": 0 }), &["x"]), Some(false));
+        assert_eq!(value_bool(&json!({ "x": 1 }), &["x"]), Some(true));
+    }
+
+    #[test]
+    fn shadowtls_invalid_version_warns_and_skips() {
+        for version in [json!(0), json!(1), json!(4), json!("x"), json!(true)] {
+            let n = mk_node(
+                "shadowsocks",
+                json!({ "method": "aes-128-gcm", "password": "pw" }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "shadowtls", "sni": "www.example.com",
+                        "shadowTlsPassword": "sp", "shadowTlsVersion": version }),
+            );
+            assert!(shadowtls_version_invalid(&n), "{version}");
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        for version in [json!(2), json!(3)] {
+            let n = mk_node(
+                "shadowsocks",
+                json!({ "method": "aes-128-gcm", "password": "pw" }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "shadowtls", "sni": "www.example.com",
+                        "shadowTlsPassword": "sp", "shadowTlsVersion": version }),
+            );
+            assert!(!shadowtls_version_invalid(&n));
+        }
+        // Absent version defaults to v3 and is fine; v2 rides
+        // the plugin string instead of becoming the default.
+        let n = mk_node(
+            "shadowsocks",
+            json!({ "method": "aes-128-gcm", "password": "pw" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "shadowtls", "sni": "www.example.com",
+                    "shadowTlsPassword": "sp", "shadowTlsVersion": 2 }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        let decoded = urlencoding::decode(&uri).unwrap();
+        assert!(decoded.contains("version=2"), "{decoded}");
+        // Import: illegal version is a degraded warning.
+        let clash = "proxies:\n  - name: ST\n    type: ss\n    server: example.com\n    port: 443\n    cipher: aes-128-gcm\n    password: pw\n    plugin: shadow-tls\n    plugin-opts: { host: www.example.com, password: sp, version: 1 }\n";
+        let (nodes, _, degraded) = parse_import_text_report_split(clash);
+        assert_eq!(nodes.len(), 1);
+        assert!(
+            degraded.iter().any(|w| w.contains("shadow-tls version invalid")),
+            "{degraded:?}"
+        );
+    }
+
+    #[test]
+    fn wg_client_addresses_native_external_and_cidr() {
+        // Native: custom server address is not the client's.
+        let n = mk_node(
+            "wireguard",
+            json!({ "address": ["172.16.0.1/24", "fd00::1/64"] }),
+            json!({ "type": "udp" }),
+            json!({ "type": "none" }),
+        );
+        assert_eq!(wg_client_addresses(&n), vec!["10.0.0.2/32".to_string()]);
+        // External: address list is the client side; invalid
+        // CIDRs and hostnames are dropped, bare IPs gain /32.
+        let mut n = mk_node(
+            "wireguard",
+            json!({ "address": ["10.0.0.2", "10.0.0.3/33", "host.example.com/32", "fd00::2/128", "999.0.0.1"] }),
+            json!({ "type": "udp" }),
+            json!({ "type": "none" }),
+        );
+        n.extra = json!({ "_external": true });
+        assert_eq!(
+            wg_client_addresses(&n),
+            vec!["10.0.0.2/32".to_string(), "fd00::2/128".to_string()]
+        );
+        assert_eq!(wg_cidr("10.0.0.2/24").as_deref(), Some("10.0.0.2/24"));
+        assert_eq!(wg_cidr("fd00::2").as_deref(), Some("fd00::2/128"));
+        assert_eq!(wg_cidr("fd00::2/129"), None);
+        assert_eq!(wg_cidr("example.com"), None);
+        // PSK / keepalive alias helpers.
+        let n = mk_node(
+            "wireguard",
+            json!({ "preshared-key": "PSK=", "persistent_keepalive_interval": 25 }),
+            json!({ "type": "udp" }),
+            json!({ "type": "none" }),
+        );
+        assert_eq!(wg_preshared_key(&n), "PSK=");
+        assert_eq!(wg_keepalive(&n), Some(25));
+        let n = mk_node(
+            "wireguard",
+            json!({ "peerPreSharedKey": "PSK2=", "keepalive": 0 }),
+            json!({ "type": "udp" }),
+            json!({ "type": "none" }),
+        );
+        assert_eq!(wg_preshared_key(&n), "PSK2=");
+        assert_eq!(wg_keepalive(&n), None);
+        for key in ["presharedkey", "psk", "peer-pre-shared-key"] {
+            let n = mk_node(
+                "wireguard",
+                json!({ key: "PSK3=" }),
+                json!({ "type": "udp" }),
+                json!({ "type": "none" }),
+            );
+            assert_eq!(wg_preshared_key(&n), "PSK3=", "{key}");
+        }
+        // hy2 obfs_password alias: stored, object form, import.
+        let n = mk_node(
+            "hysteria2",
+            json!({ "password": "p1", "obfsType": "gecko", "obfs_password": "op" }),
+            json!({ "type": "udp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        assert_eq!(node_obfs(&n), ("gecko".to_string(), "op".to_string()));
+        let (nodes, _, degraded) = parse_import_text_report_split(
+            "hysteria2://p1@example.com:443?sni=cdn.example.com&obfs=salamander&obfs_password=op#HY",
+        );
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].settings["obfsPassword"], "op");
+        assert!(degraded.iter().all(|w| !w.contains("obfs_password")), "{degraded:?}");
+    }
+
+    #[test]
+    fn known_but_swallowed_keys_warn_and_certificate_passes_through() {
+        let clash = "proxies:\n  - name: VL\n    type: vless\n    server: example.com\n    port: 443\n    uuid: u1\n    interface-name: eth0\n    routing-mark: 1234\n";
+        let (nodes, _, degraded) = parse_import_text_report_split(clash);
+        assert_eq!(nodes.len(), 1);
+        assert!(
+            degraded.iter().any(|w| w.contains("interface-name")),
+            "{degraded:?}"
+        );
+        assert!(
+            degraded.iter().any(|w| w.contains("routing-mark")),
+            "{degraded:?}"
+        );
+        // sing-box tls.certificate / certificate_path are kept.
+        let sb = r#"{"outbounds":[{"type":"trojan","tag":"TJ","server":"example.com","server_port":443,"password":"pw","tls":{"enabled":true,"server_name":"cdn.example.com","certificate":"-----BEGIN CERTIFICATE-----","certificate_path":"/etc/ca.pem"}}]}"#;
+        let (nodes, warnings) = parse_import_text_report(sb);
+        assert_eq!(nodes.len(), 1, "{warnings:?}");
+        assert_eq!(
+            nodes[0].security["certificate"],
+            "-----BEGIN CERTIFICATE-----"
+        );
+        assert_eq!(nodes[0].security["certificatePath"], "/etc/ca.pem");
+        assert!(
+            !warnings.iter().any(|w| w.contains("certificate")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn p2_mlkem_structure_and_gecko_garbage_and_mux_generic() {
+        // Truncated / bogus-mode mlkem strings are not client
+        // strings, however good the prefix looks.
+        for enc in [
+            "mlkem768x25519plus.",
+            "mlkem768x25519plus.native",
+            "mlkem768x25519plus.native.0rtt",
+            "mlkem768x25519plus.bogus.0rtt.key",
+            "mlkem768x25519plus.native.soon.key",
+            "mlkem768x25519plus.native.0rtt.",
+            "auto",
+        ] {
+            let n = mk_node(
+                "vless",
+                json!({ "uuid": "u1", "encryption": enc }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls" }),
+            );
+            assert!(node_vless_encryption_missing_client(&n), "{enc}");
+            assert!(build_share_uri(&n, None, None, None).is_none(), "{enc}");
+        }
+        let ok = mk_node(
+            "vless",
+            json!({ "uuid": "u1",
+                    "encryption": "mlkem768x25519plus.xorpub.0rtt.key1.key2" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls" }),
+        );
+        assert!(!node_vless_encryption_missing_client(&ok));
+
+        // Gecko sizes: present-but-unparsable or over the 2048
+        // kernel cap are unusable, never silently defaulted.
+        for settings in [
+            json!({ "password": "p1", "obfsType": "gecko",
+                    "obfsPassword": "op", "obfsMinPacketSize": "abc" }),
+            json!({ "password": "p1", "obfsType": "gecko",
+                    "obfsPassword": "op", "obfsMaxPacketSize": 3000.5 }),
+            json!({ "password": "p1", "obfsType": "gecko",
+                    "obfsPassword": "op", "obfsMaxPacketSize": 65535 }),
+            json!({ "password": "p1", "obfsType": "gecko",
+                    "obfsPassword": "op", "obfsMinPacketSize": 2049,
+                    "obfsMaxPacketSize": 4096 }),
+        ] {
+            let n = mk_node(
+                "hysteria2",
+                settings,
+                json!({ "type": "quic" }),
+                json!({ "type": "tls" }),
+            );
+            assert!(!hy2_obfs_usable(&n), "{}", n.settings);
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        // Import keeps an unparsable size verbatim and warns.
+        let clash = "proxies:\n  - name: hy\n    type: hysteria2\n    server: example.com\n    port: 443\n    password: p1\n    obfs: gecko\n    obfs-password: op\n    obfs-min-packet-size: abc\n";
+        let (nodes, warnings) = parse_import_text_report(clash);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].settings["obfsMinPacketSize"], "abc");
+        assert!(
+            warnings.iter().any(|w| w.contains("obfs form unusable")),
+            "{warnings:?}"
+        );
+        let (nodes, warnings) = parse_import_text_report(
+            "hysteria2://p1@example.com:443?obfs=gecko&obfs-password=op&obfs-max-packet-size=99999#hy",
+        );
+        assert_eq!(nodes.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.contains("obfs form unusable")),
+            "{warnings:?}"
+        );
+
+        // Multiplex + opts + dialer ride generic share links,
+        // not just ss, and come back on import.
+        let vl = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "multiplex": true,
+                    "multiplexOpts": { "protocol": "yamux", "padding": false,
+                        "maxConnections": 4,
+                        "brutal": { "enabled": true, "upMbps": 50 } },
+                    "dialerProxy": "relay-a" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls" }),
+        );
+        let uri = build_share_uri(&vl, None, None, None).unwrap();
+        assert!(uri.contains("multiplex=1"), "{uri}");
+        assert!(uri.contains("multiplexProtocol=yamux"), "{uri}");
+        assert!(uri.contains("multiplexBrutalUp=50"), "{uri}");
+        assert!(uri.contains("dialerProxy=relay-a"), "{uri}");
+        let (back, warnings) = parse_import_text_report(&uri);
+        assert_eq!(back.len(), 1, "{warnings:?}");
+        assert_eq!(back[0].settings["multiplex"], true);
+        assert_eq!(back[0].settings["multiplexOpts"]["protocol"], "yamux");
+        assert_eq!(
+            back[0].settings["multiplexOpts"]["brutal"]["upMbps"],
+            50
+        );
+        assert_eq!(back[0].settings["dialerProxy"], "relay-a");
+        assert!(
+            !warnings.iter().any(|w| w.contains("unknown")),
+            "{warnings:?}"
+        );
+        // VMess base64 form carries multiplex too.
+        let vm = mk_node(
+            "vmess",
+            json!({ "uuid": "u1", "cipher": "auto", "multiplex": true,
+                    "multiplexOpts": { "protocol": "smux", "padding": true } }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls" }),
+        );
+        let uri = build_share_uri(&vm, None, None, None).unwrap();
+        let (back, warnings) = parse_import_text_report(&uri);
+        assert_eq!(back.len(), 1, "{warnings:?}");
+        assert_eq!(back[0].settings["multiplex"], true);
+        assert_eq!(back[0].settings["multiplexOpts"]["protocol"], "smux");
+        // SS brutal params are known keys, not unknown warnings.
+        let ss = mk_node(
+            "shadowsocks",
+            json!({ "method": "aes-256-gcm", "password": "p1",
+                    "multiplex": true,
+                    "multiplexOpts": { "brutal": { "enabled": true,
+                        "upMbps": 10, "downMbps": 20 } } }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&ss, None, None, None).unwrap();
+        let (_, warnings) = parse_import_text_report(&uri);
+        assert!(
+            !warnings.iter().any(|w| w.contains("unknown")),
+            "{warnings:?}"
+        );
+        // Naive extra headers under alias spellings still share.
+        let nv = mk_node(
+            "naive",
+            json!({ "username": "alice", "password": "p1",
+                    "extra_headers": { "X-Test": "1" } }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls" }),
+        );
+        let uri = build_share_uri(&nv, None, None, None).unwrap();
+        assert!(uri.contains("extraHeaders="), "{uri}");
+    }
+
+    #[test]
+    fn p2_unknown_subkeys_warn() {
+        // clash smux brutal-opts unknown sub-key + obfs-opts on a
+        // non-snell protocol (known top-level, never consumed).
+        let clash = "proxies:\n  - name: TJ\n    type: trojan\n    server: example.com\n    port: 443\n    password: p1\n    obfs-opts: { mode: shadow-tls, host: www.example.com, password: sp }\n    smux: { enabled: true, brutal-opts: { enabled: true, up: 10, bogus-key: 1 } }\n";
+        let (nodes, warnings) = parse_import_text_report(clash);
+        assert_eq!(nodes.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.contains("bogus-key")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("obfs-opts")),
+            "{warnings:?}"
+        );
+        // sing-box multiplex.brutal / udp_over_tcp unknown sub-keys.
+        let sb = r#"{"outbounds":[{"type":"shadowsocks","tag":"SS","server":"example.com","server_port":8388,"method":"aes-256-gcm","password":"p1","multiplex":{"enabled":true,"brutal":{"enabled":true,"up_mbps":10,"bogus":1}},"udp_over_tcp":{"enabled":true,"version":2,"bogus2":1}}]}"#;
+        let (nodes, warnings) = parse_import_text_report(sb);
+        assert_eq!(nodes.len(), 1);
+        assert!(warnings.iter().any(|w| w.contains("bogus")), "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("bogus2")),
+            "{warnings:?}"
+        );
+        // Warnings never echo the whole line / credentials.
+        let (nodes, warnings) = parse_import_text_report(
+            "unknownproto://user:secretpw@example.com:443?x=1#n",
+        );
+        assert!(nodes.is_empty());
+        assert!(
+            !warnings.iter().any(|w| w.contains("secretpw")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn p2_alias_accessors_and_invalid_helpers() {
+        // packetEncoding: illegal / non-string / conflicting.
+        for settings in [
+            json!({ "uuid": "u1", "packetEncoding": "bogus" }),
+            json!({ "uuid": "u1", "packetEncoding": true }),
+            json!({ "uuid": "u1", "packetEncoding": "xudp",
+                    "packet_encoding": "none" }),
+        ] {
+            let n = mk_node("vless", settings, json!({ "type": "tcp" }),
+                            json!({ "type": "tls" }));
+            assert!(node_packet_encoding_invalid(&n));
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "packet-encoding": "packet-addr" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls" }),
+        );
+        assert!(!node_packet_encoding_invalid(&n));
+        assert_eq!(node_packet_encoding(&n), "packetaddr");
+        // mlkem support: snake alias read, garbage/conflict invalid.
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "support_x25519_mlkem768": false }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "reality", "realityPublicKey": "PUB" }),
+        );
+        assert!(!node_support_x25519_mlkem768(&n));
+        assert!(!node_support_x25519_mlkem768_invalid(&n));
+        for settings in [
+            json!({ "uuid": "u1", "supportX25519Mlkem768": "maybe" }),
+            json!({ "uuid": "u1", "supportX25519Mlkem768": true,
+                    "support_x25519_mlkem768": false }),
+        ] {
+            let n = mk_node("vless", settings, json!({ "type": "tcp" }),
+                            json!({ "type": "reality",
+                                    "realityPublicKey": "PUB" }));
+            assert!(node_support_x25519_mlkem768_invalid(&n));
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        // mlkem string shape: padded/punctuated invalid, 1rtt ok.
+        assert!(!valid_mlkem_string(
+            " mlkem768x25519plus.native.0rtt.key "
+        ));
+        assert!(!valid_mlkem_string(
+            "mlkem768x25519plus.native.0rtt.key!!"
+        ));
+        assert!(valid_mlkem_string(
+            "mlkem768x25519plus.native.1rtt.key"
+        ));
+        // gRPC authority aliases all read; garbage invalid.
+        for key in ["authority", "grpcAuthority", "grpc-authority",
+                    "grpc_authority"] {
+            let mut transport = json!({ "type": "grpc" });
+            transport[key] = json!("auth.example.com");
+            let n = mk_node("vless", json!({ "uuid": "u1" }), transport,
+                            json!({ "type": "tls" }));
+            assert_eq!(transport_authority(&n), "auth.example.com", "{key}");
+            assert!(!transport_grpc_opts_invalid(&n), "{key}");
+        }
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "grpc", "grpcAuthority": 123 }),
+            json!({ "type": "tls" }),
+        );
+        assert!(transport_grpc_opts_invalid(&n));
+        assert!(build_share_uri(&n, None, None, None).is_none());
+        // Dialer snake alias + trim; garbage/conflict invalid,
+        // dialer-vs-detour difference is not a conflict.
+        let n = mk_node(
+            "trojan",
+            json!({ "password": "p1", "dialer_proxy": " RELAY " }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls" }),
+        );
+        assert_eq!(node_dialer_proxy(&n), "RELAY");
+        assert!(!node_chain_target_invalid(&n));
+        let n = mk_node(
+            "trojan",
+            json!({ "password": "p1", "dialerProxy": "a",
+                    "detour": "b" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls" }),
+        );
+        assert!(!node_chain_target_invalid(&n));
+        for settings in [
+            json!({ "password": "p1", "dialerProxy": true }),
+            json!({ "password": "p1", "dialerProxy": "a",
+                    "dialer_proxy": "b" }),
+            json!({ "password": "p1", "detour": 123 }),
+        ] {
+            let n = mk_node("trojan", settings, json!({ "type": "tcp" }),
+                            json!({ "type": "tls" }));
+            assert!(node_chain_target_invalid(&n));
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        // WG allowedIPs alias + bare-IP normalisation; empty /
+        // garbage / conflicting invalid, absent is the default.
+        let n = mk_node(
+            "wireguard",
+            json!({ "allowedIPs": ["10.0.0.1", "fd00::/8"] }),
+            json!({ "type": "udp" }),
+            json!({ "type": "none" }),
+        );
+        assert_eq!(wg_allowed_ips(&n), ["10.0.0.1/32", "fd00::/8"]);
+        assert!(!wg_allowed_ips_invalid(&n));
+        let n = mk_node("wireguard", json!({}), json!({ "type": "udp" }),
+                        json!({ "type": "none" }));
+        assert_eq!(wg_allowed_ips(&n), ["0.0.0.0/0", "::/0"]);
+        assert!(!wg_allowed_ips_invalid(&n));
+        for settings in [
+            json!({ "allowedIps": [] }),
+            json!({ "allowedIps": ["10.0.0.0/8", 123] }),
+            json!({ "allowedIps": ["10.0.0.0/8"],
+                    "allowedIPs": ["192.168.0.0/16"] }),
+        ] {
+            let n = mk_node("wireguard", settings, json!({ "type": "udp" }),
+                            json!({ "type": "none" }));
+            assert!(wg_allowed_ips_invalid(&n));
+        }
+        // ShadowTLS garbage / conflicting version invalid;
+        // empty string is the untouched default.
+        for security in [
+            json!({ "type": "shadowtls", "shadowTlsPassword": "sp",
+                    "shadowTlsVersion": "x" }),
+            json!({ "type": "shadowtls", "shadowTlsPassword": "sp",
+                    "shadowTlsVersion": 3, "version": 1 }),
+            json!({ "type": "shadowtls", "shadowTlsPassword": "sp",
+                    "shadow_tls_version": true }),
+        ] {
+            let n = mk_node(
+                "shadowsocks",
+                json!({ "method": "aes-256-gcm", "password": "p1" }),
+                json!({ "type": "tcp" }),
+                security,
+            );
+            assert!(shadowtls_version_invalid(&n));
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        let n = mk_node(
+            "shadowsocks",
+            json!({ "method": "aes-256-gcm", "password": "p1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "shadowtls", "shadowTlsPassword": "sp",
+                    "shadowTlsVersion": "" }),
+        );
+        assert!(!shadowtls_version_invalid(&n));
+    }
+
+
+
+    #[test]
+    fn residual_mlkem_non_vless_share_round_trip() {
+        // Trojan Reality support=false rides the share link and
+        // re-imports as false (was: dropped, flipped to default).
+        let trojan = mk_node(
+            "trojan",
+            json!({ "password": "pw", "supportX25519Mlkem768": false }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "reality", "sni": "cdn.example.com",
+                    "publicKey": "pbk1", "shortId": "ab" }),
+        );
+        let uri = build_share_uri(&trojan, None, None, None).unwrap();
+        assert!(uri.contains("supportX25519Mlkem768=0"), "{uri}");
+        let back = parse_share_link(&uri).unwrap();
+        assert_eq!(back.settings["supportX25519Mlkem768"], false);
+        // VMess Reality JSON likewise.
+        let vmess = mk_node(
+            "vmess",
+            json!({ "uuid": "u1", "cipher": "AES-128-GCM",
+                    "supportX25519Mlkem768": false }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "reality", "sni": "cdn.example.com",
+                    "publicKey": "pbk1", "shortId": "ab" }),
+        );
+        let uri = build_share_uri(&vmess, None, None, None).unwrap();
+        let back = parse_share_link(&uri).unwrap();
+        assert_eq!(back.settings["supportX25519Mlkem768"], false);
+        assert_eq!(back.settings["cipher"], "aes-128-gcm");
+        // Import spellings: snake support on trojan URL, clash
+        // top-level on vmess, text key, sing-box reality key.
+        let (nodes, _) = parse_import_text_report(
+            "trojan://pw@example.com:443?security=reality&pbk=pbk1&support_x25519_mlkem768=0#t",
+        );
+        assert_eq!(nodes[0].settings["supportX25519Mlkem768"], false);
+        let (nodes, _) = parse_import_text_report(
+            "proxies:\n  - name: v\n    type: vmess\n    server: example.com\n    port: 443\n    uuid: u1\n    alterId: 0\n    cipher: auto\n    tls: true\n    reality-opts: {public-key: pbk1}\n    support-x25519mlkem768: false\n",
+        );
+        assert_eq!(nodes[0].settings["supportX25519Mlkem768"], false);
+        // Conflicting top-level vs reality-opts: degraded warning.
+        let (_, skipped, degraded) = parse_import_text_report_split(
+            "proxies:\n  - name: v\n    type: trojan\n    server: example.com\n    port: 443\n    password: pw\n    reality-opts: {public-key: pbk1, support-x25519mlkem768: true}\n    support-x25519mlkem768: false\n",
+        );
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(
+            degraded.iter().any(|w| w.contains("support-x25519mlkem768")),
+            "{degraded:?}"
+        );
+    }
+
+    #[test]
+    fn residual_flow_udp443_and_case_forms() {
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1", "flow": "xtls-rprx-vision-udp443" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("flow=xtls-rprx-vision-udp443"), "{uri}");
+        let back = parse_share_link(&uri).unwrap();
+        assert_eq!(back.settings["flow"], "xtls-rprx-vision-udp443");
+        assert!(node_flow_udp443(&n));
+        // Scheme/protocol/cipher case forms.
+        assert!(parse_share_link("HY2://pw@example.com:443#h").is_some());
+        assert!(parse_share_link("SS://YWVzLTI1Ni1nY206cHc=@example.com:8388#s").is_some());
+        let stored = mk_node(
+            "VLESS",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        let uri = build_share_uri(&stored, None, None, None).unwrap();
+        assert!(uri.starts_with("vless://u1@"), "{uri}");
+    }
+
+    #[test]
+    fn residual_gecko_aliases_and_conflicts() {
+        // Text obfs= spelling.
+        let (nodes, _) = parse_import_text_report(
+            "h = hysteria2, example.com, 443, pw, obfs=gecko, obfs-password=gp",
+        );
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(node_obfs(&nodes[0]).0, "gecko");
+        assert_eq!(node_obfs(&nodes[0]).1, "gp");
+        // Both type-specific passwords: skipped, not first-wins.
+        let (nodes, skipped, _) = parse_import_text_report_split(
+            "h = hysteria2, example.com, 443, pw, salamander-password=a, gecko-password=b",
+        );
+        assert!(nodes.is_empty());
+        assert!(skipped.iter().any(|w| w.contains("obfs")), "{skipped:?}");
+        // Share-link gecko-password implies gecko.
+        let n = parse_share_link(
+            "hysteria2://pw@example.com:443?gecko-password=gp#h",
+        )
+        .unwrap();
+        assert_eq!(node_obfs(&n).0, "gecko");
+        // Stored camelCase password key is read.
+        let stored = mk_node(
+            "hysteria2",
+            json!({ "password": "pw", "obfsType": "gecko",
+                    "geckoPassword": "gp" }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        assert_eq!(node_obfs(&stored).1, "gp");
+        assert!(hy2_obfs_usable(&stored));
+        // Conflicting stored passwords are unusable.
+        let conflict = mk_node(
+            "hysteria2",
+            json!({ "password": "pw", "obfsType": "gecko",
+                    "geckoPassword": "a", "salamanderPassword": "b" }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        assert!(!hy2_obfs_usable(&conflict));
+    }
+
+    #[test]
+    fn residual_numeric_bool_string_forms() {
+        assert_eq!(parse_i64_str("3.0"), Some(3));
+        assert_eq!(parse_i64_str("V3"), Some(3));
+        assert_eq!(parse_i64_str("2.5"), None);
+        let (nodes, _) = parse_import_text_report(
+            "v = vmess, example.com, 443, username=u1, alterId=0.0, udp=t",
+        );
+        assert_eq!(nodes.len(), 1, "{nodes:?}");
+        // Clash numeric-string alterId / bool-string udp.
+        let (nodes, _) = parse_import_text_report(
+            "proxies:\n  - {name: v, type: vmess, server: example.com, port: '443', uuid: u1, alterId: '0', cipher: AES-128-GCM, udp: 'yes'}\n",
+        );
+        assert_eq!(nodes[0].port, 443);
+        assert_eq!(nodes[0].settings["cipher"], "aes-128-gcm");
+    }
+
+
+    #[test]
+    fn residual_cert_pin_cross_format_alias() {
+        // Same pin as hex and as base64 (sing-box spelling) is
+        // one pin, not a conflict; mihomo emission uses hex.
+        let hex = "aa".repeat(32);
+        let b64 = general_purpose::STANDARD.encode([0xaau8; 32]);
+        assert_eq!(canonical_cert_pin_hex(&b64).as_deref(), Some(hex.as_str()));
+        assert_eq!(canonical_cert_pin_hex("AA:BB"), None);
+        let n = mk_node(
+            "vless",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com",
+                    "certFingerprint": hex,
+                    "certificate_public_key_sha256": b64 }),
+        );
+        assert!(!node_cert_fingerprint_invalid(&n));
+    }
+
+    #[test]
+    fn residual_cert_and_server_names() {
+        // Stash spelling re-imports (was unknown + pin dropped).
+        let (nodes, _) = parse_import_text_report(
+            "proxies:\n  - {name: t, type: trojan, server: example.com, port: 443, password: pw, server-cert-fingerprint: 'AA:BB'}\n",
+        );
+        assert_eq!(node_cert_fingerprint(&nodes[0]), "AA:BB");
+        // Conflicting pin aliases: degraded, node kept but flagged.
+        let (nodes, _, degraded) = parse_import_text_report_split(
+            "trojan://pw@example.com:443?pinSHA256=AA&certFingerprint=BB#t",
+        );
+        assert_eq!(nodes.len(), 1);
+        assert!(node_cert_fingerprint_invalid(&nodes[0]));
+        assert!(degraded.iter().any(|w| w.contains("certificate pin")), "{degraded:?}");
+        // serverNames import: SNI is the first entry.
+        let (nodes, _) = parse_import_text_report(
+            "vless://u1@example.com:443?security=reality&pbk=pbk1&serverNames=a.example.com,b.example.com#v",
+        );
+        assert_eq!(node_sni(&nodes[0]), "a.example.com");
+        // Scalar SNI outside serverNames conflicts.
+        let bad = mk_node(
+            "vless",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "reality", "sni": "x.example.com",
+                    "serverNames": ["a.example.com"], "publicKey": "pbk1" }),
+        );
+        assert!(node_sni_invalid(&bad));
+        assert!(build_share_uri(&bad, None, None, None).is_none());
+        // Pin on ss share link: no pin parameter, skip not drop.
+        let ss = mk_node(
+            "shadowsocks",
+            json!({ "method": "aes-256-gcm", "password": "pw" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "certFingerprint": "AA:BB" }),
+        );
+        assert!(build_share_uri(&ss, None, None, None).is_none());
+    }
+
+    #[test]
+    fn residual_packet_encoding_and_shadowtls_aliases() {
+        // packet alias normalizes; snake text key is consumed.
+        assert_eq!(normalize_packet_encoding(Some("packet")), "packetaddr");
+        let (nodes, _, degraded) = parse_import_text_report_split(
+            "v = vless, example.com, 443, username=u1, packet_encoding=bogus",
+        );
+        assert_eq!(nodes.len(), 1);
+        assert!(
+            degraded.iter().any(|w| w.contains("packetEncoding")),
+            "{degraded:?}"
+        );
+        // ShadowTLS password alias + exact (untrimmed) credential.
+        let n = mk_node(
+            "trojan",
+            json!({ "password": "pw" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "shadowtls", "shadow-tls-password": " sp ",
+                    "shadowTlsHandshakeHost": "cdn.example.com" }),
+        );
+        assert_eq!(shadowtls_wrapper_params(&n).unwrap().1, " sp ");
+        // Conflicting password spellings.
+        let conflict = mk_node(
+            "shadowsocks",
+            json!({ "method": "aes-256-gcm", "password": "pw" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "shadowtls", "shadowTlsPassword": "a",
+                    "shadow-tls-password": "b" }),
+        );
+        assert!(shadowtls_params_conflict(&conflict));
+        assert!(build_share_uri(&conflict, None, None, None).is_none());
+    }
+
+    #[test]
+    fn residual_duplicate_params_and_warning_counting() {
+        // Duplicate query key with different values: skipped once,
+        // key named, values never echoed.
+        let (nodes, skipped, degraded) = parse_import_text_report_split(
+            "trojan://pw@example.com:443?sni=a.example.com&sni=b.example.com&boguskey=1#t",
+        );
+        assert!(nodes.is_empty());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("duplicate parameter sni"), "{skipped:?}");
+        assert!(!skipped[0].contains("a.example.com"));
+        assert!(degraded.is_empty(), "{degraded:?}");
+        // Unknown key on a node that then fails to parse counts
+        // as skipped only (no degraded double-count).
+        let (nodes, skipped, degraded) = parse_import_text_report_split(
+            "hysteria2://pw@example.com:443?security=reality&boguskey=1#h",
+        );
+        assert!(nodes.is_empty());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(degraded.is_empty(), "{degraded:?}");
+        // Text duplicate kv.
+        let (nodes, skipped, _) = parse_import_text_report_split(
+            "t = trojan, example.com, 443, password=a, password=b",
+        );
+        assert!(nodes.is_empty());
+        assert!(skipped.iter().any(|w| w.contains("duplicate")), "{skipped:?}");
+    }
+
+    #[test]
+    fn residual_stock_protocol_share_round_trips() {
+        // Per-protocol stock-shape nodes -> share URI -> import,
+        // asserting the credential/identity fields survive.
+        let cases: Vec<(ShareNode, &str)> = vec![
+            (mk_node("vless", json!({"uuid":"u1"}), json!({"type":"tcp"}),
+                json!({"type":"tls","sni":"cdn.example.com"})), "vless"),
+            (mk_node("vmess", json!({"uuid":"u1","cipher":"auto"}), json!({"type":"tcp"}),
+                json!({"type":"tls","sni":"cdn.example.com"})), "vmess"),
+            (mk_node("trojan", json!({"password":"pw"}), json!({"type":"tcp"}),
+                json!({"type":"tls","sni":"cdn.example.com"})), "trojan"),
+            (mk_node("shadowsocks", json!({"method":"aes-256-gcm","password":"pw"}),
+                json!({"type":"tcp"}), json!({"type":"none"})), "shadowsocks"),
+            (mk_node("hysteria2", json!({"password":"pw"}), json!({"type":"quic"}),
+                json!({"type":"tls","sni":"cdn.example.com"})), "hysteria2"),
+            (mk_node("tuic", json!({"uuid":"u1","password":"pw"}), json!({"type":"quic"}),
+                json!({"type":"tls","sni":"cdn.example.com"})), "tuic"),
+            (mk_node("anytls", json!({"password":"pw"}), json!({"type":"tcp"}),
+                json!({"type":"tls","sni":"cdn.example.com"})), "anytls"),
+            (mk_node("socks", json!({"username":"u","password":"pw"}),
+                json!({"type":"tcp"}), json!({"type":"none"})), "socks"),
+            (mk_node("http", json!({"username":"u","password":"pw"}),
+                json!({"type":"tcp"}), json!({"type":"none"})), "http"),
+        ];
+        for (node, proto) in cases {
+            let uri = build_share_uri(&node, None, None, None)
+                .unwrap_or_else(|| panic!("{proto} share uri"));
+            let back = parse_share_link(&uri)
+                .unwrap_or_else(|| panic!("{proto} reimport {uri}"));
+            assert_eq!(back.protocol, proto, "{uri}");
+            assert_eq!(back.server, "example.com");
+            assert_eq!(back.port, 443);
+        }
+    }
+
+    fn gate_node(proto: &str, settings: Value, security: Value) -> ShareNode {
+        ShareNode {
+            id: 1,
+            name: "G".into(),
+            protocol: proto.into(),
+            server: "example.com".into(),
+            port: 443,
+            settings,
+            transport: json!({ "type": "tcp" }),
+            security,
+            extra: json!({}),
+            region: String::new(),
+            tags: String::new(),
+            remark: String::new(),
+        }
+    }
+
+    #[test]
+    fn share_uri_security_and_credential_gates() {
+        // Unknown protocol: no generic credential-less link.
+        assert!(build_share_uri(
+            &gate_node("bogus", json!({"password": "p"}), json!({"type": "none"})),
+            None, None, None,
+        )
+        .is_none());
+        // Unknown / misplaced security layers.
+        for (proto, settings, security) in [
+            ("vless", json!({"uuid": "u"}), json!({"type": "bogus"})),
+            ("hysteria2", json!({"password": "p"}),
+             json!({"type": "reality", "realityPublicKey": "PK"})),
+            ("anytls", json!({"password": "p"}),
+             json!({"type": "reality", "realityPublicKey": "PK"})),
+            ("shadowsocks", json!({"method": "aes-256-gcm", "password": "p"}),
+             json!({"type": "tls", "sni": "cdn.example.com"})),
+            ("snell", json!({"password": "p"}),
+             json!({"type": "tls", "sni": "cdn.example.com"})),
+            ("socks", json!({"username": "a", "password": "p"}),
+             json!({"type": "reality", "realityPublicKey": "PK"})),
+            ("mieru", json!({"username": "a", "password": "p"}),
+             json!({"type": "reality", "realityPublicKey": "PK"})),
+        ] {
+            assert!(
+                build_share_uri(&gate_node(proto, settings, security), None, None, None)
+                    .is_none(),
+                "{proto}"
+            );
+        }
+        // Empty credentials; socks/http no-auth stays.
+        for (proto, settings, security) in [
+            ("vless", json!({"uuid": ""}), json!({"type": "tls"})),
+            ("trojan", json!({"password": ""}), json!({"type": "tls"})),
+            ("shadowsocks", json!({"method": "aes-256-gcm", "password": ""}),
+             json!({"type": "none"})),
+            ("hysteria2", json!({"password": ""}), json!({"type": "tls"})),
+            ("mieru", json!({"username": "a", "password": ""}), json!({"type": "none"})),
+            ("naive", json!({"username": "a", "password": ""}), json!({"type": "tls"})),
+        ] {
+            assert!(
+                build_share_uri(&gate_node(proto, settings, security), None, None, None)
+                    .is_none(),
+                "{proto}"
+            );
+        }
+        assert!(build_share_uri(
+            &gate_node("socks", json!({"username": "", "password": ""}), json!({"type": "none"})),
+            None, None, None,
+        )
+        .is_some());
+        // Query-only ECH cannot ride a share URI; config ECH can.
+        let mut n = gate_node(
+            "vless",
+            json!({"uuid": "u"}),
+            json!({"type": "tls", "sni": "cdn.example.com",
+                   "ech": {"enabled": true, "query_server_name": "ech.example.com"}}),
+        );
+        assert!(build_share_uri(&n, None, None, None).is_none());
+        n.security["ech"] = json!({"enabled": true, "config": "ECHCONFIG"});
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("ech=ECHCONFIG"), "{uri}");
+        // restls empty password skips; disabled restls is plain.
+        n.security = json!({"type": "tls", "sni": "cdn.example.com",
+                            "restls": {"password": ""}});
+        assert!(build_share_uri(&n, None, None, None).is_none());
+        n.security["restls"] = json!({"enabled": false, "password": "rpw"});
+        assert!(build_share_uri(&n, None, None, None).is_some());
+        // Malformed jls / trojan ss_opts alias.
+        n.security = json!({"type": "tls", "jls": "garbage"});
+        assert!(build_share_uri(&n, None, None, None).is_none());
+        let tj = gate_node(
+            "trojan",
+            json!({"password": "p",
+                   "ss_opts": {"enabled": true, "method": "aes-128-gcm", "password": "sspw"}}),
+            json!({"type": "tls", "sni": "cdn.example.com"}),
+        );
+        assert!(node_trojan_ss(&tj).is_some());
+        assert!(build_share_uri(&tj, None, None, None).is_none());
+        // naive ech alias config rides the link.
+        let nv = gate_node(
+            "naive",
+            json!({"username": "a", "password": "p"}),
+            json!({"type": "tls", "sni": "cdn.example.com",
+                   "echOpts": {"enabled": true, "config": "ECHCONFIG"}}),
+        );
+        let uri = build_share_uri(&nv, None, None, None).unwrap();
+        assert!(uri.contains("ech=ECHCONFIG"), "{uri}");
+    }
+
+    #[test]
+    fn import_aliases_clash_text_share_singbox() {
+        // Clash: wg allowedIPs/dnsServer, vmess alter_id,
+        // ss udp_over_tcp, smux+multiplexOpts merge, mieru
+        // port_range normalised to portRange.
+        let clash = "\
+proxies:
+  - name: WG
+    type: wireguard
+    server: example.com
+    port: 51820
+    private-key: CLIENT_PRIV
+    public-key: SERVER_PUB
+    ip: 10.0.0.2/32
+    allowedIPs: [\"10.0.0.0/8\"]
+    dnsServer: [1.1.1.1]
+  - name: VM
+    type: vmess
+    server: example.com
+    port: 443
+    uuid: u1
+    alter_id: 64
+    cipher: auto
+  - name: SS
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: p1
+    udp_over_tcp: true
+    udp_over_tcp_version: 1
+    smux: { enabled: true, protocol: yamux }
+    multiplexOpts: { padding: false, maxConnections: 4 }
+  - name: MR
+    type: mieru
+    server: example.com
+    port: 9998
+    username: alice
+    password: wonder
+    port_range: 9998-9999
+";
+        let (nodes, warnings) = parse_import_text_report(clash);
+        assert_eq!(nodes.len(), 4, "{warnings:?}");
+        let by_name = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(by_name("WG").settings["allowedIps"], json!(["10.0.0.0/8"]));
+        assert_eq!(by_name("WG").settings["dns"], "1.1.1.1");
+        assert_eq!(by_name("VM").settings["alterId"], 64);
+        assert_eq!(by_name("SS").settings["udpOverTcp"], true);
+        assert_eq!(by_name("SS").settings["udpOverTcpVersion"], 1);
+        assert_eq!(by_name("SS").settings["multiplexOpts"]["protocol"], "yamux");
+        assert_eq!(by_name("SS").settings["multiplexOpts"]["padding"], false);
+        assert_eq!(by_name("SS").settings["multiplexOpts"]["maxConnections"], 4);
+        assert_eq!(by_name("MR").settings["portRange"], "9998-9999");
+        assert!(
+            !warnings.iter().any(|w| w.contains("unknown")),
+            "{warnings:?}"
+        );
+        // Clash wg allowed_ips spelling too.
+        let (nodes, _) = parse_import_text_report(
+            "proxies:\n  - {name: WG2, type: wireguard, server: example.com, port: 51820, private-key: CK, public-key: SK, ip: 10.0.0.2/32, allowed_ips: ['10.0.0.0/8']}\n",
+        );
+        assert_eq!(nodes[0].settings["allowedIps"], json!(["10.0.0.0/8"]));
+
+        // Text: hy2 bandwidth aliases consumed without unknown
+        // warnings; ss udp_over_tcp; vmess alter_id; mieru
+        // port_range.
+        let text = "\
+HY = hysteria2, example.com, 443, password=p1, downloadBandwidth=100, up_mbps=50, sni=cdn.example.com
+SS = ss, example.com, 8388, encrypt-method=aes-256-gcm, password=p1, udp_over_tcp=true
+VM = vmess, example.com, 443, aes-128-gcm, \"u1\", alter_id=64
+MR = mieru, example.com, 9998, username=alice, password=wonder, port_range=9998-9999
+";
+        let (nodes, warnings) = parse_import_text_report(text);
+        assert_eq!(nodes.len(), 4, "{warnings:?}");
+        let by_name = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(by_name("HY").settings["down"], "100");
+        assert_eq!(by_name("HY").settings["up"], "50");
+        assert_eq!(by_name("SS").settings["udpOverTcp"], true);
+        assert_eq!(by_name("VM").settings["alterId"], 64);
+        assert_eq!(by_name("MR").settings["portRange"], "9998-9999");
+        assert!(
+            !warnings.iter().any(|w| w.contains("unknown parameter")),
+            "{warnings:?}"
+        );
+
+        // Text WG peer allowed_ips/dns aliases + unknown peer key.
+        let wg_text = "\
+[Proxy]
+WG = wireguard, section-name=wg1
+[WireGuard wg1]
+private-key = CLIENT_PRIV
+self-ip = 10.0.0.2
+peer = (public-key = SERVER_PUB, allowed_ips = \"10.0.0.0/8\", dns = 1.1.1.1, endpoint = example.com:51820, bogus-key = 1)
+";
+        let (nodes, warnings) = parse_import_text_report(wg_text);
+        assert_eq!(nodes.len(), 1, "{warnings:?}");
+        assert_eq!(nodes[0].settings["allowedIps"], json!(["10.0.0.0/8"]));
+        assert_eq!(nodes[0].settings["dns"], "1.1.1.1");
+        assert!(
+            warnings.iter().any(|w| w.contains("bogus-key")),
+            "{warnings:?}"
+        );
+
+        // Share links: wg dnsServer/allowedIPs, mieru port_range.
+        let (nodes, warnings) = parse_import_text_report(
+            "wireguard://CLIENT_PRIV@example.com:51820?publickey=SERVER_PUB&address=10.0.0.2/32&dnsServer=1.1.1.1&allowedIPs=10.0.0.0/8#WG\n\
+             mierus://alice:wonder@example.com?profile=MR&port_range=9998-9999&protocol=TCP#MR",
+        );
+        assert_eq!(nodes.len(), 2, "{warnings:?}");
+        assert_eq!(nodes[0].settings["dns"], "1.1.1.1");
+        assert_eq!(nodes[0].settings["allowedIps"], json!(["10.0.0.0/8"]));
+        assert_eq!(nodes[1].settings["portRange"], "9998-9999");
+        assert_eq!(nodes[1].port, 9998);
+
+        // sing-box legacy WG outbound: dns/allowed_ips read and
+        // degraded warnings preserved on the early return.
+        let sb = r#"{"outbounds":[{"type":"wireguard","tag":"WG","server":"example.com","server_port":51820,"private_key":"CK","peer_public_key":"SK","local_address":["10.0.0.2/32"],"dns":["1.1.1.1"],"allowed_ips":["10.0.0.0/8"],"bogus_key":1}]}"#;
+        let (nodes, warnings) = parse_import_text_report(sb);
+        assert_eq!(nodes.len(), 1, "{warnings:?}");
+        assert_eq!(nodes[0].settings["dns"], "1.1.1.1");
+        assert_eq!(nodes[0].settings["allowedIps"], json!(["10.0.0.0/8"]));
+        assert!(
+            warnings.iter().any(|w| w.contains("bogus_key")),
+            "{warnings:?}"
+        );
+
+        // ss orphan multiplexOpts: import warning names the skip.
+        let (nodes, warnings) = parse_import_text_report(
+            "proxies:\n  - {name: SS, type: ss, server: example.com, port: 8388, cipher: aes-256-gcm, password: p1, multiplexOpts: {protocol: yamux}}\n",
+        );
+        assert_eq!(nodes.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.contains("multiplexOpts")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn p2_fingerprint_wg_dns_extra_headers_gecko_alias_gates() {
+        // Fingerprint: canonical none wins over stale fp; two
+        // real values / non-string conflict and skip.
+        let mk_fp = |security: Value| {
+            mk_node(
+                "vless",
+                json!({ "uuid": "u1" }),
+                json!({ "type": "tcp" }),
+                security,
+            )
+        };
+        let none = mk_fp(json!({ "type": "tls", "sni": "a.example.com",
+            "fingerprint": "none", "fp": "chrome" }));
+        assert!(!node_fingerprint_invalid(&none));
+        assert!(build_share_uri(&none, None, None, None).is_some());
+        for sec in [
+            json!({ "type": "tls", "sni": "a.example.com",
+                    "fingerprint": "chrome", "fp": "firefox" }),
+            json!({ "type": "tls", "sni": "a.example.com", "fp": 7 }),
+            json!({ "type": "tls", "sni": "a.example.com",
+                    "fingerprint": "chrome", "client-fingerprint": "safari" }),
+        ] {
+            let n = mk_fp(sec);
+            assert!(node_fingerprint_invalid(&n), "{}", n.security);
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        // WG dns: garbage/conflict/empty/over-cap invalid, absent fine.
+        let mk_wg = |settings: Value| {
+            mk_node("wireguard", settings, json!({ "type": "udp" }), json!({ "type": "none" }))
+        };
+        assert!(!wg_dns_invalid(&mk_wg(json!({}))));
+        assert!(!wg_dns_invalid(&mk_wg(json!({ "dns": ["1.1.1.1"], "dnsServers": "1.1.1.1" }))));
+        // Array entries that are comma lists split and dedupe,
+        // matching wg_dns_invalid / render validation.
+        let comma = mk_wg(json!({ "dns": ["1.1.1.1, 8.8.8.8", "1.1.1.1"] }));
+        assert!(!wg_dns_invalid(&comma));
+        assert_eq!(wg_dns_list(&comma), vec!["1.1.1.1", "8.8.8.8"]);
+        // tcp_fast_open snake alias: share link emits it and
+        // Clash/text import reads it.
+        let ss = mk_node(
+            "shadowsocks",
+            json!({ "method": "aes-128-gcm", "password": "pw", "tcp_fast_open": true }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "none" }),
+        );
+        let uri = build_share_uri(&ss, None, None, None).unwrap();
+        assert!(uri.contains("tcpFastOpen=1"), "{uri}");
+        let (nodes, _) = parse_import_text_report(
+            "proxies:\n  - {name: SS, type: ss, server: example.com, port: 8388, cipher: aes-128-gcm, password: pw, tcp_fast_open: true}\n",
+        );
+        assert_eq!(nodes[0].settings["tcpFastOpen"], true);
+        for settings in [
+            json!({ "dns": 123 }),
+            json!({ "dns": [] }),
+            json!({ "dns": ["1.1.1.1", 8] }),
+            json!({ "dns": ["1.1.1.1"], "dnsServers": ["8.8.8.8"] }),
+            json!({ "dns": "not-an-ip" }),
+            json!({ "dns": ["1.1.1.1","1.0.0.1","8.8.8.8","8.8.4.4","9.9.9.9","149.112.112.112","208.67.222.222","208.67.220.220","94.140.14.14"] }),
+        ] {
+            assert!(wg_dns_invalid(&mk_wg(settings.clone())), "{settings}");
+        }
+        // Naive extraHeaders: alias conflict / garbage / bad
+        // name / CRLF value invalid; agreeing aliases fine.
+        let mk_nv = |settings: Value| {
+            mk_node("naive", settings, json!({ "type": "tcp" }),
+                    json!({ "type": "tls", "sni": "a.example.com" }))
+        };
+        let good = mk_nv(json!({ "username": "u", "password": "p1",
+            "extraHeaders": { "X-Test": "1" }, "extra_headers": { "x-test": "1" } }));
+        // Header-name case differs across aliases: maps differ
+        // as stored, so this is a conflict, not agreement.
+        assert!(naive_extra_headers_invalid(&good));
+        let good = mk_nv(json!({ "username": "u", "password": "p1",
+            "extraHeaders": { "X-Test": "1" }, "extra_headers": { "X-Test": "1" } }));
+        assert!(!naive_extra_headers_invalid(&good));
+        assert!(build_share_uri(&good, None, None, None).is_some());
+        for settings in [
+            json!({ "username": "u", "password": "p1",
+                    "extraHeaders": { "X-Test": "1" }, "extra-headers": { "X-Test": "2" } }),
+            json!({ "username": "u", "password": "p1", "extraHeaders": "X-Test: 1" }),
+            json!({ "username": "u", "password": "p1", "extraHeaders": { "Bad Header": "1" } }),
+            json!({ "username": "u", "password": "p1", "extraHeaders": { "X-Test": 1 } }),
+            json!({ "username": "u", "password": "p1", "extraHeaders": { "X-Test": "a\r\nInjected: 1" } }),
+        ] {
+            let n = mk_nv(settings);
+            assert!(naive_extra_headers_invalid(&n), "{}", n.settings);
+            assert!(build_share_uri(&n, None, None, None).is_none());
+        }
+        // Gecko aliases: plain kebab sizes + obfs-object inner
+        // aliases read; canonical type wins over stale legacy;
+        // explicit none + lingering password does not resurrect.
+        let hy = mk_node(
+            "hysteria2",
+            json!({ "password": "p1", "obfsType": "gecko", "obfs": "salamander",
+                    "obfsPassword": "op", "min-packet-size": 600, "max-packet-size": 1100 }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "a.example.com" }),
+        );
+        assert!(hy2_obfs_usable(&hy));
+        assert_eq!(node_gecko_packet_sizes(&hy), Some((Some(600), Some(1100))));
+        let hy_obj = mk_node(
+            "hysteria2",
+            json!({ "password": "p1",
+                    "obfs": { "type": "gecko", "gecko_password": "op",
+                              "geckoMinPacketSize": 600, "gecko_max_packet_size": 1100 } }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "a.example.com" }),
+        );
+        assert!(hy2_obfs_usable(&hy_obj), "{:?}", node_obfs(&hy_obj));
+        assert_eq!(node_obfs(&hy_obj), ("gecko".to_string(), "op".to_string()));
+        let hy_none = mk_node(
+            "hysteria2",
+            json!({ "password": "p1", "obfsType": "none", "obfsPassword": "op" }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "a.example.com" }),
+        );
+        assert!(!hy2_obfs_usable(&hy_none));
+        assert!(build_share_uri(&hy_none, None, None, None).is_none());
+        let hy_conflict = mk_node(
+            "hysteria2",
+            json!({ "password": "p1", "obfsType": "gecko", "obfs_type": "salamander",
+                    "obfsPassword": "op" }),
+            json!({ "type": "quic" }),
+            json!({ "type": "tls", "sni": "a.example.com" }),
+        );
+        assert!(!hy2_obfs_usable(&hy_conflict));
+    }
 }

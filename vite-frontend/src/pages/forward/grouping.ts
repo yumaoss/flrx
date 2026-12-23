@@ -377,20 +377,6 @@ export const mapForwardApiItems = (items: ForwardApiItem[]): Forward[] => {
       typeof forward.userName === "string" ? forward.userName : undefined,
     userId: typeof forward.userId === "number" ? forward.userId : undefined,
     inx: typeof forward.inx === "number" ? forward.inx : undefined,
-    proxyProtocol:
-      typeof forward.proxyProtocol === "number"
-        ? forward.proxyProtocol
-        : undefined,
-    proxyProtocolReceive:
-      typeof forward.proxyProtocolReceive === "number"
-        ? forward.proxyProtocolReceive
-        : 0,
-    proxyProtocolSend:
-      typeof forward.proxyProtocolSend === "number"
-        ? forward.proxyProtocolSend
-        : typeof forward.proxyProtocol === "number"
-          ? forward.proxyProtocol
-          : 0,
     serviceRunning: forward.status === 1,
   }));
 };

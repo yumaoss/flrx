@@ -8,7 +8,7 @@ import type {
 } from "@/api";
 import type { InboundApiItem, InboundRelayApiItem } from "@/api/types";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
   ArrowRight,
@@ -42,11 +42,16 @@ import {
   previewNodeGroup,
   saveNodeGroup,
 } from "@/api";
+import { showSyncResult } from "@/api/sync-warning";
 import { EmptyHint } from "@/components/page-kit";
 import { useI18n } from "@/i18n";
 import {
   PROTOCOL_LABELS,
+  SETTINGS_FIELDS,
+  fieldKeys,
   isSS2022Method,
+  storedBoolDefault,
+  storedText,
   ssSubscriptionUsersAllowed,
 } from "@/pages/inbound/presets";
 import { Button } from "@/shadcn-bridge/heroui/button";
@@ -88,10 +93,19 @@ const usesSharedCredentials = (inbound: InboundApiItem) =>
     (ssSubscriptionUsersAllowed({
       kernelType: inbound.kernelType,
       protocol: inbound.protocol,
-      method: inbound.settings.method ?? "",
+      // Stock SS rows may carry the method only as `cipher`.
+      method: storedText(
+        inbound.settings,
+        fieldKeys(SETTINGS_FIELDS, "method"),
+      ),
     }) &&
-      (inbound.settings.ssSubscriptionUsers ??
-        isSS2022Method(inbound.settings.method ?? "")))
+      storedBoolDefault(
+        inbound.settings,
+        fieldKeys(SETTINGS_FIELDS, "ssSubscriptionUsers"),
+        isSS2022Method(
+          storedText(inbound.settings, fieldKeys(SETTINGS_FIELDS, "method")),
+        ),
+      ))
   );
 
 export const EMPTY_GROUP_OPTIONS: NodeGroupOptions = {
@@ -695,7 +709,10 @@ export function NodeGroupEditor({
     if (page === "preview" && !preview && !previewing) void runPreview();
   }, [page, preview]);
 
+  const savingRef = useRef(false);
   const save = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await saveNodeGroup(draft);
@@ -711,12 +728,14 @@ export function NodeGroupEditor({
     } catch {
       toast.error(t("保存失败"));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const remove = async () => {
-    if (!draft.id) return;
+    if (savingRef.current || !draft.id) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await deleteNodeGroup(draft.id);
@@ -726,11 +745,12 @@ export function NodeGroupEditor({
 
         return;
       }
-      toast.success(t("已删除"));
+      showSyncResult(res, t("已删除"));
       onSaved();
     } catch {
       toast.error(t("删除失败"));
     } finally {
+      savingRef.current = false;
       setSaving(false);
       setConfirmDelete(false);
     }

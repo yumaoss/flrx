@@ -76,6 +76,7 @@ import {
   type ForwardDiagnosisResult,
 } from "@/pages/forward/diagnosis";
 import { diagnoseForwardStream } from "@/api/diagnosis-stream";
+import { getSyncWarning } from "@/api/sync-warning";
 import {
   executeForwardBatchChangeTunnel,
   executeForwardBatchDelete,
@@ -363,6 +364,11 @@ export default function ForwardPage({
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importData, setImportData] = useState("");
   const [importLoading, setImportLoading] = useState(false);
+  const importingRef = useRef(false);
+  // Exact text of an import run that created at least one rule:
+  // re-running it would duplicate the successes, so the button
+  // locks until the text is edited (e.g. down to the failures).
+  const [importDoneData, setImportDoneData] = useState("");
   const [importFormat, setImportFormat] = useState<ImportFormat>("flyx");
   const [selectedTunnelForImport, setSelectedTunnelForImport] = useState<
     number | null
@@ -385,9 +391,6 @@ export default function ForwardPage({
     remoteAddr: "",
     interfaceName: "",
     strategy: "fifo",
-    proxyProtocol: 0,
-    proxyProtocolReceive: 0,
-    proxyProtocolSend: 0,
   });
   const [inIpTouched, setInIpTouched] = useState(false);
 
@@ -592,6 +595,10 @@ export default function ForwardPage({
 
       if (saveRes.code !== 0) {
         toast.error(saveRes.msg || "保存分组排序失败");
+      } else {
+        const warning = getSyncWarning(saveRes);
+
+        if (warning) toast(warning, { icon: "⚠️", duration: 8000 });
       }
     } catch {
       toast.error("保存分组排序失败");
@@ -625,6 +632,10 @@ export default function ForwardPage({
 
       if (saveRes.code !== 0) {
         toast.error(saveRes.msg || "保存分组折叠状态失败");
+      } else {
+        const warning = getSyncWarning(saveRes);
+
+        if (warning) toast(warning, { icon: "⚠️", duration: 8000 });
       }
     } catch {
       toast.error("保存分组折叠状态失败");
@@ -937,9 +948,6 @@ export default function ForwardPage({
       remoteAddr: "",
       interfaceName: "",
       strategy: "fifo",
-      proxyProtocol: 0,
-      proxyProtocolReceive: 0,
-      proxyProtocolSend: 0,
     });
     setErrors({});
     setModalOpen(true);
@@ -959,10 +967,6 @@ export default function ForwardPage({
       remoteAddr: forward.remoteAddr.split(",").join("\n"),
       interfaceName: forward.interfaceName || "",
       strategy: forward.strategy || "fifo",
-      proxyProtocol: forward.proxyProtocol ?? 0,
-      proxyProtocolReceive: forward.proxyProtocolReceive ?? 0,
-      proxyProtocolSend:
-        forward.proxyProtocolSend ?? forward.proxyProtocol ?? 0,
     });
     setErrors({});
     setModalOpen(true);
@@ -1137,9 +1141,6 @@ export default function ForwardPage({
           ...(inIpTouched ? { inIp: form.inIp || "" } : {}),
           remoteAddr: processedRemoteAddr,
           strategy: addressCount > 1 ? form.strategy : "fifo",
-          proxyProtocol: form.proxyProtocolSend,
-          proxyProtocolReceive: form.proxyProtocolReceive,
-          proxyProtocolSend: form.proxyProtocolSend,
         };
 
         res = await updateForward(updateData);
@@ -1151,9 +1152,6 @@ export default function ForwardPage({
           inIp: form.inIp || undefined,
           remoteAddr: processedRemoteAddr,
           strategy: addressCount > 1 ? form.strategy : "fifo",
-          proxyProtocol: form.proxyProtocolSend,
-          proxyProtocolReceive: form.proxyProtocolReceive,
-          proxyProtocolSend: form.proxyProtocolSend,
         };
 
         res = await createForward(createData);
@@ -1167,12 +1165,19 @@ export default function ForwardPage({
               .filter((item: string) => item)
           : [];
 
-        warningItems.forEach((warning: string) => {
+        // Cap the toasts; the remainder is counted, not dropped.
+        warningItems.slice(0, 3).forEach((warning: string) => {
           toast(warning, {
             icon: "⚠️",
             duration: 5000,
           });
         });
+        if (warningItems.length > 3) {
+          toast(`另有 ${warningItems.length - 3} 条提示`, {
+            icon: "⚠️",
+            duration: 5000,
+          });
+        }
         invalidatePageCache("relay-lines", "inbound", "admin-overview");
         toast.success(isEdit ? "修改成功" : "创建成功");
         setModalOpen(false);
@@ -1561,12 +1566,15 @@ export default function ForwardPage({
   const handleImport = () => {
     setImportData("");
     setImportResults([]);
+    setImportDoneData("");
     setSelectedTunnelForImport(null);
     setImportModalOpen(true);
   };
 
   // 执行导入
   const executeImport = async () => {
+    if (importingRef.current) return;
+    if (importData && importData === importDoneData) return;
     if (!importData.trim()) {
       toast.error("请输入要导入的数据");
 
@@ -1579,8 +1587,10 @@ export default function ForwardPage({
       return;
     }
 
+    importingRef.current = true;
     setImportLoading(true);
     setImportResults([]);
+    let createdCount = 0;
 
     try {
       if (importFormat === "ny") {
@@ -1634,6 +1644,7 @@ export default function ForwardPage({
             });
 
             if (response.code === 0) {
+              createdCount++;
               setImportResults((prev) => [
                 {
                   line: item.line,
@@ -1748,6 +1759,7 @@ export default function ForwardPage({
             });
 
             if (response.code === 0) {
+              createdCount++;
               setImportResults((prev) => [
                 {
                   line,
@@ -1781,11 +1793,13 @@ export default function ForwardPage({
       }
 
       toast.success("导入执行完成");
+      if (createdCount > 0) setImportDoneData(importData);
 
       await refreshForwardList(false);
     } catch {
       toast.error("导入过程中发生错误");
     } finally {
+      importingRef.current = false;
       setImportLoading(false);
     }
   };
@@ -3147,12 +3161,18 @@ export default function ForwardPage({
                       label: "复制名称",
                       onPress: () => copyToClipboard(forward.name, "规则名"),
                     },
-                    {
-                      key: "reset-flow",
-                      label: "流量清零",
-                      disabled: directFlow <= 0,
-                      onPress: () => handleResetFlow(forward),
-                    },
+                    // Traffic reset is admin-only; normal users do
+                    // not see the action at all.
+                    ...(isAdmin
+                      ? [
+                          {
+                            key: "reset-flow",
+                            label: "流量清零",
+                            disabled: directFlow <= 0,
+                            onPress: () => handleResetFlow(forward),
+                          },
+                        ]
+                      : []),
                     {
                       key: "delete",
                       label: "删除",
@@ -3248,6 +3268,7 @@ export default function ForwardPage({
       <ImportModal
         executeImport={executeImport}
         importData={importData}
+        importDone={Boolean(importData) && importData === importDoneData}
         importFormat={importFormat}
         importLoading={importLoading}
         importModalOpen={importModalOpen}

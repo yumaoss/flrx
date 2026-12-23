@@ -1,6 +1,6 @@
 import type { GistBackupStatus, GistBackupVersion } from "@/api";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 
 import {
@@ -11,6 +11,11 @@ import {
   uploadGistBackup,
 } from "@/api";
 import { Field, SubHeading } from "@/pages/config/section";
+import {
+  normalizeImportErrors,
+  type NormalizedImportErrors,
+} from "@/pages/config/import-errors";
+import { ImportErrorsList } from "@/pages/config/import-errors.tsx";
 import { Button } from "@/shadcn-bridge/heroui/button";
 import { Input } from "@/shadcn-bridge/heroui/input";
 import {
@@ -49,6 +54,8 @@ export function GistBackup({ hideHeading = false }: { hideHeading?: boolean }) {
   const [intervalHours, setIntervalHours] = useState(0);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const savingRef = useRef(false);
+  const uploadingRef = useRef(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
 
   const apply = (s: GistBackupStatus) => {
@@ -75,6 +82,7 @@ export function GistBackup({ hideHeading = false }: { hideHeading?: boolean }) {
     clearToken?: boolean;
     clearPassword?: boolean;
   }): Promise<boolean> => {
+    if (savingRef.current) return false;
     if (password !== "" && password.length < 12) {
       toast.error("备份加密密码至少 12 位");
 
@@ -90,6 +98,7 @@ export function GistBackup({ hideHeading = false }: { hideHeading?: boolean }) {
 
       return false;
     }
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await saveGistBackup({
@@ -108,15 +117,20 @@ export function GistBackup({ hideHeading = false }: { hideHeading?: boolean }) {
 
       return true;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const upload = async () => {
-    // Unsaved changes go first, so the upload uses them.
-    if (dirty && !(await save({}))) return;
+    if (uploadingRef.current) return;
+    uploadingRef.current = true;
+    // Busy from the start: the save-first phase below used to
+    // leave the upload button enabled for a second press.
     setUploading(true);
     try {
+      // Unsaved changes go first, so the upload uses them.
+      if (dirty && !(await save({}))) return;
       const res = await uploadGistBackup();
 
       if (res.code !== 0 || !res.data) {
@@ -131,6 +145,7 @@ export function GistBackup({ hideHeading = false }: { hideHeading?: boolean }) {
       if (res.data.result.uploaded) toast.success("已上传到 Gist");
       else toast(res.data.result.message);
     } finally {
+      uploadingRef.current = false;
       setUploading(false);
     }
   };
@@ -261,7 +276,7 @@ export function GistBackup({ hideHeading = false }: { hideHeading?: boolean }) {
       <div className="flex flex-wrap gap-2">
         <Button
           color="primary"
-          isDisabled={!status.configured && token.trim() === ""}
+          isDisabled={saving || (!status.configured && token.trim() === "")}
           isLoading={uploading}
           size="sm"
           onPress={upload}
@@ -270,6 +285,7 @@ export function GistBackup({ hideHeading = false }: { hideHeading?: boolean }) {
         </Button>
         {dirty && (
           <Button
+            isDisabled={uploading}
             isLoading={saving}
             size="sm"
             variant="flat"
@@ -306,6 +322,9 @@ function GistRestoreModal({
   const [version, setVersion] = useState("");
   const [password, setPassword] = useState("");
   const [restoring, setRestoring] = useState(false);
+  const restoringRef = useRef(false);
+  const [importErrors, setImportErrors] =
+    useState<NormalizedImportErrors | null>(null);
 
   useEffect(() => {
     void getGistBackupVersions().then((res) => {
@@ -323,6 +342,15 @@ function GistRestoreModal({
   }, []);
 
   const restore = async () => {
+    // After a partial restore the failures stay on screen;
+    // pressing 恢复 again would restore everything a second time.
+    if (importErrors) {
+      onClose();
+
+      return;
+    }
+    if (restoringRef.current) return;
+    restoringRef.current = true;
     setRestoring(true);
     try {
       const preview = await restoreGistBackup({
@@ -376,11 +404,24 @@ function GistRestoreModal({
 
         return;
       }
+      const errors = normalizeImportErrors(
+        res.data?.importErrors,
+        res.data?.importErrorCount,
+      );
+      if (errors.total > 0) {
+        // Partial restore: list the rows that did not land and
+        // stay on the page — auto-reloading would hide them
+        // behind a clean "恢复完成".
+        setImportErrors(errors);
+        toast.error(`恢复完成，但有 ${errors.total} 项导入失败，未写入`);
+        return;
+      }
       toast.success("恢复完成，正在刷新页面");
       // Restoring users may sign this session out; reload either way.
       window.setTimeout(() => window.location.reload(), 1500);
       onClose();
     } finally {
+      restoringRef.current = false;
       setRestoring(false);
     }
   };
@@ -433,6 +474,14 @@ function GistRestoreModal({
           <p className="text-xs text-default-500">
             恢复会覆盖面板里的全部数据（Gist 设置除外），之后可能需要重新登录
           </p>
+          {importErrors && (
+            <>
+              <ImportErrorsList errors={importErrors} />
+              <p className="text-xs text-default-500">
+                其余数据已恢复；看完失败项后请手动刷新页面（恢复用户后可能需要重新登录）
+              </p>
+            </>
+          )}
         </ModalBody>
         <ModalFooter>
           <Button variant="light" onPress={onClose}>
@@ -444,7 +493,7 @@ function GistRestoreModal({
             isLoading={restoring}
             onPress={restore}
           >
-            恢复
+            {importErrors ? "关闭" : "恢复"}
           </Button>
         </ModalFooter>
       </ModalContent>

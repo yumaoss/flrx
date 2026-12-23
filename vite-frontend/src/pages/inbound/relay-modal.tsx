@@ -15,6 +15,7 @@ import {
   getTunnelList,
   updateInboundRelay,
 } from "@/api";
+import { showSyncResult } from "@/api/sync-warning";
 import { invalidatePageCache } from "@/hooks/use-cached-state";
 import {
   RELAY_CREATE_DROP_NOTICE,
@@ -216,7 +217,7 @@ export function RelayModal({
         }
         toast.success(RELAY_CREATE_DROP_NOTICE, { duration: 6000 });
       } else {
-        toast.success("已创建中转转发");
+        showSyncResult(res, "已创建中转转发");
       }
       invalidatePageCache(
         "forward",
@@ -260,7 +261,7 @@ export function RelayModal({
         "inbound",
         "admin-overview",
       );
-      toast.success("已保存");
+      showSyncResult(res, "已保存");
       setEditing(null);
       await load();
       onChanged();
@@ -288,7 +289,7 @@ export function RelayModal({
         "inbound",
         "admin-overview",
       );
-      toast.success("已删除");
+      showSyncResult(res, "已删除");
       setRemoving(null);
       await load();
       onChanged();

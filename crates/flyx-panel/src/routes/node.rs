@@ -1,4 +1,5 @@
 use crate::db::record_audit;
+use crate::kernel::render::sanitize_kernel_last_error;
 use crate::middleware::AuthUser;
 use crate::nft_sync::{clear_node_nftables, sync_node_nft_forwards, test_node_nftables};
 use crate::routes::helpers::{
@@ -190,13 +191,10 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "tcpListenAddr": r.get::<_, String>(14)?,
                 "udpListenAddr": r.get::<_, String>(15)?,
                 "inx": r.get::<_, i64>(16)?,
-                "isRemote": 0,
-                "forwardMode": "agent",
-                "sshConfig": Value::Null,
                 "expiryReminderDismissed": r.get::<_, i32>(17)?,
                 "latencyTargets": latency_targets,
                 "notifyEvents": serde_json::from_str::<Value>(&r.get::<_, String>(19)?).unwrap_or(Value::Null),
-                "nftError": r.get::<_, String>(20)?,
+                "nftError": sanitize_kernel_last_error(&r.get::<_, String>(20)?),
                 "hostOs": r.get::<_, String>(21)?,
                 "hostKernel": r.get::<_, String>(22)?,
                 "hostArch": r.get::<_, String>(23)?,
@@ -216,9 +214,6 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "trafficAdjustDown": r.get::<_, i64>(37)?,
                 "trafficAdjustPeriod": r.get::<_, i64>(38)?,
                 "downloadViaPanel": r.get::<_, i64>(39)? != 0,
-                "http": 0,
-                "tls": 0,
-                "socks": 0,
             }), latency_targets_raw))
         }) {
             Ok(r) => r,
@@ -902,14 +897,19 @@ pub async fn node_rotate_secret(
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        conn.execute(
+        // A DB failure is not "server does not exist": reporting
+        // it as such hid a failed rotation behind a not-found,
+        // and the caller could believe the old secret was gone.
+        match conn.execute(
             "UPDATE node SET secret = ?1, key_id = ?2, status = 0, updated_time = ?3 WHERE id = ?4",
             params![secret, key_id, now, id],
-        )
-        .unwrap_or(0)
+        ) {
+            Ok(changed) => changed,
+            Err(e) => return err_code(-2, format!("轮换节点 secret 失败，未轮换: {e}")),
+        }
     };
     if changed == 0 {
-        return err_msg("服务器不存在");
+        return err_msg("服务器不存在，未轮换");
     }
     state.ws.evict_node(id).await;
     info!(node_id = id, "node secret rotated; existing node session was evicted");

@@ -30,7 +30,31 @@ import {
   refreshRemoteSource,
   saveRemoteSource,
 } from "@/api";
+import { isAmbiguousFailure } from "@/api/error-message";
+import { showSyncResult } from "@/api/sync-warning";
+import {
+  issueTotals,
+  sourceLastErrorKind,
+  syncErrorText,
+  syncIssues,
+  syncText,
+  warningTotal,
+  type ImportIssues,
+} from "@/pages/inbound/import-issues";
 import { Segmented, ToggleRow } from "@/pages/subscription/controls";
+export {
+  classifyImportWarnings,
+  importIssues,
+  issueTotals,
+  parseImportFailureMsg,
+  sourceLastErrorKind,
+  syncErrorText,
+  syncIssues,
+  syncText,
+  warningCount,
+  warningTotal,
+  type ImportIssues,
+} from "@/pages/inbound/import-issues";
 import { Button } from "@/shadcn-bridge/heroui/button";
 import { Input } from "@/shadcn-bridge/heroui/input";
 import {
@@ -143,12 +167,65 @@ function planText(userinfo: string): string {
   return parts.join(" · ");
 }
 
-export function syncText(r: RemoteSyncResult): string {
-  const parts = [`新增 ${r.added}`, `更新 ${r.updated}`, `移除 ${r.removed}`];
+/** Skipped + degraded lists, shown in full (not squeezed into a toast).
+ * Headline counts are the server-authoritative totals when the
+ * backend sent them; the lists themselves are bounded, so any
+ * remainder beyond what the entries represent is stated, not
+ * silently dropped. */
+export function ImportIssuesList({ issues }: { issues: ImportIssues }) {
+  const totals = issueTotals(issues);
+  const skippedUnlisted = totals.skipped - warningTotal(issues.skipped);
+  const notesUnlisted = totals.notes - warningTotal(issues.notes);
 
-  if (r.kept) parts.push(`保留 ${r.kept} 个旧节点`);
+  if (totals.skipped === 0 && totals.notes === 0) return null;
 
-  return parts.join("，");
+  return (
+    <div className="space-y-2">
+      {totals.skipped > 0 && (
+        <div className="space-y-1 rounded-xl border border-warning/30 bg-warning/10 p-3 text-xs text-warning-700 dark:text-warning">
+          <p className="font-medium">
+            以下 {totals.skipped} 条已跳过，未导入
+            {skippedUnlisted > 0
+              ? `（其中 ${skippedUnlisted} 条未列出）`
+              : issues.skipped.length === 0
+                ? "（原因列表未返回）"
+                : ""}
+            ：
+          </p>
+          <ul className="max-h-64 space-y-1 overflow-y-auto">
+            {issues.skipped.map((e, i) => (
+              <li key={`${i}-${e}`} className="break-all">
+                {e}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {totals.notes > 0 && (
+        <div className="space-y-1 rounded-xl border border-divider bg-default-50 p-3 text-xs text-default-600">
+          <p className="font-medium">
+            以下 {totals.notes} 条是降级/忽略提示
+            {issues.notesAllImported === false
+              ? "（部分对应节点可能已去重/无效/超上限，未必全部入库）"
+              : "（节点已导入，未跳过）"}
+            {notesUnlisted > 0
+              ? `（其中 ${notesUnlisted} 条未列出）`
+              : issues.notes.length === 0
+                ? "（原因列表未返回）"
+                : ""}
+            ：
+          </p>
+          <ul className="max-h-64 space-y-1 overflow-y-auto">
+            {issues.notes.map((e, i) => (
+              <li key={`${i}-${e}`} className="break-all">
+                {e}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function SourcePreviewRow({
@@ -272,10 +349,19 @@ export function RemoteSourcesSection({
 }) {
   const [draft, setDraft] = useState<SourceDraft | null>(null);
   const [saving, setSaving] = useState(false);
+  // Synchronous guards (isLoading disables only after render):
+  // one save/delete at a time, and one refresh/re-upload per
+  // source so a double press cannot sync the same source twice.
+  const savingRef = useRef(false);
+  const refreshingRef = useRef(new Set<number>());
   const [refreshing, setRefreshing] = useState<number | null>(null);
   const [deleting, setDeleting] = useState(false);
   // Deleting asks first, in the footer: with the nodes or keeping them.
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Full skip/degraded reasons from the last sync, kept on screen:
+  // a toast naming only the first reason is not enough when every
+  // node was skipped.
+  const [lastIssues, setLastIssues] = useState<ImportIssues | null>(null);
 
   useEffect(() => setConfirmDelete(false), [draft?.id]);
   // A file source being updated from the list's upload button.
@@ -288,42 +374,68 @@ export function RemoteSourcesSection({
     data?: { result?: RemoteSyncResult } | unknown;
   }) => {
     const result = (res.data as { result?: RemoteSyncResult } | null)?.result;
+    const issues = syncIssues(result);
+    const totals = issueTotals(issues);
+    const hasIssues = totals.skipped > 0 || totals.notes > 0;
 
-    if (res.code !== 0) toast.error(res.msg || "更新失败");
-    else if (result) toast.success(`已更新：${syncText(result)}`);
+    setLastIssues(hasIssues ? issues : null);
+    if (isAmbiguousFailure(res)) {
+      toast.error("请求超时，结果未知，已刷新列表确认", { duration: 8000 });
+    } else if (result?.syncError) {
+      // Staged: stockUpdated decides whether the new nodes
+      // landed (kernel delivery failed) or the old stock stands.
+      toast.error(syncErrorText(result.syncError), { duration: 8000 });
+    } else if (res.code !== 0) {
+      toast.error(
+        `${res.msg || "更新失败"}${hasIssues ? "；原因见下方" : ""}`,
+        { duration: 8000 },
+      );
+    } else if (result && hasIssues) {
+      toast(`已更新：${syncText(result)}，原因见下方`, {
+        icon: "⚠️",
+        duration: 8000,
+      });
+    } else if (result) toast.success(`已更新：${syncText(result)}`);
     else toast.success("已保存");
   };
 
   const refresh = async (s: RemoteSourceItem) => {
+    if (refreshingRef.current.has(s.id)) return;
+    refreshingRef.current.add(s.id);
     setRefreshing(s.id);
     try {
       report(await refreshRemoteSource(s.id));
       await onChanged();
     } finally {
-      setRefreshing(null);
+      refreshingRef.current.delete(s.id);
+      setRefreshing((cur) => (cur === s.id ? null : cur));
     }
   };
 
   const uploadAgain = async (s: RemoteSourceItem, file: File) => {
-    const content = await readSubscriptionFile(file);
-
-    if (content === null) return;
-    setRefreshing(s.id);
+    if (refreshingRef.current.has(s.id)) return;
+    refreshingRef.current.add(s.id);
     try {
+      const content = await readSubscriptionFile(file);
+
+      if (content === null) return;
+      setRefreshing(s.id);
       report(await saveRemoteSource({ ...draftOf(s), content }));
       await onChanged();
     } finally {
-      setRefreshing(null);
+      refreshingRef.current.delete(s.id);
+      setRefreshing((cur) => (cur === s.id ? null : cur));
     }
   };
 
   const save = async () => {
-    if (!draft) return;
+    if (savingRef.current || !draft) return;
     if (draft.kind === "file" && !draft.id && !draft.content) {
       toast.error("请选择订阅文件");
 
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     try {
       const data = {
@@ -340,6 +452,18 @@ export function RemoteSourcesSection({
       };
       const res = await saveRemoteSource(data);
 
+      if (isAmbiguousFailure(res) && !draft.id) {
+        // A new source may already be saved; keeping the editor
+        // open invites a duplicate on retry.
+        toast.error(
+          "请求超时，结果未知：订阅源可能已添加，已刷新列表，请先确认再决定是否重试",
+          { duration: 8000 },
+        );
+        setDraft(null);
+        await onChanged();
+
+        return;
+      }
       report(res);
       // A source whose first fetch failed is still saved; keep the editor
       // open only when nothing was stored.
@@ -348,12 +472,14 @@ export function RemoteSourcesSection({
         await onChanged();
       }
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const remove = async (keepNodes: boolean) => {
-    if (!draft?.id) return;
+    if (savingRef.current || !draft?.id) return;
+    savingRef.current = true;
     setDeleting(true);
     try {
       const res = await deleteRemoteSource(draft.id, keepNodes);
@@ -363,12 +489,14 @@ export function RemoteSourcesSection({
 
         return;
       }
-      toast.success(
+      showSyncResult(
+        res,
         keepNodes ? "已删除订阅源，节点保留" : "已删除订阅源和它的节点",
       );
       setDraft(null);
       await onChanged();
     } finally {
+      savingRef.current = false;
       setDeleting(false);
     }
   };
@@ -409,6 +537,14 @@ export function RemoteSourcesSection({
           添加
         </Button>
       </div>
+      {lastIssues && (
+        <div className="space-y-1">
+          <ImportIssuesList issues={lastIssues} />
+          <Button size="sm" variant="light" onPress={() => setLastIssues(null)}>
+            知道了
+          </Button>
+        </div>
+      )}
       {sources.length === 0 ? (
         <p className="rounded-xl border border-dashed border-divider px-3 py-4 text-center text-xs text-default-500">
           填机场或别人的订阅链接，或上传订阅文件：节点出现在“入站”里，可以给自建节点做前置中转，也能和自己的节点一起放进订阅。在“导入”里粘贴订阅地址并打开“定时同步”也会存到这里
@@ -417,6 +553,10 @@ export function RemoteSourcesSection({
         <div className="grid grid-cols-1 gap-2 2xl:grid-cols-2">
           {sources.map((s) => {
             const plan = planText(s.userinfo);
+            // A successful refresh stores its warning summary in
+            // lastError: degraded-only (every node imported) and
+            // partial skips are not the red failure state.
+            const lastErrorKind = sourceLastErrorKind(s.lastError);
 
             return (
               <div
@@ -435,11 +575,13 @@ export function RemoteSourcesSection({
               >
                 <span
                   className={`h-2 w-2 shrink-0 rounded-full ${
-                    s.lastError
+                    lastErrorKind === "error"
                       ? "bg-danger"
-                      : s.lastFetch
-                        ? "bg-success"
-                        : "bg-default-300"
+                      : lastErrorKind
+                        ? "bg-warning"
+                        : s.lastFetch
+                          ? "bg-success"
+                          : "bg-default-300"
                   }`}
                 />
                 <div className="min-w-0 flex-1">
@@ -467,7 +609,10 @@ export function RemoteSourcesSection({
                         : " · 手动更新"}
                   </div>
                   {s.lastError ? (
-                    <div className="truncate text-xs text-danger">
+                    <div
+                      className={`truncate text-xs ${lastErrorKind === "error" ? "text-danger" : "text-warning-700 dark:text-warning"}`}
+                      title={s.lastError}
+                    >
                       {s.lastError}
                     </div>
                   ) : (
