@@ -989,6 +989,8 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
     let mut active_node_id = cfg.state.active_node_id;
     let mut active_ip = cfg.active_ip.clone();
     let mut last_switch_at = cfg.state.last_switch_at;
+    let mut fail_streak_out = next.fail_streak;
+    let mut recover_streak_out = next.recover_streak;
     let mut last_error = String::new();
     let mut zone_id = cfg.zone_id.clone();
     let mut record_id = cfg.record_id.clone();
@@ -1043,8 +1045,12 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
                         }
                     }
                     Err(e) => {
-                        // Honest failure: keep old active, record error,
-                        // do not consume the switch/cooldown.
+                        // Honest failure: keep old active and retain
+                        // streak so a transient CF API error retries on
+                        // the next round instead of waiting another full
+                        // fail_threshold * check_interval_sec outage.
+                        fail_streak_out = cfg.state.fail_streak;
+                        recover_streak_out = cfg.state.recover_streak;
                         last_error = e;
                         warn!(tunnel_id, "failover DNS switch failed: {last_error}");
                         audit_failover(
@@ -1076,7 +1082,9 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
         // the panel (or never created) is detected and repaired
         // now, not at the next failover. Repair is not a switch:
         // it does not consume the cooldown or move last_switch_at.
-        let desired_id = if cfg.state.active_node_id == 0 {
+        let desired_id = if cfg.state.active_node_id == 0
+            || !entries.iter().any(|e| e.node_id == cfg.state.active_node_id)
+        {
             next.active_node_id
         } else {
             cfg.state.active_node_id
@@ -1195,8 +1203,8 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
             record_id,
             active_node_id,
             active_ip,
-            next.fail_streak,
-            next.recover_streak,
+            fail_streak_out,
+            recover_streak_out,
             last_switch_at,
             last_error,
             entries_json,

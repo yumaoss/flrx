@@ -379,7 +379,7 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
 
     let resp = state
         .ws
-        .send_command(node_id, "NftForwardApply", payload, Duration::from_secs(20))
+        .send_command(node_id, "NftForwardApply", payload, Duration::from_secs(60))
         .await;
 
     let now = Utc::now().timestamp_millis();

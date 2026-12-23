@@ -2247,7 +2247,13 @@ async fn backup_export_inner(
     let (body, encrypted) = if password.is_empty() {
         (plain_body, false)
     } else {
-        match encrypt_backup(&plain_body, &password) {
+        let plain_for_enc = plain_body;
+        let pwd_for_enc = password.clone();
+        let enc_res = tokio::task::spawn_blocking(move || encrypt_backup(&plain_for_enc, &pwd_for_enc))
+            .await
+            .map_err(|e| format!("备份加密任务异常: {e}"))
+            .and_then(|r| r.map_err(|e| e.to_string()));
+        match enc_res {
             Ok(envelope) => {
                 let mut outer = serde_json::to_value(&envelope).unwrap_or_else(|_| json!({}));
                 if let Value::Object(ref mut obj) = outer {
@@ -2331,7 +2337,12 @@ pub async fn backup_import(
             Ok(e) => e,
             Err(e) => return err_msg(format!("加密备份格式无效: {e}")),
         };
-        let plain = match decrypt_backup(&envelope, &password) {
+        let pwd_for_dec = password.clone();
+        let plain = match tokio::task::spawn_blocking(move || decrypt_backup(&envelope, &pwd_for_dec))
+            .await
+            .map_err(|e| format!("备份解密任务异常: {e}"))
+            .and_then(|r| r.map_err(|e| e.to_string()))
+        {
             Ok(p) => p,
             Err(e) => return err_msg(format!("备份解密失败（口令错误或文件损坏）: {e}")),
         };

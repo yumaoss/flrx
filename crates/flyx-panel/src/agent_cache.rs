@@ -663,6 +663,11 @@ pub fn verify_download_token(
     }
     let node_id: i64 = parts[0].parse().map_err(|_| TokenError::Invalid)?;
     let exp: i64 = parts[1].parse().map_err(|_| TokenError::Invalid)?;
+    // Reject non-canonical encodings like `+7` or `007` so the raw token
+    // string cannot mint distinct keys in `token_uses` for the same signature.
+    if parts[0] != node_id.to_string() || parts[1] != exp.to_string() {
+        return Err(TokenError::Invalid);
+    }
     let nonce = parts[2];
     let sig = parts[3];
     if node_id <= 0

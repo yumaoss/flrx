@@ -4259,6 +4259,9 @@ fn push_tls_params(params: &mut Vec<String>, node: &ShareNode, sec_type: &str) {
     if sec_type == "reality" && !quic {
         push_param(params, "pbk", node_public_key(node));
         push_param(params, "sid", node_short_id(node));
+        if let Some(spx) = value_str(&node.security, &["spiderX", "spider-x", "spider_x", "spx"]) {
+            push_param(params, "spx", spx);
+        }
     }
     if node_insecure(node) {
         params.push("insecure=1".into());
@@ -4769,13 +4772,16 @@ pub fn build_share_uri(
         }
         "shadowsocks" => {
             let method = node_ss_method(node);
-            // SIP022: SS-2022 userinfo is the plaintext
-            // `method:password` percent-encoded (the colon becomes
-            // %3A, as do `+`/`/`/`=` in the base64 PSK, and the
-            // serverPSK:userPSK separator colon in multi-user form).
-            // Legacy methods keep SIP002 base64url userinfo.
+            // SIP022: SS-2022 userinfo is `method:<percent_encoded_password>`
+            // keeping the RFC 3986 user:password delimiter colon literal
+            // while percent-encoding `+`/`/`/`=` and multi-user `:` inside
+            // the password. Legacy methods keep SIP002 base64url userinfo.
             let userinfo = if crate::kernel::ss2022_key_len(&method).is_some() {
-                urlencoding::encode(&format!("{method}:{password}")).into_owned()
+                format!(
+                    "{}:{}",
+                    urlencoding::encode(&method),
+                    urlencoding::encode(password)
+                )
             } else {
                 general_purpose::URL_SAFE_NO_PAD.encode(format!("{method}:{password}"))
             };
@@ -5146,7 +5152,6 @@ fn ss_plugin_string(node: &ShareNode) -> Option<String> {
                 sip003_escape(&host),
                 sip003_escape(&password)
             );
-            out.push_str(&format!(";version={version}"));
             // Unset -> chrome; explicit `none` -> no
             // fingerprint option (uTLS off); unknown values
             // are skipped by build_share_uri before this runs
@@ -7253,9 +7258,12 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
     // never does, so the two cannot be confused.
     let looks_like_text_lines = trimmed.contains(" = ") || trimmed.starts_with('[');
     let decoded = if !trimmed.contains("://") && !looks_like_text_lines {
+        let compact: String = trimmed.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         general_purpose::STANDARD
-            .decode(trimmed)
-            .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+            .decode(&compact)
+            .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(&compact))
+            .or_else(|_| general_purpose::URL_SAFE.decode(&compact))
+            .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(&compact))
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .filter(|s| s.contains("://") || s.contains(" = "))
@@ -7660,6 +7668,11 @@ fn fill_transport_security_for(
             security.insert("shortId".into(), json!(sid));
             security.insert("realityShortIds".into(), json!([sid]));
         }
+        insert_str(
+            security,
+            "spiderX",
+            qget(q, &["spx", "spiderX", "spider-x", "spider_x"]),
+        );
     }
     {
         let ech_config = qget(
@@ -7990,7 +8003,11 @@ fn parse_share_link_report(
     };
     let url = Url::parse(&normalized).ok()?;
     let scheme = url.scheme().to_ascii_lowercase();
-    let server = url.host_str()?.to_string();
+    let server = url
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
     // mierus carries the port in the query (port=6666, ranges as
     // port=9998-9999); the authority normally has none.
     let mieru_first_port = if matches!(scheme.as_str(), "mieru" | "mierus") {
@@ -8065,7 +8082,7 @@ fn parse_share_link_report(
             "cert-fingerprint", "cert_fingerprint", "certificateFingerprint",
             "server-cert-fingerprint", "pinSHA256", "pcs",
             "fingerprint", "pbk", "public-key", "publicKey", "sid", "short-id",
-            "shortId", "ech", "ech-config", "echConfig", "ech-opts", "echOpts",
+            "shortId", "spx", "spiderX", "spider-x", "spider_x", "ech", "ech-config", "echConfig", "ech-opts", "echOpts",
             "ech_opts", "ech-query", "echQuery", "ech_query", "queryServerName",
             "query-server-name", "query_server_name", "insecure",
             "allowInsecure", "allow-insecure", "skip-cert-verify",
@@ -11944,7 +11961,7 @@ proxies:
         );
         let uri = build_share_uri(&n, None, None, None).unwrap();
         assert!(
-            uri.starts_with("ss://2022-blake3-aes-128-gcm%3Aab%2Bcd%2Fef%3D%3D@example.com:443#"),
+            uri.starts_with("ss://2022-blake3-aes-128-gcm:ab%2Bcd%2Fef%3D%3D@example.com:443#"),
             "{uri}"
         );
         let back = parse_import_text(&uri);
@@ -11952,8 +11969,8 @@ proxies:
         assert_eq!(back[0].settings["method"], "2022-blake3-aes-128-gcm");
         assert_eq!(back[0].settings["password"], "ab+cd/ef==");
 
-        // Multi-user serverPSK:userPSK: both colons percent-encoded,
-        // parser restores the full password.
+        // Multi-user serverPSK:userPSK: method:password separator stays
+        // literal `:`, inner PSK colon percent-encoded as `%3A`.
         let n = mk_node(
             "shadowsocks",
             json!({
@@ -11967,7 +11984,7 @@ proxies:
         let uri = build_share_uri(&n, None, None, None).unwrap();
         assert!(
             uri.starts_with(
-                "ss://2022-blake3-aes-256-gcm%3Asrv%2Bpsk%2F%3D%3Ausr%2Bpsk%2F%3D@example.com:443#"
+                "ss://2022-blake3-aes-256-gcm:srv%2Bpsk%2F%3D%3Ausr%2Bpsk%2F%3D@example.com:443#"
             ),
             "{uri}"
         );
@@ -12340,7 +12357,7 @@ proxies:
         );
         assert_eq!(node_ss_method(&bare), "2022-blake3-aes-128-gcm");
         let uri = build_share_uri(&bare, None, None, None).unwrap();
-        assert!(uri.contains("2022-blake3-aes-128-gcm%3A"), "{uri}");
+        assert!(uri.contains("2022-blake3-aes-128-gcm:"), "{uri}");
     }
 
     #[test]

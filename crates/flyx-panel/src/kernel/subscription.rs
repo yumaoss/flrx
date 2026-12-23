@@ -3178,19 +3178,21 @@ fn render_clash_yaml_ctx(
                 if let Some(up) =
                     value_bandwidth_mbps(&n.settings, &["up", "upMbps", "up_mbps", "up-mbps", "uploadBandwidth", "upload-bandwidth", "upload_bandwidth"])
                 {
-                    p.insert(
-                        if stash { "up-speed".into() } else { "up".into() },
-                        json!(up),
-                    );
+                    if stash {
+                        p.insert("up-speed".into(), json!(up));
+                    } else {
+                        p.insert("up".into(), json!(format!("{up} Mbps")));
+                    }
                 }
                 if let Some(down) = value_bandwidth_mbps(
                     &n.settings,
                     &["down", "downMbps", "down_mbps", "down-mbps", "downloadBandwidth", "download-bandwidth", "download_bandwidth"],
                 ) {
-                    p.insert(
-                        if stash { "down-speed".into() } else { "down".into() },
-                        json!(down),
-                    );
+                    if stash {
+                        p.insert("down-speed".into(), json!(down));
+                    } else {
+                        p.insert("down".into(), json!(format!("{down} Mbps")));
+                    }
                 }
                 if let Some(profile) = value_str(
                     &n.settings,
@@ -3360,6 +3362,9 @@ fn render_clash_yaml_ctx(
                 }
                 p.insert("transport".into(), json!(mieru_transport(n)));
                 if let Some(range) = value_str(&n.settings, &["portRange", "port-range", "port_range"]) {
+                    // Mihomo forbids setting both `port` and `port-range`
+                    // simultaneously on a mieru proxy.
+                    p.remove("port");
                     p.insert("port-range".into(), json!(range.trim().replace(':', "-")));
                 }
                 if let Some(pattern) =
@@ -3479,14 +3484,19 @@ fn render_clash_yaml_ctx(
                 let addresses = wg_client_addresses(n);
                 let mut v6: Option<String> = None;
                 for addr in &addresses {
-                    if addr.contains(':') {
-                        v6 = Some(addr.clone());
+                    // Mihomo WireGuard expects bare IP addresses without CIDR suffix.
+                    let bare = addr.split('/').next().unwrap_or(addr).trim().to_string();
+                    if bare.is_empty() {
+                        continue;
+                    }
+                    if bare.contains(':') {
+                        v6 = Some(bare);
                     } else if p.get("ip").is_none() {
-                        p.insert("ip".into(), json!(addr));
+                        p.insert("ip".into(), json!(bare));
                     }
                 }
                 if p.get("ip").is_none() {
-                    p.insert("ip".into(), json!("10.0.0.2/32"));
+                    p.insert("ip".into(), json!("10.0.0.2"));
                 }
                 if let Some(v6) = v6 {
                     p.insert("ipv6".into(), json!(v6));
@@ -3922,7 +3932,9 @@ fn render_clash_yaml_ctx(
         "proxy-groups": groups,
         "rules": rule_strs,
     });
-    let yaml = serde_yaml::to_string(&ordered_yaml(&doc)).unwrap_or_default();
+    let yaml = indent_yaml_sequences(
+        &serde_yaml::to_string(&ordered_yaml(&doc)).unwrap_or_default(),
+    );
     if skipped_comments.is_empty() {
         yaml
     } else {
@@ -3930,6 +3942,52 @@ fn render_clash_yaml_ctx(
         // render_mihomo_proxy_yaml) ignore them.
         format!("{}\n{yaml}", skipped_comments.join("\n"))
     }
+}
+
+/// Re-indent `serde_yaml::to_string` output so block sequences under
+/// mapping keys are indented by 2 spaces (standard OpenClash / Clash /
+/// Mihomo style: `proxies:\n  - name: ...`) instead of libyaml's
+/// 0-space sequence indent (`proxies:\n- name: ...`).
+fn indent_yaml_sequences(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len() + 64);
+    let mut seq_indents: Vec<usize> = Vec::new();
+    let mut pending_key_indent: Option<usize> = None;
+    for raw_line in yaml.split_inclusive('\n') {
+        let (line, nl) = match raw_line.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (raw_line, ""),
+        };
+        let raw_indent = line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = &line[raw_indent..];
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push_str(raw_line);
+            continue;
+        }
+        let is_seq_item = trimmed.starts_with("- ") || trimmed == "-";
+        while let Some(&top) = seq_indents.last() {
+            if raw_indent < top || (raw_indent == top && !is_seq_item) {
+                seq_indents.pop();
+            } else {
+                break;
+            }
+        }
+        if is_seq_item && pending_key_indent == Some(raw_indent) {
+            seq_indents.push(raw_indent);
+        }
+        let extra = seq_indents.len() * 2;
+        for _ in 0..extra {
+            out.push(' ');
+        }
+        out.push_str(line);
+        out.push_str(nl);
+        pending_key_indent =
+            if !is_seq_item && trimmed.ends_with(':') && !trimmed.contains(": ") {
+                Some(raw_indent)
+            } else {
+                None
+            };
+    }
+    out
 }
 
 /// Single-node mihomo (Clash Meta) `proxies:` snippet for the inbound
@@ -3961,7 +4019,9 @@ pub fn render_mihomo_proxy_yaml(
     }
     let mut out = serde_yaml::Mapping::new();
     out.insert(serde_yaml::Value::String("proxies".into()), proxies);
-    serde_yaml::to_string(&serde_yaml::Value::Mapping(out)).unwrap_or_default()
+    indent_yaml_sequences(
+        &serde_yaml::to_string(&serde_yaml::Value::Mapping(out)).unwrap_or_default(),
+    )
 }
 
 /// Pick `base`, or `base #2`, `base #3`, ... avoiding both names
@@ -5076,6 +5136,7 @@ fn render_singbox_json_ctx(
     let visible = visible_names(&emitted_nodes, &tags, ctx);
     let mut all_outbounds: Vec<Value> = Vec::new();
     let mut route_rules: Vec<Value> = Vec::new();
+    let mut geoip_rule_sets: Vec<Value> = Vec::new();
     let mut final_dest = "Proxy".to_string();
     if ctx.rules || ctx.region_groups || chain {
         let mut main_members: Vec<Value> = Vec::new();
@@ -5124,25 +5185,63 @@ fn render_singbox_json_ctx(
         }
         route_rules.push(json!({"action": "sniff"}));
         route_rules.push(json!({"ip_is_private": true, "outbound": "direct"}));
+        let mut geoip_codes: Vec<String> = Vec::new();
         for r in pipeline_rules(ctx) {
             let dest = singbox_target(&r.target);
-            let rule = match r.kind {
-                "DOMAIN" => json!({"domain": [r.value], "outbound": dest}),
-                "DOMAIN-SUFFIX" => json!({"domain_suffix": [r.value], "outbound": dest}),
-                "DOMAIN-KEYWORD" => json!({"domain_keyword": [r.value], "outbound": dest}),
-                "IP-CIDR" | "IP-CIDR6" => json!({"ip_cidr": [r.value], "outbound": dest}),
-                "GEOIP" if r.value == "LAN" => json!({"ip_is_private": true, "outbound": dest}),
-                "GEOIP" => json!({"geoip": [r.value.to_ascii_lowercase()], "outbound": dest}),
+            let is_reject = dest == "block";
+            let mut rule = match r.kind {
+                "DOMAIN" => json!({"domain": [r.value]}),
+                "DOMAIN-SUFFIX" => json!({"domain_suffix": [r.value]}),
+                "DOMAIN-KEYWORD" => json!({"domain_keyword": [r.value]}),
+                "IP-CIDR" | "IP-CIDR6" => json!({"ip_cidr": [r.value]}),
+                "GEOIP" if r.value == "LAN" => json!({"ip_is_private": true}),
+                "GEOIP" => {
+                    let code = r.value.to_ascii_lowercase();
+                    if !geoip_codes.contains(&code) {
+                        geoip_codes.push(code.clone());
+                    }
+                    json!({"rule_set": [format!("geoip-{code}")]})
+                }
                 _ => continue,
             };
+            if is_reject {
+                rule["action"] = json!("reject");
+            } else {
+                rule["outbound"] = json!(dest);
+            }
             route_rules.push(rule);
         }
         final_dest = if ctx.rules { FINAL_GROUP.into() } else { MAIN_GROUP.into() };
+        if !geoip_codes.is_empty() {
+            // Attach remote sing-geoip binary rule-sets for sing-box 1.12+
+            // (legacy `geoip` route rule field was removed in 1.12.0).
+            let rs: Vec<Value> = geoip_codes
+                .iter()
+                .map(|code| {
+                    json!({
+                        "tag": format!("geoip-{code}"),
+                        "type": "remote",
+                        "format": "binary",
+                        "url": format!("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{code}.srs"),
+                        "download_detour": MAIN_GROUP,
+                    })
+                })
+                .collect();
+            geoip_rule_sets = rs;
+        }
     } else {
+        let mut selector_outbounds = if tags.is_empty() {
+            let mut v = ctx.info_names.clone();
+            v.push("direct".to_string());
+            v
+        } else {
+            tags.clone()
+        };
+        selector_outbounds.dedup();
         all_outbounds.push(json!({
             "type": "selector",
             "tag": "Proxy",
-            "outbounds": if tags.is_empty() { vec!["direct".to_string()] } else { tags.clone() },
+            "outbounds": selector_outbounds,
         }));
     }
     for name in &ctx.info_names {
@@ -5150,13 +5249,22 @@ fn render_singbox_json_ctx(
     }
     all_outbounds.extend(outbounds);
     all_outbounds.push(json!({ "type": "direct", "tag": "direct" }));
-    all_outbounds.push(json!({ "type": "block", "tag": "block" }));
     let mut doc = json!({ "outbounds": all_outbounds });
     if !endpoints.is_empty() {
         doc["endpoints"] = json!(endpoints);
     }
     if ctx.rules || ctx.region_groups || chain {
-        doc["route"] = json!({"rules": route_rules, "final": final_dest, "auto_detect_interface": true});
+        doc["dns"] = json!({"servers": [{"tag": "local", "type": "local"}], "final": "local"});
+        let mut route = json!({
+            "rules": route_rules,
+            "final": final_dest,
+            "auto_detect_interface": true,
+            "default_domain_resolver": "local",
+        });
+        if !geoip_rule_sets.is_empty() {
+            route["rule_set"] = json!(geoip_rule_sets);
+        }
+        doc["route"] = route;
     }
     serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
@@ -5259,7 +5367,7 @@ fn node_fields(
 }
 
 fn push_kv(parts: &mut Vec<String>, k: &str, v: &str) {
-    if !v.is_empty() {
+    if !v.is_empty() && !has_control(v) {
         parts.push(format!("{k}={v}"));
     }
 }
@@ -5820,6 +5928,43 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
             ));
         }
     }
+    if format == "surge" && (f.host.contains('"') || f.host.contains('|')) {
+        return Some("host contains characters Surge ws-headers cannot represent".into());
+    }
+    // Reject control characters or INI/KV delimiters in extra fields
+    // emitted directly into Surge/Loon line-oriented profiles.
+    for a in node_alpn(n) {
+        if has_control(&a) || a.contains(',') {
+            return Some(format!("alpn contains characters {label} cannot represent"));
+        }
+    }
+    for (what, val) in [
+        ("encryption", value_str(&n.settings, &["encryption"]).unwrap_or("")),
+        ("token", value_str(&n.settings, &["token"]).unwrap_or("")),
+        ("public-key", node_public_key(n)),
+        ("short-id", node_short_id(n)),
+        ("authority", transport_authority(n)),
+    ] {
+        if has_control(val) || val.contains(',') || (format == "loon" && val.contains('"')) {
+            return Some(format!(
+                "{what} contains characters {label} cannot represent"
+            ));
+        }
+    }
+    if let Some((st_host, st_pwd, _)) = shadowtls_text_params(n) {
+        if has_control(&st_host) || st_host.contains(',') || has_control(&st_pwd) || st_pwd.contains(',') {
+            return Some(format!(
+                "shadow-tls parameters contain characters {label} cannot represent"
+            ));
+        }
+    }
+    if let Some(range) = value_str(&n.settings, &["portRange", "port-range", "port_range"]) {
+        if has_control(range) || range.contains(',') {
+            return Some(format!(
+                "port-range contains characters {label} cannot represent"
+            ));
+        }
+    }
     // Loon quotes path/host/grpc-service-name; Surge/QX do not.
     if format != "loon" {
         for (what, value) in [("path", &f.path), ("service name", &f.service_name)] {
@@ -5829,7 +5974,11 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
                 ));
             }
         }
-    } else if has_control(&f.path) || f.path.contains('"') || f.service_name.contains('"') {
+    } else if has_control(&f.path)
+        || has_control(&f.service_name)
+        || f.path.contains('"')
+        || f.service_name.contains('"')
+    {
         return Some("path/service name contains characters Loon cannot represent".into());
     }
     None
@@ -8836,8 +8985,10 @@ mod tests {
             "dnsServers": ["1.1.1.1"], "remote_dns_resolve": true
         }));
         let clash = body(&[dual.clone()], "clash");
-        assert!(clash.contains("ip: 10.0.0.2/32"), "{clash}");
-        assert!(clash.contains("ipv6: fd00::2/128"), "{clash}");
+        assert!(clash.contains("proxies:\n  - name: WG\n"), "{clash}");
+        assert!(clash.contains("    ip: 10.0.0.2\n"), "{clash}");
+        assert!(clash.contains("    ipv6: fd00::2\n"), "{clash}");
+        assert!(clash.contains("    allowed-ips:\n      - 0.0.0.0/0\n"), "{clash}");
         assert!(clash.contains("remote-dns-resolve: true"), "{clash}");
         assert!(clash.contains("1.1.1.1"), "{clash}");
         // remote-dns-resolve alias reaches the text skip too.
@@ -9446,7 +9597,9 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
                 "mixed-port": 7890, "allow-lan": false, "mode": "rule", "log-level": "info",
                 "proxies": [], "proxy-groups": pg, "rules": rule_strs,
             });
-            serde_yaml::to_string(&doc).map_err(|e| e.to_string())
+            serde_yaml::to_string(&doc)
+                .map(|y| indent_yaml_sequences(&y))
+                .map_err(|e| e.to_string())
         }
         "singbox" => {
             let mut outbounds: Vec<Value> = Vec::new();
@@ -9478,28 +9631,57 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
                 outbounds.push(json!({"type": "selector", "tag": sg["name"], "outbounds": members}));
             }
             outbounds.push(json!({"type": "direct", "tag": "direct"}));
-            outbounds.push(json!({"type": "block", "tag": "block"}));
             let mut route_rules: Vec<Value> = vec![json!({"action": "sniff"})];
+            let mut geoip_codes: Vec<String> = Vec::new();
             for r in &rules {
                 let dest = singbox_target(&r.target);
-                let rule = match r.kind {
-                    "DOMAIN" => json!({"domain": [r.value], "outbound": dest}),
-                    "DOMAIN-SUFFIX" => json!({"domain_suffix": [r.value], "outbound": dest}),
-                    "DOMAIN-KEYWORD" => json!({"domain_keyword": [r.value], "outbound": dest}),
-                    "IP-CIDR" | "IP-CIDR6" => json!({"ip_cidr": [r.value], "outbound": dest}),
-                    "GEOIP" if r.value == "LAN" => json!({"ip_is_private": true, "outbound": dest}),
-                    "GEOIP" => json!({"geoip": [r.value.to_ascii_lowercase()], "outbound": dest}),
+                let is_reject = dest == "block";
+                let mut rule = match r.kind {
+                    "DOMAIN" => json!({"domain": [r.value]}),
+                    "DOMAIN-SUFFIX" => json!({"domain_suffix": [r.value]}),
+                    "DOMAIN-KEYWORD" => json!({"domain_keyword": [r.value]}),
+                    "IP-CIDR" | "IP-CIDR6" => json!({"ip_cidr": [r.value]}),
+                    "GEOIP" if r.value == "LAN" => json!({"ip_is_private": true}),
+                    "GEOIP" => {
+                        let code = r.value.to_ascii_lowercase();
+                        if !geoip_codes.contains(&code) {
+                            geoip_codes.push(code.clone());
+                        }
+                        json!({"rule_set": [format!("geoip-{code}")]})
+                    }
                     _ => continue,
                 };
+                if is_reject {
+                    rule["action"] = json!("reject");
+                } else {
+                    rule["outbound"] = json!(dest);
+                }
                 route_rules.push(rule);
+            }
+            let mut route_obj = json!({
+                "rules": route_rules,
+                "final": singbox_target(&final_dest),
+                "auto_detect_interface": true,
+                "default_domain_resolver": "local",
+            });
+            if !geoip_codes.is_empty() {
+                route_obj["rule_set"] = json!(geoip_codes
+                    .iter()
+                    .map(|code| json!({
+                        "tag": format!("geoip-{code}"),
+                        "type": "remote",
+                        "format": "binary",
+                        "url": format!("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{code}.srs"),
+                        "download_detour": MAIN_GROUP,
+                    }))
+                    .collect::<Vec<_>>());
             }
             let doc = json!({
                 "log": {"level": "info"},
                 "dns": {"servers": [{"tag": "local", "type": "local"}], "final": "local"},
                 "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080}],
                 "outbounds": outbounds,
-                "route": {"rules": route_rules, "final": singbox_target(&final_dest),
-                          "auto_detect_interface": true, "default_domain_resolver": "local"},
+                "route": route_obj,
             });
             serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
         }
@@ -10776,7 +10958,9 @@ pub fn apply_template_pipeline(
             // Empty custom groups (filter matches nothing) are
             // pruned, references redirecting to the main group.
             let prune_comments = prune_clash_empty_groups(&mut doc);
-            let yaml = serde_yaml::to_string(&ordered_yaml(&doc)).map_err(|e| e.to_string())?;
+            let yaml = indent_yaml_sequences(
+                &serde_yaml::to_string(&ordered_yaml(&doc)).map_err(|e| e.to_string())?,
+            );
             let mut all_comments: Vec<String> =
                 skip_comments.iter().map(|s| s.to_string()).collect();
             all_comments.extend(prune_comments);

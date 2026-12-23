@@ -1684,6 +1684,24 @@ impl KernelManager {
             crate::config::write_file_atomic(&path, f.content.as_bytes())?;
         }
 
+        // Settle the outgoing kernel's stats counters BEFORE updating
+        // nftables rules (which may remove/replace old_port in
+        // stats_ports and block loopback replies on old_port).
+        if let Some(existing_entry) = {
+            let map = self.kernels.read().await;
+            map.get(&ktype).cloned()
+        } {
+            let (old_port, old_users, was_running) = {
+                let g = existing_entry.lock().await;
+                (g.stats_port, g.stats_users.clone(), g.running)
+            };
+            if was_running && old_port > 0 && !old_users.is_empty() {
+                if let Err(err) = self.collect_kernel_stats(&ktype, old_port, &old_users).await {
+                    warn!(kernel = %ktype, %err, "stats collect before apply failed; tail traffic may be lost");
+                }
+            }
+        }
+
         // Update nftables rules for kernel ports & stats port. Meta is still
         // persisted on failure so a later restart/supervise retry can sync
         // protection once nftables is fixed; the kernel is not started
@@ -1715,10 +1733,12 @@ impl KernelManager {
             extra_versions,
             geo_sha256,
         };
-        let _ = crate::config::write_file_atomic(
+        if let Err(e) = crate::config::write_file_atomic(
             &kdir.join("meta.json"),
-            &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
-        );
+            &serde_json::to_vec_pretty(&meta).context("序列化 meta.json 失败")?,
+        ) {
+            return Err(e).context("写入 meta.json 失败");
+        }
 
         // Get or create supervised kernel entry
         let entry = {
@@ -1753,20 +1773,6 @@ impl KernelManager {
                 .clone()
         };
 
-        // Settle the outgoing kernel's stats counters before it is
-        // stopped: its in-memory counters die with the process, and
-        // the tail since the last telemetry round would be lost.
-        {
-            let (old_port, old_users, was_running) = {
-                let g = entry.lock().await;
-                (g.stats_port, g.stats_users.clone(), g.running)
-            };
-            if was_running && old_port > 0 && !old_users.is_empty() {
-                if let Err(err) = self.collect_kernel_stats(&ktype, old_port, &old_users).await {
-                    warn!(kernel = %ktype, %err, "stats collect before apply failed; tail traffic may be lost");
-                }
-            }
-        }
         let mut guard = entry.lock().await;
         guard.pid = 0;
         stop_children(&mut guard.children).await;
@@ -2070,13 +2076,18 @@ impl KernelManager {
 
         // Per-user metering from the kernel stats APIs, summed over
         // kernels into the UserCounter shape the panel already
-        // ingests. A failed query reports no samples for that kernel
-        // (panel baselines stay put; the delta cap window grows)
-        // and surfaces in stats_error instead of billing zero.
+        // ingests. For any kernel that is temporarily stopped or
+        // failed its stats query, add its last settled total from
+        // `stats_settlement` so the summed per-user counter stays
+        // strictly monotonic across single-kernel restarts/outages
+        // (avoiding rollback + phantom double-billing).
         let mut totals: HashMap<(i64, &'static str), i64> = HashMap::new();
+        let mut succeeded_kernels: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for (ktype, port, users) in stats_targets {
             match self.collect_kernel_stats(&ktype, port, &users).await {
                 Ok(samples) => {
+                    succeeded_kernels.insert(ktype);
                     for (sub_id, dir, bytes) in samples {
                         let slot = totals.entry((sub_id, dir)).or_insert(0);
                         *slot = slot.saturating_add(bytes);
@@ -2084,6 +2095,33 @@ impl KernelManager {
                 }
                 Err(err) => {
                     stats_errors.push(format!("{ktype} stats API 查询失败: {err}"));
+                }
+            }
+        }
+        {
+            let settle = self.stats_settlement.lock().await;
+            for (key, c) in &settle.entries {
+                let mut parts = key.splitn(3, ':');
+                let (Some(ktype), Some(sub_s), Some(dir_s)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                if succeeded_kernels.contains(ktype) {
+                    continue;
+                }
+                let Ok(sub_id) = sub_s.parse::<i64>() else {
+                    continue;
+                };
+                let dir: &'static str = match dir_s {
+                    "up" => "up",
+                    "down" => "down",
+                    _ => continue,
+                };
+                let settled = c.offset.saturating_add(c.last_raw);
+                if settled > 0 {
+                    let slot = totals.entry((sub_id, dir)).or_insert(0);
+                    *slot = slot.saturating_add(settled);
                 }
             }
         }
@@ -2127,11 +2165,35 @@ impl KernelManager {
         }
     }
 
+    /// Returns true if `port` belongs to any currently managed kernel
+    /// inbound (used by `LocalInboundCheck` to safely probe loopback
+    /// inbounds without opening generic `TcpPing` to arbitrary local services).
+    pub async fn has_managed_port(&self, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        let ports_map = self.ports_by_kernel.lock().await;
+        ports_map
+            .values()
+            .any(|list| list.iter().any(|p| p.port == port))
+    }
+
     pub async fn supervise_tick(&self) {
-        let entries: Vec<Arc<Mutex<SupervisedKernel>>> = {
-            self.kernels.read().await.values().cloned().collect()
+        let entries: Vec<(String, Arc<Mutex<SupervisedKernel>>)> = {
+            self.kernels
+                .read()
+                .await
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
         };
-        for entry in entries {
+        for (ktype, entry) in entries {
+            // Skip any kernel currently undergoing apply/control so
+            // supervise_tick never races binary/meta.json updates.
+            let apply_lock = self.kernel_apply_lock(&ktype).await;
+            let Ok(_apply_guard) = apply_lock.try_lock() else {
+                continue;
+            };
             let mut guard = entry.lock().await;
             if !guard.enabled {
                 continue;
@@ -3182,77 +3244,179 @@ fn acme_entry_target(
 }
 
 fn normalize_acme_tree(dir: &Path, kernel_ids: Option<(u32, u32)>) -> Result<()> {
-    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
     let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            // Top dir kernel-owned but agent-unreadable (legacy
-            // kernel:kernel 0700 accepted by ensure above): the
-            // contents are the kernel's own store and usable as
-            // is; inspection degrades to Unknown elsewhere.
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .with_context(|| format!("非法路径 {}", dir.display()))?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
             warn!(
                 dir = %dir.display(),
                 "acme dir not readable by agent; accepting subtree as-is"
             );
             return Ok(());
         }
-        Err(e) => return Err(e).with_context(|| format!("读取 {} 失败", dir.display())),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            // Fail closed like walk_permissions: never chown/chmod
-            // through a link planted in the kernel-writable store.
+        if e.raw_os_error() == Some(libc::ELOOP) {
             bail!(
                 "内核路径 {} 是符号链接，拒绝启动内核；请检查并移除后重试",
-                path.display()
+                dir.display()
             );
         }
-        if !meta.is_dir() && !meta.is_file() {
+        return Err(e).with_context(|| format!("打开 {} 失败", dir.display()));
+    }
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    normalize_acme_dirfd(dir_fd.as_raw_fd(), dir, kernel_ids, euid, egid)
+}
+
+/// TOCTOU-safe fd-relative ACME tree normalization: opens each child via
+/// `openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)` and applies
+/// `fchmod`/`fchown` strictly on the opened descriptor so a compromised
+/// kernel cannot swap intermediate directories or leaf files to symlinks.
+fn normalize_acme_dirfd(
+    dirfd: libc::c_int,
+    display_dir: &Path,
+    kernel_ids: Option<(u32, u32)>,
+    euid: u32,
+    egid: u32,
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    // Dup dirfd for fdopendir (which takes ownership of its fd).
+    let dup_fd = unsafe { libc::fcntl(dirfd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("复制目录描述符失败 {}", display_dir.display()));
+    }
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(e).with_context(|| format!("读取目录失败 {}", display_dir.display()));
+    }
+    let mut names: Vec<CString> = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dir_ptr) };
+        if ent.is_null() {
+            break;
+        }
+        let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = cname.to_bytes();
+        if bytes == b"." || bytes == b".." {
             continue;
         }
-        let is_crt = path.extension().is_some_and(|e| e == "crt");
-        let (uid, gid, mode) = acme_entry_target(meta.is_dir(), is_crt, kernel_ids, euid, egid);
-        // Already kernel-owned with a mode no broader than desired
-        // (legacy kernel:kernel 0700/0600): usable as-is even if
-        // the group is not the exact shape and chown is denied.
-        let usable = meta.uid() == uid
-            && kernel_privs::mode_within(meta.permissions().mode(), mode)
-            && (!meta.is_dir() || meta.permissions().mode() & 0o700 == 0o700);
-        // chmod before chown: while the entry is still agent-owned
-        // (migration case) the agent can chmod it; after chown to
-        // the kernel uid it could not (no CAP_FOWNER).
-        if meta.permissions().mode() & 0o7777 != mode {
-            if let Err(e) =
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
-            {
+        if let Ok(cs) = CString::new(bytes) {
+            names.push(cs);
+        }
+    }
+    unsafe { libc::closedir(dir_ptr) };
+
+    for name in names {
+        let os_name = std::ffi::OsStr::from_bytes(name.as_bytes());
+        let child_path = display_dir.join(os_name);
+        let child_raw = unsafe {
+            libc::openat(
+                dirfd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if child_raw < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                bail!(
+                    "内核路径 {} 是符号链接，拒绝启动内核；请检查并移除后重试",
+                    child_path.display()
+                );
+            }
+            if e.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                // Kernel-owned 0600 private key unreadable by agent:
+                // check lstat via fstatat(AT_SYMLINK_NOFOLLOW) to verify
+                // it is not a symlink and already kernel-owned with safe mode.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                } == 0
+                {
+                    let ftype = st.st_mode & libc::S_IFMT;
+                    if ftype == libc::S_IFLNK {
+                        bail!(
+                            "内核路径 {} 是符号链接，拒绝启动内核；请检查并移除后重试",
+                            child_path.display()
+                        );
+                    }
+                    let is_dir = ftype == libc::S_IFDIR;
+                    let is_crt = child_path.extension().is_some_and(|ex| ex == "crt");
+                    let (uid, _gid, mode) =
+                        acme_entry_target(is_dir, is_crt, kernel_ids, euid, egid);
+                    if st.st_uid == uid && kernel_privs::mode_within(st.st_mode, mode) {
+                        continue;
+                    }
+                }
+            }
+            return Err(e).with_context(|| format!("打开 {} 失败", child_path.display()));
+        }
+        let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(child_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("fstat {} 失败", child_path.display()));
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        let is_dir = ftype == libc::S_IFDIR;
+        let is_file = ftype == libc::S_IFREG;
+        if !is_dir && !is_file {
+            continue;
+        }
+        let is_crt = child_path.extension().is_some_and(|ex| ex == "crt");
+        let (uid, gid, mode) = acme_entry_target(is_dir, is_crt, kernel_ids, euid, egid);
+        let usable = st.st_uid == uid
+            && kernel_privs::mode_within(st.st_mode, mode)
+            && (!is_dir || st.st_mode & 0o700 == 0o700);
+        if st.st_mode & 0o7777 != mode {
+            if unsafe { libc::fchmod(child_fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                let e = std::io::Error::last_os_error();
                 if matches!(e.raw_os_error(), Some(1) | Some(13)) && usable {
                     warn!(
-                        path = %path.display(),
-                        "acme entry already usable; accepting without chmod (no CAP_FOWNER)"
+                        path = %child_path.display(),
+                        "acme entry already usable; accepting without fchmod (no CAP_FOWNER)"
                     );
                 } else {
                     return Err(e)
-                        .with_context(|| format!("设置 {} 权限失败", path.display()));
+                        .with_context(|| format!("设置 {} 权限失败", child_path.display()));
                 }
             }
         }
-        if meta.uid() != uid || meta.gid() != gid {
-            if let Err(e) = chown(&path, Some(uid), Some(gid)) {
+        if st.st_uid != uid || st.st_gid != gid {
+            if unsafe { libc::fchown(child_fd.as_raw_fd(), uid, gid) } != 0 {
+                let e = std::io::Error::last_os_error();
                 if matches!(e.raw_os_error(), Some(1) | Some(13)) && usable {
                     warn!(
-                        path = %path.display(),
-                        "acme entry already usable; accepting without chown (no CAP_CHOWN)"
+                        path = %child_path.display(),
+                        "acme entry already usable; accepting without fchown (no CAP_CHOWN)"
                     );
                 } else {
-                    return Err(e).with_context(|| format!("chown {} 失败", path.display()));
+                    return Err(e)
+                        .with_context(|| format!("fchown {} 失败", child_path.display()));
                 }
             }
         }
-        if meta.is_dir() {
-            normalize_acme_tree(&path, kernel_ids)?;
+        if is_dir {
+            normalize_acme_dirfd(child_fd.as_raw_fd(), &child_path, kernel_ids, euid, egid)?;
         }
     }
     Ok(())
@@ -3490,7 +3654,7 @@ async fn stop_children(children: &mut Vec<Child>) {
                     libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
                 }
             }
-            let _ = child.kill().await;
+            let _ = child.start_kill();
             let _ = timeout(Duration::from_secs(5), child.wait()).await;
         }
     }
@@ -4515,8 +4679,10 @@ fn extract_binary_from_file(
             bail!("压缩包内未找到可执行文件 {bin_name}");
         }
         "tar.gz" | "tgz" => {
+            use std::io::Read;
             let file = std::fs::File::open(archive_path)?;
-            let gz = GzDecoder::new(std::io::BufReader::new(file));
+            let gz = GzDecoder::new(std::io::BufReader::new(file))
+                .take(MAX_ARCHIVE_TOTAL_BYTES + 64 * 1024 * 1024);
             let mut tar = tar::Archive::new(gz);
             let deadline = std::time::Instant::now() + EXTRACT_TIMEOUT;
             let mut entries_seen = 0usize;

@@ -900,6 +900,13 @@ CREATE INDEX IF NOT EXISTS idx_node_inbound_relay_ib ON node_inbound_relay(inbou
 CREATE INDEX IF NOT EXISTS idx_subscription_uid ON subscription(user_id);
 CREATE INDEX IF NOT EXISTS idx_tunnel_quality_tid_id ON tunnel_quality(tunnel_id, id);
 CREATE INDEX IF NOT EXISTS idx_monitor_result_sid_id ON monitor_result(service_id, id);
+CREATE INDEX IF NOT EXISTS idx_nft_rule_binding_nid ON nft_rule_binding(node_id);
+CREATE INDEX IF NOT EXISTS idx_nft_counter_state_fid ON nft_counter_state(forward_id);
+CREATE INDEX IF NOT EXISTS idx_sub_counter_sid ON subscription_counter(subscription_id);
+CREATE INDEX IF NOT EXISTS idx_user_tunnel_tid ON user_tunnel(tunnel_id);
+CREATE INDEX IF NOT EXISTS idx_chain_tunnel_nid ON chain_tunnel(node_id);
+CREATE INDEX IF NOT EXISTS idx_sub_pull_log_sid_id ON subscription_pull_log(subscription_id, id);
+CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
         "#,
     )?;
     ensure_forward_port_columns(conn)?;

@@ -124,6 +124,12 @@ pub struct NftForwardManager {
 /// `offset` holds bytes settled from table incarnations that have been
 /// flushed away; reported samples are offset + current raw counter, so
 /// they stay monotonic across applies/DNS refreshes (M1).
+/// Number of consecutive telemetry polls an absent (removed/cleared)
+/// settled counter continues to be reported before being pruned, so
+/// its final tail is safely ingested by the panel without growing
+/// `counters` unboundedly past `MAX_TELEMETRY_SAMPLES` (8192).
+const SETTLED_ABSENT_GRACE_POLLS: u32 = 18;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CounterState {
     #[serde(default)]
@@ -134,6 +140,8 @@ struct CounterState {
     last_raw_bytes: u64,
     #[serde(default)]
     last_raw_packets: u64,
+    #[serde(default)]
+    absent_polls: u32,
 }
 
 fn counter_key(forward_id: i64, direction: &str, protocol: &str) -> String {
@@ -799,11 +807,15 @@ fn merge_counter_samples(
             entry.offset_packets = entry.offset_packets.saturating_add(entry.last_raw_packets);
             counters_changed = true;
         }
-        if entry.last_raw_bytes != raw.bytes || entry.last_raw_packets != raw.packets {
+        if entry.last_raw_bytes != raw.bytes
+            || entry.last_raw_packets != raw.packets
+            || entry.absent_polls != 0
+        {
             counters_changed = true;
         }
         entry.last_raw_bytes = raw.bytes;
         entry.last_raw_packets = raw.packets;
+        entry.absent_polls = 0;
         out.push(NftCounterSample {
             generation: generation.to_string(),
             forward_id: raw.forward_id,
@@ -813,7 +825,13 @@ fn merge_counter_samples(
             packets: entry.offset_packets.saturating_add(raw.packets),
         });
     }
-    for (key, entry) in counters.iter() {
+    let mut to_prune: Vec<String> = Vec::new();
+    for (key, entry) in counters.iter_mut() {
+        if seen.contains(key) {
+            continue;
+        }
+        entry.absent_polls = entry.absent_polls.saturating_add(1);
+        counters_changed = true;
         // Settled total includes last_raw when the counter vanished
         // without an apply-time settle (external flush): that total
         // was already reported, so emitting it bills delta 0 and
@@ -822,16 +840,21 @@ fn merge_counter_samples(
         let total_packets = entry
             .offset_packets
             .saturating_add(entry.last_raw_packets);
-        if seen.contains(key) || (total_bytes == 0 && total_packets == 0) {
+        if (total_bytes == 0 && total_packets == 0)
+            || entry.absent_polls > SETTLED_ABSENT_GRACE_POLLS
+        {
+            to_prune.push(key.clone());
             continue;
         }
         let mut parts = key.split('|');
         let (Some(fid), Some(direction), Some(protocol)) =
             (parts.next(), parts.next(), parts.next())
         else {
+            to_prune.push(key.clone());
             continue;
         };
         let Ok(forward_id) = fid.parse::<i64>() else {
+            to_prune.push(key.clone());
             continue;
         };
         out.push(NftCounterSample {
@@ -842,6 +865,9 @@ fn merge_counter_samples(
             bytes: total_bytes,
             packets: total_packets,
         });
+    }
+    for key in to_prune {
+        counters.remove(&key);
     }
     (out, counters_changed)
 }
@@ -880,40 +906,42 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
     }
     for (proto, port) in targets {
         let port_s = port.to_string();
-        let mut conntrack_cmd =
-            match crate::privs::helper_tokio("conntrack", crate::privs::MASK_NET_ADMIN) {
-                Ok(c) => c,
-                Err(_) => {
-                    warn!("conntrack tool not found in trusted dirs; established flows for removed/changed forwards may persist until timeout");
+        for family in ["ipv4", "ipv6"] {
+            let mut conntrack_cmd =
+                match crate::privs::helper_tokio("conntrack", crate::privs::MASK_NET_ADMIN) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        warn!("conntrack tool not found in trusted dirs; established flows for removed/changed forwards may persist until timeout");
+                        return;
+                    }
+                };
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                conntrack_cmd
+                    .args(["-D", "-f", family, "-p", &proto, "--orig-port-dst", &port_s])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            match result {
+                Ok(Ok(output)) if output.status.success() => {}
+                Ok(Ok(output)) => {
+                    // conntrack exits non-zero when nothing matched; only
+                    // surface unexpected failures.
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if !stderr.contains("0 flow entries") {
+                        warn!(family, proto, port, %stderr, "conntrack cleanup failed");
+                    }
+                }
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    warn!("conntrack tool not found; established flows for removed/changed forwards may persist until timeout");
                     return;
                 }
-            };
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            conntrack_cmd
-                .args(["-D", "-p", &proto, "--orig-port-dst", &port_s])
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        match result {
-            Ok(Ok(output)) if output.status.success() => {}
-            Ok(Ok(output)) => {
-                // conntrack exits non-zero when nothing matched; only
-                // surface unexpected failures.
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if !stderr.contains("0 flow entries") {
-                    warn!(proto, port, %stderr, "conntrack cleanup failed");
-                }
+                Ok(Err(e)) => warn!(family, proto, port, %e, "conntrack cleanup failed"),
+                Err(_) => warn!(family, proto, port, "conntrack cleanup timed out"),
             }
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                warn!("conntrack tool not found; established flows for removed/changed forwards may persist until timeout");
-                return;
-            }
-            Ok(Err(e)) => warn!(proto, port, %e, "conntrack cleanup failed"),
-            Err(_) => warn!(proto, port, "conntrack cleanup timed out"),
         }
     }
 }
@@ -2192,6 +2220,7 @@ mod tests {
                 offset_packets: 1,
                 last_raw_bytes: 50,
                 last_raw_packets: 1,
+                absent_polls: 0,
             },
         );
         // Capture empty (reboot/external flush): settle last_raw.

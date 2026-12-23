@@ -1092,12 +1092,21 @@ async fn toggle_forward_status(
         ports
     };
     let mut block_errs = Vec::new();
+    let mut nodes_to_sync: HashSet<i64> = HashSet::new();
     for (nid, port) in hop_ports {
+        if active {
+            nodes_to_sync.insert(nid);
+        }
         if state.ws.is_node_online(nid).await {
             if let Err(e) = set_forward_port_blocked(state, nid, port, !active).await {
                 block_errs.push(format!("节点#{nid}: {e}"));
             }
         }
+    }
+    // On resume, also resync nft rules so any DNAT stripped while
+    // paused (during another sync or node reconnect) is restored.
+    if active && !nodes_to_sync.is_empty() {
+        let _ = sync_nodes_after_write(state, auth, nodes_to_sync).await;
     }
     if !block_errs.is_empty() {
         return err_msg(format!(
@@ -1632,6 +1641,7 @@ async fn batch_toggle_forwards(
     let mut ok_cnt = 0usize;
     let mut fail_cnt = 0usize;
     let mut nodes_to_sync: HashSet<i64> = HashSet::new();
+    let mut ports_to_unblock: Vec<(i64, u16)> = Vec::new();
     {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
@@ -1692,12 +1702,17 @@ async fn batch_toggle_forwards(
                 continue;
             }
             if let Ok(mut stmt) =
-                tx.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1")
+                tx.prepare("SELECT node_id, port FROM forward_port WHERE forward_id = ?1")
             {
-                if let Ok(rows) = stmt.query_map(params![id], |r| r.get::<_, i64>(0)) {
-                    for nid in rows.flatten() {
+                if let Ok(rows) =
+                    stmt.query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                {
+                    for (nid, p) in rows.flatten() {
                         if nid > 0 {
                             nodes_to_sync.insert(nid);
+                            if active && p > 0 && p <= 65535 {
+                                ports_to_unblock.push((nid, p as u16));
+                            }
                         }
                     }
                 }
@@ -1706,6 +1721,14 @@ async fn batch_toggle_forwards(
         }
         if tx.commit().is_err() {
             return err_code(-2, "提交批量状态更新失败");
+        }
+    }
+    // On batch resume, also clear quota_blocked_ports so forwards
+    // previously paused via single-pause or quota enforcement are
+    // actually unblocked on the agent.
+    for (nid, port) in ports_to_unblock {
+        if state.ws.is_node_online(nid).await {
+            let _ = set_forward_port_blocked(state, nid, port, false).await;
         }
     }
     let _ = sync_nodes_after_write(state, auth, nodes_to_sync).await;

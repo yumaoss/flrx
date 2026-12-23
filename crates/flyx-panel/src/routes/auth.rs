@@ -1378,8 +1378,9 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
                             COALESCE(ut.in_flow, 0), COALESCE(ut.out_flow, 0), COALESCE(ut.exp_time, 0)
                      FROM forward f
                      JOIN forward_port fp ON fp.forward_id = f.id
+                     JOIN tunnel t ON t.id = f.tunnel_id
                      LEFT JOIN user_tunnel ut ON ut.user_id = f.user_id AND ut.tunnel_id = f.tunnel_id
-                     WHERE f.user_id = ?1 AND (?2 IS NULL OR f.tunnel_id = ?2)",
+                     WHERE f.user_id = ?1 AND t.status = 1 AND (?2 IS NULL OR f.tunnel_id = ?2)",
                 ) {
                     if let Ok(rows) = s.query_map(params![uid, scope_tid], |r| {
                         Ok((
@@ -1424,10 +1425,19 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
             Vec::new()
         }
     };
+    let mut nodes_to_sync = std::collections::HashSet::new();
     for (nid, port) in to_unblock {
+        nodes_to_sync.insert(nid);
         if state.ws.is_node_online(nid).await {
             if let Err(e) = set_forward_port_blocked(&state, nid, port, false).await {
                 warn!(node_id = nid, port, error = %e, "flow reset: forward port unblock failed");
+            }
+        }
+    }
+    for nid in nodes_to_sync {
+        if state.ws.is_node_online(nid).await {
+            if let Err(e) = crate::nft_sync::sync_node_nft_forwards(&state, nid).await {
+                warn!(node_id = nid, error = %e, "flow reset: nft forward resync failed");
             }
         }
     }

@@ -594,16 +594,23 @@ async fn relay_half<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + 
     last_activity_ms: &AtomicU64,
 ) -> std::io::Result<()> {
     let mut buf = vec![0u8; 16 * 1024];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            let _ = writer.shutdown().await;
-            return Ok(());
+    let res: std::io::Result<()> = async {
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            writer.write_all(&buf[..n]).await?;
+            last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
-        last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-        writer.write_all(&buf[..n]).await?;
-        last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
+    .await;
+    // Always signal EOF to the peer half on both clean EOF and I/O error
+    // (ECONNRESET/EPIPE) so the opposite relay_half exits immediately
+    // instead of hanging until idle_timeout (5 minutes).
+    let _ = writer.shutdown().await;
+    res
 }
 
 async fn handle_mux_conn(
@@ -660,6 +667,7 @@ async fn handle_mux_conn(
         timeout(DIAL_TIMEOUT, upstream.write_all(header.as_bytes())).await??;
     }
     timeout(DIAL_TIMEOUT, upstream.write_all(&initial)).await??;
+    drop(initial);
 
     let start = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));

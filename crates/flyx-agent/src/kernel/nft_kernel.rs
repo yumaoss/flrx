@@ -74,12 +74,20 @@ struct HopRule {
 /// are offset + current raw, so they stay monotonic and the tail
 /// since the last panel collect is billed instead of lost on every
 /// kernel nft re-apply.
+/// Number of consecutive telemetry polls an absent (removed/cleared)
+/// settled counter continues to be reported before being pruned, so
+/// its final tail is safely ingested by the panel without growing
+/// `counters` unboundedly past `MAX_TELEMETRY_SAMPLES` (8192).
+const SETTLED_ABSENT_GRACE_POLLS: u32 = 18;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct KernelCounterState {
     #[serde(default)]
     offset: i64,
     #[serde(default)]
     last_raw: i64,
+    #[serde(default)]
+    absent_polls: u32,
 }
 
 fn kernel_counter_key(inbound_id: i64, proto: &str, dir: &str) -> String {
@@ -145,10 +153,11 @@ fn merge_kernel_counters(
             entry.offset = entry.offset.saturating_add(entry.last_raw);
             changed = true;
         }
-        if entry.last_raw != c.bytes {
+        if entry.last_raw != c.bytes || entry.absent_polls != 0 {
             changed = true;
         }
         entry.last_raw = c.bytes;
+        entry.absent_polls = 0;
         out.push(KernelCounter {
             inbound_id: c.inbound_id,
             proto: c.proto.clone(),
@@ -156,17 +165,26 @@ fn merge_kernel_counters(
             bytes: entry.offset.saturating_add(c.bytes),
         });
     }
-    for (key, entry) in counters.iter() {
+    let mut to_prune: Vec<String> = Vec::new();
+    for (key, entry) in counters.iter_mut() {
+        if seen.contains(key) {
+            continue;
+        }
+        entry.absent_polls = entry.absent_polls.saturating_add(1);
+        changed = true;
         let total = entry.offset.saturating_add(entry.last_raw);
-        if seen.contains(key) || total <= 0 {
+        if total <= 0 || entry.absent_polls > SETTLED_ABSENT_GRACE_POLLS {
+            to_prune.push(key.clone());
             continue;
         }
         let mut parts = key.split('|');
         let (Some(id), Some(proto), Some(dir)) = (parts.next(), parts.next(), parts.next())
         else {
+            to_prune.push(key.clone());
             continue;
         };
         let Ok(inbound_id) = id.parse::<i64>() else {
+            to_prune.push(key.clone());
             continue;
         };
         out.push(KernelCounter {
@@ -175,6 +193,9 @@ fn merge_kernel_counters(
             dir: dir.to_string(),
             bytes: total,
         });
+    }
+    for key in to_prune {
+        counters.remove(&key);
     }
     (out, changed)
 }
@@ -741,59 +762,12 @@ pub fn render_kernel_nft_script_with_egress(
     }
     b.push_str("\t}\n");
 
+    // Output chain: outbound rate limits + download counters.
+    // EgressGuard lives in its own separate chain (egress_guard) so
+    // loopback `accept` exemptions never short-circuit outbound rate
+    // limiting or download counters for SNI port_mux / same-node chain
+    // traffic.
     b.push_str("\tchain output {\n\t\ttype filter hook output priority -150; policy accept;\n");
-    if !egress.uids.is_empty() {
-        // Loopback exceptions first: same-node chain dials local
-        // inbound ports, and kernels may use a stub resolver on
-        // loopback:53. Everything else forbidden/private is dropped
-        // at dial time regardless of kernel routing config.
-        let mut local_ports: Vec<u16> = rules.iter().map(|r| r.port).collect();
-        local_ports.extend(stats_ports.iter().copied());
-        local_ports.push(53);
-        local_ports.sort_unstable();
-        local_ports.dedup();
-        let port_set = local_ports
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut uids = egress.uids.clone();
-        uids.sort_unstable();
-        uids.dedup();
-        for uid in &uids {
-            for proto in ["tcp", "udp"] {
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} dport {{ {port_set} }} accept\n"
-                ));
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} dport {{ {port_set} }} accept\n"
-                ));
-                // Replies from a listening local port (inbound/stats)
-                // to a loopback client: dport is the client's
-                // ephemeral port, so match on sport instead.
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} sport {{ {port_set} }} accept\n"
-                ));
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} sport {{ {port_set} }} accept\n"
-                ));
-            }
-            b.push_str(&format!(
-                "\t\tmeta skuid {uid} ip daddr @egress_always4 drop\n"
-            ));
-            b.push_str(&format!(
-                "\t\tmeta skuid {uid} ip6 daddr @egress_always6 drop\n"
-            ));
-            if !egress.allow_private {
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip daddr @egress_private4 drop\n"
-                ));
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip6 daddr @egress_private6 drop\n"
-                ));
-            }
-        }
-    }
     for r in &rules {
         if limits
             .get(&(r.inbound_id, r.port))
@@ -815,6 +789,81 @@ pub fn render_kernel_nft_script_with_egress(
         ));
     }
     b.push_str("\t}\n");
+
+    if !egress.uids.is_empty() {
+        // Loopback exceptions first: same-node chain dials local
+        // inbound ports, and kernels may use a stub resolver on
+        // loopback:53. Everything else forbidden/private is dropped
+        // at dial time regardless of kernel routing config.
+        let mut tcp_ports: Vec<u16> = rules
+            .iter()
+            .filter(|r| r.proto == "tcp")
+            .map(|r| r.port)
+            .collect();
+        tcp_ports.extend(stats_ports.iter().copied());
+        tcp_ports.push(53);
+        tcp_ports.sort_unstable();
+        tcp_ports.dedup();
+        let tcp_port_set = tcp_ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut udp_ports: Vec<u16> = rules
+            .iter()
+            .filter(|r| r.proto == "udp")
+            .map(|r| r.port)
+            .collect();
+        udp_ports.push(53);
+        udp_ports.sort_unstable();
+        udp_ports.dedup();
+        let udp_port_set = udp_ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut uids = egress.uids.clone();
+        uids.sort_unstable();
+        uids.dedup();
+        b.push_str("\tchain egress_guard {\n\t\ttype filter hook output priority -160; policy accept;\n");
+        for uid in &uids {
+            for (proto, port_set) in [("tcp", &tcp_port_set), ("udp", &udp_port_set)] {
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} dport {{ {port_set} }} accept\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} dport {{ {port_set} }} accept\n"
+                ));
+                // Replies from a listening local port (inbound/stats)
+                // to a loopback client: require ct state established,related
+                // so a compromised kernel cannot bind a local port as
+                // source port to initiate new loopback connections.
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 ct state established,related {proto} sport {{ {port_set} }} accept\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr ::1 ct state established,related {proto} sport {{ {port_set} }} accept\n"
+                ));
+            }
+            b.push_str(&format!(
+                "\t\tmeta skuid {uid} ip daddr @egress_always4 drop\n"
+            ));
+            b.push_str(&format!(
+                "\t\tmeta skuid {uid} ip6 daddr @egress_always6 drop\n"
+            ));
+            if !egress.allow_private {
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr @egress_private4 drop\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr @egress_private6 drop\n"
+                ));
+            }
+        }
+        b.push_str("\t}\n");
+    }
 
     if !hops.is_empty() {
         for hook in ["prerouting", "output"] {
@@ -1187,8 +1236,10 @@ mod tests {
         assert!(script.find("127.0.0.0/8").unwrap() < script.find("@egress_always4 drop").unwrap());
         // Stats port: non-loopback input dropped, kernel replies
         // from the stats port excepted from the egress drop.
+        assert!(script.contains("chain egress_guard"));
         assert!(script.contains("tcp dport 29100 ip saddr != 127.0.0.0/8 drop"));
-        assert!(script.contains("tcp sport { 53, 29100 } accept"));
+        assert!(script.contains("ct state established,related tcp sport { 53, 29100 } accept"));
+        assert!(!script.contains("udp sport { 53, 29100 }"));
         let open = EgressGuard { uids: vec![61100], allow_private: true, stats_ports: vec![] };
         let script = render_kernel_nft_script_with_egress(&[], &open).unwrap();
         assert!(!script.contains("egress_private"));

@@ -4083,6 +4083,23 @@ pub(crate) fn ensure_inbound_credentials(
             settings[key] = value;
         }
     }
+    if proto == "anytls" {
+        // Assign a unique per-inbound randomized padding_scheme when
+        // unset so newly created AnyTLS nodes do not all share one
+        // static fingerprint across the fleet.
+        let has_scheme = settings
+            .get("paddingScheme")
+            .or_else(|| settings.get("padding_scheme"))
+            .is_some_and(|v| match v {
+                Value::Array(a) => !a.is_empty(),
+                Value::String(s) => !s.trim().is_empty(),
+                _ => false,
+            });
+        if !has_scheme {
+            settings["paddingScheme"] = json!(generate_anytls_padding_scheme());
+            changed = true;
+        }
+    }
     if proto == "wireguard" {
         // Heal alias-only private keys to the canonical key
         // instead of generating a fresh pair over a stored
@@ -6608,16 +6625,8 @@ fn singbox_chain_outbounds_mode(
             {
                 obj.insert("bbr_profile".into(), json!(profile));
             }
-            if setting_bool_alias(
-                &t.settings,
-                &["ignoreClientBandwidth", "ignore_client_bandwidth", "ignore-client-bandwidth"],
-                "settings.ignoreClientBandwidth",
-            )
-            .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?
-                == Some(true)
-            {
-                obj.insert("ignore_client_bandwidth".into(), json!(true));
-            }
+            // ignore_client_bandwidth is inbound-only in sing-box;
+            // emitting it on Hysteria2OutboundOptions fails strict JSON decode.
             // Port hopping on the hop: a same-node target is
             // dialed on its loopback main port directly; a
             // cross-node/imported target gets server_ports +
@@ -7595,6 +7604,54 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
     // would refuse the whole config at startup, so it is a
     // validation error here (save, render and precheck share
     // this path), not a startup surprise.
+    // Reject non-canonical casing of security-relevant keys in extra:
+    // Go's encoding/json (Xray & sing-box) matches struct fields
+    // case-insensitively, so `Settings`/`Fallback`/`Sniffing` would
+    // bypass case-sensitive checks below while still taking effect.
+    const CANONICAL_SENSITIVE_TOP_KEYS: &[&str] = &[
+        "settings",
+        "streamSettings",
+        "sniffing",
+        "allocate",
+        "transport",
+        "tls",
+        "multiplex",
+        "obfs",
+        "domain_resolver",
+        "fallback",
+        "fallback_for_alpn",
+        "udp_over_tcp",
+        "extra_headers",
+        "network",
+    ];
+    for key in obj.keys() {
+        if let Some(&canon) = CANONICAL_SENSITIVE_TOP_KEYS
+            .iter()
+            .find(|&&c| c.eq_ignore_ascii_case(key) && c != key.as_str())
+        {
+            issues.push(format!(
+                "高级配置键名 {key} 大小写不规范，请使用标准键名 {canon}"
+            ));
+        }
+    }
+    if let Some(settings_obj) = obj.get("settings").and_then(|v| v.as_object()) {
+        for key in settings_obj.keys() {
+            if key.eq_ignore_ascii_case("fallbacks") && key != "fallbacks" {
+                issues.push(format!(
+                    "高级配置 settings.{key} 大小写不规范，请使用标准键名 settings.fallbacks"
+                ));
+            }
+        }
+    }
+    if let Some(sniff_obj) = obj.get("sniffing").and_then(|v| v.as_object()) {
+        for key in sniff_obj.keys() {
+            if key.eq_ignore_ascii_case("enabled") && key != "enabled" {
+                issues.push(format!(
+                    "高级配置 sniffing.{key} 大小写不规范，请使用标准键名 sniffing.enabled"
+                ));
+            }
+        }
+    }
     for key in [
         "settings", "streamSettings", "sniffing", "allocate", "transport",
         "tls", "multiplex", "obfs", "domain_resolver", "fallback",
@@ -7761,6 +7818,44 @@ pub const ANYTLS_DEFAULT_PADDING_SCHEME: &[&str] = &[
     "6=520-980",
     "7=480-920",
 ];
+
+/// Generate a randomized, spec-valid AnyTLS `padding_scheme` per
+/// inbound so distinct nodes do not share a single static packet-size
+/// distribution.
+pub fn generate_anytls_padding_scheme() -> Vec<String> {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let stop: u32 = rng.gen_range(7..=9);
+    let mut out = Vec::with_capacity(stop as usize + 1);
+    out.push(format!("stop={stop}"));
+    let r0_lo = rng.gen_range(28..=48);
+    let r0_hi = rng.gen_range((r0_lo + 20)..=96);
+    out.push(format!("0={r0_lo}-{r0_hi}"));
+    let r1_lo = rng.gen_range(96..=160);
+    let r1_hi = rng.gen_range((r1_lo + 180)..=460);
+    out.push(format!("1={r1_lo}-{r1_hi}"));
+    let mut p2_segs = Vec::with_capacity(5);
+    let s0_lo = rng.gen_range(380..=460);
+    let s0_hi = rng.gen_range((s0_lo + 80)..=600);
+    p2_segs.push(format!("{s0_lo}-{s0_hi}"));
+    for _ in 0..4 {
+        let lo = rng.gen_range(440..=560);
+        let hi = rng.gen_range((lo + 340)..=1020);
+        p2_segs.push(format!("{lo}-{hi}"));
+    }
+    out.push(format!("2={}", p2_segs.join(",c,")));
+    let p3_a_lo = rng.gen_range(8..=20);
+    let p3_a_hi = rng.gen_range((p3_a_lo + 6)..=32);
+    let p3_b_lo = rng.gen_range(460..=560);
+    let p3_b_hi = rng.gen_range((p3_b_lo + 320)..=1020);
+    out.push(format!("3={p3_a_lo}-{p3_a_hi},{p3_b_lo}-{p3_b_hi}"));
+    for i in 4..stop {
+        let lo = rng.gen_range(440..=560);
+        let hi = rng.gen_range((lo + 340)..=1020);
+        out.push(format!("{i}={lo}-{hi}"));
+    }
+    out
+}
 
 /// Parse/validate an AnyTLS padding scheme from settings: array of
 /// lines or one newline-joined string. `None`/empty means the panel
@@ -8123,12 +8218,37 @@ pub fn validate_inbound_settings(
         if proto != "hysteria2" || kernel_type != "singbox" {
             return Err("伪装网站仅支持 sing-box 内核的 Hysteria2 入站".into());
         }
-        let lower = masquerade.to_ascii_lowercase();
-        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        let parsed = url::Url::parse(&masquerade).map_err(|_| {
+            "伪装网站必须是合法的 http:// 或 https:// URL（file:// 本地文件伪装不受支持）"
+                .to_string()
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
             return Err(
                 "伪装网站必须是 http:// 或 https:// 地址（file:// 本地文件伪装不受支持）"
                     .into(),
             );
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("伪装网站 URL 不允许包含用户名或密码".into());
+        }
+        let host = parsed
+            .host_str()
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase())
+            .unwrap_or_default();
+        if host.is_empty()
+            || host == "localhost"
+            || host.ends_with(".localhost")
+            || host == "metadata.google.internal"
+            || host == "metadata"
+        {
+            return Err("伪装网站不允许指向本机回环或云元数据地址".into());
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if flyx_common::netsec::is_always_forbidden_ip(ip)
+                || flyx_common::netsec::is_forbidden_ssrf_ip(ip)
+            {
+                return Err("伪装网站不允许指向内网、回环或保留 IP 地址".into());
+            }
         }
         if hy2_obfs(settings)?.is_some() {
             return Err(
@@ -8138,8 +8258,10 @@ pub fn validate_inbound_settings(
         }
     }
 
-    // Snell v6 shaping mode.
-    let snell_mode_raw = setting_string_ci(settings, &["snellMode", "snell-mode", "snell_mode"])?.unwrap_or_default();
+    // Snell v6 shaping mode (include bare `mode` alias read by render_snell).
+    let snell_mode_raw =
+        setting_string_ci(settings, &["snellMode", "snell-mode", "snell_mode", "mode"])?
+            .unwrap_or_default();
     if !snell_mode_raw.is_empty() {
         if proto != "snell" {
             return Err("Snell 流量整形模式仅适用于 Snell 入站".into());
@@ -13739,7 +13861,7 @@ fn render_singbox(
                         .unwrap_or(false);
                     obj.insert(
                         "network".into(),
-                        json!(if quic { "tcp,udp" } else { "tcp" }),
+                        if quic { json!(["tcp", "udp"]) } else { json!("tcp") },
                     );
                     if let Some(congestion) =
                         congestion_control(&ib.settings, "naive")
@@ -13793,11 +13915,11 @@ fn render_singbox(
                     obj.insert("password".into(), json!(server_pwd));
                     obj.insert(
                         "network".into(),
-                        json!(if setting_bool_or(&ib.settings, "udp", true) {
-                            "tcp,udp"
+                        if setting_bool_or(&ib.settings, "udp", true) {
+                            json!(["tcp", "udp"])
                         } else {
-                            "tcp"
-                        }),
+                            json!("tcp")
+                        },
                     );
                     if multiplex_enabled(&ib.settings).ok().flatten().unwrap_or(false) {
                         let opts = multiplex_opts(&ib.settings)
@@ -14237,6 +14359,11 @@ fn render_singbox(
                     "handshake": { "server": handshake_host, "server_port": handshake_port },
                     "detour": in_tag,
                 });
+                // tcp_fast_open belongs on the outer listening shadowtls
+                // inbound, not the inner non-listening shadowsocks detour.
+                if let Some(tfo) = obj.remove("tcp_fast_open") {
+                    shadow["tcp_fast_open"] = tfo;
+                }
                 match st_version {
                     2 => {
                         shadow["password"] = json!(st_pwd);
@@ -14307,16 +14434,25 @@ fn render_singbox(
     }
     // Egress SSRF guard (always-forbidden tier) ahead of sniff/admin
     // rules: reject forbidden destination IPs outright, resolve
-    // domain destinations, then reject again so a domain rebinding
-    // to metadata/loopback/link-local/CGNAT cannot reach direct or a
-    // chain outbound. Sniffed SNI/Host (per-inbound sniff rules
-    // below) can only select among admin rules after this guard, so
-    // a spoofed SNI cannot re-open a forbidden destination IP.
-    let mut all_rules = vec![
-        json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" }),
-        json!({ "action": "resolve" }),
-        json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" }),
-    ];
+    // domain destinations for direct-egress inbounds, then reject
+    // again so a domain rebinding to metadata/loopback/link-local/CGNAT
+    // cannot reach direct egress. Inbounds that default-chain to a
+    // remote proxy outbound skip entry-node local DNS resolution so
+    // GFW DNS poisoning on a relay node cannot poison & block domains
+    // intended for the exit node.
+    let direct_inbounds: Vec<String> = inbounds
+        .iter()
+        .filter(|ib| ib.outbound_id <= 0)
+        .map(|ib| format!("in-{}", ib.id))
+        .collect();
+    let has_chain_inbounds = inbounds.iter().any(|ib| ib.outbound_id > 0);
+    let mut all_rules = vec![json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" })];
+    if !has_chain_inbounds {
+        all_rules.push(json!({ "action": "resolve" }));
+    } else if !direct_inbounds.is_empty() {
+        all_rules.push(json!({ "inbound": direct_inbounds, "action": "resolve" }));
+    }
+    all_rules.push(json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" }));
     all_rules.extend(route_rules);
     cfg["route"] = json!({
         "rules": all_rules,
@@ -14428,6 +14564,12 @@ fn render_snell(
                 .unwrap_or("default");
             content.push_str(&format!("dns-ip-preference = {pref}\n"));
             if let Some(mode) = snell_mode(&ib.settings) {
+                if mode.eq_ignore_ascii_case("unsafe-raw") {
+                    return Err(anyhow!(
+                        "入站 {} Snell unsafe-raw 模式无加密无认证，拒绝渲染",
+                        ib.id
+                    ));
+                }
                 content.push_str(&format!("mode = {mode}\n"));
             }
         } else {
@@ -14435,6 +14577,13 @@ fn render_snell(
                 .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
                 .unwrap_or(true);
             content.push_str(&format!("ipv6 = {ipv6}\n"));
+        }
+        if setting_bool_or_alias(
+            &ib.settings,
+            &["tcpFastOpen", "tcp-fast-open", "tcp_fast_open", "tfo"],
+            false,
+        ) {
+            content.push_str("tfo = true\n");
         }
         files.push(KernelFile {
             name: fname.clone(),
@@ -15134,12 +15283,13 @@ pub fn rotate_single_credential_inbound_ids_result(
         let mut changed = false;
         match protocol.as_str() {
             "snell" => {
-                if !settings.is_object() {
+                let Some(map) = settings.as_object_mut() else {
                     return Err(anyhow!(
                         "入站 {id} Snell settings 不是对象，凭据轮换未执行"
                     ));
-                }
-                settings["password"] = json!(Uuid::new_v4().simple().to_string());
+                };
+                map.remove("psk");
+                map.insert("password".into(), json!(Uuid::new_v4().simple().to_string()));
                 changed = true;
             }
             "shadowsocks" => {
@@ -15160,13 +15310,18 @@ pub fn rotate_single_credential_inbound_ids_result(
                 if security.get("type").and_then(|v| v.as_str())
                     .is_some_and(|t| t.eq_ignore_ascii_case("shadowtls"))
                 {
-                    if !security.is_object() {
+                    let Some(sec_map) = security.as_object_mut() else {
                         return Err(anyhow!(
                             "入站 {id} ShadowTLS security 不是对象，凭据轮换未执行"
                         ));
-                    }
-                    security["shadowTlsPassword"] =
-                        json!(Uuid::new_v4().simple().to_string());
+                    };
+                    sec_map.remove("password");
+                    sec_map.remove("shadow-tls-password");
+                    sec_map.remove("shadow_tls_password");
+                    sec_map.insert(
+                        "shadowTlsPassword".into(),
+                        json!(Uuid::new_v4().simple().to_string()),
+                    );
                     changed = true;
                 }
             }
@@ -17231,7 +17386,7 @@ mod tests {
         let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert_eq!(cfg["inbounds"][0]["method"], SS_DEFAULT_METHOD);
-        assert_eq!(cfg["inbounds"][0]["network"], "tcp,udp");
+        assert_eq!(cfg["inbounds"][0]["network"], json!(["tcp", "udp"]));
         // Dual-segment and invalid PSKs reject; base64url normalizes
         // to standard base64 with identical bytes.
         ib.settings = json!({
@@ -17525,7 +17680,7 @@ mod tests {
         let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         let inbound = &cfg["inbounds"][0];
-        assert_eq!(inbound["network"], "tcp,udp");
+        assert_eq!(inbound["network"], json!(["tcp", "udp"]));
         assert_eq!(inbound["quic_congestion_control"], "cubic");
         assert!(inbound.get("udp_over_tcp").is_none());
         assert!(inbound.get("extra_headers").is_none());
@@ -21550,13 +21705,13 @@ mod tests {
             let e = expect_err(validate_chain_target(&chain, 1, "singbox", 2));
             assert!(e.contains(needle), "{proto}: {e}");
         }
-        // Chained Hysteria2 carries ignore_client_bandwidth.
+        // Chained Hysteria2 outbound must NOT emit inbound-only ignore_client_bandwidth.
         let mut t = sample_target(2, "hysteria2", 1);
         t.security = json!({ "type": "tls", "sni": "a.example.com", "certMode": "self" });
         t.settings = json!({ "password": "pw", "ignoreClientBandwidth": true });
         let chain = ChainCtx::from_targets(vec![t.clone()], admin_cred());
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
-        assert_eq!(obs[0]["ignore_client_bandwidth"], true);
+        assert!(obs[0].get("ignore_client_bandwidth").is_none());
     }
 
     #[test]
