@@ -17,7 +17,7 @@ TimeoutStartSec=900
 # silently strip them and the upgrade would abort mid-flight.
 # NoNewPrivileges must stay off or the root execve cap grant is
 # suppressed and the bounding set never lands in permitted.
-CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID
 NoNewPrivileges=no
 PrivateTmp=yes
 PrivateDevices=yes

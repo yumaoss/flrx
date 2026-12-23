@@ -610,14 +610,21 @@ async fn evaluate_inbound_down(state: &AppState) {
             continue;
         };
         probed += 1;
-        let ok = match state
-            .ws
-            .send_command(
-                node_id,
+        let is_loopback = host == "127.0.0.1" || host == "::1";
+        let (cmd_type, cmd_payload) = if is_loopback {
+            (
+                "LocalInboundCheck",
+                json!({ "port": eff_port, "timeout": 2000 }),
+            )
+        } else {
+            (
                 "TcpPing",
                 json!({ "ip": host, "port": eff_port, "count": 1, "timeout": 2000, "allowPrivate": true }),
-                Duration::from_secs(5),
             )
+        };
+        let ok = match state
+            .ws
+            .send_command(node_id, cmd_type, cmd_payload, Duration::from_secs(5))
             .await
         {
             Ok(r) if r.success => r

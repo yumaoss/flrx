@@ -499,12 +499,20 @@ pub fn kernel_download_spec(
             )
         }
         "snell" => {
-            let arch_map = HashMap::from([
+            let resolved_ver = ver.unwrap_or_else(|| "5.0.1".into());
+            let major: u32 = resolved_ver
+                .split('.')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(5);
+            let mut arch_map = HashMap::from([
                 ("amd64".into(), "amd64".into()),
                 ("arm64".into(), "aarch64".into()),
-                ("arm".into(), "armv7l".into()),
             ]);
-            let resolved_ver = ver.unwrap_or_else(|| "5.0.1".into());
+            // Snell v6 dropped 32-bit armv7l upstream; only require armv7l for v4/v5.
+            if major < 6 {
+                arch_map.insert("arm".into(), "armv7l".into());
+            }
             let url = format!(
                 "https://dl.nssurge.com/snell/snell-server-v{resolved_ver}-linux-{{ARCH}}.zip"
             );
@@ -687,8 +695,11 @@ mod download_spec_tests {
         // must not silently reuse whatever binary is on the node.
         assert!(kernel_download_spec("snell", "9.9.9", "").is_err());
         assert!(kernel_download_spec("unknown-kernel", "1.0.0", "").is_err());
-        // Snell 6.0.0 has no pinned armv7l hash: partial coverage rejects.
-        assert!(kernel_download_spec("snell", "6.0.0", "").is_err());
+        // Snell 6.0.0 dropped 32-bit armv7l upstream; amd64/arm64 are
+        // pinned and accepted while unsupported arm is omitted from arch_map.
+        let snell6 = kernel_download_spec("snell", "6.0.0", "").unwrap();
+        assert!(!snell6.arch_map.contains_key("arm"));
+        assert_eq!(snell6.sha256.len(), 2);
     }
 
     #[test]

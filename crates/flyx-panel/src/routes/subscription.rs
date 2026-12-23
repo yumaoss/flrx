@@ -1335,20 +1335,24 @@ pub async fn subscription_reset_traffic(
 ) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let now = Utc::now().timestamp_millis();
-    let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
+    let item = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let result = conn.execute(
+            "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_since = ?1, updated_time = ?1 WHERE id = ?2",
+            params![now, id],
+        );
+        if let Err(e) = ensure_one_affected(result, "订阅不存在") {
+            return err_code(-2, e);
+        }
+        match load_subscription_item(&conn, id) {
+            Some(item) => item,
+            None => return err_msg("订阅不存在"),
+        }
     };
-    let result = conn.execute(
-        "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_since = ?1 WHERE id = ?2",
-        params![now, id],
-    );
-    if let Err(e) = ensure_one_affected(result, "订阅不存在") {
-        return err_code(-2, e);
-    }
-    match load_subscription_item(&conn, id) {
-        Some(item) => ok(item),
-        None => err_msg("订阅不存在"),
-    }
+    let sync_error = access_sync_error(&state).await;
+    ok_with_sync_error(item, sync_error)
 }
 
 pub async fn subscription_traffic(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -1684,7 +1688,11 @@ pub async fn open_subscription(
         return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
     }
 
-    let nodes = collect_subscription_nodes(&conn, &grp_ids, src_all != 0, &ib_ids, &src_ids, &opts);
+    let nodes = if reason.is_empty() {
+        collect_subscription_nodes(&conn, &grp_ids, src_all != 0, &ib_ids, &src_ids, &opts)
+    } else {
+        Vec::new()
+    };
     // Per-subscription credentials: disabling/expiring/resetting this
     // subscription removes exactly these from kernel client lists.
     let username = format!("sub-{sub_id}");

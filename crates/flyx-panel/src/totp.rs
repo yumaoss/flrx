@@ -587,7 +587,9 @@ pub async fn totp_disable(
         Err(e) => return err_code(-2, e),
     }
     clear_totp_failures(&state, &auth.username);
-    let _ = conn.execute("DELETE FROM user_totp WHERE user_id = ?1", params![auth.user_id]);
+    if let Err(e) = conn.execute("DELETE FROM user_totp WHERE user_id = ?1", params![auth.user_id]) {
+        return err_code(-2, format!("关闭两步验证失败: {e}"));
+    }
     drop(conn);
     audit(&state, &auth, "totp.disable", "");
     ok(json!({ "enabled": false }))
@@ -628,14 +630,16 @@ pub async fn totp_recovery_regenerate(
     clear_totp_failures(&state, &auth.username);
     let recovery = generate_recovery_codes();
     let hashes: Vec<String> = recovery.iter().map(|c| recovery_hash(auth.user_id, c)).collect();
-    let _ = conn.execute(
+    if let Err(e) = conn.execute(
         "UPDATE user_totp SET recovery_hashes = ?1, updated_at = ?2 WHERE user_id = ?3",
         params![
             serde_json::to_string(&hashes).unwrap_or_else(|_| "[]".into()),
             now,
             auth.user_id
         ],
-    );
+    ) {
+        return err_code(-2, format!("保存新恢复码失败: {e}"));
+    }
     drop(conn);
     audit(&state, &auth, "totp.recovery_regenerate", "");
     ok(json!({ "recoveryCodes": recovery }))
@@ -656,7 +660,7 @@ pub async fn totp_admin_reset(
         return err_msg("用户ID不能为空");
     }
     let now = Utc::now().timestamp_millis();
-    let Ok(conn) = state.db.get() else {
+    let Ok(mut conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
     let target: Option<String> = conn
@@ -667,11 +671,22 @@ pub async fn totp_admin_reset(
     let Some(target_name) = target else {
         return err_msg("用户不存在");
     };
-    let _ = conn.execute("DELETE FROM user_totp WHERE user_id = ?1", params![user_id]);
-    let _ = conn.execute(
+    let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+        Ok(t) => t,
+        Err(e) => return err_code(-2, format!("数据库事务开启失败: {e}")),
+    };
+    if let Err(e) = tx.execute("DELETE FROM user_totp WHERE user_id = ?1", params![user_id]) {
+        return err_code(-2, format!("重置两步验证失败: {e}"));
+    }
+    if let Err(e) = tx.execute(
         "UPDATE \"user\" SET token_version = token_version + 1, updated_time = ?1 WHERE id = ?2",
         params![now, user_id],
-    );
+    ) {
+        return err_code(-2, format!("失效目标会话失败: {e}"));
+    }
+    if let Err(e) = tx.commit() {
+        return err_code(-2, format!("提交重置两步验证失败: {e}"));
+    }
     drop(conn);
     audit(
         &state,

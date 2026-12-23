@@ -576,6 +576,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         tick_1h.tick().await;
 
         let quality_sem = Arc::new(Semaphore::new(1));
+        let metric_sem = Arc::new(Semaphore::new(1));
         let monitor_sem = Arc::new(Semaphore::new(1));
         let remote_sem = Arc::new(Semaphore::new(1));
         let region_sem = Arc::new(Semaphore::new(1));
@@ -686,7 +687,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                     spawn_reconcile_subscription_access(&state, true);
                 }
                 _ = tick_30s.tick() => {
-                    if let Ok(permit) = quality_sem.clone().try_acquire_owned() {
+                    if let Ok(permit) = metric_sem.clone().try_acquire_owned() {
                         let st = state.clone();
                         tokio::spawn(async move {
                             let _permit = permit;

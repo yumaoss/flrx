@@ -52,10 +52,20 @@ pub async fn query_user_stats(port: u16) -> Result<HashMap<i64, UserTraffic>> {
 }
 
 fn build_request(port: u16) -> Vec<u8> {
+    const INITIAL_WINDOW: u32 = 4 * 1024 * 1024;
+    const DEFAULT_H2_WINDOW: u32 = 65_535;
     let mut out = Vec::new();
-    // HTTP/2 client connection preface + empty SETTINGS frame.
+    // HTTP/2 client connection preface + SETTINGS frame advertising
+    // a 4 MiB stream initial window so large QueryStatsResponse payloads
+    // (>~650 active users) do not stall at the 65535-byte RFC 7540 default.
     out.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-    push_frame(&mut out, 0x04, 0x00, 0, &[]);
+    let mut settings_payload = [0u8; 6];
+    settings_payload[0..2].copy_from_slice(&0x0004u16.to_be_bytes()); // SETTINGS_INITIAL_WINDOW_SIZE
+    settings_payload[2..6].copy_from_slice(&INITIAL_WINDOW.to_be_bytes());
+    push_frame(&mut out, 0x04, 0x00, 0, &settings_payload);
+    // Connection-level WINDOW_UPDATE (stream 0) to match the 4 MiB window.
+    let conn_inc = INITIAL_WINDOW - DEFAULT_H2_WINDOW;
+    push_frame(&mut out, 0x08, 0x00, 0, &conn_inc.to_be_bytes());
     // HEADERS (stream 1, END_HEADERS): HPACK literal-without-indexing
     // fields, plain (non-Huffman) strings.
     let authority = format!("127.0.0.1:{port}");
@@ -134,10 +144,29 @@ async fn read_grpc_payload(stream: &mut TcpStream) -> Result<Vec<u8>> {
             let payload: Vec<u8> = buf.drain(..9 + len).skip(9).collect();
             match frame_type {
                 0x00 if stream_id == 1 => {
-                    data.extend_from_slice(&payload);
+                    // Handle optional HTTP/2 PADDED flag (0x08).
+                    let body = if flags & 0x08 != 0 {
+                        if payload.is_empty() {
+                            bail!("stats API DATA 帧填充非法");
+                        }
+                        let pad_len = payload[0] as usize;
+                        if 1 + pad_len > payload.len() {
+                            bail!("stats API DATA 帧填充越界");
+                        }
+                        &payload[1..payload.len() - pad_len]
+                    } else {
+                        &payload[..]
+                    };
+                    data.extend_from_slice(body);
                     if data.len() > MAX_RESPONSE_BYTES {
                         bail!("stats API 响应过大");
                     }
+                }
+                0x04 if flags & 0x01 == 0 => {
+                    // Server SETTINGS without ACK: reply with SETTINGS ACK.
+                    let mut ack = Vec::new();
+                    push_frame(&mut ack, 0x04, 0x01, 0, &[]);
+                    let _ = stream.write_all(&ack).await;
                 }
                 0x06 if flags & 0x01 == 0 => {
                     // PING without ACK flag: reply ACK with same payload.

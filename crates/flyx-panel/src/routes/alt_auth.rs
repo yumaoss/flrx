@@ -1605,16 +1605,34 @@ pub async fn passkey_login_finish(
         audit(&state, uid, &username, "login.blocked", &ip, "disabled_account");
         return err_msg("账号已被禁用").into_response();
     }
-    // Advance counter/BE/BS only for a login that will succeed, and
-    // never move the counter backwards.
-    if let Ok(conn) = state.db.get() {
+    // Atomically enforce monotonic sign_count in SQL to prevent concurrent
+    // clone-detection TOCTOU races before issuing a session.
+    let updated = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误").into_response();
+        };
         ensure_passkey_columns(&conn);
         let now = Utc::now().timestamp_millis();
-        let _ = conn.execute(
-            "UPDATE user_passkey SET sign_count = MAX(sign_count, ?1), last_used_at = ?2,
-             backup_eligible = ?3, backup_state = ?4 WHERE credential_id = ?5",
-            params![sign_count as i64, now, backup_eligible as i64, backup_state as i64, credential_id],
-        );
+        conn.execute(
+            "UPDATE user_passkey
+             SET sign_count = ?1, last_used_at = ?2, backup_eligible = ?3, backup_state = ?4
+             WHERE credential_id = ?5 AND ((sign_count = 0 AND ?1 >= 0) OR sign_count < ?1)",
+            params![
+                sign_count as i64,
+                now,
+                backup_eligible as i64,
+                backup_state as i64,
+                credential_id
+            ],
+        )
+    };
+    match updated {
+        Ok(1) => {}
+        Ok(_) => {
+            audit_failure_sampled(&state, uid, &username, &ip, "passkey_sign_count_race").await;
+            return err_msg("通行证计数器异常，可能存在克隆凭据").into_response();
+        }
+        Err(_) => return err_code(-2, "数据库错误").into_response(),
     }
     audit(&state, uid, &username, "login.success", &ip, "passkey");
     issue_session(&state, &headers, uid, &username, role_id, pwd_changed_at, token_version)

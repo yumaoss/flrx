@@ -551,8 +551,14 @@ pub async fn verify_request(state: &AppState, headers: &HeaderMap) -> Result<(),
         );
     };
     let parsed = parse_jwt(&token)?;
+    let now = now_secs();
+    // Validate cheap claims (iss/aud/exp/nbf) before spending CPU on RSA.
+    check_claims(&parsed.claims, &settings, now)?;
     let keys = jwks_for(state, &settings.team_domain, &parsed.kid).await?;
-    verify_with_keys(&token, &settings, &keys, now_secs())
+    // Offload BigUint RSA verification off Tokio async worker threads.
+    tokio::task::spawn_blocking(move || verify_with_keys(&token, &settings, &keys, now))
+        .await
+        .map_err(|_| "Cloudflare Access 验签任务异常".to_string())?
 }
 
 // ---------------------------------------------------------------------------

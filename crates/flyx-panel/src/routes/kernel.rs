@@ -2253,6 +2253,14 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
         );
         let extra_val: Value = serde_json::from_str(&extra).unwrap_or_else(|_| json!({}));
         let transport_val = merged_transport(&req, &cur_transport_s);
+        // Backfill masked ACME DNS secrets from cur_security BEFORE
+        // validating the inbound combo so editing any field of an
+        // existing ACME DNS-01 inbound does not fail missing-secret checks.
+        if let Err(e) =
+            preserve_and_validate_acme(&mut security_val, Some(&cur_security), &ktype)
+        {
+            return err_msg(e);
+        }
         if let Err(e) = validate_inbound_combo_pub(
             &ktype, &protocol, &transport_val, &security_val, &settings, &extra_val,
         ) {
@@ -2273,11 +2281,6 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
         ) {
             return err_msg(e);
         }
-        if let Err(e) =
-            preserve_and_validate_acme(&mut security_val, Some(&cur_security), &ktype)
-        {
-            return err_msg(e);
-        }
     }
 
     let update_res = conn.execute(
@@ -2292,7 +2295,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             merged_transport(&req, &cur_transport_s).to_string(),
             security_val.to_string(),
             settings.to_string(),
-            str_field(&req, &["shareHost"]),
+            share_host_eff,
             i64_field(&req, &["sharePort"], 0),
             str_field(&req, &["remark"]),
             if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 },

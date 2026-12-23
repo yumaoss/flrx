@@ -2478,11 +2478,12 @@ fn request_is_admin(state: &AppState, headers: &HeaderMap) -> bool {
         return false;
     };
     claims.role_id == 0
-        && claims
-            .sub
-            .parse::<i64>()
-            .ok()
-            .is_some_and(|uid| crate::middleware::check_user_auth_state(state, uid, &claims).is_some())
+        && claims.sub.parse::<i64>().ok().is_some_and(|uid| {
+            matches!(
+                crate::middleware::check_user_auth_state(state, uid, &claims),
+                Some(ts) if ts > 0
+            )
+        })
 }
 
 /// Admin-only full-page preview of an installed (or builtin) theme at

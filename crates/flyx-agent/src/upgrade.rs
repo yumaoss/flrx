@@ -1171,6 +1171,30 @@ fn schedule_restart(exec_path: PathBuf, in_place: bool, bak: PathBuf) {
         if in_place {
             if let Some(unit) = unit {
                 info!(%unit, "restarting agent via systemd after upgrade");
+                // Under User=flyx-agent, direct systemctl fails D-Bus auth;
+                // use the root transient-unit helper when non-root so PID 1
+                // authorizes uid 0 and executes the restart cleanly.
+                let is_root = unsafe { libc::geteuid() } == 0;
+                if !is_root {
+                    const RESTART_SCRIPT: &str = r#"set -eu
+u="$1"
+case "$u" in
+  *.service) ;;
+  *) exit 2 ;;
+esac
+systemctl restart "$u"
+"#;
+                    if crate::root_helper::spawn_root_script(
+                        "flyx-agent-restart",
+                        RESTART_SCRIPT,
+                        [unit.as_str()],
+                    )
+                    .is_ok()
+                    {
+                        return;
+                    }
+                    warn!(%unit, "root_helper systemctl restart failed, trying direct systemctl");
+                }
                 let out = match crate::privs::helper_tokio("systemctl", crate::privs::MASK_NONE) {
                     Ok(mut c) => c.args(["restart", &unit]).output().await,
                     Err(e) => Err(std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string())),

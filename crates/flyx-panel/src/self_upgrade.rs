@@ -86,7 +86,7 @@ pub const UNIT_WHITELIST: [&str; 3] = [
 /// must stay off or the root execve cap grant is suppressed and
 /// the bounding set never lands in permitted.
 pub const ROOT_HELPER_CAPABILITY_BOUNDING_SET: &str =
-    "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL";
+    "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID";
 
 const REQUEST_FILE: &str = "request.json";
 const PROCESSING_FILE: &str = "request.processing.json";
@@ -1046,12 +1046,15 @@ pub fn smoke_test_version(bin: &Path, expected_version: &str, drop_to_nobody: bo
             .find(|p| p.is_file());
         match setpriv {
             Some(setpriv) => {
+                let (uid, gid) = nobody_uid_gid();
+                let reuid = format!("--reuid={uid}");
+                let regid = format!("--regid={gid}");
                 let bin_str = bin.to_string_lossy().to_string();
                 run_command_timeout(
                     &setpriv,
                     &[
-                        "--reuid=nobody",
-                        "--regid=nogroup",
+                        &reuid,
+                        &regid,
                         "--clear-groups",
                         "--no-new-privs",
                         "--",
@@ -1860,16 +1863,10 @@ fn apply_request_inner(
     {
         return Err(fail("staging 发布包异常，拒绝升级".to_string()));
     }
-    let package_sha = sha256_file_sync(&package_path).map_err(fail)?;
-    if package_sha != request.package_sha256 {
-        return Err(fail(format!(
-            "发布包 SHA-256 与升级请求不一致（请求 {}，实际 {package_sha}），拒绝升级",
-            request.package_sha256
-        )));
-    }
-
-    // Re-extract ourselves into a root-only temp dir; the panel's
-    // extraction under staging is never trusted or executed here.
+    // Copy the staged tarball via O_NOFOLLOW into a root-only 0700
+    // temp dir BEFORE hashing, verifying, and extracting so an
+    // unprivileged `flyx` process cannot swap the file (TOCTOU) or
+    // trick root into following a symlink.
     let tmp_root = PathBuf::from(format!(
         "/tmp/flyx-panel-upgrade-{}",
         agent_cache::random_hex(8)
@@ -1877,9 +1874,183 @@ fn apply_request_inner(
     std::fs::create_dir(&tmp_root)
         .map_err(|e| fail(format!("创建 root 临时目录失败: {e}")))?;
     agent_cache::set_perms(&tmp_root, 0o700);
-    let outcome = apply_extracted(ctx, request, &package_path, &tmp_root, &systemctl, port);
+    let root_package = tmp_root.join(STAGED_PACKAGE_FILE);
+    let copy_res = copy_regular_nofollow_capped(&package_path, &root_package, MAX_PACKAGE_BYTES);
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        return Err(fail(e));
+    }
+    let package_sha = match sha256_file_sync(&root_package) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            return Err(fail(e));
+        }
+    };
+    if package_sha != request.package_sha256 {
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        return Err(fail(format!(
+            "发布包 SHA-256 与升级请求不一致（请求 {}，实际 {package_sha}），拒绝升级",
+            request.package_sha256
+        )));
+    }
+    // Never trust a self-attested SHA-256 from the unprivileged
+    // `flyx`-writable request.json alone: verify the root-owned copy's
+    // hash independently against the official GitHub Release
+    // checksums.txt over pinned HTTPS (no proxy, GitHub-only redirects).
+    if let Err(e) = verify_package_sha_against_upstream(&request.version, &package_sha) {
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        return Err(fail(e));
+    }
+
+    let outcome = apply_extracted(ctx, request, &root_package, &tmp_root, &systemctl, port);
     let _ = std::fs::remove_dir_all(&tmp_root);
     outcome
+}
+
+/// Copy a regular file without following a final-component symlink,
+/// enforcing a strict byte cap so an unprivileged stager cannot swap
+/// the file between check and use or point root at a special file.
+fn copy_regular_nofollow_capped(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
+    use std::io::{Read, Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+    const O_NOFOLLOW: i32 = 0o400000;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x0100;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    opts.custom_flags(O_NOFOLLOW);
+    let mut in_f = opts
+        .open(src)
+        .map_err(|e| format!("打开 staging 发布包失败（禁止符号链接）: {e}"))?;
+    let meta = in_f
+        .metadata()
+        .map_err(|e| format!("读取 staging 发布包元数据失败: {e}"))?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return Err("staging 发布包异常，拒绝升级".to_string());
+    }
+    let mut out_f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| format!("创建 root 临时包失败: {e}"))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = in_f
+            .read(&mut buf)
+            .map_err(|e| format!("读取 staging 发布包失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err("staging 发布包超过体积上限，拒绝升级".to_string());
+        }
+        out_f
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入 root 临时包失败: {e}"))?;
+    }
+    if total == 0 {
+        return Err("staging 发布包为空，拒绝升级".to_string());
+    }
+    out_f
+        .sync_all()
+        .map_err(|e| format!("落盘 root 临时包失败: {e}"))?;
+    Ok(())
+}
+
+/// Independently fetch the official GitHub Release `checksums.txt`
+/// for `version` inside the root helper and require `package_sha` to
+/// match `RELEASE_PACKAGE`. This prevents a compromised unprivileged
+/// `flyx` user from escalating to root by staging a forged tarball
+/// with a matching self-attested `request.package_sha256`.
+fn verify_package_sha_against_upstream(version: &str, package_sha: &str) -> Result<(), String> {
+    let Some(norm_ver) = agent_cache::normalize_version(version) else {
+        return Err(format!("非法升级版本号: {version}"));
+    };
+    let checksums_url = format!(
+        "https://github.com/yumaoss/flrx/releases/download/v{norm_ver}/checksums.txt"
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化上游校验运行时失败: {e}"))?;
+    let body = rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .user_agent(format!("flyx-panel-upgrade/{}", current_version()))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("too many redirects");
+                }
+                let url = attempt.url();
+                let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+                let allowed = url.scheme() == "https"
+                    && (host == "github.com"
+                        || host == "objects.githubusercontent.com"
+                        || host == "release-assets.githubusercontent.com"
+                        || host.ends_with(".githubusercontent.com"));
+                if allowed {
+                    attempt.follow()
+                } else {
+                    attempt.error("disallowed redirect host")
+                }
+            }))
+            .build()
+            .map_err(|e| format!("创建上游校验 HTTP 客户端失败: {e}"))?;
+        let resp = client
+            .get(&checksums_url)
+            .send()
+            .await
+            .map_err(|e| format!("root 助手独立校验 checksums.txt 失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "root 助手独立校验 checksums.txt 返回 HTTP {}",
+                resp.status().as_u16()
+            ));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("读取 checksums.txt 失败: {e}"))?;
+        if bytes.len() > 256 * 1024 {
+            return Err("checksums.txt 体积异常，拒绝升级".to_string());
+        }
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| "checksums.txt 非 UTF-8 文本，拒绝升级".to_string())
+    })?;
+    let expected = body
+        .lines()
+        .find_map(|line| {
+            let mut it = line.split_whitespace();
+            let hash = it.next()?;
+            let name = it.next()?.trim_start_matches('*');
+            if name == RELEASE_PACKAGE
+                && hash.len() == 64
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                Some(hash.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| format!("官方 checksums.txt 中未找到 {RELEASE_PACKAGE}，拒绝升级"))?;
+    if !expected.eq_ignore_ascii_case(package_sha) {
+        return Err(format!(
+            "发布包 SHA-256 与官方 checksums.txt 不一致（官方 {expected}，实际 {package_sha}），拒绝升级"
+        ));
+    }
+    Ok(())
 }
 
 fn apply_extracted(
@@ -2617,7 +2788,7 @@ mod tests {
         // silently strip the caps the upgrade/rollback needs.
         assert_eq!(
             ROOT_HELPER_CAPABILITY_BOUNDING_SET,
-            "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL"
+            "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID"
         );
         // Path-triggered channel: the shipped unit file declares
         // the same set (and NoNewPrivileges off, or the bounding

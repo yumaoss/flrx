@@ -1020,18 +1020,80 @@ async fn dispatch_command(
             ),
             Err(e) => err_resp("AgentRollbackResponse", e.to_string(), cmd.request_id),
         },
+        "LocalInboundCheck" => {
+            let port = cmd
+                .data
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(0);
+            let timeout_ms = cmd
+                .data
+                .get("timeout")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2000)
+                .clamp(200, 5000);
+            if !kernel.has_managed_port(port).await {
+                return err_resp(
+                    "LocalInboundCheckResponse",
+                    "端口不属于当前托管内核，拒绝回环探测",
+                    cmd.request_id,
+                );
+            }
+            let dur = Duration::from_millis(timeout_ms);
+            let ok_v4 = matches!(
+                tokio::time::timeout(dur, tokio::net::TcpStream::connect(("127.0.0.1", port))).await,
+                Ok(Ok(_))
+            );
+            let ok = if ok_v4 {
+                true
+            } else {
+                matches!(
+                    tokio::time::timeout(dur, tokio::net::TcpStream::connect(("::1", port))).await,
+                    Ok(Ok(_))
+                )
+            };
+            ok_resp(
+                "LocalInboundCheckResponse",
+                if ok { "ok" } else { "connect failed" },
+                Some(json!({ "success": ok, "port": port })),
+                cmd.request_id,
+            )
+        }
         "UninstallAgent" => {
             let _ = nft.clear().await;
             kernel.clear_nft().await;
             kernel.stop_all().await;
             tokio::spawn(async {
                 sleep(Duration::from_millis(500)).await;
-                // systemctl is authorized by uid over D-Bus; no cap helps or is needed.
+                let unit = crate::root_helper::systemd_unit()
+                    .unwrap_or_else(|| "flyx-agent.service".to_string());
+                let is_root = unsafe { libc::geteuid() } == 0;
+                if !is_root {
+                    const UNINSTALL_SCRIPT: &str = r#"set -eu
+u="$1"
+case "$u" in
+  *.service) ;;
+  *) exit 2 ;;
+esac
+systemctl disable --now "$u"
+"#;
+                    if crate::root_helper::spawn_root_script(
+                        "flyx-agent-uninstall",
+                        UNINSTALL_SCRIPT,
+                        [unit.as_str()],
+                    )
+                    .is_ok()
+                    {
+                        sleep(Duration::from_secs(2)).await;
+                        std::process::exit(0);
+                    }
+                }
                 if let Ok(mut c) =
                     crate::privs::helper_tokio("systemctl", crate::privs::MASK_NONE)
                 {
                     let _ = c
-                        .args(["disable", "--now", "flyx-agent"])
+                        .args(["disable", "--now", &unit])
                         .output()
                         .await;
                 }
