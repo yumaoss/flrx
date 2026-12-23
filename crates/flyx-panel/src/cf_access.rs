@@ -234,7 +234,6 @@ pub fn cf_access_protected_path(path: &str) -> bool {
             | "/api/v1/user/github/login/begin"
             | "/api/v1/user/github/login/finish"
             | "/api/v1/captcha/check"
-            | "/api/v1/captcha/verify"
     )
 }
 
@@ -920,7 +919,6 @@ mod tests {
             "/api/v1/user/github/login/begin",
             "/api/v1/user/github/login/finish",
             "/api/v1/captcha/check",
-            "/api/v1/captcha/verify",
         ] {
             assert!(cf_access_protected_path(p), "{p}");
         }
@@ -931,6 +929,7 @@ mod tests {
             "/api/v1/user/github/status",
             "/api/v1/user/logout",
             "/login",
+            "/api/v1/captcha/verify",
         ] {
             assert!(!cf_access_protected_path(p), "{p}");
         }

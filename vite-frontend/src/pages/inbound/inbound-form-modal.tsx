@@ -6,7 +6,7 @@ import type {
 } from "@/api/types";
 
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 
 import {
@@ -33,11 +33,13 @@ import {
   uuidProtocols,
   visionAllowed,
   vlessEncAllowed,
+  vlessEncHalfOn,
 } from "./presets";
 import { DROP_NOTICE, savedDespiteDrop } from "./save-recovery";
 import { OutboundIPSelect } from "./outbound-ip-select";
 
 import { createInbound, updateInbound } from "@/api";
+import { isAmbiguousFailure } from "@/api/error-message";
 import { Button } from "@/shadcn-bridge/heroui/button";
 import { Input, Textarea } from "@/shadcn-bridge/heroui/input";
 import {
@@ -65,10 +67,50 @@ interface Props {
 
 const XHTTP_MODES = ["auto", "packet-up", "stream-up", "stream-one"];
 
+/** Strict IPv4 / IPv6 address (no hostnames, no partial forms). */
+function isIpAddress(raw: string): boolean {
+  const v = raw.trim();
+
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v))
+    return v.split(".").every((o) => Number(o) <= 255);
+  if (!v.includes(":")) return false;
+  try {
+    // The URL parser rejects malformed IPv6 literals.
+    new URL(`http://[${v}]/`);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** An IP, optionally with an in-range CIDR prefix length. */
+function isIpOrCidr(raw: string): boolean {
+  const v = raw.trim();
+  const slash = v.lastIndexOf("/");
+
+  if (slash < 0) return isIpAddress(v);
+  const ip = v.slice(0, slash);
+  const prefix = v.slice(slash + 1);
+
+  if (!/^\d+$/.test(prefix) || !isIpAddress(ip)) return false;
+
+  return Number(prefix) <= (ip.includes(":") ? 128 : 32);
+}
+
+function ipListValid(text: string): boolean {
+  const parts = text
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+
+  return parts.length > 0 && parts.every(isIpOrCidr);
+}
+
 export function eligibleNodes(nodes: NodeApiItem[]): NodeApiItem[] {
-  return nodes.filter(
-    (n) => Number(n.isRemote ?? 0) !== 1 && n.forwardMode !== "nftables",
-  );
+  // Only agent-mode nodes exist (node/create rejects any other
+  // forwardMode); every listed node can host an inbound.
+  return nodes;
 }
 
 /**
@@ -151,6 +193,10 @@ export function InboundFormModal({
   const [form, setForm] = useState<InboundForm>(initial);
   const [initialKey, setInitialKey] = useState(initial);
   const [saving, setSaving] = useState(false);
+  // Synchronous in-flight guard: isLoading only disables the
+  // button after a render, so a fast double press (or Enter
+  // repeat) could otherwise create the inbound twice.
+  const savingRef = useRef(false);
   // New inbounds show only the essentials; editing opens the details.
   const advancedOpen = (f: InboundForm) =>
     Boolean(f.id) || f.outboundIpStrategy !== "auto";
@@ -354,10 +400,14 @@ export function InboundFormModal({
         "当前内核与加密方式不支持订阅多用户（sing-box 仅 SS-2022 方法支持），已关闭该开关，改为共享密码",
       );
     }
+    if (next.flowVision && !visionAllowed(next)) {
+      notices.push("XTLS Vision 仅支持 TCP + TLS/Reality，已关闭 flow");
+    }
     next = {
       ...next,
       ssSubscriptionUsers: ssUsers,
       flowVision: next.flowVision && visionAllowed(next),
+      flow: next.flowVision && visionAllowed(next) ? next.flow : "",
     };
     setForm(next);
     if (notices.length > 0) {
@@ -412,6 +462,14 @@ export function InboundFormModal({
           prev.ssSubscriptionUsers,
         transportType: transport,
         securityType: security,
+        // VLESS/VMess-only knobs must not ride into a protocol
+        // where validation would then block the save.
+        packetEncoding:
+          protocol === "vless" || protocol === "vmess"
+            ? prev.packetEncoding
+            : "",
+        flowVision: protocol === "vless" ? prev.flowVision : false,
+        flow: protocol === "vless" ? prev.flow : "",
         sni: nextSni(prev.securityType, prev.sni, security),
         name:
           prev.name.trim() && isAutoName(prev.name)
@@ -424,24 +482,40 @@ export function InboundFormModal({
   const changeTransport = (transportType: string) => {
     const secs =
       transports.find((t) => t.type === transportType)?.securities ?? [];
+    const security = pickSecurity(secs, form.securityType);
+    const next = { ...form, transportType, securityType: security };
+    const dropFlow = form.flowVision && !visionAllowed(next);
 
-    setForm((prev) => {
-      const security = pickSecurity(secs, prev.securityType);
-
-      return {
-        ...prev,
-        transportType,
-        securityType: security,
-        sni: nextSni(prev.securityType, prev.sni, security),
-      };
-    });
+    if (dropFlow)
+      toast("XTLS Vision 仅支持 TCP + TLS/Reality，已关闭 flow", {
+        icon: "⚠️",
+        duration: 8000,
+      });
+    setForm((prev) => ({
+      ...prev,
+      transportType,
+      securityType: security,
+      sni: nextSni(prev.securityType, prev.sni, security),
+      flowVision: dropFlow ? false : prev.flowVision,
+      flow: dropFlow ? "" : prev.flow,
+    }));
   };
 
   const changeSecurity = (securityType: string) => {
+    const next = { ...form, securityType };
+    const dropFlow = form.flowVision && !visionAllowed(next);
+
+    if (dropFlow)
+      toast("XTLS Vision 仅支持 TCP + TLS/Reality，已关闭 flow", {
+        icon: "⚠️",
+        duration: 8000,
+      });
     setForm((prev) => ({
       ...prev,
       securityType,
       sni: nextSni(prev.securityType, prev.sni, securityType),
+      flowVision: dropFlow ? false : prev.flowVision,
+      flow: dropFlow ? "" : prev.flow,
     }));
   };
 
@@ -461,14 +535,39 @@ export function InboundFormModal({
   };
 
   const validate = (): string | null => {
+    // A stored section that is not a JSON object cannot be shown
+    // or edited here; saving the blank form over it would clear
+    // it silently, so block naming the section(s) instead.
+    if (form.malformedSections?.length)
+      return `存量 ${form.malformedSections.join("、")} 不是合法的 JSON 对象，表单无法显示其内容；为避免保存时清空，请先修复该入站的存量数据`;
     if (!form.nodeId) return "请选择服务器";
-    if (!installedKernel) return "该服务器还没有安装所选内核";
+    // Editing a stock row whose kernel was uninstalled must not
+    // be blocked from a rename-only save by the frontend; the
+    // backend decides (and reports) on save.
+    const unchangedCombo =
+      isEdit &&
+      form.nodeId === initial.nodeId &&
+      form.kernelType === initial.kernelType &&
+      form.protocol === initial.protocol &&
+      form.transportType === initial.transportType &&
+      form.securityType === initial.securityType;
+
+    if (!installedKernel && !unchangedCombo)
+      return "该服务器还没有安装所选内核";
     if (!form.name.trim()) return "请输入名称";
     if (form.shareAddressMode === "custom" && !form.shareHost.trim())
       return "请输入自定义分享地址";
-    if (form.shareAddressMode === "ipv4" && !shareV4)
+    if (
+      form.shareAddressMode === "ipv4" &&
+      !shareV4 &&
+      !(isEdit && initial.shareAddressMode === "ipv4")
+    )
       return "请先在服务器设置 IPv4 地址";
-    if (form.shareAddressMode === "ipv6" && !shareV6)
+    if (
+      form.shareAddressMode === "ipv6" &&
+      !shareV6 &&
+      !(isEdit && initial.shareAddressMode === "ipv6")
+    )
       return "请先在服务器设置 IPv6 地址";
     if (form.port.trim()) {
       const port = Number(form.port);
@@ -484,9 +583,12 @@ export function InboundFormModal({
         return "分享端口必须在 1-65535 之间";
       }
     }
-    // Never save a combination the selected kernel does not serve:
-    // the backend would reject it or silently render something else.
-    if (caps && kernelInfo) {
+    // Never save a *new* combination the selected kernel does not
+    // serve. An unchanged stock combo (legacy transport/security
+    // the caps no longer list) is not the frontend's to block:
+    // a rename-only save goes to the backend, which accepts or
+    // rejects it visibly.
+    if (caps && kernelInfo && !unchangedCombo) {
       if (!pCap) {
         return `${kernelInfo.name} 不支持 ${PROTOCOL_LABELS[form.protocol] ?? form.protocol}，请重新选择协议或内核`;
       }
@@ -502,6 +604,33 @@ export function InboundFormModal({
       (!form.method || form.method === "none")
     ) {
       return "请选择 Shadowsocks 加密方式（none 无加密，已移除）";
+    }
+    if (form.protocol === "vless" && form.flowVision) {
+      if (
+        !["xtls-rprx-vision", "xtls-rprx-vision-udp443"].includes(
+          form.flow.trim() || "xtls-rprx-vision",
+        )
+      )
+        return `VLESS flow「${form.flow}」不受支持，请改选 xtls-rprx-vision / xtls-rprx-vision-udp443 或关闭 Vision`;
+      if (!visionAllowed(form))
+        return "XTLS Vision 仅支持 TCP + TLS/Reality，请改传输/安全或关闭 Vision";
+    }
+    if (
+      form.packetEncoding &&
+      !["xudp", "packetaddr", "none"].includes(form.packetEncoding)
+    )
+      return `packetEncoding「${form.packetEncoding}」不受支持，请改选 xudp / packetaddr / none 或留空`;
+    if (
+      form.packetEncoding &&
+      form.protocol !== "vless" &&
+      form.protocol !== "vmess"
+    )
+      return "packetEncoding 仅适用于 VLESS/VMess，请在高级设置中清空该字段";
+    if (form.certFingerprint.trim()) {
+      const pin = form.certFingerprint.trim().replace(/[:\s-]/g, "");
+
+      if (!/^[0-9a-fA-F]{64}$/.test(pin))
+        return "certFingerprint 必须是 64 位 SHA-256 十六进制（可带冒号分隔），或留空不钉扎";
     }
     if (
       form.securityType === "tls" &&
@@ -545,11 +674,11 @@ export function InboundFormModal({
 
       if (
         !m ||
-        Number(m[1]) < 1024 ||
+        Number(m[1]) < 1 ||
         Number(m[2]) > 65535 ||
         Number(m[1]) >= Number(m[2])
       ) {
-        return "端口跳跃格式为 起始-结束（1024-65535），例如 20000-30000";
+        return "端口跳跃格式为 起始-结束（1-65535），例如 20000-30000";
       }
     }
     if (form.protocol === "hysteria2" && form.obfsPassword.trim()) {
@@ -562,8 +691,8 @@ export function InboundFormModal({
     if (form.protocol === "mieru" && form.mieruMtu.trim()) {
       const mtu = Number(form.mieruMtu);
 
-      if (!Number.isInteger(mtu) || mtu < 1280 || mtu > 1500) {
-        return "Mieru MTU 应在 1280-1500 之间";
+      if (mtu !== 0 && (!Number.isInteger(mtu) || mtu < 1280 || mtu > 1500)) {
+        return "Mieru MTU 应在 1280-1500 之间（0/留空用默认）";
       }
     }
     if (form.securityType === "tls" && certMode === "file") {
@@ -596,20 +725,42 @@ export function InboundFormModal({
         return "VMess alterId 应在 0-65535 之间（现代客户端填 0）";
       }
     }
-    if (form.protocol === "hysteria2" && form.obfsType === "gecko") {
-      const min = form.geckoMinPacketSize.trim()
-        ? Number(form.geckoMinPacketSize)
-        : null;
-      const max = form.geckoMaxPacketSize.trim()
-        ? Number(form.geckoMaxPacketSize)
-        : null;
+    if (form.protocol === "hysteria2") {
+      const hasSizes =
+        Boolean(form.geckoMinPacketSize.trim()) ||
+        Boolean(form.geckoMaxPacketSize.trim());
 
+      if (hasSizes && form.obfsType !== "gecko")
+        return "Gecko 包大小仅混淆类型为 Gecko 时可用，请清空包大小或改选 Gecko";
+      if (form.obfsType === "gecko" && !form.obfsPassword.trim())
+        return "混淆类型为 Gecko 时需要填写混淆密码，或改回 Salamander 并留空密码表示不启用";
       if (
-        (min !== null && (!Number.isInteger(min) || min < 1 || min > 65535)) ||
-        (max !== null && (!Number.isInteger(max) || max < 1 || max > 65535)) ||
-        (min !== null && max !== null && min > max)
-      ) {
-        return "Gecko 包大小应在 1-65535 之间，且最小值不大于最大值";
+        form.obfsType === "salamander" &&
+        !form.obfsPassword.trim() &&
+        form.preservedSettings &&
+        ["obfsType", "obfs_type", "obfs-type", "obfs"].some(
+          (k) => k in (form.preservedSettings as object),
+        )
+      )
+        return "存量混淆类型为 Salamander 但没有混淆密码，请填写混淆密码，或清空后改选 Gecko/无混淆";
+      if (form.obfsType === "gecko") {
+        const min = form.geckoMinPacketSize.trim()
+          ? Number(form.geckoMinPacketSize)
+          : null;
+        const max = form.geckoMaxPacketSize.trim()
+          ? Number(form.geckoMaxPacketSize)
+          : null;
+        // Backend bounds and kernel-default cross-check (512/1200).
+        const effMin = min ?? 512;
+        const effMax = max ?? 1200;
+
+        if (
+          (min !== null && (!Number.isInteger(min) || min < 1 || min > 2048)) ||
+          (max !== null && (!Number.isInteger(max) || max < 1 || max > 2048)) ||
+          effMin > effMax
+        ) {
+          return "Gecko 包大小应在 1-2048 之间，且最小值不大于最大值（留空默认 512/1200）";
+        }
       }
     }
     if (
@@ -625,19 +776,19 @@ export function InboundFormModal({
     }
     if (form.protocol === "naive") {
       if (parseExtraHeaders(form.extraHeaders) === null) {
-        return "额外请求头每行一条，格式为 名称: 值";
+        return "额外请求头每行一条，格式为 名称: 值，且名称不能重复";
       }
       if (form.insecureConcurrency.trim()) {
         const n = Number(form.insecureConcurrency);
 
-        if (!Number.isInteger(n) || n < 1 || n > 128) {
-          return "insecureConcurrency 应在 1-128 之间";
+        if (!Number.isInteger(n) || n < 0 || n > 128) {
+          return "insecureConcurrency 应在 0-128 之间";
         }
       }
     }
     if (form.transportType === "ws") {
       if (parseExtraHeaders(form.wsHeaders) === null) {
-        return "WS 请求头每行一条，格式为 名称: 值";
+        return "WS 请求头每行一条，格式为 名称: 值，且名称不能重复";
       }
       if (form.wsMaxEarlyData.trim()) {
         const n = Number(form.wsMaxEarlyData);
@@ -671,10 +822,54 @@ export function InboundFormModal({
         if (v.trim()) {
           const n = Number(v);
 
-          if (!Number.isInteger(n) || n < 1 || n > 3600) {
-            return `${label} 应在 1-3600 秒之间`;
+          if (!Number.isInteger(n) || n < 0 || n > 3600) {
+            return `${label} 应在 0-3600 秒之间（0 表示不设置）`;
           }
         }
+      }
+    }
+    if (
+      form.protocol === "tuic" &&
+      form.tuicUdpOverStream &&
+      form.tuicUdpRelayMode.trim()
+    ) {
+      return "TUIC udpOverStream 与 udpRelayMode 不能同时设置，请只保留一处";
+    }
+    if (
+      form.protocol === "snell" &&
+      (form.snellVersion || defaultSnellVersion) === "6" &&
+      form.snellObfs.trim()
+    ) {
+      return "Snell v6 不支持 obfs，请清空混淆或改用 v4/v5";
+    }
+    if (
+      form.securityType === "shadowtls" &&
+      !["", "2", "3"].includes(form.shadowTlsVersion.trim())
+    ) {
+      // A stored 0/1/4 is invalid (v1 has no password auth);
+      // it must be fixed explicitly, never silently saved as
+      // the v3 default.
+      return `ShadowTLS 协议版本 ${form.shadowTlsVersion} 不受支持，请选择默认（v3）或 v2`;
+    }
+    if (
+      form.securityType === "shadowtls" &&
+      form.shadowTlsHandshakePort.trim()
+    ) {
+      const hp = Number(form.shadowTlsHandshakePort);
+
+      if (!Number.isInteger(hp) || hp < 1 || hp > 65535) {
+        return "ShadowTLS 握手端口应在 1-65535 之间";
+      }
+    }
+    if (form.protocol === "wireguard") {
+      if (form.wgAddress.trim() && !ipListValid(form.wgAddress)) {
+        return "服务端隧道地址 (address) 应为 IP 或 CIDR，多个逗号分隔，例如 10.0.0.1/32, fd00::1/128";
+      }
+      if (form.wgPeerAddress.trim() && !ipListValid(form.wgPeerAddress)) {
+        return "客户端隧道地址 (peerAddress) 应为 IP 或 CIDR，多个逗号分隔，例如 10.0.0.2 或 10.0.0.2/32";
+      }
+      if (form.wgAllowedIps.trim() && !ipListValid(form.wgAllowedIps)) {
+        return "客户端允许网段 (allowedIps) 应为 CIDR，多个逗号分隔，例如 0.0.0.0/0, ::/0";
       }
     }
     if (form.protocol === "mieru" && form.mieruPortRange.trim()) {
@@ -687,6 +882,30 @@ export function InboundFormModal({
         Number(m[1]) > Number(m[2])
       ) {
         return "Mieru 端口范围 (portRange) 格式为 起始-结束，例如 9998-9999";
+      }
+    }
+    if (form.protocol === "mieru" && form.mieruTrafficPattern.trim()) {
+      const text = form.mieruTrafficPattern.trim();
+
+      // A stored non-string/object pattern loads as its JSON
+      // text ("42", "[1,2]"): name it here instead of sending
+      // it back as a pattern string with changed meaning.
+      if (
+        /^-?\d+(\.\d+)?$/.test(text) ||
+        ["true", "false", "null"].includes(text)
+      )
+        return "trafficPattern 应为 base64 模式串或 JSON 对象，当前存量值类型异常，请清空或改填";
+      if (text.startsWith("{") || text.startsWith("[")) {
+        // Object form typed/loaded as JSON text; a broken edit
+        // must fail here, not be sent as a pattern string.
+        try {
+          const parsed = JSON.parse(text);
+
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+            return 'trafficPattern 对象形式应为 JSON 对象，例如 {"seed":42}';
+        } catch {
+          return "trafficPattern 对象形式不是合法的 JSON";
+        }
       }
     }
     if (form.protocol === "wireguard") {
@@ -708,6 +927,77 @@ export function InboundFormModal({
         }
       }
     }
+    if (form.protocol === "shadowsocks" && form.ssMultiplex) {
+      if (
+        form.ssMuxProtocol &&
+        !["smux", "yamux", "h2mux"].includes(form.ssMuxProtocol)
+      ) {
+        return "multiplexOpts.protocol 支持 smux / yamux / h2mux";
+      }
+      for (const [label, v] of [
+        ["maxConnections", form.ssMuxMaxConnections],
+        ["minStreams", form.ssMuxMinStreams],
+        ["maxStreams", form.ssMuxMaxStreams],
+      ] as const) {
+        if (v.trim()) {
+          const n = Number(v);
+
+          if (!Number.isInteger(n) || n < 1 || n > 65535) {
+            return `multiplexOpts.${label} 应在 1-65535 之间`;
+          }
+        }
+      }
+      for (const [label, v] of [
+        ["brutal.upMbps", form.ssMuxBrutalUp],
+        ["brutal.downMbps", form.ssMuxBrutalDown],
+      ] as const) {
+        if (v.trim()) {
+          const n = Number(v);
+
+          if (!Number.isInteger(n) || n < 1 || n > 100000) {
+            return `multiplexOpts.${label} 应在 1-100000 Mbps 之间`;
+          }
+        }
+      }
+    }
+    if (form.protocol === "anytls") {
+      for (const [label, v, lo, hi] of [
+        ["idleSessionCheckInterval", form.idleSessionCheckInterval, 5, 3600],
+        ["idleSessionTimeout", form.idleSessionTimeout, 5, 86400],
+        ["minIdleSession", form.minIdleSession, 0, 16],
+      ] as const) {
+        if (v.trim()) {
+          const n = Number(v);
+
+          if (!Number.isInteger(n) || n < lo || n > hi)
+            return `AnyTLS ${label} 应在 ${lo}-${hi} 之间`;
+        }
+      }
+    }
+    if (form.protocol === "wireguard" && form.wgMtu.trim()) {
+      const n = Number(form.wgMtu);
+
+      if (!Number.isInteger(n) || n < 0)
+        return "WireGuard MTU 应为非负整数（0/留空用默认）";
+    }
+    if (form.protocol === "mieru" && form.mieruMtu.trim()) {
+      const n = Number(form.mieruMtu);
+
+      if (n !== 0 && (!Number.isInteger(n) || n < 1280 || n > 1500))
+        return "Mieru MTU 应在 1280-1500 之间（0/留空用默认）";
+    }
+    if (
+      form.securityType === "reality" &&
+      form.realityXver.trim() &&
+      !["0", "1", "2"].includes(form.realityXver.trim())
+    )
+      return "Reality xver 应为 0 / 1 / 2";
+    if (
+      form.protocol === "shadowsocks" &&
+      form.ssUdpOverTcpVersion.trim() &&
+      !["1", "2"].includes(form.ssUdpOverTcpVersion.trim())
+    )
+      return "udpOverTcpVersion 应为 1 或 2";
     if (form.extra.trim()) {
       try {
         const parsed = JSON.parse(form.extra);
@@ -724,6 +1014,7 @@ export function InboundFormModal({
   };
 
   const submit = async () => {
+    if (savingRef.current) return;
     const err = validate();
 
     if (err) {
@@ -733,6 +1024,7 @@ export function InboundFormModal({
 
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     try {
       const payload = toPayload({
@@ -758,6 +1050,18 @@ export function InboundFormModal({
 
           return;
         }
+        if (!isEdit && isAmbiguousFailure(res)) {
+          // No id to verify against: the inbound may already
+          // exist, and resubmitting would create a duplicate.
+          // Refresh the list behind the modal first.
+          onSaved();
+          toast.error(
+            "请求超时，结果未知：入站可能已创建，已刷新列表，请先确认再决定是否重试，避免重复创建",
+            { duration: 8000 },
+          );
+
+          return;
+        }
         toast.error(res.msg || "保存失败");
 
         return;
@@ -770,6 +1074,7 @@ export function InboundFormModal({
       onOpenChange(false);
       onSaved();
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -800,6 +1105,126 @@ export function InboundFormModal({
       {congestionOptions.map((c) => (
         <SelectItem key={c} textValue={c}>
           {c}
+        </SelectItem>
+      ))}
+    </Select>
+  );
+
+  // VLESS/VMess packet encoding; a stored value outside the known
+  // list stays selectable so editing does not silently drop it.
+  const packetEncodingOptions = [
+    "xudp",
+    "packetaddr",
+    "none",
+    ...(form.packetEncoding &&
+    !["xudp", "packetaddr", "none"].includes(form.packetEncoding)
+      ? [form.packetEncoding]
+      : []),
+  ];
+  const packetEncodingSelect = (
+    <Select
+      description="客户端 UDP 包编码方式，随分享与订阅下发；packetaddr 需客户端支持，none 为不做编码封装"
+      label="UDP 包编码 (packet-encoding)"
+      selectedKeys={[form.packetEncoding || "default"]}
+      onSelectionChange={(keys) => {
+        const v = String(Array.from(keys)[0] ?? "default");
+
+        set("packetEncoding", v === "default" ? "" : v);
+      }}
+    >
+      <SelectItem key="default" textValue="默认（不下发）">
+        默认（不下发，用客户端默认）
+      </SelectItem>
+      {packetEncodingOptions.map((o) => (
+        <SelectItem key={o} textValue={o}>
+          {o}
+        </SelectItem>
+      ))}
+    </Select>
+  );
+  const udpSwitch = (
+    <div className="flex items-start gap-2">
+      <Switch
+        isSelected={form.udp}
+        size="sm"
+        onValueChange={(v) => set("udp", v)}
+      />
+      <div>
+        <p className="text-sm">UDP 转发</p>
+        <p className="text-xs text-default-500">
+          允许经此节点转发 UDP，随分享与订阅下发；关闭后客户端只走
+          TCP，防火墙也不放行该端口的 UDP
+        </p>
+      </div>
+    </div>
+  );
+  // Reality hybrid key exchange: backend/subscription honour it
+  // for VLESS/VMess/Trojan Reality alike, so the switch shows for
+  // all three (it was VLESS-only, leaving VMess/Trojan stuck on).
+  const mlkemSwitch = (
+    <div className="flex items-start gap-2">
+      <Switch
+        isSelected={form.vlessSupportX25519Mlkem768}
+        size="sm"
+        onValueChange={(v) => set("vlessSupportX25519Mlkem768", v)}
+      />
+      <div>
+        <p className="text-sm">
+          支持 X25519MLKEM768（support-x25519mlkem768）
+        </p>
+        <p className="text-xs text-default-500">
+          Reality 混合密钥交换，需内核与客户端都支持；默认开启，不支持的客户端会自动回退
+        </p>
+      </div>
+    </div>
+  );
+  const tcpFastOpenSwitch = (
+    <div className="flex items-start gap-2">
+      <Switch
+        isSelected={form.tcpFastOpen}
+        size="sm"
+        onValueChange={(v) => set("tcpFastOpen", v)}
+      />
+      <div>
+        <p className="text-sm">TCP Fast Open (tcp-fast-open)</p>
+        <p className="text-xs text-default-500">
+          服务端开启 TFO
+          降低建连延迟，需服务器系统内核支持；随分享与订阅下发给客户端
+        </p>
+      </div>
+    </div>
+  );
+  // Generic dnsStrategy (non-Mieru): client IP-version strategy.
+  // A stored value outside the known list stays selectable.
+  const dnsStrategyOptions = [
+    "prefer_ipv4",
+    "prefer_ipv6",
+    "ipv4_only",
+    "ipv6_only",
+    ...(form.dnsStrategy &&
+    !["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"].includes(
+      form.dnsStrategy,
+    )
+      ? [form.dnsStrategy]
+      : []),
+  ];
+  const dnsStrategySelect = (
+    <Select
+      description="客户端 DNS/IP 版本策略，随分享与订阅下发；留空用客户端默认"
+      label="dnsStrategy（可选）"
+      selectedKeys={[form.dnsStrategy || "default"]}
+      onSelectionChange={(keys) => {
+        const v = String(Array.from(keys)[0] ?? "default");
+
+        set("dnsStrategy", v === "default" ? "" : v);
+      }}
+    >
+      <SelectItem key="default" textValue="默认（不下发）">
+        默认（不下发，用客户端默认）
+      </SelectItem>
+      {dnsStrategyOptions.map((o) => (
+        <SelectItem key={o} textValue={o}>
+          {o}
         </SelectItem>
       ))}
     </Select>
@@ -855,6 +1280,17 @@ export function InboundFormModal({
                       changeKernel(String(Array.from(keys)[0] ?? "xray"))
                     }
                   >
+                    {form.kernelType &&
+                      !implementedKernels.some(
+                        (k) => k.type === form.kernelType,
+                      ) && (
+                        <SelectItem
+                          key={form.kernelType}
+                          textValue={`当前值 ${form.kernelType}`}
+                        >
+                          {`当前值 ${form.kernelType}`}
+                        </SelectItem>
+                      )}
                     {implementedKernels.map((k) => (
                       <SelectItem key={k.type} textValue={k.name}>
                         {k.name}
@@ -880,6 +1316,21 @@ export function InboundFormModal({
                     </Button>
                   </div>
                 )}
+
+                {form.malformedSections?.length ||
+                form.aliasConflicts?.length ? (
+                  <div className="space-y-1 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning-700 dark:text-warning">
+                    {form.malformedSections?.map((m) => (
+                      <p key={m}>
+                        存量 {m} 不是合法的 JSON
+                        对象，表单无法显示其内容，保存会被阻止以免清空，请先修复存量数据。
+                      </p>
+                    ))}
+                    {form.aliasConflicts?.map((c, i) => (
+                      <p key={`${i}-${c}`}>{c}。</p>
+                    ))}
+                  </div>
+                ) : null}
 
                 {!isEdit && (
                   <div>
@@ -1153,12 +1604,24 @@ export function InboundFormModal({
                   <div className="space-y-4">
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <Select
+                        isDisabled={isEdit}
                         label="协议"
                         selectedKeys={[form.protocol]}
                         onSelectionChange={(keys) =>
                           changeProtocol(String(Array.from(keys)[0] ?? "vless"))
                         }
                       >
+                        {form.protocol &&
+                          !(kernelInfo?.protocols ?? []).some(
+                            (p) => p.protocol === form.protocol,
+                          ) && (
+                            <SelectItem
+                              key={form.protocol}
+                              textValue={`当前值 ${form.protocol}`}
+                            >
+                              {`当前值 ${form.protocol}`}
+                            </SelectItem>
+                          )}
                         {(kernelInfo?.protocols ?? []).map((p) => (
                           <SelectItem
                             key={p.protocol}
@@ -1178,6 +1641,17 @@ export function InboundFormModal({
                           changeTransport(String(Array.from(keys)[0] ?? "tcp"))
                         }
                       >
+                        {form.transportType &&
+                          !transports.some(
+                            (t) => t.type === form.transportType,
+                          ) && (
+                            <SelectItem
+                              key={form.transportType}
+                              textValue={`当前值 ${form.transportType}`}
+                            >
+                              {`当前值 ${form.transportType}`}
+                            </SelectItem>
+                          )}
                         {transports.map((t) => (
                           <SelectItem
                             key={t.type}
@@ -1195,6 +1669,15 @@ export function InboundFormModal({
                           changeSecurity(String(Array.from(keys)[0] ?? "none"))
                         }
                       >
+                        {form.securityType &&
+                          !securities.includes(form.securityType) && (
+                            <SelectItem
+                              key={form.securityType}
+                              textValue={`当前值 ${form.securityType}`}
+                            >
+                              {`当前值 ${form.securityType}`}
+                            </SelectItem>
+                          )}
                         {securities.map((s) => (
                           <SelectItem
                             key={s}
@@ -1215,9 +1698,11 @@ export function InboundFormModal({
                         onChange={(e) => set("uuid", e.target.value)}
                       />
                     )}
-                    {form.protocol === "vless" &&
-                      (form.securityType === "tls" ||
-                        form.securityType === "reality") && (
+                    {(form.securityType === "tls" ||
+                      form.securityType === "reality") &&
+                      form.protocol !== "hysteria2" &&
+                      form.protocol !== "tuic" &&
+                      form.protocol !== "naive" && (
                         <Input
                           description="客户端 uTLS 指纹，随分享与订阅下发；留空不下发，用客户端默认。导入节点原有的值会原样保留，保存不会丢失"
                           label="TLS 指纹 (fingerprint)"
@@ -1228,8 +1713,8 @@ export function InboundFormModal({
                         />
                       )}
                     {(form.securityType === "tls" ||
-                      (form.protocol === "vless" &&
-                        form.securityType === "reality")) && (
+                      form.securityType === "reality" ||
+                      form.certFingerprint) && (
                       <Input
                         description="客户端钉扎校验服务端证书指纹（pinSHA256），自签证书时防中间人；所有 TLS 协议都可填，留空不钉扎"
                         label="证书指纹钉扎 (certFingerprint)"
@@ -1238,6 +1723,24 @@ export function InboundFormModal({
                         variant="bordered"
                         onChange={(e) => set("certFingerprint", e.target.value)}
                       />
+                    )}
+                    {(form.securityType === "tls" ||
+                      form.securityType === "reality" ||
+                      form.securityType === "shadowtls" ||
+                      form.tlsInsecure) && (
+                      <div className="flex items-start gap-2">
+                        <Switch
+                          isSelected={form.tlsInsecure}
+                          size="sm"
+                          onValueChange={(v) => set("tlsInsecure", v)}
+                        />
+                        <div>
+                          <p className="text-sm">跳过证书校验 (insecure)</p>
+                          <p className="text-xs text-default-500">
+                            客户端不验证服务端证书；自签证书时服务端会自动下发跳过校验，此开关用于证书域名不匹配等场景。
+                          </p>
+                        </div>
+                      </div>
                     )}
                     {vlessEncAllowed(form) && (
                       <div className="flex items-start gap-2">
@@ -1251,65 +1754,108 @@ export function InboundFormModal({
                             VLESS Encryption（抗量子加密）
                           </p>
                           <p className="text-xs text-default-500">
-                            {form.decryption.trim()
+                            {vlessEncHalfOn(form.decryption) ||
+                            vlessEncHalfOn(form.encryption)
                               ? "已保存密钥串，关闭开关即停用。客户端需要 Xray 25.9+、Mihomo 或 Surge 6+"
                               : "保存时由节点上的 Xray 自动生成 ML-KEM-768 密钥（random + 0-RTT），需节点在线且已安装 Xray。客户端需要 Xray 25.9+、Mihomo 或 Surge 6+"}
                           </p>
                         </div>
                       </div>
                     )}
-                    {visionAllowed(form) && (
-                      <div className="flex items-center gap-2">
-                        <Switch
-                          isSelected={form.flowVision}
-                          size="sm"
-                          onValueChange={(v) => set("flowVision", v)}
-                        />
-                        <span className="text-sm">启用 XTLS Vision 流控</span>
+                    {(visionAllowed(form) || form.flow) && (
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            isSelected={form.flowVision}
+                            size="sm"
+                            onValueChange={(v) =>
+                              setForm((prev) => ({
+                                ...prev,
+                                flowVision: v,
+                                flow: v ? prev.flow || "xtls-rprx-vision" : "",
+                              }))
+                            }
+                          />
+                          <span className="text-sm">启用 XTLS Vision 流控</span>
+                        </div>
+                        {form.flowVision && (
+                          <Select
+                            description={
+                              visionAllowed(form)
+                                ? "udp443 变体让 UDP/443 也走 Vision，需客户端支持"
+                                : "当前传输/安全不支持 Vision，请改 TCP + TLS/Reality 或关闭上方开关"
+                            }
+                            label="flow"
+                            selectedKeys={[form.flow || "xtls-rprx-vision"]}
+                            onSelectionChange={(keys) =>
+                              set(
+                                "flow",
+                                String(
+                                  Array.from(keys)[0] ?? "xtls-rprx-vision",
+                                ),
+                              )
+                            }
+                          >
+                            <SelectItem
+                              key="xtls-rprx-vision"
+                              textValue="xtls-rprx-vision"
+                            >
+                              xtls-rprx-vision
+                            </SelectItem>
+                            <SelectItem
+                              key="xtls-rprx-vision-udp443"
+                              textValue="xtls-rprx-vision-udp443"
+                            >
+                              xtls-rprx-vision-udp443
+                            </SelectItem>
+                            {form.flow &&
+                              ![
+                                "xtls-rprx-vision",
+                                "xtls-rprx-vision-udp443",
+                              ].includes(form.flow) && (
+                                <SelectItem
+                                  key={form.flow}
+                                  textValue={`当前值 ${form.flow}（不受支持，请改选）`}
+                                >
+                                  {`当前值 ${form.flow}（不受支持，请改选）`}
+                                </SelectItem>
+                              )}
+                          </Select>
+                        )}
                       </div>
                     )}
                     {form.protocol === "vless" && (
                       <div className="space-y-3">
-                        <Select
-                          description="客户端 UDP 包编码方式，随分享与订阅下发；packetaddr 需客户端支持，none 为不做编码封装"
-                          label="UDP 包编码 (packet-encoding)"
-                          selectedKeys={[form.vlessPacketEncoding || "default"]}
-                          onSelectionChange={(keys) => {
-                            const v = String(Array.from(keys)[0] ?? "default");
-
-                            set(
-                              "vlessPacketEncoding",
-                              v === "default" ? "" : v,
-                            );
-                          }}
-                        >
-                          <SelectItem key="default" textValue="默认（不下发）">
-                            默认（不下发，用客户端默认）
-                          </SelectItem>
-                          <SelectItem key="xudp" textValue="xudp">
-                            xudp
-                          </SelectItem>
-                          <SelectItem key="packetaddr" textValue="packetaddr">
-                            packetaddr
-                          </SelectItem>
-                          <SelectItem key="none" textValue="none">
-                            none（关闭）
-                          </SelectItem>
-                        </Select>
-                        <div className="flex items-start gap-2">
-                          <Switch
-                            isSelected={form.vlessUdp}
-                            size="sm"
-                            onValueChange={(v) => set("vlessUdp", v)}
-                          />
-                          <div>
-                            <p className="text-sm">UDP 转发</p>
-                            <p className="text-xs text-default-500">
-                              允许经此节点转发
-                              UDP，随分享与订阅下发；关闭后客户端只走 TCP
-                            </p>
-                          </div>
+                        {packetEncodingSelect}
+                        {udpSwitch}
+                        {mlkemSwitch}
+                      </div>
+                    )}
+                    {(form.protocol === "vmess" ||
+                      form.protocol === "trojan") && (
+                      <div className="space-y-3">{mlkemSwitch}</div>
+                    )}
+                    {form.protocol !== "vless" &&
+                      form.protocol !== "vmess" &&
+                      form.packetEncoding && (
+                        <div className="space-y-1">
+                          {packetEncodingSelect}
+                          <p className="text-xs text-warning">
+                            packetEncoding 仅适用于
+                            VLESS/VMess，当前存量值保存会被拒绝，请改选「默认」清空。
+                          </p>
                         </div>
+                      )}
+                    {!["vless", "vmess", "trojan"].includes(form.protocol) &&
+                      form.preservedSettings &&
+                      [
+                        "supportX25519Mlkem768",
+                        "support-x25519mlkem768",
+                        "supportX25519MLKEM768",
+                        "support_x25519_mlkem768",
+                      ].some(
+                        (k) => k in (form.preservedSettings as object),
+                      ) && (
                         <div className="flex items-start gap-2">
                           <Switch
                             isSelected={form.vlessSupportX25519Mlkem768}
@@ -1320,16 +1866,16 @@ export function InboundFormModal({
                           />
                           <div>
                             <p className="text-sm">
-                              支持 X25519MLKEM768（support-x25519mlkem768）
+                              支持
+                              X25519MLKEM768（support-x25519mlkem768，存量值）
                             </p>
                             <p className="text-xs text-default-500">
-                              Reality
-                              混合密钥交换，需内核与客户端都支持；不懂就保持关闭
+                              该开关通常只用于 VLESS/VMess/Trojan
+                              Reality；存量值会原样保留发送，不会因编辑被清空。
                             </p>
                           </div>
                         </div>
-                      </div>
-                    )}
+                      )}
                     {form.protocol === "shadowsocks" && (
                       <Select
                         description={
@@ -1354,8 +1900,17 @@ export function InboundFormModal({
                           });
                         }}
                       >
+                        {form.method &&
+                          !(caps?.ssMethods ?? []).includes(form.method) && (
+                            <SelectItem
+                              key={form.method}
+                              textValue={`当前值 ${form.method}`}
+                            >
+                              {`当前值 ${form.method}`}
+                            </SelectItem>
+                          )}
                         {(caps?.ssMethods ?? [])
-                          .filter((m) => m !== "none")
+                          .filter((m) => m !== "none" && m !== form.method)
                           .map((m) => (
                             <SelectItem key={m} textValue={m}>
                               {m}
@@ -1394,19 +1949,7 @@ export function InboundFormModal({
                     )}
                     {form.protocol === "shadowsocks" && (
                       <div className="space-y-3">
-                        <div className="flex items-start gap-2">
-                          <Switch
-                            isSelected={form.ssUdp}
-                            size="sm"
-                            onValueChange={(v) => set("ssUdp", v)}
-                          />
-                          <div>
-                            <p className="text-sm">UDP 转发</p>
-                            <p className="text-xs text-default-500">
-                              同端口同时监听 UDP；关闭后仅 TCP
-                            </p>
-                          </div>
-                        </div>
+                        {udpSwitch}
                         <div className="flex items-start gap-2">
                           <Switch
                             isSelected={form.ssUdpOverTcp}
@@ -1459,7 +2002,26 @@ export function InboundFormModal({
                           <Switch
                             isSelected={form.ssMultiplex}
                             size="sm"
-                            onValueChange={(v) => set("ssMultiplex", v)}
+                            onValueChange={(v) =>
+                              // Turning multiplex off clears its options
+                              // so they cannot ride along invisibly.
+                              setForm((prev) =>
+                                v
+                                  ? { ...prev, ssMultiplex: true }
+                                  : {
+                                      ...prev,
+                                      ssMultiplex: false,
+                                      ssMuxProtocol: "",
+                                      ssMuxPadding: true,
+                                      ssMuxMaxConnections: "",
+                                      ssMuxMinStreams: "",
+                                      ssMuxMaxStreams: "",
+                                      ssMuxBrutalEnabled: false,
+                                      ssMuxBrutalUp: "",
+                                      ssMuxBrutalDown: "",
+                                    },
+                              )
+                            }
                           />
                           <div>
                             <p className="text-sm">多路复用 (multiplex)</p>
@@ -1468,21 +2030,157 @@ export function InboundFormModal({
                             </p>
                           </div>
                         </div>
-                        <div className="flex items-start gap-2">
-                          <Switch
-                            isSelected={form.ssTcpFastOpen}
-                            size="sm"
-                            onValueChange={(v) => set("ssTcpFastOpen", v)}
-                          />
-                          <div>
-                            <p className="text-sm">
-                              TCP Fast Open (tcp-fast-open)
+                        {form.ssMultiplex && (
+                          <div className="space-y-3 rounded-lg border border-divider p-3">
+                            <p className="text-sm font-medium">
+                              多路复用选项 (multiplexOpts)
                             </p>
-                            <p className="text-xs text-default-500">
-                              服务端开启 TFO 降低建连延迟，需服务器系统内核支持
-                            </p>
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                              <Select
+                                description="留空用客户端默认（smux）"
+                                label="协议 (protocol)"
+                                selectedKeys={[form.ssMuxProtocol || "default"]}
+                                onSelectionChange={(keys) => {
+                                  const v = String(
+                                    Array.from(keys)[0] ?? "default",
+                                  );
+
+                                  set(
+                                    "ssMuxProtocol",
+                                    v === "default" ? "" : v,
+                                  );
+                                }}
+                              >
+                                <SelectItem
+                                  key="default"
+                                  textValue="默认（不下发）"
+                                >
+                                  默认（不下发，用客户端默认）
+                                </SelectItem>
+                                {[
+                                  "smux",
+                                  "yamux",
+                                  "h2mux",
+                                  ...(form.ssMuxProtocol &&
+                                  !["smux", "yamux", "h2mux"].includes(
+                                    form.ssMuxProtocol,
+                                  )
+                                    ? [form.ssMuxProtocol]
+                                    : []),
+                                ].map((o) => (
+                                  <SelectItem key={o} textValue={o}>
+                                    {o}
+                                  </SelectItem>
+                                ))}
+                              </Select>
+                              <div className="flex items-start gap-2">
+                                <Switch
+                                  isSelected={form.ssMuxPadding}
+                                  size="sm"
+                                  onValueChange={(v) => set("ssMuxPadding", v)}
+                                />
+                                <div>
+                                  <p className="text-sm">填充 (padding)</p>
+                                  <p className="text-xs text-default-500">
+                                    对多路复用帧做填充混淆，默认开启
+                                  </p>
+                                </div>
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                              <Input
+                                description="留空用客户端默认"
+                                inputMode="numeric"
+                                label="maxConnections（可选）"
+                                placeholder="留空默认"
+                                value={form.ssMuxMaxConnections}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  set(
+                                    "ssMuxMaxConnections",
+                                    e.target.value.replace(/[^\d]/g, ""),
+                                  )
+                                }
+                              />
+                              <Input
+                                description="留空用客户端默认"
+                                inputMode="numeric"
+                                label="minStreams（可选）"
+                                placeholder="留空默认"
+                                value={form.ssMuxMinStreams}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  set(
+                                    "ssMuxMinStreams",
+                                    e.target.value.replace(/[^\d]/g, ""),
+                                  )
+                                }
+                              />
+                              <Input
+                                description="留空用客户端默认"
+                                inputMode="numeric"
+                                label="maxStreams（可选）"
+                                placeholder="留空默认"
+                                value={form.ssMuxMaxStreams}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  set(
+                                    "ssMuxMaxStreams",
+                                    e.target.value.replace(/[^\d]/g, ""),
+                                  )
+                                }
+                              />
+                            </div>
+                            <div className="flex items-start gap-2">
+                              <Switch
+                                isSelected={form.ssMuxBrutalEnabled}
+                                size="sm"
+                                onValueChange={(v) =>
+                                  set("ssMuxBrutalEnabled", v)
+                                }
+                              />
+                              <div>
+                                <p className="text-sm">
+                                  Brutal 拥塞控制 (brutal)
+                                </p>
+                                <p className="text-xs text-default-500">
+                                  按下方带宽激进发包，需客户端支持
+                                </p>
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                              <Input
+                                description="Mbps，留空不下发"
+                                inputMode="numeric"
+                                label="brutal 上行 (upMbps，可选)"
+                                placeholder="留空不下发"
+                                value={form.ssMuxBrutalUp}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  set(
+                                    "ssMuxBrutalUp",
+                                    e.target.value.replace(/[^\d]/g, ""),
+                                  )
+                                }
+                              />
+                              <Input
+                                description="Mbps，留空不下发"
+                                inputMode="numeric"
+                                label="brutal 下行 (downMbps，可选)"
+                                placeholder="留空不下发"
+                                value={form.ssMuxBrutalDown}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  set(
+                                    "ssMuxBrutalDown",
+                                    e.target.value.replace(/[^\d]/g, ""),
+                                  )
+                                }
+                              />
+                            </div>
                           </div>
-                        </div>
+                        )}
+                        {tcpFastOpenSwitch}
                       </div>
                     )}
                     {passwordProtocols.includes(form.protocol) &&
@@ -1554,6 +2252,15 @@ export function InboundFormModal({
                           )
                         }
                       >
+                        {form.snellVersion &&
+                          !["6", "5", "4"].includes(form.snellVersion) && (
+                            <SelectItem
+                              key={form.snellVersion}
+                              textValue={`当前值 v${form.snellVersion}（不受支持，请改选）`}
+                            >
+                              {`当前值 v${form.snellVersion}（不受支持，请改选）`}
+                            </SelectItem>
+                          )}
                         {["6", "5", "4"].map((v) => (
                           <SelectItem key={v} textValue={`v${v}`}>
                             {`v${v}`}
@@ -1596,6 +2303,45 @@ export function InboundFormModal({
                             </p>
                           </div>
                         </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <Select
+                            description="v4/v5 支持 http 混淆，v6 不支持 obfs；客户端需选同样的混淆"
+                            label="混淆 (obfs)"
+                            selectedKeys={[form.snellObfs || "default"]}
+                            onSelectionChange={(keys) => {
+                              const v = String(
+                                Array.from(keys)[0] ?? "default",
+                              );
+
+                              set("snellObfs", v === "default" ? "" : v);
+                            }}
+                          >
+                            <SelectItem key="default" textValue="不启用">
+                              不启用
+                            </SelectItem>
+                            <SelectItem key="http" textValue="http">
+                              http
+                            </SelectItem>
+                            {form.snellObfs && form.snellObfs !== "http" && (
+                              <SelectItem
+                                key={form.snellObfs}
+                                textValue={form.snellObfs}
+                              >
+                                {form.snellObfs}
+                              </SelectItem>
+                            )}
+                          </Select>
+                          <Input
+                            description="obfs 握手用的 Host，随分享与订阅下发；留空用客户端默认"
+                            label="混淆 Host (obfs-host，可选)"
+                            placeholder="留空默认"
+                            value={form.snellObfsHost}
+                            variant="bordered"
+                            onChange={(e) =>
+                              set("snellObfsHost", e.target.value)
+                            }
+                          />
+                        </div>
                         <Input
                           description="多用户场景下区分用户的密钥，随分享与订阅下发；留空不用"
                           label="userkey（可选）"
@@ -1610,9 +2356,17 @@ export function InboundFormModal({
                       <div className="space-y-2">
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                           <Input
-                            description="服务端用同一网段的 .1"
-                            label="客户端地址"
-                            placeholder="10.66.66.2"
+                            description="服务端在隧道里的地址（address），多个逗号分隔；留空默认 10.0.0.1/32, fd00::1/128"
+                            label="服务端隧道地址 (address，可选)"
+                            placeholder="10.0.0.1/32, fd00::1/128"
+                            value={form.wgAddress}
+                            variant="bordered"
+                            onChange={(e) => set("wgAddress", e.target.value)}
+                          />
+                          <Input
+                            description="客户端在隧道里的地址（peerAddress），应与服务端隧道地址同网段，可带 /32 前缀"
+                            label="客户端隧道地址 (peerAddress)"
+                            placeholder="10.0.0.2"
                             value={form.wgPeerAddress}
                             variant="bordered"
                             onChange={(e) =>
@@ -1670,8 +2424,8 @@ export function InboundFormModal({
                           />
                         </div>
                         <Input
-                          description="客户端允许走隧道的网段，多个逗号分隔；留空默认全部（0.0.0.0/0, ::/0）"
-                          label="allowedIps（可选）"
+                          description="客户端允许走隧道的网段（allowedIps），多个逗号分隔；留空默认全部（0.0.0.0/0, ::/0）"
+                          label="客户端允许网段 (allowedIps，可选)"
                           placeholder="0.0.0.0/0, ::/0"
                           value={form.wgAllowedIps}
                           variant="bordered"
@@ -1709,6 +2463,15 @@ export function InboundFormModal({
                               )
                             }
                           >
+                            {form.mieruMultiplexing &&
+                              !(form.mieruMultiplexing in MIERU_MUX_LABELS) && (
+                                <SelectItem
+                                  key={form.mieruMultiplexing}
+                                  textValue={`当前值 ${form.mieruMultiplexing}`}
+                                >
+                                  {`当前值 ${form.mieruMultiplexing}`}
+                                </SelectItem>
+                              )}
                             {Object.entries(MIERU_MUX_LABELS).map(
                               ([k, label]) => (
                                 <SelectItem key={k} textValue={label}>
@@ -1732,6 +2495,18 @@ export function InboundFormModal({
                               )
                             }
                           >
+                            {form.mieruHandshakeMode &&
+                              !(
+                                form.mieruHandshakeMode in
+                                MIERU_HANDSHAKE_LABELS
+                              ) && (
+                                <SelectItem
+                                  key={form.mieruHandshakeMode}
+                                  textValue={`当前值 ${form.mieruHandshakeMode}`}
+                                >
+                                  {`当前值 ${form.mieruHandshakeMode}`}
+                                </SelectItem>
+                              )}
                             {Object.entries(MIERU_HANDSHAKE_LABELS).map(
                               ([k, label]) => (
                                 <SelectItem key={k} textValue={label}>
@@ -1761,7 +2536,7 @@ export function InboundFormModal({
                             onChange={(e) => set("mieruListen", e.target.value)}
                           />
                           <Input
-                            description="流量模式串，随分享与订阅下发；留空不用"
+                            description="流量模式：base64 模式串或对象 JSON（如 seed 为 42 的对象），随分享与订阅下发；留空不用"
                             label="trafficPattern（可选）"
                             placeholder="留空不用"
                             value={form.mieruTrafficPattern}
@@ -1771,14 +2546,12 @@ export function InboundFormModal({
                             }
                           />
                           <Input
-                            description="客户端 DNS 策略，随分享与订阅下发；留空用客户端默认"
+                            description="Mieru DNS 策略：USE_FIRST_IP / PREFER_IPv4 / PREFER_IPv6 / ONLY_IPv4 / ONLY_IPv6；留空用默认"
                             label="dnsStrategy（可选）"
-                            placeholder="留空默认"
-                            value={form.mieruDnsStrategy}
+                            placeholder="留空默认，如 PREFER_IPv4"
+                            value={form.dnsStrategy}
                             variant="bordered"
-                            onChange={(e) =>
-                              set("mieruDnsStrategy", e.target.value)
-                            }
+                            onChange={(e) => set("dnsStrategy", e.target.value)}
                           />
                         </div>
                         <p className="text-xs text-default-500">
@@ -1872,6 +2645,7 @@ export function InboundFormModal({
                             </p>
                           </div>
                         </div>
+                        {packetEncodingSelect}
                       </div>
                     )}
                     {form.protocol === "tuic" && (
@@ -1917,6 +2691,51 @@ export function InboundFormModal({
                             <p className="text-sm">0-RTT (zeroRtt)</p>
                             <p className="text-xs text-default-500">
                               允许 0-RTT 握手降低首包延迟，有重放风险，慎开
+                            </p>
+                          </div>
+                        </div>
+                        <Select
+                          description="UDP 中继模式，随分享与订阅下发；与下方 UDP over Stream 互斥，只能选一处"
+                          label="UDP 中继模式 (udpRelayMode，可选)"
+                          selectedKeys={[form.tuicUdpRelayMode || "default"]}
+                          onSelectionChange={(keys) => {
+                            const v = String(Array.from(keys)[0] ?? "default");
+
+                            set("tuicUdpRelayMode", v === "default" ? "" : v);
+                          }}
+                        >
+                          <SelectItem key="default" textValue="默认（不下发）">
+                            默认（不下发，用客户端默认）
+                          </SelectItem>
+                          <SelectItem key="native" textValue="native">
+                            native
+                          </SelectItem>
+                          <SelectItem key="quic" textValue="quic">
+                            quic
+                          </SelectItem>
+                          {form.tuicUdpRelayMode &&
+                            !["native", "quic"].includes(
+                              form.tuicUdpRelayMode,
+                            ) && (
+                              <SelectItem
+                                key={form.tuicUdpRelayMode}
+                                textValue={form.tuicUdpRelayMode}
+                              >
+                                {form.tuicUdpRelayMode}
+                              </SelectItem>
+                            )}
+                        </Select>
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.tuicDisableSni}
+                            size="sm"
+                            onValueChange={(v) => set("tuicDisableSni", v)}
+                          />
+                          <div>
+                            <p className="text-sm">不发送 SNI (disableSni)</p>
+                            <p className="text-xs text-default-500">
+                              客户端 TLS 握手不带
+                              SNI，随分享与订阅下发；服务端证书需能被客户端接受
                             </p>
                           </div>
                         </div>
@@ -2071,7 +2890,9 @@ export function InboundFormModal({
                       />
                     )}
                     {form.protocol === "hysteria2" &&
-                      form.obfsType === "gecko" && (
+                      (form.obfsType === "gecko" ||
+                        form.geckoMinPacketSize ||
+                        form.geckoMaxPacketSize) && (
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                           <Input
                             description="字节，留空用默认值"
@@ -2248,6 +3069,36 @@ export function InboundFormModal({
                         </div>
                       </div>
                     )}
+                    {/* Generic modeled knobs the protocol blocks above
+                        do not already show: udp / tcpFastOpen /
+                        dnsStrategy are sent for every protocol, so
+                        they must be visible and clearable everywhere
+                        they apply instead of silently riding along. */}
+                    {form.protocol !== "wireguard" && (
+                      <div className="space-y-3">
+                        {[
+                          "vmess",
+                          "trojan",
+                          "anytls",
+                          "snell",
+                          "socks",
+                          "http",
+                          "hysteria2",
+                          "tuic",
+                          "naive",
+                          "mieru",
+                        ].includes(form.protocol) && udpSwitch}
+                        {form.protocol !== "shadowsocks" && tcpFastOpenSwitch}
+                        {form.protocol !== "mieru" && dnsStrategySelect}
+                      </div>
+                    )}
+                    {form.protocol === "wireguard" && (
+                      <div className="space-y-3">
+                        {udpSwitch}
+                        {tcpFastOpenSwitch}
+                        {dnsStrategySelect}
+                      </div>
+                    )}
                     {(form.transportType === "ws" ||
                       form.transportType === "xhttp") && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2304,6 +3155,15 @@ export function InboundFormModal({
                           )
                         }
                       >
+                        {form.xhttpMode &&
+                          !XHTTP_MODES.includes(form.xhttpMode) && (
+                            <SelectItem
+                              key={form.xhttpMode}
+                              textValue={`当前值 ${form.xhttpMode}`}
+                            >
+                              {`当前值 ${form.xhttpMode}`}
+                            </SelectItem>
+                          )}
                         {XHTTP_MODES.map((m) => (
                           <SelectItem key={m} textValue={m}>
                             {m}
@@ -2368,10 +3228,21 @@ export function InboundFormModal({
                             onChange={(e) => set("realityDest", e.target.value)}
                           />
                         </div>
+                        <Input
+                          label="ALPN（可选）"
+                          placeholder="h2,http/1.1"
+                          value={form.alpn}
+                          variant="bordered"
+                          onChange={(e) => set("alpn", e.target.value)}
+                        />
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <Input
                             label="私钥"
-                            placeholder="留空自动生成"
+                            placeholder={
+                              isEdit
+                                ? "留空不修改（保留原私钥）"
+                                : "留空自动生成"
+                            }
                             value={form.realityPrivateKey}
                             variant="bordered"
                             onChange={(e) =>
@@ -2380,7 +3251,11 @@ export function InboundFormModal({
                           />
                           <Input
                             label="shortId"
-                            placeholder="留空自动生成，多个用逗号分隔"
+                            placeholder={
+                              isEdit
+                                ? "留空不修改（保留原 shortId），多个用逗号分隔"
+                                : "留空自动生成，多个用逗号分隔"
+                            }
                             value={form.realityShortIds}
                             variant="bordered"
                             onChange={(e) =>
@@ -2431,7 +3306,7 @@ export function InboundFormModal({
                         <p className="text-sm font-medium">ShadowTLS</p>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <Input
-                            description="握手转发到该网站的 443 端口，需支持 TLS1.3"
+                            description="握手转发到该网站（端口见下方握手端口，默认 443），需支持 TLS1.3"
                             label="伪装网站"
                             value={form.sni}
                             variant="bordered"
@@ -2439,7 +3314,11 @@ export function InboundFormModal({
                           />
                           <Input
                             label="ShadowTLS 密码"
-                            placeholder="留空自动生成"
+                            placeholder={
+                              isEdit
+                                ? "留空不修改（保留原密码）"
+                                : "留空自动生成"
+                            }
                             value={form.shadowTlsPassword}
                             variant="bordered"
                             onChange={(e) =>
@@ -2463,14 +3342,20 @@ export function InboundFormModal({
                             <SelectItem key="default" textValue="默认（v3）">
                               默认（v3）
                             </SelectItem>
+                            {form.shadowTlsVersion &&
+                              !["2", "3"].includes(form.shadowTlsVersion) && (
+                                <SelectItem
+                                  key={form.shadowTlsVersion}
+                                  textValue={`当前值 ${form.shadowTlsVersion}（不受支持，请改选）`}
+                                >
+                                  {`当前值 ${form.shadowTlsVersion}（不受支持，请改选）`}
+                                </SelectItem>
+                              )}
                             <SelectItem key="3" textValue="v3">
                               v3
                             </SelectItem>
                             <SelectItem key="2" textValue="v2">
                               v2
-                            </SelectItem>
-                            <SelectItem key="1" textValue="v1">
-                              v1
                             </SelectItem>
                           </Select>
                           <Input
@@ -2484,6 +3369,20 @@ export function InboundFormModal({
                             }
                           />
                         </div>
+                        <Input
+                          description="握手转发目标端口，留空默认 443"
+                          inputMode="numeric"
+                          label="握手端口 (handshake port，可选)"
+                          placeholder="443"
+                          value={form.shadowTlsHandshakePort}
+                          variant="bordered"
+                          onChange={(e) =>
+                            set(
+                              "shadowTlsHandshakePort",
+                              e.target.value.replace(/[^\d]/g, ""),
+                            )
+                          }
+                        />
                         <Input
                           description="客户端 uTLS 指纹，随分享与订阅下发；留空不下发，用客户端默认"
                           label="TLS 指纹 (fingerprint)"

@@ -5,8 +5,6 @@ export interface NodeApiItem {
   name: string;
   status: number;
   port?: string;
-  forwardMode?: "agent" | "nftables";
-  sshConfig?: NodeSshConfigApiItem | null;
   inx?: number;
   notifyEvents?: NodeNotifyEvents;
   /** Why the agent cannot use nftables (no permission, not installed). */
@@ -27,14 +25,12 @@ export interface TunnelApiItem {
   name: string;
   type: number;
   status: number;
-  forwardMode?: "agent" | "nftables";
   flow?: number;
   trafficRatio?: number;
   inIp?: string;
   ipPreference?: string;
   probeTargetHost?: string;
   probeTargetPort?: number;
-  engine?: string;
   inNodeId?: TunnelChainNodePayload[];
   outNodeId?: TunnelChainNodePayload[];
   chainNodes?: TunnelChainNodePayload[][];
@@ -48,7 +44,6 @@ export interface ForwardApiItem {
   id: number;
   name: string;
   status: number;
-  forwardMode?: "agent" | "nftables";
   tunnelName?: string;
   tunnelTrafficRatio?: number;
   inIp?: string;
@@ -66,9 +61,6 @@ export interface ForwardApiItem {
   ipSpeedId?: number | null;
   ipSpeedLimitName?: string;
   maxConn?: number;
-  proxyProtocol?: number;
-  proxyProtocolReceive?: number;
-  proxyProtocolSend?: number;
   updatedTime?: number;
   inx?: number;
   [key: string]: unknown;
@@ -165,6 +157,8 @@ export interface BatchOperationResult {
   successCount: number;
   failCount: number;
   failures?: BatchOperationFailure[];
+  /** Batch inbound ops: saved, but these inbounds failed to sync. */
+  syncErrors?: Array<{ id: number; message: string }>;
   [key: string]: unknown;
 }
 
@@ -223,8 +217,6 @@ export interface NodeMutationPayload {
   id?: number | null;
   name?: string;
   status?: number;
-  forwardMode?: "agent" | "nftables";
-  sshConfig?: NodeSshConfigMutationPayload | null;
   inx?: number;
   notifyEvents?: NodeNotifyEvents | null;
   remark?: string;
@@ -253,32 +245,6 @@ export interface NodeMutationPayload {
   tcpListenAddr?: string;
   udpListenAddr?: string;
   interfaceName?: string;
-  http?: number;
-  tls?: number;
-  socks?: number;
-}
-
-export interface NodeSshConfigApiItem {
-  host?: string;
-  port?: number;
-  username?: string;
-  authType?: "password" | "private_key";
-  password?: string;
-  privateKey?: string;
-  passphrase?: string;
-  sudoMode?: "none" | "sudo" | "sudo_su";
-  [key: string]: unknown;
-}
-
-export interface NodeSshConfigMutationPayload {
-  host?: string;
-  port?: number;
-  username?: string;
-  authType?: "password" | "private_key";
-  password?: string;
-  privateKey?: string;
-  passphrase?: string;
-  sudoMode?: "none" | "sudo" | "sudo_su";
 }
 
 export interface TunnelChainNodePayload {
@@ -295,14 +261,12 @@ export interface TunnelMutationPayload {
   name?: string;
   type?: number;
   status?: number;
-  forwardMode?: "agent" | "nftables";
   flow?: number;
   trafficRatio?: number;
   inIp?: string;
   ipPreference?: string;
   probeTargetHost?: string;
   probeTargetPort?: number;
-  engine?: string;
   inNodeId?: TunnelChainNodePayload[];
   outNodeId?: TunnelChainNodePayload[];
   chainNodes?: TunnelChainNodePayload[][];
@@ -311,20 +275,11 @@ export interface TunnelMutationPayload {
 export interface ForwardMutationPayload {
   id?: number;
   name?: string;
-  status?: number;
-  forwardMode?: "agent" | "nftables";
   tunnelId?: number | null;
   inIp?: string;
   inPort?: number | null;
   remoteAddr?: string;
   strategy?: string;
-  speedId?: number | null;
-  ipMaxConn?: number;
-  ipSpeedId?: number | null;
-  maxConn?: number;
-  proxyProtocol?: number;
-  proxyProtocolReceive?: number;
-  proxyProtocolSend?: number;
 }
 
 export interface UpdatePasswordPayload {
@@ -354,11 +309,21 @@ export interface BackupImportResult {
   preview?: boolean;
   notice?: string;
   adminUsersSkipped?: number;
+  /** Sensitive/dangerous entries, list capped server-side. */
   skippedSensitive?: Array<{
     category?: string;
     identifier?: string;
     reason?: string;
   }>;
+  /** Exact skipped-sensitive total, including beyond the cap
+   * (absent on older backends: fall back to the list length). */
+  skippedSensitiveCount?: number;
+  /** The returned list was truncated to the cap. */
+  skippedSensitiveTruncated?: boolean;
+  /** Rows that failed to land (list capped server-side). */
+  importErrors?: Array<{ kind?: string; error?: string }>;
+  /** Exact failure total, including entries beyond the cap. */
+  importErrorCount?: number;
   autoBackup?: unknown;
 }
 
@@ -626,6 +591,20 @@ export interface KernelStateApiData {
   logs?: string[];
 }
 
+/** Shadowsocks multiplex (smux) options (settings.multiplexOpts). */
+export interface InboundMultiplexOpts {
+  protocol?: string;
+  padding?: boolean;
+  maxConnections?: number;
+  minStreams?: number;
+  maxStreams?: number;
+  brutal?: {
+    enabled?: boolean;
+    upMbps?: number;
+    downMbps?: number;
+  };
+}
+
 export interface InboundSettings {
   uuid?: string;
   flow?: string;
@@ -645,28 +624,38 @@ export interface InboundSettings {
   publicKey?: string;
   peerPrivateKey?: string;
   peerPublicKey?: string;
+  /** WireGuard server tunnel address(es) (CIDRs). */
+  address?: string[];
+  /** WireGuard client tunnel address. */
   peerAddress?: string;
   mtu?: number;
   mieruMultiplexing?: string;
   mieruHandshakeMode?: string;
   /** AnyTLS padding scheme lines; unset = panel default scheme. */
-  paddingScheme?: string[];
+  paddingScheme?: string[] | string;
   idleSessionCheckInterval?: number;
   idleSessionTimeout?: number;
   minIdleSession?: number;
-  /** VLESS UDP packet encoding: "xudp" | "packetaddr" | "none". */
+  /** VLESS/VMess UDP packet encoding: "xudp" | "packetaddr" | "none". */
   packetEncoding?: string;
-  /** VLESS: support X25519MLKEM768 hybrid key exchange. */
+  /** VLESS: support X25519MLKEM768 hybrid key exchange (default true). */
   supportX25519Mlkem768?: boolean;
-  /** VLESS / Shadowsocks: UDP relay enabled. */
+  /** UDP relay enabled (default true), every protocol. */
   udp?: boolean;
   /** Shadowsocks: UDP over TCP. */
   udpOverTcp?: boolean;
   udpOverTcpVersion?: number;
   /** Shadowsocks multiplex (smux). */
   multiplex?: boolean;
-  /** Shadowsocks TCP Fast Open. */
+  multiplexOpts?: InboundMultiplexOpts;
+  /** TCP Fast Open, every protocol. */
   tcpFastOpen?: boolean;
+  /** Snell obfs mode ("http") and handshake Host. */
+  obfs?: string;
+  obfsHost?: string;
+  /** TUIC UDP relay mode ("native" | "quic") and disable-SNI. */
+  udpRelayMode?: string;
+  disableSni?: boolean;
   /** VMess alterId (0 = AEAD); unset leaves the client default. */
   alterId?: number;
   /** VMess cipher/security: auto | aes-128-gcm | chacha20-poly1305 | none | zero. */
@@ -701,9 +690,11 @@ export interface InboundSettings {
   zeroRtt?: boolean;
   heartbeat?: number;
   udpOverStream?: boolean;
-  /** Mieru port range, traffic pattern, DNS strategy, listen override. */
+  /** Mieru port range, traffic pattern, listen override. */
   portRange?: string;
-  trafficPattern?: string;
+  /** Base64 pattern string, or the official object form. */
+  trafficPattern?: string | Record<string, unknown> | unknown[];
+  /** DNS strategy (Mieru dualStack; client ip-version elsewhere). */
   dnsStrategy?: string;
   listen?: string;
   /** WireGuard pre-shared key, reserved bytes, keepalive, DNS, allowed IPs. */
@@ -739,7 +730,7 @@ export interface InboundTransport {
 export interface InboundSecurity {
   type: string;
   sni?: string;
-  alpn?: string[];
+  alpn?: string[] | string;
   /** uTLS client fingerprint. */
   fingerprint?: string;
   /** Pinned server certificate fingerprint (pinSHA256). */
@@ -750,12 +741,17 @@ export interface InboundSecurity {
   realityDest?: string;
   realityPrivateKey?: string;
   realityPublicKey?: string;
-  realityShortIds?: string[];
+  /** Derived public half; never sent back by the form. */
+  publicKey?: string;
+  realityShortIds?: string[] | string;
+  shortIds?: string[] | string;
   realityMinClientVer?: string;
   realityXver?: number;
   shadowTlsPassword?: string;
   shadowTlsVersion?: number;
   shadowTlsHandshakeHost?: string;
+  /** ShadowTLS handshake port; unset = 443. */
+  shadowTlsHandshakePort?: number;
   /** ShadowTLS client uTLS fingerprint. */
   shadowTlsFingerprint?: string;
   acmeEmail?: string;

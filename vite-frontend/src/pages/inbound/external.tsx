@@ -1,17 +1,25 @@
 import type { RemoteSourceRole, RemoteSyncResult } from "@/api";
 import type { InboundApiItem } from "@/api/types";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 
 import { importInbounds, saveRemoteSource, updateExternalInbound } from "@/api";
+import { isAmbiguousFailure } from "@/api/error-message";
 import {
   FilePick,
   INTERVALS,
+  ImportIssuesList,
   ROLE_HINTS,
   SOURCE_ROLES,
+  importIssues,
+  issueTotals,
+  parseImportFailureMsg,
   readSubscriptionFile,
+  syncErrorText,
+  syncIssues,
   syncText,
+  type ImportIssues,
 } from "@/pages/inbound/sources";
 import {
   type ManualNode,
@@ -19,6 +27,11 @@ import {
   emptyManualNode,
   manualNodeLink,
 } from "@/pages/inbound/manual-node";
+import {
+  SETTINGS_FIELDS,
+  fieldKeys,
+  storedText,
+} from "@/pages/inbound/presets";
 import { TagInput } from "@/pages/inbound/tags";
 import { Segmented } from "@/pages/subscription/controls";
 import { Button } from "@/shadcn-bridge/heroui/button";
@@ -79,7 +92,10 @@ export function ImportModal({
   const [tags, setTags] = useState<string[]>([]);
   const [links, setLinks] = useState("");
   const [relayOnly, setRelayOnly] = useState(false);
-  const [errors, setErrors] = useState<string[]>([]);
+  const [issues, setIssues] = useState<ImportIssues>({
+    skipped: [],
+    notes: [],
+  });
   const [saving, setSaving] = useState(false);
   const [sync, setSync] = useState(true);
   const [sourceName, setSourceName] = useState("");
@@ -87,6 +103,15 @@ export function ImportModal({
   const [role, setRole] = useState<RemoteSourceRole>("");
   // The uploaded file the text came from, if any.
   const [fileName, setFileName] = useState("");
+  // The source was saved but some nodes were skipped: stay open showing
+  // the reasons, and don't offer to add the same source again.
+  const [sourceAdded, setSourceAdded] = useState(false);
+  // Nodes were created but issues kept the modal open (or the
+  // outcome is unknown): importing the same text again would
+  // duplicate every created node, so the footer becomes 关闭
+  // like the saved-source case above.
+  const [importDone, setImportDone] = useState(false);
+  const savingRef = useRef(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -97,10 +122,12 @@ export function ImportModal({
       setRole("");
       setFileName("");
       setRelayOnly(false);
-      setErrors([]);
+      setIssues({ skipped: [], notes: [] });
       setSync(true);
       setSourceName("");
       setIntervalHours("12");
+      setSourceAdded(false);
+      setImportDone(false);
     }
   }, [isOpen]);
 
@@ -110,8 +137,10 @@ export function ImportModal({
   const syncing = (Boolean(subURL) || fromFile) && sync;
 
   const addSource = async () => {
-    if (!subURL && !fromFile) return;
+    if (savingRef.current || (!subURL && !fromFile)) return;
+    savingRef.current = true;
     setSaving(true);
+    setIssues({ skipped: [], notes: [] });
     try {
       const res = await saveRemoteSource(
         subURL
@@ -132,27 +161,71 @@ export function ImportModal({
               role,
             },
       );
-      const result = (res.data as { result?: RemoteSyncResult } | null)?.result;
 
+      if (isAmbiguousFailure(res)) {
+        // The source may have been saved and synced; re-adding
+        // would duplicate it. Refresh and lock the footer.
+        setSourceAdded(true);
+        onSourceAdded();
+        toast.error(
+          "请求超时，结果未知：订阅源可能已添加，已刷新列表，请先确认再决定是否重试",
+          { duration: 8000 },
+        );
+
+        return;
+      }
+      const result = (res.data as { result?: RemoteSyncResult } | null)?.result;
+      const sync = syncIssues(result);
+      const syncTotals = issueTotals(sync);
+
+      setIssues(sync);
       // A source whose first fetch failed is still saved.
       if (res.code !== 0 && !res.data) {
         toast.error(res.msg || "添加失败");
 
         return;
       }
+      onSourceAdded();
+      if (result?.syncError) {
+        setSourceAdded(true);
+        toast.error(`已保存，${syncErrorText(result.syncError)}`, {
+          duration: 8000,
+        });
+
+        return;
+      }
+      if (syncTotals.skipped > 0 || syncTotals.notes > 0) {
+        // Keep every reason on screen instead of squeezing them into a
+        // toast; the footer button becomes 关闭 so the saved source
+        // isn't added a second time. Degraded notes are not skips.
+        setSourceAdded(true);
+        toast(
+          `${res.code !== 0 ? res.msg || "已保存，但更新失败" : result ? `已添加：${syncText(result)}` : "已添加"}；原因见下方`,
+          { icon: "⚠️", duration: 8000 },
+        );
+
+        return;
+      }
       if (res.code !== 0)
         toast(res.msg || "已保存，但更新失败", { icon: "⚠️" });
       else toast.success(result ? `已添加：${syncText(result)}` : "已添加");
-      onSourceAdded();
       onClose();
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const submit = async () => {
+    if (savingRef.current) return;
     if (syncing) {
-      await addSource();
+      if (sourceAdded) onClose();
+      else await addSource();
+
+      return;
+    }
+    if (importDone) {
+      onClose();
 
       return;
     }
@@ -162,34 +235,108 @@ export function ImportModal({
       const built = manualNodeLink(manual);
 
       if (!built.link) {
-        setErrors([]);
+        setIssues({ skipped: [], notes: [] });
         toast.error(built.error ?? "请检查填写的内容");
 
         return;
       }
       text = built.link;
     }
+    savingRef.current = true;
     setSaving(true);
+    setIssues({ skipped: [], notes: [] });
     try {
       const res = await importInbounds(text, relayOnly, tags);
-      const failed = res.data?.errors ?? [];
 
-      setErrors(failed);
-      if (res.code !== 0) {
-        if (failed.length === 0) toast.error(res.msg || "导入失败");
+      if (isAmbiguousFailure(res)) {
+        // The import may have landed; importing again would
+        // duplicate every node. Refresh the list behind the
+        // modal and say so instead of "请稍后重试".
+        onImported();
+        setImportDone(true);
+        toast.error(
+          "请求超时，结果未知：节点可能已导入，已刷新列表，请先确认再决定是否重试，避免重复导入",
+          { duration: 8000 },
+        );
 
         return;
       }
+      // errors = skipped, warnings = degraded (disjoint lists);
+      // importIssues keeps every entry, duplicates included.
+      let imported = importIssues(res.data?.errors, res.data?.warnings, {
+        skippedCount: res.data?.skippedCount,
+        degradedCount: res.data?.degradedCount,
+        degradedAllImported: res.data?.degradedAllImported,
+      });
       const created = res.data?.created.length ?? 0;
 
-      onImported();
-      if (failed.length === 0) {
+      if (res.code !== 0 && created === 0) {
+        // Everything was skipped: the backend carries the reasons
+        // only in msg ("未识别到有效的代理节点（N 个跳过: ...；
+        // M 条降级提示: ...）"). Show them in the modal list, not
+        // only in a toast, and never double-count a reason the
+        // structured lists already carried.
+        const fromMsg = parseImportFailureMsg(res.msg);
+
+        if (fromMsg) {
+          imported = {
+            skipped: imported.skipped.length
+              ? imported.skipped
+              : fromMsg.skipped,
+            notes: imported.notes.length ? imported.notes : fromMsg.notes,
+            // Authoritative totals travel with whichever list won.
+            skippedTotal: imported.skipped.length
+              ? imported.skippedTotal
+              : fromMsg.skippedTotal,
+            notesTotal: imported.notes.length
+              ? imported.notesTotal
+              : fromMsg.notesTotal,
+            notesAllImported: imported.notesAllImported,
+          };
+        }
+      }
+      setIssues(imported);
+      if (created > 0) onImported();
+      const totals = issueTotals(imported);
+      const hasIssues = totals.skipped > 0 || totals.notes > 0;
+
+      if (!hasIssues) {
+        if (res.code !== 0 && created > 0) {
+          // Partial success with no structured warnings: nodes
+          // are in, so lock re-import (importing again would
+          // duplicate them) and stay open with the reason.
+          setImportDone(true);
+          toast(
+            `已导入 ${created} 个，但有错误：${res.msg || "导入未完全成功"}；请先确认列表，不要重复导入`,
+            { icon: "⚠️", duration: 8000 },
+          );
+
+          return;
+        }
+        if (res.code !== 0) {
+          toast.error(res.msg || "导入失败");
+
+          return;
+        }
         toast.success(manualMode ? "已添加节点" : `已导入 ${created} 个节点`);
         onClose();
+      } else if (created > 0) {
+        // Partial success / degraded notes: stay open so the
+        // reasons can be read in full, but lock re-import:
+        // the created nodes are already in.
+        setImportDone(true);
+        toast(
+          `已导入 ${created} 个${totals.skipped ? `，${totals.skipped} 条跳过` : ""}${totals.notes ? `，${totals.notes} 条降级提示` : ""}，原因见下方`,
+          { icon: "⚠️", duration: 8000 },
+        );
       } else {
-        toast(`已导入 ${created} 个，${failed.length} 个失败`, { icon: "⚠️" });
+        toast(
+          `${manualMode ? "没有添加" : "没有导入"}${totals.skipped ? `，${totals.skipped} 条跳过` : ""}${totals.notes ? `，${totals.notes} 条降级提示` : ""}，原因见下方`,
+          { icon: "⚠️", duration: 8000 },
+        );
       }
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -216,7 +363,7 @@ export function ImportModal({
             value={mode}
             onChange={(m) => {
               setMode(m);
-              setErrors([]);
+              setIssues({ skipped: [], notes: [] });
             }}
           />
           {manualMode ? (
@@ -319,15 +466,7 @@ export function ImportModal({
               只通过我的转发访问（订阅里不放直连，只放中转线路）
             </span>
           </Checkbox>
-          {errors.length > 0 && (
-            <ul className="space-y-1 rounded-xl bg-danger-50 p-3 text-xs text-danger">
-              {errors.map((e) => (
-                <li key={e} className="break-all">
-                  {e}
-                </li>
-              ))}
-            </ul>
-          )}
+          <ImportIssuesList issues={issues} />
         </ModalBody>
         <ModalFooter>
           <Button variant="light" onPress={onClose}>
@@ -339,13 +478,15 @@ export function ImportModal({
             isLoading={saving}
             onPress={submit}
           >
-            {syncing
-              ? fromFile
-                ? "添加订阅源"
-                : "添加并同步"
-              : manualMode
-                ? "添加"
-                : "导入"}
+            {(syncing && sourceAdded) || (!syncing && importDone)
+              ? "关闭"
+              : syncing
+                ? fromFile
+                  ? "添加订阅源"
+                  : "添加并同步"
+                : manualMode
+                  ? "添加"
+                  : "导入"}
           </Button>
         </ModalFooter>
       </ModalContent>
@@ -377,6 +518,7 @@ export function ExternalEditModal({
 }) {
   const [form, setForm] = useState<EditForm | null>(null);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   useEffect(() => {
     setForm(
@@ -385,8 +527,17 @@ export function ExternalEditModal({
             name: item.name,
             host: item.listen,
             port: String(item.port),
-            method: item.settings.method ?? "",
-            password: item.settings.password ?? "",
+            // Stock rows may carry only the cipher/psk aliases;
+            // reading the canonical keys alone would show blank
+            // and save blank over the stored credentials.
+            method: storedText(
+              item.settings,
+              fieldKeys(SETTINGS_FIELDS, "method"),
+            ),
+            password: storedText(
+              item.settings,
+              fieldKeys(SETTINGS_FIELDS, "password"),
+            ),
             link: "",
             remark: item.remark,
             relayOnly: item.relayOnly,
@@ -403,7 +554,8 @@ export function ExternalEditModal({
     setForm((p) => (p ? { ...p, ...patch } : p));
 
   const submit = async () => {
-    if (!item || !form) return;
+    if (savingRef.current || !item || !form) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await updateExternalInbound({
@@ -431,6 +583,7 @@ export function ExternalEditModal({
       onSaved();
       onClose();
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };

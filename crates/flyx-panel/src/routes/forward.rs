@@ -1,3 +1,4 @@
+use crate::kernel::render::inbound_port_occupancy;
 use crate::middleware::AuthUser;
 use crate::nft_sync::{collect_node_nft_counters, set_forward_port_blocked, sync_node_nft_forwards};
 use crate::routes::helpers::{
@@ -617,7 +618,6 @@ pub async fn forward_list(
             "inIp": eff_ip,
             "hopCount": hop_count,
             "hopPath": hop_path,
-            "forwardMode": "agent",
             "strategy": normalized_strategy(&strategy),
         }));
     }
@@ -2034,6 +2034,50 @@ pub(crate) fn allocate_port(
                 }
             }
         }
+        // Whole claimed ranges too (port-hopping UDP redirect,
+        // Mieru portRange, mux backend): handing out a port
+        // inside a hop range would only fail later at the
+        // save-time overlap check — or steal the forward's UDP.
+        // Same occupancy as save/precheck, `extra` included.
+        // Best-effort like the reads above: a row whose stored
+        // JSON does not parse claims only its main port.
+        if let Ok(mut ks) = conn.prepare(
+            "SELECT protocol, port, mux_port, transport, settings, extra
+             FROM node_inbound WHERE node_id = ?1",
+        ) {
+            if let Ok(krows) = ks.query_map(params![node_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (protocol, port, mux_port, transport_s, settings_s, extra_s) in
+                    krows.flatten()
+                {
+                    let parse = |s: &str| {
+                        serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                    };
+                    if let Ok(occ) = inbound_port_occupancy(
+                        &protocol,
+                        port,
+                        mux_port,
+                        &parse(&transport_s),
+                        &parse(&settings_s),
+                        &parse(&extra_s),
+                    ) {
+                        for claim in occ {
+                            for p in claim.from..=claim.to {
+                                set.insert(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(mut ms) = conn.prepare("SELECT port FROM node_port_mux WHERE node_id = ?1 AND enabled = 1") {
             if let Ok(mrows) = ms.query_map(params![node_id], |r| r.get::<_, i64>(0)) {
                 for p in mrows.flatten() {
@@ -2112,6 +2156,29 @@ mod tests {
             allocate_port(&conn, 1, "31000-31002", 0, None).unwrap(),
             31002
         );
+    }
+
+    #[test]
+    fn allocate_port_skips_extra_hop_range() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER);
+             CREATE TABLE node_inbound (id INTEGER, node_id INTEGER, port INTEGER,
+                protocol TEXT, mux_port INTEGER, transport TEXT,
+                settings TEXT, extra TEXT);
+             CREATE TABLE node_port_mux (node_id INTEGER, port INTEGER, enabled INTEGER);
+             INSERT INTO node_inbound VALUES
+                (7, 1, 32000, 'hysteria2', 0, '{}', '{}',
+                 '{\"hopFrom\":32010,\"hopTo\":32012}');",
+        )
+        .unwrap();
+        // Auto-allocation skips the whole extra hop range, and an
+        // explicitly requested port inside it is occupied.
+        assert_eq!(
+            allocate_port(&conn, 1, "32010-32013", 0, None).unwrap(),
+            32013
+        );
+        assert!(allocate_port(&conn, 1, "32010-32013", 32011, None).is_err());
     }
 
     #[test]

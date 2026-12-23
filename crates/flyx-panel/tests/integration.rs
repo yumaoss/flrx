@@ -140,6 +140,61 @@ impl MockAgent {
     }
 }
 
+/// Mock-agent reply payload honouring the agent contract: a
+/// KernelApply ack must carry KernelState (incl. `running`),
+/// KernelMuxApply a MuxState, KernelControl a KernelState —
+/// the panel treats an enabled kernel/mux whose ack omits
+/// `running` as not running, so a bare `{"available": true}`
+/// fixture would (correctly) read as a failed sync. Other
+/// commands keep the generic probe-shaped payload.
+fn mock_command_data(cmd: &WsCommand) -> Value {
+    let enabled = cmd.data.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    match cmd.r#type.as_str() {
+        "KernelApply" => json!({
+            "type": cmd.data.get("type").cloned().unwrap_or_else(|| json!("xray")),
+            "running": enabled,
+            "enabled": enabled,
+            "pid": if enabled { 4242 } else { 0 },
+            "version": cmd.data.get("version").cloned().unwrap_or_else(|| json!("")),
+            "configHash": cmd.data.get("hash").cloned().unwrap_or_else(|| json!("")),
+            "error": "",
+            "restarts": 0,
+            "startedAt": 0,
+            "logs": [],
+        }),
+        "KernelMuxApply" => json!({
+            "enabled": enabled,
+            "running": enabled,
+            "listen": cmd.data.get("listen").cloned().unwrap_or_else(|| json!("")),
+            "port": cmd.data.get("port").cloned().unwrap_or_else(|| json!(0)),
+            "configHash": cmd.data.get("hash").cloned().unwrap_or_else(|| json!("")),
+            "error": "",
+            "routeCount": cmd.data.get("routes").and_then(|r| r.as_array()).map_or(0, |r| r.len()),
+        }),
+        "KernelControl" => {
+            let running = cmd.data.get("action").and_then(|v| v.as_str()) != Some("stop");
+            json!({
+                "type": cmd.data.get("type").cloned().unwrap_or_else(|| json!("xray")),
+                "running": running,
+                "enabled": running,
+                "pid": if running { 4242 } else { 0 },
+                "version": "",
+                "configHash": "",
+                "error": "",
+                "restarts": 0,
+                "startedAt": 0,
+                "logs": [],
+            })
+        }
+        _ => json!({
+            "available": true,
+            "success": true,
+            "averageTime": 12.5,
+            "packetLoss": 0.0
+        }),
+    }
+}
+
 async fn build_v2_agent_request(
     host: &str,
     secret: &str,
@@ -208,12 +263,7 @@ async fn connect_mock_agent(host: &str, secret: &str) -> MockAgent {
                 r#type: format!("{}Response", cmd.r#type),
                 success: true,
                 message: "ok".into(),
-                data: Some(json!({
-                    "available": true,
-                    "success": true,
-                    "averageTime": 12.5,
-                    "packetLoss": 0.0
-                })),
+                data: Some(mock_command_data(&cmd)),
                 request_id: cmd.request_id,
             };
             let reply_ts = Utc::now().timestamp_millis();
@@ -323,7 +373,11 @@ async fn full_panel_and_agent_nft_flow() {
 
     let nodes = api_post(&client, &host, "/api/v1/node/list", Some(&token), json!({})).await;
     let secret = nodes["data"][0]["secret"].as_str().unwrap().to_string();
-    assert_eq!(nodes["data"][0]["forwardMode"], "agent");
+    // forwardMode/isRemote/sshConfig were dead constants (only
+    // agent mode exists); node/list must not emit them.
+    assert!(nodes["data"][0].get("forwardMode").is_none());
+    assert!(nodes["data"][0].get("isRemote").is_none());
+    assert!(nodes["data"][0].get("sshConfig").is_none());
     assert!(nodes["data"][0]["latencyTargets"].is_null());
 
     let set_targets = api_post(
@@ -482,7 +536,7 @@ async fn full_panel_and_agent_nft_flow() {
                 r#type: format!("{}Response", cmd.r#type),
                 success: true,
                 message: "ok".into(),
-                data: Some(json!({"available": true})),
+                data: Some(mock_command_data(&cmd)),
                 request_id: cmd.request_id,
             };
             let reply_ts = Utc::now().timestamp_millis();
@@ -596,7 +650,7 @@ async fn full_panel_and_agent_nft_flow() {
     // M20: xray needs a concrete version + admin sha256 overrides.
     let dummy_hash = "b".repeat(64);
     let overrides = format!(
-        "{{\"xray\":{{\"25.1.1\":{{\"64\":\"{dummy_hash}\",\"arm64-v8a\":\"{dummy_hash}\",\"32\":\"{dummy_hash}\",\"arm32-v7a\":\"{dummy_hash}\"}}}}}}"
+        "{{\"xray\":{{\"26.5.9\":{{\"64\":\"{dummy_hash}\",\"arm64-v8a\":\"{dummy_hash}\",\"32\":\"{dummy_hash}\",\"arm32-v7a\":\"{dummy_hash}\"}}}}}}"
     );
     assert_eq!(
         api_post(
@@ -614,7 +668,7 @@ async fn full_panel_and_agent_nft_flow() {
         &host,
         "/api/v1/kernel/install",
         Some(&token),
-        json!({"nodeId": node_id, "kernelType": "xray", "version": "25.1.1"}),
+        json!({"nodeId": node_id, "kernelType": "xray", "version": "26.5.9"}),
     )
     .await;
     assert_eq!(k["code"], 0);
@@ -629,6 +683,9 @@ async fn full_panel_and_agent_nft_flow() {
     )
     .await;
     assert_eq!(ib["code"], 0);
+    // The mock agent acks KernelApply with KernelState.running,
+    // so the inbound sync must land cleanly (no syncError).
+    assert!(ib["data"].get("syncError").is_none(), "inbound sync failed: {ib}");
     let ibid = ib["data"]["id"].as_i64().unwrap();
 
     let sub = api_post(
@@ -1004,7 +1061,7 @@ async fn full_panel_and_agent_nft_flow() {
             &host,
             "/api/v1/config/update-single",
             Some(&token),
-            json!({"name": "kernel_sha256_overrides", "value": format!("{{\"singbox\":{{\"1.11.0\":{{\"amd64\":\"{dummy_hash}\",\"arm64\":\"{dummy_hash}\",\"armv7\":\"{dummy_hash}\",\"386\":\"{dummy_hash}\"}}}}}}")}),
+            json!({"name": "kernel_sha256_overrides", "value": format!("{{\"singbox\":{{\"1.14.9\":{{\"amd64\":\"{dummy_hash}\",\"arm64\":\"{dummy_hash}\",\"armv7\":\"{dummy_hash}\",\"386\":\"{dummy_hash}\"}}}}}}")}),
         )
         .await["code"],
         0
@@ -1014,7 +1071,7 @@ async fn full_panel_and_agent_nft_flow() {
         &host,
         "/api/v1/kernel/install",
         Some(&token),
-        json!({"nodeId": node_id, "kernelType": "singbox", "version": "1.11.0"}),
+        json!({"nodeId": node_id, "kernelType": "singbox", "version": "1.14.9"}),
     )
     .await;
     assert_eq!(sb["code"], 0);
@@ -1027,13 +1084,13 @@ async fn full_panel_and_agent_nft_flow() {
         .execute(
             "INSERT INTO vite_config (name, value, time) VALUES ('kernel_sha256_overrides', ?1, 1)",
             [format!(
-                "{{\"singbox\":{{\"1.11.0\":{{\"amd64\":\"{dummy_hash}\",\"arm64\":\"{dummy_hash}\",\"armv7\":\"{dummy_hash}\",\"386\":\"{dummy_hash}\"}}}}}}"
+                "{{\"singbox\":{{\"1.14.9\":{{\"amd64\":\"{dummy_hash}\",\"arm64\":\"{dummy_hash}\",\"armv7\":\"{dummy_hash}\",\"386\":\"{dummy_hash}\"}}}}}}"
             )],
         )
         .unwrap();
     sb_conn
         .execute(
-            "INSERT INTO node_kernel (node_id, kernel_type, version, enabled, created_time, updated_time) VALUES (1, 'singbox', '1.11.0', 1, 1, 1)",
+            "INSERT INTO node_kernel (node_id, kernel_type, version, enabled, created_time, updated_time) VALUES (1, 'singbox', '1.14.9', 1, 1, 1)",
             [],
         )
         .unwrap();
@@ -1744,7 +1801,7 @@ async fn subscription_global_token_suspend_and_status_privacy() {
     // M20: xray needs a concrete version + admin sha256 overrides.
     let dummy_hash = "b".repeat(64);
     let overrides = format!(
-        "{{\"xray\":{{\"25.1.1\":{{\"64\":\"{dummy_hash}\",\"arm64-v8a\":\"{dummy_hash}\",\"32\":\"{dummy_hash}\",\"arm32-v7a\":\"{dummy_hash}\"}}}}}}"
+        "{{\"xray\":{{\"26.5.9\":{{\"64\":\"{dummy_hash}\",\"arm64-v8a\":\"{dummy_hash}\",\"32\":\"{dummy_hash}\",\"arm32-v7a\":\"{dummy_hash}\"}}}}}}"
     );
     assert_eq!(
         api_post(
@@ -1762,7 +1819,7 @@ async fn subscription_global_token_suspend_and_status_privacy() {
         &host,
         "/api/v1/kernel/install",
         Some(&tok),
-        json!({"nodeId": nid, "kernelType": "xray", "version": "25.1.1"}),
+        json!({"nodeId": nid, "kernelType": "xray", "version": "26.5.9"}),
     )
     .await;
     let kid = k["data"]["id"].as_i64().unwrap();

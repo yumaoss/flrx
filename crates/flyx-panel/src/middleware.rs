@@ -333,7 +333,7 @@ fn allows_unchanged_admin_password(path: &str) -> bool {
 
 fn should_skip(path: &str) -> bool {
     path.starts_with("/api/v1/open_api/")
-        || path.starts_with("/api/v1/captcha/")
+        || path == "/api/v1/captcha/check"
         || path == "/api/v1/user/login"
         || path == "/api/v1/user/login/methods"
         || path == "/api/v1/user/passkey/status"
@@ -386,4 +386,18 @@ fn allows_non_admin(path: &str) -> bool {
             | "/api/v1/forward/batch-redeploy"
             | "/api/v1/forward/batch-change-tunnel"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip;
+
+    #[test]
+    fn captcha_skip_is_exact_check_path_only() {
+        assert!(should_skip("/api/v1/captcha/check"));
+        // Prefix siblings must not bypass auth.
+        assert!(!should_skip("/api/v1/captcha/verify"));
+        assert!(!should_skip("/api/v1/captcha/check/extra"));
+        assert!(!should_skip("/api/v1/captcha/"));
+    }
 }

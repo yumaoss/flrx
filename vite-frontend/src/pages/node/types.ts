@@ -51,24 +51,7 @@ export interface Node {
   hostArch?: string;
   hostCpuName?: string;
   hostVirtualization?: string;
-  http?: number; // 0 关 1 开
-  tls?: number; // 0 关 1 开
-  socks?: number; // 0 关 1 开
   status: number;
-  isRemote?: number;
-  forwardMode?: "agent" | "nftables";
-  sshConfig?: {
-    host?: string;
-    port?: number;
-    username?: string;
-    authType?: "password" | "private_key";
-    password?: string;
-    privateKey?: string;
-    passphrase?: string;
-    sudoMode?: "none" | "sudo" | "sudo_su";
-  } | null;
-  remoteUrl?: string;
-  syncError?: string;
   connectionStatus: "online" | "offline";
   systemInfo?: NodeSystemInfo | null;
   copyLoading?: boolean;
@@ -122,21 +105,7 @@ export interface NodeForm {
   udpListenAddr: string;
   interfaceName: string;
   extraIPs: string;
-  forwardMode: "agent" | "nftables";
-  sshHost: string;
-  sshPort: string;
-  sshUsername: string;
-  sshAuthType: "password" | "private_key";
-  sshPassword: string;
-  sshPrivateKey: string;
-  sshPassphrase: string;
-  sshSudoMode: "none" | "sudo" | "sudo_su";
-  http: number; // 0 关 1 开
-  tls: number; // 0 关 1 开
-  socks: number; // 0 关 1 开
 }
-
-export type NodeTab = "local" | "remote";
 
 export type NodeExpiryState =
   | "permanent"

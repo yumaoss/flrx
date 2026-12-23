@@ -1,6 +1,7 @@
 use crate::db::get_config_value;
 use crate::kernel::render::{
-    reconcile_subscription_access, sync_node_kernel, sync_node_port_mux,
+    reconcile_subscription_access, sanitize_kernel_last_error, sync_node_kernel,
+    sync_node_port_mux,
 };
 use crate::nft_sync::{
     capped_counter_delta, ingest_nft_counters, sat_add_sql, sync_node_nft_forwards,
@@ -209,7 +210,7 @@ fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) -> bo
         // Metering degradation (e.g. official sing-box without
         // with_v2ray_api, stats API unreachable): traffic limits
         // will not advance for this node until it clears.
-        warn!(node_id, stats_error = %ks.stats_error.chars().take(256).collect::<String>(), "kernel stats collection degraded");
+        warn!(node_id, stats_error = %sanitize_kernel_last_error(&ks.stats_error), "kernel stats collection degraded");
     }
     let Ok(mut conn) = state.db.get() else {
         return false;
@@ -245,7 +246,7 @@ fn ingest_kernel_status_tx(
         {
             continue;
         }
-        let error: String = k.error.chars().take(512).collect();
+        let error = sanitize_kernel_last_error(&k.error);
         let status = if !k.enabled {
             "stopped"
         } else if k.running {
@@ -262,7 +263,7 @@ fn ingest_kernel_status_tx(
     }
 
     if let Some(mux) = &ks.mux {
-        let error: String = mux.error.chars().take(512).collect();
+        let error = sanitize_kernel_last_error(&mux.error);
         let st = if !mux.enabled {
             "stopped"
         } else if mux.running {

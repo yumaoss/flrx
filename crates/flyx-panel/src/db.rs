@@ -122,7 +122,57 @@ pub fn init_memory_pool(configured_jwt_secret: &str) -> Result<(DbPool, String)>
     Ok((pool, jwt_secret))
 }
 
+/// Startup schema migration, all-or-nothing: the DDL batch,
+/// the column ensures and the data repairs run in one
+/// `BEGIN IMMEDIATE` transaction, so a failure halfway (a
+/// conflicting legacy object, a unique index over duplicate
+/// stock rows, a full disk) rolls back to the exact
+/// pre-migration schema instead of leaving a half-migrated
+/// database that the next boot then has to guess at. Every
+/// step is also idempotent (`IF NOT EXISTS`, column-presence
+/// checks), so retrying after the cause is fixed converges.
+///
+/// The one step outside this transaction is the
+/// `node_inbound` AUTOINCREMENT rebuild: SQLite's recommended
+/// table-rebuild procedure needs `PRAGMA foreign_keys = OFF`
+/// set *outside* a transaction, and it runs its own
+/// transaction with rollback (see
+/// `ensure_inbound_autoincrement`), so it runs after the
+/// main transaction commits. Its failure is non-fatal by
+/// design (warn + legacy table intact) and never leaves the
+/// main migration half-applied.
 fn migrate_schema(conn: &Connection) -> Result<()> {
+    if !conn.is_autocommit() {
+        // Already inside a caller's transaction: that
+        // transaction owns atomicity. The AUTOINCREMENT
+        // rebuild cannot run here (it must toggle
+        // foreign_keys outside a transaction) and skips
+        // itself with a warning, as before.
+        migrate_schema_steps(conn)?;
+        ensure_inbound_autoincrement(conn)?;
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let steps = migrate_schema_steps(conn);
+    match steps {
+        Ok(()) => {
+            if let Err(e) = conn.execute_batch("COMMIT;") {
+                // A failed COMMIT can leave the transaction
+                // open; roll back so the pooled connection
+                // never returns to the pool mid-transaction.
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e.into());
+            }
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+    }
+    ensure_inbound_autoincrement(conn)
+}
+
+fn migrate_schema_steps(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"
 CREATE TABLE IF NOT EXISTS "user" (
@@ -859,6 +909,8 @@ CREATE INDEX IF NOT EXISTS idx_monitor_result_sid_id ON monitor_result(service_i
     stamp_legacy_traffic_adjust(conn)?;
     ensure_user_columns(conn)?;
     ensure_inbound_external_column(conn)?;
+    // ensure_inbound_autoincrement runs after this
+    // transaction commits (see migrate_schema).
     repair_invalid_ss2022_inbounds(conn)?;
     Ok(())
 }
@@ -1081,6 +1133,275 @@ fn ensure_inbound_external_column(conn: &Connection) -> Result<()> {
         [],
     )?;
     Ok(())
+}
+
+/// Rewrite a legacy `node_inbound` CREATE statement into the
+/// same statement for the rebuild table, with AUTOINCREMENT on
+/// the id primary key. Everything else — column definitions,
+/// defaults, CHECK/UNIQUE/REFERENCES constraints, STRICT — is
+/// carried over verbatim, so the rebuild cannot silently drop a
+/// constraint the way a hand-written replacement schema could.
+/// `None` when the shape is not one this can transform safely
+/// (composite/table-level primary key, PRIMARY KEY DESC which
+/// is not a rowid alias, no PRIMARY KEY at all).
+fn autoincrement_table_sql(sql: &str) -> Option<String> {
+    const TEMP: &str = "node_inbound__flyx_autoincrement_new";
+    let upper = sql.to_ascii_uppercase();
+    let create_end = upper.find("CREATE TABLE")? + "CREATE TABLE".len();
+    let name_at = create_end + upper[create_end..].find("NODE_INBOUND")?;
+    let mut out = String::with_capacity(sql.len() + TEMP.len() + 16);
+    // Drop IF NOT EXISTS so a leftover rebuild table fails loud
+    // instead of being silently reused (it is dropped first,
+    // inside the same transaction).
+    let head = &sql[..name_at];
+    let head_upper = head.to_ascii_uppercase();
+    match head_upper.find("IF NOT EXISTS") {
+        Some(at) => {
+            out.push_str(&head[..at]);
+            out.push_str(&head[at + "IF NOT EXISTS".len()..]);
+        }
+        None => out.push_str(head),
+    }
+    out.push_str(TEMP);
+    out.push_str(&sql[name_at + "NODE_INBOUND".len()..]);
+
+    // Insert AUTOINCREMENT after PRIMARY KEY [ASC]
+    // [ON CONFLICT <action>] — the only positions SQLite
+    // accepts it in.
+    let out_upper = out.to_ascii_uppercase();
+    let pk_end = out_upper.find("PRIMARY KEY")? + "PRIMARY KEY".len();
+    let bytes = out_upper.as_bytes();
+    let mut at = pk_end;
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let word_at = |i: usize, word: &str| {
+        out_upper[i..].starts_with(word)
+            && bytes
+                .get(i + word.len())
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    };
+    at = skip_ws(at);
+    if at < bytes.len() && bytes[at] == b'(' {
+        return None; // table-level PRIMARY KEY (id): no AUTOINCREMENT form
+    }
+    if word_at(at, "DESC") {
+        return None; // not a rowid alias; AUTOINCREMENT is rejected there
+    }
+    if word_at(at, "ASC") {
+        at = skip_ws(at + "ASC".len());
+    }
+    if word_at(at, "ON") {
+        let conflict = skip_ws(at + "ON".len());
+        if word_at(conflict, "CONFLICT") {
+            let action = skip_ws(conflict + "CONFLICT".len());
+            let mut end = action;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            if end == action {
+                return None;
+            }
+            at = end;
+        }
+    }
+    out.insert_str(at, " AUTOINCREMENT");
+    Some(out)
+}
+
+/// Inbound ids are referenced from subscriptions, node groups,
+/// chain outbound/split rules, relays and counters, so a deleted
+/// inbound's id must never be handed to a new inbound (the new
+/// row would inherit those references). Fresh databases get
+/// `id INTEGER PRIMARY KEY AUTOINCREMENT`, but a database whose
+/// `node_inbound` predates that (inherited from a predecessor
+/// panel) keeps the plain rowid form forever — CREATE TABLE IF
+/// NOT EXISTS never upgrades it, and plain rowids reuse the
+/// largest deleted id. Rebuild such a table once, in a single
+/// transaction, preserving every column/constraint verbatim
+/// (see autoincrement_table_sql), its indexes and triggers, and
+/// seeding sqlite_sequence from the largest live id. Ids deleted
+/// before the migration are unknowable; from the migration on,
+/// ids are never reused. Any shape this cannot transform safely
+/// is left untouched with a warning rather than risking the
+/// table — startup must not fail over it.
+fn ensure_inbound_autoincrement(conn: &Connection) -> Result<()> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'node_inbound'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.to_ascii_uppercase().contains("AUTOINCREMENT") {
+        return Ok(());
+    }
+    // (name, type, pk, hidden); generated columns (hidden 2/3)
+    // recompute on copy and must not be inserted into.
+    let cols: Vec<(String, String, i64, i64)> = {
+        let mut stmt = conn.prepare("PRAGMA table_xinfo(node_inbound)")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let pk: Vec<&(String, String, i64, i64)> =
+        cols.iter().filter(|c| c.2 > 0).collect();
+    let transformable = pk.len() == 1
+        && pk[0].0 == "id"
+        && pk[0].1.eq_ignore_ascii_case("INTEGER")
+        && !sql.to_ascii_uppercase().contains("WITHOUT ROWID");
+    let Some(new_sql) = transformable.then(|| autoincrement_table_sql(&sql)).flatten()
+    else {
+        tracing::warn!(
+            "node_inbound has no AUTOINCREMENT and its schema cannot be rebuilt safely; inbound ids may be reused after deletion"
+        );
+        return Ok(());
+    };
+    if !conn.is_autocommit() {
+        tracing::warn!(
+            "node_inbound AUTOINCREMENT migration skipped inside a transaction"
+        );
+        return Ok(());
+    }
+    let aux_sql: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT sql FROM sqlite_master
+             WHERE tbl_name = 'node_inbound' AND type IN ('index', 'trigger')
+               AND sql IS NOT NULL
+             ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let copy_cols = cols
+        .iter()
+        .filter(|c| c.3 == 0)
+        .map(|c| format!("\"{}\"", c.0.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fk_violations = |conn: &Connection| -> Result<i64> {
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let rows = stmt.query_map([], |_| Ok(()))?;
+        Ok(rows.count() as i64)
+    };
+    let fk_before = fk_violations(conn)?;
+    let fk_on: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+
+    // SQLite's recommended table-rebuild procedure: foreign
+    // keys off (outside the transaction), one transaction for
+    // create/copy/drop/rename/recreate, foreign_key_check
+    // before commit. References to node_inbound in other
+    // tables/views resolve by name to the rebuilt table.
+    let rebuild = (|| -> Result<()> {
+        conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;")?;
+        let inner = (|| -> Result<()> {
+            let (count_before, max_before): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM node_inbound",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS node_inbound__flyx_autoincrement_new;",
+            )?;
+            conn.execute_batch(&new_sql)?;
+            conn.execute(
+                &format!(
+                    "INSERT INTO node_inbound__flyx_autoincrement_new ({copy_cols})
+                     SELECT {copy_cols} FROM node_inbound"
+                ),
+                [],
+            )?;
+            conn.execute_batch(
+                "DROP TABLE node_inbound;
+                 ALTER TABLE node_inbound__flyx_autoincrement_new
+                     RENAME TO node_inbound;",
+            )?;
+            for stmt in &aux_sql {
+                conn.execute_batch(stmt)?;
+            }
+            // The rename carries the sequence over; seed it
+            // explicitly anyway so an empty table still starts
+            // from a known floor.
+            conn.execute(
+                "DELETE FROM sqlite_sequence WHERE name = 'node_inbound'",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sqlite_sequence (name, seq)
+                 SELECT 'node_inbound', COALESCE(MAX(id), 0) FROM node_inbound",
+                [],
+            )?;
+            let (count_after, max_after): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM node_inbound",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if count_after != count_before || max_after != max_before {
+                return Err(anyhow::anyhow!(
+                    "node_inbound rebuild row mismatch: {count_before}/{max_before} -> {count_after}/{max_after}"
+                ));
+            }
+            if fk_violations(conn)? > fk_before {
+                return Err(anyhow::anyhow!(
+                    "node_inbound rebuild introduced foreign key violations"
+                ));
+            }
+            Ok(())
+        })();
+        match inner {
+            Ok(()) => {
+                if let Err(e) = conn.execute_batch("COMMIT;") {
+                    // A failed COMMIT can leave the
+                    // transaction (and foreign_keys = OFF)
+                    // in place on a pooled connection; roll
+                    // back before reporting the failure.
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e.into());
+                }
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+        Ok(())
+    })();
+    let _ = conn.execute_batch(if fk_on != 0 {
+        "PRAGMA foreign_keys = ON;"
+    } else {
+        "PRAGMA foreign_keys = OFF;"
+    });
+    match rebuild {
+        Ok(()) => {
+            tracing::warn!(
+                "node_inbound rebuilt with AUTOINCREMENT; deleted inbound ids will no longer be reused"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            // The transaction rolled back, so the legacy table
+            // is intact; do not brick startup over id reuse.
+            tracing::warn!(
+                error = %e,
+                "node_inbound AUTOINCREMENT migration failed and was rolled back; inbound ids may be reused after deletion"
+            );
+            Ok(())
+        }
+    }
 }
 
 fn repair_invalid_ss2022_inbounds(conn: &Connection) -> Result<()> {
@@ -1326,6 +1647,259 @@ mod tests {
             })
             .unwrap();
         assert_eq!(via, 0);
+    }
+
+    #[test]
+    fn legacy_inbound_table_rebuilt_with_autoincrement() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Predecessor-panel shape: no AUTOINCREMENT, an unknown
+        // extra column, a UNIQUE constraint, an index, a
+        // trigger, and a table referencing inbound ids.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE node_inbound (
+                id INTEGER PRIMARY KEY,
+                kernel_id INTEGER NOT NULL DEFAULT 0,
+                name TEXT NOT NULL UNIQUE,
+                legacy_note TEXT NOT NULL DEFAULT 'keep-me',
+                doubled INTEGER GENERATED ALWAYS AS (kernel_id * 2) STORED
+             );
+             CREATE INDEX idx_legacy_kernel ON node_inbound(kernel_id);
+             CREATE TABLE audit_seen (inbound_id INTEGER);
+             CREATE TRIGGER trg_legacy AFTER INSERT ON node_inbound
+             BEGIN INSERT INTO audit_seen VALUES (NEW.id); END;
+             CREATE TABLE relay_ref (
+                inbound_id INTEGER REFERENCES node_inbound(id));
+             INSERT INTO node_inbound (id, kernel_id, name)
+                VALUES (10, 1, 'a'), (99, 2, 'b');
+             INSERT INTO relay_ref VALUES (99);",
+        )
+        .unwrap();
+        ensure_inbound_autoincrement(&conn).unwrap();
+        // Idempotent: second boot sees AUTOINCREMENT and skips.
+        ensure_inbound_autoincrement(&conn).unwrap();
+
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'node_inbound'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.to_ascii_uppercase().contains("AUTOINCREMENT"), "{sql}");
+        // Data, unknown column, generated column, index and
+        // trigger all survive the rebuild.
+        let rows: Vec<(i64, String, String, i64)> = conn
+            .prepare("SELECT id, name, legacy_note, doubled FROM node_inbound ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (10, "a".into(), "keep-me".into(), 2),
+                (99, "b".into(), "keep-me".into(), 4),
+            ]
+        );
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_legacy_kernel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+        // UNIQUE still enforced (constraint carried verbatim).
+        assert!(conn
+            .execute(
+                "INSERT INTO node_inbound (kernel_id, name) VALUES (3, 'a')",
+                [],
+            )
+            .is_err());
+        // The point of the migration: deleting the largest id
+        // does not hand it to the next inbound.
+        conn.execute("DELETE FROM relay_ref", []).unwrap();
+        conn.execute("DELETE FROM node_inbound WHERE id = 99", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, name) VALUES (3, 'c')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 100);
+        // Trigger recreated: it saw the new insert.
+        let seen: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit_seen WHERE inbound_id = 100",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seen, 1);
+        // Foreign keys restored to their pre-migration setting.
+        let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn inbound_autoincrement_skips_untransformable_shapes() {
+        // Table-level primary key: left untouched, no error.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_inbound (id INTEGER, name TEXT, PRIMARY KEY (id));
+             INSERT INTO node_inbound VALUES (5, 'a');",
+        )
+        .unwrap();
+        ensure_inbound_autoincrement(&conn).unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM node_inbound WHERE id = 5", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "a");
+
+        // Empty legacy table migrates and starts at 1.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, name TEXT);",
+        )
+        .unwrap();
+        ensure_inbound_autoincrement(&conn).unwrap();
+        conn.execute("INSERT INTO node_inbound (name) VALUES ('x')", [])
+            .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 1);
+        conn.execute("DELETE FROM node_inbound", []).unwrap();
+        conn.execute("INSERT INTO node_inbound (name) VALUES ('y')", [])
+            .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 2);
+
+        // Transform spellings SQLite accepts.
+        for sql in [
+            "CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE IF NOT EXISTS \"node_inbound\" (id INTEGER PRIMARY KEY ASC, name TEXT)",
+            "CREATE TABLE node_inbound (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, name TEXT)",
+        ] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(sql).unwrap();
+            ensure_inbound_autoincrement(&conn).unwrap();
+            let stored: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'node_inbound'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                stored.to_ascii_uppercase().contains("AUTOINCREMENT"),
+                "{sql} -> {stored}"
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_schema_failure_rolls_back_and_retry_converges() {
+        // A legacy object squatting on a table name: the DDL
+        // batch's CREATE TABLE IF NOT EXISTS node is a no-op
+        // over the view, then ensure_node_columns fails
+        // ALTERing it — midway through the migration, after
+        // earlier tables ("user", …) were already created.
+        // The whole migration must roll back, not half-apply.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIEW node AS SELECT 1 AS id;")
+            .unwrap();
+        assert!(migrate_schema(&conn).is_err());
+        // No half-migrated schema left behind: only the
+        // pre-existing view remains, and the connection is
+        // back in autocommit (not stuck in a transaction).
+        assert!(conn.is_autocommit());
+        let objects: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT type, name FROM sqlite_master
+                 WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(objects, vec![("view".into(), "node".into())]);
+        // Fix the cause and retry: converges, and a further
+        // boot is a no-op.
+        conn.execute_batch("DROP VIEW node;").unwrap();
+        migrate_schema(&conn).unwrap();
+        migrate_schema(&conn).unwrap();
+        assert!(conn.is_autocommit());
+        let user_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'user'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(user_table, 1);
+    }
+
+    #[test]
+    fn migrate_schema_rebuilds_legacy_inbound_autoincrement() {
+        // Full migrate_schema path (not just the rebuild
+        // helper): a legacy node_inbound without
+        // AUTOINCREMENT, carrying a row the SS2022 repair
+        // rewrites inside the main transaction, must come
+        // out rebuilt with data + repair intact and ids
+        // never reused.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_inbound (
+                id INTEGER PRIMARY KEY,
+                kernel_id INTEGER NOT NULL DEFAULT 0,
+                node_id INTEGER NOT NULL DEFAULT 0,
+                protocol TEXT NOT NULL DEFAULT '',
+                settings TEXT NOT NULL DEFAULT '{}',
+                source_id INTEGER NOT NULL DEFAULT 0,
+                updated_time INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO node_inbound (id, kernel_id, node_id, protocol, settings)
+                VALUES (7, 1, 1, 'shadowsocks', '{}');",
+        )
+        .unwrap();
+        migrate_schema(&conn).unwrap();
+        // Idempotent second boot.
+        migrate_schema(&conn).unwrap();
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'table' AND name = 'node_inbound'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.to_ascii_uppercase().contains("AUTOINCREMENT"), "{sql}");
+        // The repair (inside the main transaction) survived
+        // the rebuild: a generated SS2022 password is stored.
+        let settings: String = conn
+            .query_row(
+                "SELECT settings FROM node_inbound WHERE id = 7",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&settings).unwrap();
+        assert!(
+            settings["password"].as_str().is_some_and(|p| !p.is_empty()),
+            "{settings}"
+        );
+        conn.execute("DELETE FROM node_inbound WHERE id = 7", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO node_inbound (protocol) VALUES ('vless')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 8);
     }
 
     #[test]

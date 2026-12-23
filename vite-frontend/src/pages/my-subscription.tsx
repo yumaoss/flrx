@@ -7,6 +7,7 @@ import {
   resetUserSubscription,
   type UserSubscription,
 } from "@/api";
+import { showSyncResult } from "@/api/sync-warning";
 import { AnimatedPage } from "@/components/animated-page";
 import { SubTrafficStats } from "@/components/lazy-charts";
 import { PageLoadingState } from "@/components/page-state";
@@ -115,7 +116,7 @@ export default function MySubscriptionPage() {
 
         return;
       }
-      toast.success(t("已重置链接与凭据，请在客户端重新导入订阅"));
+      showSyncResult(res, t("已重置链接与凭据，请在客户端重新导入订阅"));
       if (res.data) {
         setItems((prev) =>
           prev.map((item) => (item.id === s.id ? res.data : item)),

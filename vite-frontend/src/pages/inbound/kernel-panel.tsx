@@ -41,6 +41,7 @@ import {
   getKernelVersions,
   installKernel,
 } from "@/api";
+import { showSyncResult } from "@/api/sync-warning";
 import { Button } from "@/shadcn-bridge/heroui/button";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 import { Input } from "@/shadcn-bridge/heroui/input";
@@ -187,12 +188,15 @@ export function KernelPanel({
     setInstallOpen(true);
   };
 
+  const installingRef = useRef(false);
   const doInstall = async () => {
+    if (installingRef.current) return;
     if (!installForm.nodeId) {
       toast.error(t("请选择服务器"));
 
       return;
     }
+    installingRef.current = true;
     setInstalling(true);
     try {
       const res = await installKernel({
@@ -202,13 +206,14 @@ export function KernelPanel({
       });
 
       if (res.code === 0) {
-        toast.success(t("内核已安装并启动"));
+        showSyncResult(res, t("内核已安装并启动"));
         setInstallOpen(false);
       } else {
         toast.error(res.msg || t("安装失败"), { duration: 8000 });
       }
       onChanged();
     } finally {
+      installingRef.current = false;
       setInstalling(false);
     }
   };
@@ -222,7 +227,7 @@ export function KernelPanel({
       const res = await controlKernel(k.id, action);
 
       if (res.code === 0) {
-        toast.success(t("操作成功"));
+        showSyncResult(res, t("操作成功"));
       } else {
         toast.error(res.msg || t("操作失败"));
       }
@@ -273,7 +278,7 @@ export function KernelPanel({
       const res = await controlKernel(removeTarget.id, "remove", force);
 
       if (res.code === 0) {
-        toast.success(t("已卸载"));
+        showSyncResult(res, t("已卸载"));
         setRemoveTarget(null);
         onChanged();
       } else {

@@ -3,6 +3,66 @@
  * Supports `{var}` placeholder interpolation via `t(key, vars)`.
  */
 export const EN_DICT: Record<string, string> = {
+  "存量预检发现 {issues} 条问题（涉及 {count} 个入站、{kernels} 个内核级问题）":
+    "Stock precheck found {issues} issue(s) across {count} inbound(s) and {kernels} kernel-level problem(s)",
+  "存量预检请求失败，无法确认存量配置是否可同步":
+    "The stock precheck request failed; whether existing configs can sync is unknown",
+  "（预检请求失败，结果可能过期）":
+    " (precheck request failed; results may be stale)",
+  "预检范围：启用内核上的 {checked} 个启用入站（禁用内核与禁用入站不检查）。":
+    "Precheck scope: {checked} enabled inbound(s) on enabled kernels (disabled kernels and inbounds are not checked). ",
+  "同步阻断类会让对应内核同步卡住（旧配置仍在运行）；启动失败类下发后内核可能起不来；提示类同步时自愈。请逐个编辑清理。":
+    "Sync-blocking issues stall their kernel (the previous config keeps running); start-failure issues may keep the kernel from starting after dispatch; notices self-heal on sync. Edit each one to clean it up.",
+  "[同步阻断] ": "[sync-block] ",
+  "[启动失败] ": "[start-failure] ",
+  "[提示] ": "[notice] ",
+  内核级: "kernel-level",
+  "存量预检通过：检查了 {checked} 个启用入站，未发现问题。":
+    "Stock precheck passed: {checked} enabled inbound(s) checked, no issues found. ",
+  "内核级问题涉及 {kernels} 个内核。":
+    "Kernel-level problems span {kernels} kernel(s). ",
+  "分类：{parts}。": "By category: {parts}. ",
+  "同步阻断 {n} 条": "{n} sync-blocking",
+  "启动失败 {n} 条": "{n} start-failure",
+  "提示 {n} 条": "{n} notice(s)",
+  "其他 {n} 条": "{n} other",
+  "预检未覆盖范围（通过不代表以下方面无问题）":
+    "What the precheck does not cover (passing does not prove these are fine)",
+  "（以下为上次预检结果，可能过期）":
+    " (from the last precheck result; may be stale)",
+  "预检范围：{scope}。": "Precheck scope: {scope}. ",
+  "后端未返回预检覆盖范围说明，未覆盖项未知。":
+    "The backend returned no precheck coverage statement; what is not covered is unknown.",
+  "问题列表未完整返回（共 {issues} 条，列出 {listed} 条）。":
+    "The issue list was not returned in full ({listed} of {issues} listed).",
+  "敏感/危险项共 {n} 项": "{n} sensitive/dangerous item(s) in total",
+  "（列表已截断，仅列出前 {listed} 项）":
+    " (list truncated; only the first {listed} are listed)",
+  "无敏感/危险项。": "No sensitive/dangerous items.",
+  // Server-sent precheck coverage strings (routes/kernel.rs).
+  "启用内核上的启用入站（另含孤儿入站与启用端口复用）；禁用内核与禁用入站不检查":
+    "enabled inbounds on enabled kernels (plus orphan inbounds and enabled port-mux); disabled kernels and inbounds are not checked",
+  "禁用内核/禁用入站的存量问题（启用后才同步、才检查）":
+    "stock problems on disabled kernels/inbounds (only synced and checked once enabled)",
+  "外部/远程源节点（不在本机内核渲染范围内）":
+    "external/remote-source nodes (outside local kernel rendering)",
+  "节点在线状态与 agent 实际下发/应用结果":
+    "node online state and whether the agent actually received/applied the config",
+  "内核二进制实际下载（仅校验 pinned 下载规格存在，不联网下载）":
+    "actually downloading kernel binaries (only that a pinned download spec exists is checked; nothing is fetched)",
+  "节点上证书文件存在性/过期与 ACME 实际签发":
+    "certificate files on the node, their expiry, and actual ACME issuance",
+  "内核进程实际启动结果（端口被节点上其他进程占用等运行时冲突）":
+    "whether the kernel process actually starts (runtime conflicts such as a port taken by another process on the node)",
+  "预计有 {n} 项导入失败（确认导入后这些行不会写入）":
+    "{n} item(s) would fail to import (these rows will not be written)",
+  "有 {n} 项导入失败，未写入（其余已导入）":
+    "{n} item(s) failed to import and were not written (the rest imported)",
+  "另有 {n} 项未列出": "and {n} more not listed",
+  部分跳过: "partially skipped",
+  降级提示: "degraded notes",
+  "导入完成，但有 {n} 项失败，未写入":
+    "Import finished, but {n} item(s) failed and were not written",
   入口自动切换: "Entry Failover",
   入口域名: "Entry hostname",
   "TCP 探测端口": "TCP probe port",

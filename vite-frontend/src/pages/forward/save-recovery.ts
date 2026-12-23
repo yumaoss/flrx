@@ -1,5 +1,5 @@
 import { getForwardList, getInboundRelays } from "@/api";
-import { NETWORK_LOST } from "@/api/error-message";
+import { isAmbiguousFailure } from "@/api/error-message";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const RETRY_DELAYS_MS = [2000, 3000, 5000];
@@ -9,14 +9,9 @@ const RETRY_DELAYS_MS = [2000, 3000, 5000];
  * whole-process realm restart, Axios timeout, or proxy 502/504/524).
  */
 export function isLostOrTimedOut(res: { code: number; msg: string }): boolean {
-  if (res.code !== -1) {
-    return false;
-  }
-
-  return (
-    res.msg === NETWORK_LOST ||
-    /timeout|502|503|504|520|522|524/i.test(res.msg || "")
-  );
+  // Includes the Chinese 请求超时 message Network resolves
+  // timeouts with — an English /timeout/ test alone missed it.
+  return isAmbiguousFailure(res);
 }
 
 /**

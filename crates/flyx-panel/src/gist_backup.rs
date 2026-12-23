@@ -667,6 +667,64 @@ async fn remote_content_hash(
     }
 }
 
+/// Export the backup payload for a Gist upload. With a backup
+/// password the payload is encrypted into an envelope by
+/// `build_gist_content` before it leaves the panel, so it must be
+/// the full-fidelity export carrying real secrets (a masked secret
+/// inside the envelope would restore as a mask, i.e. lost). Without
+/// a password the Gist file is plaintext, so the masked export is
+/// the only safe one. This dispatch is the single place that pairs
+/// the two; do not inline either export in the upload path.
+async fn gist_backup_export(
+    state: &AppState,
+    auth: &Option<Extension<AuthUser>>,
+    password: Option<&str>,
+) -> axum::response::Response {
+    if password.is_some() {
+        backup_export_for_encrypted_envelope(State(state.clone()), auth.clone(), Json(json!({})))
+            .await
+            .into_response()
+    } else {
+        backup_export(State(state.clone()), auth.clone(), Json(json!({})))
+            .await
+            .into_response()
+    }
+}
+
+/// The exact Gist file content for an exported payload: an
+/// encrypted envelope (real secrets inside, none readable outside)
+/// when a backup password is set, otherwise the plaintext export
+/// as-is (already secret-masked by `gist_backup_export`'s dispatch).
+fn build_gist_content(
+    plain: &[u8],
+    payload: &Value,
+    password: Option<&str>,
+) -> Result<String, String> {
+    match password {
+        Some(pw) => {
+            let envelope = encrypt_backup(plain, pw)
+                .map_err(|e| format!("备份加密失败: {e}（口令至少 8 位）"))?;
+            let mut outer = serde_json::to_value(&envelope).unwrap_or_else(|_| json!({}));
+            if let Value::Object(ref mut obj) = outer {
+                obj.insert("encrypted".into(), json!(true));
+                for key in ["containsSecrets", "secretsMasked", "sensitiveCategories"] {
+                    if let Some(v) = payload.get(key) {
+                        obj.insert(key.into(), v.clone());
+                    }
+                }
+                obj.insert(
+                    "exportedAt".into(),
+                    json!(Utc::now().timestamp_millis()),
+                );
+            }
+            serde_json::to_string_pretty(&outer)
+                .map_err(|_| "生成加密备份失败".to_string())
+        }
+        None => String::from_utf8(plain.to_vec())
+            .map_err(|_| "生成备份内容失败（格式无效）".to_string()),
+    }
+}
+
 async fn upload_inner(
     state: &AppState,
     auth: &Option<Extension<AuthUser>>,
@@ -684,17 +742,9 @@ async fn upload_inner(
     };
 
     // With a backup password the payload is encrypted below, so it
-    // may carry real secrets; without one it is a plaintext Gist
-    // backup and secrets must stay masked.
-    let response = if password.is_some() {
-        backup_export_for_encrypted_envelope(State(state.clone()), auth.clone(), Json(json!({})))
-            .await
-            .into_response()
-    } else {
-        backup_export(State(state.clone()), auth.clone(), Json(json!({})))
-            .await
-            .into_response()
-    };
+    // carries real secrets inside the envelope; without one it is a
+    // plaintext Gist backup and secrets stay masked.
+    let response = gist_backup_export(state, auth, password.as_deref()).await;
     if !response.status().is_success() {
         return Err("生成备份内容失败".into());
     }
@@ -762,30 +812,7 @@ async fn upload_inner(
         }
     }
 
-    let content = match &password {
-        Some(pw) => {
-            let envelope = encrypt_backup(&plain, pw)
-                .map_err(|e| format!("备份加密失败: {e}（口令至少 8 位）"))?;
-            let mut outer = serde_json::to_value(&envelope).unwrap_or_else(|_| json!({}));
-            if let Value::Object(ref mut obj) = outer {
-                obj.insert("encrypted".into(), json!(true));
-                if let Some(v) = payload.get("containsSecrets") {
-                    obj.insert("containsSecrets".into(), v.clone());
-                }
-                if let Some(v) = payload.get("sensitiveCategories") {
-                    obj.insert("sensitiveCategories".into(), v.clone());
-                }
-                obj.insert(
-                    "exportedAt".into(),
-                    json!(Utc::now().timestamp_millis()),
-                );
-            }
-            serde_json::to_string_pretty(&outer)
-                .map_err(|_| "生成加密备份失败".to_string())?
-        }
-        None => String::from_utf8(plain.to_vec())
-            .map_err(|_| "生成备份内容失败（格式无效）".to_string())?,
-    };
+    let content = build_gist_content(&plain, &payload, password.as_deref())?;
     if content.len() > MAX_BACKUP_BYTES {
         return Err("备份内容过大，无法上传到 Gist".into());
     }
@@ -1418,5 +1445,92 @@ mod tests {
         assert!(cfgs.contains_key("notify_telegram_bot_token"));
         assert!(!cfgs.contains_key("gist_backup_token"));
         assert!(!cfgs.contains_key("backup_gist_password"));
+    }
+
+    #[tokio::test]
+    async fn encrypted_gist_backup_carries_real_secrets_plaintext_stays_masked() {
+        // Regression: the encrypted Gist path must export through
+        // backup_export_for_encrypted_envelope, or the envelope
+        // wraps masked secrets and a restore loses them; the
+        // plaintext path must stay masked.
+        let (pool, jwt_secret) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = crate::config::PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt_secret.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt_secret);
+        let bot_token = "123456:real-gist-bot-token";
+        let node_secret = "real-gist-node-secret-0123456789";
+        {
+            let conn = state.db.get().unwrap();
+            // Stored as production stores it: master-key encrypted.
+            let enc = state
+                .master_key
+                .encrypt_config_value("notify_telegram_bot_token", bot_token)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO vite_config (name, value, time) VALUES ('notify_telegram_bot_token', ?1, 0)",
+                params![enc],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node (name, secret, server_ip, created_time)
+                 VALUES ('n1', ?1, '192.0.2.1', 0)",
+                params![node_secret],
+            )
+            .unwrap();
+        }
+
+        let export = |password: Option<&'static str>| {
+            let state = state.clone();
+            async move {
+                let response = gist_backup_export(&state, &None, password).await;
+                assert!(response.status().is_success());
+                axum::body::to_bytes(response.into_body(), MAX_BACKUP_BYTES)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Encrypted: real secrets inside the envelope, none readable
+        // in the Gist file content itself.
+        let password = "gist-backup-password";
+        let plain = export(Some(password)).await;
+        let payload: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(payload["containsSecrets"], true);
+        assert_eq!(payload["secretsMasked"], false);
+        assert_eq!(payload["configs"]["notify_telegram_bot_token"], bot_token);
+        let content = build_gist_content(&plain, &payload, Some(password)).unwrap();
+        assert!(!content.contains(bot_token), "secret readable in Gist file");
+        assert!(!content.contains(node_secret), "secret readable in Gist file");
+        let outer: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(outer["encrypted"], true);
+        assert_eq!(outer["containsSecrets"], true);
+        assert_eq!(outer["secretsMasked"], false);
+        let envelope: BackupEnvelope = serde_json::from_value(outer).unwrap();
+        let inner = decrypt_backup(&envelope, password).unwrap();
+        let inner: Value = serde_json::from_slice(&inner).unwrap();
+        assert_eq!(inner["configs"]["notify_telegram_bot_token"], bot_token);
+        assert_eq!(inner["nodes"][0]["secret"], node_secret);
+
+        // Plaintext: same data, secrets masked, no envelope.
+        let plain = export(None).await;
+        let payload: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(payload["containsSecrets"], false);
+        assert_eq!(payload["secretsMasked"], true);
+        let content = build_gist_content(&plain, &payload, None).unwrap();
+        assert!(!content.contains(bot_token), "secret leaked in plaintext Gist");
+        assert!(!content.contains(node_secret), "secret leaked in plaintext Gist");
+        let payload: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(payload["configs"]["notify_telegram_bot_token"], "********");
+        assert_eq!(payload["nodes"][0]["secret"], "********");
     }
 }

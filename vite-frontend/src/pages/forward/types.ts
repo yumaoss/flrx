@@ -4,7 +4,6 @@ import type { BatchOperationFailure } from "@/api/types";
 export interface Forward {
   id: number;
   name: string;
-  forwardMode?: "agent" | "nftables";
   tunnelId: number;
   tunnelName: string;
   tunnelType?: number;
@@ -25,15 +24,11 @@ export interface Forward {
   userName?: string;
   userId?: number;
   inx?: number;
-  proxyProtocol?: number;
-  proxyProtocolReceive?: number;
-  proxyProtocolSend?: number;
 }
 
 export interface Tunnel {
   id: number;
   name: string;
-  forwardMode?: "agent" | "nftables";
   type?: number;
   inIp?: string;
   inNodeId?: number | Array<{ nodeId: number }>;
@@ -69,9 +64,6 @@ export interface ForwardForm {
   remoteAddr: string;
   interfaceName?: string;
   strategy: string;
-  proxyProtocol?: number;
-  proxyProtocolReceive?: number;
-  proxyProtocolSend?: number;
 }
 
 export interface ForwardUserGroup {

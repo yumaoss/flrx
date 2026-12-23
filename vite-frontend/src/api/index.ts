@@ -58,6 +58,24 @@ import { clearSession } from "@/utils/session";
 
 export type ReleaseChannel = "stable" | "dev";
 
+/**
+ * Batch endpoints apply items sequentially server-side (each with
+ * its own agent/kernel sync), so a flat 30s default timed out
+ * mid-batch and reported failure for work that kept going.
+ * Scale with the batch, capped like batch node upgrade (15m).
+ */
+const batchTimeout = (count: number) =>
+  Math.min(15 * 60 * 1000, 300 * 1000 + count * 30 * 1000);
+
+/**
+ * Saves that re-sync every kernel sequentially backend-side
+ * (sync_all_kernels: one KernelApply per kernel, each waiting up
+ * to 120s on its agent) or chain-referencer kernels after the
+ * primary sync. The 30s Network default reported failure for
+ * saves that had landed and were still delivering.
+ */
+const SYNC_TIMEOUT = 300 * 1000;
+
 // 登陆相关接口
 export interface LoginData {
   username: string;
@@ -138,7 +156,12 @@ export const getGithubStatus = () =>
 export const beginGithubLogin = (redirectUri: string) =>
   Network.post<{ url: string }>("/user/github/login/begin", { redirectUri });
 export const finishGithubLogin = (code: string, state: string) =>
-  Network.post<LoginResponse>("/user/github/login/finish", { code, state });
+  Network.post<LoginResponse>(
+    "/user/github/login/finish",
+    { code, state },
+    // Token exchange + profile fetch are sequential 15s backend calls.
+    { timeout: 60 * 1000 },
+  );
 export const getGithubInfo = () =>
   Network.post<GithubInfo>("/user/github/info");
 export const beginGithubBind = (redirectUri: string, password: string) =>
@@ -147,7 +170,11 @@ export const beginGithubBind = (redirectUri: string, password: string) =>
     password,
   });
 export const finishGithubBind = (code: string, state: string) =>
-  Network.post<{ login: string }>("/user/github/bind/finish", { code, state });
+  Network.post<{ login: string }>(
+    "/user/github/bind/finish",
+    { code, state },
+    { timeout: 60 * 1000 },
+  );
 export interface TotpStatus {
   enabled: boolean;
   recoveryRemaining: number;
@@ -208,7 +235,7 @@ export const updateNodeBilling = (data: {
   expiryTime: number;
 }) => Network.post("/node/billing", data);
 export const updateNode = (data: NodeMutationPayload) =>
-  Network.post("/node/update", data);
+  Network.post("/node/update", data, { timeout: SYNC_TIMEOUT });
 /** Outcome of uninstalling the agent while deleting a server. */
 export type NodeUninstallOutcome = "done" | "pending" | "unsupported";
 export interface NodeDeleteResult {
@@ -225,7 +252,11 @@ export interface NodeBatchDeleteResult {
 }
 /** `uninstall` also removes the agent and what it installed on the server. */
 export const deleteNode = (id: number, uninstall = false) =>
-  Network.post<NodeDeleteResult>("/node/delete", { id, uninstall });
+  Network.post<NodeDeleteResult>(
+    "/node/delete",
+    { id, uninstall },
+    { timeout: SYNC_TIMEOUT },
+  );
 /** Rotating evicts the live agent session; the returned secret must be
  * put into the agent config (or a fresh install command) to reconnect. */
 export const rotateNodeSecret = (id: number) =>
@@ -316,8 +347,9 @@ export const refreshAgentCache = (version?: string) =>
     version ? { version } : {},
     { timeout: 5 * 60 * 1000 },
   );
+// Backend waits up to 120s for the agent rollback command.
 export const rollbackNode = (id: number) =>
-  Network.post("/node/rollback", { id });
+  Network.post("/node/rollback", { id }, { timeout: 180 * 1000 });
 
 export interface NodeTuneSetting {
   key: string;
@@ -412,16 +444,18 @@ export const nodeTune = (
     { id, action, ...options },
     { timeout: 40 * 1000 },
   );
+// Agent commands wait 10-20s backend-side and queue behind the
+// per-node nft sync lock, so the 30s default could fire first.
 export const testNodeNftables = (nodeId: number) =>
-  Network.post("/node/nftables/test", { nodeId });
+  Network.post("/node/nftables/test", { nodeId }, { timeout: 60 * 1000 });
 export const reconcileNodeNftables = (nodeId: number) =>
-  Network.post("/node/nftables/reconcile", { nodeId });
+  Network.post("/node/nftables/reconcile", { nodeId }, { timeout: 120 * 1000 });
 export const clearNodeNftables = (nodeId: number) =>
-  Network.post("/node/nftables/clear", { nodeId });
+  Network.post("/node/nftables/clear", { nodeId }, { timeout: 60 * 1000 });
 
 // 隧道CRUD操作 - 全部使用POST请求
 export const createTunnel = (data: TunnelMutationPayload) =>
-  Network.post("/tunnel/create", data);
+  Network.post("/tunnel/create", data, { timeout: 300 * 1000 });
 export const getTunnelList = () =>
   Network.post<TunnelApiItem[]>("/tunnel/list");
 export const getTunnelById = (id: number) =>
@@ -477,6 +511,7 @@ export const deleteTunnelWithForwards = (data: {
   Network.post<TunnelDeleteWithForwardsApiData | BatchOperationResult>(
     "/tunnel/delete-with-forwards",
     data,
+    { timeout: SYNC_TIMEOUT },
   );
 export const previewBatchTunnelDelete = (ids: number[]) =>
   Network.post<TunnelBatchDeletePreviewApiData>(
@@ -493,6 +528,7 @@ export const batchDeleteTunnelsWithForwards = (data: {
   Network.post<TunnelBatchDeleteWithForwardsApiData>(
     "/tunnel/batch-delete-with-forwards",
     data,
+    { timeout: batchTimeout(data.ids.length) },
   );
 export const diagnoseTunnel = (tunnelId: number) =>
   Network.post<TunnelDiagnosisApiData>(
@@ -507,7 +543,7 @@ export const updateTunnelOrder = (data: {
 export const batchAssignUserTunnel = (data: {
   userId: number;
   tunnels: Array<{ tunnelId: number; speedId?: number | null }>;
-}) => Network.post("/tunnel/user/batch-assign", data);
+}) => Network.post("/tunnel/user/batch-assign", data, { timeout: 120 * 1000 });
 export const userTunnel = () =>
   Network.post<UserTunnelApiItem[]>("/tunnel/user/tunnel");
 
@@ -608,8 +644,15 @@ export const getUserList = () => Network.post<UserApiItem[]>("/user/list");
 export const createUser = (data: UserMutationPayload) =>
   Network.post<{ id: number }>("/user/create", data);
 export const updateUser = (data: UserMutationPayload) =>
-  Network.post("/user/update", data);
-export const deleteUser = (id: number) => Network.post("/user/delete", { id });
+  Network.post<{ id: number; syncError?: string }>("/user/update", data, {
+    timeout: SYNC_TIMEOUT,
+  });
+export const deleteUser = (id: number) =>
+  Network.post<{ id: number; removed?: boolean; syncError?: string }>(
+    "/user/delete",
+    { id },
+    { timeout: SYNC_TIMEOUT },
+  );
 export const resetUserFlow = (data: { id: number; type?: number }) =>
   Network.post("/user/reset", data);
 export const getUserPackage = () =>
@@ -617,7 +660,11 @@ export const getUserPackage = () =>
 export const getUserSubscriptions = () =>
   Network.post<UserSubscription[]>("/user/subscriptions");
 export const resetUserSubscription = (id: number) =>
-  Network.post<UserSubscription>("/user/subscription/reset", { id });
+  Network.post<UserSubscription & { syncError?: string }>(
+    "/user/subscription/reset",
+    { id },
+    { timeout: SYNC_TIMEOUT },
+  );
 export const getUserSubscriptionTraffic = (
   id: number,
   range: SubTrafficRange,
@@ -636,9 +683,15 @@ export const getConfigByName = (name: string) =>
 export const getPublicConfigByName = (name: string) =>
   Network.post<{ name: string; value: string }>("/public/config/get", { name });
 export const updateConfigs = (configMap: Record<string, string>) =>
-  Network.post("/config/update", configMap);
+  Network.post<{ syncError?: string }>("/config/update", configMap, {
+    timeout: SYNC_TIMEOUT,
+  });
 export const updateConfig = (name: string, value: string) =>
-  Network.post("/config/update-single", { name, value });
+  Network.post<{ syncError?: string }>(
+    "/config/update-single",
+    { name, value },
+    { timeout: SYNC_TIMEOUT },
+  );
 
 export const getStorageSummary = () =>
   Network.get<StorageSummaryApiData>("/system/storage");
@@ -669,10 +722,7 @@ export const checkSystemUpgrade = (channel: ReleaseChannel = "stable") =>
 
 /** Starts an in-panel self-upgrade (admin only); returns as soon as the
  * upgrade is accepted — progress is polled via getSystemUpgradeStatus. */
-export const startSystemUpgrade = (
-  version: string,
-  confirmDowngrade = false,
-) =>
+export const startSystemUpgrade = (version: string, confirmDowngrade = false) =>
   Network.post<SystemUpgradeStatusApiData>(
     "/system/upgrade",
     { version, confirmDowngrade },
@@ -688,12 +738,13 @@ export const getSystemUpgradeStatus = () =>
     { timeout: 10000 },
   );
 
-
-export const exportBackupData = () => Network.post("/backup/export");
+// Same budget as the Gist restore wrapping the same import.
+export const exportBackupData = () =>
+  Network.post("/backup/export", {}, { timeout: 120000 });
 export const importBackupData = (data: BackupImportPayload) =>
-  Network.post("/backup/import", data);
+  Network.post("/backup/import", data, { timeout: 120000 });
 export const restoreBackupData = (data: BackupImportPayload) =>
-  Network.post("/backup/restore", data);
+  Network.post("/backup/restore", data, { timeout: 120000 });
 
 /** Backups uploaded to a private GitHub Gist (see gist_backup.go). */
 export interface GistBackupStatus {
@@ -733,7 +784,13 @@ export const uploadGistBackup = () =>
     status: GistBackupStatus;
   }>("/backup/gist/upload", {}, { timeout: 120000 });
 export const getGistBackupVersions = () =>
-  Network.post<GistBackupVersion[]>("/backup/gist/versions");
+  Network.post<GistBackupVersion[]>(
+    "/backup/gist/versions",
+    {},
+    {
+      timeout: 120000,
+    },
+  );
 export interface GistRestorePreview {
   preview: boolean;
   encrypted: boolean;
@@ -746,6 +803,9 @@ export interface GistRestorePreview {
   requiresSensitiveConfirm?: boolean;
   staleWarning?: string | null;
   downgradeBlocked: boolean;
+  /** Present on the actual restore (wraps /backup/import). */
+  importErrors?: Array<{ kind?: string; error?: string }>;
+  importErrorCount?: number;
 }
 export const restoreGistBackup = (data: {
   version: string;
@@ -765,23 +825,66 @@ export const checkCaptcha = () => Network.post("/captcha/check");
 
 // 批量操作接口
 export const batchDeleteForwards = (ids: number[]) =>
-  Network.post<BatchOperationResult>("/forward/batch-delete", { ids });
+  Network.post<BatchOperationResult>(
+    "/forward/batch-delete",
+    { ids },
+    {
+      timeout: batchTimeout(ids.length),
+    },
+  );
 export const batchPauseForwards = (ids: number[]) =>
-  Network.post<BatchOperationResult>("/forward/batch-pause", { ids });
+  Network.post<BatchOperationResult>(
+    "/forward/batch-pause",
+    { ids },
+    {
+      timeout: batchTimeout(ids.length),
+    },
+  );
 export const batchResumeForwards = (ids: number[]) =>
-  Network.post<BatchOperationResult>("/forward/batch-resume", { ids });
+  Network.post<BatchOperationResult>(
+    "/forward/batch-resume",
+    { ids },
+    {
+      timeout: batchTimeout(ids.length),
+    },
+  );
 export const batchDeleteTunnels = (ids: number[]) =>
-  Network.post<BatchOperationResult>("/tunnel/batch-delete", { ids });
+  Network.post<BatchOperationResult>(
+    "/tunnel/batch-delete",
+    { ids },
+    {
+      timeout: batchTimeout(ids.length),
+    },
+  );
 export const batchDeleteNodes = (ids: number[], uninstall = false) =>
-  Network.post<NodeBatchDeleteResult>("/node/batch-delete", { ids, uninstall });
+  Network.post<NodeBatchDeleteResult>(
+    "/node/batch-delete",
+    { ids, uninstall },
+    { timeout: batchTimeout(ids.length) },
+  );
 export const batchRedeployForwards = (ids: number[]) =>
-  Network.post<BatchOperationResult>("/forward/batch-redeploy", { ids });
+  Network.post<BatchOperationResult>(
+    "/forward/batch-redeploy",
+    { ids },
+    {
+      timeout: batchTimeout(ids.length),
+    },
+  );
 export const batchRedeployTunnels = (ids: number[]) =>
-  Network.post<BatchOperationResult>("/tunnel/batch-redeploy", { ids });
+  Network.post<BatchOperationResult>(
+    "/tunnel/batch-redeploy",
+    { ids },
+    {
+      timeout: batchTimeout(ids.length),
+    },
+  );
 export const batchChangeTunnel = (data: {
   forwardIds: number[];
   targetTunnelId: number;
-}) => Network.post<BatchOperationResult>("/forward/batch-change-tunnel", data);
+}) =>
+  Network.post<BatchOperationResult>("/forward/batch-change-tunnel", data, {
+    timeout: batchTimeout(data.forwardIds.length),
+  });
 
 export interface BackupTypes {
   users?: boolean;
@@ -807,14 +910,12 @@ export const exportBackup = async (types: string[] = [], password = "") => {
         "Content-Type": "application/json",
       },
       responseType: "blob",
-      timeout: 60_000,
+      timeout: 120_000,
     },
   );
 
   const blob: Blob =
-    response.data instanceof Blob
-      ? response.data
-      : new Blob([response.data]);
+    response.data instanceof Blob ? response.data : new Blob([response.data]);
   const contentType = String(
     response.headers?.["content-type"] || blob.type || "",
   ).toLowerCase();
@@ -830,7 +931,11 @@ export const exportBackup = async (types: string[] = [], password = "") => {
         msg?: string;
       };
 
-      if (parsed && typeof parsed === "object" && typeof parsed.code === "number") {
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.code === "number"
+      ) {
         if (parsed.code === 401) {
           clearSession();
           if (typeof window !== "undefined") {
@@ -874,7 +979,9 @@ export const exportBackup = async (types: string[] = [], password = "") => {
 };
 
 export const importBackup = (data: BackupImportPayload) =>
-  Network.post<BackupImportResult>("/backup/import", data);
+  Network.post<BackupImportResult>("/backup/import", data, {
+    timeout: 120000,
+  });
 
 export interface AnnouncementData {
   content: string;
@@ -980,7 +1087,11 @@ export const getServiceMonitorLatestResults = () =>
   );
 
 export const runServiceMonitor = (id: number) =>
-  Network.post<ServiceMonitorResultApiItem>("/monitor/services/run", { id });
+  Network.post<ServiceMonitorResultApiItem>(
+    "/monitor/services/run",
+    { id },
+    { timeout: 90 * 1000 },
+  );
 
 export const getMonitorNodes = () =>
   Network.get<MonitorNodeApiItem[]>("/monitor/nodes");
@@ -1001,12 +1112,20 @@ export const installKernel = (data: {
   nodeId: number;
   kernelType: string;
   version: string;
-}) => Network.post("/kernel/install", data, { timeout: 300 * 1000 });
+}) =>
+  Network.post<{ id: number; syncError?: string }>("/kernel/install", data, {
+    timeout: 300 * 1000,
+  });
 export const controlKernel = (
   id: number,
   action: "start" | "stop" | "restart" | "remove",
   force = false,
-) => Network.post("/kernel/control", { id, action, force });
+) =>
+  Network.post<{ id?: number; removed?: boolean; syncError?: string }>(
+    "/kernel/control",
+    { id, action, force },
+    { timeout: 60 * 1000 },
+  );
 export const getKernelLogs = (id: number) =>
   Network.post<KernelStateApiData>("/kernel/logs", { id });
 export const getNodePortMux = (nodeId: number) =>
@@ -1014,26 +1133,98 @@ export const getNodePortMux = (nodeId: number) =>
 export const getNodePortMuxList = () =>
   Network.post<NodePortMuxApiData[]>("/node/port-mux/list");
 export const saveNodePortMux = (data: NodePortMuxSavePayload) =>
-  Network.post<NodePortMuxApiData>("/node/port-mux/save", data);
+  Network.post<NodePortMuxApiData & { syncError?: string }>(
+    "/node/port-mux/save",
+    data,
+    { timeout: 60 * 1000 },
+  );
 export const getInboundList = (signal?: AbortSignal) =>
   Network.post<InboundApiItem[]>("/inbound/list", {}, { signal });
+/** One stored inbound whose config the panel can no longer render for its
+ * kernel, so syncing that kernel is stuck on the previous config. */
+export interface InboundPrecheckIssue {
+  nodeId: number;
+  nodeName: string;
+  kernelId: number;
+  kernelType: string;
+  kernelVersion: string;
+  inboundId: number;
+  inboundName: string;
+  protocol: string;
+  /** sync-block = panel refuses to dispatch; start-failure =
+   * dispatched but the kernel may fail to bind; notice = self-heals. */
+  category?: "sync-block" | "start-failure" | "notice";
+  reason: string;
+}
+export interface InboundPrecheckResult {
+  checked: number;
+  issues: InboundPrecheckIssue[];
+  /** Server-authoritative counts (absent on older backends, where
+   * the client derives them from `issues`): `issueCount` is
+   * per-problem, `affectedInboundCount` distinct inbounds,
+   * `kernelLevelIssueCount` inboundId=0 problems and
+   * `affectedKernelCount` the distinct kernels carrying those. */
+  issueCount?: number;
+  /** Issues actually listed (backend caps the list; counts stay
+   * full-set). Absent on older backends. */
+  listedCount?: number;
+  truncated?: boolean;
+  affectedInboundCount?: number;
+  kernelLevelIssueCount?: number;
+  affectedKernelCount?: number;
+  byCategory?: {
+    syncBlock: number;
+    startFailure: number;
+    notice: number;
+    other: number;
+  };
+  /** What the precheck does not prove: a clean result only
+   * covers `scope`, never the `notCovered` items. */
+  coverage?: {
+    scope: string;
+    notCovered: string[];
+  };
+}
+export const getInboundPrecheck = (signal?: AbortSignal) =>
+  // Full stock validation over every enabled inbound/kernel:
+  // on a large stock this outlives the 30s default and the
+  // banner would report stale/failed for a check still running.
+  Network.post<InboundPrecheckResult>(
+    "/inbound/precheck",
+    {},
+    { signal, timeout: 120 * 1000 },
+  );
+// KernelApply alone waits up to 120s backend-side, then chain
+// referencers sync sequentially: the old 120s budget raced the
+// backend and reported timeout for saves that had landed.
 export const createInbound = (data: InboundMutationPayload) =>
-  Network.post<{ id: number }>("/inbound/create", data, {
-    timeout: 120 * 1000,
+  Network.post<{ id: number; syncError?: string }>("/inbound/create", data, {
+    timeout: 300 * 1000,
   });
 export const updateInbound = (data: InboundMutationPayload) =>
-  Network.post<{ id: number }>("/inbound/update", data, {
-    timeout: 120 * 1000,
+  Network.post<{ id: number; syncError?: string }>("/inbound/update", data, {
+    timeout: 300 * 1000,
   });
 export const deleteInbound = (id: number) =>
-  Network.post("/inbound/delete", { id }, { timeout: 120 * 1000 });
+  Network.post<{ id: number; syncError?: string }>(
+    "/inbound/delete",
+    { id },
+    { timeout: 300 * 1000 },
+  );
 export const batchDeleteInbounds = (ids: number[]) =>
-  Network.post<BatchOperationResult>("/inbound/batch-delete", { ids });
+  Network.post<BatchOperationResult>(
+    "/inbound/batch-delete",
+    { ids },
+    {
+      timeout: batchTimeout(ids.length),
+    },
+  );
 export const batchToggleInbounds = (ids: number[], enabled: boolean) =>
-  Network.post<BatchOperationResult>("/inbound/batch-toggle", {
-    ids,
-    enabled,
-  });
+  Network.post<BatchOperationResult>(
+    "/inbound/batch-toggle",
+    { ids, enabled },
+    { timeout: batchTimeout(ids.length) },
+  );
 export interface SubPipeline {
   lines: "" | "relay" | "direct" | "prefer_relay";
   regions: string[];
@@ -1139,9 +1330,14 @@ export const getSubIconLibraryIcons = (url: string) =>
   Network.post<{ name: string; icons: SubIconLibraryIcon[] }>(
     "/subscription/icon-library/icons",
     { url },
+    { timeout: 90 * 1000 },
   );
 export const saveSubIconLibrary = (url: string) =>
-  Network.post<SubIconLibrary[]>("/subscription/icon-library/save", { url });
+  Network.post<SubIconLibrary[]>(
+    "/subscription/icon-library/save",
+    { url },
+    { timeout: 90 * 1000 },
+  );
 export const deleteSubIconLibrary = (url: string) =>
   Network.post<SubIconLibrary[]>("/subscription/icon-library/delete", { url });
 
@@ -1201,11 +1397,17 @@ export const checkSubTemplate = (
     sample: string;
     nodes: number;
     content: string;
-  }>("/subscription/template/check", data);
+  }>("/subscription/template/check", data, { timeout: 90 * 1000 });
 export const saveSubTemplate = (data: SubTemplateDraft) =>
-  Network.post<SubTemplate>("/subscription/template/save", data);
+  Network.post<SubTemplate>("/subscription/template/save", data, {
+    timeout: 90 * 1000,
+  });
 export const refreshSubTemplate = (id: number) =>
-  Network.post<SubTemplate>("/subscription/template/refresh", { id });
+  Network.post<SubTemplate>(
+    "/subscription/template/refresh",
+    { id },
+    { timeout: 90 * 1000 },
+  );
 export const deleteSubTemplate = (id: number) =>
   Network.post("/subscription/template/delete", { id });
 export interface SubRuleGroup {
@@ -1304,10 +1506,21 @@ export const getSubscriptions = (signal?: AbortSignal) =>
     regions: string[];
     ruleGroups: SubRuleGroup[];
   }>("/subscription/list", {}, { signal });
+// Save/delete re-sync every kernel sequentially backend-side.
 export const saveSubscription = (data: SubscriptionDraft) =>
-  Network.post<SubscriptionItem>("/subscription/save", data);
+  Network.post<SubscriptionItem & { syncError?: string }>(
+    "/subscription/save",
+    data,
+    {
+      timeout: 300 * 1000,
+    },
+  );
 export const deleteSubscription = (id: number) =>
-  Network.post("/subscription/delete", { id });
+  Network.post<{ id: number; removed?: boolean; syncError?: string }>(
+    "/subscription/delete",
+    { id },
+    { timeout: 300 * 1000 },
+  );
 export const orderSubscriptions = (ids: number[]) =>
   Network.post("/subscription/order", { ids });
 export const batchSubscriptions = (data: {
@@ -1316,9 +1529,18 @@ export const batchSubscriptions = (data: {
   days?: number;
   group?: string;
   tags?: string[];
-}) => Network.post<{ updated: number }>("/subscription/batch", data);
+}) =>
+  Network.post<{ updated: number; failed?: number; syncError?: string }>(
+    "/subscription/batch",
+    data,
+    { timeout: batchTimeout(data.ids.length) },
+  );
 export const resetSubscription = (id: number) =>
-  Network.post<SubscriptionItem>("/subscription/reset", { id });
+  Network.post<SubscriptionItem & { syncError?: string }>(
+    "/subscription/reset",
+    { id },
+    { timeout: SYNC_TIMEOUT },
+  );
 /** A subscription as the user it is assigned to sees it. */
 export interface UserSubscription {
   id: number;
@@ -1420,6 +1642,23 @@ export interface RemoteSyncResult {
   removed: number;
   kept: number;
   errors: string[];
+  /** Server-authoritative totals expanding `×N` collapses and
+   * entries beyond the bounded lists (absent on older backends,
+   * where the client derives them from the lists). */
+  skippedCount?: number;
+  /** Degraded-but-imported notes, with the reason for each. */
+  warnings?: string[];
+  degradedCount?: number;
+  /** False when sanitize dropped parsed nodes: a degraded note
+   * may belong to a dropped node. */
+  degradedAllImported?: boolean;
+  /** Staged failure: `stockUpdated` says whether the stored
+   * nodes were replaced (kernel delivery failed afterwards) or
+   * the old stock stands. Bare string = legacy backend. */
+  syncError?:
+    | { stage: string; stockUpdated: boolean; message: string }
+    | string
+    | null;
 }
 export const getRemoteSources = () =>
   Network.post<RemoteSourceItem[]>("/subscription/source/list");
@@ -1439,15 +1678,19 @@ export const saveRemoteSource = (data: {
 }) =>
   Network.post<
     RemoteSourceItem | { source: RemoteSourceItem; result: RemoteSyncResult }
-  >("/subscription/source/save", data, { timeout: 60000 });
+  >("/subscription/source/save", data, { timeout: 300 * 1000 });
 export const refreshRemoteSource = (id: number) =>
   Network.post<{ source: RemoteSourceItem; result: RemoteSyncResult }>(
     "/subscription/source/refresh",
     { id },
-    { timeout: 60000 },
+    { timeout: 300 * 1000 },
   );
 export const deleteRemoteSource = (id: number, keepNodes: boolean) =>
-  Network.post("/subscription/source/delete", { id, keepNodes });
+  Network.post<{ id: number; removed?: boolean; syncError?: string }>(
+    "/subscription/source/delete",
+    { id, keepNodes },
+    { timeout: 300 * 1000 },
+  );
 export const resetSubscriptionTraffic = (id: number) =>
   Network.post<SubscriptionItem>("/subscription/reset-traffic", { id });
 export interface SubPreview {
@@ -1528,9 +1771,19 @@ export const getNodeGroups = () =>
     "/subscription/group/list",
   );
 export const saveNodeGroup = (data: NodeGroupDraft) =>
-  Network.post<NodeGroupItem>("/subscription/group/save", data);
+  Network.post<NodeGroupItem & { syncError?: string }>(
+    "/subscription/group/save",
+    data,
+    {
+      timeout: 300 * 1000,
+    },
+  );
 export const deleteNodeGroup = (id: number) =>
-  Network.post("/subscription/group/delete", { id });
+  Network.post<{ id: number; removed?: boolean; syncError?: string }>(
+    "/subscription/group/delete",
+    { id },
+    { timeout: 300 * 1000 },
+  );
 export const orderNodeGroups = (ids: number[]) =>
   Network.post("/subscription/group/order", { ids });
 export const previewNodeGroup = (data: NodeGroupDraft) =>
@@ -1541,7 +1794,10 @@ export const testNotify = (data: {
   telegramChatId: string;
   telegramApiBase: string;
   webhookUrl: string;
-}) => Network.post("/notify/test", data, { timeout: 30000 });
+}) =>
+  // Backend send itself times out at 30s; a 30s client budget
+  // races it and reports timeout for a test that then succeeds.
+  Network.post("/notify/test", data, { timeout: 60 * 1000 });
 export const probeInbounds = (ids: number[] = []) =>
   Network.post<Record<string, InboundProbe>>(
     "/inbound/probe",
@@ -1586,25 +1842,54 @@ export const updateInboundSplit = (data: {
     | "ipv6_only"
     | "prefer_ipv4"
     | "prefer_ipv6";
-}) => Network.post("/inbound/split", data);
+}) =>
+  Network.post<{ id?: number; syncError?: string }>("/inbound/split", data, {
+    timeout: 300 * 1000,
+  });
 export const toggleInbound = (id: number, enabled: boolean) =>
-  Network.post("/inbound/toggle", { id, enabled });
+  Network.post<{ id: number; syncError?: string }>(
+    "/inbound/toggle",
+    { id, enabled },
+    { timeout: 300 * 1000 },
+  );
 export const resetInboundTraffic = (id: number) =>
   Network.post("/inbound/reset-traffic", { id });
 export const regenerateInbound = (id: number) =>
-  Network.post("/inbound/regenerate", { id });
+  Network.post<{ id: number; syncError?: string }>(
+    "/inbound/regenerate",
+    { id },
+    { timeout: 300 * 1000 },
+  );
 export const importInbounds = (
   links: string,
   relayOnly: boolean,
   tags: string[] = [],
 ) =>
-  Network.post<{ created: number[]; errors: string[] }>("/inbound/import", {
-    links,
-    relayOnly,
-    tags,
-  });
+  Network.post<{
+    created: number[];
+    createdCount?: number;
+    errors: string[];
+    /** Server-authoritative totals; see RemoteSyncResult. */
+    skippedCount?: number;
+    warnings?: string[];
+    degradedCount?: number;
+    degradedAllImported?: boolean;
+  }>(
+    "/inbound/import",
+    {
+      links,
+      relayOnly,
+      tags,
+    },
+    // A full subscription file parses + inserts thousands of rows.
+    { timeout: 120 * 1000 },
+  );
 export const setInboundTags = (ids: number[], tags: string[]) =>
-  Network.post("/inbound/tags", { ids, tags });
+  Network.post<{ updated: number; failed: number; warning?: string }>(
+    "/inbound/tags",
+    { ids, tags },
+    { timeout: 120 * 1000 },
+  );
 export const updateExternalInbound = (data: {
   id: number;
   name: string;
@@ -1616,15 +1901,26 @@ export const updateExternalInbound = (data: {
   link?: string;
   remark: string;
   relayOnly: boolean;
-}) => Network.post("/inbound/external/update", data);
+}) =>
+  Network.post<{ id: number; syncError?: string }>(
+    "/inbound/external/update",
+    data,
+    { timeout: SYNC_TIMEOUT },
+  );
 export const getInboundShare = (id: number) =>
   Network.post<InboundShareEntry[]>("/inbound/share", { id });
 export const getSubInfo = (reset = false) =>
-  Network.post<SubInfoApiData>("/inbound/sub/info", { reset });
+  Network.post<SubInfoApiData & { syncError?: string }>(
+    "/inbound/sub/info",
+    { reset },
+    // Only the reset path re-syncs every kernel.
+    reset ? { timeout: SYNC_TIMEOUT } : {},
+  );
 export const rotateClientCredential = (target: "admin" | "global") =>
-  Network.post<{ target: string; rotated: boolean }>(
+  Network.post<{ target: string; rotated: boolean; syncError?: string }>(
     "/inbound/credential/rotate",
     { target },
+    { timeout: SYNC_TIMEOUT },
   );
 export const getInboundRelays = (inboundId: number, signal?: AbortSignal) =>
   Network.post<InboundRelayApiItem[]>(
@@ -1646,9 +1942,13 @@ export const createInboundRelay = (data: {
   name?: string;
   shareHost?: string;
 }) =>
-  Network.post<{ id: number }>("/inbound/relay/create", data, {
-    timeout: 300 * 1000,
-  });
+  Network.post<{ id: number; syncError?: string }>(
+    "/inbound/relay/create",
+    data,
+    {
+      timeout: 300 * 1000,
+    },
+  );
 /** Renames a relay (and its managed forward rule) and changes its share host. */
 export const updateInboundRelay = (data: {
   id: number;
@@ -1656,7 +1956,11 @@ export const updateInboundRelay = (data: {
   shareHost: string;
 }) => Network.post("/inbound/relay/update", data);
 export const deleteInboundRelay = (id: number, force = false) =>
-  Network.post("/inbound/relay/delete", { id, force }, { timeout: 120 * 1000 });
+  Network.post<{ id?: number; removed?: boolean; syncError?: string }>(
+    "/inbound/relay/delete",
+    { id, force },
+    { timeout: 120 * 1000 },
+  );
 
 // ---- public status page (no login) ----
 export interface PublicStatusAvailability {

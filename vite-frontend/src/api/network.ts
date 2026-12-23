@@ -52,6 +52,12 @@ interface ApiResponse<T = unknown> {
 }
 
 interface RequestOptions {
+  /**
+   * Defaults to 30s, enough for reads and plain DB writes. Saves
+   * that wait on agent/kernel delivery or external fetches must
+   * pass a longer budget (see SYNC_TIMEOUT / batchTimeout in
+   * api/index.ts) or they report failure for work still running.
+   */
   timeout?: number;
   /** Cancelling resolves `{code: -2, msg: "", data: null}` — not an error. */
   signal?: AbortSignal;

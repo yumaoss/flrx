@@ -3,6 +3,7 @@ import toast from "react-hot-toast";
 import { X } from "lucide-react";
 
 import { setInboundTags } from "@/api";
+import { showSyncResult } from "@/api/sync-warning";
 import { Button } from "@/shadcn-bridge/heroui/button";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 import { Input } from "@/shadcn-bridge/heroui/input";
@@ -198,7 +199,7 @@ export function TagsModal({
 
         return;
       }
-      toast.success("已保存");
+      showSyncResult(res, "已保存");
       onSaved();
       onClose();
     } finally {

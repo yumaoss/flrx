@@ -2,7 +2,7 @@ use crate::config::PanelConfig;
 use crate::db::{get_config_value, record_audit, set_config_value};
 use crate::middleware::AuthUser;
 use crate::routes::helpers::{
-    bool_field, err_code, err_msg, extract_client_ip, i64_field, ok, ok_empty, str_field,
+    bool_field, err_code, err_msg, extract_client_ip, i64_field, ok, str_field,
     ApiResult,
 };
 use crate::routes::node::is_valid_node_secret;
@@ -108,6 +108,15 @@ fn is_dangerous_config_key(key: &str) -> bool {
             | "app_url"
             | "geodata_files"
             | "captcha_enabled"
+            // Site key pairs with the Turnstile secret; planting a
+            // foreign one breaks captcha verification.
+            | "cloudflare_site_key"
+            // Notification destinations / master switch: enabling
+            // notifications or retargeting the Telegram chat sends
+            // panel events (with stored bot token) elsewhere.
+            | "notify_enabled"
+            | "notify_telegram_chat_id"
+            | "notify_tg_chat_id"
             | "kernel_sha256_overrides"
             | "latency_targets"
             | "region_detect_enabled"
@@ -158,6 +167,37 @@ fn is_importable_config_key(key: &str) -> bool {
 /// stored row) instead of erroring or landing back in vite_config.
 /// Kernel/geodata downloads for panel-channel nodes now go through
 /// the content-addressed panel cache (see crate::kernel_cache).
+/// Canonical config key: trimmed, lowercased, legacy alias
+/// folded. `turnstile_secret_key` was importable/storable but
+/// nothing ever read it (captcha reads
+/// `cloudflare_secret_key`), so a restored backup with only
+/// the legacy name silently broke Turnstile. Case/whitespace
+/// variants were the same bug class: `JWT_SECRET` slipped past
+/// the jwt_secret refusal, `Geodata_Files` past its validator
+/// (stored uppercase, never read), `GLOBAL_SUB_TOKEN` past the
+/// credential-sync trigger. Every read/write path
+/// (settings save/get/list, backup import/export)
+/// canonicalizes; the startup migration in master_key moves
+/// stored legacy/variant secret rows. The one exception is
+/// `status_theme_src_<short>`: the short id is a theme slug
+/// whose case is part of its identity, so only the prefix is
+/// lowercased.
+fn canonical_config_key(key: &str) -> String {
+    let trimmed = key.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "turnstile_secret_key" {
+        return "cloudflare_secret_key".to_string();
+    }
+    if let Some(suffix) = lower.strip_prefix("status_theme_src_") {
+        let _ = suffix;
+        return format!(
+            "status_theme_src_{}",
+            &trimmed["status_theme_src_".len()..]
+        );
+    }
+    lower
+}
+
 fn is_legacy_ignored_config_key(key: &str) -> bool {
     matches!(
         key.trim().to_ascii_lowercase().as_str(),
@@ -208,6 +248,63 @@ fn validate_geodata_files_value(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a `kernel_sha256_overrides` value before storage:
+/// `{"kernel":{"version":{"arch":"<64 hex>"}}}`. A malformed pin
+/// stored via settings/backup would otherwise only surface as a
+/// sync-blocking download-spec error on every kernel.
+fn validate_kernel_sha256_overrides(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let root: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("kernel_sha256_overrides 不是合法 JSON: {e}"))?;
+    let Some(root) = root.as_object() else {
+        return Err("kernel_sha256_overrides 必须是 JSON 对象".into());
+    };
+    if root.len() > 16 {
+        return Err("kernel_sha256_overrides 内核条目过多（上限 16）".into());
+    }
+    for (kernel, versions) in root {
+        let Some(versions) = versions.as_object() else {
+            return Err(format!("kernel_sha256_overrides 中 {kernel} 必须是版本对象"));
+        };
+        if versions.len() > 64 {
+            return Err(format!("kernel_sha256_overrides 中 {kernel} 版本条目过多（上限 64）"));
+        }
+        for (version, arches) in versions {
+            if !kernel_version_valid(version) {
+                return Err(format!(
+                    "kernel_sha256_overrides 中 {kernel} 版本号不合法: {version}"
+                ));
+            }
+            let Some(arches) = arches.as_object() else {
+                return Err(format!(
+                    "kernel_sha256_overrides 中 {kernel} {version} 必须是架构对象"
+                ));
+            };
+            if arches.is_empty() || arches.len() > 16 {
+                return Err(format!(
+                    "kernel_sha256_overrides 中 {kernel} {version} 架构条目为空或过多"
+                ));
+            }
+            for (arch, hash) in arches {
+                let Some(hash) = hash.as_str() else {
+                    return Err(format!(
+                        "kernel_sha256_overrides 中 {kernel} {version} {arch} 的 sha256 必须是字符串"
+                    ));
+                };
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "kernel_sha256_overrides 中 {kernel} {version} {arch} 的 sha256 格式非法（须为 64 位十六进制）"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Subscription tokens are bearer credentials: require real entropy
 /// on import even when confirmed (panel-generated tokens are
 /// 122-bit). A 1-char token is enumerable.
@@ -235,20 +332,15 @@ fn password_hash_acceptable(hash: &str) -> bool {
     false
 }
 
-/// Redact URLs (which may embed tokens) from a stored last_error
-/// before it leaves in a plaintext backup.
+/// Redact credential material from a stored last_error before
+/// it leaves in a plaintext backup. Delegates to the shared
+/// redactor (subscription.rs) so the backup口径 can never be
+/// weaker than the last_error口径: the old local copy only
+/// masked words starting with http(s)://, leaking
+/// "(https://…?token=x)", share links, `token=x` pairs and
+/// `user:pass@host` authorities into the plaintext file.
 fn redact_last_error(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for word in raw.split_inclusive(char::is_whitespace) {
-        let trimmed = word.trim_end();
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            out.push_str(SECRET_MASK);
-            out.push_str(&word[trimmed.len()..]);
-        } else {
-            out.push_str(word);
-        }
-    }
-    out
+    crate::routes::subscription::redact_error_for_last_error(raw)
 }
 
 /// Node secrets must carry real entropy: panel-generated secrets are
@@ -411,11 +503,44 @@ pub(crate) fn kernel_version_valid(version: &str) -> bool {
     })
 }
 
+/// Record one backup-import row failure. Partial import
+/// failures used to be silent: the row was skipped, the rest
+/// committed, and the report showed only the success counts —
+/// an operator could restore a backup, see "导入完成", and
+/// never learn that some nodes/inbounds/subscriptions failed
+/// to land. The list is capped; the total is exact.
+fn record_import_error(
+    errors: &mut Vec<Value>,
+    total: &mut i64,
+    kind: &str,
+    err: &str,
+) {
+    *total += 1;
+    if errors.len() < 100 {
+        errors.push(json!({
+            "kind": kind,
+            "error": redact_last_error(err),
+        }));
+    }
+}
+
 fn skipped_entry(category: &str, identifier: &str, reason: &str) -> Value {
+    // Identifiers/reasons come from the backup file (names, keys,
+    // validator messages echoing values): bound both so one
+    // hostile row cannot bloat the response, and redact the
+    // reason so a validator message embedding a URL/token value
+    // cannot echo it back in the import report.
+    let trunc = |v: &str, max: usize| -> String {
+        if v.chars().count() > max {
+            v.chars().take(max).collect::<String>() + "…"
+        } else {
+            v.to_string()
+        }
+    };
     json!({
         "category": category,
-        "identifier": identifier,
-        "reason": reason,
+        "identifier": trunc(identifier, 256),
+        "reason": trunc(&crate::routes::subscription::scrub_last_error_value(reason), 512),
     })
 }
 
@@ -572,18 +697,25 @@ pub async fn config_list(
         return err_code(-2, "数据库错误");
     };
     let Ok(mut stmt) = conn
-        .prepare("SELECT name, value FROM vite_config WHERE name != 'jwt_secret'")
+        .prepare("SELECT name, value FROM vite_config WHERE lower(name) != 'jwt_secret'")
     else {
         return err_code(-2, "数据库错误");
     };
     let mut map = HashMap::new();
     if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
         for (k, v) in rows.flatten() {
-            if !is_admin && !PUBLIC_CONFIG_KEYS.contains(&k.as_str()) {
+            let canon = canonical_config_key(&k);
+            if !is_admin && !PUBLIC_CONFIG_KEYS.contains(&canon.as_str()) {
                 continue;
             }
-            let masked = mask_config_value(&k, &v);
-            map.insert(k, masked);
+            let masked = mask_config_value(&canon, &v);
+            // Stock case-variant/alias rows present under the
+            // canonical name; the exact canonical row wins.
+            if k == canon {
+                map.insert(canon, masked);
+            } else {
+                map.entry(canon).or_insert(masked);
+            }
         }
     }
     ok(json!(map))
@@ -594,7 +726,7 @@ pub async fn config_get(
     auth: Option<Extension<AuthUser>>,
     Json(req): Json<Value>,
 ) -> ApiResult {
-    let name = str_field(&req, &["name"]);
+    let name = canonical_config_key(&str_field(&req, &["name"]));
     if name.is_empty() || name == "jwt_secret" {
         return err_msg("配置名称无效");
     }
@@ -625,7 +757,7 @@ pub async fn public_config_get(
     if !state.check_rate_limit_ns("public_config_ip", &client_ip, 60, 60).await {
         return err_code(429, "请求过于频繁，请稍后再试");
     }
-    let name = str_field(&req, &["name"]);
+    let name = canonical_config_key(&str_field(&req, &["name"]));
     if !PUBLIC_CONFIG_KEYS.contains(&name.as_str()) {
         return ok(json!({ "name": name, "value": "" }));
     }
@@ -690,6 +822,8 @@ fn apply_guarded_config(
     key: &str,
     val_str: &str,
 ) -> Result<(), String> {
+    let key_owned = canonical_config_key(key);
+    let key = key_owned.as_str();
     if is_legacy_ignored_config_key(key) {
         // Retired proxy keys: saving them (old form / old backup via
         // the guarded path) is a no-op success that also cleans any
@@ -721,8 +855,35 @@ fn apply_guarded_config(
     ) {
         return Err(PASSWORD_LOGIN_DISABLE_ERR.to_string());
     }
+    // Same validators as backup import, on the settings path
+    // too: an invalid geodata/sha-pin value saved here would
+    // otherwise only fail later as a sync-blocking precheck
+    // issue on every kernel.
+    if key == "geodata_files" {
+        validate_geodata_files_value(val_str)?;
+    }
+    if key == "kernel_sha256_overrides" {
+        validate_kernel_sha256_overrides(val_str)?;
+    }
     let stored_val = prepare_config_value(state, tx, key, val_str)?;
     set_config_value(tx, key, &stored_val).map_err(|e| e.to_string())?;
+    if !key.starts_with("status_theme_src_") {
+        // Drop case-variant shadow rows of the same key: reads
+        // are exact-name, so a variant row is dead weight that
+        // list/export would otherwise resurrect.
+        let _ = tx.execute(
+            "DELETE FROM vite_config WHERE lower(name) = ?1 AND name != ?1",
+            params![key],
+        );
+    }
+    if key == "cloudflare_secret_key" {
+        // The legacy alias row must not resurrect on a later
+        // migration/export once the canonical key is written.
+        let _ = tx.execute(
+            "DELETE FROM vite_config WHERE lower(name) = 'turnstile_secret_key'",
+            [],
+        );
+    }
     if relevant {
         let pwd_disabled_after = config_truthy(
             get_config_value(tx, "admin_password_login_disabled")
@@ -756,11 +917,38 @@ fn credential_config_key(key: &str) -> bool {
     )
 }
 
-fn spawn_kernel_sync(state: &AppState) {
-    let st = state.clone();
-    tokio::spawn(async move {
-        crate::kernel::render::sync_all_kernels(&st).await;
-    });
+/// Await kernel delivery after a credential-config change and
+/// report failure honestly. The old fire-and-forget spawn
+/// returned plain success before (and regardless of) delivery,
+/// so rotating admin/global credentials in settings claimed a
+/// revocation while unsynced nodes kept accepting the old
+/// credential. Bounded by the per-kernel command timeout.
+async fn credential_sync_error(state: &AppState) -> Option<String> {
+    if crate::kernel::render::sync_all_kernels(state).await {
+        None
+    } else {
+        Some("部分内核同步失败，旧凭据在未同步节点上仍可用".to_string())
+    }
+}
+
+/// Code-0 response whose payload is saved but whose kernel
+/// delivery failed: warning `msg` plus `syncError` in the data.
+fn ok_with_sync_error(mut data: Value, sync_error: Option<String>) -> ApiResult {
+    match sync_error {
+        None => ok(data),
+        Some(e) => {
+            let msg = format!("已保存，但下发到节点失败（节点仍运行旧配置）: {e}");
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("syncError".into(), json!(e));
+            }
+            Json(flyx_common::api::ApiResponse {
+                code: 0,
+                msg,
+                ts: chrono::Utc::now().timestamp_millis(),
+                data: Some(data),
+            })
+        }
+    }
 }
 
 /// Post-save CF Access combination check, run inside the config
@@ -795,9 +983,17 @@ pub async fn config_update(
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
         for (k, v) in obj {
-            let key = k.trim();
-            if key.is_empty() || key == "jwt_secret" {
+            let key_owned = canonical_config_key(k);
+            let key = key_owned.as_str();
+            if key.is_empty() {
                 continue;
+            }
+            if key == "jwt_secret" {
+                // Never settable via settings; refusing loudly
+                // instead of silently succeeding without applying
+                // it (config/list never returns it, so no legit
+                // form round-trips it).
+                return err_msg("jwt_secret 不能通过系统设置修改，未保存任何配置");
             }
             let val_str = if let Some(s) = v.as_str() {
                 s.to_string()
@@ -815,24 +1011,29 @@ pub async fn config_update(
             return err_code(-2, e.to_string());
         }
     }
-    if obj.keys().any(|k| credential_config_key(k.trim())) {
-        spawn_kernel_sync(&state);
-    }
+    let sync_error = if obj
+        .keys()
+        .any(|k| credential_config_key(&canonical_config_key(k)))
+    {
+        credential_sync_error(&state).await
+    } else {
+        None
+    };
     state.invalidate_public_status_cache().await;
     // Audit key names only, never values (secrets included).
     let keys: Vec<String> = obj
         .keys()
         .map(|k| {
-            let k = k.trim();
-            if is_sensitive_config_key(k) || is_dangerous_config_key(k) {
+            let k = canonical_config_key(k);
+            if is_sensitive_config_key(&k) || is_dangerous_config_key(&k) {
                 format!("{k}*")
             } else {
-                k.to_string()
+                k
             }
         })
         .collect();
     audit_backup(&state, &auth, "config.update", &format!("keys={}", keys.join(",")));
-    ok_empty()
+    ok_with_sync_error(json!({}), sync_error)
 }
 
 pub async fn config_update_single(
@@ -840,7 +1041,7 @@ pub async fn config_update_single(
     auth: Option<Extension<AuthUser>>,
     Json(req): Json<Value>,
 ) -> ApiResult {
-    let name = str_field(&req, &["name"]);
+    let name = canonical_config_key(&str_field(&req, &["name"]));
     if name.is_empty() || name == "jwt_secret" {
         return err_msg("配置名称无效");
     }
@@ -871,9 +1072,11 @@ pub async fn config_update_single(
             return err_code(-2, e.to_string());
         }
     }
-    if credential_config_key(&name) {
-        spawn_kernel_sync(&state);
-    }
+    let sync_error = if credential_config_key(&name) {
+        credential_sync_error(&state).await
+    } else {
+        None
+    };
     state.invalidate_public_status_cache().await;
     let marked = if is_sensitive_config_key(&name) || is_dangerous_config_key(&name) {
         format!("{name}*")
@@ -881,7 +1084,7 @@ pub async fn config_update_single(
         name.clone()
     };
     audit_backup(&state, &auth, "config.update", &format!("keys={marked}"));
-    ok_empty()
+    ok_with_sync_error(json!({}), sync_error)
 }
 
 pub async fn storage_summary(State(state): State<AppState>) -> ApiResult {
@@ -1216,7 +1419,7 @@ pub async fn system_check_updates(
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await;
-    let resp = match resp {
+    let mut resp = match resp {
         Ok(r) => r,
         Err(e) => return err_msg(format!("检查更新失败：无法连接 GitHub（{e}）")),
     };
@@ -1226,7 +1429,32 @@ pub async fn system_check_updates(
             resp.status()
         ));
     }
-    let body: Value = match resp.json().await {
+    // Streamed with a hard cap (the 10 s request timeout bounds
+    // time, not memory): resp.json() would buffer an unbounded
+    // or gzip-inflated body before parsing.
+    const MAX_UPDATE_CHECK_BYTES: usize = 4 * 1024 * 1024;
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_UPDATE_CHECK_BYTES as u64)
+    {
+        return err_msg("检查更新失败：GitHub 响应过大");
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if raw.len() + chunk.len() > MAX_UPDATE_CHECK_BYTES {
+                    return err_msg("检查更新失败：GitHub 响应过大");
+                }
+                raw.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return err_msg(format!("检查更新失败：读取 GitHub 响应失败（{e}）"));
+            }
+        }
+    }
+    let body: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(e) => return err_msg(format!("检查更新失败：解析 GitHub Release 信息失败（{e}）")),
     };
@@ -1327,7 +1555,9 @@ fn is_credential_json_key(key: &str) -> bool {
     matches!(
         k.as_str(),
         "id" | "uuid" | "auth" | "shortid" | "shortids" | "psk" | "key" | "pass"
-            | "decryption" | "acmednskey" | "acme_dns_key"
+            | "decryption" | "encryption" | "acmednskey" | "acme_dns_key"
+            | "authorization" | "cookie" | "seed" | "pluginopts" | "plugin_opts"
+            | "plugin-opts"
     ) || k.ends_with("key")
         || k.contains("password")
         || k.contains("passwd")
@@ -1443,8 +1673,27 @@ fn mask_backup_secrets(payload: &mut serde_json::Map<String, Value>) {
     if let Some(rows) = payload.get_mut("nodeInbounds").and_then(|v| v.as_array_mut()) {
         for row in rows {
             if let Value::Object(obj) = row {
-                for field in ["settings", "security", "extra"] {
+                // transport too: ws/grpc headers can carry
+                // Authorization/Cookie values.
+                for field in ["settings", "security", "extra", "transport"] {
                     mask_json_string_credentials(obj, field);
+                }
+            }
+        }
+    }
+    // JSON-string option blobs can embed credentials too
+    // (subscription options, group options, template builder).
+    for (table, fields) in [
+        ("subscriptions", &["options"][..]),
+        ("nodeGroups", &["options"][..]),
+        ("subscriptionTemplates", &["builderConfig"][..]),
+    ] {
+        if let Some(rows) = payload.get_mut(table).and_then(|v| v.as_array_mut()) {
+            for row in rows {
+                if let Value::Object(obj) = row {
+                    for field in fields {
+                        mask_json_string_credentials(obj, field);
+                    }
                 }
             }
         }
@@ -1461,12 +1710,10 @@ pub async fn backup_export(
 
 /// Full-fidelity export for a caller that encrypts the returned body
 /// itself before it leaves the panel (Gist upload with a backup
-/// password). The HTTP route must never use this: a plaintext
-/// response body would carry every secret. `gist_backup::upload_inner`
-/// currently calls `backup_export` and encrypts afterwards, so its
-/// encrypted Gist backups now contain masked secrets until it is
-/// switched to this entry point when a password is set.
-#[allow(dead_code)]
+/// password, via `gist_backup::gist_backup_export`). The HTTP route
+/// must never use this: a plaintext response body would carry every
+/// secret. The plaintext Gist path uses `backup_export` instead, so
+/// its secrets stay masked.
 pub(crate) async fn backup_export_for_encrypted_envelope(
     state: State<AppState>,
     auth: Option<Extension<AuthUser>>,
@@ -1505,22 +1752,38 @@ async fn backup_export_inner(
             .into_response();
     };
 
+    let mut export_error: Option<String> = None;
     let mut payload = serde_json::Map::new();
     payload.insert("version".into(), json!(state.cfg.version));
     payload.insert("exportedAt".into(), json!(Utc::now().timestamp_millis()));
 
     if has("configs") {
         let mut cfgs = serde_json::Map::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT name, value FROM vite_config WHERE name != 'jwt_secret'") {
-            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                for (k, v) in rows.flatten() {
+        let cfg_rows: Result<Vec<(String, String)>, String> = (|| {
+            let mut stmt = conn
+                .prepare("SELECT name, value FROM vite_config WHERE lower(name) != 'jwt_secret'")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        })();
+        match cfg_rows {
+            Err(e) => {
+                if export_error.is_none() {
+                    export_error = Some(format!("读取备份配置失败，未生成不完整备份: {e}"));
+                }
+            }
+            Ok(rows) => {
+                for (k, v) in rows {
                     // Encrypted backup carries the GitHub secret as a
                     // plaintext value (import re-encrypts it under
                     // the restoring panel's master key), so a restore
                     // does not depend on migrating master.key. When
                     // it cannot be decrypted the ciphertext is kept
                     // and import reports it must be re-entered.
-                    let v = if include_secrets && k == "github_oauth_secret" {
+                    let canon = canonical_config_key(&k);
+                    let v = if include_secrets && canon == "github_oauth_secret" {
                         state
                             .master_key
                             .decrypt(&state.jwt_secret, "github-oauth", b"github_oauth_secret", &v)
@@ -1537,7 +1800,14 @@ async fn backup_export_inner(
                     } else {
                         v
                     };
-                    cfgs.insert(k, json!(v));
+                    // Export under the canonical name (decrypt
+                    // above used the stored name's AAD); the
+                    // exact canonical row wins over variants.
+                    if k == canon {
+                        cfgs.insert(canon, json!(v));
+                    } else {
+                        cfgs.entry(canon).or_insert(json!(v));
+                    }
                 }
             }
         }
@@ -1545,7 +1815,7 @@ async fn backup_export_inner(
     }
 
     if has("users") {
-        payload.insert("users".into(), dump_table(&conn, "SELECT id, user, pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time FROM \"user\"", |r| {
+        payload.insert("users".into(), dump_table(&conn, &mut export_error, "SELECT id, user, pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time FROM \"user\"", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "user": r.get::<_, String>(1)?,
@@ -1565,7 +1835,7 @@ async fn backup_export_inner(
     }
 
     if has("nodes") {
-        payload.insert("nodes".into(), dump_table(&conn, "SELECT id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, COALESCE(download_via_panel, 0) FROM node", |r| {
+        payload.insert("nodes".into(), dump_table(&conn, &mut export_error, "SELECT id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, COALESCE(download_via_panel, 0) FROM node", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -1592,13 +1862,12 @@ async fn backup_export_inner(
                 "trafficResetDay": r.get::<_, i64>(22)?,
                 "createdTime": r.get::<_, i64>(23)?,
                 "downloadViaPanel": r.get::<_, i64>(24)? != 0,
-                "forwardMode": "agent",
-            }))
+                }))
         }));
     }
 
     if has("tunnels") {
-        payload.insert("tunnels".into(), dump_table(&conn, "SELECT id, name, traffic_ratio, type, protocol, flow, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, created_time FROM tunnel", |r| {
+        payload.insert("tunnels".into(), dump_table(&conn, &mut export_error, "SELECT id, name, traffic_ratio, type, protocol, flow, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, created_time FROM tunnel", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -1618,7 +1887,7 @@ async fn backup_export_inner(
     }
 
     if has("tunnels") || has("chainTunnels") {
-        payload.insert("chainTunnels".into(), dump_table(&conn, "SELECT id, tunnel_id, chain_type, node_id, port, strategy, inx, protocol, connect_ip FROM chain_tunnel", |r| {
+        payload.insert("chainTunnels".into(), dump_table(&conn, &mut export_error, "SELECT id, tunnel_id, chain_type, node_id, port, strategy, inx, protocol, connect_ip FROM chain_tunnel", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "tunnelId": r.get::<_, i64>(1)?,
@@ -1634,7 +1903,7 @@ async fn backup_export_inner(
     }
 
     if has("forwards") {
-        payload.insert("forwards".into(), dump_table(&conn, "SELECT id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, status, inx, created_time, COALESCE(strategy, 'fifo') FROM forward", |r| {
+        payload.insert("forwards".into(), dump_table(&conn, &mut export_error, "SELECT id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, status, inx, created_time, COALESCE(strategy, 'fifo') FROM forward", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "userId": r.get::<_, i64>(1)?,
@@ -1653,7 +1922,7 @@ async fn backup_export_inner(
     }
 
     if has("forwards") || has("forwardPorts") {
-        payload.insert("forwardPorts".into(), dump_table(&conn, "SELECT id, forward_id, node_id, port, in_ip, hop_index, target_addr FROM forward_port", |r| {
+        payload.insert("forwardPorts".into(), dump_table(&conn, &mut export_error, "SELECT id, forward_id, node_id, port, in_ip, hop_index, target_addr FROM forward_port", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "forwardId": r.get::<_, i64>(1)?,
@@ -1673,13 +1942,25 @@ async fn backup_export_inner(
         // mask_backup_secrets. Admin rows are exported but never
         // imported (admin accounts are not restored from backups).
         let mut rows = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT user_id, secret_enc, recovery_hashes FROM user_totp WHERE enabled = 1",
-        ) {
-            if let Ok(mapped) = stmt.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-            }) {
-                for (uid, enc, hashes) in mapped.flatten() {
+        let totp_rows: Result<Vec<(i64, String, String)>, String> = (|| {
+            let mut stmt = conn
+                .prepare("SELECT user_id, secret_enc, recovery_hashes FROM user_totp WHERE enabled = 1")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        })();
+        match totp_rows {
+            Err(e) => {
+                if export_error.is_none() {
+                    export_error = Some(format!("读取备份两步验证数据失败，未生成不完整备份: {e}"));
+                }
+            }
+            Ok(totp_rows) => {
+                for (uid, enc, hashes) in totp_rows {
                     let secret = if include_secrets {
                         state
                             .master_key
@@ -1702,7 +1983,7 @@ async fn backup_export_inner(
     }
 
     if has("users") || has("tunnels") || has("userTunnels") {
-        payload.insert("userTunnels".into(), dump_table(&conn, "SELECT id, user_id, tunnel_id, speed_id, num, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, exp_time, status FROM user_tunnel", |r| {
+        payload.insert("userTunnels".into(), dump_table(&conn, &mut export_error, "SELECT id, user_id, tunnel_id, speed_id, num, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, exp_time, status FROM user_tunnel", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "userId": r.get::<_, i64>(1)?,
@@ -1722,7 +2003,7 @@ async fn backup_export_inner(
     }
 
     if has("nodes") || has("inbounds") || has("kernels") || has("nodeKernels") {
-        payload.insert("nodeKernels".into(), dump_table(&conn, "SELECT id, node_id, kernel_type, version, enabled, created_time, updated_time FROM node_kernel", |r| {
+        payload.insert("nodeKernels".into(), dump_table(&conn, &mut export_error, "SELECT id, node_id, kernel_type, version, enabled, created_time, updated_time FROM node_kernel", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "nodeId": r.get::<_, i64>(1)?,
@@ -1736,7 +2017,7 @@ async fn backup_export_inner(
     }
 
     if has("nodes") || has("inbounds") || has("kernels") || has("nodeInbounds") {
-        payload.insert("nodeInbounds".into(), dump_table(&conn, "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name, COALESCE(external, 0) FROM node_inbound", |r| {
+        payload.insert("nodeInbounds".into(), dump_table(&conn, &mut export_error, "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name, COALESCE(external, 0) FROM node_inbound", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "kernelId": r.get::<_, i64>(1)?,
@@ -1779,7 +2060,7 @@ async fn backup_export_inner(
 
 
     if has("remoteSources") {
-        payload.insert("remoteSources".into(), dump_table(&conn, "SELECT id, name, url, interval_hours, relay_only, kind, role, enabled, last_fetch, last_error, node_count, userinfo, user_agent, created_time, updated_time FROM remote_source", |r| {
+        payload.insert("remoteSources".into(), dump_table(&conn, &mut export_error, "SELECT id, name, url, interval_hours, relay_only, kind, role, enabled, last_fetch, last_error, node_count, userinfo, user_agent, created_time, updated_time FROM remote_source", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -1801,7 +2082,7 @@ async fn backup_export_inner(
     }
 
     if has("nodeGroups") {
-        payload.insert("nodeGroups".into(), dump_table(&conn, "SELECT id, name, source_all, inbound_ids, source_ids, options, inx, created_time, updated_time FROM node_group", |r| {
+        payload.insert("nodeGroups".into(), dump_table(&conn, &mut export_error, "SELECT id, name, source_all, inbound_ids, source_ids, options, inx, created_time, updated_time FROM node_group", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -1817,7 +2098,7 @@ async fn backup_export_inner(
     }
 
     if has("subscriptionTemplates") {
-        payload.insert("subscriptionTemplates".into(), dump_table(&conn, "SELECT id, name, kind, content, builder_config, source_url, last_fetch, last_error, created_time, updated_time FROM subscription_template", |r| {
+        payload.insert("subscriptionTemplates".into(), dump_table(&conn, &mut export_error, "SELECT id, name, kind, content, builder_config, source_url, last_fetch, last_error, created_time, updated_time FROM subscription_template", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -1834,7 +2115,7 @@ async fn backup_export_inner(
     }
 
     if has("subscriptions") {
-        payload.insert("subscriptions".into(), dump_table(&conn, "SELECT id, name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, upload_bytes, download_bytes, traffic_limit, reset_day, traffic_reset_time, traffic_since, max_online_ips, ip_action, ip_suspend_minutes, ip_suspended_until, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time FROM subscription", |r| {
+        payload.insert("subscriptions".into(), dump_table(&conn, &mut export_error, "SELECT id, name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, upload_bytes, download_bytes, traffic_limit, reset_day, traffic_reset_time, traffic_since, max_online_ips, ip_action, ip_suspend_minutes, ip_suspended_until, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time FROM subscription", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -1871,6 +2152,14 @@ async fn backup_export_inner(
                 "updatedTime": r.get::<_, i64>(32)?,
             }))
         }));
+    }
+
+    if let Some(e) = export_error {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": -2, "msg": e})),
+        )
+            .into_response();
     }
 
     // M23: label exactly what this export contains. `includedTypes` is the
@@ -1915,6 +2204,19 @@ async fn backup_export_inner(
     if non_empty("remoteSources") {
         // Source URLs commonly embed access tokens.
         sensitive_categories.push("remote_source_urls");
+    }
+    if payload
+        .get("subscriptionTemplates")
+        .and_then(|v| v.as_array())
+        .is_some_and(|rows| {
+            rows.iter().any(|r| {
+                r.get("sourceUrl")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|u| !u.trim().is_empty())
+            })
+        })
+    {
+        sensitive_categories.push("subscription_template_source_urls");
     }
     // Plaintext口径: mask every secret value before serialization.
     // `sensitiveCategories` then lists what was masked, and
@@ -2058,6 +2360,8 @@ pub async fn backup_import(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let mut skipped_sensitive: Vec<Value> = Vec::new();
+    let mut import_errors: Vec<Value> = Vec::new();
+    let mut import_error_total = 0i64;
     let types: Vec<String> = req
         .get("types")
         .and_then(|v| v.as_array())
@@ -2096,8 +2400,34 @@ pub async fn backup_import(
 
         if has("configs") {
             if let Some(cfgs) = req.get("configs").and_then(|v| v.as_object()) {
-                for (k, v) in cfgs {
-                    if k == "jwt_secret" {
+                // Canonicalize the legacy Turnstile alias before
+                // the loop so key order cannot decide the winner:
+                // a real cloudflare_secret_key wins, otherwise the
+                // legacy value migrates onto the canonical key.
+                let mut cfg_entries: Vec<(String, Value)> =
+                    cfgs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                if let Some(pos) = cfg_entries
+                    .iter()
+                    .position(|(k, _)| k.trim().eq_ignore_ascii_case("turnstile_secret_key"))
+                {
+                    let (_, legacy_val) = cfg_entries.remove(pos);
+                    let canonical_real = cfg_entries.iter().any(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("cloudflare_secret_key")
+                            && v.as_str().is_some_and(|t| {
+                                !t.trim().is_empty() && t.trim() != SECRET_MASK
+                            })
+                    });
+                    if !canonical_real {
+                        cfg_entries.retain(|(k, _)| {
+                            !k.trim().eq_ignore_ascii_case("cloudflare_secret_key")
+                        });
+                        cfg_entries.push(("cloudflare_secret_key".to_string(), legacy_val));
+                    }
+                }
+                for (k, v) in &cfg_entries {
+                    let k = k.as_str();
+                    let v = v;
+                    if canonical_config_key(k) == "jwt_secret" {
                         // Never importable, even confirmed: a known JWT
                         // secret is instant admin forgery.
                         skipped_sensitive.push(skipped_entry(
@@ -2142,7 +2472,7 @@ pub async fn backup_import(
                             ));
                             continue;
                         }
-                        if k == "geodata_files" {
+                        if canonical_config_key(k) == "geodata_files" {
                             if let Err(e) = validate_geodata_files_value(s) {
                                 skipped_sensitive.push(skipped_entry("config_dangerous", k, &e));
                                 continue;
@@ -2163,22 +2493,40 @@ pub async fn backup_import(
                         // encrypted backup (or ciphertext from an old
                         // one): store it encrypted under this panel's
                         // master key, exactly like a settings save.
-                        let stored = match prepare_config_value(&state, &tx, k, s) {
+                        let canon = canonical_config_key(k);
+                        let stored = match prepare_config_value(&state, &tx, &canon, s) {
                             Ok(stored) => stored,
                             Err(e) => {
                                 skipped_sensitive.push(skipped_entry("config_secret", k, &e));
                                 continue;
                             }
                         };
-                        if tx
-                            .execute(
-                                "INSERT INTO vite_config (name, value, time) VALUES (?1, ?2, ?3)
-                                 ON CONFLICT(name) DO UPDATE SET value = excluded.value, time = excluded.time",
-                                params![k, stored, now],
-                            )
-                            .is_ok()
-                        {
-                            configs_imported += 1;
+                        match tx.execute(
+                            "INSERT INTO vite_config (name, value, time) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(name) DO UPDATE SET value = excluded.value, time = excluded.time",
+                            params![canon, stored, now],
+                        ) {
+                            Ok(_) => {
+                                configs_imported += 1;
+                                if !canon.starts_with("status_theme_src_") {
+                                    let _ = tx.execute(
+                                        "DELETE FROM vite_config WHERE lower(name) = ?1 AND name != ?1",
+                                        params![canon],
+                                    );
+                                }
+                                if canon == "cloudflare_secret_key" {
+                                    let _ = tx.execute(
+                                        "DELETE FROM vite_config WHERE lower(name) = 'turnstile_secret_key'",
+                                        [],
+                                    );
+                                }
+                            }
+                            Err(e) => record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "configs",
+                                &e.to_string(),
+                            ),
                         }
                     }
                 }
@@ -2190,7 +2538,14 @@ pub async fn backup_import(
         // the imported values but leave the feature disabled and say
         // so, instead of planting a lockout.
         if has("configs") && check_cf_access_combination(&tx).is_err() {
-            let _ = set_config_value(&tx, "cf_access_enabled", "false");
+            if let Err(e) = set_config_value(&tx, "cf_access_enabled", "false") {
+                record_import_error(
+                    &mut import_errors,
+                    &mut import_error_total,
+                    "configs",
+                    &format!("禁用不完整的 Cloudflare Access 配置失败: {e}"),
+                );
+            }
             skipped_sensitive.push(skipped_entry(
                 "config_dangerous",
                 "cf_access_enabled",
@@ -2334,10 +2689,20 @@ pub async fn backup_import(
                             params![uname, effective_pwd, role_id, exp_time, flow, flow_mib, in_flow, out_flow, flow_reset_time, num, status, created_time, now, pwd_changed_at, token_bump],
                         )
                     };
-                    if let Ok(changed) = res {
-                        if changed > 0 {
-                            users_imported += 1;
-                        }
+                    match res {
+                        Ok(changed) if changed > 0 => users_imported += 1,
+                        Ok(_) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "users",
+                            "用户行未写入（目标为受保护的管理员行或冲突）",
+                        ),
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "users",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -2402,14 +2767,21 @@ pub async fn backup_import(
                     let Ok(enc) = crate::totp::encrypt_secret(&state.master_key, uid, secret) else {
                         continue;
                     };
-                    let _ = tx.execute(
+                    if let Err(e) = tx.execute(
                         "INSERT INTO user_totp (user_id, enabled, secret_enc, pending_secret_enc, pending_expires_at, last_used_step, recovery_hashes, created_at, updated_at)
                          VALUES (?1, 1, ?2, '', 0, -1, ?3, ?4, ?4)
                          ON CONFLICT(user_id) DO UPDATE SET enabled = 1, secret_enc = excluded.secret_enc,
                             pending_secret_enc = '', pending_expires_at = 0,
                             recovery_hashes = excluded.recovery_hashes, updated_at = excluded.updated_at",
                         params![uid, enc, serde_json::to_string(&hashes).unwrap_or_else(|_| "[]".into()), now],
-                    );
+                    ) {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "user_totp",
+                            &e.to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -2565,8 +2937,14 @@ pub async fn backup_import(
                             ],
                         )
                     };
-                    if res.is_ok() {
-                        nodes_imported += 1;
+                    match res {
+                        Ok(_) => nodes_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "nodes",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -2616,8 +2994,14 @@ pub async fn backup_import(
                             params![name, ratio, typ, flow, created_time, now, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port],
                         )
                     };
-                    if res.is_ok() {
-                        tunnels_imported += 1;
+                    match res {
+                        Ok(_) => tunnels_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "tunnels",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -2664,8 +3048,14 @@ pub async fn backup_import(
                             params![tunnel_id, chain_type, node_id, port, strategy, inx, protocol, connect_ip],
                         )
                     };
-                    if res.is_ok() {
-                        chain_tunnels_imported += 1;
+                    match res {
+                        Ok(_) => chain_tunnels_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "chain_tunnels",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -2725,8 +3115,14 @@ pub async fn backup_import(
                             params![user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, now, status, inx],
                         )
                     };
-                    if res.is_ok() {
-                        forwards_imported += 1;
+                    match res {
+                        Ok(_) => forwards_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "forwards",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -2780,8 +3176,14 @@ pub async fn backup_import(
                             params![forward_id, node_id, port, in_ip, hop_index, target_addr],
                         )
                     };
-                    if res.is_ok() {
-                        forward_ports_imported += 1;
+                    match res {
+                        Ok(_) => forward_ports_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "forward_ports",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -2806,8 +3208,7 @@ pub async fn backup_import(
                     let exp_time = ut.get("expTime").and_then(|v| v.as_i64()).unwrap_or(0);
                     let status = ut.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
 
-                    if tx
-                        .execute(
+                    match tx.execute(
                             "INSERT INTO user_tunnel (user_id, tunnel_id, speed_id, num, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, exp_time, status)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                              ON CONFLICT(user_id, tunnel_id) DO UPDATE SET
@@ -2822,10 +3223,14 @@ pub async fn backup_import(
                                 exp_time = excluded.exp_time,
                                 status = excluded.status",
                             params![user_id, tunnel_id, speed_id, num, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, exp_time, status],
-                        )
-                        .is_ok()
-                    {
-                        user_tunnels_imported += 1;
+                    ) {
+                        Ok(_) => user_tunnels_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "user_tunnels",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -2875,8 +3280,14 @@ pub async fn backup_import(
                             params![node_id, kernel_type, version, enabled, created_time, now],
                         )
                     };
-                    if res.is_ok() {
-                        node_kernels_imported += 1;
+                    match res {
+                        Ok(_) => node_kernels_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "node_kernels",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -3086,8 +3497,14 @@ pub async fn backup_import(
                             ],
                         )
                     };
-                    if res.is_ok() {
-                        node_inbounds_imported += 1;
+                    match res {
+                        Ok(_) => node_inbounds_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "node_inbounds",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -3169,8 +3586,14 @@ pub async fn backup_import(
                             params![name, effective_url, interval_hours, relay_only, kind, role, enabled, user_agent, created_time, now],
                         )
                     };
-                    if res.is_ok() {
-                        remote_sources_imported += 1;
+                    match res {
+                        Ok(_) => remote_sources_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "remote_sources",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -3206,8 +3629,14 @@ pub async fn backup_import(
                             params![name, source_all, inbound_ids, source_ids, options, inx, created_time, now],
                         )
                     };
-                    if res.is_ok() {
-                        node_groups_imported += 1;
+                    match res {
+                        Ok(_) => node_groups_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "node_groups",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -3285,8 +3714,14 @@ pub async fn backup_import(
                             params![name, kind, content, builder_config, effective_source_url, created_time, now],
                         )
                     };
-                    if res.is_ok() {
-                        subscription_templates_imported += 1;
+                    match res {
+                        Ok(_) => subscription_templates_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "subscription_templates",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -3432,8 +3867,14 @@ pub async fn backup_import(
                             params![name, kind, effective_token, effective_uuid, effective_password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, now, applied_active],
                         )
                     };
-                    if res.is_ok() {
-                        subscriptions_imported += 1;
+                    match res {
+                        Ok(_) => subscriptions_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "subscriptions",
+                            &e.to_string(),
+                        ),
                     }
                 }
             }
@@ -3458,16 +3899,27 @@ pub async fn backup_import(
         &auth,
         "backup.import",
         &format!(
-            "preview={} confirmSensitive={confirm_sensitive} skippedSensitive={} configs={configs_imported} users={users_imported} nodes={nodes_imported} forwards={forwards_imported} inbounds={node_inbounds_imported}",
+            "preview={} confirmSensitive={confirm_sensitive} skippedSensitive={} importErrors={import_error_total} configs={configs_imported} users={users_imported} nodes={nodes_imported} forwards={forwards_imported} inbounds={node_inbounds_imported}",
             !confirm_sensitive,
             skipped_sensitive.len()
         ),
     );
 
+    // Bound the returned list (a hostile backup can carry tens
+    // of thousands of skipped rows); the count stays exact.
+    let skipped_sensitive_count = skipped_sensitive.len();
+    let skipped_sensitive_truncated = skipped_sensitive_count > 200;
+    let skipped_sensitive: Vec<Value> = skipped_sensitive.into_iter().take(200).collect();
     ok(json!({
         "preview": !confirm_sensitive,
         "confirmSensitive": confirm_sensitive,
         "skippedSensitive": skipped_sensitive,
+        "skippedSensitiveCount": skipped_sensitive_count,
+        "skippedSensitiveTruncated": skipped_sensitive_truncated,
+        // Rows that failed to land (capped list, exact total):
+        // a partial import must never read as a clean one.
+        "importErrors": import_errors,
+        "importErrorCount": import_error_total,
         "autoSync": false,
         // Imported rules only go live after a manual re-sync (H6);
         // needsSync lets the UI say so instead of implying success.
@@ -3493,21 +3945,62 @@ pub async fn backup_import(
     }))
 }
 
-fn dump_table<F>(conn: &rusqlite::Connection, sql: &str, f: F) -> Value
+/// Dump one table for backup export. A read failure records
+/// into `export_error` (first failure wins) instead of silently
+/// producing an empty array: a backup that quietly omits a whole
+/// table reads as "that table was empty" at restore time. The
+/// caller fails the export when `export_error` is set, so a
+/// partial backup is never handed out as a complete one.
+fn dump_table<F>(
+    conn: &rusqlite::Connection,
+    export_error: &mut Option<String>,
+    sql: &str,
+    f: F,
+) -> Value
 where
     F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
 {
-    let rows: Vec<Value> = conn
-        .prepare(sql)
-        .ok()
-        .and_then(|mut s| s.query_map([], f).ok().map(|it| it.flatten().collect()))
-        .unwrap_or_default();
-    Value::Array(rows)
+    let result = (|| -> rusqlite::Result<Vec<Value>> {
+        let mut stmt = conn.prepare(sql)?;
+        let mapped = stmt.query_map([], f)?;
+        mapped.collect()
+    })();
+    match result {
+        Ok(rows) => Value::Array(rows),
+        Err(e) => {
+            if export_error.is_none() {
+                *export_error = Some(format!("读取备份数据失败，未生成不完整备份: {e}"));
+            }
+            Value::Array(Vec::new())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turnstile_alias_canonicalizes_to_cloudflare_key() {
+        assert_eq!(canonical_config_key("turnstile_secret_key"), "cloudflare_secret_key");
+        assert_eq!(canonical_config_key(" Turnstile_Secret_Key "), "cloudflare_secret_key");
+        assert_eq!(canonical_config_key("cloudflare_secret_key"), "cloudflare_secret_key");
+        assert_eq!(canonical_config_key(" app_name "), "app_name");
+        // Case variants fold onto the canonical key so the
+        // jwt_secret refusal, validators and sync triggers
+        // cannot be bypassed by casing.
+        assert_eq!(canonical_config_key("JWT_SECRET"), "jwt_secret");
+        assert_eq!(canonical_config_key(" Geodata_Files "), "geodata_files");
+        assert_eq!(canonical_config_key("GLOBAL_SUB_TOKEN"), "global_sub_token");
+        // Theme short id keeps its case; only the prefix folds.
+        assert_eq!(
+            canonical_config_key("Status_Theme_Src_MyTheme"),
+            "status_theme_src_MyTheme"
+        );
+        // Still importable (migrated), still sensitive (masked).
+        assert!(is_importable_config_key("turnstile_secret_key"));
+        assert!(is_sensitive_config_key("turnstile_secret_key"));
+    }
 
     #[test]
     fn sensitive_config_key_classification() {
@@ -3542,13 +4035,15 @@ mod tests {
             "admin_password_login_disabled", "notify_telegram_api_base",
             "cf_access_enabled", "cf_access_team_domain", "cf_access_aud",
             "fetch_allow_local", "panel_direct_url", "ip", "geodata_files",
-            "captcha_enabled", "status_page_enabled", "status_page_title",
+            "captcha_enabled", "cloudflare_site_key", "notify_enabled",
+            "notify_telegram_chat_id", "notify_tg_chat_id",
+            "status_page_enabled", "status_page_title",
             "status_theme_src_default", "status_theme_selected",
         ] {
             assert!(is_dangerous_config_key(key), "{key}");
             assert!(is_importable_config_key(key), "{key}");
         }
-        for key in ["app_name", "notify_enabled", "monitor_retention_days"] {
+        for key in ["app_name", "monitor_retention_days"] {
             assert!(!is_dangerous_config_key(key), "{key}");
             assert!(is_importable_config_key(key), "{key}");
         }
@@ -3587,6 +4082,91 @@ mod tests {
     }
 
     #[test]
+    fn kernel_sha256_overrides_validation_and_dangerous_notify_keys() {
+        let hash = "b".repeat(64);
+        assert!(validate_kernel_sha256_overrides("").is_ok());
+        assert!(validate_kernel_sha256_overrides(&format!(
+            r#"{{"xray":{{"25.1.1":{{"64":"{hash}"}}}}}}"#
+        ))
+        .is_ok());
+        for bad in [
+            "not json".to_string(),
+            "[]".to_string(),
+            r#"{"xray":{"25.1.1":{"64":"xyz"}}}"#.to_string(),
+            format!(r#"{{"xray":{{"../etc":{{"64":"{hash}"}}}}}}"#),
+            r#"{"xray":{"25.1.1":{}}}"#.to_string(),
+            r#"{"xray":"nope"}"#.to_string(),
+        ] {
+            assert!(validate_kernel_sha256_overrides(&bad).is_err(), "{bad}");
+        }
+        // Notification destination/switch + captcha site key need
+        // confirmSensitive on backup import.
+        for key in [
+            "notify_enabled",
+            "notify_telegram_chat_id",
+            "notify_tg_chat_id",
+            "cloudflare_site_key",
+        ] {
+            assert!(is_dangerous_config_key(key), "{key}");
+            assert!(is_importable_config_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn mask_covers_transport_headers_encryption_and_options() {
+        let mut payload = serde_json::Map::new();
+        payload.insert("nodeInbounds".into(), json!([{
+            "name": "in1",
+            "settings": "{\"encryption\":\"vless-enc-secret\"}",
+            "security": "{}",
+            "extra": "{}",
+            "transport": "{\"type\":\"ws\",\"headers\":{\"Authorization\":\"Bearer headertoken\",\"Host\":\"example.com\"}}",
+        }]));
+        payload.insert("subscriptions".into(), json!([{
+            "name": "s1", "token": "tok",
+            "options": "{\"apiKey\":\"opt-secret\"}",
+        }]));
+        payload.insert("subscriptionTemplates".into(), json!([{
+            "name": "t1", "sourceUrl": "https://h/t?token=<redacted>",
+            "builderConfig": "{\"password\":\"builder-pw\"}",
+        }]));
+        mask_backup_secrets(&mut payload);
+        let text = Value::Object(payload).to_string();
+        for leaked in ["vless-enc-secret", "headertoken", "opt-secret", "builder-pw"] {
+            assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+        }
+        // Non-credential transport data survives.
+        assert!(text.contains("example.com"), "{text}");
+    }
+
+    #[test]
+    fn dump_table_records_export_error_instead_of_empty() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let mut err: Option<String> = None;
+        let rows = dump_table(&conn, &mut err, "SELECT id FROM t", |r| {
+            Ok(json!({ "id": r.get::<_, i64>(0)? }))
+        });
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert!(err.is_none());
+        // Missing table: error recorded, not a silent empty dump.
+        let rows = dump_table(&conn, &mut err, "SELECT id FROM missing_table", |r| {
+            Ok(json!({ "id": r.get::<_, i64>(0)? }))
+        });
+        assert!(rows.as_array().unwrap().is_empty());
+        assert!(err.unwrap().contains("未生成不完整备份"));
+        // skipped_entry bounds + redacts.
+        let entry = skipped_entry(
+            "config_secret",
+            &"n".repeat(1000),
+            "fetch https://h/sub?token=<redacted> failed",
+        );
+        assert!(entry["identifier"].as_str().unwrap().chars().count() <= 257);
+        assert!(!entry["reason"].as_str().unwrap().contains("secret-token"));
+    }
+
+    #[test]
     fn import_credential_strength() {
         assert!(subscription_token_strong_enough("aB3dE5gH7jK9mN2pQ4"));
         assert!(!subscription_token_strong_enough("a"));
@@ -3618,6 +4198,34 @@ mod tests {
         for leaked in ["mlkem-secret", "pw1", "cf-token", "token=abc"] {
             assert!(!text.contains(leaked), "leaked {leaked}: {text}");
         }
+    }
+
+    #[test]
+    fn backup_last_error_redaction_and_import_error_reporting() {
+        // Forms the old http(s)-prefix-only redactor leaked into
+        // plaintext backups.
+        for dirty in [
+            "fetch (https://h/sub?token=<redacted> failed",
+            "fetch vless://11111111-2222-3333-4444-555555555555@h:443 failed",
+            "fetch token=<redacted> failed",
+            "dial user:secret-pass@host.example failed",
+            "fetch api-key=abc123secret failed",
+        ] {
+            let clean = redact_last_error(dirty);
+            for secret in ["secret-token", "secret-pass", "abc123secret", "11111111-2222"] {
+                assert!(!clean.contains(secret), "{dirty} -> {clean}");
+            }
+        }
+        // Import-error list is capped, total is exact, and the
+        // stored error text is redacted.
+        let mut errors = Vec::new();
+        let mut total = 0i64;
+        for i in 0..150 {
+            record_import_error(&mut errors, &mut total, "nodes", &format!("boom {i} token=<redacted>"));
+        }
+        assert_eq!(total, 150);
+        assert_eq!(errors.len(), 100);
+        assert!(!errors[0]["error"].as_str().unwrap().contains("secret-token"));
     }
 
     #[test]

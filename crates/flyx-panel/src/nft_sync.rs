@@ -1,3 +1,4 @@
+use crate::kernel::render::sanitize_kernel_last_error;
 use crate::state::{ActiveIdGuard, AppState};
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
@@ -397,7 +398,7 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             // Skipped-rule warnings stay visible instead of the sync
             // reporting plain success; agent-side partial failures
             // additionally arrive via collect's error field.
-            let nft_error: String = build_warnings.join("; ").chars().take(512).collect();
+            let nft_error = sanitize_kernel_last_error(&build_warnings.join("; "));
             tx.execute(
                 "UPDATE node SET nft_error = ?1 WHERE id = ?2",
                 params![nft_error, node_id],
@@ -455,13 +456,14 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
                 r.message
             };
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let stored_err = sanitize_kernel_last_error(&err_msg);
             tx.execute(
                 "UPDATE node SET nft_error = ?1 WHERE id = ?2",
-                params![err_msg, node_id],
+                params![stored_err, node_id],
             )?;
             tx.execute(
                 "UPDATE nft_rule_binding SET status = 'error', last_error = ?1, updated_time = ?2 WHERE node_id = ?3",
-                params![err_msg, now, node_id],
+                params![stored_err, now, node_id],
             )?;
             tx.commit()?;
             schedule_nft_resync(state, node_id);
@@ -471,7 +473,7 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             let err_msg = err.to_string();
             if let Err(db_err) = conn.execute(
                 "UPDATE nft_rule_binding SET status = 'error', last_error = ?1, updated_time = ?2 WHERE node_id = ?3",
-                params![err_msg, now, node_id],
+                params![sanitize_kernel_last_error(&err_msg), now, node_id],
             ) {
                 warn!(node_id, %db_err, "failed to record nft sync error state");
             }
@@ -539,7 +541,11 @@ pub async fn test_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
         )
         .await?;
     if let Ok(conn) = state.db.get() {
-        let err_val = if resp.success { "" } else { resp.message.as_str() };
+        let err_val = if resp.success {
+            String::new()
+        } else {
+            sanitize_kernel_last_error(&resp.message)
+        };
         let _ = conn.execute(
             "UPDATE node SET nft_error = ?1 WHERE id = ?2",
             params![err_val, node_id],
@@ -595,7 +601,7 @@ pub fn ingest_nft_counters(state: &AppState, node_id: i64, resp: &NftForwardColl
 
     if !resp.available {
         // Error string is agent-controlled: cap what lands in the DB (M15).
-        let err: String = resp.error.chars().take(512).collect();
+        let err = sanitize_kernel_last_error(&resp.error);
         if let Err(e) = conn.execute(
             "UPDATE node SET nft_error = ?1 WHERE id = ?2",
             params![err, node_id],
@@ -621,14 +627,13 @@ pub fn ingest_nft_counters(state: &AppState, node_id: i64, resp: &NftForwardColl
         .ok()
         .and_then(|map| map.get(&node_id).cloned())
         .unwrap_or_default();
-    let agent_error: String = [build_warning, resp.error.clone()]
-        .into_iter()
-        .filter(|e| !e.is_empty())
-        .collect::<Vec<_>>()
-        .join("; ")
-        .chars()
-        .take(512)
-        .collect();
+    let agent_error = sanitize_kernel_last_error(
+        &[build_warning, resp.error.clone()]
+            .into_iter()
+            .filter(|e| !e.is_empty())
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
     if let Err(e) = conn.execute(
         "UPDATE node SET nft_error = ?1 WHERE id = ?2",
         params![agent_error, node_id],
@@ -1062,7 +1067,7 @@ fn mark_block_state(
             status = excluded.status,
             last_error = excluded.last_error,
             updated_time = excluded.updated_time",
-        params![forward_id, node_id, port as i64, status, err, now],
+        params![forward_id, node_id, port as i64, status, sanitize_kernel_last_error(err), now],
     ) {
         warn!(forward_id, %e, "failed to mark block state {status}");
     }

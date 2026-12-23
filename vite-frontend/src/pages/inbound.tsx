@@ -1,4 +1,4 @@
-import type { RemoteSourceItem } from "@/api";
+import type { InboundPrecheckResult, RemoteSourceItem } from "@/api";
 import type {
   InboundApiItem,
   InboundRelayApiItem,
@@ -10,6 +10,7 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
+  AlertTriangle,
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
@@ -25,6 +26,7 @@ import {
   batchToggleInbounds,
   deleteInbound,
   getInboundList,
+  getInboundPrecheck,
   getInboundRelays,
   getKernelCapabilities,
   getKernelList,
@@ -85,16 +87,28 @@ import { InboundFormModal } from "@/pages/inbound/inbound-form-modal";
 import { type NodeHubState } from "@/pages/node-hub";
 import { nodeRegionLabel } from "@/pages/node/region";
 import { RelayModal } from "@/pages/inbound/relay-modal";
+import { isAmbiguousFailure } from "@/api/error-message";
+import { sourceLastErrorKind } from "@/pages/inbound/import-issues";
 import { RemoteSourcesSection } from "@/pages/inbound/sources";
-import { MihomoPreviewModal, ShareModal, copyText } from "@/pages/inbound/share";
+import {
+  MihomoPreviewModal,
+  ShareModal,
+  copyText,
+} from "@/pages/inbound/share";
 import { TagChips, TagsModal, collectTags } from "@/pages/inbound/tags";
 import {
   type InboundForm,
   KERNEL_LABELS,
+  SECURITY_FIELDS,
+  SETTINGS_FIELDS,
+  TRANSPORT_FIELDS,
   describeInbound,
   emptyForm,
+  fieldKeys,
   kernelStatusText,
   formFromItem,
+  storedListText,
+  storedText,
 } from "@/pages/inbound/presets";
 import { Button } from "@/shadcn-bridge/heroui/button";
 import { Card, CardBody } from "@/shadcn-bridge/heroui/card";
@@ -193,46 +207,114 @@ function detailRows(item: InboundApiItem): Array<[string, string]> {
   const t = item.transport;
   const sec = item.security;
 
-  if (s.uuid) rows.push(["UUID", s.uuid]);
-  if (s.username) rows.push(["用户名", s.username]);
+  // Alias-aware: stock/imported rows may carry only an alias
+  // spelling (user/psk/cipher/version/serverName/fp/...), and list
+  // values may be the comma-string form — reading canonical keys
+  // alone hides them, and .join on a string would throw.
+  const uuid = storedText(s, fieldKeys(SETTINGS_FIELDS, "uuid"));
+  const username = storedText(s, fieldKeys(SETTINGS_FIELDS, "username"));
+  const method = storedText(s, fieldKeys(SETTINGS_FIELDS, "method"));
+  const password = storedText(s, fieldKeys(SETTINGS_FIELDS, "password"));
+  const snellVersion = storedText(
+    s,
+    fieldKeys(SETTINGS_FIELDS, "snellVersion"),
+  );
+  const snellMode = storedText(s, fieldKeys(SETTINGS_FIELDS, "snellMode"));
+
+  if (uuid) rows.push(["UUID", uuid]);
+  if (username) rows.push(["用户名", username]);
   if (s.flow) rows.push(["Flow", s.flow]);
-  if (s.method) rows.push(["加密方式", s.method]);
-  if (s.password)
-    rows.push([item.protocol === "snell" ? "PSK" : "密码", s.password]);
-  if (s.snellVersion) rows.push(["Snell 版本", `v${s.snellVersion}`]);
-  if (s.snellMode) rows.push(["流量整形", s.snellMode]);
+  if (method) rows.push(["加密方式", method]);
+  if (password)
+    rows.push([item.protocol === "snell" ? "PSK" : "密码", password]);
+  if (snellVersion) rows.push(["Snell 版本", `v${snellVersion}`]);
+  if (snellMode) rows.push(["流量整形", snellMode]);
   if (item.protocol === "mieru") {
     if (s.mtu) rows.push(["MTU", String(s.mtu)]);
-    if (s.mieruMultiplexing) rows.push(["多路复用", s.mieruMultiplexing]);
-    if (s.mieruHandshakeMode) rows.push(["握手模式", s.mieruHandshakeMode]);
+    const mux = storedText(s, fieldKeys(SETTINGS_FIELDS, "mieruMultiplexing"));
+    const handshake = storedText(
+      s,
+      fieldKeys(SETTINGS_FIELDS, "mieruHandshakeMode"),
+    );
+
+    if (mux) rows.push(["多路复用", mux]);
+    if (handshake) rows.push(["握手模式", handshake]);
   }
   if (s.masquerade) rows.push(["伪装网站", s.masquerade]);
-  if (s.obfsPassword) rows.push(["Salamander 混淆密码", s.obfsPassword]);
-  if (s.portHopping) rows.push(["端口跳跃", `${s.portHopping}（UDP）`]);
-  if (t.path) rows.push(["路径", t.path]);
-  if (t.host) rows.push(["Host", t.host]);
-  if (t.serviceName) rows.push(["serviceName", t.serviceName]);
+  const obfsPassword = storedText(
+    s,
+    fieldKeys(SETTINGS_FIELDS, "obfsPassword"),
+  );
+
+  if (obfsPassword) rows.push(["Salamander 混淆密码", obfsPassword]);
+  const portHopping = storedListText(
+    s,
+    fieldKeys(SETTINGS_FIELDS, "portHopping"),
+  );
+
+  if (portHopping) rows.push(["端口跳跃", `${portHopping}（UDP）`]);
+  const tPath = storedText(t, fieldKeys(TRANSPORT_FIELDS, "path"));
+  const tHost = storedText(t, fieldKeys(TRANSPORT_FIELDS, "host"));
+  const serviceName = storedText(t, fieldKeys(TRANSPORT_FIELDS, "serviceName"));
+
+  if (tPath) rows.push(["路径", tPath]);
+  if (tHost) rows.push(["Host", tHost]);
+  if (serviceName) rows.push(["serviceName", serviceName]);
   if (t.mode) rows.push(["XHTTP 模式", t.mode]);
-  if (sec.sni) {
+  const sni =
+    storedText(
+      sec,
+      fieldKeys(SECURITY_FIELDS, "sni").filter((k) => k !== "serverNames"),
+    ) ||
+    storedListText(sec, fieldKeys(SECURITY_FIELDS, "serverNames"))
+      .split(",")[0]
+      ?.trim() ||
+    "";
+
+  if (sni) {
+    rows.push([sec.type === "shadowtls" ? "ShadowTLS 伪装网站" : "SNI", sni]);
+  }
+  const shadowTlsPassword =
+    sec.type === "shadowtls"
+      ? storedText(sec, fieldKeys(SECURITY_FIELDS, "shadowTlsPassword"))
+      : storedText(sec, ["shadowTlsPassword"]);
+
+  if (shadowTlsPassword) {
+    rows.push(["ShadowTLS 密码", shadowTlsPassword]);
     rows.push([
-      sec.type === "shadowtls" ? "ShadowTLS 伪装网站" : "SNI",
-      sec.sni,
+      "ShadowTLS 版本",
+      storedText(sec, fieldKeys(SECURITY_FIELDS, "shadowTlsVersion")) || "3",
     ]);
   }
-  if (sec.shadowTlsPassword) {
-    rows.push(["ShadowTLS 密码", sec.shadowTlsPassword]);
-    rows.push(["ShadowTLS 版本", "3"]);
-  }
-  if (sec.fingerprint) rows.push(["指纹 (fp)", sec.fingerprint]);
+  const fingerprint = storedText(
+    sec,
+    fieldKeys(SECURITY_FIELDS, "fingerprint"),
+  );
+
+  if (fingerprint) rows.push(["指纹 (fp)", fingerprint]);
   if (sec.realityPublicKey)
     rows.push(["Reality 公钥 (pbk)", sec.realityPublicKey]);
-  if (sec.realityShortIds?.length) {
-    rows.push(["shortId (sid)", sec.realityShortIds[0]]);
+  // Stored shortIds may be the comma-string form or an alias key.
+  const shortId = storedListText(
+    sec,
+    fieldKeys(SECURITY_FIELDS, "realityShortIds"),
+  )
+    .split(",")[0]
+    ?.trim();
+
+  if (shortId) {
+    rows.push(["shortId (sid)", shortId]);
   }
-  if (sec.type === "tls" && sec.certMode === "self") {
+  if (
+    sec.type === "tls" &&
+    storedText(sec, fieldKeys(SECURITY_FIELDS, "certMode")) === "self"
+  ) {
     rows.push(["证书", "自签（客户端需允许不安全证书或固定证书）"]);
   }
-  if (sec.type === "tls" && sec.certMode === "acme") {
+  if (
+    sec.type === "tls" &&
+    storedText(sec, fieldKeys(SECURITY_FIELDS, "certMode")) === "acme"
+  ) {
     rows.push([
       "证书",
       `自动申请（${sec.acmeDns ? `${sec.acmeDns} DNS 验证` : "HTTP 验证"}）`,
@@ -364,6 +446,11 @@ export default function InboundPage() {
     "sources",
     [],
   );
+  // Stored inbounds the panel can no longer render for their
+  // kernel, with the server's authoritative counts and coverage
+  // boundary (older backends send only checked + issues).
+  const [precheck, setPrecheck] = useState<InboundPrecheckResult | null>(null);
+  const [precheckStale, setPrecheckStale] = useState(false);
   const loadingRef = useRef(false);
   const reloadPendingRef = useRef(false);
   const metadataLoadedAtRef = useRef(0);
@@ -396,17 +483,35 @@ export default function InboundPage() {
         // sources at most every thirty seconds.
         const metadata =
           !silent || Date.now() - metadataLoadedAtRef.current >= 30_000;
-        const [capsRes, nodeRes, kernelRes, inboundRes, sourceRes, relayRes] =
-          await Promise.all([
-            metadata ? getKernelCapabilities() : null,
-            metadata ? getNodeList() : null,
-            metadata ? getKernelList() : null,
-            getInboundList(),
-            metadata ? getRemoteSources() : null,
-            getInboundRelays(0).catch(() => null),
-          ]);
+        const [
+          capsRes,
+          nodeRes,
+          kernelRes,
+          inboundRes,
+          sourceRes,
+          relayRes,
+          precheckRes,
+        ] = await Promise.all([
+          metadata ? getKernelCapabilities() : null,
+          metadata ? getNodeList() : null,
+          metadata ? getKernelList() : null,
+          getInboundList(),
+          metadata ? getRemoteSources() : null,
+          getInboundRelays(0).catch(() => null),
+          metadata ? getInboundPrecheck().catch(() => null) : null,
+        ]);
 
         if (metadata) metadataLoadedAtRef.current = Date.now();
+        if (metadata) {
+          if (precheckRes?.code === 0) {
+            setPrecheck(precheckRes.data ?? null);
+            setPrecheckStale(false);
+          } else {
+            // Keep the last result but mark it stale instead of
+            // silently presenting it as current (or as clean).
+            setPrecheckStale(true);
+          }
+        }
         if (capsRes?.code === 0) setCaps(capsRes.data);
         if (sourceRes?.code === 0) setSources(sourceRes.data ?? []);
         if (nodeRes?.code === 0) setNodes(nodeRes.data || []);
@@ -740,7 +845,16 @@ export default function InboundPage() {
             : await resetInboundTraffic(item.id);
 
       if (res.code !== 0) {
-        toast.error(res.msg || "操作失败");
+        // Timeout/drop: the delete/regenerate may have landed.
+        // Refresh to the actual state instead of leaving the
+        // stale row (and a retry that acts on it) on screen.
+        toast.error(
+          isAmbiguousFailure(res)
+            ? "请求超时，结果未知，已刷新列表确认"
+            : res.msg || "操作失败",
+        );
+        setConfirm(null);
+        await loadData(false);
 
         return;
       }
@@ -795,7 +909,14 @@ export default function InboundPage() {
       const res = await batchDeleteInbounds([...selectedIds]);
 
       if (res.code !== 0) {
-        toast.error(res.msg || "删除失败");
+        toast.error(
+          isAmbiguousFailure(res)
+            ? "请求超时，结果未知，已刷新列表确认（部分入站可能已删除）"
+            : res.msg || "删除失败",
+        );
+        setBatchDeleteOpen(false);
+        exitSelectMode();
+        await loadData(false);
 
         return;
       }
@@ -827,7 +948,13 @@ export default function InboundPage() {
       const res = await batchToggleInbounds([...selectedIds], enabled);
 
       if (res.code !== 0) {
-        toast.error(res.msg || "操作失败");
+        toast.error(
+          isAmbiguousFailure(res)
+            ? "请求超时，结果未知，已刷新列表确认"
+            : res.msg || "操作失败",
+        );
+        exitSelectMode();
+        await loadData(false);
 
         return;
       }
@@ -866,13 +993,22 @@ export default function InboundPage() {
         (p) => p && !p.skipped,
       );
       const down = results.filter((p) => !p.ok).length;
+      const summary =
+        down > 0
+          ? `${results.length - down} 个可连接，${down} 个连不上`
+          : `${results.length} 个节点都能连接`;
+      // Code 0 with a warning msg (e.g. probe results failed
+      // to persist): surface it with the summary instead of
+      // reporting pure success — the shown results would
+      // vanish on reload.
+      const warning = res.msg && res.msg !== "操作成功" ? res.msg : "";
 
-      if (down > 0) {
-        toast(`${results.length - down} 个可连接，${down} 个连不上`, {
-          icon: "⚠️",
-        });
+      if (warning) {
+        toast(`${summary}，但${warning}`, { icon: "⚠️" });
+      } else if (down > 0) {
+        toast(summary, { icon: "⚠️" });
       } else {
-        toast.success(`${results.length} 个节点都能连接`);
+        toast.success(summary);
       }
       await loadData(false);
     } catch {
@@ -899,6 +1035,11 @@ export default function InboundPage() {
           i.id === id ? { ...i, probe: latestProbe(probe, i.probe) } : i,
         ),
       );
+      // Same warning channel as runProbe: a result that failed
+      // to persist is patched in place here but lost on reload.
+      if (res.msg && res.msg !== "操作成功") {
+        toast(res.msg, { icon: "⚠️" });
+      }
     } catch {
       toast.error("检测失败");
     } finally {
@@ -915,8 +1056,7 @@ export default function InboundPage() {
   const gridClass = "flex flex-col";
 
   const renderInbound = (item: InboundApiItem) => {
-    const probe =
-    item.probe && !item.probe.skipped ? item.probe : undefined;
+    const probe = item.probe && !item.probe.skipped ? item.probe : undefined;
     const kernelBad =
       item.enabled && !item.external && item.kernelStatus !== "running";
     // A stopped kernel explains a failed probe, so it is shown instead.
@@ -1153,8 +1293,19 @@ export default function InboundPage() {
       {
         key: "sources",
         label: tr("订阅源"),
-        badge: sources.some((s) => s.lastError) ? (
+        // lastError also carries a successful refresh's warning
+        // summary: only a real failure is 异常, partial skips and
+        // degraded-only notes are labelled as what they are.
+        badge: sources.some(
+          (s) => sourceLastErrorKind(s.lastError) === "error",
+        ) ? (
           <span className="text-danger">{tr("异常")}</span>
+        ) : sources.some(
+            (s) => sourceLastErrorKind(s.lastError) === "skipped",
+          ) ? (
+          <span className="text-warning">{tr("部分跳过")}</span>
+        ) : sources.some((s) => s.lastError) ? (
+          <span className="text-warning">{tr("降级提示")}</span>
         ) : (
           sources.length || undefined
         ),
@@ -1183,6 +1334,119 @@ export default function InboundPage() {
   const showExpandAllToggle =
     viewMode === "list" && grouped && inboundGroups.length > 1;
 
+  // Precheck banner counts: the server's authoritative summary
+  // when present, derived from the issue list on older backends.
+  // Issues are per-problem, not per-inbound (one inbound can
+  // carry several); kernel-level issues carry inboundId 0 and
+  // are counted separately, both as problems and as the distinct
+  // kernels carrying them. `checked` is only the enabled
+  // inbounds on enabled kernels — its own scope, never the
+  // denominator of the issue counts.
+  const precheckIssues = precheck?.issues ?? [];
+  const precheckCount = (n: number | undefined): number | undefined =>
+    typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : undefined;
+  const precheckIssueCount =
+    precheckCount(precheck?.issueCount) ?? precheckIssues.length;
+  const precheckAffectedInbounds =
+    precheckCount(precheck?.affectedInboundCount) ??
+    new Set(
+      precheckIssues.filter((i) => i.inboundId > 0).map((i) => i.inboundId),
+    ).size;
+  const precheckKernelLevelIssues = precheckIssues.filter(
+    (i) => !(i.inboundId > 0),
+  );
+  const precheckKernelLevelCount =
+    precheckCount(precheck?.kernelLevelIssueCount) ??
+    precheckKernelLevelIssues.length;
+  const precheckAffectedKernels =
+    precheckCount(precheck?.affectedKernelCount) ??
+    new Set(
+      precheckKernelLevelIssues.map(
+        (i) => `${i.nodeId}/${i.kernelId}/${i.kernelType}`,
+      ),
+    ).size;
+  const precheckByCategory = precheck?.byCategory ?? {
+    syncBlock: precheckIssues.filter((i) => i.category === "sync-block").length,
+    startFailure: precheckIssues.filter((i) => i.category === "start-failure")
+      .length,
+    notice: precheckIssues.filter((i) => i.category === "notice").length,
+    other: precheckIssues.filter(
+      (i) =>
+        i.category !== "sync-block" &&
+        i.category !== "start-failure" &&
+        i.category !== "notice",
+    ).length,
+  };
+  const precheckCategoryText = [
+    precheckByCategory.syncBlock > 0 &&
+      tr("同步阻断 {n} 条", { n: precheckByCategory.syncBlock }),
+    precheckByCategory.startFailure > 0 &&
+      tr("启动失败 {n} 条", { n: precheckByCategory.startFailure }),
+    precheckByCategory.notice > 0 &&
+      tr("提示 {n} 条", { n: precheckByCategory.notice }),
+    precheckByCategory.other > 0 &&
+      tr("其他 {n} 条", { n: precheckByCategory.other }),
+  ]
+    .filter(Boolean)
+    .join(tr("、"));
+  const precheckCoverage =
+    precheck?.coverage &&
+    typeof precheck.coverage.scope === "string" &&
+    Array.isArray(precheck.coverage.notCovered)
+      ? precheck.coverage
+      : null;
+  // Honest boundary, folded away: a clean precheck only covers
+  // its scope, and an older backend that sent no coverage must
+  // not read as "everything was checked" either.
+  // Coverage the backend summary does not state (its list is
+  // server-owned): always appended so a clean precheck is
+  // never read as covering these.
+  const precheckCoverageSupplement = [
+    tr("链式代理目标的 DNS 解析结果（预检不做网络解析，同步时才解析并校验）"),
+    tr("未列出的内核版本功能门槛（旧版内核上的新协议/新字段组合）"),
+    tr("节点上证书文件是否存在、端口是否被面板外进程占用、ACME 实际签发结果"),
+    tr("订阅/分享链接的客户端兼容性（预检只查入站存量配置）"),
+  ];
+  const precheckCoverageNote = precheck ? (
+    precheckCoverage ? (
+      <details className="mt-1 text-xs leading-relaxed opacity-80">
+        <summary className="cursor-pointer">
+          {tr("预检未覆盖范围（通过不代表以下方面无问题）")}
+          {precheckStale ? tr("（以下为上次预检结果，可能过期）") : ""}
+        </summary>
+        <p className="mt-0.5">
+          {/* Server-sent scope/items go through tr() so the known
+              strings translate; unknown wording falls back to the
+              server text verbatim. */}
+          {tr("预检范围：{scope}。", { scope: tr(precheckCoverage.scope) })}
+        </p>
+        <ul className="list-disc pl-5">
+          {precheckCoverage.notCovered
+            .filter((item) => typeof item === "string" && item)
+            .map((item, index) => (
+              <li key={index}>{tr(item)}</li>
+            ))}
+          {precheckCoverageSupplement.map((item, index) => (
+            <li key={`supplement-${index}`}>{item}</li>
+          ))}
+        </ul>
+      </details>
+    ) : (
+      <p className="mt-1 text-xs leading-relaxed opacity-80">
+        {tr("后端未返回预检覆盖范围说明，未覆盖项未知。")}
+      </p>
+    )
+  ) : null;
+  // Notice-only findings (self-heal overwrites, disabled
+  // kernel/mux bad config) must not render as a red alarm:
+  // nothing blocks a sync today.
+  const precheckNoticeOnly =
+    precheckIssueCount > 0 &&
+    precheckByCategory.syncBlock === 0 &&
+    precheckByCategory.startFailure === 0 &&
+    precheckByCategory.other === 0 &&
+    precheckByCategory.notice > 0;
+
   return (
     <AnimatedPage className="px-4 py-6 lg:px-10 lg:py-8">
       <PageHeader
@@ -1192,6 +1456,112 @@ export default function InboundPage() {
         title={tr("节点")}
       />
       <PageTabs tabs={tabs} value={tab} onChange={setTab} />
+
+      {precheck && !precheckStale && precheckIssueCount === 0 && (
+        <div className="mb-4 px-1 text-xs text-default-500">
+          {tr("存量预检通过：检查了 {checked} 个启用入站，未发现问题。", {
+            checked: precheck.checked,
+          })}
+          {precheckCoverageNote}
+        </div>
+      )}
+
+      {(precheckIssueCount > 0 || precheckStale) && (
+        <div
+          className={
+            precheckNoticeOnly && !precheckStale
+              ? "mb-4 rounded-xl border border-warning/40 bg-warning/5 px-4 py-3 text-warning-700 dark:text-warning"
+              : "mb-4 rounded-xl border border-danger/30 bg-danger/5 px-4 py-3 text-danger"
+          }
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold">
+                {precheckIssueCount > 0
+                  ? precheckNoticeOnly
+                    ? tr(
+                        "存量预检有 {issues} 条提示（涉及 {count} 个入站；均为提示类，不阻断同步）",
+                        {
+                          count: precheckAffectedInbounds,
+                          issues: precheckIssueCount,
+                        },
+                      )
+                    : tr(
+                        "存量预检发现 {issues} 条问题（涉及 {count} 个入站、{kernels} 个内核级问题）",
+                        {
+                          count: precheckAffectedInbounds,
+                          kernels: precheckKernelLevelCount,
+                          issues: precheckIssueCount,
+                        },
+                      )
+                  : tr("存量预检请求失败，无法确认存量配置是否可同步")}
+                {precheckStale && precheckIssueCount > 0
+                  ? tr("（预检请求失败，结果可能过期）")
+                  : ""}
+              </p>
+              <p className="mt-0.5 text-xs leading-relaxed">
+                {precheck &&
+                  tr(
+                    "预检范围：启用内核上的 {checked} 个启用入站计入 checked；禁用入站不检查，禁用内核/禁用端口复用的坏配置与孤儿入站（未归属或所属内核不存在）只报提示/问题、不计入 checked，所以涉及入站数可能大于 checked。",
+                    { checked: precheck.checked },
+                  )}
+                {precheckKernelLevelCount > 0 &&
+                  tr("内核级问题涉及 {kernels} 个内核。", {
+                    kernels: precheckAffectedKernels,
+                  })}
+                {precheckCategoryText &&
+                  tr("分类：{parts}。", { parts: precheckCategoryText })}
+                {tr(
+                  "同步阻断类会让对应内核同步卡住（旧配置仍在运行）；启动失败类下发后内核可能起不来；提示类不阻断同步（同步时自愈覆盖、或禁用内核/端口复用启用后才阻断）。请逐个编辑清理。",
+                )}
+              </p>
+              {precheckCoverageNote}
+            </div>
+          </div>
+          {precheckIssueCount > precheckIssues.length && (
+            <p className="mt-2 text-xs leading-relaxed">
+              {tr("问题列表未完整返回（共 {issues} 条，列出 {listed} 条）。", {
+                issues: precheckIssueCount,
+                listed: precheckIssues.length,
+              })}
+            </p>
+          )}
+          {precheckIssues.length > 0 && (
+            <ul className="mt-2.5 space-y-1.5 text-xs leading-relaxed">
+              {precheckIssues.map((issue, index) => (
+                <li
+                  key={`${issue.kernelId}-${issue.inboundId}-${index}`}
+                  className={
+                    issue.category === "notice"
+                      ? "break-words rounded-lg bg-warning/10 px-2.5 py-1.5"
+                      : "break-words rounded-lg bg-danger/5 px-2.5 py-1.5"
+                  }
+                >
+                  <span className="font-medium">
+                    {issue.category === "start-failure"
+                      ? tr("[启动失败] ")
+                      : issue.category === "notice"
+                        ? tr("[提示] ")
+                        : tr("[同步阻断] ")}
+                    {issue.nodeName || tr("服务器 {id}", { id: issue.nodeId })}
+                    {" / "}
+                    {KERNEL_LABELS[issue.kernelType] ?? issue.kernelType}
+                    {issue.kernelVersion ? ` ${issue.kernelVersion}` : ""}
+                    {" / "}
+                    {issue.inboundId > 0
+                      ? issue.inboundName ||
+                        tr("入站 {id}", { id: issue.inboundId })
+                      : tr("内核级")}
+                    {issue.protocol ? ` (${issue.protocol})` : ""}
+                  </span>
+                  {issue.reason ? `：${issue.reason}` : ""}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {tab === "sources" && (
         <RemoteSourcesSection
@@ -1762,7 +2132,10 @@ export default function InboundPage() {
       </ActionSheet>
 
       <ShareModal item={sharing} onClose={() => setSharing(null)} />
-      <MihomoPreviewModal item={previewing} onClose={() => setPreviewing(null)} />
+      <MihomoPreviewModal
+        item={previewing}
+        onClose={() => setPreviewing(null)}
+      />
       <SplitModal
         categories={caps?.splitCategories ?? []}
         inbounds={inbounds}

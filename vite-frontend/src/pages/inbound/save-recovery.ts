@@ -1,20 +1,22 @@
 import { getInboundList } from "@/api";
-import { NETWORK_LOST } from "@/api/error-message";
+import { isAmbiguousFailure } from "@/api/error-message";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Saving an inbound restarts its kernel. When the browser reaches the panel
  * through that same node, the restart cuts the request before the answer
- * arrives although the change was saved. Ask again once the node is back:
- * true when the inbound's updatedTime moved past prevUpdated.
+ * arrives although the change was saved; a client timeout while the
+ * kernel apply + chain-referencer syncs run long is the same shape.
+ * Ask again once the node is back: true when the inbound's
+ * updatedTime moved past prevUpdated.
  */
 export async function savedDespiteDrop(
   res: { code: number; msg: string },
   id: number | undefined,
   prevUpdated: number,
 ): Promise<boolean> {
-  if (res.code !== -1 || res.msg !== NETWORK_LOST || !id) {
+  if (!isAmbiguousFailure(res) || !id) {
     return false;
   }
   for (const wait of [2000, 3000, 5000]) {

@@ -630,6 +630,7 @@ async fn github_user_from_code(state: &AppState, code: &str, redirect_uri: &str)
     let resp = state
         .http
         .post("https://github.com/login/oauth/access_token")
+        .timeout(std::time::Duration::from_secs(15))
         .header(header::ACCEPT, "application/json")
         .json(&json!({
             "client_id": client_id,
@@ -643,7 +644,9 @@ async fn github_user_from_code(state: &AppState, code: &str, redirect_uri: &str)
     if !resp.status().is_success() {
         return Err(format!("GitHub 授权失败（HTTP {}）", resp.status().as_u16()));
     }
-    let body: Value = resp.json().await.map_err(|_| "GitHub 响应无效".to_string())?;
+    let body: Value = crate::routes::helpers::read_capped_json(resp, 256 * 1024)
+        .await
+        .map_err(|_| "GitHub 响应无效".to_string())?;
     let access_token = body
         .get("access_token")
         .and_then(|v| v.as_str())
@@ -654,6 +657,7 @@ async fn github_user_from_code(state: &AppState, code: &str, redirect_uri: &str)
         let resp = state
             .http
             .get("https://api.github.com/user")
+            .timeout(std::time::Duration::from_secs(15))
             .header(header::ACCEPT, "application/vnd.github+json")
             .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
             .bearer_auth(&access_token)
@@ -663,7 +667,9 @@ async fn github_user_from_code(state: &AppState, code: &str, redirect_uri: &str)
         if !resp.status().is_success() {
             return Err(format!("获取 GitHub 账号失败（HTTP {}）", resp.status().as_u16()));
         }
-        let user: Value = resp.json().await.map_err(|_| "GitHub 响应无效".to_string())?;
+        let user: Value = crate::routes::helpers::read_capped_json(resp, 256 * 1024)
+            .await
+            .map_err(|_| "GitHub 响应无效".to_string())?;
         let id = user.get("id").and_then(|v| v.as_i64()).ok_or("GitHub 响应缺少账号 id")?;
         let login = user.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string();
         Ok((id, login))
@@ -673,6 +679,9 @@ async fn github_user_from_code(state: &AppState, code: &str, redirect_uri: &str)
     let _ = state
         .http
         .delete(format!("https://api.github.com/applications/{client_id}/token"))
+        // Best-effort revocation must not pin the login: short
+        // timeout, failure already ignored below.
+        .timeout(std::time::Duration::from_secs(5))
         .header(header::ACCEPT, "application/vnd.github+json")
         .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .basic_auth(&client_id, Some(&secret))

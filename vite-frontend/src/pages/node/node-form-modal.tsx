@@ -26,8 +26,6 @@ export interface NodeFormModalProps {
   /** Groups other servers use, offered as suggestions. */
   groups: string[];
   handleSubmit: () => Promise<void>;
-  protocolControlsDisabled: boolean;
-  protocolControlsReason: string;
   setDialogVisible: Dispatch<SetStateAction<boolean>>;
   setForm: Dispatch<SetStateAction<NodeForm>>;
   submitLoading: boolean;
@@ -104,8 +102,6 @@ export function NodeFormModal({
   form,
   groups,
   handleSubmit,
-  protocolControlsDisabled,
-  protocolControlsReason,
   setDialogVisible,
   setForm,
   submitLoading,
@@ -490,7 +486,7 @@ export function NodeFormModal({
                   <span className="text-sm font-semibold">
                     高级
                     <span className="ml-2 text-xs font-normal text-default-400">
-                      出口网卡、额外 IP、监听地址、屏蔽协议
+                      出口网卡、额外 IP、监听地址
                     </span>
                   </span>
                 }
@@ -532,39 +528,6 @@ export function NodeFormModal({
                       variant="bordered"
                       onChange={(e) => set("udpListenAddr", e.target.value)}
                     />
-                  </div>
-                  <div className="space-y-2">
-                    <p className="text-sm font-medium">屏蔽协议</p>
-                    <p className="text-xs text-default-500">
-                      {protocolControlsDisabled
-                        ? protocolControlsReason
-                        : "打开即屏蔽该协议；只在入口服务器上开，出口服务器开了会影响转发"}
-                    </p>
-                    <div className="grid grid-cols-3 gap-2">
-                      {(
-                        [
-                          ["http", "HTTP"],
-                          ["tls", "TLS"],
-                          ["socks", "SOCKS"],
-                        ] as const
-                      ).map(([key, label]) => (
-                        <div
-                          key={key}
-                          className={`flex items-center justify-between rounded-xl border border-divider px-3 py-2 ${
-                            protocolControlsDisabled ? "opacity-60" : ""
-                          }`}
-                        >
-                          <span className="text-sm">{label}</span>
-                          <Switch
-                            aria-label={`屏蔽 ${label}`}
-                            isDisabled={protocolControlsDisabled}
-                            isSelected={form[key] === 1}
-                            size="sm"
-                            onValueChange={(v) => set(key, v ? 1 : 0)}
-                          />
-                        </div>
-                      ))}
-                    </div>
                   </div>
                 </div>
               </AccordionItem>

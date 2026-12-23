@@ -1,13 +1,10 @@
 import { AnimatedPage } from "@/components/animated-page";
 import { createTunnelFormDefaults } from "@/pages/tunnel/form";
 import {
-  ChainTunnel,
   BestExitStateItem,
   BestExitState,
   Tunnel,
-  Node,
   TunnelForm,
-  TunnelForwardMode,
 } from "@/pages/tunnel/types";
 
 /** Defaults, API mapping and best-exit display helpers for the tunnel page (no React state). */
@@ -18,18 +15,6 @@ export const getTunnelDiagnosisTarget = (tunnel: Tunnel) => ({
   targetIp: tunnel.probeTargetHost || DEFAULT_PROBE_TARGET_HOST,
   targetPort: tunnel.probeTargetPort || DEFAULT_PROBE_TARGET_PORT,
 });
-
-export const getTunnelForwardMode = (
-  inNodeId: ChainTunnel[],
-  nodes: Node[],
-): TunnelForwardMode =>
-  inNodeId.some((item) => {
-    const node = nodes.find((candidate) => candidate.id === item.nodeId);
-
-    return node?.forwardMode === "nftables";
-  })
-    ? "nftables"
-    : "agent";
 
 export const createTypedTunnelFormDefaults = (): TunnelForm =>
   createTunnelFormDefaults() as TunnelForm;

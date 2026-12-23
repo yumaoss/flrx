@@ -47,6 +47,7 @@ import {
   getGithubInfo,
   listPasskeys,
 } from "@/api";
+import { showSyncResult } from "@/api/sync-warning";
 import { AnimatedPage } from "@/components/animated-page";
 import { PageHeader } from "@/components/page-kit";
 import { LanguageToggle } from "@/components/language-toggle";
@@ -82,6 +83,11 @@ import {
   Field,
 } from "@/pages/config/section";
 import { GistBackup } from "@/pages/config/gist-backup";
+import {
+  normalizeImportErrors,
+  type NormalizedImportErrors,
+} from "@/pages/config/import-errors";
+import { ImportErrorsList } from "@/pages/config/import-errors.tsx";
 import { AuditLogCard } from "@/pages/config/audit-card";
 import { isAdmin } from "@/utils/auth";
 import { getCachedConfigs, configCache, updateSiteConfig } from "@/config/site";
@@ -627,8 +633,25 @@ export default function ConfigPage() {
   const [skippedSensitive, setSkippedSensitive] = useState<
     Array<{ category?: string; identifier?: string; reason?: string }>
   >([]);
+  // Server-authoritative total for the (capped) list above and
+  // whether it was truncated; null on older backends, where the
+  // list length is all there is.
+  const [skippedSensitiveMeta, setSkippedSensitiveMeta] = useState<{
+    count: number;
+    truncated: boolean;
+  } | null>(null);
   const [importPreview, setImportPreview] = useState(false);
+  // Partial-import failures: preview stage (would fail, nothing
+  // written) vs the last completed import (rows not written).
+  const [previewImportErrors, setPreviewImportErrors] =
+    useState<NormalizedImportErrors | null>(null);
+  const [lastImportErrors, setLastImportErrors] =
+    useState<NormalizedImportErrors | null>(null);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
+  // One backup import at a time, including the file-read phase
+  // before runImport sets the loading state.
+  const importingRef = useRef(false);
+  const readingImportRef = useRef(false);
 
   const logoFileInputRef = useRef<HTMLInputElement>(null);
   const faviconFileInputRef = useRef<HTMLInputElement>(null);
@@ -1120,7 +1143,7 @@ export default function ConfigPage() {
       const response = await updateConfigs(changedPayload);
 
       if (response.code === 0) {
-        toast.success("配置保存成功");
+        showSyncResult(response, "配置保存成功");
 
         Object.entries(configs).forEach(([key, value]) => {
           configCache.set(key, value);
@@ -1694,6 +1717,8 @@ export default function ConfigPage() {
     password: string,
     confirmSensitive: boolean,
   ) => {
+    if (importingRef.current) return;
+    importingRef.current = true;
     setImporting(true);
     try {
       const response = await importBackup({
@@ -1704,10 +1729,29 @@ export default function ConfigPage() {
       });
       if (response.code === 0) {
         const skipped = response.data?.skippedSensitive ?? [];
+        const skippedCountRaw = response.data?.skippedSensitiveCount;
+        const skippedCount =
+          typeof skippedCountRaw === "number" &&
+          Number.isInteger(skippedCountRaw) &&
+          skippedCountRaw >= 0
+            ? skippedCountRaw
+            : skipped.length;
+        const skippedTruncated =
+          response.data?.skippedSensitiveTruncated ??
+          skippedCount > skipped.length;
+        const importErrors = normalizeImportErrors(
+          response.data?.importErrors,
+          response.data?.importErrorCount,
+        );
         if (!confirmSensitive && response.data?.preview) {
           // True preview: nothing was written yet.
           setPendingImport(data);
           setSkippedSensitive(skipped);
+          setSkippedSensitiveMeta({
+            count: skippedCount,
+            truncated: skippedTruncated,
+          });
+          setPreviewImportErrors(importErrors.total > 0 ? importErrors : null);
           setImportPreview(true);
           toast("预览完成，未写入任何数据，请确认后导入", { icon: "⚠️" });
           return;
@@ -1729,13 +1773,25 @@ export default function ConfigPage() {
             return [tr("{label} {count}", { label, count })];
           })
           .join(tr("、"));
-        toast.success(
-          summary ? tr("导入成功：{summary}", { summary }) : tr("导入成功"),
-        );
+        setLastImportErrors(importErrors.total > 0 ? importErrors : null);
+        if (importErrors.total > 0) {
+          // Partial import: never a clean success toast. The
+          // failed rows stay listed in the backup card.
+          toast.error(
+            tr("导入完成，但有 {n} 项失败，未写入", {
+              n: importErrors.total,
+            }),
+            { duration: 10000 },
+          );
+        } else {
+          toast.success(
+            summary ? tr("导入成功：{summary}", { summary }) : tr("导入成功"),
+          );
+        }
         const adminSkipped = response.data?.adminUsersSkipped ?? 0;
         const extras = [
-          skipped.length > 0
-            ? tr("跳过敏感项 {n} 项", { n: skipped.length })
+          skippedCount > 0
+            ? tr("跳过敏感项 {n} 项", { n: skippedCount })
             : "",
           adminSkipped > 0
             ? tr("跳过管理员账号 {n} 个（不从备份恢复）", {
@@ -1757,6 +1813,8 @@ export default function ConfigPage() {
         setImportFileName("");
         setPendingImport(null);
         setSkippedSensitive([]);
+        setSkippedSensitiveMeta(null);
+        setPreviewImportErrors(null);
         setImportPreview(false);
         setImportPassword("");
       } else {
@@ -1765,6 +1823,7 @@ export default function ConfigPage() {
     } catch {
       toast.error("导入失败，请检查文件格式");
     } finally {
+      importingRef.current = false;
       setImporting(false);
       if (backupFileInputRef.current) {
         backupFileInputRef.current.value = "";
@@ -1774,8 +1833,11 @@ export default function ConfigPage() {
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+
+    if (!file || readingImportRef.current || importingRef.current) return;
+    readingImportRef.current = true;
     if (importTypes.length === 0) {
+      readingImportRef.current = false;
       toast.error("请先选择要导入的数据类型");
       return;
     }
@@ -1788,12 +1850,16 @@ export default function ConfigPage() {
       if (encrypted && !importPassword) {
         setPendingImport(data);
         setSkippedSensitive([]);
+        setSkippedSensitiveMeta(null);
+        setPreviewImportErrors(null);
         toast("这是加密备份，请输入备份密码", { icon: "🔐" });
         return;
       }
       await runImport(data, importPassword, false);
     } catch {
       toast.error("导入失败，请检查文件格式");
+    } finally {
+      readingImportRef.current = false;
     }
   };
 
@@ -2215,6 +2281,20 @@ export default function ConfigPage() {
                 </Button>
               </Field>
             </div>
+            {lastImportErrors && (
+              <div className="border-t border-divider/70 pt-3">
+                <ImportErrorsList errors={lastImportErrors} />
+                <div className="mt-2 flex justify-end">
+                  <Button
+                    size="sm"
+                    variant="light"
+                    onPress={() => setLastImportErrors(null)}
+                  >
+                    {tr("关闭")}
+                  </Button>
+                </div>
+              </div>
+            )}
           </ConfigCard>
           <ConfigCard title={tr("上传到 GitHub Gist")}>
             <GistBackup hideHeading />
@@ -2744,6 +2824,8 @@ export default function ConfigPage() {
           if (!open) {
             setPendingImport(null);
             setSkippedSensitive([]);
+            setSkippedSensitiveMeta(null);
+            setPreviewImportErrors(null);
             setImportPreview(false);
           }
         }}
@@ -2762,6 +2844,33 @@ export default function ConfigPage() {
                     <p>
                       {tr("预览未写入任何数据。确认后将导入并覆盖现有实体与凭据；以下敏感/危险项将一并处理：")}
                     </p>
+                    {(() => {
+                      // Authoritative total vs the capped list:
+                      // never present the listed subset as all.
+                      const total =
+                        skippedSensitiveMeta?.count ?? skippedSensitive.length;
+                      const truncated =
+                        skippedSensitiveMeta?.truncated ??
+                        total > skippedSensitive.length;
+
+                      if (total === 0)
+                        return (
+                          <p className="text-xs text-default-500">
+                            {tr("无敏感/危险项。")}
+                          </p>
+                        );
+
+                      return (
+                        <p className="text-xs text-default-500">
+                          {tr("敏感/危险项共 {n} 项", { n: total })}
+                          {truncated || total > skippedSensitive.length
+                            ? tr("（列表已截断，仅列出前 {listed} 项）", {
+                                listed: skippedSensitive.length,
+                              })
+                            : ""}
+                        </p>
+                      );
+                    })()}
                     <ul className="max-h-48 list-disc space-y-1 overflow-auto pl-5 text-xs">
                       {skippedSensitive.map((item, i) => (
                         <li key={i}>
@@ -2771,6 +2880,9 @@ export default function ConfigPage() {
                         </li>
                       ))}
                     </ul>
+                    {previewImportErrors && (
+                      <ImportErrorsList preview errors={previewImportErrors} />
+                    )}
                   </div>
                 ) : (
                   <Input

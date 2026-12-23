@@ -98,7 +98,6 @@ export function nodeNeedsAttention(
   month?: [number, number],
 ): boolean {
   if (node.connectionStatus !== "online") return true;
-  if (node.syncError) return true;
   const expiry = getNodeExpiryMeta(node.expiryTime, node.renewalCycle);
 
   if (
@@ -137,7 +136,7 @@ function renderLatency(
   probing: boolean,
   actions: NodeViewCallbacks,
 ) {
-  if (node.isRemote === 1 || node.connectionStatus !== "online") return null;
+  if (node.connectionStatus !== "online") return null;
   if (node.latencyTargets?.points.length === 0) {
     return (
       <button
@@ -192,7 +191,6 @@ const NodeCardBody = memo(function NodeCardBody({
   listeners,
 }: NodeCardProps & { listeners?: any }) {
   const { t } = useI18n();
-  const isRemote = node.isRemote === 1;
   const online = node.connectionStatus === "online";
   const upgrading = Boolean(
     progress && progress.stage !== "done" && progress.stage !== "failed",
@@ -285,11 +283,6 @@ const NodeCardBody = memo(function NodeCardBody({
                 {node.group.trim()}
               </span>
             )}
-            {isRemote && (
-              <Chip size="sm" variant="flat">
-                {t("远程")}
-              </Chip>
-            )}
             {node.downloadViaPanel && (
               <Chip
                 color="primary"
@@ -313,8 +306,7 @@ const NodeCardBody = memo(function NodeCardBody({
         </div>
         <div className="truncate font-mono text-xs text-default-400">
           {address}
-          {!isRemote &&
-            (upgrading ? (
+          {upgrading ? (
               <>
                 {` · ${t("升级中")} ${progress?.percent}% `}
                 <button
@@ -331,21 +323,13 @@ const NodeCardBody = memo(function NodeCardBody({
               </>
             ) : (
               ` · ${node.version || t("未连接过")}`
-            ))}
-          {!isRemote && online && info?.uptime
-            ? ` · ${formatUptime(info.uptime)}`
-            : ""}
-          {isRemote && node.syncError ? ` · ${t("同步失败")}` : ""}
+            )}
+          {online && info?.uptime ? ` · ${formatUptime(info.uptime)}` : ""}
         </div>
       </div>
 
-      {/* Resource bars or remote address */}
-      {isRemote ? (
-        <div className="rounded-lg bg-default-50 px-2.5 py-2 text-xs text-default-500 dark:bg-default-100/40">
-          <span className="truncate">{node.remoteUrl || "-"}</span>
-        </div>
-      ) : (
-        <div className="space-y-2.5">
+      {/* Resource bars */}
+      <div className="space-y-2.5">
           <div className="grid grid-cols-3 gap-2 text-xs tabular-nums">
             {metrics.map((m) => {
               const pct =
@@ -408,8 +392,7 @@ const NodeCardBody = memo(function NodeCardBody({
               </div>
             )}
           </div>
-        </div>
-      )}
+      </div>
 
       {/* Footer: cross-entity counts + expiry + latency */}
       <div
@@ -418,7 +401,7 @@ const NodeCardBody = memo(function NodeCardBody({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex flex-wrap items-center gap-1.5">
-          {!isRemote && inboundCount > 0 && (
+          {inboundCount > 0 && (
             <button
               className="rounded-md bg-default-100 px-1.5 py-0.5 text-[11px] font-medium text-default-700 transition-colors hover:bg-default-200 hover:text-foreground"
               title={t("查看此服务器上的入站节点")}
@@ -443,8 +426,7 @@ const NodeCardBody = memo(function NodeCardBody({
               {expiryMeta.label}
             </Chip>
           )}
-          {!isRemote &&
-            inboundCount === 0 &&
+          {inboundCount === 0 &&
             tunnelCount === 0 &&
             !showExpiry && (
               <span className="text-[11px] text-default-400">
@@ -514,8 +496,7 @@ export function NodeTable({
         </thead>
         <tbody className="divide-y divide-divider tabular-nums">
           {nodes.map((node) => {
-            const isRemote = node.isRemote === 1;
-            const online = node.connectionStatus === "online";
+                      const online = node.connectionStatus === "online";
             const info = online ? (node.systemInfo ?? null) : null;
             const progress = upgradeProgress[node.id];
             const upgrading = Boolean(
@@ -591,8 +572,7 @@ export function NodeTable({
                   </div>
                   <div className="truncate pl-4 font-mono text-[11px] text-default-400">
                     {address}
-                    {!isRemote &&
-                      (upgrading ? (
+                    {upgrading ? (
                         <>
                           {` · ${progress?.percent}% `}
                           <button
@@ -609,19 +589,19 @@ export function NodeTable({
                         </>
                       ) : (
                         ` · ${node.version || t("未连接过")}`
-                      ))}
+                      )}
                   </div>
                 </td>
                 <td className="whitespace-nowrap px-3 py-2.5 text-default-500">
                   {node.group?.trim() || "—"}
                 </td>
                 <td className="whitespace-nowrap px-3 py-2.5 text-default-600">
-                  {!isRemote && info
+                  {info
                     ? `${info.cpuUsage !== undefined ? `${Math.round(info.cpuUsage)}%` : "—"} · ${info.memoryUsage !== undefined ? `${Math.round(info.memoryUsage)}%` : "—"} · ${info.diskUsage !== undefined ? `${Math.round(info.diskUsage)}%` : "—"}`
                     : "—"}
                 </td>
                 <td className="whitespace-nowrap px-3 py-2.5 text-default-500">
-                  {!isRemote && info && (up !== undefined || down !== undefined)
+                  {info && (up !== undefined || down !== undefined)
                     ? `↑${up !== undefined ? formatSpeed(up) : "—"} ↓${down !== undefined ? formatSpeed(down) : "—"}`
                     : "—"}
                 </td>
@@ -637,7 +617,7 @@ export function NodeTable({
                   onClick={(e) => e.stopPropagation()}
                 >
                   <div className="inline-flex items-center gap-1.5">
-                    {!isRemote && (biz?.inbounds ?? 0) > 0 && (
+                    {(biz?.inbounds ?? 0) > 0 && (
                       <button
                         className="rounded bg-default-100 px-1.5 py-0.5 text-[11px] text-default-700 hover:bg-default-200"
                         type="button"

@@ -34,7 +34,6 @@ export interface Tunnel {
   inx?: number;
   name: string;
   type: number; // 1: 端口转发, 2: 隧道转发
-  forwardMode?: "agent" | "nftables";
   inNodeId: ChainTunnel[]; // 入口节点列表
   outNodeId?: ChainTunnel[]; // 出口节点列表
   chainNodes?: ChainTunnel[][]; // 转发链节点列表，二维数组
@@ -46,8 +45,6 @@ export interface Tunnel {
   ipPreference?: string;
   probeTargetHost?: string;
   probeTargetPort?: number;
-  /** "" = agent forwarder, "realm" = realm on the entry nodes. */
-  engine?: string;
   bestExitState?: BestExitState;
   status: number;
   createdTime: string;
@@ -57,7 +54,6 @@ export interface Node {
   id: number;
   name: string;
   status: number; // 1: 在线, 0: 离线
-  forwardMode?: "agent" | "nftables";
   serverIp?: string;
   serverIpV4?: string;
   serverIpV6?: string;
@@ -68,7 +64,6 @@ export interface TunnelForm {
   id?: number;
   name: string;
   type: number;
-  forwardMode?: "agent" | "nftables";
   inNodeId: ChainTunnel[];
   outNodeId?: ChainTunnel[];
   chainNodes?: ChainTunnel[][]; // 转发链节点列表，二维数组，外层是跳数，内层是该跳的节点
@@ -78,11 +73,8 @@ export interface TunnelForm {
   ipPreference: string;
   probeTargetHost?: string;
   probeTargetPort?: number;
-  engine?: string;
   status: number;
 }
-
-export type TunnelForwardMode = NonNullable<TunnelForm["forwardMode"]>;
 
 export interface BatchProgressState {
   active: boolean;

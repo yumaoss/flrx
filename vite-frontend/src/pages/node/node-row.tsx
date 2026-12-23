@@ -63,7 +63,7 @@ const NodeRowContent = memo(function NodeRowContent({
     refreshUpgradeStatus,
   } = actions;
   const renderLatency = (node: Node) =>
-    node.isRemote !== 1 && node.connectionStatus === "online" ? (
+    node.connectionStatus === "online" ? (
       node.latencyTargets?.points.length === 0 ? (
         <button
           className="rounded-full bg-default-100 px-2 py-0.5 text-xs text-default-500 hover:text-default-700"
@@ -90,7 +90,6 @@ const NodeRowContent = memo(function NodeRowContent({
       )
     ) : null;
 
-  const isRemoteNode = node.isRemote === 1;
   const online = node.connectionStatus === "online";
   const expiryMeta = getNodeExpiryMeta(node.expiryTime, node.renewalCycle);
   const showExpiry = Boolean(
@@ -107,36 +106,34 @@ const NodeRowContent = memo(function NodeRowContent({
   const quota = quotaUsage(node, month);
   const address =
     node.serverIpV4?.trim() || node.serverIpV6?.trim() || node.serverIp.trim();
-  const meta = isRemoteNode
-    ? [address, node.syncError ? t("同步失败") : ""]
-    : [
-        address,
-        upgrading ? (
-          <span key="upgrading">
-            {t("升级中 {pct}%", { pct: progress?.percent ?? 0 })}{" "}
-            <button
-              className="text-primary hover:underline"
-              title={t("刷新状态")}
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                refreshUpgradeStatus(node.id);
-              }}
-            >
-              {t("刷新状态")}
-            </button>
-          </span>
-        ) : (
-          node.version || t("未连接过")
-        ),
-        online && node.systemInfo
-          ? `${t("已运行")} ${formatUptime(node.systemInfo.uptime)}`
-          : "",
-      ];
+  const meta = [
+    address,
+    upgrading ? (
+      <span key="upgrading">
+        {t("升级中 {pct}%", { pct: progress?.percent ?? 0 })}{" "}
+        <button
+          className="text-primary hover:underline"
+          title={t("刷新状态")}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            refreshUpgradeStatus(node.id);
+          }}
+        >
+          {t("刷新状态")}
+        </button>
+      </span>
+    ) : (
+      node.version || t("未连接过")
+    ),
+    online && node.systemInfo
+      ? `${t("已运行")} ${formatUptime(node.systemInfo.uptime)}`
+      : "",
+  ];
 
   // The machine right after the agent version, before the uptime, so a
   // narrow row truncates the uptime first.
-  const host = isRemoteNode ? null : hostSummary(node);
+  const host = hostSummary(node);
   const metaParts: ReactNode[] = meta.filter(Boolean);
 
   if (host) {
@@ -153,11 +150,6 @@ const NodeRowContent = memo(function NodeRowContent({
     <ListRow
       badges={
         <>
-          {isRemoteNode && (
-            <Chip className="shrink-0" size="sm" variant="flat">
-              {t("远程")}
-            </Chip>
-          )}
           {node.downloadViaPanel && (
             <Chip
               className="shrink-0"
@@ -207,7 +199,7 @@ const NodeRowContent = memo(function NodeRowContent({
         </>
       }
       footer={
-        !isRemoteNode && !wide ? (
+        !wide ? (
           <NodeLiveStats
             info={online ? (node.systemInfo ?? null) : null}
             month={month}
@@ -224,7 +216,7 @@ const NodeRowContent = memo(function NodeRowContent({
       ))}
       right={
         <>
-          {!isRemoteNode && wide && (
+          {wide && (
             <NodeLiveStats
               info={online ? (node.systemInfo ?? null) : null}
               month={month}

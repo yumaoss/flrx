@@ -27,6 +27,23 @@ export const NETWORK_LOST = "网络连接中断";
 /** Axios gave up waiting (its English "timeout of …ms exceeded"). */
 export const REQUEST_TIMEOUT = "请求超时，请稍后重试";
 
+/**
+ * The request may have been applied but the answer never arrived:
+ * client timeout, dropped connection, or a proxy 502/503/504/52x
+ * while the panel/node restarted. Callers must not report these
+ * as a plain failure (or invite a blind retry of a create/import
+ * that would duplicate): the outcome is unknown until re-read.
+ * Network resolves these as code -1 with the messages above.
+ */
+export const isAmbiguousFailure = (res: {
+  code: number;
+  msg: string;
+}): boolean =>
+  res.code === -1 &&
+  (res.msg === REQUEST_TIMEOUT ||
+    res.msg === NETWORK_LOST ||
+    /timeout|502|503|504|520|522|524/i.test(res.msg || ""));
+
 export const isUnauthorizedError = (error: unknown): boolean => {
   return axios.isAxiosError(error) && error.response?.status === 401;
 };
@@ -60,7 +77,9 @@ export const extractApiErrorMessage = (
     }
     const payload = error.response?.data as ErrorPayload | undefined;
 
-    return sanitizeErrorMessage(payload?.msg || payload?.message || error.message || fallback);
+    return sanitizeErrorMessage(
+      payload?.msg || payload?.message || error.message || fallback,
+    );
   }
 
   if (error instanceof Error && error.message) {

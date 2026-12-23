@@ -57,7 +57,6 @@ import {
   FilterPills,
   PageHeader,
   PageShell,
-  PageTabs,
   PageToolbar,
   ToolbarButton,
   ToolbarSelect,
@@ -65,7 +64,6 @@ import {
   ViewModeSwitch,
 } from "@/components/page-kit";
 import { GroupHeader, groupItems, useCollapsed } from "@/pages/inbound/group";
-import { getRemoteSyncErrorMessage } from "@/pages/node/display";
 import { NodeTuneModal } from "@/pages/node/tune-modal";
 import { NodeBillingModal } from "@/pages/node/billing-modal";
 import { NodePortMuxModal } from "@/pages/node/port-mux-modal";
@@ -92,7 +90,6 @@ import { loadStoredOrder, saveOrder } from "@/utils/order-storage";
 import {
   Node,
   NodeForm,
-  NodeTab,
   NodeFilterMode,
   type NodeUpgradeProgress,
 } from "@/pages/node/types";
@@ -197,21 +194,6 @@ export default function NodePage({
     "node-search-keyword-local",
     "",
   );
-  const [remoteSearchKeyword, setRemoteSearchKeyword] = useLocalStorageState(
-    "node-search-keyword-remote",
-    "",
-  );
-  const [activeTab, setActiveTab] = useLocalStorageState<NodeTab>(
-    "node-active-tab",
-    "local",
-  );
-
-  // Backward-compat: older versions stored extra tab values.
-  useEffect(() => {
-    if (activeTab !== "local" && activeTab !== "remote") {
-      setActiveTab("local");
-    }
-  }, [activeTab, setActiveTab]);
   const [nodeFilterMode, setNodeFilterMode, resetNodeFilterMode] =
     useLocalStorageState<NodeFilterMode>("node-expiry-filter-mode", "all");
   const [isFilterModalOpen, setIsFilterModalOpen] = useState(false);
@@ -229,8 +211,6 @@ export default function NodePage({
   const [groupFilter, setGroupFilter] = useState("");
   const [nodeToRollback, setNodeToRollback] = useState<Node | null>(null);
   const [nodeToDelete, setNodeToDelete] = useState<Node | null>(null);
-  const [protocolDisabled, setProtocolDisabled] = useState(false);
-  const [protocolDisabledReason, setProtocolDisabledReason] = useState("");
   const [form, setForm] = useState<NodeForm>({
     id: null,
     name: "",
@@ -259,26 +239,8 @@ export default function NodePage({
     udpListenAddr: "[::]",
     interfaceName: "",
     extraIPs: "",
-    forwardMode: "agent",
-    sshHost: "",
-    sshPort: "22",
-    sshUsername: "",
-    sshAuthType: "private_key",
-    sshPassword: "",
-    sshPrivateKey: "",
-    sshPassphrase: "",
-    sshSudoMode: "none",
-    http: 0,
-    tls: 0,
-    socks: 0,
   });
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const isNftablesMode = form.forwardMode === "nftables";
-  const protocolControlsDisabled = protocolDisabled || isNftablesMode;
-  const protocolControlsReason = isNftablesMode
-    ? "nftables 模式不支持 agent 协议开关"
-    : protocolDisabledReason || "等待服务器上线后再设置";
-
   const [selectMode, setSelectMode] = useState(false);
   const [sheetNodeId, setSheetNodeId] = useState<number | null>(null);
   const [probingIds, setProbingIds] = useState<Set<number>>(new Set());
@@ -626,10 +588,6 @@ export default function NodePage({
     loadNodes({ silent: pageCached(PAGE) });
   }, [active, clearAllOfflineTimers, loadNodes]);
 
-  useEffect(() => {
-    setSelectedIds(new Set());
-  }, [activeTab]);
-
   // Metrics arrive over WebSocket, but cached latency is only in node/list.
   useVisiblePolling(
     useCallback(() => loadNodes({ silent: true }), [loadNodes]),
@@ -875,27 +833,6 @@ export default function NodePage({
       newErrors.port = portValidation.error || "端口格式错误";
     }
 
-    if (form.forwardMode === "nftables") {
-      if (!form.sshHost.trim()) {
-        newErrors.sshHost = "请输入 SSH 主机";
-      }
-      const sshPort = Number(form.sshPort);
-
-      if (!Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535) {
-        newErrors.sshPort = "SSH 端口必须为 1-65535";
-      }
-      if (!form.sshUsername.trim()) {
-        newErrors.sshUsername = "请输入 SSH 用户名";
-      }
-      if (form.sshAuthType === "password") {
-        if (!isEdit && !form.sshPassword.trim()) {
-          newErrors.sshPassword = "请输入 SSH 密码";
-        }
-      } else if (!isEdit && !form.sshPrivateKey.trim()) {
-        newErrors.sshPrivateKey = "请输入 SSH 私钥";
-      }
-    }
-
     setErrors(newErrors);
 
     return Object.keys(newErrors).length === 0;
@@ -907,8 +844,6 @@ export default function NodePage({
     setIsEdit(false);
     setDialogVisible(true);
     resetForm();
-    setProtocolDisabled(true);
-    setProtocolDisabledReason("服务器未在线，等待服务器上线后再设置");
   };
 
   useEffect(() => {
@@ -960,35 +895,22 @@ export default function NodePage({
       udpListenAddr: node.udpListenAddr || "[::]",
       interfaceName: (node as any).interfaceName || "",
       extraIPs: node.extraIPs || "",
-      forwardMode: node.forwardMode === "nftables" ? "nftables" : "agent",
-      sshHost: node.sshConfig?.host || normalizedHost || legacy,
-      sshPort: String(node.sshConfig?.port || 22),
-      sshUsername: node.sshConfig?.username || "",
-      sshAuthType: node.sshConfig?.authType || "private_key",
-      sshPassword: node.sshConfig?.password || "",
-      sshPrivateKey: node.sshConfig?.privateKey || "",
-      sshPassphrase: node.sshConfig?.passphrase || "",
-      sshSudoMode: node.sshConfig?.sudoMode || "none",
-      http: typeof node.http === "number" ? node.http : 1,
-      tls: typeof node.tls === "number" ? node.tls : 1,
-      socks: typeof node.socks === "number" ? node.socks : 1,
     });
-    const offline = node.connectionStatus !== "online";
-
-    setProtocolDisabled(offline || node.forwardMode === "nftables");
-    setProtocolDisabledReason(
-      node.forwardMode === "nftables"
-        ? "nftables 模式不支持 agent 协议开关"
-        : offline
-          ? "服务器未在线，等待服务器上线后再设置"
-          : "",
-    );
     setDialogVisible(true);
   }, []);
 
   const showDeleteWarnings = (warnings?: string[]) => {
     if (warnings?.length) {
-      toast(warnings.join("\n"), { icon: "⚠️", duration: 10000 });
+      // Cap the toast: a batch delete can carry one warning per
+      // server, and an unbounded join is unreadable (and can bury
+      // the success toast). The count stays truthful.
+      const shown = warnings.slice(0, 5);
+      const rest = warnings.length - shown.length;
+
+      toast(
+        shown.join("\n") + (rest > 0 ? `\n…另有 ${rest} 条提示` : ""),
+        { icon: "⚠️", duration: 10000 },
+      );
     }
   };
 
@@ -1198,11 +1120,7 @@ export default function NodePage({
         );
       }
     } else if (upgradeTarget === "batch") {
-      const selectedLocalIds = Array.from(selectedIds).filter((id) => {
-        const matchedNode = nodeList.find((node) => node.id === id);
-
-        return matchedNode?.isRemote !== 1;
-      });
+      const selectedLocalIds = Array.from(selectedIds);
 
       if (selectedLocalIds.length === 0) {
         toast.error("请选择本地服务器进行升级");
@@ -1306,9 +1224,11 @@ export default function NodePage({
   };
 
   // 提交表单
+  const submitRef = useRef(false);
   const handleSubmit = async () => {
-    if (!validateForm()) return;
+    if (submitRef.current || !validateForm()) return;
 
+    submitRef.current = true;
     setSubmitLoading(true);
 
     try {
@@ -1323,25 +1243,6 @@ export default function NodePage({
                 : {}),
             }
           : undefined;
-      const sshConfig =
-        form.forwardMode === "nftables"
-          ? {
-              host: form.sshHost.trim(),
-              port: Number(form.sshPort || 22),
-              username: form.sshUsername.trim(),
-              authType: form.sshAuthType,
-              password:
-                form.sshAuthType === "password"
-                  ? form.sshPassword.trim()
-                  : undefined,
-              privateKey:
-                form.sshAuthType === "private_key"
-                  ? form.sshPrivateKey
-                  : undefined,
-              passphrase: form.sshPassphrase,
-              sudoMode: form.sshSudoMode,
-            }
-          : null;
       const data = {
         ...rest,
         remark: form.remark.trim(),
@@ -1359,8 +1260,6 @@ export default function NodePage({
         trafficResetDay: Number(form.trafficResetDay) || 0,
         ...(correction ? { trafficCorrection: correction } : {}),
         extraIPs: form.extraIPs,
-        forwardMode: form.forwardMode,
-        sshConfig,
         serverIp:
           form.serverIpV4?.trim() ||
           form.serverIpV6?.trim() ||
@@ -1407,11 +1306,6 @@ export default function NodePage({
                     tcpListenAddr: form.tcpListenAddr,
                     udpListenAddr: form.udpListenAddr,
                     interfaceName: form.interfaceName,
-                    forwardMode: form.forwardMode,
-                    sshConfig,
-                    http: form.http,
-                    tls: form.tls,
-                    socks: form.socks,
                   }
                 : n,
             ),
@@ -1425,6 +1319,7 @@ export default function NodePage({
     } catch {
       toast.error("网络错误，请重试");
     } finally {
+      submitRef.current = false;
       setSubmitLoading(false);
     }
   };
@@ -1459,18 +1354,6 @@ export default function NodePage({
       udpListenAddr: "[::]",
       interfaceName: "",
       extraIPs: "",
-      forwardMode: "agent",
-      sshHost: "",
-      sshPort: "22",
-      sshUsername: "",
-      sshAuthType: "password",
-      sshPassword: "",
-      sshPrivateKey: "",
-      sshPassphrase: "",
-      sshSudoMode: "none",
-      http: 0,
-      tls: 0,
-      socks: 0,
     });
     setErrors({});
   };
@@ -1636,10 +1519,6 @@ export default function NodePage({
   const nodeExpiryStats = useMemo(() => {
     return nodeList.reduce(
       (acc, node) => {
-        if (node.isRemote === 1) {
-          return acc;
-        }
-
         const meta = getNodeExpiryMeta(node.expiryTime, node.renewalCycle);
 
         if (meta.state === "expired") acc.expired += 1;
@@ -1713,15 +1592,7 @@ export default function NodePage({
     );
   }, []);
 
-  const localNodes = useMemo(
-    () => sortedNodes.filter((node) => node.isRemote !== 1),
-    [sortedNodes],
-  );
-
-  const remoteNodes = useMemo(
-    () => sortedNodes.filter((node) => node.isRemote === 1),
-    [sortedNodes],
-  );
+  const localNodes = sortedNodes;
 
   const filteredLocalNodes = useMemo(() => {
     const keywordFiltered = filterNodesByKeyword(
@@ -1780,20 +1651,11 @@ export default function NodePage({
     monthTraffic,
   ]);
 
-  const filteredRemoteNodes = useMemo(
-    () => filterNodesByKeyword(remoteNodes, remoteSearchKeyword),
-    [filterNodesByKeyword, remoteNodes, remoteSearchKeyword],
-  );
-
-  const currentSearchKeyword =
-    activeTab === "remote" ? remoteSearchKeyword : localSearchKeyword;
-
-  const setCurrentSearchKeyword =
-    activeTab === "remote" ? setRemoteSearchKeyword : setLocalSearchKeyword;
+  const currentSearchKeyword = localSearchKeyword;
+  const setCurrentSearchKeyword = setLocalSearchKeyword;
 
   const displayNodes = useMemo(() => {
-    const base =
-      activeTab === "remote" ? filteredRemoteNodes : filteredLocalNodes;
+    const base = filteredLocalNodes;
 
     if (sortMode === "manual") return base;
     const copy = [...base];
@@ -1851,13 +1713,7 @@ export default function NodePage({
     });
 
     return copy;
-  }, [
-    activeTab,
-    filteredLocalNodes,
-    filteredRemoteNodes,
-    sortMode,
-    monthTraffic,
-  ]);
+  }, [filteredLocalNodes, sortMode, monthTraffic]);
 
   const localSummary = useMemo(() => {
     let online = 0;
@@ -1906,21 +1762,20 @@ export default function NodePage({
     };
   }, [localNodes, monthTraffic, bizCounts]);
 
-  const canBatchUpgrade = activeTab === "local";
-  const canUseExpiryFilter = activeTab === "local";
+  const canBatchUpgrade = true;
+  const canUseExpiryFilter = true;
   const hasKeywordSearch = currentSearchKeyword.trim().length > 0;
   const hasActiveFilters =
-    nodeFilterMode !== "all" ||
-    (activeTab === "local" && statusFilter !== "all");
+    nodeFilterMode !== "all" || statusFilter !== "all";
   const isDisplayFiltered =
     hasKeywordSearch ||
     (canUseExpiryFilter && hasActiveFilters) ||
-    (activeTab === "local" && groupFilter !== "") ||
+    groupFilter !== "" ||
     sortMode !== "manual" ||
-    (activeTab === "local" && groupMode !== "none");
+    groupMode !== "none";
 
   const nodeDisplayGroups = useMemo(() => {
-    if (activeTab !== "local" || groupMode === "none") return [];
+    if (groupMode === "none") return [];
 
     return groupItems(
       displayNodes,
@@ -1948,10 +1803,9 @@ export default function NodePage({
 
       return aEmpty - bEmpty || a.title.localeCompare(b.title, "zh-CN");
     });
-  }, [activeTab, displayNodes, groupMode, tr]);
+  }, [displayNodes, groupMode, tr]);
 
   const isGroupedDisplay =
-    activeTab === "local" &&
     groupMode !== "none" &&
     viewMode !== "table" &&
     nodeDisplayGroups.length > 0;
@@ -2045,25 +1899,6 @@ export default function NodePage({
           title={tr("服务器")}
         />
       )}
-      {remoteNodes.length > 0 && (
-        <PageTabs
-          tabs={[
-            {
-              key: "local",
-              label: tr("本地服务器"),
-              badge: localNodes.length,
-            },
-            {
-              key: "remote",
-              label: tr("远程服务器"),
-              badge: remoteNodes.length,
-            },
-          ]}
-          value={activeTab}
-          onChange={setActiveTab}
-        />
-      )}
-
       {selectMode ? (
         <SelectionBar
           actions={[
@@ -2077,12 +1912,12 @@ export default function NodePage({
               key: "targets",
               label: tr("测试点"),
               disabled: !displayNodes.some(
-                (n) => selectedIds.has(n.id) && n.isRemote !== 1,
+                (n) => selectedIds.has(n.id),
               ),
               onPress: () =>
                 setTargetNodes(
                   displayNodes.filter(
-                    (n) => selectedIds.has(n.id) && n.isRemote !== 1,
+                    (n) => selectedIds.has(n.id),
                   ),
                 ),
             },
@@ -2117,11 +1952,7 @@ export default function NodePage({
               onPress: toggleSelectMode,
             },
           ]}
-          placeholder={
-            activeTab === "remote"
-              ? tr("搜索远程服务器名称或 IP")
-              : tr("搜索名称或 IP")
-          }
+          placeholder={tr("搜索名称或 IP")}
           primary={
             embedded
               ? { key: "add", label: tr("新建服务器"), onPress: handleAdd }
@@ -2130,7 +1961,7 @@ export default function NodePage({
           search={currentSearchKeyword}
           onSearch={setCurrentSearchKeyword}
         >
-          {activeTab === "local" && viewMode !== "table" && (
+          {viewMode !== "table" && (
             <ToolbarSelect
               ariaLabel={tr("分组方式")}
               className="max-w-[7.5rem]"
@@ -2191,7 +2022,7 @@ export default function NodePage({
         </PageToolbar>
       )}
 
-      {activeTab === "local" && localNodes.length > 0 && (
+      {localNodes.length > 0 && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex max-w-full min-w-0 flex-wrap items-center gap-1.5">
             <FilterPills
@@ -2346,9 +2177,7 @@ export default function NodePage({
           text={
             isDisplayFiltered
               ? tr("没有匹配的服务器")
-              : activeTab === "remote"
-                ? tr("暂无远程服务器")
-                : tr("暂无本地服务器")
+              : tr("暂无本地服务器")
           }
         />
       ) : viewMode === "table" ? (
@@ -2429,7 +2258,6 @@ export default function NodePage({
 
       {(() => {
         const node = nodeList.find((n) => n.id === sheetNodeId) ?? null;
-        const isRemoteNode = node?.isRemote === 1;
         const online = node?.connectionStatus === "online";
         const progress = node ? upgradeProgress[node.id] : undefined;
         const expiryMeta = node
@@ -2437,64 +2265,35 @@ export default function NodePage({
           : null;
         const close = () => setSheetNodeId(null);
         const rows: Array<[string, React.ReactNode]> = node
-          ? isRemoteNode
-            ? [
-                [
-                  "IP",
-                  [node.serverIpV4?.trim(), node.serverIpV6?.trim()]
-                    .filter(Boolean)
-                    .join(" / ") ||
-                    node.serverIp.trim() ||
-                    "-",
-                ],
-                ["地址", node.remoteUrl || "-"],
-              ]
-            : [
-                [
-                  "IP",
-                  [node.serverIpV4?.trim(), node.serverIpV6?.trim()]
-                    .filter(Boolean)
-                    .join(" / ") || node.serverIp.trim(),
-                ],
-                ["版本", node.version || "未知"],
-                ...(online && node.systemInfo
-                  ? ([
-                      ["已运行", formatUptime(node.systemInfo.uptime)],
-                    ] as Array<[string, React.ReactNode]>)
-                  : []),
-                ...(node.expiryTime && node.renewalCycle && expiryMeta
-                  ? ([
-                      [
-                        "续费",
-                        `${expiryMeta.label} · ${formatNodeRenewalTime(
-                          expiryMeta.nextDueTime,
-                        )}（${getNodeRenewalCycleLabel(node.renewalCycle)}）`,
-                      ],
-                    ] as Array<[string, React.ReactNode]>)
-                  : []),
-              ]
+          ? [
+              [
+                "IP",
+                [node.serverIpV4?.trim(), node.serverIpV6?.trim()]
+                  .filter(Boolean)
+                  .join(" / ") || node.serverIp.trim(),
+              ],
+              ["版本", node.version || "未知"],
+              ...(online && node.systemInfo
+                ? ([
+                    ["已运行", formatUptime(node.systemInfo.uptime)],
+                  ] as Array<[string, React.ReactNode]>)
+                : []),
+              ...(node.expiryTime && node.renewalCycle && expiryMeta
+                ? ([
+                    [
+                      "续费",
+                      `${expiryMeta.label} · ${formatNodeRenewalTime(
+                        expiryMeta.nextDueTime,
+                      )}（${getNodeRenewalCycleLabel(node.renewalCycle)}）`,
+                    ],
+                  ] as Array<[string, React.ReactNode]>)
+                : []),
+            ]
           : [];
 
         return (
           <ActionSheet
-            actions={
-              !node
-                ? []
-                : isRemoteNode
-                  ? [
-                      {
-                        key: "edit",
-                        label: "编辑",
-                        onPress: () => handleEdit(node),
-                      },
-                      {
-                        key: "delete",
-                        label: "删除",
-                        color: "danger" as const,
-                        onPress: () => handleDelete(node),
-                      },
-                    ]
-                  : [
+            actions={!node ? [] : [
                       ...(onOpenMonitor
                         ? [
                             {
@@ -2517,15 +2316,11 @@ export default function NodePage({
                         disabled: !online,
                         onPress: () => setTuneNode(node),
                       },
-                      ...(node.forwardMode !== "nftables"
-                        ? [
-                            {
-                              key: "port-mux",
-                              label: "443 端口复用",
-                              onPress: () => setPortMuxNode(node),
-                            },
-                          ]
-                        : []),
+                      {
+                        key: "port-mux",
+                        label: "443 端口复用",
+                        onPress: () => setPortMuxNode(node),
+                      },
                       {
                         key: "edit",
                         label: "编辑",
@@ -2582,23 +2377,13 @@ export default function NodePage({
             }
             isOpen={Boolean(node)}
             subtitle={
-              node &&
-              (isRemoteNode
-                ? "远程服务器"
-                : online
-                  ? "在线"
-                  : "离线 · agent 没有连上面板")
+              node && (online ? "在线" : "离线 · agent 没有连上面板")
             }
             title={node?.name ?? ""}
             onClose={close}
           >
             {node && (
               <div className="space-y-2 text-sm">
-                {isRemoteNode && node.syncError && (
-                  <p className="rounded-lg bg-warning-50 px-2 py-1.5 text-xs text-warning-700 dark:bg-warning-100/10 dark:text-warning-400">
-                    {getRemoteSyncErrorMessage(node.syncError)}
-                  </p>
-                )}
                 {rows.map(([k, v]) => (
                   <div key={k} className="flex justify-between gap-3">
                     <span className="shrink-0 text-default-500">{k}</span>
@@ -2646,8 +2431,6 @@ export default function NodePage({
         form={form}
         groups={nodeGroups}
         handleSubmit={handleSubmit}
-        protocolControlsDisabled={protocolControlsDisabled}
-        protocolControlsReason={protocolControlsReason}
         setDialogVisible={setDialogVisible}
         setForm={setForm}
         submitLoading={submitLoading}

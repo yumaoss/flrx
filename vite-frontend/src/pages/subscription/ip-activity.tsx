@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 
 import { batchSubscriptions, getSubscriptionIPActivity } from "@/api";
+import { showSyncResult } from "@/api/sync-warning";
 import { useI18n } from "@/i18n";
 import { nodeRegionFlag } from "@/pages/node/region";
 import { Button } from "@/shadcn-bridge/heroui/button";
@@ -115,7 +116,7 @@ export function SubIPActivity({
 
         return;
       }
-      toast.success(t("已解除 IP 超限暂停"));
+      showSyncResult(res, t("已解除 IP 超限暂停"));
       await fetchActivity(true);
       onUnsuspended?.();
     } catch {
