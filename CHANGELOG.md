@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- v4.2.5 修复面板在线自升级一直转圈问题：`--self-upgrade-apply` 在 `#[tokio::main]` 内嵌套 `rt.block_on` 导致 panic 并残留 `request.processing.json`；补齐 `flyx-panel-upgrade.service` 的 `CAP_SYS_PTRACE` 权限以允许健康检查校验 `/proc/<MainPID>/exe` 哈希；增加 panic 捕获与过期 `request.processing.json` 自愈，`install-panel.sh` 同步清理残留升级状态
+
 - v4.2.4 修复面板一键安装节点脚本 `umask 077` + `chmod +x` 导致 `/usr/local/bin/flyx-agent` 权限为 `0700`、`User=flyx-agent` 启动报 `203/EXEC Permission denied` 的问题（改用显式 `0755 root:root` 并补齐临时目录清理）
 
 - v4.2.3 公网安全加固：公开状态页历史查询 15s 有界缓存防 SQLite 聚合 DoS；Cloudflare Access 前置按 IP 限流；TOTP 管理接口限流；多租户转发排序限流/500 条上限/单事务与批量重下发去抖；订阅拉取 IPv6 按 /64 归桶限流；消除禁用管理员密码登录时的用户名枚举；加密 Gist 恢复改为校验 AEAD 解密后的内层 exportedAt；安装脚本拒绝 config.json.tmp 与 DATA_DIR/flyx.db 符号链接
