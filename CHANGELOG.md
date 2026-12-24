@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- v4.2.6 修复 `flyx-agent` 内核 `egress_guard` 误拦云厂商私网/CGNAT DNS（如阿里云 `100.100.2.136`/`100.100.2.138`、AWS `169.254.169.253`/`172.31.0.2` 等）导致 ACME 申请证书报 `write: operation not permitted` 或域名解析反复超时变慢的问题（仅对 `/etc/resolv.conf` 中的宿主机 DNS 放行 UDP/TCP 53 端口，IMDS 80 端口及其他内网服务仍保持全拦截）
+
 - v4.2.5 修复面板在线自升级一直转圈问题：`--self-upgrade-apply` 在 `#[tokio::main]` 内嵌套 `rt.block_on` 导致 panic 并残留 `request.processing.json`；补齐 `flyx-panel-upgrade.service` 的 `CAP_SYS_PTRACE` 权限以允许健康检查校验 `/proc/<MainPID>/exe` 哈希；增加 panic 捕获与过期 `request.processing.json` 自愈，`install-panel.sh` 同步清理残留升级状态
 
 - v4.2.4 修复面板一键安装节点脚本 `umask 077` + `chmod +x` 导致 `/usr/local/bin/flyx-agent` 权限为 `0700`、`User=flyx-agent` 启动报 `203/EXEC Permission denied` 的问题（改用显式 `0755 root:root` 并补齐临时目录清理）
