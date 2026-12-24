@@ -59,6 +59,52 @@ pub struct EgressGuard {
     /// without the sport exception the guard would eat the agent's
     /// own stats replies (dport is the agent's ephemeral port).
     pub stats_ports: Vec<u16>,
+    /// Host `/etc/resolv.conf` nameservers allowed ONLY on UDP/TCP
+    /// port 53. Cloud VPCs (e.g. Alibaba Cloud 100.100.2.136/138 in
+    /// CGNAT 100.64.0.0/10, AWS 169.254.169.253 / 172.31.0.2, GCP
+    /// 169.254.169.254) put private/CGNAT/link-local resolvers in
+    /// `/etc/resolv.conf`; blocking port 53 to them breaks ACME and
+    /// domain resolution with EPERM while allowing only port 53
+    /// keeps IMDS (port 80) and internal services blocked.
+    pub dns_servers: Vec<IpAddr>,
+}
+
+/// Parse valid, non-loopback, non-unspecified `nameserver` IPs from
+/// `/etc/resolv.conf` content.
+pub fn parse_resolv_conf_nameservers(content: &str) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(raw_ip) = parts.next() else {
+            continue;
+        };
+        let stripped = raw_ip.split('%').next().unwrap_or(raw_ip);
+        let Ok(ip) = stripped.parse::<IpAddr>() else {
+            continue;
+        };
+        if ip.is_unspecified() || ip.is_loopback() {
+            continue;
+        }
+        if !out.contains(&ip) {
+            out.push(ip);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Read host DNS resolvers from `/etc/resolv.conf` for the egress
+/// guard's port-53-only exception.
+pub fn host_resolv_conf_nameservers() -> Vec<IpAddr> {
+    std::fs::read_to_string("/etc/resolv.conf")
+        .map(|s| parse_resolv_conf_nameservers(&s))
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -824,6 +870,27 @@ pub fn render_kernel_nft_script_with_egress(
             .collect::<Vec<_>>()
             .join(", ");
 
+        let mut dns_v4: Vec<String> = egress
+            .dns_servers
+            .iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() => Some(v4.to_string()),
+                _ => None,
+            })
+            .collect();
+        dns_v4.sort();
+        dns_v4.dedup();
+        let mut dns_v6: Vec<String> = egress
+            .dns_servers
+            .iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V6(v6) if !v6.is_unspecified() && !v6.is_loopback() => Some(v6.to_string()),
+                _ => None,
+            })
+            .collect();
+        dns_v6.sort();
+        dns_v6.dedup();
+
         let mut uids = egress.uids.clone();
         uids.sort_unstable();
         uids.dedup();
@@ -845,6 +912,24 @@ pub fn render_kernel_nft_script_with_egress(
                 ));
                 b.push_str(&format!(
                     "\t\tmeta skuid {uid} ip6 daddr ::1 ct state established,related {proto} sport {{ {port_set} }} accept\n"
+                ));
+            }
+            if !dns_v4.is_empty() {
+                let set = dns_v4.join(", ");
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr {{ {set} }} udp dport 53 accept\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip daddr {{ {set} }} tcp dport 53 accept\n"
+                ));
+            }
+            if !dns_v6.is_empty() {
+                let set = dns_v6.join(", ");
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr {{ {set} }} udp dport 53 accept\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ip6 daddr {{ {set} }} tcp dport 53 accept\n"
                 ));
             }
             b.push_str(&format!(
@@ -1226,7 +1311,16 @@ mod tests {
 
     #[test]
     fn egress_guard_script() {
-        let guard = EgressGuard { uids: vec![61100], allow_private: false, stats_ports: vec![29100] };
+        let guard = EgressGuard {
+            uids: vec![61100],
+            allow_private: false,
+            stats_ports: vec![29100],
+            dns_servers: vec![
+                "100.100.2.138".parse().unwrap(),
+                "169.254.169.253".parse().unwrap(),
+                "fd00::53".parse().unwrap(),
+            ],
+        };
         let script = render_kernel_nft_script_with_egress(&[], &guard).unwrap();
         assert!(script.contains("169.254.0.0/16"));
         assert!(script.contains("100.64.0.0/10"));
@@ -1234,18 +1328,47 @@ mod tests {
         assert!(script.contains("meta skuid 61100 ip6 daddr @egress_always6 drop"));
         assert!(script.contains("@egress_private4"));
         assert!(script.find("127.0.0.0/8").unwrap() < script.find("@egress_always4 drop").unwrap());
+        // Host VPC/CGNAT/link-local DNS resolvers allowed ONLY on port 53 before the drop rules.
+        assert!(script.contains("meta skuid 61100 ip daddr { 100.100.2.138, 169.254.169.253 } udp dport 53 accept"));
+        assert!(script.contains("meta skuid 61100 ip daddr { 100.100.2.138, 169.254.169.253 } tcp dport 53 accept"));
+        assert!(script.contains("meta skuid 61100 ip6 daddr { fd00::53 } udp dport 53 accept"));
+        assert!(script.find("100.100.2.138").unwrap() < script.find("@egress_always4 drop").unwrap());
         // Stats port: non-loopback input dropped, kernel replies
         // from the stats port excepted from the egress drop.
         assert!(script.contains("chain egress_guard"));
         assert!(script.contains("tcp dport 29100 ip saddr != 127.0.0.0/8 drop"));
         assert!(script.contains("ct state established,related tcp sport { 53, 29100 } accept"));
         assert!(!script.contains("udp sport { 53, 29100 }"));
-        let open = EgressGuard { uids: vec![61100], allow_private: true, stats_ports: vec![] };
+        let open = EgressGuard { uids: vec![61100], allow_private: true, stats_ports: vec![], dns_servers: vec![] };
         let script = render_kernel_nft_script_with_egress(&[], &open).unwrap();
         assert!(!script.contains("egress_private"));
         assert!(script.contains("@egress_always4 drop"));
         let script = render_kernel_nft_script(&[]).unwrap();
         assert!(!script.contains("egress_"));
+    }
+
+    #[test]
+    fn parse_resolv_conf_extracts_cloud_dns_and_skips_loopback() {
+        let content = r#"
+# Alibaba Cloud VPC DNS
+nameserver 100.100.2.136
+nameserver 100.100.2.138 # secondary
+nameserver 127.0.0.53
+nameserver ::1
+nameserver 0.0.0.0
+nameserver fe80::1%eth0
+nameserver 100.100.2.136
+search localdomain
+"#;
+        let parsed = parse_resolv_conf_nameservers(content);
+        assert_eq!(
+            parsed,
+            vec![
+                "100.100.2.136".parse::<IpAddr>().unwrap(),
+                "100.100.2.138".parse::<IpAddr>().unwrap(),
+                "fe80::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1275,9 +1398,9 @@ mod tests {
     }
     #[test]
     fn egress_guard_identity_validated() {
-        let bad_uid = EgressGuard { uids: vec![0], allow_private: false, stats_ports: vec![] };
+        let bad_uid = EgressGuard { uids: vec![0], allow_private: false, stats_ports: vec![], dns_servers: vec![] };
         assert!(render_kernel_nft_script_with_egress(&[], &bad_uid).is_err());
-        let bad_port = EgressGuard { uids: vec![61100], allow_private: false, stats_ports: vec![0] };
+        let bad_port = EgressGuard { uids: vec![61100], allow_private: false, stats_ports: vec![0], dns_servers: vec![] };
         assert!(render_kernel_nft_script_with_egress(&[], &bad_port).is_err());
     }
 

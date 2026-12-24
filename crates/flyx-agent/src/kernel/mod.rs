@@ -1364,6 +1364,7 @@ impl KernelManager {
             uids: egress_uids,
             allow_private: crate::config::allow_private_targets(),
             stats_ports: all_stats_ports,
+            dns_servers: nft_kernel::host_resolv_conf_nameservers(),
         };
         match self.nft.sync_with_egress(&all_ports, &egress).await {
             Ok(()) => Ok(()),
