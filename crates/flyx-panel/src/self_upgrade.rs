@@ -86,7 +86,7 @@ pub const UNIT_WHITELIST: [&str; 3] = [
 /// must stay off or the root execve cap grant is suppressed and
 /// the bounding set never lands in permitted.
 pub const ROOT_HELPER_CAPABILITY_BOUNDING_SET: &str =
-    "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID";
+    "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID CAP_SYS_PTRACE";
 
 const REQUEST_FILE: &str = "request.json";
 const PROCESSING_FILE: &str = "request.processing.json";
@@ -104,6 +104,10 @@ const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 /// A request older than this is stale (e.g. left behind across a
 /// reboot) and must not be applied unexpectedly.
 const REQUEST_MAX_AGE_SECS: i64 = 2 * 3600;
+/// Exceeds `flyx-panel-upgrade.service` `TimeoutStartSec=900`: a
+/// pending request/processing marker older than this cannot still be
+/// actively running and must not wedge the UI or block retries.
+const PROCESSING_STALE_SECS: i64 = 960;
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -415,17 +419,21 @@ fn memory_status() -> UpgradeStatus {
 }
 
 /// Claim the single-flight slot. Terminal states (success / failed /
-/// rolled_back) and idle may start a new upgrade.
+/// rolled_back), idle, or a stale `applying` slot whose helper
+/// exceeded `TimeoutStartSec` may start a new upgrade.
 fn try_begin(version: &str) -> bool {
     let mut guard = status_slot().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_active() {
+    let now_ms = Utc::now().timestamp_millis();
+    let stale_applying = guard.state == "applying"
+        && now_ms.saturating_sub(guard.updated_at) > PROCESSING_STALE_SECS * 1000;
+    if guard.is_active() && !stale_applying {
         return false;
     }
     *guard = UpgradeStatus {
         state: "downloading".to_string(),
         version: version.to_string(),
         message: "正在确认发布版本并下载发布包".to_string(),
-        updated_at: Utc::now().timestamp_millis(),
+        updated_at: now_ms,
     };
     true
 }
@@ -575,6 +583,11 @@ fn file_mtime_ms(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+fn is_pending_stale(path: &Path) -> bool {
+    let mtime = file_mtime_ms(path);
+    mtime > 0 && Utc::now().timestamp_millis().saturating_sub(mtime) > PROCESSING_STALE_SECS * 1000
+}
+
 /// Status for the API: in-memory state merged with the helper's
 /// request/result files, so progress survives the panel restart
 /// that the upgrade itself causes.
@@ -594,7 +607,18 @@ pub fn status_json(cfg: &PanelConfig) -> Value {
     let status = if matches!(memory.state.as_str(), "downloading" | "verifying") {
         memory.clone()
     } else if let Some(pending_path) = pending {
-        if memory.is_active() {
+        if is_pending_stale(&pending_path) {
+            let version = read_json_file(&pending_path, MAX_REQUEST_BYTES)
+                .and_then(|v| parse_request_json(&v).ok())
+                .map(|r| r.version)
+                .unwrap_or_else(|| memory.version.clone());
+            UpgradeStatus {
+                state: "failed".to_string(),
+                version,
+                message: "root 升级助手执行超时或异常中断（超过 15 分钟未返回结果），请查看 journalctl -u flyx-panel-upgrade.service 后重试".to_string(),
+                updated_at: file_mtime_ms(&pending_path),
+            }
+        } else if memory.is_active() {
             memory.clone()
         } else {
             // Panel restarted mid-apply (or another panel instance
@@ -1291,7 +1315,10 @@ pub fn start_upgrade(
         });
     }
     let dir = upgrade_dir(&state.cfg);
-    if dir.join(REQUEST_FILE).exists() || dir.join(PROCESSING_FILE).exists() {
+    let req_active = dir.join(REQUEST_FILE).exists() && !is_pending_stale(&dir.join(REQUEST_FILE));
+    let proc_active =
+        dir.join(PROCESSING_FILE).exists() && !is_pending_stale(&dir.join(PROCESSING_FILE));
+    if req_active || proc_active {
         return Err("已有升级正在进行中，请等待其完成后再试".to_string());
     }
     if !try_begin(&version) {
@@ -1397,7 +1424,10 @@ fn stage_and_request(
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("创建升级目录失败 {}: {e}", dir.display()))?;
     agent_cache::set_perms(&dir, 0o750);
-    if dir.join(REQUEST_FILE).exists() || dir.join(PROCESSING_FILE).exists() {
+    let req_active = dir.join(REQUEST_FILE).exists() && !is_pending_stale(&dir.join(REQUEST_FILE));
+    let proc_active =
+        dir.join(PROCESSING_FILE).exists() && !is_pending_stale(&dir.join(PROCESSING_FILE));
+    if req_active || proc_active {
         return Err("已有升级正在进行中，请等待其完成后再试".to_string());
     }
     let staging_name = format!("staging-{}", agent_cache::random_hex(8));
@@ -1721,7 +1751,19 @@ fn apply_inner() -> Result<Option<UpgradeResult>, String> {
     let (result, staging_name) = match request {
         Ok(request) => {
             let staging = request.staging.clone();
-            (apply_request(&ctx, &request), Some(staging))
+            let req_ver = request.version.clone();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                apply_request(&ctx, &request)
+            }))
+            .unwrap_or_else(|payload| {
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                failed_result(&req_ver, format!("root 升级助手内部异常中止: {detail}"))
+            });
+            (outcome, Some(staging))
         }
         Err(message) => (
             UpgradeResult {
@@ -1979,56 +2021,64 @@ fn verify_package_sha_against_upstream(version: &str, package_sha: &str) -> Resu
     let checksums_url = format!(
         "https://github.com/yumaoss/flrx/releases/download/v{norm_ver}/checksums.txt"
     );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("初始化上游校验运行时失败: {e}"))?;
-    let body = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(30))
-            .user_agent(format!("flyx-panel-upgrade/{}", current_version()))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    return attempt.error("too many redirects");
-                }
-                let url = attempt.url();
-                let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-                let allowed = url.scheme() == "https"
-                    && (host == "github.com"
-                        || host == "objects.githubusercontent.com"
-                        || host == "release-assets.githubusercontent.com"
-                        || host.ends_with(".githubusercontent.com"));
-                if allowed {
-                    attempt.follow()
-                } else {
-                    attempt.error("disallowed redirect host")
-                }
-            }))
+    // Run the isolated current_thread Tokio runtime on a dedicated OS
+    // thread so this helper can never panic with "Cannot start a
+    // runtime from within a runtime" even if called inside an async
+    // context.
+    let body = std::thread::spawn(move || -> Result<String, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
-            .map_err(|e| format!("创建上游校验 HTTP 客户端失败: {e}"))?;
-        let resp = client
-            .get(&checksums_url)
-            .send()
-            .await
-            .map_err(|e| format!("root 助手独立校验 checksums.txt 失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "root 助手独立校验 checksums.txt 返回 HTTP {}",
-                resp.status().as_u16()
-            ));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("读取 checksums.txt 失败: {e}"))?;
-        if bytes.len() > 256 * 1024 {
-            return Err("checksums.txt 体积异常，拒绝升级".to_string());
-        }
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| "checksums.txt 非 UTF-8 文本，拒绝升级".to_string())
-    })?;
+            .map_err(|e| format!("初始化上游校验运行时失败: {e}"))?;
+        rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(30))
+                .user_agent(format!("flyx-panel-upgrade/{}", current_version()))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 5 {
+                        return attempt.error("too many redirects");
+                    }
+                    let url = attempt.url();
+                    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+                    let allowed = url.scheme() == "https"
+                        && (host == "github.com"
+                            || host == "objects.githubusercontent.com"
+                            || host == "release-assets.githubusercontent.com"
+                            || host.ends_with(".githubusercontent.com"));
+                    if allowed {
+                        attempt.follow()
+                    } else {
+                        attempt.error("disallowed redirect host")
+                    }
+                }))
+                .build()
+                .map_err(|e| format!("创建上游校验 HTTP 客户端失败: {e}"))?;
+            let resp = client
+                .get(&checksums_url)
+                .send()
+                .await
+                .map_err(|e| format!("root 助手独立校验 checksums.txt 失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "root 助手独立校验 checksums.txt 返回 HTTP {}",
+                    resp.status().as_u16()
+                ));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取 checksums.txt 失败: {e}"))?;
+            if bytes.len() > 256 * 1024 {
+                return Err("checksums.txt 体积异常，拒绝升级".to_string());
+            }
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| "checksums.txt 非 UTF-8 文本，拒绝升级".to_string())
+        })
+    })
+    .join()
+    .map_err(|_| "上游校验线程异常终止".to_string())??;
     let expected = body
         .lines()
         .find_map(|line| {
@@ -2788,7 +2838,7 @@ mod tests {
         // silently strip the caps the upgrade/rollback needs.
         assert_eq!(
             ROOT_HELPER_CAPABILITY_BOUNDING_SET,
-            "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID"
+            "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID CAP_SYS_PTRACE"
         );
         // Path-triggered channel: the shipped unit file declares
         // the same set (and NoNewPrivileges off, or the bounding
@@ -3140,5 +3190,24 @@ mod tests {
         assert_eq!(parse_euid("Name:\tflyx-panel\nUid:\t1000\t0\t0\t0\n"), Some(0));
         assert_eq!(parse_euid("Uid:\t0\t1000\t1000\t1000\n"), Some(1000));
         assert_eq!(parse_euid("Name:\tx\n"), None);
+    }
+
+    #[tokio::test]
+    async fn upstream_sha_verifier_does_not_panic_inside_tokio_runtime() {
+        // Regression test: previously `main` used `#[tokio::main]` and
+        // `verify_package_sha_against_upstream` called `rt.block_on`
+        // directly on the same thread, panicking before writing
+        // `result.json` or removing `request.processing.json`.
+        assert!(verify_package_sha_against_upstream("../bad", &"0".repeat(64)).is_err());
+        let ok = std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async { 42usize })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ok, 42);
     }
 }
