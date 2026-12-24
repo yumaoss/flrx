@@ -1460,26 +1460,28 @@ case "$ARCH" in
   *) echo "面板通道安装目前仅支持 amd64 架构 (当前 $ARCH)，终止安装" >&2; exit 1 ;;
 esac
 
-umask 077
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
+mkdir -p -m 755 /usr/local/bin
 {http_warning}TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR" "$BACKUP_DIR"' EXIT
+chmod 700 "$TMP_DIR"
 curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/checksums.txt?token={dl_token}' -o "$TMP_DIR/checksums.txt"
 curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/flrx-linux-amd64.tar.gz?token={dl_token}' -o "$TMP_DIR/flrx-linux-amd64.tar.gz"
 EXPECTED_SHA="$(awk '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == "flrx-linux-amd64.tar.gz") {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
 if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != '{expected_sha}' ]; then
+  rm -rf "$TMP_DIR"
   echo "checksums.txt 中发布包 SHA-256 缺失或与面板记录不一致，终止安装" >&2
   exit 1
 fi
 if ! echo "$EXPECTED_SHA  $TMP_DIR/flrx-linux-amd64.tar.gz" | sha256sum -c -; then
+  rm -rf "$TMP_DIR"
   echo "发布包 SHA-256 校验失败，终止安装" >&2
   exit 1
 fi
 mkdir -p "$TMP_DIR/extract"
 tar -xzf "$TMP_DIR/flrx-linux-amd64.tar.gz" -C "$TMP_DIR/extract" 'flrx-v{version}/target/release/flyx-agent'
-cp "$TMP_DIR/extract/flrx-v{version}/target/release/flyx-agent" "$BIN_PATH.tmp"
-chmod +x "$BIN_PATH.tmp"
-mv "$BIN_PATH.tmp" "$BIN_PATH"
+install -m 0755 -o root -g root "$TMP_DIR/extract/flrx-v{version}/target/release/flyx-agent" "$BIN_PATH.tmp"
+mv -f "$BIN_PATH.tmp" "$BIN_PATH"
+rm -rf "$TMP_DIR"
 "#,
             version = cached.version,
             expected_sha = cached.sha256,
@@ -1501,16 +1503,17 @@ if [ -z "$EXPECTED_SHA" ]; then
   exit 1
 fi
 
-umask 077
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
+mkdir -p -m 755 /usr/local/bin
 curl -fsSL -H "X-Node-Secret: $NODE_SECRET" '{clean_base}/api/v1/open_api/agent/binary?arch='"$ARCH" -o "$BIN_PATH.tmp"
 if ! echo "$EXPECTED_SHA  $BIN_PATH.tmp" | sha256sum -c -; then
   rm -f "$BIN_PATH.tmp"
   echo "flyx-agent 二进制 SHA-256 校验失败，终止安装" >&2
   exit 1
 fi
-chmod +x "$BIN_PATH.tmp"
-mv "$BIN_PATH.tmp" "$BIN_PATH"
+chown root:root "$BIN_PATH.tmp"
+chmod 0755 "$BIN_PATH.tmp"
+mv -f "$BIN_PATH.tmp" "$BIN_PATH"
 "#
         )
     };
