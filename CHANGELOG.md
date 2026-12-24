@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- v4.2.4 修复面板一键安装节点脚本 `umask 077` + `chmod +x` 导致 `/usr/local/bin/flyx-agent` 权限为 `0700`、`User=flyx-agent` 启动报 `203/EXEC Permission denied` 的问题（改用显式 `0755 root:root` 并补齐临时目录清理）
+
 - v4.2.3 公网安全加固：公开状态页历史查询 15s 有界缓存防 SQLite 聚合 DoS；Cloudflare Access 前置按 IP 限流；TOTP 管理接口限流；多租户转发排序限流/500 条上限/单事务与批量重下发去抖；订阅拉取 IPv6 按 /64 归桶限流；消除禁用管理员密码登录时的用户名枚举；加密 Gist 恢复改为校验 AEAD 解密后的内层 exportedAt；安装脚本拒绝 config.json.tmp 与 DATA_DIR/flyx.db 符号链接
 
 - v4.2.2 安全加固、代理协议与 Mihomo/OpenClash 对齐修复：面板自升级独立校验官方 checksums 与 O_NOFOLLOW 拷贝并补齐 CAP_SETUID/CAP_SETGID 与数字 GID；singbox acme 符号链接 TOCTOU 修复；内核 EgressGuard 独立链与 ct state established,related 防止回环 SSRF 与下行限速/计数被截断；IPv6 conntrack 清理；sing-box SS/Naïve network 数组与 Hy2 链式出站修复；AnyTLS 每入站随机填充方案；sing-box 链式 resolve 顺序与 1.12+/1.13+ 订阅兼容；SIP022 SS-2022 链接、IPv6 括号、Reality spx、Mieru port-range、Hy2 Mbps、WireGuard 裸 IP 与 OpenClash 标准 2 空格 YAML 缩进对齐；Agent 计数器墓碑淘汰与转发暂停/恢复状态机修复；stats_grpc HTTP/2 4MiB 窗口与 sni_mux 断连立即 shutdown
