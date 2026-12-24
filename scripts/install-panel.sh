@@ -172,9 +172,9 @@ install -m 0644 "$SCRIPT_DIR/flyx-panel-upgrade.path" /etc/systemd/system/flyx-p
 # (re)enabled: this install just put the bundle version in place,
 # so any earlier online-upgrade request is superseded. The admin
 # can click upgrade again if a newer version is wanted.
-if [ -f "$DATA_DIR/upgrade/request.json" ]; then
+if [ -f "$DATA_DIR/upgrade/request.json" ] || [ -f "$DATA_DIR/upgrade/request.processing.json" ]; then
   echo "已清除残留的面板自升级请求（本次安装已取代该请求，如需更新版本请在面板重新发起升级）"
-  rm -f "$DATA_DIR/upgrade/request.json"
+  rm -rf "$DATA_DIR/upgrade/request.json" "$DATA_DIR/upgrade/request.processing.json" "$DATA_DIR/upgrade/result.json" "$DATA_DIR/upgrade"/staging-*
 fi
 systemctl daemon-reload
 systemctl enable flyx-panel

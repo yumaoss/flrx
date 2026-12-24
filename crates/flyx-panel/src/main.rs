@@ -6,12 +6,13 @@ use tracing::info;
 
 const USAGE: &str = "usage: flyx-panel [--version | --self-upgrade-apply]";
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    // Argument handling before any config/logging setup: the systemd
-    // unit runs with no arguments (serve), `--version` is the
-    // self-upgrade smoke probe, and `--self-upgrade-apply` is the
-    // root helper triggered by flyx-panel-upgrade.path.
+fn main() -> anyhow::Result<()> {
+    // Argument handling before starting the Tokio runtime or any
+    // config/logging setup: `--version` is the self-upgrade smoke
+    // probe, and `--self-upgrade-apply` is the synchronous root helper
+    // triggered by flyx-panel-upgrade.path (which creates its own
+    // isolated runtime for upstream checksum verification and must not
+    // run inside `#[tokio::main]`).
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(|a| a.as_str()).collect::<Vec<_>>().as_slice() {
         [] => {}
@@ -32,6 +33,14 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(2);
         }
     }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve_main())
+}
+
+async fn serve_main() -> anyhow::Result<()> {
 
     tracing_subscriber::fmt()
         .with_env_filter(
