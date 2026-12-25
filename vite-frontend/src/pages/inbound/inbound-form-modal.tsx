@@ -1910,7 +1910,7 @@ export function InboundFormModal({
                             </SelectItem>
                           )}
                         {(caps?.ssMethods ?? [])
-                          .filter((m) => m !== "none" && m !== form.method)
+                          .filter((m) => m !== "none")
                           .map((m) => (
                             <SelectItem key={m} textValue={m}>
                               {m}

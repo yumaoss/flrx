@@ -2804,7 +2804,7 @@ pub async fn backup_import(
                     let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let secret = n.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let server_ip = n.get("serverIp").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let port = n.get("port").and_then(|v| v.as_str()).unwrap_or("1000-65535");
+                    let port = n.get("port").and_then(|v| v.as_str()).unwrap_or("1-65535");
                     if secret == SECRET_MASK {
                         skipped_sensitive.push(skipped_entry(
                             "node_secret",

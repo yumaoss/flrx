@@ -498,6 +498,10 @@ pub fn render_forward_table(plan: &NftForwardPlan) -> String {
 }
 
 pub fn render_atomic_apply_script(plan: &NftForwardPlan) -> String {
+    let has_active = plan.rules.iter().any(|r| !r.paused && r.in_port > 0);
+    if !has_active {
+        return "table inet flyx {}\ndelete table inet flyx\n".to_string();
+    }
     let mut s = String::new();
     s.push_str("add table inet flyx\n");
     s.push_str("flush table inet flyx\n");
@@ -517,10 +521,6 @@ pub fn render_atomic_apply_with_blocked_script(
     quota_blocked_ports: &BTreeSet<u16>,
 ) -> String {
     let mut s = String::new();
-    s.push_str("add table inet flyx_quota\n");
-    s.push_str("flush table inet flyx_quota\n");
-    s.push_str(QUOTA_TABLE_SCRIPT);
-    s.push_str("flush set inet flyx_quota blocked_ports\n");
     let mut paused_ports: BTreeSet<u16> = plan
         .rules
         .iter()
@@ -528,7 +528,13 @@ pub fn render_atomic_apply_with_blocked_script(
         .map(|r| r.in_port)
         .collect();
     paused_ports.extend(quota_blocked_ports.iter().copied().filter(|p| *p > 0));
-    if !paused_ports.is_empty() {
+    if paused_ports.is_empty() {
+        s.push_str("table inet flyx_quota {}\ndelete table inet flyx_quota\n");
+    } else {
+        s.push_str("add table inet flyx_quota\n");
+        s.push_str("flush table inet flyx_quota\n");
+        s.push_str(QUOTA_TABLE_SCRIPT);
+        s.push_str("flush set inet flyx_quota blocked_ports\n");
         let joined: Vec<String> = paused_ports.iter().map(|p| p.to_string()).collect();
         s.push_str(&format!(
             "add element inet flyx_quota blocked_ports {{ {} }}\n",

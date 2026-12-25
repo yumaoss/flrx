@@ -1885,7 +1885,7 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
         }
         let port_spec: String = conn
             .query_row("SELECT port FROM node WHERE id = ?1", params![node_id], |r| r.get(0))
-            .unwrap_or_else(|_| "1000-65535".into());
+            .unwrap_or_else(|_| "1-65535".into());
         match allocate_port(&conn, node_id, &port_spec, 0, None) {
             Ok(p) => port = p as i64,
             Err(e) => return err_msg(e),

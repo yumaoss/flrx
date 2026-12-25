@@ -397,7 +397,7 @@ export function NodeFormModal({
                   errorMessage={errors.port}
                   isInvalid={!!errors.port}
                   label="可用端口"
-                  placeholder="80,443,10000-65535"
+                  placeholder="1-65535"
                   value={form.port}
                   variant="bordered"
                   onChange={(e) => set("port", e.target.value)}

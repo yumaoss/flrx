@@ -305,7 +305,7 @@ pub(crate) fn load_tunnel_hops(conn: &rusqlite::Connection, tunnel_id: i64) -> V
         "SELECT ct.node_id, CAST(ct.chain_type AS INTEGER), COALESCE(ct.inx, 0),
                 COALESCE(ct.connect_ip, ''), COALESCE(n.server_ip, ''),
                 COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, ''),
-                COALESCE(n.port, '1000-65535'), COALESCE(n.name, '')
+                COALESCE(n.port, '1-65535'), COALESCE(n.name, '')
          FROM chain_tunnel ct
          JOIN node n ON n.id = ct.node_id
          WHERE ct.tunnel_id = ?1
@@ -2146,7 +2146,21 @@ pub(crate) fn allocate_port(
         return Ok(p);
     }
 
-    for (start, end) in parse_port_ranges(port_spec) {
+    let ranges = parse_port_ranges(port_spec);
+    // Prefer high ephemeral-safe ports (>= 10000) when auto-allocating so
+    // default "1-65535" node ranges allow manual low ports (80/443/...)
+    // without auto-allocating into 1024-9999 service ports first.
+    for (start, end) in &ranges {
+        let hi_start = (*start).max(10_000);
+        if hi_start <= *end {
+            for p in hi_start..=*end {
+                if !used.contains(&p) && !is_reserved_entry_port(p) {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    for (start, end) in ranges {
         for p in start..=end {
             // Auto-allocation never hands out reserved service ports, even
             // when the admin-configured range includes them. Explicitly
@@ -2194,6 +2208,13 @@ mod tests {
         .unwrap();
         // Both in-range ports are taken by existing inbounds.
         assert!(allocate_port(&conn, 1, "31000-31001", 0, None).is_err());
+        // Full 1-65535 range: manual low ports (1/80/443) succeed while
+        // auto-allocation prefers >= 10000 instead of 1024.
+        assert_eq!(allocate_port(&conn, 1, "1-65535", 1, None).unwrap(), 1);
+        assert_eq!(allocate_port(&conn, 1, "1-65535", 443, None).unwrap(), 443);
+        assert_eq!(allocate_port(&conn, 1, "1-65535", 0, None).unwrap(), 10000);
+        // If only 1024-9999 has free ports, fallback still works.
+        assert_eq!(allocate_port(&conn, 1, "1-2000", 0, None).unwrap(), 1024);
         assert_eq!(
             allocate_port(&conn, 1, "31000-31002", 0, None).unwrap(),
             31002

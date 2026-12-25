@@ -99,7 +99,7 @@ fn build_tunnel_json(conn: &rusqlite::Connection, t: TunnelRowTuple) -> Value {
                         "connectIp": r.get::<_, String>(4)?,
                         "chainType": chain_type.parse::<i64>().unwrap_or(1),
                         "inx": c_inx,
-                        "portRange": r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "1000-65535".into()),
+                        "portRange": r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "1-65535".into()),
                     }),
                 ))
             })
@@ -1498,14 +1498,14 @@ pub async fn user_tunnel_visible_list(
     let mapper = |r: &rusqlite::Row<'_>| {
         let id: i64 = r.get(0)?;
         let name: String = r.get(1)?;
-        let port_range: String = r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "1000-65535".into());
+        let port_range: String = r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "1-65535".into());
         let speed_id: Option<i64> = r.get(3)?;
         let ttype: i32 = r.get(4)?;
         let in_ip: String = r.get(5)?;
         let in_node_id: i64 = r.get(6)?;
         let protocol: String = r.get(7)?;
         let ranges = crate::routes::helpers::parse_port_ranges(&port_range);
-        let (sta, end) = ranges.first().copied().unwrap_or((1000, 65535));
+        let (sta, end) = ranges.first().copied().unwrap_or((1, 65535));
         Ok(json!({
             "id": id,
             "tunnelId": id,
