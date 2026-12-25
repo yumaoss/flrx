@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.2.7-rc16 (2026-12-26)
+
+- 同步正式线 v4.2.7：修复 SS2022 入站加密方式下拉菜单显示 `2022-blake3-aes-256-gcm` 但实际下发 `2022-blake3-aes-128-gcm` 的 bug；优化 Mihomo/Clash 节点参数（仅 TLS 节点输出 `skip-cert-verify`，SS 未开 UoT 不输出 `udp-over-tcp-version`）；新建服务器默认可用端口调整为 `1-65535`（自动分配优先 10000-65535）；`flyx-agent` 按需延迟创建 `table inet flyx` / `flyx_quota`；拓扑功能保留
+
 ## v4.2.1-rc10 (2026-12-23)
 
 - 同步正式线 v4.2.1：存量入站预检、协议完整性复查 P1+P2 清零、导入警告接线、decryption-only 全格式跳过；拓扑功能保留
