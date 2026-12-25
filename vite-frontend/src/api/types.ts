@@ -1021,3 +1021,116 @@ export interface SubInfoApiData {
   token: string;
   path: string;
 }
+
+export interface FirewallRateLimit {
+  count: number;
+  unit: "second" | "minute" | "hour";
+  burst: number;
+}
+
+export interface FirewallRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  action: "accept" | "drop";
+  protocol: "tcp" | "udp" | "both" | "any";
+  port: string;
+  sources: string[];
+  sourceNodeIds: number[];
+  resolvedSources?: string[];
+  rateLimit?: FirewallRateLimit | null;
+}
+
+export interface FirewallLocalForward {
+  id: string;
+  name: string;
+  enabled: boolean;
+  protocol: "tcp" | "udp" | "both";
+  inPort: number;
+  toPort: number;
+  sources: string[];
+  sourceNodeIds: number[];
+  resolvedSources?: string[];
+}
+
+export interface FirewallManagedPort {
+  protocol: "tcp" | "udp" | "both" | string;
+  port: string;
+  source: string;
+}
+
+export interface FirewallConfig {
+  enabled: boolean;
+  inputPolicy: "drop" | "accept";
+  forwardPolicy: "drop" | "accept";
+  allowIcmp: boolean;
+  autoAllowInbounds: boolean;
+  autoAllowForwards: boolean;
+  mssClamp: number;
+  dockerMode: "off" | "standard" | "strict";
+  customInterfaces: string[];
+  rules: FirewallRule[];
+  localForwards: FirewallLocalForward[];
+}
+
+export interface FirewallHostProbe {
+  nftAvailable: boolean;
+  nftVersion: string;
+  tableActive: boolean;
+  confirmed: boolean;
+  pendingConfirm: boolean;
+  confirmToken?: string | null;
+  rollbackAtMs?: number | null;
+  sshPorts: number[];
+  dockerInstalled: boolean;
+  dockerActive: boolean;
+  dockerInterfaces: string[];
+  otherInterfaces: string[];
+  ufwInstalled: boolean;
+  ufwActive: boolean;
+  firewalldInstalled: boolean;
+  firewalldActive: boolean;
+  otherNftTables: string[];
+  canTakeoverExternal: boolean;
+  lastError: string;
+}
+
+export interface FirewallSourceNodeOption {
+  id: number;
+  name: string;
+  ips: string[];
+}
+
+export interface NodeFirewallApiData {
+  nodeId: number;
+  online: boolean;
+  enabled: boolean;
+  confirmed: boolean;
+  config: FirewallConfig;
+  pendingConfig?: FirewallConfig | null;
+  lastError: string;
+  updatedTime: number;
+  managedPorts: FirewallManagedPort[];
+  hasActiveForwards: boolean;
+  sourceNodes: FirewallSourceNodeOption[];
+  probe?: FirewallHostProbe | null;
+  previewScript: string;
+}
+
+export interface NodeFirewallPreviewResult {
+  script: string;
+  managedPorts: FirewallManagedPort[];
+  hasActiveForwards: boolean;
+  sshCovered: boolean;
+}
+
+export interface NodeFirewallApplyResult {
+  apply: {
+    applied: boolean;
+    pendingConfirm: boolean;
+    confirmToken?: string | null;
+    rollbackAtMs?: number | null;
+    rollbackInSecs?: number | null;
+  };
+  script: string;
+}

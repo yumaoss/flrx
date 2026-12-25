@@ -15118,6 +15118,7 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
                     }
                 ));
             }
+            crate::routes::firewall::spawn_sync_node_firewall_if_confirmed(state.clone(), node_id);
             Ok(())
         }
         Ok(r) => Err(kernel_sync_error(
@@ -15623,7 +15624,14 @@ pub async fn sync_node_port_mux(state: &AppState, node_id: i64) -> Result<()> {
                 };
             }
             let st = if cfg.enabled { "running" } else { "stopped" };
-            writeback(st, true, "")
+            let res = writeback(st, true, "");
+            if res.is_ok() {
+                crate::routes::firewall::spawn_sync_node_firewall_if_confirmed(
+                    state.clone(),
+                    node_id,
+                );
+            }
+            res
         }
         Ok(r) => {
             let err = anyhow!("{}", r.message);

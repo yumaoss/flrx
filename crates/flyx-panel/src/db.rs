@@ -526,6 +526,18 @@ CREATE TABLE IF NOT EXISTS node_port_mux (
     updated_time INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS node_firewall (
+    node_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    pending_config_json TEXT NOT NULL DEFAULT '',
+    pending_expires_at INTEGER NOT NULL DEFAULT 0,
+    last_applied_hash TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_time INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS node_inbound_counter (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     inbound_id INTEGER NOT NULL,

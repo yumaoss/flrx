@@ -65,6 +65,7 @@ import {
 } from "@/components/page-kit";
 import { GroupHeader, groupItems, useCollapsed } from "@/pages/inbound/group";
 import { NodeTuneModal } from "@/pages/node/tune-modal";
+import { NodeFirewallModal } from "@/pages/node/firewall-modal";
 import { NodeBillingModal } from "@/pages/node/billing-modal";
 import { NodePortMuxModal } from "@/pages/node/port-mux-modal";
 import { copyWithToast } from "@/utils/clipboard";
@@ -205,6 +206,7 @@ export default function NodePage({
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [rollbackModalOpen, setRollbackModalOpen] = useState(false);
   const [tuneNode, setTuneNode] = useState<Node | null>(null);
+  const [firewallNode, setFirewallNode] = useState<Node | null>(null);
   const [billingNode, setBillingNode] = useState<Node | null>(null);
   const [portMuxNode, setPortMuxNode] = useState<Node | null>(null);
   // The 分组 chip picked above the list ("" = all, "\u0000" = no group).
@@ -2317,6 +2319,11 @@ export default function NodePage({
                         onPress: () => setTuneNode(node),
                       },
                       {
+                        key: "firewall",
+                        label: "防火墙",
+                        onPress: () => setFirewallNode(node),
+                      },
+                      {
                         key: "port-mux",
                         label: "443 端口复用",
                         onPress: () => setPortMuxNode(node),
@@ -2437,6 +2444,10 @@ export default function NodePage({
       />
 
       <NodeTuneModal node={tuneNode} onClose={() => setTuneNode(null)} />
+      <NodeFirewallModal
+        node={firewallNode}
+        onClose={() => setFirewallNode(null)}
+      />
       <NodePortMuxModal
         node={portMuxNode}
         onClose={() => setPortMuxNode(null)}

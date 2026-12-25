@@ -2016,6 +2016,17 @@ async fn backup_export_inner(
         }));
     }
 
+    if has("nodes") || has("firewalls") || has("nodeFirewalls") {
+        payload.insert("nodeFirewalls".into(), dump_table(&conn, &mut export_error, "SELECT node_id, enabled, config_json, updated_time FROM node_firewall", |r| {
+            Ok(json!({
+                "nodeId": r.get::<_, i64>(0)?,
+                "enabled": r.get::<_, i32>(1)?,
+                "configJson": r.get::<_, String>(2)?,
+                "updatedTime": r.get::<_, i64>(3)?,
+            }))
+        }));
+    }
+
     if has("nodes") || has("inbounds") || has("kernels") || has("nodeInbounds") {
         payload.insert("nodeInbounds".into(), dump_table(&conn, &mut export_error, "SELECT id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name, COALESCE(external, 0) FROM node_inbound", |r| {
             Ok(json!({
@@ -3299,6 +3310,56 @@ pub async fn backup_import(
                             "node_kernels",
                             &e.to_string(),
                         ),
+                    }
+                }
+            }
+        }
+
+        if has("nodes") || has("firewalls") || has("nodeFirewalls") {
+            if let Some(fws) = req.get("nodeFirewalls").and_then(|v| v.as_array()) {
+                for fw in fws {
+                    let node_id = fw.get("nodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if node_id <= 0 {
+                        continue;
+                    }
+                    let cfg_json = fw.get("configJson").and_then(|v| v.as_str()).unwrap_or("{}");
+                    let Ok(parsed_cfg) = serde_json::from_str::<flyx_common::firewall::FirewallConfig>(cfg_json) else {
+                        skipped_sensitive.push(skipped_entry(
+                            "node_firewall",
+                            &format!("node_id={node_id}"),
+                            "防火墙配置 JSON 解析失败，未导入",
+                        ));
+                        continue;
+                    };
+                    if let Err(e) = flyx_common::firewall::validate_firewall_config(&parsed_cfg) {
+                        skipped_sensitive.push(skipped_entry(
+                            "node_firewall",
+                            &format!("node_id={node_id}"),
+                            &format!("防火墙配置校验失败，未导入: {e}"),
+                        ));
+                        continue;
+                    }
+                    let enabled = fw.get("enabled").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let canonical = serde_json::to_string(&parsed_cfg).unwrap_or_else(|_| "{}".into());
+                    // Restored firewalls stay unconfirmed (confirmed=0) so an imported
+                    // backup cannot silently lock out SSH on a migrated host before review.
+                    if let Err(e) = tx.execute(
+                        "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, last_applied_hash, last_error, updated_time)
+                         VALUES (?1, ?2, 0, ?3, '', '', '', ?4)
+                         ON CONFLICT(node_id) DO UPDATE SET
+                            enabled = excluded.enabled,
+                            confirmed = 0,
+                            config_json = excluded.config_json,
+                            pending_config_json = '',
+                            updated_time = excluded.updated_time",
+                        params![node_id, enabled, canonical, now],
+                    ) {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "node_firewalls",
+                            &e.to_string(),
+                        );
                     }
                 }
             }

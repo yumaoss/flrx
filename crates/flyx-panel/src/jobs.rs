@@ -57,6 +57,11 @@ pub fn register_ws_hooks(state: AppState) {
             if let Err(err) = sync_node_port_mux(&st, node_id).await {
                 warn!(node_id, %err, "auto-sync port mux on online failed");
             }
+            if let Err(err) =
+                crate::routes::firewall::sync_node_firewall_if_confirmed(&st, node_id).await
+            {
+                warn!(node_id, %err, "auto-sync host firewall on online failed");
+            }
         });
     });
 

@@ -97,12 +97,17 @@ pub fn root_systemd_run() -> Result<std::process::Command> {
 /// the watchdog) regardless of manager defaults. NoNewPrivileges
 /// must be off or the root execve cap grant is suppressed and the
 /// bounding set never lands in permitted.
+const DEFAULT_HELPER_CAPS: &str = "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL";
+
 fn transient_run_args(unit_name: &str, wait: bool) -> Vec<String> {
+    transient_run_args_with_caps(unit_name, wait, DEFAULT_HELPER_CAPS)
+}
+
+fn transient_run_args_with_caps(unit_name: &str, wait: bool, caps: &str) -> Vec<String> {
     let mut args = vec![
         "--collect".to_string(),
         "--quiet".to_string(),
-        "--property=CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL"
-            .to_string(),
+        format!("--property=CapabilityBoundingSet={caps}"),
         "--property=NoNewPrivileges=no".to_string(),
         format!("--unit={unit_name}"),
     ];
@@ -138,12 +143,29 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_root_script_wait_with_caps(unit_prefix, script, args, DEFAULT_HELPER_CAPS, timeout)
+}
+
+/// Variant of [`run_root_script_wait`] allowing a compile-time capability
+/// bounding set (e.g. adding `CAP_NET_ADMIN CAP_NET_RAW` for UFW/firewalld
+/// takeover). Callers must pass only fixed capability constants.
+pub fn run_root_script_wait_with_caps<I, S>(
+    unit_prefix: &str,
+    script: &str,
+    args: I,
+    caps: &str,
+    timeout: Duration,
+) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     if systemd_unit().is_none() {
         bail!("不在 systemd 下运行，无法通过 systemd-run 执行 root helper");
     }
     let unit_name = transient_unit_name(unit_prefix)?;
     let mut cmd = root_systemd_run()?;
-    cmd.args(transient_run_args(&unit_name, true))
+    cmd.args(transient_run_args_with_caps(&unit_name, true, caps))
         .args(["/bin/sh", "-c", script, "sh"])
         .args(args)
         .stdout(std::process::Stdio::piped())
