@@ -74,6 +74,62 @@ const parseCsv = (raw: string): string[] =>
     .map((s) => s.trim())
     .filter(Boolean);
 
+const shortNftVersion = (raw: string): string =>
+  raw.replace(/\s*\([^)]*\)\s*/g, "").trim() || "nftables 可用";
+
+function FieldLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <span className="text-xs font-medium text-default-600">{children}</span>
+  );
+}
+
+function ToggleCard({
+  title,
+  desc,
+  checked,
+  onChange,
+}: {
+  title: string;
+  desc: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+}) {
+  return (
+    <div
+      className="flex items-center justify-between gap-3 rounded-lg border border-default-200/80 bg-default-50/60 dark:bg-default-100/40 px-3 py-2.5 cursor-pointer hover:border-default-300 transition-colors"
+      role="button"
+      tabIndex={0}
+      onClick={() => onChange(!checked)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onChange(!checked);
+        }
+      }}
+    >
+      <div className="min-w-0">
+        <p className="text-xs font-medium text-foreground leading-snug">
+          {title}
+        </p>
+        <p className="text-[11px] text-default-500 leading-snug mt-0.5 truncate">
+          {desc}
+        </p>
+      </div>
+      <div
+        className="shrink-0 flex items-center"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <Switch
+          aria-label={title}
+          isSelected={checked}
+          size="sm"
+          onValueChange={onChange}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function NodeFirewallModal({
   node,
   onClose,
@@ -260,7 +316,9 @@ export function NodeFirewallModal({
         };
         nextRules = [sshRule];
         setSourcesTextMap((m) => ({ ...m, [sshRule.id]: "" }));
-        toast.success(`已自动添加检测到的 SSH 端口（${sshPorts.join(", ")}）放行规则`);
+        toast.success(
+          `已自动添加检测到的 SSH 端口（${sshPorts.join(", ")}）放行规则`,
+        );
       }
       if (checked && prev.dockerMode === "off" && probe?.dockerInstalled) {
         nextDockerMode = "standard";
@@ -498,7 +556,11 @@ export function NodeFirewallModal({
 
   return (
     <Modal
+      classNames={{
+        base: "!w-[calc(100%-32px)] !mx-auto sm:!w-full overflow-hidden",
+      }}
       isOpen={Boolean(node)}
+      placement="center"
       scrollBehavior="inside"
       size="4xl"
       onOpenChange={(open) => {
@@ -506,77 +568,95 @@ export function NodeFirewallModal({
       }}
     >
       <ModalContent>
-        <ModalHeader className="flex items-center justify-between gap-2 pr-10">
-          <div className="flex items-center gap-2 min-w-0">
-            <Shield className="h-5 w-5 text-primary shrink-0" />
-            <span className="truncate">
-              宿主机防火墙 (nftables) · {node?.name}
-            </span>
+        <ModalHeader className="flex flex-col gap-1">
+          <div className="flex items-center gap-2 pr-8">
+            <Shield className="h-4 w-4 text-primary shrink-0" />
+            <h2 className="text-base font-semibold tracking-tight">
+              宿主机防火墙
+            </h2>
+            <Chip
+              color={
+                pendingToken
+                  ? "warning"
+                  : probe?.tableActive
+                    ? "success"
+                    : "default"
+              }
+              size="sm"
+              variant="flat"
+            >
+              {pendingToken
+                ? `待确认 · ${remainingSecs}s`
+                : probe?.tableActive
+                  ? "运行中"
+                  : "未启用"}
+            </Chip>
           </div>
           {node && (
-            <Button
-              isDisabled={loading || busy}
-              size="sm"
-              startContent={<RefreshCw className="h-3.5 w-3.5" />}
-              variant="flat"
-              onPress={() => void fetchStatus(node.id)}
-            >
-              刷新检测
-            </Button>
+            <p className="text-xs font-normal text-default-500">
+              {node.name} · 独立双栈表{" "}
+              <code className="font-mono text-[11px]">table inet flyx_fw</code>
+              ，支持 SSH 防锁死校验与 60 秒失联自动回滚
+            </p>
           )}
         </ModalHeader>
 
         <ModalBody className="space-y-4">
           {loading && !data ? (
             <div className="flex items-center justify-center py-12">
-              <Spinner label="正在探测节点防火墙环境..." />
+              <Spinner label="正在探测节点防火墙环境..." size="md" />
             </div>
           ) : (
             <>
-              {/* Live environment badges */}
-              <div className="flex flex-wrap items-center gap-2">
-                <Chip
-                  color={
-                    pendingToken
-                      ? "warning"
-                      : probe?.tableActive
-                        ? "success"
-                        : "default"
-                  }
-                  size="sm"
-                  variant="flat"
-                >
-                  {pendingToken
-                    ? `待确认（${remainingSecs}s 后自动回滚）`
-                    : probe?.tableActive
-                      ? "flyx_fw 运行中"
-                      : "flyx_fw 未启用"}
-                </Chip>
-                {probe?.nftAvailable ? (
-                  <Chip color="default" size="sm" variant="flat">
-                    {probe.nftVersion || "nftables 可用"}
+              {/* Live environment status strip */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {probe?.nftAvailable ? (
+                    <Chip
+                      color="default"
+                      size="sm"
+                      title={probe.nftVersion}
+                      variant="flat"
+                    >
+                      <span className="font-mono text-[11px]">
+                        {shortNftVersion(probe.nftVersion)}
+                      </span>
+                    </Chip>
+                  ) : (
+                    <Chip color="danger" size="sm" variant="flat">
+                      {data?.online
+                        ? "未检测到 nftables（或 Agent 版本过低）"
+                        : "服务器离线"}
+                    </Chip>
+                  )}
+                  <Chip color="primary" size="sm" variant="flat">
+                    <span className="tabular-nums">
+                      SSH 端口: {sshPorts.join(", ")}
+                    </span>
                   </Chip>
-                ) : (
-                  <Chip color="danger" size="sm" variant="flat">
-                    {data?.online
-                      ? "未检测到 nftables（或 Agent 版本过低）"
-                      : "服务器离线"}
-                  </Chip>
-                )}
-                <Chip color="primary" size="sm" variant="flat">
-                  检测到 SSH 端口: {sshPorts.join(", ")}
-                </Chip>
-                {probe?.dockerInstalled && (
-                  <Chip
-                    color={probe.dockerActive ? "secondary" : "default"}
+                  {probe?.dockerInstalled && (
+                    <Chip
+                      color={probe.dockerActive ? "secondary" : "default"}
+                      size="sm"
+                      variant="flat"
+                    >
+                      Docker {probe.dockerActive ? "运行中" : "已安装"}
+                      {probe.dockerInterfaces.length > 0
+                        ? ` (${probe.dockerInterfaces.slice(0, 3).join(", ")}${probe.dockerInterfaces.length > 3 ? "…" : ""})`
+                        : ""}
+                    </Chip>
+                  )}
+                </div>
+                {node && (
+                  <Button
+                    isDisabled={loading || busy}
                     size="sm"
-                    variant="flat"
+                    startContent={<RefreshCw className="h-3.5 w-3.5" />}
+                    variant="light"
+                    onPress={() => void fetchStatus(node.id)}
                   >
-                    Docker {probe.dockerActive ? "运行中" : "已安装"}
-                    {probe.dockerInterfaces.length > 0
-                      ? ` (${probe.dockerInterfaces.slice(0, 3).join(", ")}${probe.dockerInterfaces.length > 3 ? "…" : ""})`
-                      : ""}
-                  </Chip>
+                    刷新检测
+                  </Button>
                 )}
               </div>
 
@@ -590,15 +670,15 @@ export function NodeFirewallModal({
 
               {/* 60-second confirmation dead-man's switch banner */}
               {pendingToken && (
-                <div className="rounded-xl border-2 border-warning bg-warning-50/70 dark:bg-warning-900/20 p-4 space-y-3">
+                <div className="rounded-xl border-2 border-warning bg-warning-50/70 dark:bg-warning-900/20 p-3.5 space-y-3">
                   <div className="flex items-start gap-2.5">
                     <ShieldAlert className="h-5 w-5 text-warning shrink-0 mt-0.5" />
-                    <div className="space-y-1 text-sm">
-                      <p className="font-semibold text-warning-700 dark:text-warning-400">
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold text-warning-700 dark:text-warning-400 tabular-nums">
                         防火墙规则已临时生效！请在 {remainingSecs}{" "}
                         秒内确认保留
                       </p>
-                      <p className="text-xs text-default-600">
+                      <p className="text-xs text-default-600 leading-relaxed">
                         请立刻测试 SSH
                         与关键业务端口是否畅通。若超时未确认或失联，节点将自动回滚至上一次已确认的状态（新规则尚未写入磁盘）。
                       </p>
@@ -628,10 +708,10 @@ export function NodeFirewallModal({
                 </div>
               )}
 
-              {/* External firewall conflict warnings (UFW / firewalld / custom nft tables) */}
+              {/* External firewall conflict warnings (UFW / firewalld) */}
               {(probe?.ufwActive || probe?.firewalldActive) && (
                 <div className="rounded-xl border border-warning/60 bg-warning-50/50 dark:bg-warning-900/15 p-3.5 space-y-2.5">
-                  <div className="text-sm font-medium text-warning-700 dark:text-warning-400">
+                  <div className="text-[13px] font-semibold text-warning-700 dark:text-warning-400">
                     检测到外部防火墙正在运行：
                     {[
                       probe.ufwActive ? "UFW" : "",
@@ -640,101 +720,96 @@ export function NodeFirewallModal({
                       .filter(Boolean)
                       .join(" / ")}
                   </div>
-                  <p className="text-xs text-default-600">
-                    Linux netfilter 会对多个防火墙表的过滤链取交集（两边都放行才通）。建议先在下方启用并确认
-                    FLYX 防火墙规则，再点击安全接管停用外部防火墙，避免规则冲突或主机无防护窗口。
+                  <p className="text-xs text-default-600 leading-relaxed">
+                    Linux netfilter
+                    会对多个防火墙表的过滤链取交集（两边都放行才通）。建议先启用并确认
+                    FLYX 防火墙规则，再点击安全接管停用外部防火墙，避免无防护窗口。
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
-                    {probe.ufwActive && (
-                      <>
-                        {takeoverArm === "ufw" ? (
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs text-danger font-medium">
-                              确认停用并禁用 UFW 开机自启？
-                            </span>
-                            <Button
-                              color="danger"
-                              isLoading={busy}
-                              size="sm"
-                              onPress={() => void handleTakeover("ufw")}
-                            >
-                              确认停用 UFW
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="flat"
-                              onPress={() => setTakeoverArm(null)}
-                            >
-                              取消
-                            </Button>
-                          </div>
-                        ) : (
+                    {probe.ufwActive &&
+                      (takeoverArm === "ufw" ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs text-danger font-medium">
+                            确认停用并禁用 UFW 开机自启？
+                          </span>
                           <Button
-                            color="warning"
-                            isDisabled={!canTakeoverNow || busy}
+                            color="danger"
+                            isLoading={busy}
                             size="sm"
-                            startContent={<ShieldCheck className="h-3.5 w-3.5" />}
-                            variant="flat"
-                            onPress={() => setTakeoverArm("ufw")}
+                            onPress={() => void handleTakeover("ufw")}
                           >
-                            {canTakeoverNow
-                              ? "安全接管：停用 UFW"
-                              : "请先启用并确认 FLYX 防火墙后再接管 UFW"}
+                            确认停用 UFW
                           </Button>
-                        )}
-                      </>
-                    )}
-                    {probe.firewalldActive && (
-                      <>
-                        {takeoverArm === "firewalld" ? (
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs text-danger font-medium">
-                              确认停用并禁用 firewalld？
-                            </span>
-                            <Button
-                              color="danger"
-                              isLoading={busy}
-                              size="sm"
-                              onPress={() => void handleTakeover("firewalld")}
-                            >
-                              确认停用 firewalld
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="flat"
-                              onPress={() => setTakeoverArm(null)}
-                            >
-                              取消
-                            </Button>
-                          </div>
-                        ) : (
                           <Button
-                            color="warning"
-                            isDisabled={!canTakeoverNow || busy}
                             size="sm"
-                            startContent={<ShieldCheck className="h-3.5 w-3.5" />}
                             variant="flat"
-                            onPress={() => setTakeoverArm("firewalld")}
+                            onPress={() => setTakeoverArm(null)}
                           >
-                            {canTakeoverNow
-                              ? "安全接管：停用 firewalld"
-                              : "请先启用并确认 FLYX 防火墙后再接管 firewalld"}
+                            取消
                           </Button>
-                        )}
-                      </>
-                    )}
+                        </div>
+                      ) : (
+                        <Button
+                          color="warning"
+                          isDisabled={!canTakeoverNow || busy}
+                          size="sm"
+                          startContent={<ShieldCheck className="h-3.5 w-3.5" />}
+                          variant="flat"
+                          onPress={() => setTakeoverArm("ufw")}
+                        >
+                          {canTakeoverNow
+                            ? "安全接管：停用 UFW"
+                            : "请先启用并确认 FLYX 防火墙后再接管 UFW"}
+                        </Button>
+                      ))}
+                    {probe.firewalldActive &&
+                      (takeoverArm === "firewalld" ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs text-danger font-medium">
+                            确认停用并禁用 firewalld？
+                          </span>
+                          <Button
+                            color="danger"
+                            isLoading={busy}
+                            size="sm"
+                            onPress={() => void handleTakeover("firewalld")}
+                          >
+                            确认停用 firewalld
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="flat"
+                            onPress={() => setTakeoverArm(null)}
+                          >
+                            取消
+                          </Button>
+                        </div>
+                      ) : (
+                        <Button
+                          color="warning"
+                          isDisabled={!canTakeoverNow || busy}
+                          size="sm"
+                          startContent={<ShieldCheck className="h-3.5 w-3.5" />}
+                          variant="flat"
+                          onPress={() => setTakeoverArm("firewalld")}
+                        >
+                          {canTakeoverNow
+                            ? "安全接管：停用 firewalld"
+                            : "请先启用并确认 FLYX 防火墙后再接管 firewalld"}
+                        </Button>
+                      ))}
                   </div>
                 </div>
               )}
 
               {probe && probe.otherNftTables.length > 0 && (
-                <div className="rounded-lg border border-default-200 bg-default-50 px-3 py-2 text-xs text-default-600">
+                <div className="rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2 text-xs text-default-600 leading-relaxed">
                   检测到宿主机存在其他 nftables 表：
-                  <span className="font-mono text-foreground ml-1">
+                  <code className="font-mono text-[11px] text-foreground ml-1">
                     {probe.otherNftTables.join(", ")}
-                  </span>
+                  </code>
                   （FLYX 仅管理独立表{" "}
-                  <code className="font-mono">inet flyx_fw</code>
+                  <code className="font-mono text-[11px]">inet flyx_fw</code>
                   ，不会修改或删除您的自定义表，请注意 filter 链策略叠加）。
                 </div>
               )}
@@ -743,13 +818,13 @@ export function NodeFirewallModal({
               {cfg.enabled &&
                 cfg.dockerMode === "off" &&
                 probe?.dockerInstalled && (
-                  <div className="rounded-xl border border-secondary/50 bg-secondary-50/50 dark:bg-secondary-900/15 p-3 flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs text-default-700">
+                  <div className="rounded-lg border border-secondary/50 bg-secondary-50/50 dark:bg-secondary-900/15 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-default-700 leading-relaxed">
                       <span className="font-semibold text-secondary">
                         检测到宿主机已安装 Docker
                       </span>
                       ，但当前 Docker 放行模式为「关闭」，容器出网或{" "}
-                      <code className="font-mono">-p</code>{" "}
+                      <code className="font-mono text-[11px]">-p</code>{" "}
                       映射端口可能被默认转发策略拦截。
                     </div>
                     <Button
@@ -766,180 +841,197 @@ export function NodeFirewallModal({
                 )}
 
               {/* Master enable & core policy */}
-              <div className="rounded-xl border border-default-200 p-4 space-y-4">
+              <div className="rounded-xl border border-divider p-3.5 space-y-3.5">
                 <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <p className="text-sm font-semibold">
-                      启用 FLYX 宿主机防火墙（table inet flyx_fw）
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-semibold text-foreground">
+                      启用宿主机防火墙
                     </p>
-                    <p className="text-xs text-default-500">
-                      独立于转发与内核表，支持 IPv4/IPv6 双栈、SSH 防锁死校验与
-                      60 秒失联自动回滚。
+                    <p className="text-xs text-default-500 mt-0.5">
+                      独立于转发与内核表；关闭时自动清理{" "}
+                      <code className="font-mono text-[11px]">
+                        table inet flyx_fw
+                      </code>
                     </p>
                   </div>
-                  <Switch
-                    isSelected={cfg.enabled}
-                    onValueChange={handleToggleEnabled}
-                  />
+                  <div className="shrink-0 flex items-center">
+                    <Switch
+                      aria-label="启用宿主机防火墙"
+                      isSelected={cfg.enabled}
+                      size="sm"
+                      onValueChange={handleToggleEnabled}
+                    />
+                  </div>
                 </div>
 
                 {cfg.enabled && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2 border-t border-default-100">
-                    <Select
-                      label="入站默认策略 (input)"
-                      selectedKeys={[cfg.inputPolicy]}
-                      size="sm"
-                      onSelectionChange={(keys) => {
-                        const v = Array.from(keys)[0] as "drop" | "accept";
-                        if (v) setCfg((p) => ({ ...p, inputPolicy: v }));
-                      }}
-                    >
-                      <SelectItem key="drop">默认拒绝 (drop · 推荐)</SelectItem>
-                      <SelectItem key="accept">默认放行 (accept)</SelectItem>
-                    </Select>
-
-                    <Select
-                      label="转发默认策略 (forward)"
-                      selectedKeys={[cfg.forwardPolicy]}
-                      size="sm"
-                      onSelectionChange={(keys) => {
-                        const v = Array.from(keys)[0] as "drop" | "accept";
-                        if (v) setCfg((p) => ({ ...p, forwardPolicy: v }));
-                      }}
-                    >
-                      <SelectItem key="drop">默认拒绝 (drop · 推荐)</SelectItem>
-                      <SelectItem key="accept">默认放行 (accept)</SelectItem>
-                    </Select>
-
-                    <Select
-                      label="Docker 网卡放行模式"
-                      selectedKeys={[cfg.dockerMode]}
-                      size="sm"
-                      onSelectionChange={(keys) => {
-                        const v = Array.from(keys)[0] as
-                          | "off"
-                          | "standard"
-                          | "strict";
-                        if (v) setCfg((p) => ({ ...p, dockerMode: v }));
-                      }}
-                    >
-                      <SelectItem key="off">关闭（无 Docker）</SelectItem>
-                      <SelectItem key="standard">
-                        标准放行（docker0 / br-* 与 -p 端口）
-                      </SelectItem>
-                      <SelectItem key="strict">
-                        严格模式（容器出网放行，-p 端口须配规则）
-                      </SelectItem>
-                    </Select>
-
-                    <Input
-                      description="DNAT 转发 TCP MSS 钳制（0 关闭，推荐 1420）"
-                      label="DNAT MSS Clamp"
-                      size="sm"
-                      type="number"
-                      value={mssText}
-                      onChange={(e) => setMssText(e.target.value)}
-                    />
-
-                    <div className="sm:col-span-2">
-                      <Input
-                        description="逗号分隔（如 tailscale0, wg0），支持尾部 * 通配符"
-                        label="信任网卡（自动放行入站与转发）"
-                        placeholder="tailscale0, wg0"
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-divider">
+                      <Select
+                        label={<FieldLabel>入站默认策略 (input)</FieldLabel>}
+                        selectedKeys={[cfg.inputPolicy]}
                         size="sm"
-                        value={customIfacesText}
-                        onChange={(e) => setCustomIfacesText(e.target.value)}
+                        onSelectionChange={(keys) => {
+                          const v = Array.from(keys)[0] as "drop" | "accept";
+                          if (v) setCfg((p) => ({ ...p, inputPolicy: v }));
+                        }}
+                      >
+                        <SelectItem key="drop">
+                          默认拒绝 (drop · 推荐)
+                        </SelectItem>
+                        <SelectItem key="accept">默认放行 (accept)</SelectItem>
+                      </Select>
+
+                      <Select
+                        label={<FieldLabel>转发默认策略 (forward)</FieldLabel>}
+                        selectedKeys={[cfg.forwardPolicy]}
+                        size="sm"
+                        onSelectionChange={(keys) => {
+                          const v = Array.from(keys)[0] as "drop" | "accept";
+                          if (v) setCfg((p) => ({ ...p, forwardPolicy: v }));
+                        }}
+                      >
+                        <SelectItem key="drop">
+                          默认拒绝 (drop · 推荐)
+                        </SelectItem>
+                        <SelectItem key="accept">默认放行 (accept)</SelectItem>
+                      </Select>
+
+                      <Select
+                        label={<FieldLabel>Docker 网卡放行模式</FieldLabel>}
+                        selectedKeys={[cfg.dockerMode]}
+                        size="sm"
+                        onSelectionChange={(keys) => {
+                          const v = Array.from(keys)[0] as
+                            | "off"
+                            | "standard"
+                            | "strict";
+                          if (v) setCfg((p) => ({ ...p, dockerMode: v }));
+                        }}
+                      >
+                        <SelectItem key="off">关闭（无 Docker）</SelectItem>
+                        <SelectItem key="standard">
+                          标准放行（docker0 / br-* 与 -p 端口）
+                        </SelectItem>
+                        <SelectItem key="strict">
+                          严格模式（容器出网，-p 须配规则）
+                        </SelectItem>
+                      </Select>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <Input
+                        classNames={{ input: "font-mono tabular-nums" }}
+                        description="DNAT TCP MSS 钳制（0 关闭，推荐 1420）"
+                        label={<FieldLabel>DNAT MSS Clamp</FieldLabel>}
+                        size="sm"
+                        type="number"
+                        value={mssText}
+                        variant="bordered"
+                        onChange={(e) => setMssText(e.target.value)}
                       />
-                      {probe && probe.otherInterfaces.length > 0 && (
-                        <div className="flex flex-wrap gap-1 mt-1.5">
-                          {probe.otherInterfaces.map((iface) => (
-                            <button
-                              key={iface}
-                              className="text-[11px] px-2 py-0.5 rounded-full bg-default-100 hover:bg-primary/15 text-default-600 hover:text-primary transition-colors"
-                              type="button"
-                              onClick={() => {
-                                const cur = parseCsv(customIfacesText);
-                                if (!cur.includes(iface)) {
-                                  setCustomIfacesText(
-                                    [...cur, iface].join(", "),
-                                  );
-                                }
-                              }}
-                            >
-                              + {iface}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
 
-                {cfg.enabled && (
-                  <div className="flex flex-wrap gap-x-6 gap-y-2 pt-2 border-t border-default-100">
-                    <Switch
-                      isSelected={cfg.allowIcmp}
-                      size="sm"
-                      onValueChange={(v) =>
-                        setCfg((p) => ({ ...p, allowIcmp: v }))
-                      }
-                    >
-                      <span className="text-xs">
-                        允许 ICMP / Ping（IPv6 NDP 始终放行）
-                      </span>
-                    </Switch>
-                    <Switch
-                      isSelected={cfg.autoAllowInbounds}
-                      size="sm"
-                      onValueChange={(v) =>
-                        setCfg((p) => ({ ...p, autoAllowInbounds: v }))
-                      }
-                    >
-                      <span className="text-xs">
-                        自动放行本节点入站 / 端口复用 / ACME 80（
-                        {managedPorts.length} 项）
-                      </span>
-                    </Switch>
-                    <Switch
-                      isSelected={cfg.autoAllowForwards}
-                      size="sm"
-                      onValueChange={(v) =>
-                        setCfg((p) => ({ ...p, autoAllowForwards: v }))
-                      }
-                    >
-                      <span className="text-xs">自动放行 FLYX 转发 (DNAT)</span>
-                    </Switch>
-                  </div>
-                )}
-
-                {cfg.enabled &&
-                  cfg.autoAllowInbounds &&
-                  managedPorts.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {managedPorts.map((mp, idx) => (
-                        <Chip
-                          key={`${mp.protocol}-${mp.port}-${idx}`}
-                          color="primary"
+                      <div className="sm:col-span-2">
+                        <Input
+                          classNames={{ input: "font-mono" }}
+                          description="逗号分隔（如 tailscale0, wg0），支持尾部 * 通配符"
+                          label={
+                            <FieldLabel>信任网卡（放行入站与转发）</FieldLabel>
+                          }
+                          placeholder="tailscale0, wg0"
                           size="sm"
-                          variant="flat"
-                        >
-                          {mp.port}/{mp.protocol} · {mp.source}
-                        </Chip>
-                      ))}
+                          value={customIfacesText}
+                          variant="bordered"
+                          onChange={(e) => setCustomIfacesText(e.target.value)}
+                        />
+                        {probe && probe.otherInterfaces.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1.5">
+                            {probe.otherInterfaces.map((iface) => (
+                              <button
+                                key={iface}
+                                className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-default-100 hover:bg-primary/15 text-default-600 hover:text-primary transition-colors"
+                                type="button"
+                                onClick={() => {
+                                  const cur = parseCsv(customIfacesText);
+                                  if (!cur.includes(iface)) {
+                                    setCustomIfacesText(
+                                      [...cur, iface].join(", "),
+                                    );
+                                  }
+                                }}
+                              >
+                                + {iface}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  )}
+
+                    {/* 3 clearly labeled toggle cards */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                      <ToggleCard
+                        checked={cfg.allowIcmp}
+                        desc="IPv6 NDP / SLAAC 始终保活"
+                        title="允许 ICMP / Ping"
+                        onChange={(v) =>
+                          setCfg((p) => ({ ...p, allowIcmp: v }))
+                        }
+                      />
+                      <ToggleCard
+                        checked={cfg.autoAllowInbounds}
+                        desc={`已关联 ${managedPorts.length} 个入站 / 复用 / ACME 端口`}
+                        title="自动放行本节点托管端口"
+                        onChange={(v) =>
+                          setCfg((p) => ({ ...p, autoAllowInbounds: v }))
+                        }
+                      />
+                      <ToggleCard
+                        checked={cfg.autoAllowForwards}
+                        desc="放行 FLYX 内核 DNAT 转发流量"
+                        title="自动放行 FLYX 转发"
+                        onChange={(v) =>
+                          setCfg((p) => ({ ...p, autoAllowForwards: v }))
+                        }
+                      />
+                    </div>
+
+                    {cfg.autoAllowInbounds && managedPorts.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <span className="text-[11px] text-default-500 mr-0.5">
+                          自动放行列表：
+                        </span>
+                        {managedPorts.map((mp, idx) => (
+                          <Chip
+                            key={`${mp.protocol}-${mp.port}-${idx}`}
+                            color="primary"
+                            size="sm"
+                            variant="flat"
+                          >
+                            <span className="font-mono text-[11px]">
+                              {mp.port}/{mp.protocol}
+                            </span>
+                            <span className="ml-1 text-[11px] opacity-80">
+                              {mp.source}
+                            </span>
+                          </Chip>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
 
               {/* Custom Input Rules */}
               {cfg.enabled && (
-                <div className="space-y-3">
+                <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <p className="text-sm font-semibold">
+                      <p className="text-[13px] font-semibold text-foreground">
                         自定义入站规则（按顺序匹配）
                       </p>
-                      <p className="text-xs text-default-500">
-                        支持自定义端口/范围、来源 IP/CIDR、关联面板节点白名单与新建连接限流。
+                      <p className="text-xs text-default-500 mt-0.5">
+                        支持端口/范围、来源 IP/CIDR、关联面板节点白名单与新建连接限流
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
@@ -985,7 +1077,7 @@ export function NodeFirewallModal({
                   </div>
 
                   {cfg.rules.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-default-300 p-6 text-center text-xs text-default-500">
+                    <div className="rounded-xl border border-dashed border-default-300 p-5 text-center text-xs text-default-500">
                       暂无自定义规则，点击上方按钮添加（默认拒绝模式下请务必保留
                       SSH 端口放行规则）。
                     </div>
@@ -994,33 +1086,50 @@ export function NodeFirewallModal({
                       {cfg.rules.map((rule, idx) => (
                         <div
                           key={rule.id}
-                          className={`rounded-xl border p-3 space-y-2.5 ${
+                          className={`rounded-xl border p-3.5 space-y-3 transition-opacity ${
                             rule.enabled
-                              ? "border-default-200 bg-content1"
-                              : "border-default-100 bg-default-50/50 opacity-70"
+                              ? "border-divider bg-content1"
+                              : "border-default-100 bg-default-50/50 opacity-65"
                           }`}
                         >
+                          {/* Rule header row */}
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 flex-1 min-w-[200px]">
-                              <Switch
-                                isSelected={rule.enabled}
-                                size="sm"
-                                onValueChange={(v) =>
-                                  updateRule(rule.id, { enabled: v })
-                                }
-                              />
+                            <div className="flex items-center gap-2.5 flex-1 min-w-[220px]">
+                              <div className="inline-flex items-center gap-2 shrink-0">
+                                <Switch
+                                  aria-label={
+                                    rule.enabled ? "禁用规则" : "启用规则"
+                                  }
+                                  isSelected={rule.enabled}
+                                  size="sm"
+                                  onValueChange={(v) =>
+                                    updateRule(rule.id, { enabled: v })
+                                  }
+                                />
+                                <span
+                                  className="text-xs font-medium text-default-600 cursor-pointer select-none w-9"
+                                  onClick={() =>
+                                    updateRule(rule.id, {
+                                      enabled: !rule.enabled,
+                                    })
+                                  }
+                                >
+                                  {rule.enabled ? "启用" : "停用"}
+                                </span>
+                              </div>
                               <Input
                                 aria-label="规则名称"
-                                className="max-w-[220px]"
+                                classNames={{ base: "flex-1 max-w-[260px]" }}
                                 placeholder="备注（如 SSH / 落地端口）"
                                 size="sm"
                                 value={rule.name}
+                                variant="bordered"
                                 onChange={(e) =>
                                   updateRule(rule.id, { name: e.target.value })
                                 }
                               />
                             </div>
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-0.5 shrink-0">
                               <Button
                                 isIconOnly
                                 aria-label="上移"
@@ -1054,11 +1163,12 @@ export function NodeFirewallModal({
                             </div>
                           </div>
 
-                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                          {/* Rule core fields */}
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
                             <div className="sm:col-span-2">
                               <Select
                                 aria-label="动作"
-                                label="动作"
+                                label={<FieldLabel>动作</FieldLabel>}
                                 selectedKeys={[rule.action]}
                                 size="sm"
                                 onSelectionChange={(keys) => {
@@ -1081,7 +1191,7 @@ export function NodeFirewallModal({
                             <div className="sm:col-span-2">
                               <Select
                                 aria-label="协议"
-                                label="协议"
+                                label={<FieldLabel>协议</FieldLabel>}
                                 selectedKeys={[rule.protocol]}
                                 size="sm"
                                 onSelectionChange={(keys) => {
@@ -1106,8 +1216,9 @@ export function NodeFirewallModal({
                             </div>
                             <div className="sm:col-span-3">
                               <Input
+                                classNames={{ input: "font-mono tabular-nums" }}
                                 isDisabled={rule.protocol === "any"}
-                                label="端口 / 范围"
+                                label={<FieldLabel>端口 / 范围</FieldLabel>}
                                 placeholder={
                                   rule.protocol === "any"
                                     ? "全部协议留空"
@@ -1115,6 +1226,7 @@ export function NodeFirewallModal({
                                 }
                                 size="sm"
                                 value={rule.port}
+                                variant="bordered"
                                 onChange={(e) =>
                                   updateRule(rule.id, { port: e.target.value })
                                 }
@@ -1122,10 +1234,16 @@ export function NodeFirewallModal({
                             </div>
                             <div className="sm:col-span-5">
                               <Input
-                                label="来源 IP / CIDR（留空为任意）"
+                                classNames={{ input: "font-mono" }}
+                                label={
+                                  <FieldLabel>
+                                    来源 IP / CIDR（留空为任意）
+                                  </FieldLabel>
+                                }
                                 placeholder="1.2.3.4, 10.0.0.0/24"
                                 size="sm"
                                 value={sourcesTextMap[rule.id] ?? ""}
+                                variant="bordered"
                                 onChange={(e) =>
                                   setSourcesTextMap((m) => ({
                                     ...m,
@@ -1137,88 +1255,92 @@ export function NodeFirewallModal({
                           </div>
 
                           {/* Panel node source whitelist picker */}
-                          {sourceNodes.length > 0 && (
-                            <div className="space-y-1">
-                              <span className="text-[11px] text-default-500">
-                                快捷限定来源为面板服务器 IP（服务器更换 IP
-                                时自动同步）：
+                          {sourceNodes.filter((sn) => sn.id !== node?.id)
+                            .length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] text-default-500 mr-0.5">
+                                快捷来源白名单（面板节点换 IP 自动同步）：
                               </span>
-                              <div className="flex flex-wrap gap-1">
-                                {sourceNodes
-                                  .filter((sn) => sn.id !== node?.id)
-                                  .map((sn) => {
-                                    const selected =
-                                      rule.sourceNodeIds.includes(sn.id);
-                                    return (
-                                      <button
-                                        key={sn.id}
-                                        className={`text-[11px] px-2 py-0.5 rounded-full border transition-colors ${
-                                          selected
-                                            ? "border-primary bg-primary/15 text-primary font-medium"
-                                            : "border-default-200 bg-default-50 text-default-600 hover:border-default-300"
-                                        }`}
-                                        title={
-                                          sn.ips.length > 0
-                                            ? sn.ips.join(", ")
-                                            : "未检测到字面量 IP"
-                                        }
-                                        type="button"
-                                        onClick={() =>
-                                          toggleRuleSourceNode(rule.id, sn.id)
-                                        }
-                                      >
-                                        {selected ? "✓ " : ""}
-                                        {sn.name}
-                                        {sn.ips.length > 0
-                                          ? ` (${sn.ips.length})`
-                                          : " (无IP)"}
-                                      </button>
-                                    );
-                                  })}
-                              </div>
+                              {sourceNodes
+                                .filter((sn) => sn.id !== node?.id)
+                                .map((sn) => {
+                                  const selected =
+                                    rule.sourceNodeIds.includes(sn.id);
+                                  return (
+                                    <button
+                                      key={sn.id}
+                                      className={`text-[11px] px-2 py-0.5 rounded-full border transition-colors ${
+                                        selected
+                                          ? "border-primary bg-primary/15 text-primary font-medium"
+                                          : "border-default-200 bg-default-50 text-default-600 hover:border-default-300"
+                                      }`}
+                                      title={
+                                        sn.ips.length > 0
+                                          ? sn.ips.join(", ")
+                                          : "未检测到字面量 IP"
+                                      }
+                                      type="button"
+                                      onClick={() =>
+                                        toggleRuleSourceNode(rule.id, sn.id)
+                                      }
+                                    >
+                                      {selected ? "✓ " : ""}
+                                      {sn.name}
+                                      {sn.ips.length > 0
+                                        ? ` (${sn.ips.length})`
+                                        : " (无IP)"}
+                                    </button>
+                                  );
+                                })}
                             </div>
                           )}
 
-                          {/* Optional rate limiting */}
+                          {/* Clean single-row rate-limit bar */}
                           {rule.action === "accept" && (
-                            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-default-100">
-                              <Switch
-                                isSelected={Boolean(rule.rateLimit)}
-                                size="sm"
-                                onValueChange={(on) =>
-                                  updateRule(rule.id, {
-                                    rateLimit: on
-                                      ? { count: 10, unit: "minute", burst: 5 }
-                                      : null,
-                                  })
-                                }
-                              >
-                                <span className="text-xs">新建连接限流</span>
-                              </Switch>
+                            <div className="flex flex-wrap items-center gap-2 pt-2.5 border-t border-default-100">
+                              <div className="inline-flex items-center gap-2 shrink-0 mr-1">
+                                <Switch
+                                  aria-label="新建连接限流"
+                                  isSelected={Boolean(rule.rateLimit)}
+                                  size="sm"
+                                  onValueChange={(on) =>
+                                    updateRule(rule.id, {
+                                      rateLimit: on
+                                        ? {
+                                            count: 10,
+                                            unit: "minute",
+                                            burst: 5,
+                                          }
+                                        : null,
+                                    })
+                                  }
+                                />
+                                <span
+                                  className="text-xs font-medium text-default-700 cursor-pointer select-none"
+                                  onClick={() =>
+                                    updateRule(rule.id, {
+                                      rateLimit: rule.rateLimit
+                                        ? null
+                                        : {
+                                            count: 10,
+                                            unit: "minute",
+                                            burst: 5,
+                                          },
+                                    })
+                                  }
+                                >
+                                  新建连接限流
+                                </span>
+                              </div>
+
                               {rule.rateLimit && (
-                                <>
-                                  <Input
-                                    aria-label="限流次数"
-                                    className="w-24"
-                                    size="sm"
-                                    type="number"
-                                    value={String(rule.rateLimit.count)}
-                                    onChange={(e) =>
-                                      updateRule(rule.id, {
-                                        rateLimit: {
-                                          ...rule.rateLimit!,
-                                          count: Math.max(
-                                            1,
-                                            parseInt(e.target.value || "1", 10) ||
-                                              1,
-                                          ),
-                                        },
-                                      })
-                                    }
-                                  />
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs text-default-500">
+                                    每
+                                  </span>
                                   <Select
                                     aria-label="限流单位"
-                                    className="w-28"
+                                    classNames={{ base: "!w-24 shrink-0" }}
                                     selectedKeys={[rule.rateLimit.unit]}
                                     size="sm"
                                     onSelectionChange={(keys) => {
@@ -1236,36 +1358,72 @@ export function NodeFirewallModal({
                                       }
                                     }}
                                   >
-                                    <SelectItem key="second">每秒</SelectItem>
-                                    <SelectItem key="minute">每分钟</SelectItem>
-                                    <SelectItem key="hour">每小时</SelectItem>
+                                    <SelectItem key="second">秒</SelectItem>
+                                    <SelectItem key="minute">分钟</SelectItem>
+                                    <SelectItem key="hour">小时</SelectItem>
                                   </Select>
+                                  <span className="text-xs text-default-500">
+                                    上限
+                                  </span>
+                                  <Input
+                                    aria-label="限流次数"
+                                    classNames={{
+                                      base: "!w-20 shrink-0",
+                                      input:
+                                        "text-center font-mono tabular-nums",
+                                    }}
+                                    size="sm"
+                                    type="number"
+                                    value={String(rule.rateLimit.count)}
+                                    variant="bordered"
+                                    onChange={(e) =>
+                                      updateRule(rule.id, {
+                                        rateLimit: {
+                                          ...rule.rateLimit!,
+                                          count: Math.max(
+                                            1,
+                                            parseInt(
+                                              e.target.value || "1",
+                                              10,
+                                            ) || 1,
+                                          ),
+                                        },
+                                      })
+                                    }
+                                  />
+                                  <span className="text-xs text-default-500">
+                                    次，突发
+                                  </span>
                                   <Input
                                     aria-label="突发 burst"
-                                    className="w-28"
-                                    placeholder="burst"
+                                    classNames={{
+                                      base: "!w-20 shrink-0",
+                                      input:
+                                        "text-center font-mono tabular-nums",
+                                    }}
                                     size="sm"
-                                    startContent={
-                                      <span className="text-[11px] text-default-400">
-                                        burst
-                                      </span>
-                                    }
                                     type="number"
                                     value={String(rule.rateLimit.burst)}
+                                    variant="bordered"
                                     onChange={(e) =>
                                       updateRule(rule.id, {
                                         rateLimit: {
                                           ...rule.rateLimit!,
                                           burst: Math.max(
                                             0,
-                                            parseInt(e.target.value || "0", 10) ||
-                                              0,
+                                            parseInt(
+                                              e.target.value || "0",
+                                              10,
+                                            ) || 0,
                                           ),
                                         },
                                       })
                                     }
                                   />
-                                </>
+                                  <span className="text-xs text-default-500">
+                                    包
+                                  </span>
+                                </div>
                               )}
                             </div>
                           )}
@@ -1278,15 +1436,15 @@ export function NodeFirewallModal({
 
               {/* Local Port Redirects */}
               {cfg.enabled && (
-                <div className="space-y-2.5 pt-2 border-t border-default-200">
-                  <div className="flex items-center justify-between gap-2">
+                <div className="space-y-2.5 pt-2 border-t border-divider">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <p className="text-sm font-semibold">
+                      <p className="text-[13px] font-semibold text-foreground">
                         本机端口转发（nftables redirect）
                       </p>
-                      <p className="text-xs text-default-500">
-                        将本机入口端口重定向到本机另一监听端口（目标服务需监听
-                        0.0.0.0 / :: 或接口 IP）。
+                      <p className="text-xs text-default-500 mt-0.5">
+                        将入口端口重定向至本机另一监听端口（目标服务需监听
+                        0.0.0.0 / :: 或接口 IP）
                       </p>
                     </div>
                     <Button
@@ -1300,92 +1458,54 @@ export function NodeFirewallModal({
                   </div>
 
                   {cfg.localForwards.length > 0 && (
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       {cfg.localForwards.map((lf) => (
                         <div
                           key={lf.id}
-                          className="rounded-xl border border-default-200 p-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
+                          className={`rounded-xl border p-3.5 space-y-3 transition-opacity ${
+                            lf.enabled
+                              ? "border-divider bg-content1"
+                              : "border-default-100 bg-default-50/50 opacity-65"
+                          }`}
                         >
-                          <div className="sm:col-span-2 flex items-center gap-2 pb-1">
-                            <Switch
-                              isSelected={lf.enabled}
-                              size="sm"
-                              onValueChange={(v) =>
-                                updateLocalForward(lf.id, { enabled: v })
-                              }
-                            />
-                            <Input
-                              aria-label="名称"
-                              placeholder="备注"
-                              size="sm"
-                              value={lf.name}
-                              onChange={(e) =>
-                                updateLocalForward(lf.id, {
-                                  name: e.target.value,
-                                })
-                              }
-                            />
-                          </div>
-                          <div className="sm:col-span-2">
-                            <Select
-                              label="协议"
-                              selectedKeys={[lf.protocol]}
-                              size="sm"
-                              onSelectionChange={(keys) => {
-                                const v = Array.from(keys)[0] as
-                                  | "tcp"
-                                  | "udp"
-                                  | "both";
-                                if (v)
-                                  updateLocalForward(lf.id, { protocol: v });
-                              }}
-                            >
-                              <SelectItem key="tcp">TCP</SelectItem>
-                              <SelectItem key="udp">UDP</SelectItem>
-                              <SelectItem key="both">TCP+UDP</SelectItem>
-                            </Select>
-                          </div>
-                          <div className="sm:col-span-2">
-                            <Input
-                              label="入口端口"
-                              size="sm"
-                              type="number"
-                              value={String(lf.inPort || "")}
-                              onChange={(e) =>
-                                updateLocalForward(lf.id, {
-                                  inPort: parseInt(e.target.value || "0", 10) || 0,
-                                })
-                              }
-                            />
-                          </div>
-                          <div className="sm:col-span-2">
-                            <Input
-                              label="本机目标端口"
-                              size="sm"
-                              type="number"
-                              value={String(lf.toPort || "")}
-                              onChange={(e) =>
-                                updateLocalForward(lf.id, {
-                                  toPort: parseInt(e.target.value || "0", 10) || 0,
-                                })
-                              }
-                            />
-                          </div>
-                          <div className="sm:col-span-3">
-                            <Input
-                              label="来源 IP/CIDR"
-                              placeholder="留空为任意"
-                              size="sm"
-                              value={lfSourcesTextMap[lf.id] ?? ""}
-                              onChange={(e) =>
-                                setLfSourcesTextMap((m) => ({
-                                  ...m,
-                                  [lf.id]: e.target.value,
-                                }))
-                              }
-                            />
-                          </div>
-                          <div className="sm:col-span-1 flex justify-end pb-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5 flex-1 min-w-[200px]">
+                              <div className="inline-flex items-center gap-2 shrink-0">
+                                <Switch
+                                  aria-label={
+                                    lf.enabled ? "禁用本机转发" : "启用本机转发"
+                                  }
+                                  isSelected={lf.enabled}
+                                  size="sm"
+                                  onValueChange={(v) =>
+                                    updateLocalForward(lf.id, { enabled: v })
+                                  }
+                                />
+                                <span
+                                  className="text-xs font-medium text-default-600 cursor-pointer select-none w-9"
+                                  onClick={() =>
+                                    updateLocalForward(lf.id, {
+                                      enabled: !lf.enabled,
+                                    })
+                                  }
+                                >
+                                  {lf.enabled ? "启用" : "停用"}
+                                </span>
+                              </div>
+                              <Input
+                                aria-label="名称"
+                                classNames={{ base: "flex-1 max-w-[260px]" }}
+                                placeholder="备注（如 8443 转 443）"
+                                size="sm"
+                                value={lf.name}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  updateLocalForward(lf.id, {
+                                    name: e.target.value,
+                                  })
+                                }
+                              />
+                            </div>
                             <Button
                               isIconOnly
                               aria-label="删除本机转发"
@@ -1397,6 +1517,80 @@ export function NodeFirewallModal({
                               <Trash2 className="h-3.5 w-3.5" />
                             </Button>
                           </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                            <div className="sm:col-span-3">
+                              <Select
+                                label={<FieldLabel>协议</FieldLabel>}
+                                selectedKeys={[lf.protocol]}
+                                size="sm"
+                                onSelectionChange={(keys) => {
+                                  const v = Array.from(keys)[0] as
+                                    | "tcp"
+                                    | "udp"
+                                    | "both";
+                                  if (v)
+                                    updateLocalForward(lf.id, { protocol: v });
+                                }}
+                              >
+                                <SelectItem key="tcp">TCP</SelectItem>
+                                <SelectItem key="udp">UDP</SelectItem>
+                                <SelectItem key="both">TCP+UDP</SelectItem>
+                              </Select>
+                            </div>
+                            <div className="sm:col-span-2">
+                              <Input
+                                classNames={{ input: "font-mono tabular-nums" }}
+                                label={<FieldLabel>入口端口</FieldLabel>}
+                                size="sm"
+                                type="number"
+                                value={String(lf.inPort || "")}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  updateLocalForward(lf.id, {
+                                    inPort:
+                                      parseInt(e.target.value || "0", 10) || 0,
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <Input
+                                classNames={{ input: "font-mono tabular-nums" }}
+                                label={<FieldLabel>本机目标端口</FieldLabel>}
+                                size="sm"
+                                type="number"
+                                value={String(lf.toPort || "")}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  updateLocalForward(lf.id, {
+                                    toPort:
+                                      parseInt(e.target.value || "0", 10) || 0,
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="sm:col-span-5">
+                              <Input
+                                classNames={{ input: "font-mono" }}
+                                label={
+                                  <FieldLabel>
+                                    来源 IP / CIDR（留空为任意）
+                                  </FieldLabel>
+                                }
+                                placeholder="1.2.3.4, 10.0.0.0/24"
+                                size="sm"
+                                value={lfSourcesTextMap[lf.id] ?? ""}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  setLfSourcesTextMap((m) => ({
+                                    ...m,
+                                    [lf.id]: e.target.value,
+                                  }))
+                                }
+                              />
+                            </div>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -1406,9 +1600,9 @@ export function NodeFirewallModal({
 
               {/* Preview nftables script */}
               {previewOpen && (
-                <div className="space-y-2 pt-2 border-t border-default-200">
+                <div className="space-y-2 pt-2 border-t border-divider">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold">
+                    <span className="text-xs font-semibold text-foreground">
                       生成的 nftables 规则预览（table inet flyx_fw）
                     </span>
                     <Button
@@ -1431,7 +1625,7 @@ export function NodeFirewallModal({
                         title="SSH 锁死风险预警"
                       />
                     )}
-                  <pre className="rounded-lg bg-default-100 p-3 text-xs font-mono overflow-x-auto max-h-64 whitespace-pre">
+                  <pre className="rounded-lg border border-divider bg-default-50 dark:bg-default-100/40 p-3 text-xs font-mono leading-relaxed overflow-x-auto max-h-64 whitespace-pre">
                     {previewScript}
                   </pre>
                 </div>
@@ -1452,13 +1646,14 @@ export function NodeFirewallModal({
             预览 nftables 规则
           </Button>
           <div className="flex items-center gap-2">
-            <Button variant="flat" onPress={onClose}>
+            <Button size="sm" variant="flat" onPress={onClose}>
               关闭
             </Button>
             <Button
               color={cfg.enabled ? "primary" : "warning"}
               isDisabled={!data?.online || !probe?.nftAvailable || busy}
               isLoading={busy}
+              size="sm"
               startContent={<Shield className="h-4 w-4" />}
               onPress={() => void handleApply()}
             >
