@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.3.0-rc17 (2026-12-26)
+
+- 同步正式线 v4.3.0：新增宿主机 nftables 防火墙管理（`table inet flyx_fw`、自定义端口/来源/面板节点白名单/限流、本机端口转发、自动联动入站/转发/ACME 80、Docker 动态检测与标准/严格模式、SSH 锁死拦截与 60 秒失联自动回滚、UFW/firewalld 安全接管）；拓扑功能保留
+
 ## v4.2.7-rc16 (2026-12-26)
 
 - 同步正式线 v4.2.7：修复 SS2022 入站加密方式下拉菜单显示 `2022-blake3-aes-256-gcm` 但实际下发 `2022-blake3-aes-128-gcm` 的 bug；优化 Mihomo/Clash 节点参数（仅 TLS 节点输出 `skip-cert-verify`，SS 未开 UoT 不输出 `udp-over-tcp-version`）；新建服务器默认可用端口调整为 `1-65535`（自动分配优先 10000-65535）；`flyx-agent` 按需延迟创建 `table inet flyx` / `flyx_quota`；拓扑功能保留

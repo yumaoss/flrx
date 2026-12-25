@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "4.2.7-rc16"
+version = "4.3.0-rc17"
 edition = "2021"
 license = "GPL-3.0-only"
 
