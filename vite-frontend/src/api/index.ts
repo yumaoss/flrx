@@ -35,6 +35,11 @@ import type {
   KernelStateApiData,
   NodePortMuxApiData,
   NodePortMuxSavePayload,
+  NodeFirewallApiData,
+  NodeFirewallPreviewResult,
+  NodeFirewallApplyResult,
+  FirewallConfig,
+  FirewallHostProbe,
   InboundApiItem,
   InboundProbe,
   LatencyTrend,
@@ -1136,6 +1141,51 @@ export const saveNodePortMux = (data: NodePortMuxSavePayload) =>
   Network.post<NodePortMuxApiData & { syncError?: string }>(
     "/node/port-mux/save",
     data,
+    { timeout: 60 * 1000 },
+  );
+export const getNodeFirewall = (nodeId: number) =>
+  Network.post<NodeFirewallApiData>(
+    "/node/firewall/get",
+    { nodeId },
+    { timeout: 25 * 1000 },
+  );
+export const previewNodeFirewall = (
+  nodeId: number,
+  config: FirewallConfig,
+  sshPorts: number[] = [],
+) =>
+  Network.post<NodeFirewallPreviewResult>("/node/firewall/preview", {
+    nodeId,
+    config,
+    sshPorts,
+  });
+export const applyNodeFirewall = (
+  nodeId: number,
+  config: FirewallConfig,
+  options: { confirmTimeoutSecs?: number; allowSshLockout?: boolean } = {},
+) =>
+  Network.post<NodeFirewallApplyResult>(
+    "/node/firewall/apply",
+    { nodeId, config, ...options },
+    { timeout: 45 * 1000 },
+  );
+export const confirmNodeFirewall = (nodeId: number, token: string) =>
+  Network.post<{ confirmed: boolean }>("/node/firewall/confirm", {
+    nodeId,
+    token,
+  });
+export const rollbackNodeFirewall = (nodeId: number, token?: string) =>
+  Network.post<{ rolledBack: boolean }>("/node/firewall/rollback", {
+    nodeId,
+    token,
+  });
+export const takeoverExternalFirewall = (
+  nodeId: number,
+  target: "ufw" | "firewalld",
+) =>
+  Network.post<{ message: string; probe?: FirewallHostProbe }>(
+    "/node/firewall/takeover",
+    { nodeId, target },
     { timeout: 60 * 1000 },
   );
 export const getInboundList = (signal?: AbortSignal) =>

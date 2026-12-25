@@ -1,6 +1,7 @@
 pub mod alt_auth;
 pub mod auth;
 pub mod config;
+pub mod firewall;
 pub mod forward;
 pub mod helpers;
 pub mod kernel;
@@ -107,6 +108,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/node/nftables/test", post(node::node_nftables_test))
         .route("/api/v1/node/nftables/reconcile", post(node::node_nftables_reconcile))
         .route("/api/v1/node/nftables/clear", post(node::node_nftables_clear))
+        .route("/api/v1/node/firewall/get", post(firewall::node_firewall_get))
+        .route("/api/v1/node/firewall/preview", post(firewall::node_firewall_preview))
+        .route("/api/v1/node/firewall/apply", post(firewall::node_firewall_apply))
+        .route("/api/v1/node/firewall/confirm", post(firewall::node_firewall_confirm))
+        .route("/api/v1/node/firewall/rollback", post(firewall::node_firewall_rollback))
+        .route("/api/v1/node/firewall/takeover", post(firewall::node_firewall_takeover))
         .route("/api/v1/open_api/agent/challenge", get(node::agent_challenge))
         .route("/api/v1/open_api/agent/install.sh", get(node::agent_install_script))
         .route("/api/v1/open_api/agent/binary", get(node::agent_binary_download))

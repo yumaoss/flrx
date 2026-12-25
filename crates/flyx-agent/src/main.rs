@@ -1,4 +1,5 @@
 mod config;
+mod firewall;
 mod kernel;
 mod metrics;
 mod nft_forward;
@@ -11,6 +12,7 @@ mod ws_client;
 
 use clap::Parser;
 use config::{AgentConfig, Cli};
+use firewall::FirewallManager;
 use kernel::KernelManager;
 use nft_forward::NftForwardManager;
 use std::sync::Arc;
@@ -33,6 +35,9 @@ async fn main() -> anyhow::Result<()> {
     let nft = Arc::new(NftForwardManager::new(&cfg.data_dir));
     nft.restore_on_startup().await;
 
+    let firewall = Arc::new(FirewallManager::new(&cfg.data_dir));
+    firewall.restore_on_startup().await;
+
     // Panel file-cache downloads are built from the agent's own
     // configured panel origin; an invalid scheme yields None and
     // such downloads fail explicitly (no GitHub fallback).
@@ -43,9 +48,10 @@ async fn main() -> anyhow::Result<()> {
     let mut agent_handle = tokio::spawn({
         let cfg = cfg.clone();
         let nft = nft.clone();
+        let firewall = firewall.clone();
         let kernel = kernel.clone();
         async move {
-            ws_client::run_agent(cfg, nft, kernel, shutdown_rx).await;
+            ws_client::run_agent(cfg, nft, firewall, kernel, shutdown_rx).await;
         }
     });
 

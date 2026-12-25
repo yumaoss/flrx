@@ -1,4 +1,5 @@
 use crate::config::{validate_ws_url, AgentConfig, AGENT_VERSION};
+use crate::firewall::FirewallManager;
 use crate::kernel::KernelManager;
 use crate::metrics::MetricsCollector;
 use crate::nft_forward::NftForwardManager;
@@ -7,6 +8,9 @@ use chrono::Utc;
 use flyx_common::crypto::{
     ws_aad, ws_auth_key_id, ws_auth_mac, AesCrypto, ReplayGuard, WS_DIR_AGENT_TO_PANEL,
     WS_DIR_PANEL_TO_AGENT,
+};
+use flyx_common::firewall::{
+    FirewallConfirmRequest, FirewallPlan, FirewallRollbackRequest, FirewallTakeoverRequest,
 };
 use flyx_common::protocol::{
     AgentUpgradeRequest, CommandResponse, EncryptedMessage, KernelApplyRequest,
@@ -237,7 +241,8 @@ enum CommandClass {
 fn classify_command(cmd_type: &str) -> CommandClass {
     match cmd_type {
         "NftForwardApply" | "NftForwardSetBlocked" | "NftForwardClear" | "UninstallAgent"
-        | "AgentUpgrade" | "AgentRollback" => {
+        | "AgentUpgrade" | "AgentRollback" | "FirewallApply" | "FirewallConfirm"
+        | "FirewallRollback" | "FirewallTakeoverExternal" | "FirewallClear" => {
             CommandClass::ControlNft
         }
         "KernelApply" | "KernelControl" | "KernelMuxApply" => CommandClass::ControlKernel,
@@ -254,7 +259,9 @@ fn command_timeout(cmd_type: &str) -> Duration {
         "KernelApply" | "AgentUpgrade" => Duration::from_secs(600),
         "AgentRollback" => Duration::from_secs(120),
         "KernelControl" => Duration::from_secs(120),
-        "NftForwardApply" | "KernelMuxApply" => Duration::from_secs(60),
+        "NftForwardApply" | "KernelMuxApply" | "FirewallApply" | "FirewallTakeoverExternal" => {
+            Duration::from_secs(60)
+        }
         "Traceroute" => Duration::from_secs(120),
         "ServiceMonitorCheck" => Duration::from_secs(60),
         "TuneApply" | "TuneStart" | "TuneRestore" => Duration::from_secs(60),
@@ -321,6 +328,7 @@ where
 pub async fn run_agent(
     cfg: AgentConfig,
     nft: Arc<NftForwardManager>,
+    firewall: Arc<FirewallManager>,
     kernel: Arc<KernelManager>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -492,6 +500,7 @@ pub async fn run_agent(
                     spawn_control_lane(
                         lane_rx,
                         nft.clone(),
+                        firewall.clone(),
                         kernel.clone(),
                         metrics.clone(),
                         crypto.clone(),
@@ -617,7 +626,7 @@ pub async fn run_agent(
                                         CommandClass::Probe => {
                                             match probe_sem.clone().try_acquire_owned() {
                                                 Ok(permit) => {
-                                                    spawn_probe(cmd, permit, nft.clone(), kernel.clone(), metrics.clone(), crypto.clone(), out_tx.clone(), panel_http_base.clone());
+                                                    spawn_probe(cmd, permit, nft.clone(), firewall.clone(), kernel.clone(), metrics.clone(), crypto.clone(), out_tx.clone(), panel_http_base.clone());
                                                 }
                                                 Err(_) => {
                                                     // Shed load with an explicit
@@ -764,6 +773,7 @@ fn spawn_probe(
     cmd: WsCommand,
     permit: OwnedSemaphorePermit,
     nft: Arc<NftForwardManager>,
+    firewall: Arc<FirewallManager>,
     kernel: Arc<KernelManager>,
     metrics: Arc<std::sync::Mutex<MetricsCollector>>,
     crypto: Arc<AesCrypto>,
@@ -776,7 +786,14 @@ fn spawn_probe(
         let limit = command_timeout(&cmd.r#type);
         let cmd_type = cmd.r#type.clone();
         match run_probe_with_timeout(
-            dispatch_command(cmd, &nft, &kernel, &metrics, panel_http_base.as_deref()),
+            dispatch_command(
+                cmd,
+                &nft,
+                &firewall,
+                &kernel,
+                &metrics,
+                panel_http_base.as_deref(),
+            ),
             limit,
         )
         .await
@@ -799,6 +816,7 @@ fn spawn_probe(
 fn spawn_control_lane(
     mut rx: mpsc::Receiver<QueuedCommand>,
     nft: Arc<NftForwardManager>,
+    firewall: Arc<FirewallManager>,
     kernel: Arc<KernelManager>,
     metrics: Arc<std::sync::Mutex<MetricsCollector>>,
     crypto: Arc<AesCrypto>,
@@ -828,7 +846,14 @@ fn spawn_control_lane(
             let timeout_req_id = req_id.clone();
             let timeout_cmd_type = cmd_type.clone();
             let (resp, timed_out) = run_control_with_timeout(
-                dispatch_command(cmd, &nft, &kernel, &metrics, panel_http_base.as_deref()),
+                dispatch_command(
+                    cmd,
+                    &nft,
+                    &firewall,
+                    &kernel,
+                    &metrics,
+                    panel_http_base.as_deref(),
+                ),
                 limit,
                 move || {
                     warn!(cmd = %timeout_cmd_type, "control command exceeded timeout; operation continues to completion");
@@ -858,6 +883,7 @@ fn spawn_control_lane(
 async fn dispatch_command(
     cmd: WsCommand,
     nft: &NftForwardManager,
+    firewall: &FirewallManager,
     kernel: &KernelManager,
     metrics: &Arc<std::sync::Mutex<MetricsCollector>>,
     panel_http_base: Option<&str>,
@@ -907,6 +933,61 @@ async fn dispatch_command(
             let res = nft.collect_counters().await;
             ok_resp("NftForwardCollectResponse", "ok", serde_json::to_value(res).ok(), cmd.request_id)
         }
+        "FirewallStatus" => {
+            let probe = firewall.probe_host().await;
+            ok_resp("FirewallStatusResponse", "ok", serde_json::to_value(probe).ok(), cmd.request_id)
+        }
+        "FirewallApply" => match serde_json::from_value::<FirewallPlan>(cmd.data) {
+            Ok(plan) => match firewall.apply_plan(plan).await {
+                Ok(res) => ok_resp(
+                    "FirewallApplyResponse",
+                    if res.pending_confirm {
+                        "防火墙规则已临时应用，请在倒计时内确认保留"
+                    } else {
+                        "防火墙规则已应用"
+                    },
+                    serde_json::to_value(res).ok(),
+                    cmd.request_id,
+                ),
+                Err(e) => err_resp("FirewallApplyResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("FirewallApplyResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "FirewallConfirm" => match serde_json::from_value::<FirewallConfirmRequest>(cmd.data) {
+            Ok(req) => match firewall.confirm(&req.token).await {
+                Ok(()) => ok_resp("FirewallConfirmResponse", "防火墙配置已确认并持久化", None, cmd.request_id),
+                Err(e) => err_resp("FirewallConfirmResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("FirewallConfirmResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "FirewallRollback" => {
+            let req = serde_json::from_value::<FirewallRollbackRequest>(cmd.data).unwrap_or_default();
+            match firewall.rollback(req.token.as_deref()).await {
+                Ok(rolled) => ok_resp(
+                    "FirewallRollbackResponse",
+                    if rolled { "已回滚防火墙变更" } else { "当前无待确认变更" },
+                    Some(json!({ "rolledBack": rolled })),
+                    cmd.request_id,
+                ),
+                Err(e) => err_resp("FirewallRollbackResponse", e.to_string(), cmd.request_id),
+            }
+        }
+        "FirewallTakeoverExternal" => match serde_json::from_value::<FirewallTakeoverRequest>(cmd.data) {
+            Ok(req) => match firewall.takeover_external(&req.target).await {
+                Ok(probe) => ok_resp(
+                    "FirewallTakeoverExternalResponse",
+                    format!("已安全停用 {}，当前由 FLYX 防火墙接管", req.target),
+                    serde_json::to_value(probe).ok(),
+                    cmd.request_id,
+                ),
+                Err(e) => err_resp("FirewallTakeoverExternalResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("FirewallTakeoverExternalResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "FirewallClear" => match firewall.clear().await {
+            Ok(()) => ok_resp("FirewallClearResponse", "已清理宿主防火墙规则", None, cmd.request_id),
+            Err(e) => err_resp("FirewallClearResponse", e.to_string(), cmd.request_id),
+        },
         "KernelApply" => match serde_json::from_value::<KernelApplyRequest>(cmd.data) {
             Ok(req) => match kernel.apply(req).await {
                 Ok(state) => ok_resp("KernelApplyResponse", "内核配置已应用", serde_json::to_value(state).ok(), cmd.request_id),
@@ -1062,6 +1143,7 @@ async fn dispatch_command(
         }
         "UninstallAgent" => {
             let _ = nft.clear().await;
+            let _ = firewall.clear().await;
             kernel.clear_nft().await;
             kernel.stop_all().await;
             tokio::spawn(async {
@@ -1161,13 +1243,18 @@ mod tests {
         assert_eq!(classify_command("NftForwardSetBlocked"), CommandClass::ControlNft);
         assert_eq!(classify_command("NftForwardApply"), CommandClass::ControlNft);
         assert_eq!(classify_command("NftForwardClear"), CommandClass::ControlNft);
+        assert_eq!(classify_command("FirewallApply"), CommandClass::ControlNft);
+        assert_eq!(classify_command("FirewallConfirm"), CommandClass::ControlNft);
+        assert_eq!(classify_command("FirewallRollback"), CommandClass::ControlNft);
+        assert_eq!(classify_command("FirewallTakeoverExternal"), CommandClass::ControlNft);
+        assert_eq!(classify_command("FirewallClear"), CommandClass::ControlNft);
         assert_eq!(classify_command("UninstallAgent"), CommandClass::ControlNft);
         assert_eq!(classify_command("KernelApply"), CommandClass::ControlKernel);
         assert_eq!(classify_command("KernelControl"), CommandClass::ControlKernel);
         assert_eq!(classify_command("KernelMuxApply"), CommandClass::ControlKernel);
         assert_eq!(classify_command("TuneApply"), CommandClass::ControlTune);
         for probe in ["TcpPing", "UdpPing", "Traceroute", "ServiceMonitorCheck",
-                      "NftForwardTest", "KernelStatus", "NftForwardCollect",
+                      "NftForwardTest", "FirewallStatus", "KernelStatus", "NftForwardCollect",
                       "info_request", "ping", "SomethingUnknown"] {
             assert_eq!(classify_command(probe), CommandClass::Probe, "{probe}");
         }

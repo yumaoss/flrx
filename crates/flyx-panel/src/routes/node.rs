@@ -611,6 +611,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             let _ = sync_node_nft_forwards(&state, nid).await;
         }
     }
+    crate::routes::firewall::spawn_sync_firewalls_referencing_node(state.clone(), id);
     state.invalidate_public_status_cache().await;
     ok_empty()
 }
@@ -782,6 +783,7 @@ fn delete_node_rows(conn: &mut rusqlite::Connection, node_id: i64) -> rusqlite::
     tx.execute("DELETE FROM node_inbound WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_kernel WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_port_mux WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_firewall WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_metric WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_uptime WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_latency_history WHERE node_id = ?1", params![node_id])?;
