@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- v4.2.7 入站协议、端口分配与延迟创建 nftables 表优化：修复 SS2022 创建入站时前端加密方式下拉菜单因过滤默认选中项导致界面显示 `2022-blake3-aes-256-gcm` 但实际下发 `2022-blake3-aes-128-gcm` 的问题；优化 Mihomo/Clash 订阅节点参数（仅在真实启用 TLS 的协议/节点上输出 `skip-cert-verify`，移除 Shadowsocks 在关闭 UDP-over-TCP 时多余的 `udp-over-tcp-version` 字段）；新建服务器默认可用端口范围调整为 `1-65535`（支持手动指定 1-65535 任意端口，自动分配优先使用 10000-65535 再回退 1024-9999）；`flyx-agent` 改为按需延迟创建 `table inet flyx` / `table inet flyx_quota`（无转发规则和封禁端口时不残留空表、不强制修改 `ip_forward`）
+
 - v4.2.6 修复 `flyx-agent` 内核 `egress_guard` 误拦云厂商私网/CGNAT DNS（如阿里云 `100.100.2.136`/`100.100.2.138`、AWS `169.254.169.253`/`172.31.0.2` 等）导致 ACME 申请证书报 `write: operation not permitted` 或域名解析反复超时变慢的问题（仅对 `/etc/resolv.conf` 中的宿主机 DNS 放行 UDP/TCP 53 端口，IMDS 80 端口及其他内网服务仍保持全拦截）
 
 - v4.2.5 修复面板在线自升级一直转圈问题：`--self-upgrade-apply` 在 `#[tokio::main]` 内嵌套 `rt.block_on` 导致 panic 并残留 `request.processing.json`；补齐 `flyx-panel-upgrade.service` 的 `CAP_SYS_PTRACE` 权限以允许健康检查校验 `/proc/<MainPID>/exe` 哈希；增加 panic 捕获与过期 `request.processing.json` 自愈，`install-panel.sh` 同步清理残留升级状态
