@@ -2830,7 +2830,15 @@ fn render_clash_yaml_ctx(
         // ShadowTLS is a TCP-only wrapper and settings.udp=false
         // disables relay: neither may claim UDP.
         p.insert("udp".into(), json!(node_udp_enabled(n)));
-        if insecure {
+        // Only emit skip-cert-verify on proxies that actually use TLS
+        // (never on Reality or plaintext SS/WireGuard/Snell/Mieru/SOCKS/HTTP).
+        let uses_tls = sec == "tls"
+            || (sec != "reality"
+                && matches!(
+                    n.protocol.as_str(),
+                    "trojan" | "hysteria2" | "tuic" | "anytls" | "naive"
+                ));
+        if insecure && uses_tls {
             p.insert("skip-cert-verify".into(), json!(true));
         }
 
@@ -3104,12 +3112,14 @@ fn render_clash_yaml_ctx(
                     value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
                 {
                     p.insert("udp-over-tcp".into(), json!(v));
-                    let version = value_i64(
-                        &n.settings,
-                        &["udpOverTcpVersion", "udp-over-tcp-version", "udp_over_tcp_version"],
-                    )
-                    .unwrap_or(2);
-                    p.insert("udp-over-tcp-version".into(), json!(version));
+                    if v {
+                        let version = value_i64(
+                            &n.settings,
+                            &["udpOverTcpVersion", "udp-over-tcp-version", "udp_over_tcp_version"],
+                        )
+                        .unwrap_or(2);
+                        p.insert("udp-over-tcp-version".into(), json!(version));
+                    }
                 } else if let Some(version) = value_i64(
                     &n.settings,
                     &["udpOverTcpVersion", "udp-over-tcp-version", "udp_over_tcp_version"],

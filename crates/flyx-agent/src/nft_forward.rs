@@ -375,15 +375,17 @@ impl NftForwardManager {
         for w in &warnings {
             warn!("{w}");
         }
-        let has_ipv6 = resolved.rules.iter().any(|r| {
-            r.target_host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<IpAddr>()
-                .map(|ip| ip.is_ipv6())
-                .unwrap_or(false)
-        });
-        ensure_ip_forwarding(has_ipv6);
+        if !resolved.rules.is_empty() {
+            let has_ipv6 = resolved.rules.iter().any(|r| {
+                r.target_host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .map(|ip| ip.is_ipv6())
+                    .unwrap_or(false)
+            });
+            ensure_ip_forwarding(has_ipv6);
+        }
 
         let _apply_guard = self.apply_mu.lock().await;
         self.apply_resolved(plan, resolved, prune_quota, warnings, new_prev)
@@ -511,8 +513,17 @@ impl NftForwardManager {
             }
         }
         let _quota_guard = self.quota_mu.lock().await;
-        self.ensure_quota_table_locked().await?;
-        self.set_blocked_locked(port, blocked).await?;
+        if blocked {
+            self.ensure_quota_table_locked().await?;
+            self.set_blocked_locked(port, true).await?;
+        } else if self
+            .executor
+            .run(None, &["list", "table", "inet", "flyx_quota"])
+            .await
+            .is_ok()
+        {
+            self.set_blocked_locked(port, false).await?;
+        }
         let mut guard = self.mu.lock().await;
         if blocked {
             guard.quota_blocked_ports.insert(port);
@@ -673,15 +684,17 @@ impl NftForwardManager {
                 return;
             }
         }
-        let has_ipv6 = resolved.rules.iter().any(|r| {
-            r.target_host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<IpAddr>()
-                .map(|ip| ip.is_ipv6())
-                .unwrap_or(false)
-        });
-        ensure_ip_forwarding(has_ipv6);
+        if !resolved.rules.is_empty() {
+            let has_ipv6 = resolved.rules.iter().any(|r| {
+                r.target_host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .map(|ip| ip.is_ipv6())
+                    .unwrap_or(false)
+            });
+            ensure_ip_forwarding(has_ipv6);
+        }
         // Generation stays stable across DNS refreshes; counter offsets
         // settled in apply_resolved keep samples monotonic, so flipping
         // a target domain's DNS no longer creates a counting loss window.

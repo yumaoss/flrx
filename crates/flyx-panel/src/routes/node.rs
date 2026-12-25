@@ -305,7 +305,7 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
 
     let port = {
         let p = str_field(&req, &["port"]);
-        if p.is_empty() { "1000-65535".to_string() } else { p }
+        if p.is_empty() { "1-65535".to_string() } else { p }
     };
     let tcp_listen = {
         let s = str_field(&req, &["tcpListenAddr"]);
@@ -451,7 +451,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         let now = Utc::now().timestamp_millis();
         let port = {
             let p = str_field(&req, &["port"]);
-            if p.is_empty() { "1000-65535".to_string() } else { p }
+            if p.is_empty() { "1-65535".to_string() } else { p }
         };
         let expiry_time = i64_field(&req, &["expiryTime"], 0);
         let expiry_opt = (expiry_time > 0).then_some(expiry_time);
