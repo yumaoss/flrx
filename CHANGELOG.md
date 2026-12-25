@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- v4.3.0 新增宿主机 nftables 防火墙管理（独立表 `table inet flyx_fw`）：支持自定义入站规则（SSH/HTTP/HTTPS/落地端口/端口范围/协议、按顺序匹配放行或拒绝、来源 IP/CIDR 与面板节点 IP 联动白名单、新建连接限流）、本机端口重定向转发（`redirect`）、ICMP 开关（IPv6 NDP/SLAAC/DHCPv6 始终保活）、自动联动放行本节点入站/端口跳跃/443 SNI 复用/ACME 80 与 FLYX DNAT 转发（含可配 MSS Clamp）、Docker 动态实时探测（支持先装 Agent 后装 Docker，提供关闭/标准放行/严格管控三种模式）、信任网卡放行、SSH 锁死预检拦截、60 秒确认倒计时与超时/失联自动回滚（未确认不落盘，重启自动安全恢复）、UFW/firewalld 冲突检测与确认后经 root helper 一键安全接管，并纳入面板备份导出与恢复
+
 - v4.2.7 入站协议、端口分配与延迟创建 nftables 表优化：修复 SS2022 创建入站时前端加密方式下拉菜单因过滤默认选中项导致界面显示 `2022-blake3-aes-256-gcm` 但实际下发 `2022-blake3-aes-128-gcm` 的问题；优化 Mihomo/Clash 订阅节点参数（仅在真实启用 TLS 的协议/节点上输出 `skip-cert-verify`，移除 Shadowsocks 在关闭 UDP-over-TCP 时多余的 `udp-over-tcp-version` 字段）；新建服务器默认可用端口范围调整为 `1-65535`（支持手动指定 1-65535 任意端口，自动分配优先使用 10000-65535 再回退 1024-9999）；`flyx-agent` 改为按需延迟创建 `table inet flyx` / `table inet flyx_quota`（无转发规则和封禁端口时不残留空表、不强制修改 `ip_forward`）
 
 - v4.2.6 修复 `flyx-agent` 内核 `egress_guard` 误拦云厂商私网/CGNAT DNS（如阿里云 `100.100.2.136`/`100.100.2.138`、AWS `169.254.169.253`/`172.31.0.2` 等）导致 ACME 申请证书报 `write: operation not permitted` 或域名解析反复超时变慢的问题（仅对 `/etc/resolv.conf` 中的宿主机 DNS 放行 UDP/TCP 53 端口，IMDS 80 端口及其他内网服务仍保持全拦截）
