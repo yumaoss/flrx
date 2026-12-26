@@ -1012,9 +1012,13 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         cfg.forward_policy
     ));
     if cfg.mss_clamp > 0 {
+        // Clamp ONLY downward (`size > N`): in nftables, an unguarded
+        // `tcp option maxseg size set N` unconditionally raises smaller
+        // MSS values (e.g. 1228/1360/1388 from PPPoE/TUN/VPC links) up to
+        // N, causing PMTUD blackholes and TCP stalls on forwarded chains.
         out.push_str(&format!(
-            "    ct status dnat tcp flags syn tcp option maxseg size set {}\n",
-            cfg.mss_clamp
+            "    ct status dnat tcp flags syn / syn,rst tcp option maxseg size > {} tcp option maxseg size set {}\n",
+            cfg.mss_clamp, cfg.mss_clamp
         ));
     }
     out.push_str("    ct state invalid drop\n");
@@ -1153,6 +1157,9 @@ mod tests {
         assert!(script.contains("ip saddr 10.1.0.5 tcp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip6 saddr 2001:db8::/64 udp dport { 31500, 50880 } accept"));
         assert!(script.contains("tcp dport 443 accept comment \"flyx_managed_inbounds\""));
+        assert!(script.contains(
+            "ct status dnat tcp flags syn / syn,rst tcp option maxseg size > 1420 tcp option maxseg size set 1420"
+        ));
         assert!(script.contains("udp dport 20000-30000 accept comment \"flyx_managed_inbounds\""));
         assert!(script.contains("iifname \"tailscale0\" accept"));
         assert!(script.contains("oifname \"docker0\" ct status dnat ip saddr 10.1.0.5 meta l4proto tcp ct original proto-dst { 31500, 50880 } accept"));
