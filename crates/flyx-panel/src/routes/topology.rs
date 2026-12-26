@@ -4,14 +4,14 @@
 //! these endpoints serve the current state plus bucketed history.
 
 use crate::middleware::AuthUser;
-use crate::routes::forward::pick_connect_ip;
+use crate::routes::forward::{ip_in_node_address_set, pick_connect_ip};
 use crate::routes::helpers::{
     billing_cycle_start_sec, effective_traffic_adjust, err_code, err_msg, i64_field, ok, str_field, ApiResult,
 };
 use crate::state::AppState;
 use axum::{extract::State, Extension, Json};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -72,6 +72,10 @@ pub struct TopoNode {
     /// linkscope direction: "up" | "down" | "both" | "max".
     pub direction: &'static str,
     pub reset_day: Option<i64>,
+    /// True for agentless external entry nodes (`forward_mode = 'external'`).
+    pub external: bool,
+    /// Optional TCP port probed in reverse by the next-hop agent (0 = static).
+    pub probe_port: u16,
 }
 
 /// Map node.traffic_calc to the linkscope direction and compute the
@@ -113,6 +117,18 @@ pub fn country_code_of(region: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopoLinkProbe {
+    /// Normal forward TCP probe from `from_node_id` to `target_host:target_port`.
+    Tcp,
+    /// Reverse TCP probe from `to_node_id` back to external entry `from_node_id`.
+    ReverseTcp,
+    /// Pure-UDP inbound target (hysteria2 / tuic / wireguard); cannot be TCP-pinged.
+    Udp,
+    /// Static / unprobed link (external entry without probe port, or hop with no active port yet).
+    Static,
+}
+
 #[derive(Debug, Clone)]
 pub struct TopoLink {
     pub key: String,
@@ -125,9 +141,47 @@ pub struct TopoLink {
     /// pseudo node's display name. The address itself is never shown
     /// on the topology page.
     pub forward_name: String,
-    /// Probe target for TcpPing from `from_node_id`.
+    /// Probe target for TcpPing from `observer_node_id()`.
     pub target_host: String,
     pub target_port: u16,
+    pub probe: TopoLinkProbe,
+}
+
+impl TopoLink {
+    pub fn observer_node_id(&self) -> Option<i64> {
+        match self.probe {
+            TopoLinkProbe::Tcp => Some(self.from_node_id),
+            TopoLinkProbe::ReverseTcp => self.to_node_id,
+            TopoLinkProbe::Udp | TopoLinkProbe::Static => None,
+        }
+    }
+
+    pub fn is_probeable(&self) -> bool {
+        self.observer_node_id().is_some() && !self.target_host.trim().is_empty() && self.target_port > 0
+    }
+}
+
+fn is_pure_udp_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol.trim().to_ascii_lowercase().as_str(),
+        "hysteria2" | "hy2" | "tuic" | "wireguard" | "wg"
+    )
+}
+
+fn host_matches_node_addrs(host: &str, declared: &[String]) -> bool {
+    let want = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if want.is_empty() {
+        return false;
+    }
+    if ip_in_node_address_set(want, declared) {
+        return true;
+    }
+    declared.iter().any(|entry| {
+        entry
+            .split([',', ';', '\n', ' ', '\t'])
+            .map(|p| p.trim().trim_start_matches('[').trim_end_matches(']'))
+            .any(|p| !p.is_empty() && p.eq_ignore_ascii_case(want))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -174,15 +228,18 @@ pub fn parse_host_port(addr: &str) -> (String, u16) {
 /// Derive nodes/links/routes from the existing model. `online_ids` is
 /// the ws hub's live set; node.status is the fallback when empty.
 pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
-    // (node, quota_gb, traffic_calc, reset_day, adjust_up, adjust_down, adjust_period)
-    let node_rows: Vec<(TopoNode, i64, String, i64, i64, i64, i64)> = conn
+    // (node, quota_gb, traffic_calc, reset_day, adjust_up, adjust_down, adjust_period, declared_addrs)
+    let node_rows: Vec<(TopoNode, i64, String, i64, i64, i64, i64, Vec<String>)> = conn
         .prepare(
             "SELECT id, name, region, region_detected, status, host_os, host_kernel, host_arch,
                         host_cpu_name, COALESCE(interface_name, ''), COALESCE(version, ''),
                         COALESCE(traffic_quota_gb, 0), COALESCE(traffic_calc, ''),
                         COALESCE(traffic_reset_day, 0), COALESCE(traffic_adjust_up, 0),
                         COALESCE(traffic_adjust_down, 0),
-                        COALESCE(traffic_adjust_period, 0)
+                        COALESCE(traffic_adjust_period, 0),
+                        COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0),
+                        COALESCE(server_ip, ''), COALESCE(server_ip_v4, ''),
+                        COALESCE(server_ip_v6, ''), COALESCE(extra_ips, '')
                  FROM node ORDER BY inx ASC, id ASC",
         )
         .ok()
@@ -192,6 +249,8 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                 let region: String = r.get(2)?;
                 let detected: String = r.get(3)?;
                 let status: i64 = r.get(4)?;
+                let external = r.get::<_, String>(17)? == "external";
+                let probe_port = u16::try_from(r.get::<_, i64>(18)?).unwrap_or(0);
                 // A manually entered code wins; otherwise fall back to
                 // the auto-detected one so place-name regions still
                 // get a flag.
@@ -199,12 +258,20 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                 if country_code.is_empty() {
                     country_code = country_code_of(&detected);
                 }
+                let addrs = vec![
+                    r.get::<_, String>(19)?,
+                    r.get::<_, String>(20)?,
+                    r.get::<_, String>(21)?,
+                    r.get::<_, String>(22)?,
+                ];
                 Ok((TopoNode {
                     id,
                     name: r.get(1)?,
                     region: if region.is_empty() { detected } else { region },
                     country_code,
-                    online: if online_ids.is_empty() {
+                    online: if external {
+                        false
+                    } else if online_ids.is_empty() {
                         status == 1
                     } else {
                         online_ids.contains(&id)
@@ -219,19 +286,29 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                     used_gib: None,
                     direction: "both",
                     reset_day: None,
-                }, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?))
+                    external,
+                    probe_port,
+                }, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, addrs))
             })
             .ok()
             .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
+    let node_addrs: Vec<(i64, String, Vec<String>)> = node_rows
+        .iter()
+        .map(|(n, .., addrs)| (n.id, n.name.clone(), addrs.clone()))
+        .collect();
+    let node_meta: HashMap<i64, (String, bool, u16)> = node_rows
+        .iter()
+        .map(|(n, ..)| (n.id, (n.name.clone(), n.external, n.probe_port)))
+        .collect();
     // Current-period traffic per node, same semantics as status.rs and
     // node_traffic_month: node_traffic_sample sums since the node's
     // billing-cycle start (traffic_reset_day), in_bytes + adjust_down
     // = month_down, out_bytes + adjust_up = month_up, clamped >= 0.
     let nodes: Vec<TopoNode> = node_rows
         .into_iter()
-        .map(|(mut n, quota_gb, calc, reset_day, adj_up, adj_down, adj_period)| {
+        .map(|(mut n, quota_gb, calc, reset_day, adj_up, adj_down, adj_period, _)| {
             if quota_gb > 0 {
                 let since = billing_cycle_start_sec(reset_day);
                 let (inf, outf): (i64, i64) = conn
@@ -315,12 +392,68 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
 
         let mut link_keys: Vec<String> = Vec::new();
         for (i, pair) in hops.windows(2).enumerate() {
-            let (from_id, _, _, _) = &pair[0];
+            let (from_id, from_host, _, _) = &pair[0];
             let (to_id, to_host, to_name, to_port) = &pair[1];
             if from_id == to_id {
                 continue;
             }
             let key = format!("t{tunnel_id}:{i}");
+            let from_meta = node_meta.get(from_id);
+            let from_external = from_meta.is_some_and(|m| m.1);
+            let from_probe_port = from_meta.map(|m| m.2).unwrap_or(0);
+            let (target_host, target_port, probe) = if from_external {
+                if from_probe_port > 0 && !from_host.trim().is_empty() {
+                    (from_host.clone(), from_probe_port, TopoLinkProbe::ReverseTcp)
+                } else {
+                    (String::new(), 0, TopoLinkProbe::Static)
+                }
+            } else if *to_port > 0 && *to_port <= 65535 {
+                (to_host.clone(), *to_port as u16, TopoLinkProbe::Tcp)
+            } else {
+                // nftables tunnels leave chain_tunnel.port = 0; prefer an
+                // active forward_port on the downstream hop, else an enabled
+                // TCP inbound on the downstream node, else leave Static so
+                // we never false-probe TCP 443.
+                let fwd_port: Option<i64> = conn
+                    .query_row(
+                        "SELECT fp.port FROM forward_port fp
+                         JOIN forward f ON f.id = fp.forward_id
+                         WHERE f.tunnel_id = ?1 AND f.status = 1 AND fp.node_id = ?2 AND fp.port > 0
+                         ORDER BY f.inx ASC, f.id ASC LIMIT 1",
+                        params![tunnel_id, to_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                if let Some(p) = fwd_port.filter(|p| (1..=65535).contains(p)) {
+                    (to_host.clone(), p as u16, TopoLinkProbe::Tcp)
+                } else {
+                    let inbounds: Vec<(i64, String)> = conn
+                        .prepare(
+                            "SELECT port, COALESCE(protocol, '') FROM node_inbound
+                             WHERE node_id = ?1 AND enabled = 1 AND port > 0
+                             ORDER BY id ASC",
+                        )
+                        .ok()
+                        .and_then(|mut s| {
+                            s.query_map(params![to_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                                .ok()
+                                .map(|it| it.flatten().collect())
+                        })
+                        .unwrap_or_default();
+                    if let Some((p, _)) = inbounds
+                        .iter()
+                        .find(|(p, proto)| (1..=65535).contains(p) && !is_pure_udp_protocol(proto))
+                    {
+                        (to_host.clone(), *p as u16, TopoLinkProbe::Tcp)
+                    } else if !inbounds.is_empty() {
+                        (to_host.clone(), 0, TopoLinkProbe::Udp)
+                    } else {
+                        (String::new(), 0, TopoLinkProbe::Static)
+                    }
+                }
+            };
             link_keys.push(key.clone());
             links.push(TopoLink {
                 key,
@@ -329,12 +462,9 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                 to_node_id: Some(*to_id),
                 to_label: to_name.clone(),
                 forward_name: String::new(),
-                target_host: to_host.clone(),
-                target_port: if *to_port > 0 && *to_port <= 65535 {
-                    *to_port as u16
-                } else {
-                    443
-                },
+                target_host,
+                target_port,
+                probe,
             });
         }
 
@@ -358,7 +488,7 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
             .unwrap_or_default();
 
         let mut forward_json: Vec<Value> = Vec::new();
-        if let Some((last_id, _, _, _)) = hops.last() {
+        if let Some((last_id, _, last_name, _)) = hops.last() {
             for (fid, fname, remote) in &forwards {
                 // Multi-target forwards: probe the first landing
                 // target for the final segment.
@@ -368,19 +498,96 @@ pub fn derive_topology(conn: &Connection, online_ids: &[i64]) -> Topology {
                     .find(|t| !t.is_empty())
                     .unwrap_or(remote.as_str());
                 let (host, port) = parse_host_port(first);
-                let key = format!("t{tunnel_id}:f{fid}");
-                link_keys.push(key.clone());
-                links.push(TopoLink {
-                    key,
-                    tunnel_id,
-                    from_node_id: *last_id,
-                    to_node_id: None,
-                    to_label: remote.clone(),
-                    forward_name: fname.clone(),
-                    target_host: host,
-                    target_port: port,
-                });
                 forward_json.push(json!({ "id": fid, "name": fname, "remoteAddr": remote }));
+
+                // Resolve managed target node via node_inbound_relay first,
+                // then by matching the target host against managed nodes'
+                // declared addresses.
+                let relay_target: Option<(i64, String)> = conn
+                    .query_row(
+                        "SELECT ib.node_id, COALESCE(ib.protocol, '')
+                         FROM node_inbound_relay r
+                         JOIN node_inbound ib ON ib.id = r.inbound_id
+                         WHERE r.forward_id = ?1 LIMIT 1",
+                        params![fid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                let (resolved_node, resolved_udp) = if let Some((nid, proto)) = relay_target {
+                    let nname = node_meta
+                        .get(&nid)
+                        .map(|m| m.0.clone())
+                        .unwrap_or_default();
+                    (Some((nid, nname)), is_pure_udp_protocol(&proto))
+                } else if let Some((nid, nname, _)) = node_addrs
+                    .iter()
+                    .find(|(_, _, addrs)| host_matches_node_addrs(&host, addrs))
+                {
+                    let ib_proto: Option<String> = conn
+                        .query_row(
+                            "SELECT COALESCE(protocol, '') FROM node_inbound
+                             WHERE node_id = ?1 AND port = ?2 AND enabled = 1 LIMIT 1",
+                            params![nid, port as i64],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten();
+                    (
+                        Some((*nid, nname.clone())),
+                        ib_proto.as_deref().is_some_and(is_pure_udp_protocol),
+                    )
+                } else {
+                    (None, false)
+                };
+
+                if let Some((target_nid, target_nname)) = resolved_node {
+                    // Local loopback relay terminating on the tunnel's own
+                    // exit node: the upstream hop already ends at this node,
+                    // so avoid drawing a self-loop.
+                    if target_nid == *last_id {
+                        continue;
+                    }
+                    let key = format!("t{tunnel_id}:f{fid}");
+                    link_keys.push(key.clone());
+                    links.push(TopoLink {
+                        key,
+                        tunnel_id,
+                        from_node_id: *last_id,
+                        to_node_id: Some(target_nid),
+                        to_label: target_nname,
+                        forward_name: String::new(),
+                        target_host: host,
+                        target_port: port,
+                        probe: if resolved_udp {
+                            TopoLinkProbe::Udp
+                        } else {
+                            TopoLinkProbe::Tcp
+                        },
+                    });
+                } else {
+                    // Genuine external target outside the panel.
+                    let display_fname = if fname.trim() == last_name.trim() {
+                        String::new()
+                    } else {
+                        fname.clone()
+                    };
+                    let key = format!("t{tunnel_id}:f{fid}");
+                    link_keys.push(key.clone());
+                    links.push(TopoLink {
+                        key,
+                        tunnel_id,
+                        from_node_id: *last_id,
+                        to_node_id: None,
+                        to_label: remote.clone(),
+                        forward_name: display_fname,
+                        target_host: host,
+                        target_port: port,
+                        probe: TopoLinkProbe::Tcp,
+                    });
+                }
             }
         }
         routes.push(TopoRoute {
@@ -415,20 +622,32 @@ pub fn external_display_name(link: &TopoLink) -> &str {
 }
 
 /// Entry nodes for fixed-ingress (reference) measurement: the first
-/// hop of each route; with no routes, every online node.
+/// agent-backed hop of each route; with no routes, every online agent node.
 pub fn entry_node_ids(topo: &Topology) -> Vec<i64> {
+    let is_external = |id: i64| topo.nodes.iter().any(|n| n.id == id && n.external);
     let mut ids: Vec<i64> = Vec::new();
     for r in &topo.routes {
-        if let Some(first) = r.link_keys.first() {
-            if let Some(l) = topo.links.iter().find(|l| &l.key == first) {
-                if !ids.contains(&l.from_node_id) {
-                    ids.push(l.from_node_id);
-                }
+        let candidate = r.link_keys.iter().find_map(|k| {
+            let l = topo.links.iter().find(|l| &l.key == k)?;
+            if !is_external(l.from_node_id) {
+                Some(l.from_node_id)
+            } else {
+                l.to_node_id.filter(|id| !is_external(*id))
+            }
+        });
+        if let Some(id) = candidate {
+            if !ids.contains(&id) {
+                ids.push(id);
             }
         }
     }
     if ids.is_empty() {
-        ids = topo.nodes.iter().filter(|n| n.online).map(|n| n.id).collect();
+        ids = topo
+            .nodes
+            .iter()
+            .filter(|n| !n.external && n.online)
+            .map(|n| n.id)
+            .collect();
     }
     ids
 }
@@ -1029,15 +1248,31 @@ fn ls_bar_status(status: &str) -> &'static str {
     }
 }
 
-/// Route segment sum from latest samples: hops summed + best final
-/// segment; None when any required segment is missing/failed.
+/// Route segment sum from latest samples: probeable hops summed + best
+/// probeable final segment; non-probeable (Static/Udp) legs are skipped
+/// rather than blanking the whole route.
 fn ls_segment_sum(
     route: &TopoRoute,
+    links: &[TopoLink],
     latest: &HashMap<String, (f64, f64, bool, i64)>,
     now: i64,
 ) -> Option<f64> {
-    let hops: Vec<&String> = route.link_keys.iter().filter(|k| !k.contains(":f")).collect();
-    let finals: Vec<&String> = route.link_keys.iter().filter(|k| k.contains(":f")).collect();
+    let is_probeable = |k: &str| {
+        links
+            .iter()
+            .find(|l| l.key == k)
+            .is_none_or(|l| l.is_probeable())
+    };
+    let hops: Vec<&String> = route
+        .link_keys
+        .iter()
+        .filter(|k| !k.contains(":f") && is_probeable(k))
+        .collect();
+    let finals: Vec<&String> = route
+        .link_keys
+        .iter()
+        .filter(|k| k.contains(":f") && is_probeable(k))
+        .collect();
     if hops.is_empty() && finals.is_empty() {
         return None;
     }
@@ -1096,10 +1331,17 @@ fn ls_trend(
     samples: &[Sample],
     ref_samples: &[Sample],
     rate_samples: &[RateSample],
+    links: &[TopoLink],
     route: Option<&TopoRoute>,
     entry_node_id: Option<i64>,
     now: i64,
 ) -> Vec<Value> {
+    let is_probeable = |k: &str| {
+        links
+            .iter()
+            .find(|l| l.key == k)
+            .is_none_or(|l| l.is_probeable())
+    };
     let start = now - 3_600_000;
     let step = 3_600_000.0 / 21.0;
     (0..22)
@@ -1119,10 +1361,16 @@ fn ls_trend(
                             per_link.insert(&s.link_key, s.latency_ms);
                         }
                     }
-                    let hops: Vec<&String> =
-                        r.link_keys.iter().filter(|k| !k.contains(":f")).collect();
-                    let finals: Vec<&String> =
-                        r.link_keys.iter().filter(|k| k.contains(":f")).collect();
+                    let hops: Vec<&String> = r
+                        .link_keys
+                        .iter()
+                        .filter(|k| !k.contains(":f") && is_probeable(k))
+                        .collect();
+                    let finals: Vec<&String> = r
+                        .link_keys
+                        .iter()
+                        .filter(|k| k.contains(":f") && is_probeable(k))
+                        .collect();
                     let mut sum = 0.0;
                     let mut complete = !(hops.is_empty() && finals.is_empty());
                     for k in &hops {
@@ -1349,6 +1597,39 @@ pub fn build_ls_state(
             } else if let Some(obj) = reading.as_object_mut() {
                 obj.remove("uptime");
             }
+            if n.external {
+                let mut node = json!({
+                    "id": id,
+                    "name": n.name,
+                    "place": if n.region.is_empty() { "外部入口" } else { n.region.as_str() },
+                    "provider": "外部入口",
+                    "kind": "ingress",
+                    "countryCode": n.country_code,
+                    "icon": "router",
+                    "role": "外部入口",
+                    "source": "system",
+                    "direction": n.direction,
+                    "resetDay": n.reset_day,
+                    "unlimited": false,
+                    "quotaGiB": n.quota_gib,
+                    "usedGiB": n.used_gib,
+                    "remaining": match (n.quota_gib, n.used_gib) {
+                        (Some(q), Some(u)) => json!((q - u).max(0.0)),
+                        _ => Value::Null,
+                    },
+                    "routed": routed.contains(&n.id),
+                    "last": last_by_node.get(&n.id),
+                    "state": "ingress",
+                    "tone": "mint",
+                    "reading": {},
+                    "col": col + col_shift,
+                    "row": row,
+                });
+                if n.probe_port > 0 {
+                    node["probePort"] = json!(n.probe_port);
+                }
+                return node;
+            }
             let mut node = json!({
                 "id": id,
                 "name": n.name,
@@ -1564,9 +1845,28 @@ pub fn build_ls_state(
         .enumerate()
         .map(|(j, l)| {
             let i = references.len() + j;
-            let lat = latest.get(&l.key).copied();
-            let fresh = lat.is_some_and(|x| now - x.3 <= LINK_FRESH_MS);
-            let baseline = baselines.get(&l.key).copied().flatten();
+            let (from, to) = &all_edges[i];
+            let bundle = bundle_of(from, to, i);
+            let observer = l
+                .observer_node_id()
+                .map(node_ls_id)
+                .unwrap_or_else(|| from.clone());
+            let from_external = topo
+                .nodes
+                .iter()
+                .any(|n| n.id == l.from_node_id && n.external);
+            let probeable = l.is_probeable();
+            let lat = if probeable {
+                latest.get(&l.key).copied()
+            } else {
+                None
+            };
+            let fresh = probeable && lat.is_some_and(|x| now - x.3 <= LINK_FRESH_MS);
+            let baseline = if probeable {
+                baselines.get(&l.key).copied().flatten()
+            } else {
+                None
+            };
             let status = if fresh {
                 link_status(lat.map(|(a, b, c, _)| (a, b, c)), baseline)
             } else {
@@ -1575,15 +1875,23 @@ pub fn build_ls_state(
             status_by_key.insert(l.key.clone(), status);
             let elevated = fresh && matches!(lat, Some((latency, _, true, _))
                 if baseline.is_some_and(|b| latency >= b * 1.5 && latency - b > 5.0));
-            let (from, to) = &all_edges[i];
-            let bundle = bundle_of(from, to, i);
+            let (mode, service, link_state) = match l.probe {
+                TopoLinkProbe::Tcp => ("TCP", "TCP 探测", ls_link_state(status, fresh)),
+                TopoLinkProbe::ReverseTcp => ("TCP", "外部入口反测", ls_link_state(status, fresh)),
+                TopoLinkProbe::Udp => ("UDP", "UDP 协议", "udp"),
+                TopoLinkProbe::Static => (
+                    "",
+                    if from_external { "外部入口" } else { "待配转发" },
+                    if from_external { "static" } else { "unconfigured" },
+                ),
+            };
             json!({
                 "id": l.key,
                 "from": from,
                 "to": to,
-                "observer": from,
+                "observer": observer,
                 "source": "system",
-                "mode": "TCP",
+                "mode": mode,
                 "direct": false,
                 "traffic": {},
                 "tone": "mint",
@@ -1600,7 +1908,7 @@ pub fn build_ls_state(
                     }),
                     _ => json!({}),
                 },
-                "service": "TCP 探测",
+                "service": service,
                 "name": format!("{} → {}", topo.nodes.iter().find(|n| n.id == l.from_node_id).map(|n| n.name.as_str()).unwrap_or(""), external_display_name(l)),
                 "via": [],
                 "ports": [port_of(&out_groups, from, i), port_of(&in_groups, to, i)],
@@ -1609,12 +1917,12 @@ pub fn build_ls_state(
                 "baseline": baseline,
                 "elevated": elevated,
                 "measured": fresh,
-                "state": ls_link_state(status, fresh),
+                "state": link_state,
                 "version": 1,
                 "standalone": true,
-                "pending": !fresh,
+                "pending": probeable && !fresh,
                 "needsAddress": false,
-                "allowLocalChecks": true,
+                "allowLocalChecks": probeable,
                 "flipped": false,
             })
         }));
@@ -1669,18 +1977,28 @@ pub fn build_ls_state(
     let mut segment_sums: Vec<f64> = Vec::new();
     let mut total_faults = 0i64;
     for r in &topo.routes {
-        let segment_sum = ls_segment_sum(r, latest, now);
+        let segment_sum = ls_segment_sum(r, &topo.links, latest, now);
         if let Some(v) = segment_sum {
             segment_sums.push(v);
         }
-        let faults = r
+        let probeable_keys: Vec<&String> = r
             .link_keys
+            .iter()
+            .filter(|k| {
+                topo.links
+                    .iter()
+                    .find(|l| &l.key == *k)
+                    .is_none_or(|l| l.is_probeable())
+            })
+            .collect();
+        let faults = probeable_keys
             .iter()
             .filter(|k| matches!(status_by_key.get(k.as_str()), Some(&"warn") | Some(&"bad")))
             .count() as i64;
         total_faults += faults;
-        let measured = r.link_keys.iter()
-            .filter(|k| latest.get(*k).is_some_and(|x| now - x.3 <= LINK_FRESH_MS))
+        let measured = probeable_keys
+            .iter()
+            .filter(|k| latest.get(k.as_str()).is_some_and(|x| now - x.3 <= LINK_FRESH_MS))
             .count();
         // estimates[referenceId] = reference latency + segment sum;
         // segments/measured/faults exclude references (original).
@@ -1710,14 +2028,14 @@ pub fn build_ls_state(
                 "upload": null,
                 "faults": faults,
                 "measured": measured,
-                "segments": r.link_keys.len(),
+                "segments": probeable_keys.len(),
                 "tcpSum": segment_sum,
             }),
         );
     }
     let (mut upload, mut download) = (0.0f64, 0.0f64);
     let mut any_rate = false;
-    for n in topo.nodes.iter().filter(|n| n.online) {
+    for n in topo.nodes.iter().filter(|n| !n.external && n.online) {
         let Some(v) = readings.get(&n.id) else { continue };
         if let (Some(u), Some(d)) = (
             v.get("up").and_then(|x| x.as_f64()),
@@ -1731,8 +2049,8 @@ pub fn build_ls_state(
     summaries.insert(
         "all".into(),
         json!({
-            "online": topo.nodes.iter().filter(|n| n.online).count(),
-            "total": topo.nodes.len(),
+            "online": topo.nodes.iter().filter(|n| !n.external && n.online).count(),
+            "total": topo.nodes.iter().filter(|n| !n.external).count(),
             "delay": median_of(&segment_sums),
             "upload": if any_rate { json!(upload) } else { Value::Null },
             "download": if any_rate { json!(download) } else { Value::Null },
@@ -1764,7 +2082,7 @@ pub fn build_ls_state(
         });
         trends.insert(
             scope,
-            json!(ls_trend(samples_1h, ref_samples_1h, rate_samples, route, entry_id, now)),
+            json!(ls_trend(samples_1h, ref_samples_1h, rate_samples, &topo.links, route, entry_id, now)),
         );
     }
 
@@ -2292,7 +2610,7 @@ pub async fn ls_history(
             ref_samples.into_iter().filter(|s| s.ts <= end).collect();
         return (
             StatusCode::OK,
-            Json(json!(ls_trend(&samples, &ref_samples, &load_rate_samples(&conn, end - 3_600_000, end), route, entry_id, end))),
+            Json(json!(ls_trend(&samples, &ref_samples, &load_rate_samples(&conn, end - 3_600_000, end), &topo.links, route, entry_id, end))),
         );
     }
     if resolution == "samples" {
@@ -2482,7 +2800,7 @@ mod tests {
         let mk = |name: &str, to_node: Option<i64>| TopoLink {
             key: "t1:f1".into(), tunnel_id: 1, from_node_id: 1, to_node_id: to_node,
             to_label: "5.6.7.8:52021".into(), forward_name: name.into(),
-            target_host: "5.6.7.8".into(), target_port: 52021,
+            target_host: "5.6.7.8".into(), target_port: 52021, probe: TopoLinkProbe::Tcp,
         };
         assert_eq!(external_display_name(&mk("香港落地", None)), "香港落地");
         assert_eq!(external_display_name(&mk("", None)), "落地");
@@ -2514,15 +2832,17 @@ mod tests {
                 TopoNode { id: 1, name: "entry".into(), region: "广州".into(), country_code: String::new(), online: true,
                     host_os: "Debian 13".into(), host_kernel: "6.12.0".into(), host_arch: "x86_64".into(),
                     host_cpu_name: "AMD EPYC".into(), interface_name: "eth0".into(), version: "4.0.1".into(),
-                    quota_gib: Some(1000.0), used_gib: Some(250.5), direction: "max", reset_day: Some(15) },
+                    quota_gib: Some(1000.0), used_gib: Some(250.5), direction: "max", reset_day: Some(15),
+                    external: false, probe_port: 0 },
                 TopoNode { id: 2, name: "relay".into(), region: "香港".into(), country_code: "HK".into(), online: false,
                     host_os: String::new(), host_kernel: String::new(), host_arch: String::new(),
                     host_cpu_name: String::new(), interface_name: String::new(), version: String::new(),
-                    quota_gib: None, used_gib: None, direction: "both", reset_day: None },
+                    quota_gib: None, used_gib: None, direction: "both", reset_day: None,
+                    external: false, probe_port: 0 },
             ],
             links: vec![
-                TopoLink { key: "t1:0".into(), tunnel_id: 1, from_node_id: 1, to_node_id: Some(2), to_label: "relay".into(), forward_name: String::new(), target_host: "1.2.3.4".into(), target_port: 443 },
-                TopoLink { key: "t1:f9".into(), tunnel_id: 1, from_node_id: 2, to_node_id: None, to_label: "5.6.7.8:52021".into(), forward_name: "香港落地".into(), target_host: "5.6.7.8".into(), target_port: 52021 },
+                TopoLink { key: "t1:0".into(), tunnel_id: 1, from_node_id: 1, to_node_id: Some(2), to_label: "relay".into(), forward_name: String::new(), target_host: "1.2.3.4".into(), target_port: 443, probe: TopoLinkProbe::Tcp },
+                TopoLink { key: "t1:f9".into(), tunnel_id: 1, from_node_id: 2, to_node_id: None, to_label: "5.6.7.8:52021".into(), forward_name: "香港落地".into(), target_host: "5.6.7.8".into(), target_port: 52021, probe: TopoLinkProbe::Tcp },
             ],
             routes: vec![TopoRoute {
                 tunnel_id: 1,
@@ -2666,9 +2986,10 @@ mod tests {
             nodes: vec![TopoNode { id: 1, name: "entry".into(), region: String::new(), country_code: String::new(), online: false,
                 host_os: String::new(), host_kernel: String::new(), host_arch: String::new(),
                 host_cpu_name: String::new(), interface_name: String::new(), version: String::new(),
-                quota_gib: None, used_gib: None, direction: "both", reset_day: None }],
+                quota_gib: None, used_gib: None, direction: "both", reset_day: None,
+                external: false, probe_port: 0 }],
             links: vec![TopoLink { key: "t1:f1".into(), tunnel_id: 1, from_node_id: 1, to_node_id: None,
-                to_label: "5.6.7.8:443".into(), forward_name: String::new(), target_host: "5.6.7.8".into(), target_port: 443 }],
+                to_label: "5.6.7.8:443".into(), forward_name: String::new(), target_host: "5.6.7.8".into(), target_port: 443, probe: TopoLinkProbe::Tcp }],
             routes: vec![TopoRoute { tunnel_id: 1, name: "r".into(), link_keys: vec!["t1:f1".into()], forwards: vec![] }],
         };
         let mut latest = HashMap::new();
@@ -2754,5 +3075,161 @@ mod tests {
         assert_eq!(layout["a"].1, 0.25);
         assert_eq!(layout["b"].1, 0.75);
         assert_eq!(layout["c"].1, 0.5);
+    }
+
+    #[test]
+    fn derive_topology_fixes_and_external_entry() {
+        let (pool, _) = crate::db::init_memory_pool("test-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let now = Utc::now().timestamp_millis();
+        // Node 1: external entry (probe_port = 12345)
+        // Node 2: agent relay (KFC)
+        // Node 3: agent exit (Yunyou, SS2022 on 32028 + Hy2 UDP on 4433)
+        // Node 4: external entry without probe_port (static)
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, server_ip_v4, port, created_time, status, forward_mode, probe_port, region)
+             VALUES (1, 'po0-entry', 's1', '198.51.100.1', '198.51.100.1', '1-65535', ?1, 0, 'external', 12345, 'CN')",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, server_ip_v4, port, created_time, status, forward_mode, probe_port, region)
+             VALUES (2, 'KFC-JP', 's2', '198.51.100.2', '198.51.100.2', '1-65535', ?1, 1, 'agent', 0, 'JP')",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, server_ip_v4, port, created_time, status, forward_mode, probe_port, region)
+             VALUES (3, 'Yunyou-JP', 's3', '198.51.100.3', '198.51.100.3', '1-65535', ?1, 1, 'agent', 0, 'JP')",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, server_ip_v4, port, created_time, status, forward_mode, probe_port, region)
+             VALUES (4, 'po0-static', 's4', '198.51.100.4', '198.51.100.4', '1-65535', ?1, 0, 'external', 0, 'HK')",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node_kernel (id, node_id, kernel_type, status, created_time, updated_time)
+             VALUES (1, 3, 'singbox', 'running', ?1, ?1)",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node_inbound (id, node_id, kernel_id, name, protocol, listen, port, enabled, created_time, updated_time)
+             VALUES (10, 3, 1, 'ss-jp', 'shadowsocks', '::', 32028, 1, ?1, ?1),
+                    (11, 3, 1, 'hy2-jp', 'hysteria2', '::', 4433, 1, ?1, ?1)",
+            params![now],
+        ).unwrap();
+        // Tunnel 1: po0-entry(ext,12345) -> KFC-JP(agent) -> Yunyou-JP(agent), with forward_port 20001 on KFC, 20002 on Yunyou
+        conn.execute(
+            "INSERT INTO tunnel (id, name, type, created_time, updated_time, status)
+             VALUES (1, 'po0-kfc-yunyou', 2, ?1, ?1, 1)",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO chain_tunnel (tunnel_id, chain_type, node_id, inx)
+             VALUES (1, '1', 1, 0), (1, '2', 2, 1), (1, '3', 3, 0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status)
+             VALUES (100, 1, 'admin', 'relay-ss', 1, '127.0.0.1:32028', ?1, ?1, 1)",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO forward_port (forward_id, node_id, port, hop_index, target_addr)
+             VALUES (100, 1, 12345, 0, '198.51.100.2:20001'),
+                    (100, 2, 20001, 1, '198.51.100.3:20002'),
+                    (100, 3, 20002, 2, '')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node_inbound_relay (inbound_id, forward_id, name, share_host, managed, created_time)
+             VALUES (10, 100, 'ss-via-po0', '', 1, ?1)",
+            params![now],
+        ).unwrap();
+        // Tunnel 2: single-hop KFC-JP with forwards to Yunyou SS2022 (TCP) and Yunyou Hy2 (UDP)
+        conn.execute(
+            "INSERT INTO tunnel (id, name, type, created_time, updated_time, status)
+             VALUES (2, 'kfc-direct', 1, ?1, ?1, 1)",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO chain_tunnel (tunnel_id, chain_type, node_id, inx) VALUES (2, '1', 2, 0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status)
+             VALUES (101, 1, 'admin', 'KFC-JP', 2, '198.51.100.3:32028', ?1, ?1, 1),
+                    (102, 1, 'admin', 'hy2-fwd', 2, '198.51.100.3:4433', ?1, ?1, 1)",
+            params![now],
+        ).unwrap();
+        // Tunnel 3: po0-static(ext,0) -> Yunyou-JP(agent)
+        conn.execute(
+            "INSERT INTO tunnel (id, name, type, created_time, updated_time, status)
+             VALUES (3, 'static-entry', 2, ?1, ?1, 1)",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO chain_tunnel (tunnel_id, chain_type, node_id, inx)
+             VALUES (3, '1', 4, 0), (3, '3', 3, 0)",
+            [],
+        ).unwrap();
+
+        let topo = derive_topology(&conn, &[2, 3]);
+        // Tunnel 1 links:
+        // - t1:0: po0(ext) -> KFC(agent), ReverseTcp targeting 198.51.100.1:12345 observed by node 2
+        // - t1:1: KFC(agent) -> Yunyou(agent), Tcp targeting forward_port 20002 (NOT hardcoded 443!)
+        // - NO self-loop t1:f100 because relay terminates locally on node 3!
+        let l10 = topo.links.iter().find(|l| l.key == "t1:0").unwrap();
+        assert_eq!(l10.probe, TopoLinkProbe::ReverseTcp);
+        assert_eq!(l10.observer_node_id(), Some(2));
+        assert_eq!(l10.target_host, "198.51.100.1");
+        assert_eq!(l10.target_port, 12345);
+
+        let l11 = topo.links.iter().find(|l| l.key == "t1:1").unwrap();
+        assert_eq!(l11.probe, TopoLinkProbe::Tcp);
+        assert_eq!(l11.observer_node_id(), Some(2));
+        assert_eq!(l11.target_port, 20002);
+        assert!(topo.links.iter().all(|l| l.key != "t1:f100"));
+
+        // Tunnel 2 forwards resolve to managed node 3 instead of external pseudo nodes!
+        let l2ss = topo.links.iter().find(|l| l.key == "t2:f101").unwrap();
+        assert_eq!(l2ss.to_node_id, Some(3));
+        assert_eq!(l2ss.to_label, "Yunyou-JP");
+        assert_eq!(l2ss.probe, TopoLinkProbe::Tcp);
+
+        let l2hy2 = topo.links.iter().find(|l| l.key == "t2:f102").unwrap();
+        assert_eq!(l2hy2.to_node_id, Some(3));
+        assert_eq!(l2hy2.probe, TopoLinkProbe::Udp);
+        assert_eq!(l2hy2.observer_node_id(), None);
+
+        // Tunnel 3 static external entry
+        let l30 = topo.links.iter().find(|l| l.key == "t3:0").unwrap();
+        assert_eq!(l30.probe, TopoLinkProbe::Static);
+        assert_eq!(l30.observer_node_id(), None);
+
+        // Build Linkscope state and verify ingress rendering & agent totals
+        let mut latest = HashMap::new();
+        latest.insert("t1:0".into(), (12.0, 0.0, true, 1000));
+        latest.insert("t1:1".into(), (1.5, 0.0, true, 1000));
+        latest.insert("t2:f101".into(), (1.5, 0.0, true, 1000));
+        let ls = build_ls_state(
+            &topo, &latest, &HashMap::new(), &HashMap::new(), &HashMap::new(),
+            &HashMap::new(), &[], &[], &[], &[], 2000, Some("all"), Some(1500),
+        );
+        // Agent totals exclude external entries (only nodes 2 & 3 count)
+        assert_eq!(ls["summaries"]["all"]["total"], 2);
+        assert_eq!(ls["summaries"]["all"]["online"], 2);
+        assert_eq!(ls["summaries"]["all"]["faults"], 0);
+        assert_eq!(ls["summaries"]["t1"]["segmentSum"], 13.5);
+        assert_eq!(ls["summaries"]["t2"]["segmentSum"], 1.5);
+        let n1 = ls["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "n1").unwrap();
+        assert_eq!(n1["kind"], "ingress");
+        assert_eq!(n1["state"], "ingress");
+        assert!(n1.get("host").is_none());
+        let e_udp = ls["links"].as_array().unwrap().iter().find(|l| l["id"] == "t2:f102").unwrap();
+        assert_eq!(e_udp["state"], "udp");
+        assert_eq!(e_udp["measured"], false);
+        let e_static = ls["links"].as_array().unwrap().iter().find(|l| l["id"] == "t3:0").unwrap();
+        assert_eq!(e_static["state"], "static");
+        assert_eq!(e_static["measured"], false);
     }
 }

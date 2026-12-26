@@ -785,7 +785,7 @@ async fn sample_uptime_and_resets(state: &AppState) {
     let now_sec = Utc::now().timestamp();
     let bucket = (now_sec / 600) * 600;
     let node_ids: Vec<i64> = conn
-        .prepare("SELECT id FROM node")
+        .prepare("SELECT id FROM node WHERE COALESCE(forward_mode, 'agent') != 'external'")
         .ok()
         .and_then(|mut s| s.query_map([], |r| r.get(0)).ok().map(|it| it.flatten().collect()))
         .unwrap_or_default();
@@ -1208,8 +1208,12 @@ async fn sample_link_measurements(state: &AppState) {
         if !seen.insert(link.key.clone()) {
             continue;
         }
+        let Some(observer_id) = link.observer_node_id() else {
+            continue;
+        };
         if link.target_host.trim().is_empty()
-            || !state.ws.is_node_online(link.from_node_id).await
+            || link.target_port == 0
+            || !state.ws.is_node_online(observer_id).await
         {
             continue;
         }
@@ -1217,7 +1221,7 @@ async fn sample_link_measurements(state: &AppState) {
         let (success, ms, loss) = match state
             .ws
             .send_command(
-                link.from_node_id,
+                observer_id,
                 "TcpPing",
                 json!({ "ip": link.target_host, "port": link.target_port, "count": 3, "timeout": 3000, "allowPrivate": true }),
                 Duration::from_secs(10),
@@ -1273,7 +1277,12 @@ async fn sample_link_measurements(state: &AppState) {
             .is_ok()
     {
         let st = state.clone();
-        let entries: Vec<i64> = topo.nodes.iter().map(|n| n.id).collect();
+        let entries: Vec<i64> = topo
+            .nodes
+            .iter()
+            .filter(|n| !n.external)
+            .map(|n| n.id)
+            .collect();
         tokio::spawn(async move {
             let mut probed_points = 0usize;
             for node_id in entries {
@@ -1477,7 +1486,10 @@ async fn evaluate_link_anomalies(state: &AppState, topo: &Topology) {
         }
         let mut seen: HashSet<String> = HashSet::new();
         for link in &topo.links {
-            if !seen.insert(link.key.clone()) || !online.contains(&link.from_node_id) {
+            let Some(observer_id) = link.observer_node_id() else {
+                continue;
+            };
+            if !seen.insert(link.key.clone()) || !online.contains(&observer_id) {
                 continue;
             }
             let Some(sample) = latest.get(&link.key).copied() else {

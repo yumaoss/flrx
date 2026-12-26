@@ -367,6 +367,18 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
     let _lock = lock.lock().await;
     let (plan, build_warnings) = {
         let conn = state.db.get()?;
+        let is_external: bool = conn
+            .query_row(
+                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+            != 0;
+        if is_external {
+            return Ok(());
+        }
         build_node_nft_plan(&conn, node_id)?
     };
     record_build_warnings(node_id, &build_warnings);

@@ -19,6 +19,9 @@
     critical: '严重',
     unmeasured: '未测',
     pending: '待测',
+    static: '外部转发',
+    udp: 'UDP',
+    unconfigured: '待配转发',
   };
   const state = {
     route: 'all',
@@ -167,10 +170,12 @@
     }
     const adjacent = inputLinks(n);
     if (n.kind === 'ingress') {
-      const sources = D.links.filter(
-        (l) => l.sourceIp && l.to === n.id && (!route || route.links.includes(l.id)),
-      );
-      return `<span class="card-reading">无探针</span><span class="card-reading" title="客户端记录的接入来源"><b>${sources.length}</b><small>个来源</small></span>`;
+      const outbound = adjacent.filter((l) => l.from === n.id && (!route || route.links.includes(l.id)));
+      const one = outbound.length === 1 ? outbound[0] : null;
+      if (one?.measured && one.reading?.latency != null) {
+        return `<span class="card-reading">无探针</span><span class="card-reading" title="反测来源 · ${D.nodeById[one.observer]?.name || ''}"><small>反测</small><b>${linkVal(one)}</b><small>ms</small></span>`;
+      }
+      return `<span class="card-reading">无探针</span><span class="card-reading"><b>${outbound.length}</b><small>条下游</small></span>`;
     }
     const mode = n.kind === 'ping' ? 'ICMP' : 'TCP';
     const observed = adjacent.filter((l) => l.mode === mode && l.observer !== n.id);
@@ -1595,13 +1600,14 @@
           line('记录来源', n.source === 'simulated' ? '本地模拟上报' : '客户端上报'),
       );
     if (n.kind === 'ingress') {
+      const downstream = [...new Set(adjacent.filter((l) => l.from === n.id).map((l) => D.nodeById[l.to]?.name).filter(Boolean))];
       return factBlock(
-        '入口信息',
+        '外部入口',
         'router',
-        line('节点类型', '转发入口') +
+        line('节点类型', '外部入口（无 Agent）') +
           line('主机探针', '未部署') +
-          line('接入来源', '客户端连接记录') +
-          line('分段观测', '见相邻链路的测量来源与方向'),
+          line('下游节点', downstream.join('、') || '暂无') +
+          line('探测方式', n.probePort ? `下一跳反测 TCP :${n.probePort}` : '仅展示拓扑（未配反测端口）'),
       );
     }
     if (n.kind && n.kind !== 'agent') {

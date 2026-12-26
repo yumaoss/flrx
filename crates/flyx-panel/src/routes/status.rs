@@ -462,7 +462,7 @@ pub async fn public_status(
 
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, name, region, region_detected, group_name, public_note, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, status_visible, price, currency, renewal_cycle, traffic_quota_gb, expiry_time, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, traffic_calc, COALESCE(traffic_adjust_period, 0)
-             FROM node ORDER BY inx ASC, id ASC",
+             FROM node WHERE COALESCE(forward_mode, 'agent') != 'external' ORDER BY inx ASC, id ASC",
         ) else {
             return err_code(-2, "数据库错误");
         };

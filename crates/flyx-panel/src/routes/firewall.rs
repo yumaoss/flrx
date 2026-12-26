@@ -83,7 +83,7 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
 
 fn node_exists(conn: &Connection, node_id: i64) -> bool {
     conn.query_row(
-        "SELECT 1 FROM node WHERE id = ?1",
+        "SELECT 1 FROM node WHERE id = ?1 AND COALESCE(forward_mode, 'agent') != 'external'",
         params![node_id],
         |_| Ok(()),
     )
