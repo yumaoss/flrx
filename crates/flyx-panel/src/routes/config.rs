@@ -2320,6 +2320,9 @@ async fn backup_export_inner(
     );
 
     let plain_body = serde_json::to_vec_pretty(&Value::Object(payload)).unwrap_or_default();
+    // Release the pooled DB connection BEFORE spawning blocking encryption
+    // and auditing (avoids pinning a connection across .await or deadlocking).
+    drop(conn);
     let (body, encrypted) = if password.is_empty() {
         (plain_body, false)
     } else {
@@ -2355,10 +2358,6 @@ async fn backup_export_inner(
         }
     };
 
-    // Release the pooled connection before auditing: audit_backup
-    // acquires its own, and holding this one across it self-deadlocks
-    // a size-1 pool (and needlessly pins a connection in production).
-    drop(conn);
     audit_backup(
         &state,
         &auth,

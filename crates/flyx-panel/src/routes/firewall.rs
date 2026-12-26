@@ -879,22 +879,49 @@ pub async fn node_firewall_confirm(
 
     let now = Utc::now().timestamp_millis();
     if let Ok(conn) = state.db.get() {
-        let row = load_firewall_row(&conn, node_id).ok();
-        if let Some(r) = row {
-            if let Some(pending) = r.pending_config {
-                let pending_json = serde_json::to_string(&pending).unwrap_or_else(|_| "{}".into());
-                let _ = conn.execute(
-                    "UPDATE node_firewall
-                     SET enabled = ?1, confirmed = 1, config_json = ?2, pending_config_json = '', pending_expires_at = 0, last_error = '', updated_time = ?3
-                     WHERE node_id = ?4",
-                    params![if pending.enabled { 1 } else { 0 }, pending_json, now, node_id],
-                );
-            } else {
-                let _ = conn.execute(
-                    "UPDATE node_firewall SET confirmed = 1, pending_config_json = '', pending_expires_at = 0, last_error = '', updated_time = ?1 WHERE node_id = ?2",
-                    params![now, node_id],
-                );
-            }
+        // Read pending_config_json directly without applying panel wall-clock
+        // expiry: the agent already validated the token and confirmed the plan,
+        // so >5s clock skew or late RPC arrival must not discard it.
+        let pending_raw: Option<String> = conn
+            .query_row(
+                "SELECT pending_config_json FROM node_firewall WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let pending_cfg: Option<FirewallConfig> = pending_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::from_str::<FirewallConfig>(s).ok());
+        if let Some(pending) = pending_cfg {
+            let pending_json = serde_json::to_string(&pending).unwrap_or_else(|_| "{}".into());
+            let hash = build_plan_from_config(&conn, node_id, &pending, false, 60, false)
+                .and_then(|(plan, _, _, _)| {
+                    flyx_common::firewall::render_firewall_script(&plan)
+                        .map_err(anyhow::Error::msg)
+                })
+                .map(|script| sha256_hex(script.as_bytes()))
+                .unwrap_or_default();
+            let _ = conn.execute(
+                "UPDATE node_firewall
+                 SET enabled = ?1, confirmed = 1, config_json = ?2, pending_config_json = '', pending_expires_at = 0, last_applied_hash = ?3, last_error = '', updated_time = ?4
+                 WHERE node_id = ?5",
+                params![
+                    if pending.enabled { 1 } else { 0 },
+                    pending_json,
+                    hash,
+                    now,
+                    node_id
+                ],
+            );
+        } else {
+            let _ = conn.execute(
+                "UPDATE node_firewall SET confirmed = 1, pending_config_json = '', pending_expires_at = 0, last_error = '', updated_time = ?1 WHERE node_id = ?2",
+                params![now, node_id],
+            );
         }
         record_audit(
             &conn,

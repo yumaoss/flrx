@@ -104,6 +104,17 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
         ] {
             let _ = fs::write(ra_path, b"2\n");
         }
+        // Also set accept_ra=2 on every already-up non-loopback interface so
+        // enabling IPv6 forwarding does not immediately drop SLAAC default routes.
+        if let Ok(entries) = fs::read_dir("/proc/sys/net/ipv6/conf") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if matches!(name.to_str(), Some("all" | "default" | "lo")) {
+                    continue;
+                }
+                let _ = fs::write(entry.path().join("accept_ra"), b"2\n");
+            }
+        }
         // Persist accept_ra=2 alongside IPv6 forwarding so SLAAC IPv6 VPSes
         // do not lose their default IPv6 route across reboots.
         params

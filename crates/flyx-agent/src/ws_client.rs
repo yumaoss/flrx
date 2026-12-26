@@ -228,8 +228,11 @@ async fn fetch_ws_challenge(cfg: &AgentConfig) -> Option<String> {
 /// commands get the least-privilege probe pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandClass {
-    /// Serial lane for nft forward state (apply/block/clear/uninstall).
+    /// Serial lane for nft forward state & lifecycle (apply/block/clear/upgrade/uninstall).
     ControlNft,
+    /// Dedicated serial lane for host firewall confirm/rollback/apply so a long
+    /// AgentUpgrade can never starve FirewallConfirm past its 60s rollback timer.
+    ControlFirewall,
     /// Serial lane for kernel state (apply/control/mux).
     ControlKernel,
     /// Serial lane for system tuning changes.
@@ -241,10 +244,9 @@ enum CommandClass {
 fn classify_command(cmd_type: &str) -> CommandClass {
     match cmd_type {
         "NftForwardApply" | "NftForwardSetBlocked" | "NftForwardClear" | "UninstallAgent"
-        | "AgentUpgrade" | "AgentRollback" | "FirewallApply" | "FirewallConfirm"
-        | "FirewallRollback" | "FirewallTakeoverExternal" | "FirewallClear" => {
-            CommandClass::ControlNft
-        }
+        | "AgentUpgrade" | "AgentRollback" => CommandClass::ControlNft,
+        "FirewallApply" | "FirewallConfirm" | "FirewallRollback"
+        | "FirewallTakeoverExternal" | "FirewallClear" => CommandClass::ControlFirewall,
         "KernelApply" | "KernelControl" | "KernelMuxApply" => CommandClass::ControlKernel,
         "TuneApply" | "TuneStart" | "TuneRestore" | "TuneCancel" => CommandClass::ControlTune,
         _ => CommandClass::Probe,
@@ -492,11 +494,12 @@ pub async fn run_agent(
                 let conn_alive = Arc::new(AtomicBool::new(true));
                 let cmd_seq = Arc::new(AtomicU64::new(0));
                 let (nft_lane_tx, nft_lane_rx) = mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
+                let (fw_lane_tx, fw_lane_rx) = mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
                 let (kernel_lane_tx, kernel_lane_rx) =
                     mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
                 let (tune_lane_tx, tune_lane_rx) =
                     mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
-                for lane_rx in [nft_lane_rx, kernel_lane_rx, tune_lane_rx] {
+                for lane_rx in [nft_lane_rx, fw_lane_rx, kernel_lane_rx, tune_lane_rx] {
                     spawn_control_lane(
                         lane_rx,
                         nft.clone(),
@@ -640,6 +643,7 @@ pub async fn run_agent(
                                         class => {
                                             let lane = match class {
                                                 CommandClass::ControlNft => &nft_lane_tx,
+                                                CommandClass::ControlFirewall => &fw_lane_tx,
                                                 CommandClass::ControlKernel => &kernel_lane_tx,
                                                 _ => &tune_lane_tx,
                                             };
@@ -1243,11 +1247,11 @@ mod tests {
         assert_eq!(classify_command("NftForwardSetBlocked"), CommandClass::ControlNft);
         assert_eq!(classify_command("NftForwardApply"), CommandClass::ControlNft);
         assert_eq!(classify_command("NftForwardClear"), CommandClass::ControlNft);
-        assert_eq!(classify_command("FirewallApply"), CommandClass::ControlNft);
-        assert_eq!(classify_command("FirewallConfirm"), CommandClass::ControlNft);
-        assert_eq!(classify_command("FirewallRollback"), CommandClass::ControlNft);
-        assert_eq!(classify_command("FirewallTakeoverExternal"), CommandClass::ControlNft);
-        assert_eq!(classify_command("FirewallClear"), CommandClass::ControlNft);
+        assert_eq!(classify_command("FirewallApply"), CommandClass::ControlFirewall);
+        assert_eq!(classify_command("FirewallConfirm"), CommandClass::ControlFirewall);
+        assert_eq!(classify_command("FirewallRollback"), CommandClass::ControlFirewall);
+        assert_eq!(classify_command("FirewallTakeoverExternal"), CommandClass::ControlFirewall);
+        assert_eq!(classify_command("FirewallClear"), CommandClass::ControlFirewall);
         assert_eq!(classify_command("UninstallAgent"), CommandClass::ControlNft);
         assert_eq!(classify_command("KernelApply"), CommandClass::ControlKernel);
         assert_eq!(classify_command("KernelControl"), CommandClass::ControlKernel);

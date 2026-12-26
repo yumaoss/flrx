@@ -19,6 +19,8 @@ TimeoutStartSec=900
 # suppressed and the bounding set never lands in permitted.
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID CAP_SYS_PTRACE
 NoNewPrivileges=no
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /opt/flyx-panel /etc/systemd/system /var/lib/flyx-panel
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectHome=yes
@@ -30,4 +32,6 @@ ProtectClock=yes
 ProtectHostname=yes
 LockPersonality=yes
 RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

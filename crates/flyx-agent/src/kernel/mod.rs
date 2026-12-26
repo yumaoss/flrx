@@ -3451,17 +3451,11 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
     // M6 fail-closed: a root agent that cannot drop to the per-kernel
     // identity refuses to start instead of running the kernel as root.
     let kernel_ids = kernel_privs::process_ids(&k.kernel_type)?;
-    if k.kernel_type == "singbox" && k.stats_port > 0 {
-        // Official sing-box builds lack with_v2ray_api and refuse
-        // the rendered experimental.v2ray_api block at startup.
-        // Strip it for such binaries (metering degraded, reported
-        // via stats_error) instead of taking the kernel down;
-        // custom builds with the tag keep per-user metering.
-        k.stats_error = strip_singbox_v2ray_api_if_unsupported(k, kernel_ids).await;
-    }
     // Permission-shaped preparation failures (root-era ownership /
     // over-wide modes the non-root agent cannot chown back) are
-    // auto-repaired once via the root helper, then retried.
+    // auto-repaired once via the root helper, then retried. Run this
+    // BEFORE probing `sing-box version` under `kernel_ids`, otherwise
+    // fresh 0700 kernel dirs fail with EACCES and falsely strip v2ray_api.
     prepare_with_root_repair(&k.dir, &k.kernel_type, kernel_ids, || {
         kernel_privs::prepare_permissions(&k.dir, kernel_ids)?;
         if k.kernel_type == "singbox" {
@@ -3484,6 +3478,17 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
         }
         Ok(())
     })?;
+    if k.kernel_type == "singbox" && k.stats_port > 0 {
+        // Official sing-box builds lack with_v2ray_api and refuse
+        // the rendered experimental.v2ray_api block at startup.
+        // Strip it for such binaries (metering degraded, reported
+        // via stats_error) instead of taking the kernel down;
+        // custom builds with the tag keep per-user metering.
+        k.stats_error = strip_singbox_v2ray_api_if_unsupported(k, kernel_ids).await;
+        if !k.stats_error.is_empty() {
+            let _ = kernel_privs::prepare_permissions(&k.dir, kernel_ids);
+        }
+    }
     let specs = if k.processes.is_empty() {
         vec![ProcessSpec {
             name: k.kernel_type.clone(),
@@ -4007,23 +4012,38 @@ const ACME_ISSUE_GRACE_MS: i64 = 600_000;
 /// (`inbounds[].tls.acme.domain`, string or array).
 fn acme_domains_from_config(cfg: &serde_json::Value) -> Vec<String> {
     let mut domains = Vec::new();
+    let mut push_domain_value = |domain: &serde_json::Value| match domain {
+        serde_json::Value::String(d) => domains.push(d.clone()),
+        serde_json::Value::Array(list) => {
+            for d in list.iter().filter_map(|v| v.as_str()) {
+                domains.push(d.to_string());
+            }
+        }
+        _ => {}
+    };
     if let Some(inbounds) = cfg.get("inbounds").and_then(|v| v.as_array()) {
         for ib in inbounds {
-            let Some(domain) = ib
-                .get("tls")
-                .and_then(|t| t.get("acme"))
-                .and_then(|a| a.get("domain"))
-            else {
+            let Some(tls) = ib.get("tls") else {
                 continue;
             };
-            match domain {
-                serde_json::Value::String(d) => domains.push(d.clone()),
-                serde_json::Value::Array(list) => {
-                    for d in list.iter().filter_map(|v| v.as_str()) {
-                        domains.push(d.to_string());
+            if let Some(domain) = tls.get("acme").and_then(|a| a.get("domain")) {
+                push_domain_value(domain);
+            }
+            if let Some(cp) = tls.get("certificate_provider").and_then(|x| x.as_object()) {
+                if cp.get("type").and_then(|t| t.as_str()) == Some("acme") {
+                    if let Some(domain) = cp.get("domain") {
+                        push_domain_value(domain);
                     }
                 }
-                _ => {}
+            }
+        }
+    }
+    if let Some(providers) = cfg.get("certificate_providers").and_then(|x| x.as_array()) {
+        for cp in providers {
+            if cp.get("type").and_then(|t| t.as_str()) == Some("acme") {
+                if let Some(domain) = cp.get("domain") {
+                    push_domain_value(domain);
+                }
             }
         }
     }
@@ -4104,7 +4124,13 @@ fn acme_cert_state(acme_dir: &Path, domain: &str) -> AcmeCertState {
             AcmeCertState::Missing
         }
     }
-    search(acme_dir, &format!("{domain}.crt"), 0)
+    // CertMagic stores wildcard certs (`*.example.com`) as `wildcard_.example.com.crt`.
+    let canonical = if let Some(rest) = domain.strip_prefix('*') {
+        format!("wildcard_{rest}.crt")
+    } else {
+        format!("{domain}.crt")
+    };
+    search(acme_dir, &canonical, 0)
 }
 
 /// Configured ACME domains and their cert states. ACME issuance

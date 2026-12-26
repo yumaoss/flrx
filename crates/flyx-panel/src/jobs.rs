@@ -484,6 +484,14 @@ fn reconcile_due(last_start_ms: i64, now_ms: i64, force: bool) -> bool {
     force || last_start_ms <= 0 || now_ms < last_start_ms || now_ms - last_start_ms >= RECONCILE_MIN_INTERVAL_MS
 }
 
+struct AtomicFlagGuard(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Spawn `reconcile_subscription_access` single-flight: concurrent
 /// triggers coalesce into one extra round (dirty flag) instead of
 /// piling up syncs, and non-forced triggers inside the minimum
@@ -521,18 +529,20 @@ fn spawn_reconcile_subscription_access(state: &AppState, force: bool) {
     };
     let st = state.clone();
     handle.spawn(async move {
-        loop {
-            RECONCILE_DIRTY.store(false, Ordering::SeqCst);
-            RECONCILE_LAST_START_MS.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
-            reconcile_subscription_access(&st).await;
-            if !RECONCILE_DIRTY.load(Ordering::SeqCst) {
-                break;
+        {
+            let _running_guard = AtomicFlagGuard(&RECONCILE_RUNNING);
+            loop {
+                RECONCILE_DIRTY.store(false, Ordering::SeqCst);
+                RECONCILE_LAST_START_MS.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+                reconcile_subscription_access(&st).await;
+                if !RECONCILE_DIRTY.load(Ordering::SeqCst) {
+                    break;
+                }
+                // Coalesced follow-up: respect the minimum interval
+                // instead of spinning on back-to-back telemetry.
+                tokio::time::sleep(Duration::from_millis(RECONCILE_MIN_INTERVAL_MS as u64)).await;
             }
-            // Coalesced follow-up: respect the minimum interval
-            // instead of spinning on back-to-back telemetry.
-            tokio::time::sleep(Duration::from_millis(RECONCILE_MIN_INTERVAL_MS as u64)).await;
         }
-        RECONCILE_RUNNING.store(false, Ordering::SeqCst);
         // A trigger that raced the flag reset above set dirty but
         // saw RUNNING=true and returned; pick it up here.
         if RECONCILE_DIRTY.load(Ordering::SeqCst) {
@@ -1137,6 +1147,7 @@ async fn probe_latency_test_points(state: &AppState) {
     {
         return;
     }
+    let _running_guard = AtomicFlagGuard(&LATENCY_PROBE_RUNNING);
     let node_ids: Vec<i64> = match state.db.get() {
         Ok(conn) => conn
             .prepare("SELECT id FROM node ORDER BY inx ASC, id ASC")
@@ -1166,7 +1177,6 @@ async fn probe_latency_test_points(state: &AppState) {
         probed_points += targets.len();
         probe_single_node_latency(state, node_id).await;
     }
-    LATENCY_PROBE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Entry->exit hop aggregate for tunnel quality, measured by

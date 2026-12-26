@@ -1298,12 +1298,19 @@ fn cbor_read_depth(data: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor, S
         _ => return Err("CBOR 长度形式不支持".into()),
     };
     match major {
-        0 => Ok(Cbor::Int(arg as i64)),
-        1 => Ok(Cbor::Int(-1 - arg as i64)),
+        0 => {
+            let n = i64::try_from(arg).map_err(|_| "CBOR 整数溢出")?;
+            Ok(Cbor::Int(n))
+        }
+        1 => {
+            let n = i64::try_from(arg).map_err(|_| "CBOR 负整数溢出")?;
+            Ok(Cbor::Int(-1 - n))
+        }
         2 | 3 => {
-            let len = arg as usize;
-            let bytes = data.get(*pos..*pos + len).ok_or("CBOR 截断")?.to_vec();
-            *pos += len;
+            let len = usize::try_from(arg).map_err(|_| "CBOR 长度溢出")?;
+            let end = pos.checked_add(len).ok_or("CBOR 长度溢出")?;
+            let bytes = data.get(*pos..end).ok_or("CBOR 截断")?.to_vec();
+            *pos = end;
             if major == 2 {
                 Ok(Cbor::Bytes(bytes))
             } else {

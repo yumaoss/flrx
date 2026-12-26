@@ -266,15 +266,17 @@ impl SniMuxManager {
         let new_table = match MuxTable::from_config(&cfg) {
             Ok(t) => t,
             Err(err) => {
-                self.stop().await;
+                // Keep the running mux table/listener alive on invalid config
+                // rather than taking down live 443 traffic.
+                let cur = self.state.read().await.clone();
                 let st = MuxState {
                     enabled: true,
-                    running: false,
-                    listen: cfg.listen,
-                    port: cfg.port,
-                    config_hash: cfg.hash,
+                    running: cur.running,
+                    listen: if cur.running { cur.listen } else { cfg.listen.clone() },
+                    port: if cur.running { cur.port } else { cfg.port },
+                    config_hash: if cur.running { cur.config_hash } else { cfg.hash.clone() },
                     error: err.to_string(),
-                    route_count: cfg.routes.len(),
+                    route_count: if cur.running { cur.route_count } else { cfg.routes.len() },
                 };
                 *self.state.write().await = st.clone();
                 return st;

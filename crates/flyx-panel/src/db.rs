@@ -19,18 +19,13 @@ enum AdminSeed {
 pub type DbPool = Pool<SqliteConnectionManager>;
 pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
 
-#[derive(Debug)]
-struct SqliteCustomizer;
-
-impl r2d2::CustomizeConnection<Connection, rusqlite::Error> for SqliteCustomizer {
-    fn on_acquire(&self, conn: &mut Connection) -> Result<(), rusqlite::Error> {
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        Ok(())
-    }
+fn init_sqlite_conn(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(())
 }
 
 
@@ -79,13 +74,12 @@ pub fn init_pool(db_path: &Path, configured_jwt_secret: &str) -> Result<(DbPool,
     if !db_dir.as_os_str().is_empty() && db_dir != Path::new(".") {
         std::fs::create_dir_all(&db_dir)?;
     }
-    let manager = SqliteConnectionManager::file(db_path);
+    let manager = SqliteConnectionManager::file(db_path).with_init(init_sqlite_conn);
     let pool = Pool::builder()
         .max_size(16)
         // db.get() blocks the calling async worker; fail fast instead
         // of pinning workers for r2d2's 30s default under contention.
         .connection_timeout(std::time::Duration::from_secs(5))
-        .connection_customizer(Box::new(SqliteCustomizer))
         .build(manager)?;
 
     let conn = pool.get()?;
@@ -105,16 +99,17 @@ pub fn init_memory_pool(configured_jwt_secret: &str) -> Result<(DbPool, String)>
         "file:flyx-test-{}?mode=memory&cache=shared",
         Uuid::new_v4().simple()
     );
-    let manager = SqliteConnectionManager::file(uri).with_flags(
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI
-            | rusqlite::OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-    );
+    let manager = SqliteConnectionManager::file(uri)
+        .with_flags(
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+        )
+        .with_init(init_sqlite_conn);
     let pool = Pool::builder()
         .max_size(4)
         .connection_timeout(std::time::Duration::from_secs(5))
-        .connection_customizer(Box::new(SqliteCustomizer))
         .build(manager)?;
     let conn = pool.get()?;
     migrate_schema(&conn)?;

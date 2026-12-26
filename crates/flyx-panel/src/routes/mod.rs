@@ -376,17 +376,21 @@ async fn security_headers_middleware(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    let csp = if is_status_theme {
-        status::STATUS_THEME_CSP.to_string()
-    } else {
-        state.csp.clone()
-    };
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&csp).unwrap_or_else(|_| {
-            HeaderValue::from_static("frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
-        }),
-    );
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        let csp = if is_status_theme {
+            status::STATUS_THEME_CSP.to_string()
+        } else {
+            state.csp.clone()
+        };
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_str(&csp).unwrap_or_else(|_| {
+                HeaderValue::from_static(
+                    "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+                )
+            }),
+        );
+    }
     if is_status_theme || is_public_status_api {
         // Readable from the sandboxed theme's opaque origin: its
         // module scripts/styles/fonts are CORS-mode loads, and the

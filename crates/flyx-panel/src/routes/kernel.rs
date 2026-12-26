@@ -608,6 +608,29 @@ pub async fn kernel_control(
         .await;
     match resp {
         Ok(r) if r.success => {
+            let data = r.data.unwrap_or_else(|| json!({}));
+            let agent_running = data.get("running").and_then(|v| v.as_bool());
+            let agent_error = data
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            // If start/restart failed inside the agent, it returns success=true
+            // with running=false and error=<reason>; never mark a dead kernel as running.
+            if action != "stop" && agent_running == Some(false) {
+                let err_text = if agent_error.is_empty() {
+                    "内核启动失败，进程未运行".to_string()
+                } else {
+                    agent_error.to_string()
+                };
+                if let Ok(conn) = state.db.get() {
+                    let _ = conn.execute(
+                        "UPDATE node_kernel SET status = 'error', last_error = ?1, updated_time = ?2 WHERE id = ?3",
+                        params![err_text, now, id],
+                    );
+                }
+                return err_msg(err_text);
+            }
             // Persisted enabled/status is what survives a panel
             // restart; an unrecorded stop would resurrect the
             // kernel on the next sync under a success report.
@@ -628,9 +651,9 @@ pub async fn kernel_control(
                 }
             })();
             match persisted {
-                Ok(()) => ok(r.data.unwrap_or_else(|| json!({}))),
+                Ok(()) => ok(data),
                 Err(e) => ok_with_sync_error(
-                    r.data.unwrap_or_else(|| json!({})),
+                    data,
                     Some(format!("节点已执行 {action}，但{e}（重启后状态可能回退）")),
                 ),
             }

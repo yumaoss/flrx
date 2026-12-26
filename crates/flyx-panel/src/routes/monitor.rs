@@ -682,11 +682,13 @@ pub async fn monitor_service_create(State(state): State<AppState>, Json(req): Js
     let node_id = i64_field(&req, &["nodeId"], 0);
     let enabled = if bool_field(&req, &["enabled"], true) { 1 } else { 0 };
     let eff_typ = if typ.is_empty() { "tcp".into() } else { typ };
-    let _ = conn.execute(
+    if let Err(e) = conn.execute(
         "INSERT INTO monitor_service (name, type, target, port, interval_sec, timeout_sec, node_id, enabled, created_time, updated_time)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
         params![name, eff_typ, target, port, interval_sec, timeout_sec, node_id, enabled, now],
-    );
+    ) {
+        return err_code(-2, format!("创建服务监控失败: {e}"));
+    }
     let id = conn.last_insert_rowid();
     ok(json!({
         "id": id,
@@ -717,10 +719,14 @@ pub async fn monitor_service_update(State(state): State<AppState>, Json(req): Js
     let timeout_sec = i64_field(&req, &["timeoutSec"], 5).clamp(1, 60);
     let node_id = i64_field(&req, &["nodeId"], 0);
     let enabled = if bool_field(&req, &["enabled"], true) { 1 } else { 0 };
-    let _ = conn.execute(
+    match conn.execute(
         "UPDATE monitor_service SET name = ?1, type = ?2, target = ?3, port = ?4, interval_sec = ?5, timeout_sec = ?6, node_id = ?7, enabled = ?8, updated_time = ?9 WHERE id = ?10",
         params![name, typ, target, port, interval_sec, timeout_sec, node_id, enabled, now, id],
-    );
+    ) {
+        Ok(0) => return err_msg("服务监控不存在"),
+        Ok(_) => {}
+        Err(e) => return err_code(-2, format!("更新服务监控失败: {e}")),
+    }
     ok(json!({
         "id": id,
         "name": name,

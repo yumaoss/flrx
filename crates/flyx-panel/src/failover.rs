@@ -931,6 +931,39 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
     };
     let now = Utc::now().timestamp_millis();
     let (cfg, mut entries) = {
+        let cfg = {
+            let conn = match state.db.get() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    warn!(tunnel_id, %e, "failover round skipped: db pool unavailable");
+                    return;
+                }
+            };
+            let Some(cfg) = load_config(&conn, tunnel_id) else {
+                return;
+            };
+            if now - cfg.last_check_at < cfg.check_interval_sec.clamp(10, 3600) * 1000 {
+                return;
+            }
+            // CAS claim: advance last_check_at at round start, only if it
+            // still holds the value we read. A concurrent round or a
+            // config edit (INSERT OR REPLACE resets it) loses the claim.
+            let claimed = conn.execute(
+                "UPDATE tunnel_entry_failover SET last_check_at=?1
+                 WHERE tunnel_id=?2 AND last_check_at=?3",
+                params![now, tunnel_id, cfg.last_check_at],
+            );
+            match claimed {
+                Ok(1) => {}
+                Ok(_) => return, // lost the CAS claim
+                Err(e) => {
+                    warn!(tunnel_id, %e, "failover round claim write failed");
+                    return;
+                }
+            }
+            cfg
+        };
+        let online = state.ws.online_node_ids().await;
         let conn = match state.db.get() {
             Ok(conn) => conn,
             Err(e) => {
@@ -938,29 +971,6 @@ async fn evaluate_one(state: &AppState, tunnel_id: i64) {
                 return;
             }
         };
-        let Some(cfg) = load_config(&conn, tunnel_id) else {
-            return;
-        };
-        if now - cfg.last_check_at < cfg.check_interval_sec.clamp(10, 3600) * 1000 {
-            return;
-        }
-        // CAS claim: advance last_check_at at round start, only if it
-        // still holds the value we read. A concurrent round or a
-        // config edit (INSERT OR REPLACE resets it) loses the claim.
-        let claimed = conn.execute(
-            "UPDATE tunnel_entry_failover SET last_check_at=?1
-             WHERE tunnel_id=?2 AND last_check_at=?3",
-            params![now, tunnel_id, cfg.last_check_at],
-        );
-        match claimed {
-            Ok(1) => {}
-            Ok(_) => return, // lost the CAS claim
-            Err(e) => {
-                warn!(tunnel_id, %e, "failover round claim write failed");
-                return;
-            }
-        }
-        let online = state.ws.online_node_ids().await;
         let entries = load_entries(&conn, tunnel_id, cfg.backup_node_id, &online);
         (cfg, entries)
     };

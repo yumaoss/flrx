@@ -27,6 +27,14 @@ if ! [[ "$BIND_ADDR" =~ ^[A-Za-z0-9._:-]+$ ]] && ! [[ "$BIND_ADDR" =~ ^\[[0-9A-F
 fi
 
 
+DOWNLOAD_TMP_DIR=""
+cleanup_tmp() {
+  if [ -n "${DOWNLOAD_TMP_DIR:-}" ] && [ -d "$DOWNLOAD_TMP_DIR" ]; then
+    rm -rf "$DOWNLOAD_TMP_DIR"
+  fi
+}
+trap cleanup_tmp EXIT
+
 # If local build artifacts are missing, download the release bundle
 # from GitHub (override with FLYX_RELEASE_BASE / FLYX_VERSION).
 download_release_bundle() {
@@ -46,6 +54,7 @@ download_release_bundle() {
     *) echo "拒绝非 HTTPS 发布包地址: $base（FLYX_RELEASE_BASE 必须为 https://）" >&2; return 1 ;;
   esac
   tmp="$(mktemp -d)"
+  DOWNLOAD_TMP_DIR="$tmp"
   echo "下载发布包: ${base}/${asset}"
   curl -fL --proto '=https' --retry 3 -o "$tmp/$asset" "${base}/${asset}" || { echo "下载失败: ${base}/${asset}" >&2; return 1; }
   # checksums.txt is mandatory: installing an unverified bundle as
@@ -81,6 +90,24 @@ if [ ! -f "$REPO_ROOT/target/release/flyx-panel" ] || [ ! -d "$REPO_ROOT/vite-fr
   echo "发布包缺少面板二进制或前端资源" >&2
   exit 1
 fi
+
+# Refuse symlinks on privileged paths before any mkdir/backup/chown/chmod
+# so an unprivileged `flyx` user cannot redirect root operations.
+for p in \
+  "$INSTALL_DIR" \
+  "$CONFIG_DIR" \
+  "$CONFIG_DIR/env" \
+  "$DATA_DIR" \
+  "$DATA_DIR/flyx.db" \
+  "$DATA_DIR/upgrade" \
+  "$DATA_DIR/agent-bin" \
+  "$DATA_DIR/agent-bin/flyx-agent" \
+  "$DATA_DIR/themes"; do
+  if [ -L "$p" ]; then
+    echo "Refusing symlink at $p" >&2
+    exit 1
+  fi
+done
 
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$DATA_DIR/themes" "$DATA_DIR/agent-bin" "$DATA_DIR/upgrade"
 chown root:flyx "$CONFIG_DIR" 2>/dev/null || true
@@ -150,19 +177,23 @@ EOF
   )
 fi
 
-chown -R flyx:flyx "$DATA_DIR"
+chown -hR flyx:flyx "$DATA_DIR"
 chmod 750 "$DATA_DIR"
-chown -R root:flyx "$DATA_DIR/agent-bin"
+chown -hR root:flyx "$DATA_DIR/agent-bin"
 chmod 750 "$DATA_DIR/agent-bin"
 chmod 755 "$DATA_DIR/agent-bin/flyx-agent" 2>/dev/null || true
 # Self-upgrade staging/request dir: panel (flyx) writes request.json
 # here, the root path-unit helper consumes it. Set ownership/mode
 # explicitly after the recursive chown above so re-running the
 # installer to enable online upgrade always leaves it correct.
+if [ -L "$DATA_DIR/upgrade" ]; then
+  echo "Refusing symlink at $DATA_DIR/upgrade" >&2
+  exit 1
+fi
 mkdir -p "$DATA_DIR/upgrade"
-chown flyx:flyx "$DATA_DIR/upgrade"
+chown -h flyx:flyx "$DATA_DIR/upgrade"
 chmod 750 "$DATA_DIR/upgrade"
-chown root:flyx "$CONFIG_DIR/env"
+chown -h root:flyx "$CONFIG_DIR/env"
 chmod 640 "$CONFIG_DIR/env"
 
 install -m 0644 "$SCRIPT_DIR/flyx-panel.service" /etc/systemd/system/flyx-panel.service

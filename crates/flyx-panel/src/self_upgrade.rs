@@ -587,10 +587,27 @@ pub fn parse_result_json(value: &Value) -> Option<UpgradeResult> {
 }
 
 fn read_json_file(path: &Path, max_bytes: u64) -> Option<Value> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
+    #[cfg(unix)]
+    let raw = {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let mut buf = String::new();
+        f.take(max_bytes + 1).read_to_string(&mut buf).ok()?;
+        if buf.len() as u64 > max_bytes {
+            return None;
+        }
+        buf
+    };
+    #[cfg(not(unix))]
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -1873,6 +1890,26 @@ enum ApplyFailure {
     RolledBack(String),
 }
 
+/// Intentional version rollback requires a root-owned non-symlink
+/// marker file at `/etc/flyx-panel/allow-downgrade`.
+fn allow_downgrade_marker_present() -> bool {
+    let path = Path::new("/etc/flyx-panel/allow-downgrade");
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn apply_request_inner(
     ctx: &HelperContext,
     request: &UpgradeRequest,
@@ -1889,6 +1926,17 @@ fn apply_request_inner(
         return Err(fail(
             "升级请求已过期（超过 2 小时或时钟异常），已拒绝，请在面板重新发起升级".to_string(),
         ));
+    }
+    // Root-enforced anti-downgrade gate: a compromised `flyx` user
+    // must not be able to roll `/usr/local/bin/flyx-panel` back to an
+    // older release with patched vulnerabilities unless root created
+    // an explicit non-symlink marker `/etc/flyx-panel/allow-downgrade`.
+    if is_downgrade(current_version(), &request.version) && !allow_downgrade_marker_present() {
+        return Err(fail(format!(
+            "拒绝降级（当前 v{} -> 请求 v{}）：root 升级助手禁止未经授权的版本回退",
+            current_version(),
+            request.version
+        )));
     }
     let port = match &ctx.server_addr {
         Some(addr) => parse_server_port(addr).ok_or_else(|| {
@@ -2352,7 +2400,24 @@ impl BackupState {
                 )?;
             }
             // agent-bin copy served to nodes for one-click install.
-            let agent_bin_path = ctx.data_dir.join("agent-bin/flyx-agent");
+            let agent_bin_dir = ctx.data_dir.join("agent-bin");
+            if let Ok(meta) = std::fs::symlink_metadata(&agent_bin_dir) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "拒绝操作异常的 agent-bin 路径（不允许符号链接）: {}",
+                        agent_bin_dir.display()
+                    ));
+                }
+            }
+            let agent_bin_path = agent_bin_dir.join("flyx-agent");
+            if let Ok(meta) = std::fs::symlink_metadata(&agent_bin_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "拒绝操作符号链接: {}",
+                        agent_bin_path.display()
+                    ));
+                }
+            }
             let agent_bin_existed = agent_bin_path.exists();
             if agent_bin_existed {
                 install_file_atomic(
