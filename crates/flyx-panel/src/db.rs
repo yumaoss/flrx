@@ -567,6 +567,7 @@ CREATE TABLE IF NOT EXISTS node_inbound_relay (
     name TEXT NOT NULL DEFAULT '',
     share_host TEXT NOT NULL DEFAULT '',
     managed INTEGER NOT NULL DEFAULT 1,
+    direct_inbound INTEGER NOT NULL DEFAULT 0,
     created_time INTEGER NOT NULL
 );
 
@@ -925,6 +926,7 @@ CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
         "#,
     )?;
     ensure_forward_port_columns(conn)?;
+    ensure_relay_columns(conn)?;
     ensure_node_metric_columns(conn)?;
     ensure_failover_columns(conn)?;
     ensure_node_columns(conn)?;
@@ -1132,6 +1134,21 @@ fn ensure_forward_port_columns(conn: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_forward_port_fwd_hop ON forward_port(forward_id, hop_index)",
         [],
     )?;
+    Ok(())
+}
+
+fn ensure_relay_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_inbound_relay)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !cols.iter().any(|c| c == "direct_inbound") {
+        conn.execute(
+            "ALTER TABLE node_inbound_relay ADD COLUMN direct_inbound INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 

@@ -1990,6 +1990,8 @@ export const createInboundRelay = (data: {
   inboundId: number;
   tunnelId: number;
   inPort?: number;
+  nextHopPort?: number;
+  directInbound?: boolean;
   name?: string;
   shareHost?: string;
 }) =>

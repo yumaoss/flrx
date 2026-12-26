@@ -4328,7 +4328,8 @@ pub async fn inbound_relay_list(State(state): State<AppState>, Json(req): Json<V
                COALESCE(t.name, ''), COALESCE(f.remote_addr, ''),
                COALESCE(fp.port, 0), COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
                COALESCE(t.type, 1), COALESCE(fp.node_id, 0),
-               COALESCE(n.forward_mode, 'agent'), COALESCE(fp.target_addr, '')
+               COALESCE(n.forward_mode, 'agent'), COALESCE(fp.target_addr, ''),
+               COALESCE(r.direct_inbound, 0)
         FROM node_inbound_relay r
         LEFT JOIN forward f ON f.id = r.forward_id
         LEFT JOIN tunnel t ON t.id = f.tunnel_id
@@ -4386,6 +4387,7 @@ pub async fn inbound_relay_list(State(state): State<AppState>, Json(req): Json<V
             "entryNodeId": r.get::<_, i64>(17)?,
             "entryExternal": entry_external,
             "externalTarget": external_target,
+            "directInbound": r.get::<_, i64>(20)? != 0,
         }))
     };
     let mut list: Vec<Value> = if inbound_id > 0 {
@@ -4435,10 +4437,15 @@ pub async fn inbound_relay_create(
     let mut forward_id = i64_field(&req, &["forwardId"], 0);
     let tunnel_id = i64_field(&req, &["tunnelId"], 0);
     let requested_port = i64_field(&req, &["inPort"], 0);
+    let requested_next_hop_port = i64_field(&req, &["nextHopPort", "next_hop_port"], 0);
+    let direct_inbound_req = bool_field(&req, &["directInbound", "direct_inbound"], false);
     let name = str_field(&req, &["name"]);
     let share_host = str_field(&req, &["shareHost"]);
     if inbound_id <= 0 {
         return err_msg("入站ID无效");
+    }
+    if !(0..=65535).contains(&requested_next_hop_port) {
+        return err_msg("下一跳端口必须在 1-65535 之间（留空自动分配）");
     }
 
     let (relay_id, sync_nids) = {
@@ -4451,7 +4458,7 @@ pub async fn inbound_relay_create(
         };
         let now = Utc::now().timestamp_millis();
         let mut sync_nids = Vec::new();
-        let managed = if forward_id <= 0 && tunnel_id > 0 {
+        let (managed, direct_inbound_flag) = if forward_id <= 0 && tunnel_id > 0 {
             let ib_target: Option<(i64, String, String, i64, String)> = tx
                 .query_row(
                     "SELECT ib.node_id, COALESCE(ib.listen, ''), COALESCE(NULLIF(ib.share_host, ''), NULLIF(n.server_ip_v4, ''), n.server_ip, ''), ib.port, ib.name
@@ -4471,6 +4478,14 @@ pub async fn inbound_relay_create(
             }
             let same_exit = hops.last().is_some_and(|h| h.node_id == ib_node_id);
             let is_loopback = ib_listen == "::1" || ib_listen.starts_with("127.");
+            if direct_inbound_req {
+                if !(hops.len() == 2 && hops[0].external && same_exit) {
+                    return err_msg("仅「外部入口 → 入站所在节点」两跳隧道支持直连入站端口");
+                }
+                if is_loopback {
+                    return err_msg("该入站仅监听本机回环地址，外部入口无法直连，请关闭「直连入站端口」或将入站监听改为 ::");
+                }
+            }
             let target_host = if same_exit && is_loopback {
                 if ib_listen == "::1" { "::1".to_string() } else { "127.0.0.1".to_string() }
             } else {
@@ -4497,22 +4512,35 @@ pub async fn inbound_relay_create(
                 return err_code(-2, format!("创建中转转发失败: {e}"));
             }
             forward_id = tx.last_insert_rowid();
-            let (_, nodes) = match rebuild_forward_ports(&tx, forward_id, tunnel_id, requested_port, "") {
+            let direct_port = if direct_inbound_req {
+                u16::try_from(ib_port).ok()
+            } else {
+                None
+            };
+            let (_, nodes) = match crate::routes::forward::rebuild_forward_ports_opts(
+                &tx,
+                forward_id,
+                tunnel_id,
+                requested_port,
+                requested_next_hop_port,
+                "",
+                direct_port,
+            ) {
                 Ok(v) => v,
                 Err(e) => return err_msg(e),
             };
             sync_nids = nodes;
-            1i32
+            (1i32, if direct_inbound_req { 1i32 } else { 0i32 })
         } else {
             if forward_id <= 0 {
                 return err_msg("请选择转发或隧道");
             }
-            0i32
+            (0i32, 0i32)
         };
 
         if let Err(e) = tx.execute(
-            "INSERT INTO node_inbound_relay (inbound_id, forward_id, name, share_host, managed, created_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![inbound_id, forward_id, name, share_host, managed, now],
+            "INSERT INTO node_inbound_relay (inbound_id, forward_id, name, share_host, managed, direct_inbound, created_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![inbound_id, forward_id, name, share_host, managed, direct_inbound_flag, now],
         ) {
             return err_code(-2, format!("创建入站中转失败: {e}"));
         }
