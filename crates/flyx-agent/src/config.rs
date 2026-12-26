@@ -40,11 +40,25 @@ pub struct Cli {
     #[arg(long = "allow-insecure-ws", env = "FLYX_ALLOW_INSECURE_WS", default_value_t = false)]
     pub allow_insecure_ws: bool,
 
-    /// Local policy: allow forwards/probes to RFC1918/ULA private targets
-    /// when the panel also requests it (M5). Metadata/loopback/link-local
-    /// targets are always rejected regardless of this setting.
+    /// Local policy: allow agent forwards/probes to RFC1918/ULA private targets
+    /// when the panel also requests it (M5). Proxy-kernel outbound connections
+    /// to RFC1918/ULA remain blocked by default (see allow_kernel_private_egress).
+    /// Metadata/loopback/link-local targets are always rejected regardless of
+    /// this setting.
     #[arg(long = "allow-private-targets", env = "FLYX_ALLOW_PRIVATE_TARGETS", default_value_t = false)]
     pub allow_private_targets: bool,
+
+    /// Local policy: allow proxy kernels (sing-box/xray/snell/mieru) to
+    /// initiate NEW outbound connections to RFC1918/ULA private addresses.
+    /// Inbound replies to private peers (e.g. IX/VPC entry forwarding into a
+    /// local inbound) are always allowed regardless of this setting, while
+    /// metadata/loopback/link-local targets are always rejected.
+    #[arg(
+        long = "allow-kernel-private-egress",
+        env = "FLYX_ALLOW_KERNEL_PRIVATE_EGRESS",
+        default_value_t = false
+    )]
+    pub allow_kernel_private_egress: bool,
 
     /// Extra kernel/geodata download hosts (comma-separated host or
     /// host:port) explicitly allowed in addition to the official
@@ -58,6 +72,13 @@ pub struct Cli {
 /// startup. Read by probe/nft_forward so a panel request field alone
 /// can never authorize reaching the node's LAN.
 static ALLOW_PRIVATE_TARGETS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Agent-local proxy-kernel private egress policy, set once from config
+/// at startup. Kept separate from `ALLOW_PRIVATE_TARGETS` so enabling
+/// agent forwarding/probing over a private IX/VPC interconnect does not
+/// let proxy landing clients initiate connections to or scan private IPs.
+static ALLOW_KERNEL_PRIVATE_EGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Agent-local download host allowlist additions (mirror hosts),
@@ -102,6 +123,10 @@ pub fn allow_private_targets() -> bool {
     ALLOW_PRIVATE_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub fn allow_kernel_private_egress() -> bool {
+    ALLOW_KERNEL_PRIVATE_EGRESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileConfig {
     #[serde(default)]
@@ -123,6 +148,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub allow_private_targets: bool,
     #[serde(default)]
+    pub allow_kernel_private_egress: bool,
+    #[serde(default)]
     pub download_hosts: String,
 }
 
@@ -135,6 +162,7 @@ pub struct AgentConfig {
     pub data_dir: PathBuf,
     pub allow_insecure_ws: bool,
     pub allow_private_targets: bool,
+    pub allow_kernel_private_egress: bool,
     pub download_hosts: Vec<String>,
     /// Security-relevant flags exactly as found in the config file.
     /// `save_if_writable` writes these back, never the CLI/env-merged
@@ -142,6 +170,7 @@ pub struct AgentConfig {
     /// manual run must not silently become permanent policy.
     persisted_allow_insecure_ws: bool,
     persisted_allow_private_targets: bool,
+    persisted_allow_kernel_private_egress: bool,
     persisted_download_hosts: String,
 }
 
@@ -257,6 +286,8 @@ impl AgentConfig {
             data_dir,
             allow_insecure_ws: cli.allow_insecure_ws || file_cfg.allow_insecure_ws,
             allow_private_targets: cli.allow_private_targets || file_cfg.allow_private_targets,
+            allow_kernel_private_egress: cli.allow_kernel_private_egress
+                || file_cfg.allow_kernel_private_egress,
             download_hosts: parse_download_hosts(
                 cli.download_hosts
                     .as_deref()
@@ -265,6 +296,7 @@ impl AgentConfig {
             ),
             persisted_allow_insecure_ws: file_cfg.allow_insecure_ws,
             persisted_allow_private_targets: file_cfg.allow_private_targets,
+            persisted_allow_kernel_private_egress: file_cfg.allow_kernel_private_egress,
             persisted_download_hosts: file_cfg.download_hosts.clone(),
         };
         let _ = DOWNLOAD_HOSTS.set(cfg.download_hosts.clone());
@@ -278,9 +310,18 @@ impl AgentConfig {
             cfg.allow_private_targets,
             std::sync::atomic::Ordering::Relaxed,
         );
+        ALLOW_KERNEL_PRIVATE_EGRESS.store(
+            cfg.allow_kernel_private_egress,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if cfg.allow_private_targets {
             tracing::warn!(
-                "本地策略 allow_private_targets 已开启：面板请求可转发/探测 RFC1918/ULA 私网目标（元数据/loopback/link-local 仍永远拒绝）"
+                "本地策略 allow_private_targets 已开启：面板请求可转发/探测 RFC1918/ULA 私网目标（代理内核主动私网出站仍默认拒绝，元数据/loopback/link-local 永远拒绝）"
+            );
+        }
+        if cfg.allow_kernel_private_egress {
+            tracing::warn!(
+                "本地策略 allow_kernel_private_egress 已开启：代理内核允许主动向 RFC1918/ULA 私网发起出站连接（元数据/loopback/link-local 仍永远拒绝）"
             );
         }
         let url = cfg.ws_url()?;
@@ -323,6 +364,7 @@ impl AgentConfig {
             // there would be no way to turn it off from the CLI).
             allow_insecure_ws: self.persisted_allow_insecure_ws,
             allow_private_targets: self.persisted_allow_private_targets,
+            allow_kernel_private_egress: self.persisted_allow_kernel_private_egress,
             download_hosts: self.persisted_download_hosts.clone(),
             ..Default::default()
         };
@@ -490,6 +532,7 @@ mod tests {
             data_dir: Some(dir.clone()),
             allow_insecure_ws: false,
             allow_private_targets: false,
+            allow_kernel_private_egress: false,
             download_hosts: None,
             secret_file: None,
         };
@@ -503,6 +546,7 @@ mod tests {
             data_dir: Some(dir.clone()),
             allow_insecure_ws: false,
             allow_private_targets: false,
+            allow_kernel_private_egress: false,
             download_hosts: None,
             secret_file: None,
         };
@@ -516,6 +560,7 @@ mod tests {
             data_dir: Some(dir.clone()),
             allow_insecure_ws: true,
             allow_private_targets: false,
+            allow_kernel_private_egress: false,
             download_hosts: None,
             secret_file: None,
         };
@@ -553,6 +598,7 @@ mod tests {
             data_dir: Some(dir.clone()),
             allow_insecure_ws: false,
             allow_private_targets: false,
+            allow_kernel_private_egress: false,
             download_hosts: None,
             secret_file: None,
         };
@@ -581,6 +627,7 @@ mod tests {
             data_dir: Some(dir.to_path_buf()),
             allow_insecure_ws: false,
             allow_private_targets: false,
+            allow_kernel_private_egress: false,
             download_hosts: None,
             secret_file: None,
         }
@@ -595,9 +642,10 @@ mod tests {
         let mut cli = test_cli(&dir);
         cli.allow_insecure_ws = true;
         cli.allow_private_targets = true;
+        cli.allow_kernel_private_egress = true;
         cli.download_hosts = Some("mirror.example.com".into());
         let cfg = AgentConfig::load(cli).unwrap();
-        assert!(cfg.allow_insecure_ws && cfg.allow_private_targets);
+        assert!(cfg.allow_insecure_ws && cfg.allow_private_targets && cfg.allow_kernel_private_egress);
         assert_eq!(cfg.download_hosts, vec!["mirror.example.com".to_string()]);
         // ...but save_if_writable must not bake them into the file.
         cfg.save_if_writable();
@@ -606,17 +654,26 @@ mod tests {
                 .unwrap();
         assert!(!saved.allow_insecure_ws);
         assert!(!saved.allow_private_targets);
+        assert!(!saved.allow_kernel_private_egress);
         assert!(saved.download_hosts.is_empty());
-        // File-origin policy round-trips unchanged.
+        // File-origin policy round-trips unchanged; enabling allow_private_targets
+        // does not implicitly enable allow_kernel_private_egress.
         let mut cli = test_cli(&dir);
         cli.secret = None;
         cli.addr = None;
+        cli.allow_private_targets = true;
         let cfg = AgentConfig::load(cli).unwrap();
+        assert!(cfg.allow_private_targets);
+        assert!(!cfg.allow_kernel_private_egress);
         cfg.save_if_writable();
         let saved: super::FileConfig =
             serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
                 .unwrap();
-        assert!(!saved.allow_insecure_ws && !saved.allow_private_targets);
+        assert!(
+            !saved.allow_insecure_ws
+                && !saved.allow_private_targets
+                && !saved.allow_kernel_private_egress
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

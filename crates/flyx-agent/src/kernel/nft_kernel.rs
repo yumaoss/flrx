@@ -41,13 +41,16 @@ struct RateLimit {
 }
 
 /// Kernel egress SSRF guard: packets originated by a dedicated
-/// per-kernel uid may not reach always-forbidden destinations
-/// (metadata/loopback/link-local/CGNAT/reserved), nor RFC1918/ULA
-/// unless the agent-local allow_private_targets policy is on. This
-/// is the dial-time backstop for every kernel (incl. snell/mieru
-/// with no routing layer) and for DNS rebinding: whatever address
-/// the kernel resolved, the packet is dropped here. Loopback to
-/// local inbound ports (same-node chain) and DNS (53) is excepted.
+/// per-kernel uid may not initiate connections to always-forbidden
+/// destinations (metadata/loopback/link-local/CGNAT/reserved), nor
+/// RFC1918/ULA unless the agent-local `allow_kernel_private_egress`
+/// policy is on. Replies to inbound connections initiated by a private
+/// peer (e.g. an IX/VPC relay forwarding into a local proxy inbound)
+/// are permitted via `ct state established,related ct direction reply`,
+/// while new outbound connections to RFC1918/ULA remain dropped at the
+/// OS layer. This is the dial-time backstop for every kernel (incl.
+/// snell/mieru with no routing layer) and for DNS rebinding. Loopback
+/// to local inbound ports (same-node chain) and DNS (53) is excepted.
 #[derive(Debug, Clone, Default)]
 pub struct EgressGuard {
     pub uids: Vec<u32>,
@@ -939,6 +942,16 @@ pub fn render_kernel_nft_script_with_egress(
                 "\t\tmeta skuid {uid} ip6 daddr @egress_always6 drop\n"
             ));
             if !egress.allow_private {
+                // Allow replies to connections initiated by a private
+                // peer (e.g. an upstream IX/VPC relay connecting into a
+                // local proxy inbound) without opening outbound private
+                // initiation/scanning from proxy clients.
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ct state established,related ct direction reply ip daddr @egress_private4 accept\n"
+                ));
+                b.push_str(&format!(
+                    "\t\tmeta skuid {uid} ct state established,related ct direction reply ip6 daddr @egress_private6 accept\n"
+                ));
                 b.push_str(&format!(
                     "\t\tmeta skuid {uid} ip daddr @egress_private4 drop\n"
                 ));
@@ -1327,6 +1340,22 @@ mod tests {
         assert!(script.contains("meta skuid 61100 ip daddr @egress_always4 drop"));
         assert!(script.contains("meta skuid 61100 ip6 daddr @egress_always6 drop"));
         assert!(script.contains("@egress_private4"));
+        // Replies to inbound connections from private IX/VPC peers are accepted
+        // before the private drop, while new outbound connections remain dropped.
+        assert!(script.contains(
+            "meta skuid 61100 ct state established,related ct direction reply ip daddr @egress_private4 accept"
+        ));
+        assert!(script.contains(
+            "meta skuid 61100 ct state established,related ct direction reply ip6 daddr @egress_private6 accept"
+        ));
+        assert!(
+            script.find("ct direction reply ip daddr @egress_private4 accept").unwrap()
+                < script.find("meta skuid 61100 ip daddr @egress_private4 drop").unwrap()
+        );
+        assert!(
+            script.find("ct direction reply ip6 daddr @egress_private6 accept").unwrap()
+                < script.find("meta skuid 61100 ip6 daddr @egress_private6 drop").unwrap()
+        );
         assert!(script.find("127.0.0.0/8").unwrap() < script.find("@egress_always4 drop").unwrap());
         // Host VPC/CGNAT/link-local DNS resolvers allowed ONLY on port 53 before the drop rules.
         assert!(script.contains("meta skuid 61100 ip daddr { 100.100.2.138, 169.254.169.253 } udp dport 53 accept"));

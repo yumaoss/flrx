@@ -4,8 +4,16 @@ import {
   extractApiErrorMessage,
   isUnauthorizedError,
 } from "@/api/error-message";
+import {
+  RETRY_DELAYS_MS,
+  isRequestAborted,
+  isSafeReadPostPath,
+  isTransientGatewayError,
+} from "@/api/retry-policy";
 import { getPanelAddresses, isWebViewFunc } from "@/utils/panel";
 import { clearSession } from "@/utils/session";
+
+export { isSafeReadPostPath, isTransientGatewayError };
 
 interface PanelAddress {
   name: string;
@@ -61,18 +69,92 @@ interface RequestOptions {
   timeout?: number;
   /** Cancelling resolves `{code: -2, msg: "", data: null}` — not an error. */
   signal?: AbortSignal;
+  /**
+   * Retry transient gateway/network errors (502/503/504/52x/ERR_NETWORK).
+   * Defaults to true for GET and for known pure read-only POST paths
+   * (FLYX uses POST for list/get/status queries, which proxies like
+   * cloudflared/nginx never auto-retry on a stale keep-alive reset).
+   * Mutations default to false and must never be blindly retried.
+   */
+  retryable?: boolean;
 }
 
-/** Caller cancelled via AbortSignal (page switch / superseded load).
- * Axios timeouts are ECONNABORTED and must not land here. */
-function isRequestAborted(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
-  if (axios.isCancel(error)) return true;
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
 
-  return (
-    error instanceof Error &&
-    (error.name === "CanceledError" || error.name === "AbortError")
-  );
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function runWithRetry<T>(
+  exec: () => Promise<AxiosResponse<ApiResponse<T>>>,
+  retryable: boolean,
+  signal?: AbortSignal,
+): Promise<ApiResponse<T>> {
+  const maxAttempts = retryable ? RETRY_DELAYS_MS.length + 1 : 1;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      return abortedResponse<T>();
+    }
+    try {
+      const response = await exec();
+
+      // 检查是否token失效
+      if (isTokenExpired(response.data)) {
+        handleTokenExpired();
+      }
+
+      return response.data;
+    } catch (error: unknown) {
+      if (isRequestAborted(error, signal)) {
+        return abortedResponse<T>();
+      }
+
+      if (
+        attempt + 1 < maxAttempts &&
+        isTransientGatewayError(error, signal)
+      ) {
+        const continued = await waitWithSignal(RETRY_DELAYS_MS[attempt], signal);
+
+        if (!continued) {
+          return abortedResponse<T>();
+        }
+        continue;
+      }
+
+      const errorMessage = extractApiErrorMessage(error);
+
+      // 检查是否是401错误（token失效）
+      if (isUnauthorizedError(error)) {
+        handleTokenExpired();
+
+        return {
+          code: 401,
+          msg: "未登录或token已过期",
+          data: null as T,
+        };
+      }
+
+      return {
+        code: -1,
+        msg: errorMessage,
+        data: null as T,
+      };
+    }
+  }
+
+  return abortedResponse<T>();
 }
 
 function abortedResponse<T>(): ApiResponse<T> {
@@ -106,63 +188,31 @@ const Network = {
     data: unknown = {},
     options: RequestOptions = {},
   ): Promise<ApiResponse<T>> {
-    return new Promise(function (resolve) {
-      if (options.signal?.aborted) {
-        resolve(abortedResponse<T>());
+    if (options.signal?.aborted) {
+      return Promise.resolve(abortedResponse<T>());
+    }
+    // 如果baseURL是默认值且是WebView环境，说明没有设置面板地址
+    if (baseURL === "") {
+      return Promise.resolve({
+        code: -1,
+        msg: " - 请先设置面板地址",
+        data: null as T,
+      });
+    }
 
-        return;
-      }
-      // 如果baseURL是默认值且是WebView环境，说明没有设置面板地址
-      if (baseURL === "") {
-        resolve({ code: -1, msg: " - 请先设置面板地址", data: null as T });
+    const retryable = options.retryable ?? true;
 
-        return;
-      }
-
-      axios
-        .get(path, {
+    return runWithRetry<T>(
+      () =>
+        axios.get(path, {
           params: data,
           timeout: options.timeout ?? 30000,
           signal: options.signal,
           withCredentials: true,
-        })
-        .then(function (response: AxiosResponse<ApiResponse<T>>) {
-          // 检查是否token失效
-          if (isTokenExpired(response.data)) {
-            handleTokenExpired();
-          }
-
-          resolve(response.data);
-        })
-        .catch(function (error: unknown) {
-          if (isRequestAborted(error, options.signal)) {
-            resolve(abortedResponse<T>());
-
-            return;
-          }
-
-          const errorMessage = extractApiErrorMessage(error);
-
-          // 检查是否是401错误（token失效）
-          if (isUnauthorizedError(error)) {
-            handleTokenExpired();
-
-            resolve({
-              code: 401,
-              msg: "未登录或token已过期",
-              data: null as T,
-            });
-
-            return;
-          }
-
-          resolve({
-            code: -1,
-            msg: errorMessage,
-            data: null as T,
-          });
-        });
-    });
+        }),
+      retryable,
+      options.signal,
+    );
   },
 
   post: function <T = unknown>(
@@ -170,65 +220,33 @@ const Network = {
     data: unknown = {},
     options: RequestOptions = {},
   ): Promise<ApiResponse<T>> {
-    return new Promise(function (resolve) {
-      if (options.signal?.aborted) {
-        resolve(abortedResponse<T>());
+    if (options.signal?.aborted) {
+      return Promise.resolve(abortedResponse<T>());
+    }
+    // 如果baseURL是默认值且是WebView环境，说明没有设置面板地址
+    if (baseURL === "") {
+      return Promise.resolve({
+        code: -1,
+        msg: " - 请先设置面板地址",
+        data: null as T,
+      });
+    }
 
-        return;
-      }
-      // 如果baseURL是默认值且是WebView环境，说明没有设置面板地址
-      if (baseURL === "") {
-        resolve({ code: -1, msg: " - 请先设置面板地址", data: null as T });
+    const retryable = options.retryable ?? isSafeReadPostPath(path);
 
-        return;
-      }
-
-      axios
-        .post(path, data, {
+    return runWithRetry<T>(
+      () =>
+        axios.post(path, data, {
           timeout: options.timeout ?? 30000,
           signal: options.signal,
           withCredentials: true,
           headers: {
             "Content-Type": "application/json",
           },
-        })
-        .then(function (response: AxiosResponse<ApiResponse<T>>) {
-          // 检查是否token失效
-          if (isTokenExpired(response.data)) {
-            handleTokenExpired();
-          }
-
-          resolve(response.data);
-        })
-        .catch(function (error: unknown) {
-          if (isRequestAborted(error, options.signal)) {
-            resolve(abortedResponse<T>());
-
-            return;
-          }
-
-          const errorMessage = extractApiErrorMessage(error);
-
-          // 检查是否是401错误（token失效）
-          if (isUnauthorizedError(error)) {
-            handleTokenExpired();
-
-            resolve({
-              code: 401,
-              msg: "未登录或token已过期",
-              data: null as T,
-            });
-
-            return;
-          }
-
-          resolve({
-            code: -1,
-            msg: errorMessage,
-            data: null as T,
-          });
-        });
-    });
+        }),
+      retryable,
+      options.signal,
+    );
   },
 };
 

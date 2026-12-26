@@ -193,7 +193,7 @@ function LinesView() {
   );
 
   useEffect(() => {
-    load();
+    load(pageCached(LINES_PAGE));
   }, [load]);
   useVisiblePolling(useCallback(() => load(true), [load]));
 

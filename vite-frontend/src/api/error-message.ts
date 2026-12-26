@@ -76,10 +76,25 @@ export const extractApiErrorMessage = (
       return NETWORK_LOST;
     }
     const payload = error.response?.data as ErrorPayload | undefined;
+    const serverMsg =
+      payload && typeof payload === "object"
+        ? payload.msg || payload.message
+        : undefined;
 
-    return sanitizeErrorMessage(
-      payload?.msg || payload?.message || error.message || fallback,
-    );
+    if (serverMsg) {
+      return sanitizeErrorMessage(serverMsg);
+    }
+
+    const status = error.response?.status;
+
+    if (status === 502) return "网关暂时不可用 (502)，请稍后重试";
+    if (status === 503) return "服务暂时不可用 (503)，请稍后重试";
+    if (status === 504) return "网关超时 (504)，请稍后重试";
+    if (status && status >= 520 && status <= 524) {
+      return `上游连接异常 (${status})，请稍后重试`;
+    }
+
+    return sanitizeErrorMessage(error.message || fallback);
   }
 
   if (error instanceof Error && error.message) {

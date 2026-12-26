@@ -339,7 +339,7 @@ export default function TunnelPage({
   }, []);
 
   const refreshTunnelList = useCallback(
-    async (withLoading = true) => {
+    async (withLoading = true, silent = false) => {
       if (withLoading) {
         setLoading(true);
       }
@@ -350,11 +350,13 @@ export default function TunnelPage({
         if (tunnelsRes.code === 0) {
           applyTunnelList(mapTunnelApiItems(tunnelsRes.data || []));
           markPageCached(PAGE);
-        } else {
+        } else if (!silent && tunnelsRes.code !== -2) {
           toast.error(tunnelsRes.msg || "获取隧道列表失败");
         }
       } catch {
-        toast.error("获取隧道列表失败");
+        if (!silent) {
+          toast.error("获取隧道列表失败");
+        }
       } finally {
         if (withLoading) {
           setLoading(false);
@@ -375,19 +377,26 @@ export default function TunnelPage({
   }, []);
 
   // 加载所有数据
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      await Promise.all([refreshTunnelList(false), refreshNodes()]);
-    } catch {
-      toast.error("加载数据失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [refreshNodes, refreshTunnelList]);
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+      }
+      try {
+        await Promise.all([refreshTunnelList(false, silent), refreshNodes()]);
+      } catch {
+        if (!silent) {
+          toast.error("加载数据失败");
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [refreshNodes, refreshTunnelList],
+  );
 
   useEffect(() => {
-    loadData();
+    loadData(pageCached(PAGE));
   }, [loadData]);
 
   const resetDeleteState = useCallback(() => {

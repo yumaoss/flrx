@@ -797,7 +797,7 @@ export default function ForwardPage({
   }, []);
 
   const refreshForwardList = useCallback(
-    async (lod = true) => {
+    async (lod = true, silent = false) => {
       if (lod) {
         setLoading(true);
       }
@@ -807,11 +807,13 @@ export default function ForwardPage({
 
         if (forwardsRes.code === 0) {
           await applyForwardList(mapForwardApiItems(forwardsRes.data || []));
-        } else {
+        } else if (!silent && forwardsRes.code !== -2) {
           toast.error(forwardsRes.msg || "获取规则列表失败");
         }
       } catch {
-        toast.error("获取规则列表失败");
+        if (!silent) {
+          toast.error("获取规则列表失败");
+        }
       } finally {
         if (lod) {
           setLoading(false);
@@ -823,14 +825,16 @@ export default function ForwardPage({
 
   // 加载所有数据
   const loadData = useCallback(
-    async (lod = true) => {
-      setLoading(lod);
+    async (lod = true, silent = false) => {
+      if (lod && !silent) {
+        setLoading(true);
+      }
       try {
         // One round trip: the lists don't depend on each other.
         const [tunnelsRes, [allTunnelsRes, nodesRes]] = await Promise.all([
           userTunnel(),
           Promise.allSettled([getTunnelList(), getNodeList()]),
-          refreshForwardList(false),
+          refreshForwardList(false, silent),
         ]);
 
         if (tunnelsRes.code === 0) {
@@ -851,7 +855,9 @@ export default function ForwardPage({
 
         markPageCached(PAGE);
       } catch {
-        toast.error("加载数据失败");
+        if (!silent) {
+          toast.error("加载数据失败");
+        }
       } finally {
         setLoading(false);
       }
@@ -860,7 +866,9 @@ export default function ForwardPage({
   );
 
   useEffect(() => {
-    loadData();
+    const cached = pageCached(PAGE);
+
+    loadData(!cached, cached);
   }, [loadData]);
 
   // 表单验证

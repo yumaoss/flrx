@@ -1362,7 +1362,7 @@ impl KernelManager {
             && matches!(kernel_privs::process_ids(ktype), Ok(Some((uid, _))) if uid != euid);
         let egress = EgressGuard {
             uids: egress_uids,
-            allow_private: crate::config::allow_private_targets(),
+            allow_private: crate::config::allow_kernel_private_egress(),
             stats_ports: all_stats_ports,
             dns_servers: nft_kernel::host_resolv_conf_nameservers(),
         };
