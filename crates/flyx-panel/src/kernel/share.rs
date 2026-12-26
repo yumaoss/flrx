@@ -3934,15 +3934,27 @@ pub(crate) fn node_public_key(node: &ShareNode) -> &str {
 }
 
 pub(crate) fn node_short_id(node: &ShareNode) -> &str {
-    value_str(&node.security, &["shortId", "short-id", "sid"])
-        .or_else(|| {
-            ["realityShortIds", "shortIds"]
-                .iter()
-                .filter_map(|k| node.security.get(k).and_then(|v| v.as_array()))
-                .filter_map(|a| a.first().and_then(|v| v.as_str()))
-                .find(|s| !s.is_empty())
+    value_str(
+        &node.security,
+        &["realityShortId", "shortId", "short-id", "sid"],
+    )
+    .or_else(|| {
+        ["realityShortIds", "shortIds"].iter().find_map(|k| {
+            match node.security.get(*k) {
+                Some(Value::Array(a)) => a
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                Some(Value::String(s)) => s
+                    .split([',', '\n', ' '])
+                    .map(str::trim)
+                    .find(|part| !part.is_empty()),
+                _ => None,
+            }
         })
-        .unwrap_or("")
+    })
+    .unwrap_or("")
 }
 
 pub(crate) fn node_alter_id(node: &ShareNode) -> i64 {
@@ -5040,11 +5052,6 @@ pub fn build_share_uri(
                     ],
                 )
                 .unwrap_or(""),
-            );
-            push_param(
-                &mut params,
-                "listen",
-                value_str(&node.settings, &["listen"]).unwrap_or(""),
             );
             push_param(&mut params, "dialerProxy", node_dialer_proxy(node));
             push_param(&mut params, "detour", node_detour(node));

@@ -1176,7 +1176,7 @@ fn parse_theme_manifest(bytes: &[u8]) -> Result<ThemeManifest, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if let Some(p) = &preview {
-        validate_theme_entry_path(p)?;
+        validate_theme_preview_path(p)?;
     }
     Ok(ThemeManifest {
         name,
@@ -1189,6 +1189,27 @@ fn parse_theme_manifest(bytes: &[u8]) -> Result<ThemeManifest, String> {
         config,
         preview,
     })
+}
+
+/// Preview thumbnails are served from `/api/v1/status-theme/preview` on the
+/// main panel origin, so they MUST be safe raster images only — never active
+/// document types like `.html`, `.htm`, `.svg`, or `.js`.
+fn validate_theme_preview_path(raw: &str) -> Result<String, String> {
+    let Some(joined) = validate_theme_entry_path(raw)? else {
+        return Err(format!("主题预览图路径无效: {raw:?}"));
+    };
+    let ext = joined
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const SAFE_PREVIEW_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "ico", "avif"];
+    if !SAFE_PREVIEW_EXTS.contains(&ext.as_str()) {
+        return Err(format!(
+            "主题预览图仅允许静态位图格式（png/jpg/webp/gif/ico/avif），不允许: {joined}"
+        ));
+    }
+    Ok(joined)
 }
 
 /// Validate one package entry path; returns the normalized relative path,
@@ -1422,10 +1443,10 @@ fn theme_preview_file(dir: &std::path::Path, manifest: &ThemeManifest) -> Option
         candidates.push(name.to_string());
     }
     for rel in candidates {
-        if validate_theme_entry_path(&rel).ok().flatten().is_none() {
+        let Ok(clean) = validate_theme_preview_path(&rel) else {
             continue;
-        }
-        let path = dir.join(&rel);
+        };
+        let path = dir.join(&clean);
         if path.is_file() {
             return Some(path);
         }
@@ -2404,6 +2425,10 @@ pub async fn status_theme_preview(
         guess_mime(&canon_file).parse().unwrap(),
     );
     headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    headers.insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("private, max-age=300"),
     );
@@ -3344,6 +3369,21 @@ mod tests {
         );
         // No declaration (builtin) means no publishable values.
         assert_eq!(filter_theme_config_values(&json!([]), &stored), json!({}));
+    }
+
+    #[test]
+    fn theme_preview_rejects_active_documents() {
+        assert_eq!(validate_theme_preview_path("preview.png").unwrap(), "preview.png");
+        assert_eq!(
+            validate_theme_preview_path("assets/thumb.webp").unwrap(),
+            "assets/thumb.webp"
+        );
+        for bad in ["index.html", "xss.htm", "poc.svg", "app.js", "../preview.png", ""] {
+            assert!(
+                validate_theme_preview_path(bad).is_err(),
+                "preview path should be rejected: {bad}"
+            );
+        }
     }
 
     #[test]

@@ -920,7 +920,7 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             for ap in &addr_prefixes {
                 for proto in protos {
                     out.push_str(&format!(
-                        "    {ap}{proto} dport {} ct mark set {FLYX_FW_REDIRECT_MARK} redirect to :{}{cs}\n",
+                        "    fib daddr type local {ap}{proto} dport {} ct mark set {FLYX_FW_REDIRECT_MARK} redirect to :{}{cs}\n",
                         lf.in_port, lf.to_port
                     ));
                 }

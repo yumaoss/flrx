@@ -1222,7 +1222,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 # Refuse symlinked install dirs/unit: chown -R / cat > would follow
 # them outside the expected tree.
-for p in "$CFG_DIR" "$DATA_DIR" "$UNIT_PATH"; do
+for p in "$CFG_DIR" "$CFG_DIR/config.json" "$DATA_DIR" "$UNIT_PATH"; do
   if [ -L "$p" ]; then
     echo "拒绝安装: $p 是符号链接，请先移除后重试" >&2
     exit 1

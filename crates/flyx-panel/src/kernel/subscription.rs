@@ -2865,10 +2865,17 @@ fn render_clash_yaml_ctx(
                     }
                     if let Some(ed) = transport_max_early_data(n) {
                         ws["max-early-data"] = json!(ed);
-                    }
-                    let ed_header = transport_early_data_header(n);
-                    if !ed_header.is_empty() {
-                        ws["early-data-header-name"] = json!(ed_header);
+                        let ed_header = transport_early_data_header(n);
+                        ws["early-data-header-name"] = json!(if ed_header.is_empty() {
+                            "Sec-WebSocket-Protocol"
+                        } else {
+                            ed_header
+                        });
+                    } else {
+                        let ed_header = transport_early_data_header(n);
+                        if !ed_header.is_empty() {
+                            ws["early-data-header-name"] = json!(ed_header);
+                        }
                     }
                     if net_raw == "httpupgrade" {
                         ws["v2ray-http-upgrade"] = json!(true);
@@ -3390,9 +3397,6 @@ fn render_clash_yaml_ctx(
                 }
                 if let Some(mtu) = value_i64(&n.settings, &["mtu"]).filter(|v| *v > 0) {
                     p.insert("mtu".into(), json!(mtu));
-                }
-                if let Some(listen) = value_str(&n.settings, &["listen"]) {
-                    p.insert("listen".into(), json!(listen));
                 }
             }
             "anytls" => {
@@ -4290,10 +4294,17 @@ fn singbox_transport(n: &ShareNode) -> Option<Value> {
             }
             if let Some(ed) = transport_max_early_data(n) {
                 t["max_early_data"] = json!(ed);
-            }
-            let ed_header = transport_early_data_header(n);
-            if !ed_header.is_empty() {
-                t["early_data_header_name"] = json!(ed_header);
+                let ed_header = transport_early_data_header(n);
+                t["early_data_header_name"] = json!(if ed_header.is_empty() {
+                    "Sec-WebSocket-Protocol"
+                } else {
+                    ed_header
+                });
+            } else {
+                let ed_header = transport_early_data_header(n);
+                if !ed_header.is_empty() {
+                    t["early_data_header_name"] = json!(ed_header);
+                }
             }
             Some(t)
         }
@@ -4530,10 +4541,10 @@ fn render_singbox_json_ctx(
                 if let Some(flow) = valid_vless_flow(n) {
                     o.insert("flow".into(), json!(flow));
                 }
-                o.insert(
-                    "packet_encoding".into(),
-                    json!(node_packet_encoding(n)),
-                );
+                let pe = node_packet_encoding(n);
+                if pe != "none" {
+                    o.insert("packet_encoding".into(), json!(pe));
+                }
                 if !node_udp_enabled(n) {
                     o.insert("network".into(), json!("tcp"));
                 }
@@ -4556,10 +4567,10 @@ fn render_singbox_json_ctx(
                     .iter()
                     .any(|k| n.settings.get(k).is_some())
                 {
-                    o.insert(
-                        "packet_encoding".into(),
-                        json!(node_packet_encoding(n)),
-                    );
+                    let pe = node_packet_encoding(n);
+                    if pe != "none" {
+                        o.insert("packet_encoding".into(), json!(pe));
+                    }
                 }
                 if let Some(v) = value_bool(
                     &n.settings,
@@ -4760,16 +4771,8 @@ fn render_singbox_json_ctx(
                 ) {
                     o.insert("bbr_profile".into(), json!(profile));
                 }
-                if let Some(v) = value_bool(
-                    &n.settings,
-                    &[
-                        "ignoreClientBandwidth",
-                        "ignore-client-bandwidth",
-                        "ignore_client_bandwidth",
-                    ],
-                ) {
-                    o.insert("ignore_client_bandwidth".into(), json!(v));
-                }
+                // `ignore_client_bandwidth` is inbound-only in sing-box;
+                // emitting it on Hysteria2 outbound fails strict JSON decode.
                 if let Some(tls) = singbox_tls(n, &["h3"]) {
                     o.insert("tls".into(), tls);
                 }
@@ -8591,7 +8594,7 @@ mod tests {
         assert_eq!(hy["up_mbps"], 30);
         assert_eq!(hy["down_mbps"], 100);
         assert_eq!(hy["bbr_profile"], "aggressive");
-        assert_eq!(hy["ignore_client_bandwidth"], true);
+        assert!(hy.get("ignore_client_bandwidth").is_none());
         let surge = body(&[n], "surge");
         assert!(surge.contains("upload-bandwidth=30"), "{surge}");
         assert!(surge.contains("download-bandwidth=100"), "{surge}");

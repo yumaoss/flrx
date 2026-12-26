@@ -351,6 +351,7 @@ impl WsHub {
         if inserted == 0 {
             return false;
         }
+        drop(conn);
 
         let mut guard = self.used_v2_handshakes.lock().await;
         if guard.len() >= 4096 {

@@ -68,7 +68,7 @@ ensure_system_user() {
 
 # Refuse symlinked install dirs/unit: chown -R / install would
 # follow them outside the expected tree.
-for p in /etc/flyx-agent /var/lib/flyx-agent /etc/systemd/system/flyx-agent.service; do
+for p in /etc/flyx-agent /etc/flyx-agent/config.json /var/lib/flyx-agent /etc/systemd/system/flyx-agent.service; do
   if [ -L "$p" ]; then
     echo "拒绝安装: $p 是符号链接，请先移除后重试" >&2
     exit 1
@@ -137,6 +137,7 @@ download_release_bundle() {
     *) echo "拒绝非 HTTPS 发布包地址: $base（FLYX_RELEASE_BASE 必须为 https://）" >&2; return 1 ;;
   esac
   tmp="$(mktemp -d)"
+  DOWNLOAD_TMP_DIR="$tmp"
   echo "下载发布包: ${base}/${asset}"
   curl -fL --proto '=https' --retry 3 -o "$tmp/$asset" "${base}/${asset}" || { echo "下载失败: ${base}/${asset}" >&2; return 1; }
   # checksums.txt is mandatory: installing an unverified bundle as
@@ -331,7 +332,7 @@ EOF
   chmod 600 /etc/flyx-agent/config.json.tmp
   mv /etc/flyx-agent/config.json.tmp /etc/flyx-agent/config.json
 fi
-chown flyx-agent:flyx-agent /etc/flyx-agent/config.json
+chown -h flyx-agent:flyx-agent /etc/flyx-agent/config.json
 chmod 600 /etc/flyx-agent/config.json
 
 install -m 0644 "$SCRIPT_DIR/flyx-agent.service" /etc/systemd/system/flyx-agent.service

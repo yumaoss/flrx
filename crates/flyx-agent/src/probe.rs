@@ -343,7 +343,8 @@ pub async fn service_monitor_check(req: ServiceCheckRequest) -> serde_json::Valu
                                 });
                             }
                         };
-                        cmd.args(ping_args(addr.ip())).kill_on_drop(true);
+                        let wait_secs = ((timeout_ms + 999) / 1000).clamp(1, 60);
+                        cmd.args(ping_args(addr.ip(), wait_secs)).kill_on_drop(true);
                         let out =
                             timeout(Duration::from_millis(timeout_ms + 1000), cmd.output()).await;
                         match out {
@@ -365,7 +366,17 @@ pub async fn service_monitor_check(req: ServiceCheckRequest) -> serde_json::Valu
             } else {
                 format!("http://{target}")
             };
-            match url::Url::parse(&raw_url) {
+            let parsed_url = url::Url::parse(&raw_url).map(|mut u| {
+                if u.port().is_none() && req.port > 0 {
+                    let is_default = (u.scheme() == "http" && req.port == 80)
+                        || (u.scheme() == "https" && req.port == 443);
+                    if !is_default {
+                        let _ = u.set_port(Some(req.port));
+                    }
+                }
+                u
+            });
+            match parsed_url {
                 Err(e) => (false, format!("非法 URL: {e}")),
                 Ok(parsed) => {
                     let mut bad_reason: Option<String> = None;
@@ -464,13 +475,13 @@ async fn resolve_validated(
 
 /// External-tool arguments: always a validated IP literal plus an
 /// explicit address-family flag, never a hostname (M22).
-fn ping_args(ip: IpAddr) -> Vec<String> {
+fn ping_args(ip: IpAddr, timeout_secs: u64) -> Vec<String> {
     vec![
         if ip.is_ipv6() { "-6" } else { "-4" }.to_string(),
         "-c".into(),
         "1".into(),
         "-W".into(),
-        "2".into(),
+        timeout_secs.clamp(1, 60).to_string(),
         "--".into(),
         ip.to_string(),
     ]
@@ -536,7 +547,7 @@ mod tests {
     #[test]
     fn external_tool_args_contain_only_ip_literal_and_family() {
         let v4: IpAddr = "198.51.100.2".parse().unwrap();
-        let args = ping_args(v4);
+        let args = ping_args(v4, 2);
         assert_eq!(args[0], "-4");
         assert_eq!(args.last().unwrap(), "198.51.100.2");
         assert!(args.iter().all(|a| !a.contains("example")));

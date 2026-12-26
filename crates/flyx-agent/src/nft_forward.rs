@@ -377,12 +377,14 @@ impl NftForwardManager {
         }
         if !resolved.rules.is_empty() {
             let has_ipv6 = resolved.rules.iter().any(|r| {
-                r.target_host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<IpAddr>()
-                    .map(|ip| ip.is_ipv6())
-                    .unwrap_or(false)
+                r.effective_targets().iter().any(|t| {
+                    t.host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<IpAddr>()
+                        .map(|ip| ip.is_ipv6())
+                        .unwrap_or(false)
+                })
             });
             ensure_ip_forwarding(has_ipv6);
         }
@@ -686,12 +688,14 @@ impl NftForwardManager {
         }
         if !resolved.rules.is_empty() {
             let has_ipv6 = resolved.rules.iter().any(|r| {
-                r.target_host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<IpAddr>()
-                    .map(|ip| ip.is_ipv6())
-                    .unwrap_or(false)
+                r.effective_targets().iter().any(|t| {
+                    t.host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<IpAddr>()
+                        .map(|ip| ip.is_ipv6())
+                        .unwrap_or(false)
+                })
             });
             ensure_ip_forwarding(has_ipv6);
         }
@@ -931,7 +935,17 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 conntrack_cmd
-                    .args(["-D", "-f", family, "-p", &proto, "--orig-port-dst", &port_s])
+                    .args([
+                        "-D",
+                        "-f",
+                        family,
+                        "-p",
+                        &proto,
+                        "-m",
+                        flyx_common::nft::FLYX_DNAT_MARK,
+                        "--orig-port-dst",
+                        &port_s,
+                    ])
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true)

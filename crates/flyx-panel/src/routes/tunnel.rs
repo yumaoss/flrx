@@ -1479,8 +1479,13 @@ pub async fn tunnel_entry_failover_save(
         return err_msg("Cloudflare API Token 不能为空");
     }
     // Need at least two entry candidates: extra entry hops or a
-    // configured backup node distinct from the primary.
+    // configured backup node distinct from the primary. Drop conn across
+    // the async WS lookup so the SQLite pool connection is never pinned.
+    drop(conn);
     let online = state.ws.online_node_ids().await;
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
     let entries = crate::failover::load_entries(&conn, tunnel_id, backup_node_id, &online);
     if entries.len() < 2 {
         return err_msg("需要备用入口：请为隧道添加第二个入口节点，或设置备用入口节点");

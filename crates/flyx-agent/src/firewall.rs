@@ -114,16 +114,20 @@ impl FirewallManager {
                 .await
                 .unwrap_or_default();
             let (active, others) = parse_nft_tables(&tables_out);
-            let has_ufw_chain = if others.iter().any(|t| t == "ip filter" || t == "inet filter") {
-                let filter_out = self
-                    .executor
-                    .run(None, &["list", "table", "ip", "filter"])
-                    .await
-                    .unwrap_or_default();
-                filter_out.contains("ufw-before-input")
-            } else {
-                false
-            };
+            let mut has_ufw_chain = false;
+            for (fam, tbl) in [("ip", "filter"), ("inet", "filter")] {
+                if others.iter().any(|t| t == &format!("{fam} {tbl}")) {
+                    let filter_out = self
+                        .executor
+                        .run(None, &["list", "table", fam, tbl])
+                        .await
+                        .unwrap_or_default();
+                    if filter_out.contains("ufw-before-input") {
+                        has_ufw_chain = true;
+                        break;
+                    }
+                }
+            }
             (active, others, has_ufw_chain)
         } else {
             (false, Vec::new(), false)
@@ -360,22 +364,27 @@ impl FirewallManager {
 
     pub async fn confirm(&self, token: &str) -> Result<()> {
         let _guard = self.apply_mu.lock().await;
-        let mut rt = self.runtime.lock().await;
-        let Some(pending) = &rt.pending else {
-            bail!("当前没有待确认的防火墙变更（可能已超时自动回滚或已确认）");
+        let snapshot = {
+            let rt = self.runtime.lock().await;
+            let Some(pending) = &rt.pending else {
+                bail!("当前没有待确认的防火墙变更（可能已超时自动回滚或已确认）");
+            };
+            if !constant_time_eq(pending.token.as_bytes(), token.trim().as_bytes()) {
+                bail!("确认令牌不匹配（规则已更新或已回滚）");
+            }
+            PersistedFirewallState {
+                confirmed_plan: Some(pending.candidate_plan.clone()),
+            }
         };
-        if !constant_time_eq(pending.token.as_bytes(), token.trim().as_bytes()) {
-            bail!("确认令牌不匹配（规则已更新或已回滚）");
-        }
-        let pending = rt.pending.take().unwrap();
-        pending.abort_handle.abort();
-        rt.confirmed_plan = Some(pending.candidate_plan);
-        rt.last_error.clear();
-        let snapshot = PersistedFirewallState {
-            confirmed_plan: rt.confirmed_plan.clone(),
-        };
-        drop(rt);
+        // Persist first so a disk error keeps the pending timer alive instead of
+        // silently losing confirmation state on restart.
         persist_state(&self.state_path, &snapshot)?;
+        let mut rt = self.runtime.lock().await;
+        if let Some(pending) = rt.pending.take() {
+            pending.abort_handle.abort();
+            rt.confirmed_plan = Some(pending.candidate_plan);
+            rt.last_error.clear();
+        }
         info!("host firewall configuration confirmed and persisted");
         Ok(())
     }
@@ -383,7 +392,7 @@ impl FirewallManager {
     pub async fn rollback(&self, token_opt: Option<&str>) -> Result<bool> {
         let _guard = self.apply_mu.lock().await;
         let rollback_plan = {
-            let mut rt = self.runtime.lock().await;
+            let rt = self.runtime.lock().await;
             let Some(pending) = &rt.pending else {
                 return Ok(false);
             };
@@ -392,11 +401,15 @@ impl FirewallManager {
                     bail!("回滚令牌不匹配");
                 }
             }
-            let pending = rt.pending.take().unwrap();
-            pending.abort_handle.abort();
-            pending.rollback_plan
+            pending.rollback_plan.clone()
         };
+        // Apply rollback before clearing pending state so a transient nft error
+        // still allows retrying rollback or letting the dead-man timer retry.
         self.apply_rollback_plan(rollback_plan.as_ref()).await?;
+        let mut rt = self.runtime.lock().await;
+        if let Some(pending) = rt.pending.take() {
+            pending.abort_handle.abort();
+        }
         info!("host firewall rolled back to previous confirmed state");
         Ok(true)
     }
@@ -475,12 +488,16 @@ target="$1"
 case "$target" in
   ufw)
     if command -v ufw >/dev/null 2>&1; then
-      ufw --force disable || true
+      ufw --force disable
     fi
-    systemctl disable --now ufw || true
+    if systemctl list-unit-files ufw.service >/dev/null 2>&1; then
+      systemctl disable --now ufw
+    fi
     ;;
   firewalld)
-    systemctl disable --now firewalld || true
+    if systemctl list-unit-files firewalld.service >/dev/null 2>&1; then
+      systemctl disable --now firewalld
+    fi
     ;;
   *)
     exit 2

@@ -1093,6 +1093,9 @@ pub async fn subscription_order(State(state): State<AppState>, Json(req): Json<V
         tx.commit().map_err(|e| format!("数据库错误: {e}"))?;
         Ok(updated)
     })();
+    // Drop the pooled DB connection before awaiting access_sync_error, which
+    // acquires its own DB connections and waits on agent WS commands.
+    drop(conn);
     match result {
         Ok(_) => ok_empty(),
         Err(e) => err_code(-2, e),
@@ -1197,6 +1200,9 @@ pub async fn subscription_batch(State(state): State<AppState>, Json(req): Json<V
         tx.commit().map_err(|e| format!("数据库错误: {e}"))?;
         Ok(updated)
     })();
+    // Drop the pooled DB connection before awaiting access_sync_error, which
+    // acquires its own DB connections and waits on agent WS commands.
+    drop(conn);
     match result {
         Ok(updated) => {
             let sync_error = access_sync_error(&state).await;

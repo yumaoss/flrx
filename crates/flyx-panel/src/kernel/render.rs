@@ -7012,11 +7012,9 @@ fn collect_chain_outbounds(
                         "chain target unavailable; rendering block outbound"
                     );
                     if kernel_type == "singbox" {
-                        tags.insert(target_id, format!("chain-{target_id}"));
-                        outbounds.push(json!({
-                            "type": "block",
-                            "tag": format!("chain-{target_id}"),
-                        }));
+                        // Sentinel: sing-box 1.13+ removed the legacy `block`
+                        // outbound; route rules emit `{ "action": "reject" }`.
+                        tags.insert(target_id, "__reject__".to_string());
                     } else {
                         tags.insert(target_id, "block".to_string());
                     }
@@ -8703,7 +8701,7 @@ pub fn validate_inbound_settings(
     );
     let singbox_fallback_form = matches!(
         (kernel_type, proto.as_str()),
-        ("singbox", "trojan" | "anytls")
+        ("singbox", "trojan")
     );
     for (where_, fallbacks) in [
         ("settings", settings.get("fallbacks")),
@@ -9456,7 +9454,7 @@ pub fn validate_inbound_settings_collect(
                 push(&mut issues, format!("{where_}.{e}"));
             }
         }
-        if matches!((kernel_type, proto.as_str()), ("singbox", "trojan" | "anytls")) {
+        if matches!((kernel_type, proto.as_str()), ("singbox", "trojan")) {
             if let Err(e) = singbox_fallbacks(settings) {
                 push(&mut issues, e);
             }
@@ -9653,9 +9651,10 @@ fn validate_inbound_combo_parts(
     // authority/multi_mode field).
     validate_transport_fields(&kernel_type, &net, transport)
         .map_err(|e| format!("{ctx}{e}"))?;
-    if proto == "hysteria2" && mux_port > 0 {
+    if matches!(proto.as_str(), "hysteria2" | "tuic" | "wireguard") && mux_port > 0 {
         return Err(format!(
-            "{ctx}Hysteria2 是 QUIC/UDP 协议，不支持 SNI mux，请取消 mux 端口"
+            "{ctx}{} 是 UDP 协议，不支持 TCP SNI mux，请取消 mux 端口",
+            proto.to_uppercase()
         ));
     }
     if proto == "shadowsocks" {
@@ -12354,6 +12353,26 @@ pub fn build_kernel_apply_request(
             hop_to = to;
         }
 
+        if ib.protocol == "mieru" {
+            if let Ok(Some((from, to))) = mieru_port_range(&ib.settings) {
+                if from <= to && (to - from) <= 128 {
+                    for p in from..=to {
+                        ports.push(KernelPort {
+                            inbound_id: ib.id,
+                            port: p,
+                            network: network.clone(),
+                            allow: allow.clone(),
+                            hop_from: 0,
+                            hop_to: 0,
+                            limit_up_mbps: ib.rate_up_mbps,
+                            limit_down_mbps: ib.rate_down_mbps,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
         ports.push(KernelPort {
             inbound_id: ib.id,
             port: eff_port as u16,
@@ -12443,7 +12462,20 @@ fn inbound_network(ib: &InboundRow) -> String {
                 "tcp".into()
             }
         }
-        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "snell" | "mieru" => {
+        "mieru" => {
+            let t = ib
+                .transport
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp")
+                .trim();
+            if t.eq_ignore_ascii_case("udp") {
+                "udp".into()
+            } else {
+                "tcp".into()
+            }
+        }
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "snell" => {
             if udp {
                 "tcp,udp".into()
             } else {
@@ -13601,7 +13633,17 @@ fn render_xray(
         .collect::<Result<Vec<Value>>>()?;
 
     let mut outbounds = vec![
-        json!({ "tag": "direct", "protocol": "freedom" }),
+        json!({
+            "tag": "direct",
+            "protocol": "freedom",
+            "streamSettings": {
+                "sockopt": {
+                    "tcpKeepAliveIdle": 300,
+                    "tcpKeepAliveInterval": 30,
+                    "tcpNoDelay": true,
+                }
+            }
+        }),
         json!({ "tag": "block", "protocol": "blackhole" }),
     ];
     outbounds.extend(chain_outbounds);
@@ -13613,6 +13655,9 @@ fn render_xray(
                 "streamSettings": {
                     "sockopt": {
                         "domainStrategy": ds,
+                        "tcpKeepAliveIdle": 300,
+                        "tcpKeepAliveInterval": 30,
+                        "tcpNoDelay": true,
                     }
                 }
             }));
@@ -13698,7 +13743,9 @@ fn render_singbox(
         }
         per_ib_rules.push(expanded);
     }
+    let mut sniff_rules: Vec<Value> = Vec::new();
     let mut route_rules: Vec<Value> = Vec::new();
+    let mut cert_providers: Vec<Value> = Vec::new();
 
     // (inbounds, endpoints): WireGuard renders as an endpoint on
     // sing-box >= 1.11 (the legacy wireguard inbound is deprecated
@@ -13832,14 +13879,6 @@ fn render_singbox(
                     let scheme = anytls_padding_scheme(&ib.settings)
                         .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
                     obj.insert("padding_scheme".into(), json!(scheme));
-                    let (fallback, for_alpn) = singbox_fallbacks(&ib.settings)
-                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
-                    if let Some(fallback) = fallback {
-                        obj.insert("fallback".into(), fallback);
-                    }
-                    if let Some(for_alpn) = for_alpn {
-                        obj.insert("fallback_for_alpn".into(), for_alpn);
-                    }
                 }
                 "naive" => {
                     // sing-box naive inbound users key the login as
@@ -14113,7 +14152,17 @@ fn render_singbox(
                         }
                         _ => {}
                     }
-                    tls["acme"] = acme;
+                    // sing-box >= 1.14.0 deprecates inline `tls.acme` in favor
+                    // of top-level `certificate_providers` referenced by tag.
+                    if singbox_version_at_least(kernel_version, 1, 14) {
+                        let tag = format!("acme-in-{}", ib.id);
+                        acme["type"] = json!("acme");
+                        acme["tag"] = json!(&tag);
+                        cert_providers.push(acme);
+                        tls["certificate_provider"] = json!(tag);
+                    } else {
+                        tls["acme"] = acme;
+                    }
                 } else {
                     let cert = sec_str(&ib.security, &["certFile", "certPath"]).trim();
                     let key = sec_str(&ib.security, &["keyFile", "keyPath"]).trim();
@@ -14148,24 +14197,14 @@ fn render_singbox(
             }
 
             // Domain split rules need sniffing to match IP-destined
-            // traffic (SNI/Host extraction), before resolve/route.
+            // traffic (SNI/Host extraction), placed BEFORE resolve/route.
             if per_ib_rules[idx]
                 .iter()
                 .any(|(_, m)| !m.domains.is_empty())
             {
-                route_rules.push(json!({
+                sniff_rules.push(json!({
                     "inbound": [&in_tag],
                     "action": "sniff",
-                }));
-            }
-            if matches!(
-                ib.outbound_ip_strategy.as_str(),
-                "ipv4_only" | "ipv6_only" | "prefer_ipv4" | "prefer_ipv6"
-            ) {
-                route_rules.push(json!({
-                    "inbound": [&in_tag],
-                    "action": "resolve",
-                    "strategy": ib.outbound_ip_strategy,
                 }));
             }
 
@@ -14202,14 +14241,22 @@ fn render_singbox(
                         "inbound": [&in_tag],
                         "action": "reject",
                     }),
-                    "proxy" => json!({
-                        "inbound": [&in_tag],
-                        "action": "route",
-                        "outbound": chain_tags
-                            .get(&rule.outbound_id)
-                            .map(|t| t.as_str())
-                            .unwrap_or("direct"),
-                    }),
+                    "proxy" => match chain_tags.get(&rule.outbound_id).map(|t| t.as_str()) {
+                        Some("__reject__") => json!({
+                            "inbound": [&in_tag],
+                            "action": "reject",
+                        }),
+                        Some(tag) => json!({
+                            "inbound": [&in_tag],
+                            "action": "route",
+                            "outbound": tag,
+                        }),
+                        None => json!({
+                            "inbound": [&in_tag],
+                            "action": "route",
+                            "outbound": "direct",
+                        }),
+                    },
                     _ => json!({
                         "inbound": [&in_tag],
                         "action": "route",
@@ -14265,24 +14312,31 @@ fn render_singbox(
                 }));
             } else if ib.outbound_id > 0 {
                 if let Some(tag) = chain_tags.get(&ib.outbound_id) {
-                    if setting_bool_or(&ib.settings, "udp", true)
-                        && chain_target_needs_udp_route_reject(
-                            "singbox",
-                            chain,
-                            ib.outbound_id,
-                        )
-                    {
+                    if tag == "__reject__" {
                         route_rules.push(json!({
                             "inbound": [&in_tag],
-                            "network": "udp",
                             "action": "reject",
                         }));
+                    } else {
+                        if setting_bool_or(&ib.settings, "udp", true)
+                            && chain_target_needs_udp_route_reject(
+                                "singbox",
+                                chain,
+                                ib.outbound_id,
+                            )
+                        {
+                            route_rules.push(json!({
+                                "inbound": [&in_tag],
+                                "network": "udp",
+                                "action": "reject",
+                            }));
+                        }
+                        route_rules.push(json!({
+                            "inbound": [&in_tag],
+                            "action": "route",
+                            "outbound": tag,
+                        }));
                     }
-                    route_rules.push(json!({
-                        "inbound": [&in_tag],
-                        "action": "route",
-                        "outbound": tag,
-                    }));
                 }
             }
             // else: unmatched traffic falls to route.final = direct.
@@ -14298,8 +14352,9 @@ fn render_singbox(
             }
             // Canonicalize an extra-supplied fallback (dest
             // shorthand) into sing-box server/server_port form;
-            // native settings already render canonical.
-            if matches!(ib.protocol.as_str(), "trojan" | "anytls") {
+            // native settings already render canonical. Only trojan
+            // supports fallback/fallback_for_alpn in sing-box.
+            if ib.protocol == "trojan" {
                 if let Some(fallback) = obj.get("fallback").cloned() {
                     if !fallback.is_null()
                         && !(fallback.as_object().is_some_and(|o| o.is_empty()))
@@ -14402,13 +14457,33 @@ fn render_singbox(
         (inbounds_out, endpoints_out)
     };
 
-    let mut sb_outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
+    let mut sb_outbounds = vec![json!({
+        "type": "direct",
+        "tag": "direct",
+        "udp_fragment": true,
+    })];
     sb_outbounds.extend(chain_outbounds);
+    let sb_1_12 = singbox_version_at_least(kernel_version, 1, 12);
+    let sb_dns = if sb_1_12 {
+        json!({
+            "servers": [{ "tag": "local", "type": "local" }],
+            "final": "local",
+        })
+    } else {
+        json!({
+            "servers": [{ "tag": "local", "address": "local" }],
+            "final": "local",
+        })
+    };
     let mut cfg = json!({
         "log": { "level": "warn" },
+        "dns": sb_dns,
         "inbounds": sb_inbounds,
         "outbounds": sb_outbounds
     });
+    if !cert_providers.is_empty() {
+        cfg["certificate_providers"] = json!(cert_providers);
+    }
     if !sb_endpoints.is_empty() {
         cfg["endpoints"] = json!(sb_endpoints);
     }
@@ -14432,32 +14507,63 @@ fn render_singbox(
             }
         });
     }
-    // Egress SSRF guard (always-forbidden tier) ahead of sniff/admin
-    // rules: reject forbidden destination IPs outright, resolve
-    // domain destinations for direct-egress inbounds, then reject
-    // again so a domain rebinding to metadata/loopback/link-local/CGNAT
-    // cannot reach direct egress. Inbounds that default-chain to a
-    // remote proxy outbound skip entry-node local DNS resolution so
-    // GFW DNS poisoning on a relay node cannot poison & block domains
-    // intended for the exit node.
-    let direct_inbounds: Vec<String> = inbounds
+    // Egress SSRF guard (always-forbidden tier):
+    // 1. Reject literal forbidden destination IPs immediately.
+    // 2. Run per-inbound `sniff` (for domain split rules) before `resolve`.
+    // 3. Resolve domain destinations for direct-egress inbounds, carrying
+    //    each inbound's `outbound_ip_strategy` (ipv4_only/prefer_ipv4/...)
+    //    directly in this single resolve step so there is no duplicate DNS
+    //    lookup and the strategy is never overridden by an earlier untyped
+    //    resolve. Chained inbounds (outbound_id > 0) skip entry-node local
+    //    DNS resolution unless they have no remote chain default.
+    // 4. Reject forbidden destination IPs again so DNS rebinding cannot
+    //    reach metadata/loopback/link-local/CGNAT.
+    let direct_inbounds: Vec<&InboundRow> = inbounds
         .iter()
+        .copied()
         .filter(|ib| ib.outbound_id <= 0)
-        .map(|ib| format!("in-{}", ib.id))
         .collect();
     let has_chain_inbounds = inbounds.iter().any(|ib| ib.outbound_id > 0);
+    let has_any_strategy = direct_inbounds.iter().any(|ib| {
+        matches!(
+            ib.outbound_ip_strategy.as_str(),
+            "ipv4_only" | "ipv6_only" | "prefer_ipv4" | "prefer_ipv6"
+        )
+    });
     let mut all_rules = vec![json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" })];
-    if !has_chain_inbounds {
+    all_rules.extend(sniff_rules);
+    if !has_chain_inbounds && !has_any_strategy {
         all_rules.push(json!({ "action": "resolve" }));
-    } else if !direct_inbounds.is_empty() {
-        all_rules.push(json!({ "inbound": direct_inbounds, "action": "resolve" }));
+    } else {
+        for ib in &direct_inbounds {
+            let in_tag = format!("in-{}", ib.id);
+            if matches!(
+                ib.outbound_ip_strategy.as_str(),
+                "ipv4_only" | "ipv6_only" | "prefer_ipv4" | "prefer_ipv6"
+            ) {
+                all_rules.push(json!({
+                    "inbound": [&in_tag],
+                    "action": "resolve",
+                    "strategy": ib.outbound_ip_strategy,
+                }));
+            } else {
+                all_rules.push(json!({
+                    "inbound": [&in_tag],
+                    "action": "resolve",
+                }));
+            }
+        }
     }
     all_rules.push(json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" }));
     all_rules.extend(route_rules);
-    cfg["route"] = json!({
+    let mut route_obj = json!({
         "rules": all_rules,
         "final": "direct",
     });
+    if sb_1_12 {
+        route_obj["default_domain_resolver"] = json!("local");
+    }
+    cfg["route"] = route_obj;
 
     Ok((
         vec![KernelFile {
@@ -15781,9 +15887,11 @@ mod tests {
         assert_eq!(cfg["inbounds"][1]["tls"]["certificate_path"], "/etc/ssl/cert.pem");
         let rules = cfg["route"]["rules"].as_array().unwrap();
         assert_eq!(rules[0]["action"], "reject");
-        assert_eq!(rules[3]["action"], "sniff");
-        assert_eq!(rules[4]["action"], "resolve");
-        assert_eq!(rules[4]["strategy"], "prefer_ipv4");
+        assert_eq!(rules[1]["action"], "sniff");
+        assert_eq!(rules[2]["action"], "resolve");
+        assert_eq!(rules[2]["strategy"], "prefer_ipv4");
+        assert_eq!(rules[3]["action"], "resolve");
+        assert_eq!(rules[4]["action"], "reject");
         assert_eq!(rules[5]["action"], "reject");
         assert_eq!(rules[5]["domain"][0], "exact.example.com");
         assert_eq!(rules[5]["domain_suffix"][0], "ads.example.com");
@@ -15792,6 +15900,8 @@ mod tests {
         assert_eq!(rules[6]["outbound"], "direct");
         assert_eq!(rules[7]["action"], "reject");
         assert_eq!(cfg["route"]["final"], "direct");
+        assert_eq!(cfg["route"]["default_domain_resolver"], "local");
+        assert_eq!(cfg["outbounds"][0]["udp_fragment"], true);
     }
 
     #[test]
@@ -16064,8 +16174,9 @@ mod tests {
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
         assert_eq!(rules[0]["action"], "reject");
-        assert_eq!(rules[1]["action"], "resolve");
-        assert_eq!(rules[2]["action"], "reject");
+        assert_eq!(rules[1]["action"], "sniff");
+        assert_eq!(rules[2]["action"], "resolve");
+        assert_eq!(rules[3]["action"], "reject");
         assert!(rules.iter().any(|r| r["action"] == "reject"
             && r["ip_cidr"].as_array().is_some_and(|a| a.iter().any(|c| c == "192.168.0.0/16"))));
 
@@ -17761,8 +17872,15 @@ mod tests {
         assert_eq!(inbound["up_mbps"], 100);
         assert_eq!(inbound["down_mbps"], 200);
         // ACME branch carries alpn h3 like the file branch.
+        // sing-box >= 1.14 uses top-level certificate_providers; < 1.14 keeps inline tls.acme.
         assert_eq!(inbound["tls"]["alpn"], json!(["h3"]));
-        assert!(inbound["tls"].get("acme").is_some());
+        assert_eq!(inbound["tls"]["certificate_provider"], "acme-in-1");
+        assert_eq!(cfg["certificate_providers"][0]["type"], "acme");
+        assert_eq!(cfg["certificate_providers"][0]["tag"], "acme-in-1");
+        let (files_13, _, _) = super::render_singbox(&[&ib], &HashMap::new(), &empty_chain(), 0, "1.13.0").unwrap();
+        let cfg_13: Value = serde_json::from_str(&files_13[0].content).unwrap();
+        assert!(cfg_13["inbounds"][0]["tls"].get("acme").is_some());
+        assert!(cfg_13.get("certificate_providers").is_none());
         // Chain renders the same gecko obfs + bandwidth.
         let chain = empty_chain();
         let mut t = sample_target(2, "hysteria2", 2);
@@ -17849,8 +17967,19 @@ mod tests {
         ib.security = json!({ "type": "tls", "sni": "a.example.com" });
         assert!(validate_inbound_combo("xray", &ib).is_ok());
 
-        // sing-box trojan/anytls native fallback + per-ALPN.
-        for proto in ["trojan", "anytls"] {
+        // sing-box trojan native fallback + per-ALPN (anytls does not
+        // support fallback/fallback_for_alpn in upstream sing-box).
+        {
+            let mut anytls_fb = sample_inbound(3, "anytls");
+            anytls_fb.transport = json!({ "type": "tcp" });
+            anytls_fb.security = json!({ "type": "tls", "sni": "a.example.com" });
+            anytls_fb.settings = json!({
+                "password": "pw",
+                "fallback": { "server": "127.0.0.1", "server_port": 8080 },
+            });
+            assert!(validate_inbound_combo("singbox", &anytls_fb).is_err());
+        }
+        for proto in ["trojan"] {
             let mut sb = sample_inbound(2, proto);
             sb.transport = json!({ "type": "tcp" });
             sb.security = json!({ "type": "tls", "sni": "a.example.com" });
