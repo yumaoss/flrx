@@ -451,9 +451,11 @@ export default function InboundPage() {
   // boundary (older backends send only checked + issues).
   const [precheck, setPrecheck] = useState<InboundPrecheckResult | null>(null);
   const [precheckStale, setPrecheckStale] = useState(false);
+  const [precheckError, setPrecheckError] = useState("");
   const loadingRef = useRef(false);
   const reloadPendingRef = useRef(false);
   const metadataLoadedAtRef = useRef(0);
+  const precheckRetryRef = useRef(false);
 
   // Consume deep-link filter (e.g. clicking "2 入站" on a server card).
   useEffect(() => {
@@ -483,6 +485,7 @@ export default function InboundPage() {
         // sources at most every thirty seconds.
         const metadata =
           !silent || Date.now() - metadataLoadedAtRef.current >= 30_000;
+        const shouldPrecheck = metadata || precheckRetryRef.current;
         const [
           capsRes,
           nodeRes,
@@ -498,18 +501,23 @@ export default function InboundPage() {
           getInboundList(),
           metadata ? getRemoteSources() : null,
           getInboundRelays(0).catch(() => null),
-          metadata ? getInboundPrecheck().catch(() => null) : null,
+          shouldPrecheck ? getInboundPrecheck().catch(() => null) : null,
         ]);
 
         if (metadata) metadataLoadedAtRef.current = Date.now();
-        if (metadata) {
+        if (shouldPrecheck) {
           if (precheckRes?.code === 0) {
             setPrecheck(precheckRes.data ?? null);
             setPrecheckStale(false);
-          } else {
+            setPrecheckError("");
+            precheckRetryRef.current = false;
+          } else if (!(precheckRes?.code === -2 && !precheckRes.msg)) {
             // Keep the last result but mark it stale instead of
-            // silently presenting it as current (or as clean).
+            // silently presenting it as current (or as clean), and
+            // schedule a retry on the next poll instead of waiting 30s.
             setPrecheckStale(true);
+            setPrecheckError(precheckRes?.msg || "");
+            precheckRetryRef.current = true;
           }
         }
         if (capsRes?.code === 0) setCaps(capsRes.data);
@@ -1501,6 +1509,18 @@ export default function InboundPage() {
                 {precheckStale && precheckIssueCount > 0
                   ? tr("（预检请求失败，结果可能过期）")
                   : ""}
+                {precheckStale && precheckError
+                  ? `（${precheckError}）`
+                  : ""}
+                {precheckStale && (
+                  <button
+                    className="ml-2 inline-flex items-center rounded border border-current/30 px-1.5 py-0.5 text-xs font-normal hover:bg-danger/10"
+                    type="button"
+                    onClick={() => void loadData(false)}
+                  >
+                    {tr("重试")}
+                  </button>
+                )}
               </p>
               <p className="mt-0.5 text-xs leading-relaxed">
                 {precheck &&
