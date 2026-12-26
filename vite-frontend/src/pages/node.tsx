@@ -2237,7 +2237,7 @@ export default function NodePage({
             const id = `node:${groupMode}:${g.key}`;
             const folded = isGroupCollapsed(id);
             const offCount = g.items.filter(
-              (n) => n.connectionStatus !== "online",
+              (n) => !n.external && n.connectionStatus !== "online",
             ).length;
 
             return (

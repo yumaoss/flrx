@@ -355,7 +355,7 @@ pub async fn monitor_nodes_list(State(state): State<AppState>) -> ApiResult {
         return err_code(-2, "数据库错误");
     };
     let Ok(mut stmt) = conn.prepare(
-        "SELECT id, name, server_ip, region, region_detected, host_os, host_arch FROM node ORDER BY inx ASC, id ASC",
+        "SELECT id, name, server_ip, region, region_detected, host_os, host_arch FROM node WHERE COALESCE(forward_mode, 'agent') != 'external' ORDER BY inx ASC, id ASC",
     ) else {
         return err_code(-2, "数据库错误");
     };
