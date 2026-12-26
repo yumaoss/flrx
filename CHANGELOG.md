@@ -1,5 +1,8 @@
 # Changelog
 
+- v4.3.7-rc24 同步 v4.3.7：加固 `flyx-agent` 私网出站守卫（`egress_guard` 放行内网入站回包且解耦 `allow_private_targets` 与 `allow_kernel_private_egress`，防落地扫描内网入口机）；修复返回界面偶发 `Request failed with status code 502`（纯只读接口瞬时网关错误自动退避重试、标签页唤醒防惊群缓冲与已缓存页静默刷新）
+
+
 ## v4.3.6-rc23 (2026-12-26)
 
 - 同步正式线 v4.3.6：外部入口隧道添加中转/转发支持手动指定「下一跳端口（`nextHopPort`）」，直接复用外部入口已配好的目标端口；支持「外部入口 → 入站所在节点」两跳结构一键开启「外部入口直连入站端口（`directInbound`）」，不下发 nft 转发不抢占入站端口，同时完整保留订阅与拓扑链路
