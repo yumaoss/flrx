@@ -2974,10 +2974,10 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
         // VMess/Snell back into true on edit.
         udp: !form.udp || preservedHas("udp") ? form.udp : undefined,
         udpOverTcp:
-          form.protocol === "shadowsocks"
-            ? form.ssUdpOverTcp
-            : form.protocol === "naive"
-              ? form.naiveUdpOverTcp
+          form.protocol === "shadowsocks" && form.ssUdpOverTcp
+            ? true
+            : form.protocol === "naive" && form.naiveUdpOverTcp
+              ? true
               : undefined,
         udpOverTcpVersion:
           form.protocol === "shadowsocks" &&
@@ -2986,14 +2986,13 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
             ? Number(form.ssUdpOverTcpVersion)
             : undefined,
         multiplex:
-          form.protocol === "shadowsocks" ? form.ssMultiplex : undefined,
+          form.protocol === "shadowsocks" && form.ssMultiplex
+            ? true
+            : undefined,
         multiplexOpts,
         // tcpFastOpen is a generic inbound/client knob (Xray
         // sockopt, sing-box tcp_fast_open, mihomo tfo), not SS-only.
-        tcpFastOpen:
-          form.tcpFastOpen || preservedHas("tcpFastOpen")
-            ? form.tcpFastOpen
-            : undefined,
+        tcpFastOpen: form.tcpFastOpen ? true : undefined,
         privateKey:
           form.protocol === "wireguard"
             ? form.wgPrivateKey || undefined
@@ -3077,9 +3076,10 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
           form.protocol === "hysteria2" && form.geckoMaxPacketSize.trim()
             ? Number(form.geckoMaxPacketSize)
             : undefined,
-        // Explicit booleans for NaïveProxy so turning a switch off
-        // clears a stored true instead of leaving it to preservation.
-        quic: form.protocol === "naive" ? form.naiveQuic : undefined,
+        // Default-off optional booleans: omit when false so fresh inbounds
+        // stay clean and turning a switch off clears it via mergePreserved.
+        quic:
+          form.protocol === "naive" && form.naiveQuic ? true : undefined,
         congestionControl:
           form.protocol === "naive" || form.protocol === "tuic"
             ? form.congestionControl || undefined
@@ -3110,9 +3110,13 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
             ? form.snellUserkey.trim() || undefined
             : undefined,
         globalPadding:
-          form.protocol === "vmess" ? form.vmessGlobalPadding : undefined,
+          form.protocol === "vmess" && form.vmessGlobalPadding
+            ? true
+            : undefined,
         authenticatedLength:
-          form.protocol === "vmess" ? form.vmessAuthenticatedLength : undefined,
+          form.protocol === "vmess" && form.vmessAuthenticatedLength
+            ? true
+            : undefined,
         up:
           form.protocol === "hysteria2"
             ? form.hy2Up.trim() || undefined
@@ -3122,8 +3126,8 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
             ? form.hy2Down.trim() || undefined
             : undefined,
         ignoreClientBandwidth:
-          form.protocol === "hysteria2"
-            ? form.hy2IgnoreClientBandwidth
+          form.protocol === "hysteria2" && form.hy2IgnoreClientBandwidth
+            ? true
             : undefined,
         bbrProfile:
           form.protocol === "hysteria2"
@@ -3139,7 +3143,8 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
           Number(form.tuicAuthTimeout) !== 0
             ? Number(form.tuicAuthTimeout)
             : undefined,
-        zeroRtt: form.protocol === "tuic" ? form.tuicZeroRtt : undefined,
+        zeroRtt:
+          form.protocol === "tuic" && form.tuicZeroRtt ? true : undefined,
         heartbeat:
           form.protocol === "tuic" &&
           form.tuicHeartbeat.trim() &&
@@ -3147,12 +3152,15 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
             ? Number(form.tuicHeartbeat)
             : undefined,
         udpOverStream:
-          form.protocol === "tuic" ? form.tuicUdpOverStream : undefined,
+          form.protocol === "tuic" && form.tuicUdpOverStream
+            ? true
+            : undefined,
         udpRelayMode:
           form.protocol === "tuic"
             ? form.tuicUdpRelayMode.trim() || undefined
             : undefined,
-        disableSni: form.protocol === "tuic" ? form.tuicDisableSni : undefined,
+        disableSni:
+          form.protocol === "tuic" && form.tuicDisableSni ? true : undefined,
         portRange:
           form.protocol === "mieru"
             ? form.mieruPortRange.trim() || undefined

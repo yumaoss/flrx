@@ -4354,12 +4354,10 @@ fn push_transport_params(params: &mut Vec<String>, node: &ShareNode, net_type: &
 /// Orphan opts on a multiplex=false/unset node are not handed
 /// out; they would imply a smux shape the node does not dial.
 fn push_multiplex_params(params: &mut Vec<String>, node: &ShareNode) {
-    if let Some(v) = node_multiplex_enabled(node) {
-        params.push(format!("multiplex={}", if v { 1 } else { 0 }));
-    }
     if node_multiplex_enabled(node) != Some(true) {
         return;
     }
+    params.push("multiplex=1".into());
     let (proto, padding, max_conn, min_streams, max_streams) =
         node_multiplex_opts(node);
     push_param(params, "multiplexProtocol", proto.as_deref().unwrap_or(""));
@@ -4753,12 +4751,10 @@ pub fn build_share_uri(
             if !alpn.is_empty() {
                 obj["alpn"] = json!(alpn.join(","));
             }
-            if let Some(v) = node_multiplex_enabled(node) {
-                obj["multiplex"] = json!(v);
-                if v {
-                    if let Some(opts) = multiplex_option_objects(node).first() {
-                        obj["multiplexOpts"] = (*opts).clone();
-                    }
+            if node_multiplex_enabled(node) == Some(true) {
+                obj["multiplex"] = json!(true);
+                if let Some(opts) = multiplex_option_objects(node).first() {
+                    obj["multiplexOpts"] = (*opts).clone();
                 }
             }
             if !node_dialer_proxy(node).is_empty() {
@@ -4809,17 +4805,19 @@ pub fn build_share_uri(
             if let Some(plugin) = ss_plugin_string(node) {
                 push_param(&mut params, "plugin", &plugin);
             }
-            // Client-side SS knobs ride the link under their
-            // canonical settings names; only stored values are
-            // emitted so a plain node stays a plain SIP002 link.
-            for (param, keys) in [
-                ("udp", &["udp"][..]),
-                ("udpOverTcp", &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"][..]),
-                ("tcpFastOpen", TCP_FAST_OPEN_KEYS),
-            ] {
-                if let Some(v) = value_bool(&node.settings, keys) {
-                    params.push(format!("{param}={}", if v { 1 } else { 0 }));
-                }
+            // Client-side SS knobs ride the link only when diverging from
+            // official defaults (udp=false, udpOverTcp=true, tcpFastOpen=true)
+            // so a plain node stays a clean SIP002/SIP022 link.
+            if value_bool(&node.settings, &["udp"]) == Some(false) {
+                params.push("udp=0".into());
+            }
+            if value_bool(&node.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
+                == Some(true)
+            {
+                params.push("udpOverTcp=1".into());
+            }
+            if value_bool(&node.settings, TCP_FAST_OPEN_KEYS) == Some(true) {
+                params.push("tcpFastOpen=1".into());
             }
             if let Some(v) = value_i64(
                 &node.settings,
