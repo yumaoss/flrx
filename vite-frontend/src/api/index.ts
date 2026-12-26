@@ -343,11 +343,14 @@ export interface AgentCacheStatus {
 }
 export const getAgentCacheStatus = () =>
   Network.post<AgentCacheStatus>("/node/agent-cache/status", {});
-/** Download a release package into the panel cache; no version = latest. */
-export const refreshAgentCache = (version?: string) =>
+/** Download a release package into the panel cache; no version = latest on channel. */
+export const refreshAgentCache = (version?: string, channel?: ReleaseChannel) =>
   Network.post<AgentCacheStatus>(
     "/node/agent-cache/refresh",
-    version ? { version } : {},
+    {
+      ...(version ? { version } : {}),
+      ...(channel ? { channel } : {}),
+    },
     { timeout: 5 * 60 * 1000 },
   );
 // Backend waits up to 120s for the agent rollback command.

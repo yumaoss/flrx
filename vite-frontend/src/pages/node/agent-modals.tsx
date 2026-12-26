@@ -431,9 +431,11 @@ function formatCachedAt(cachedAt: string | number): string {
  */
 function AgentCacheSection({
   open,
+  releaseChannel,
   selectedVersion,
 }: {
   open: boolean;
+  releaseChannel: ReleaseChannel;
   selectedVersion: string;
 }) {
   const { t } = useI18n();
@@ -465,7 +467,10 @@ function AgentCacheSection({
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
-      const res = await refreshAgentCache(selectedVersion || undefined);
+      const res = await refreshAgentCache(
+        selectedVersion || undefined,
+        releaseChannel,
+      );
 
       if (res.code === 0) {
         toast.success(t("发布包已缓存到面板"));
@@ -535,6 +540,8 @@ function AgentCacheSection({
 
 export interface UpgradeNodeModalProps {
   handleConfirmUpgrade: () => Promise<void>;
+  onChangeChannel: (channel: ReleaseChannel) => void;
+  releaseChannel: ReleaseChannel;
   releases: {
     version: string;
     name: string;
@@ -554,6 +561,8 @@ export interface UpgradeNodeModalProps {
 /** Pick a version and upgrade the agent on one or more nodes. */
 export function UpgradeNodeModal({
   handleConfirmUpgrade,
+  onChangeChannel,
+  releaseChannel,
   releases,
   releasesLoading,
   selectedIds,
@@ -590,6 +599,31 @@ export function UpgradeNodeModal({
             </ModalHeader>
             <ModalBody>
               <div className="space-y-4">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-divider/80 bg-default-50/60 dark:bg-default-100/30 px-3 py-2">
+                  <span className="text-xs font-medium text-default-600">
+                    {t("发布通道")}
+                  </span>
+                  <div className="flex items-center gap-1 rounded-lg border border-divider bg-content1 p-0.5">
+                    <Button
+                      color={releaseChannel === "stable" ? "primary" : "default"}
+                      isDisabled={releasesLoading}
+                      size="sm"
+                      variant={releaseChannel === "stable" ? "solid" : "light"}
+                      onPress={() => onChangeChannel("stable")}
+                    >
+                      {t("正式版")}
+                    </Button>
+                    <Button
+                      color={releaseChannel === "dev" ? "warning" : "default"}
+                      isDisabled={releasesLoading}
+                      size="sm"
+                      variant={releaseChannel === "dev" ? "solid" : "light"}
+                      onPress={() => onChangeChannel("dev")}
+                    >
+                      {t("RC 预发布")}
+                    </Button>
+                  </div>
+                </div>
                 {releasesLoading ? (
                   <div className="flex justify-center py-8">
                     <Spinner size="lg" />
@@ -640,6 +674,7 @@ export function UpgradeNodeModal({
                 )}
                 <AgentCacheSection
                   open={upgradeModalOpen}
+                  releaseChannel={releaseChannel}
                   selectedVersion={selectedVersion}
                 />
               </div>

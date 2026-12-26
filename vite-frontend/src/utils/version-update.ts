@@ -1,3 +1,5 @@
+import { siteConfig } from "@/config/site";
+
 export type UpdateReleaseChannel = "stable" | "dev";
 
 export const UPDATE_CHANNEL_STORAGE_KEY = "update-release-channel";
@@ -32,12 +34,54 @@ const latestVersionCache: Record<
 const normalizeChannel = (
   value: string | null | undefined,
 ): UpdateReleaseChannel => {
-  return value === CHANNEL_DEV ? CHANNEL_DEV : CHANNEL_STABLE;
+  const v = (value || "").trim().toLowerCase();
+
+  return v === CHANNEL_DEV || v === "rc" || v === "prerelease"
+    ? CHANNEL_DEV
+    : CHANNEL_STABLE;
 };
 
-// This fork only publishes stable releases, so the channel is fixed.
-export const getUpdateReleaseChannel = (): UpdateReleaseChannel =>
-  CHANNEL_STABLE;
+export const inferChannelFromVersion = (
+  version?: string | null,
+): UpdateReleaseChannel => {
+  const raw = (version || "").trim();
+
+  return raw && testKeywordPattern.test(raw) ? CHANNEL_DEV : CHANNEL_STABLE;
+};
+
+export const getSavedUpdateReleaseChannel =
+  (): UpdateReleaseChannel | null => {
+    if (typeof window === "undefined") {
+      return null;
+    }
+    const saved = localStorage.getItem(UPDATE_CHANNEL_STORAGE_KEY);
+
+    if (saved === CHANNEL_STABLE || saved === CHANNEL_DEV) {
+      return saved;
+    }
+
+    return null;
+  };
+
+/**
+ * Resolve the active update channel:
+ * 1. Explicit user choice persisted in localStorage (if any);
+ * 2. Otherwise automatically match the currently running build track
+ *    (RC/beta/alpha builds default to `"dev"`, stable builds to `"stable"`).
+ */
+export const getUpdateReleaseChannel = (
+  currentVersion?: string | null,
+): UpdateReleaseChannel => {
+  const saved = getSavedUpdateReleaseChannel();
+
+  if (saved) {
+    return saved;
+  }
+
+  return inferChannelFromVersion(
+    currentVersion || siteConfig.version || import.meta.env.VITE_APP_VERSION,
+  );
+};
 
 export const setUpdateReleaseChannel = (
   channel: UpdateReleaseChannel,

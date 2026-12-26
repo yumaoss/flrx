@@ -69,6 +69,7 @@ import { NodeFirewallModal } from "@/pages/node/firewall-modal";
 import { NodeBillingModal } from "@/pages/node/billing-modal";
 import { NodePortMuxModal } from "@/pages/node/port-mux-modal";
 import { copyWithToast } from "@/utils/clipboard";
+import { getUpdateReleaseChannel } from "@/utils/version-update";
 import {
   formatNodeRenewalTime,
   getNodeRenewalCycleLabel,
@@ -1005,7 +1006,8 @@ export default function NodePage({
   );
 
   const openInstallSelector = useCallback(
-    (node: Node) => handleCopyInstallCommand(node, "stable"),
+    (node: Node) =>
+      handleCopyInstallCommand(node, getUpdateReleaseChannel()),
     [handleCopyInstallCommand],
   );
 
@@ -1059,7 +1061,12 @@ export default function NodePage({
   // 打开版本选择弹窗
   const openUpgradeModal = useCallback(
     async (target: "single" | "batch", nodeId?: number) => {
-      const defaultChannel: ReleaseChannel = "stable";
+      const targetNode = nodeId
+        ? nodeList.find((n) => n.id === nodeId)
+        : undefined;
+      const defaultChannel: ReleaseChannel = getUpdateReleaseChannel(
+        targetNode?.version,
+      );
 
       setUpgradeTarget(target);
       setUpgradeTargetNodeId(nodeId || null);
@@ -1068,7 +1075,17 @@ export default function NodePage({
       setUpgradeModalOpen(true);
       await loadReleasesByChannel(defaultChannel);
     },
-    [loadReleasesByChannel],
+    [loadReleasesByChannel, nodeList],
+  );
+
+  const handleChangeReleaseChannel = useCallback(
+    (nextChannel: ReleaseChannel) => {
+      if (nextChannel === releaseChannel) return;
+      setReleaseChannel(nextChannel);
+      setSelectedVersion("");
+      void loadReleasesByChannel(nextChannel);
+    },
+    [loadReleasesByChannel, releaseChannel],
   );
 
   // 确认升级（从版本弹窗）
@@ -2491,6 +2508,8 @@ export default function NodePage({
       {/* 版本选择升级模态框 */}
       <UpgradeNodeModal
         handleConfirmUpgrade={handleConfirmUpgrade}
+        onChangeChannel={handleChangeReleaseChannel}
+        releaseChannel={releaseChannel}
         releases={releases}
         releasesLoading={releasesLoading}
         selectedIds={selectedIds}
