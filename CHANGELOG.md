@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.3.8-rc25 (2026-12-26)
+
+- 同步正式线 v4.3.8：优化 sing-box（1.14+ `certificate_providers`、DNS、`udp_fragment`、路由 `sniff`/`resolve`/`outbound_ip_strategy` 顺序、AnyTLS/链式出站兼容）及 Xray/Mieru/客户端订阅参数；修复状态页主题预览沙箱逃逸 XSS、安装脚本与自升级防降级/符号链接提权、CBOR 整数溢出；修复 `cleanup_conntrack` 误杀连接、防火墙重定向 `fib daddr type local`、防火墙独立控制通道、SQLite `with_init` 与跨 `.await` 连接持有等核心 Bug
+
 - v4.3.7-rc24 同步 v4.3.7：加固 `flyx-agent` 私网出站守卫（`egress_guard` 放行内网入站回包且解耦 `allow_private_targets` 与 `allow_kernel_private_egress`，防落地扫描内网入口机）；修复返回界面偶发 `Request failed with status code 502`（纯只读接口瞬时网关错误自动退避重试、标签页唤醒防惊群缓冲与已缓存页静默刷新）
 
 
