@@ -559,6 +559,9 @@ function LinesView() {
                       </div>
                       <div className="truncate font-mono text-xs text-default-400">
                         {endpoint}
+                        {relay.entryExternal && relay.externalTarget
+                          ? ` → ${relay.externalTarget}`
+                          : ""}
                       </div>
                     </div>
                   </div>

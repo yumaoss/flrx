@@ -442,10 +442,27 @@ pub(crate) fn rebuild_forward_ports(
             ],
         )
         .map_err(|e| format!("分配转发端口失败: {e}"))?;
-        affected.insert(hop.node_id);
+        if !hop.external {
+            affected.insert(hop.node_id);
+        }
     }
 
-    Ok((allocated_ports[0], affected.into_iter().collect()))
+    // Never return agentless external entry nodes for nft_sync: they have no
+    // agent and would otherwise trigger false "节点离线，规则未下发" warnings.
+    let agent_affected: Vec<i64> = affected
+        .into_iter()
+        .filter(|nid| {
+            tx.query_row(
+                "SELECT COALESCE(forward_mode, 'agent') != 'external' FROM node WHERE id = ?1",
+                params![nid],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(1)
+                != 0
+        })
+        .collect();
+
+    Ok((allocated_ports[0], agent_affected))
 }
 
 type ForwardListRow = (

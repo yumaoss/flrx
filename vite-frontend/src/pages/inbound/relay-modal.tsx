@@ -16,6 +16,7 @@ import {
   updateInboundRelay,
 } from "@/api";
 import { showSyncResult } from "@/api/sync-warning";
+import { copyWithToast } from "@/utils/clipboard";
 import { invalidatePageCache } from "@/hooks/use-cached-state";
 import {
   RELAY_CREATE_DROP_NOTICE,
@@ -425,6 +426,24 @@ export function RelayModal({
                                 : "无入口"}{" "}
                               → {rel.remoteAddr}
                             </p>
+                            {rel.entryExternal && rel.externalTarget ? (
+                              <p className="mt-1 text-xs text-primary">
+                                外部入口请转发至：
+                                <button
+                                  className="font-mono font-medium underline decoration-dashed underline-offset-2 hover:opacity-80"
+                                  title="点击复制下一跳目标地址"
+                                  type="button"
+                                  onClick={() =>
+                                    void copyWithToast(
+                                      rel.externalTarget!,
+                                      "已复制下一跳目标地址",
+                                    )
+                                  }
+                                >
+                                  {rel.externalTarget}
+                                </button>
+                              </p>
+                            ) : null}
                             {!(rel.forwardExists && rel.forwardStatus === 1) ? (
                               <p className="text-xs text-warning mt-0.5">
                                 {rel.forwardExists

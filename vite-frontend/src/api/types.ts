@@ -996,6 +996,10 @@ export interface InboundRelayApiItem {
   remoteAddr: string;
   entries: { Host: string; Port: number }[];
   createdTime: number;
+  /** True when hop 0 is an agentless external entry node. */
+  entryExternal?: boolean;
+  /** Next-hop agent IP:port that the external entry machine should forward to. */
+  externalTarget?: string;
   /** Last measurement of the line, when made. */
   latency?: RelayLatency | null;
 }
