@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v4.3.13 (2026-12-27)
+
+- 修复 `flyx_fw` 防火墙转发链 **MSS 反向放大导致多跳中转断流**的严重缺陷：原先 `tcp option maxseg size set 1420` 会把客户端/隧道已协商好的更小 MSS（如 PPPoE / Clash TUN / IX 内网的 1228–1388）强行抬高到 1420，引发 PMTUD 黑洞和大包卡死；现修正为仅向下钳制 `tcp flags syn / syn,rst tcp option maxseg size > N tcp option maxseg size set N`（已通过真实 `nft -c` 校验）
+- 优化 Cloudflare Zero Trust 登录体验：仅保护 `/login` 时，登录页（`getLoginMethods` / `checkCaptcha` / 密码 / Passkey / GitHub）检测到 CF Access Cookie 缺失或过期自动执行一次整页 `window.location.replace('/login')`（带 15s 防循环保护），免去手动刷新地址栏
+
 ## v4.3.12 (2026-12-27)
 
 - 面板新增「**允许内网转发与探测（`allowPrivateTargets`）**」节点开关：

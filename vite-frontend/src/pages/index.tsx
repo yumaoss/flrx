@@ -59,6 +59,29 @@ export default function IndexPage() {
   const navigate = useNavigate();
   const isWebView = useWebViewMode();
 
+  // When Cloudflare Zero Trust only protects `/login`, an SPA redirect to
+  // `/login` does not send a real HTTP GET `/login`, so CF never renews an
+  // expired `CF_Authorization` cookie. Trigger one full-page navigation with a
+  // 15s sessionStorage guard (preventing loops on real direct-IP access).
+  const maybeReloadForCfAccess = (msg?: string): boolean => {
+    if (!msg) return false;
+    const isCfGate =
+      (msg.includes("Cloudflare Zero Trust") || msg.includes("Cloudflare Access")) &&
+      !msg.includes("配置不完整");
+    if (!isCfGate) return false;
+    try {
+      const key = "flyx_cf_access_reload_at";
+      const last = Number(sessionStorage.getItem(key) || "0");
+      const now = Date.now();
+      if (now - last < 15_000) return false;
+      sessionStorage.setItem(key, String(now));
+    } catch {
+      return false;
+    }
+    window.location.replace("/login");
+    return true;
+  };
+
   // The app's WebView can't come back from GitHub, so no button there.
   useEffect(() => {
     if (isWebView) return;
@@ -71,6 +94,7 @@ export default function IndexPage() {
     getLoginMethods()
       .then((res) => {
         if (res.code !== 0) {
+          if (maybeReloadForCfAccess(res.msg)) return;
           setPasswordAllowed(true);
 
           return;
@@ -95,6 +119,7 @@ export default function IndexPage() {
       const res = await beginGithubLogin(githubCallbackUrl());
 
       if (res.code !== 0) {
+        if (maybeReloadForCfAccess(res.msg)) return;
         toast.error(res.msg || t("无法使用 GitHub 登录"));
         setLoading(false);
 
@@ -124,6 +149,7 @@ export default function IndexPage() {
       const begin = await beginPasskeyLogin();
 
       if (begin.code !== 0) {
+        if (maybeReloadForCfAccess(begin.msg)) return;
         toast.error(begin.msg || t("无法使用通行证密钥登录"));
 
         return;
@@ -205,6 +231,7 @@ export default function IndexPage() {
       }
 
       if (response.code !== 0) {
+        if (maybeReloadForCfAccess(response.msg)) return;
         toast.error(response.msg || t("登录失败"));
         if (showCaptcha) {
           setForm((prev) => ({ ...prev, captchaId: "" }));
@@ -245,6 +272,7 @@ export default function IndexPage() {
       const checkResponse = await checkCaptcha();
 
       if (checkResponse.code !== 0) {
+        if (maybeReloadForCfAccess(checkResponse.msg)) return;
         toast.error(t("检查验证码状态失败，请重试") + checkResponse.msg);
         setLoading(false);
 
