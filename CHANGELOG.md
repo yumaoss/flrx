@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- v4.3.8 全量源码安全审计、内核协议参数优化（结合 `233boy/sing-box` 规范）与运行时 Bug 修复：
+  - **sing-box 与多内核协议优化**：`sing-box >= 1.14` 自动采用顶层 `certificate_providers`（消除 inline ACME 弃用警告），补齐 `dns` + `route.default_domain_resolver` 与 `direct` 出站 `udp_fragment: true`；修复 `route.rules` 中全局无策略 `resolve` 排在 `sniff` 与入站 `outbound_ip_strategy` 前导致策略失效和重复解析的问题；禁止 AnyTLS 渲染不支持的 `fallback` 字段，修复不可用链式目标在 `sing-box 1.13+` 输出已移除的 `block` 出站导致启动崩溃；Xray `freedom` 出站增加 TCP Keep-Alive 与 `tcpNoDelay` 调优；修复 Mieru 协议类型与 `portRange` 防火墙端口遗漏，禁止 UDP 协议（TUIC/WireGuard）绑定 TCP SNI mux
+  - **客户端订阅参数对齐**：移除 sing-box 客户端 Hysteria2 出站中会导致严格解码崩溃的服务端字段 `ignore_client_bandwidth`；修复 sing-box VLESS/VMess 输出无效 `packet_encoding: "none"`；WebSocket `maxEarlyData` 默认补齐 `Sec-WebSocket-Protocol`；修复 Reality `realityShortId` 与逗号分隔 `shortIds` 同步；移除 Mieru 客户端订阅中误透传的服务端 `listen` 字段
+  - **高危安全与防入侵加固**：修复状态页主题预览接口 `/api/v1/status-theme/preview` 允许 `.html`/`.svg` 导致主域沙箱逃逸 Stored XSS 的高危漏洞（严格限制静态位图并强制 `default-src 'none'; sandbox` CSP）；加固 `install-panel.sh` / `install-agent.sh` 与 root 自升级助手（全面防符号链接提权、防未经授权版本降级、补齐 `flyx-panel-upgrade.service` 沙箱隔离与临时目录清理）；修复 WebAuthn CBOR 解析器整数溢出
+  - **Agent 与面板稳定性/性能修复**：修复 `cleanup_conntrack` 未按 FLYX DNAT 标记过滤导致误杀 443/WSS 无关连接；修复宿主机防火墙端口重定向缺少 `fib daddr type local` 劫持 Docker/转发流量；将 `Firewall*` 命令隔离至独立控制通道防被 600s 升级阻塞回滚；修复 `sing-box` 首次安装 `v2ray_api` 探测顺序错误、泛域名 ACME 证书误报、SNI mux 校验失败误停 443、IPv6 转发丢 SLAAC 路由、`r2d2` 连接跨 `.await` 死锁风险、单飞标志缺 RAII 守卫与 `SqliteCustomizer` 每次借用重复执行 PRAGMA 的性能开销
+
 - v4.3.7 加固 `flyx-agent` 私网出站守卫并修复返回面板界面偶发 `Request failed with status code 502`：
   - `egress_guard` 新增 `ct state established,related ct direction reply` 规则，默认放行内网专线/IX 入口主动连入本地代理入站的回包（不开任何私网开关即可正常作为内网入口的落地节点），同时严格保持操作系统层封禁代理内核主动发起新建私网连接
   - 将 `allow_private_targets`（仅控制 Agent 自身内网转发与拓扑反测）与新增的 `allow_kernel_private_egress`（默认 `false`，控制代理内核主动向私网发起出站连接）彻底解耦，开启 `allow_private_targets` 后代理落地用户（含 Snell/Mieru）仍无法扫描内网入口机
