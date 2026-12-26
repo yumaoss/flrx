@@ -88,8 +88,25 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
     {
         return true;
     }
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let origin = origin.trim().trim_end_matches('/');
+    // Prefer `Origin`, falling back to `Referer` when `Origin` is absent
+    // (some privacy/legacy clients strip `Origin` while still sending
+    // `Referer`). Both must match the expected host (and scheme when behind
+    // a trusted proxy).
+    let source_header = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| (v, false))
+        .or_else(|| {
+            headers
+                .get("referer")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| (v, true))
+        });
+    if let Some((raw, is_referer)) = source_header {
         let host = headers
             .get("host")
             .and_then(|v| v.to_str().ok())
@@ -97,7 +114,7 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
             .unwrap_or("");
         // Forwarded host/proto are only honoured from a trusted
         // proxy peer; a direct client must not be able to make its
-        // Origin appear same-site by spoofing them.
+        // Origin/Referer appear same-site by spoofing them.
         let peer = req
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -114,12 +131,26 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
             None
         };
 
-        let origin_host = origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"))
-            .unwrap_or(origin);
+        let (source_scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
+            ("https", r)
+        } else if let Some(r) = raw.strip_prefix("http://") {
+            ("http", r)
+        } else if is_referer {
+            // Non-http(s) Referer (e.g. data:, about:, malformed) is never same-site.
+            return true;
+        } else {
+            ("", raw)
+        };
+        let source_host = if is_referer {
+            rest.split(['/', '?', '#']).next().unwrap_or("")
+        } else {
+            rest.trim_end_matches('/')
+        };
         let expected = forwarded_host.unwrap_or(host);
-        if expected.is_empty() || !origin_host.eq_ignore_ascii_case(expected) {
+        if expected.is_empty()
+            || source_host.is_empty()
+            || !source_host.eq_ignore_ascii_case(expected)
+        {
             return true;
         }
         let proto = if trusted_peer {
@@ -133,14 +164,7 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
             None
         };
         if let Some(proto) = proto {
-            let origin_scheme = if origin.starts_with("https://") {
-                "https"
-            } else if origin.starts_with("http://") {
-                "http"
-            } else {
-                ""
-            };
-            if !origin_scheme.eq_ignore_ascii_case(proto) {
+            if !source_scheme.eq_ignore_ascii_case(proto) {
                 return true;
             }
         }
@@ -402,7 +426,9 @@ fn allows_non_admin(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::should_skip;
+    use super::{cookie_csrf_rejected, should_skip, SESSION_COOKIE_NAME};
+    use axum::body::Body;
+    use axum::http::Request;
 
     #[test]
     fn captcha_skip_is_exact_check_path_only() {
@@ -411,5 +437,22 @@ mod tests {
         assert!(!should_skip("/api/v1/captcha/verify"));
         assert!(!should_skip("/api/v1/captcha/check/extra"));
         assert!(!should_skip("/api/v1/captcha/"));
+    }
+
+    #[test]
+    fn cookie_csrf_referer_fallback_enforces_same_origin() {
+        let mk_req = |referer: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/node/create")
+                .header("host", "panel.example.com")
+                .header("cookie", format!("{SESSION_COOKIE_NAME}=tok"))
+                .header("referer", referer)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(!cookie_csrf_rejected(&mk_req("https://panel.example.com/nodes?tab=1")));
+        assert!(cookie_csrf_rejected(&mk_req("https://evil.example.com/phish")));
+        assert!(cookie_csrf_rejected(&mk_req("data:text/html,<form>")));
     }
 }

@@ -1571,53 +1571,78 @@ pub async fn open_subscription(
         return (StatusCode::NOT_FOUND, "subscription not found").into_response();
     }
 
-    let Ok(mut conn) = state.db.get() else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
-    };
     type OpenSubRow = (i64, String, String, i32, String, String, String, String, i64, i32, i64, i64, i64, i32, i64, String, i64, i32, i64, i32);
-    let row: Option<OpenSubRow> = conn
-        .query_row(
-            "SELECT s.id, s.uuid, s.password, s.source_all, s.inbound_ids, s.source_ids, s.group_ids, s.options, s.expire_time, s.enabled, s.upload_bytes, s.download_bytes, s.traffic_limit, s.max_pull_ips, s.ip_suspended_until, s.name,
-                    s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
-             FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id WHERE s.token = ?1",
-            params![clean_token],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?)),
-        )
-        .optional()
-        .ok()
-        .flatten();
+    // Drop the pooled SQLite connection before any `.await` so rate-limit
+    // checks never hold a DB pool slot.
+    let (row, is_global_token): (Option<OpenSubRow>, bool) = {
+        let Ok(conn) = state.db.get() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+        };
+        let row: Option<OpenSubRow> = conn
+            .query_row(
+                "SELECT s.id, s.uuid, s.password, s.source_all, s.inbound_ids, s.source_ids, s.group_ids, s.options, s.expire_time, s.enabled, s.upload_bytes, s.download_bytes, s.traffic_limit, s.max_pull_ips, s.ip_suspended_until, s.name,
+                        s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
+                 FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id WHERE s.token = ?1",
+                params![clean_token],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let is_global = if row.is_none() {
+            let global_tok = crate::master_key::get_secret_config(
+                &state.master_key,
+                &state.jwt_secret,
+                &conn,
+                "global_sub_token",
+            )
+            .unwrap_or_default();
+            !global_tok.trim().is_empty()
+                && flyx_common::crypto::constant_time_eq(
+                    global_tok.trim().as_bytes(),
+                    clean_token.as_bytes(),
+                )
+        } else {
+            false
+        };
+        (row, is_global)
+    };
 
     let Some((sub_id, sub_uuid, sub_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until, sub_name, owner_id, owner_status, owner_exp, owner_exists)) = row else {
-        let global_tok = crate::master_key::get_secret_config(&state.master_key, &state.jwt_secret, &conn, "global_sub_token").unwrap_or_default();
-        if !global_tok.trim().is_empty()
-            && flyx_common::crypto::constant_time_eq(
-                global_tok.trim().as_bytes(),
-                clean_token.as_bytes(),
-            )
-        {
+        if is_global_token {
             if !state
                 .check_rate_limit_ns("sub_tok", "global", 120, 60)
                 .await
             {
                 return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
             }
-            let explicit = if !q.format.is_empty() { &q.format } else { &q.target };
-            let fmt = detect_client_format(ua, explicit);
-            let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
-            let global_cred = match ensure_client_credential_result(&conn, "global") {
-                Ok(cred) => cred,
-                Err(_) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "db error")
-                        .into_response()
-                }
+            let explicit = if !q.format.is_empty() {
+                q.format.clone()
+            } else {
+                q.target.clone()
             };
-            let (body, content_type) = render_subscription_body(
-                &nodes,
-                fmt,
-                Some(&global_cred.uuid),
-                Some(&global_cred.password),
-                Some("global"),
-            );
+            let fmt = detect_client_format(ua, &explicit).to_string();
+            let db = state.db.clone();
+            let render_res = tokio::task::spawn_blocking(move || -> Result<(String, &'static str), StatusCode> {
+                let conn = db.get().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
+                let global_cred = ensure_client_credential_result(&conn, "global")
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                drop(conn);
+                Ok(render_subscription_body(
+                    &nodes,
+                    &fmt,
+                    Some(&global_cred.uuid),
+                    Some(&global_cred.password),
+                    Some("global"),
+                ))
+            })
+            .await;
+            let (body, content_type) = match render_res {
+                Ok(Ok(v)) => v,
+                Ok(Err(sc)) => return (sc, "db error").into_response(),
+                Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "render error").into_response(),
+            };
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
             return (StatusCode::OK, resp_headers, body).into_response();
@@ -1657,64 +1682,113 @@ pub async fn open_subscription(
         reason: reason.to_string(),
     };
 
-    let explicit = if !q.format.is_empty() { &q.format } else { &q.target };
-    let fmt = detect_client_format(ua, explicit);
-
-    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+    let explicit = if !q.format.is_empty() {
+        q.format.clone()
+    } else {
+        q.target.clone()
     };
-    let has_recent_pull = |blocked_flag: i32| -> bool {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM subscription_pull_log WHERE subscription_id = ?1 AND ip = ?2 AND blocked = ?3 AND created_time >= ?4)",
-            params![sub_id, client_ip, blocked_flag, now - 60_000],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-            != 0
-    };
+    let fmt = detect_client_format(ua, &explicit).to_string();
+    let ua_owned = ua.to_string();
+    let reason_empty = reason.is_empty();
+    let db = state.db.clone();
 
-    if max_pull_ips > 0 {
-        let day_ago = now - 86_400_000;
-        let mut seen: HashSet<String> = tx
-            .prepare("SELECT DISTINCT ip FROM subscription_pull_log WHERE subscription_id = ?1 AND created_time >= ?2 AND blocked = 0")
-            .ok()
-            .and_then(|mut s| s.query_map(params![sub_id, day_ago], |r| r.get(0)).ok().map(|it| it.flatten().collect()))
-            .unwrap_or_default();
-        seen.insert(client_ip.clone());
-        if seen.len() > max_pull_ips as usize {
-            if !has_recent_pull(1) {
+    // Offload pull-log DB write + node collection + YAML/JSON template
+    // rendering to the blocking pool so concurrent client pulls never
+    // stall Tokio worker threads or serialize needlessly on BEGIN IMMEDIATE.
+    let pull_and_render = tokio::task::spawn_blocking(move || -> Result<(String, &'static str), (StatusCode, &'static str)> {
+        let mut conn = db
+            .get()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+
+        // Fast-path read check when max_pull_ips is disabled: skip acquiring
+        // a SQLite write lock (BEGIN IMMEDIATE) if this IP was already logged
+        // within the last 60s.
+        let need_write_tx = if max_pull_ips > 0 {
+            true
+        } else {
+            let recent: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM subscription_pull_log WHERE subscription_id = ?1 AND ip = ?2 AND blocked = 0 AND created_time >= ?3)",
+                    params![sub_id, client_ip, now - 60_000],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            recent == 0
+        };
+
+        if need_write_tx {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+            let has_recent_pull = |blocked_flag: i32| -> bool {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM subscription_pull_log WHERE subscription_id = ?1 AND ip = ?2 AND blocked = ?3 AND created_time >= ?4)",
+                    params![sub_id, client_ip, blocked_flag, now - 60_000],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                    != 0
+            };
+
+            if max_pull_ips > 0 {
+                let day_ago = now - 86_400_000;
+                let mut seen: HashSet<String> = tx
+                    .prepare("SELECT DISTINCT ip FROM subscription_pull_log WHERE subscription_id = ?1 AND created_time >= ?2 AND blocked = 0")
+                    .ok()
+                    .and_then(|mut s| s.query_map(params![sub_id, day_ago], |r| r.get(0)).ok().map(|it| it.flatten().collect()))
+                    .unwrap_or_default();
+                seen.insert(client_ip.clone());
+                if seen.len() > max_pull_ips as usize {
+                    if !has_recent_pull(1) {
+                        let _ = tx.execute(
+                            "INSERT INTO subscription_pull_log (subscription_id, ip, user_agent, format, blocked, created_time) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                            params![sub_id, client_ip, ua_short, fmt, now],
+                        );
+                    }
+                    let _ = tx.commit();
+                    return Err((StatusCode::TOO_MANY_REQUESTS, "pull IP limit reached"));
+                }
+            }
+
+            if !has_recent_pull(0) {
                 let _ = tx.execute(
-                    "INSERT INTO subscription_pull_log (subscription_id, ip, user_agent, format, blocked, created_time) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                    "INSERT INTO subscription_pull_log (subscription_id, ip, user_agent, format, blocked, created_time) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
                     params![sub_id, client_ip, ua_short, fmt, now],
                 );
             }
-            let _ = tx.commit();
-            return (StatusCode::TOO_MANY_REQUESTS, "pull IP limit reached").into_response();
+            if tx.commit().is_err() {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, "db error"));
+            }
         }
-    }
 
-    if !has_recent_pull(0) {
-        let _ = tx.execute(
-            "INSERT INTO subscription_pull_log (subscription_id, ip, user_agent, format, blocked, created_time) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-            params![sub_id, client_ip, ua_short, fmt, now],
-        );
-    }
-    if tx.commit().is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
-    }
+        let nodes = if reason_empty {
+            collect_subscription_nodes(&conn, &grp_ids, src_all != 0, &ib_ids, &src_ids, &opts)
+        } else {
+            Vec::new()
+        };
+        // Per-subscription credentials: disabling/expiring/resetting this
+        // subscription removes exactly these from kernel client lists.
+        let username = format!("sub-{sub_id}");
+        Ok(render_with_template(
+            &conn,
+            &opts,
+            &ua_owned,
+            &explicit,
+            &fmt,
+            &nodes,
+            Some(&sub_uuid),
+            Some(&sub_password),
+            Some(&username),
+            Some(&info),
+        ))
+    })
+    .await;
 
-    let nodes = if reason.is_empty() {
-        collect_subscription_nodes(&conn, &grp_ids, src_all != 0, &ib_ids, &src_ids, &opts)
-    } else {
-        Vec::new()
+    let (body, content_type) = match pull_and_render {
+        Ok(Ok(v)) => v,
+        Ok(Err((sc, msg))) => return (sc, msg).into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "render error").into_response(),
     };
-    // Per-subscription credentials: disabling/expiring/resetting this
-    // subscription removes exactly these from kernel client lists.
-    let username = format!("sub-{sub_id}");
-    let (body, content_type) = render_with_template(
-        &conn, &opts, ua, explicit, fmt, &nodes,
-        Some(&sub_uuid), Some(&sub_password), Some(&username), Some(&info),
-    );
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());

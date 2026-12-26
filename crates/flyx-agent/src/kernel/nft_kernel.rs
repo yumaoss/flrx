@@ -143,6 +143,8 @@ fn kernel_counter_key(inbound_id: i64, proto: &str, dir: &str) -> String {
     format!("{inbound_id}|{proto}|{dir}")
 }
 
+const KERNEL_COUNTER_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct NftKernelState {
     #[serde(default)]
@@ -151,6 +153,8 @@ struct NftKernelState {
     epoch: String,
     #[serde(default)]
     counters: BTreeMap<String, KernelCounterState>,
+    #[serde(skip)]
+    last_counter_persist: Option<std::time::Instant>,
 }
 
 /// Fold captured pre-flush counters into offsets. Counters missing
@@ -184,8 +188,9 @@ fn settle_kernel_counters(
 fn merge_kernel_counters(
     counters: &mut BTreeMap<String, KernelCounterState>,
     raw: &[KernelCounter],
-) -> (Vec<KernelCounter>, bool) {
+) -> (Vec<KernelCounter>, bool, bool) {
     let mut changed = false;
+    let mut must_persist_now = false;
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for c in raw {
@@ -201,6 +206,7 @@ fn merge_kernel_counters(
             // settle last seen raw so samples never go backwards.
             entry.offset = entry.offset.saturating_add(entry.last_raw);
             changed = true;
+            must_persist_now = true;
         }
         if entry.last_raw != c.bytes || entry.absent_polls != 0 {
             changed = true;
@@ -243,10 +249,13 @@ fn merge_kernel_counters(
             bytes: total,
         });
     }
+    if !to_prune.is_empty() {
+        must_persist_now = true;
+    }
     for key in to_prune {
         counters.remove(&key);
     }
-    (out, changed)
+    (out, changed, must_persist_now)
 }
 
 pub struct KernelNftManager {
@@ -279,11 +288,13 @@ impl KernelNftManager {
         self.sync_with_egress(ports, &EgressGuard::default()).await
     }
 
-    fn persist_locked(&self, guard: &NftKernelState) -> Result<()> {
+    fn persist_locked(&self, guard: &mut NftKernelState) -> Result<()> {
         let json = serde_json::to_string(guard)
             .map_err(|e| anyhow::anyhow!("序列化内核 nft 状态失败: {e}"))?;
         write_file_atomic(&self.state_path, json.as_bytes())
-            .map_err(|e| anyhow::anyhow!("持久化内核 nft 状态失败: {e}"))
+            .map_err(|e| anyhow::anyhow!("持久化内核 nft 状态失败: {e}"))?;
+        guard.last_counter_persist = Some(std::time::Instant::now());
+        Ok(())
     }
 
     /// Raw counters currently in the table. Missing table = empty;
@@ -364,7 +375,7 @@ impl KernelNftManager {
         settle_kernel_counters(&mut guard.counters, &captured);
         guard.signature = sig;
         guard.epoch = random_epoch();
-        if let Err(err) = self.persist_locked(&guard) {
+        if let Err(err) = self.persist_locked(&mut guard) {
             warn!(%err, "failed to persist kernel nft counter offsets");
             if warning.is_empty() {
                 warning = err.to_string();
@@ -404,7 +415,7 @@ impl KernelNftManager {
         }
         settle_kernel_counters(&mut guard.counters, &captured);
         guard.signature.clear();
-        if let Err(err) = self.persist_locked(&guard) {
+        if let Err(err) = self.persist_locked(&mut guard) {
             warn!(%err, "failed to persist kernel nft counter offsets");
             if warning.is_empty() {
                 warning = err.to_string();
@@ -422,9 +433,14 @@ impl KernelNftManager {
         let last_err = self.last_error.lock().await.clone();
         match self.capture_raw_counters().await {
             Ok(raw) => {
-                let (counters, changed) = merge_kernel_counters(&mut guard.counters, &raw);
-                if changed {
-                    if let Err(err) = self.persist_locked(&guard) {
+                let (counters, changed, must_persist_now) =
+                    merge_kernel_counters(&mut guard.counters, &raw);
+                let due_for_persist = must_persist_now
+                    || guard
+                        .last_counter_persist
+                        .is_none_or(|t| t.elapsed() >= KERNEL_COUNTER_PERSIST_INTERVAL);
+                if changed && due_for_persist {
+                    if let Err(err) = self.persist_locked(&mut guard) {
                         warn!(%err, "failed to persist kernel nft counter state");
                     }
                 }
@@ -433,7 +449,7 @@ impl KernelNftManager {
             Err(err) => {
                 // Still report settled totals: the panel can bill the
                 // known tail even while the table is unreadable.
-                let (counters, _) = merge_kernel_counters(&mut guard.counters, &[]);
+                let (counters, _, _) = merge_kernel_counters(&mut guard.counters, &[]);
                 (counters, epoch, false, err.to_string())
             }
         }
@@ -1444,23 +1460,23 @@ search localdomain
             }]
         };
         let mut counters = BTreeMap::new();
-        let (samples, changed) = merge_kernel_counters(&mut counters, &raw(1000));
+        let (samples, changed, _) = merge_kernel_counters(&mut counters, &raw(1000));
         assert_eq!(samples[0].bytes, 1000);
         assert!(changed);
         // Re-apply flush: settle captured 1200, raw restarts at 50.
         settle_kernel_counters(&mut counters, &raw(1200));
-        let (samples, _) = merge_kernel_counters(&mut counters, &raw(50));
+        let (samples, _, _) = merge_kernel_counters(&mut counters, &raw(50));
         assert_eq!(samples[0].bytes, 1250);
         // Counter vanishes (remove): settled-only total still emitted.
         settle_kernel_counters(&mut counters, &raw(80));
-        let (samples, _) = merge_kernel_counters(&mut counters, &[]);
+        let (samples, _, _) = merge_kernel_counters(&mut counters, &[]);
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].bytes, 1280);
         // Capture missing entirely: last_raw settles, history kept.
         let mut counters = BTreeMap::new();
         let _ = merge_kernel_counters(&mut counters, &raw(500));
         settle_kernel_counters(&mut counters, &[]);
-        let (samples, _) = merge_kernel_counters(&mut counters, &[]);
+        let (samples, _, _) = merge_kernel_counters(&mut counters, &[]);
         assert_eq!(samples[0].bytes, 500);
     }
 

@@ -49,13 +49,8 @@ async fn collect_metrics_blocking(
     .flatten()
 }
 
-fn load_replay_guard(path: &Path) -> ReplayGuard {
-    let mut guard = ReplayGuard::new(REPLAY_GUARD_CAPACITY);
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return guard;
-    };
-    let nonces: Vec<[u8; 12]> = raw
-        .lines()
+fn parse_replay_nonces(raw: &str) -> Vec<[u8; 12]> {
+    raw.lines()
         .filter_map(|line| {
             let trimmed = line.trim();
             if trimmed.len() != 24 {
@@ -69,8 +64,15 @@ fn load_replay_guard(path: &Path) -> ReplayGuard {
             nonce.copy_from_slice(&bytes);
             Some(nonce)
         })
-        .collect();
-    guard.restore_nonces(nonces);
+        .collect()
+}
+
+fn load_replay_guard(path: &Path) -> ReplayGuard {
+    let mut guard = ReplayGuard::new(REPLAY_GUARD_CAPACITY);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return guard;
+    };
+    guard.restore_nonces(parse_replay_nonces(&raw));
     guard
 }
 
@@ -100,15 +102,31 @@ const REPLAY_COMPACT_LINES: usize = REPLAY_GUARD_CAPACITY * 2;
 
 impl ReplayPersister {
     fn new(path: PathBuf) -> Self {
-        let lines = std::fs::read_to_string(&path)
-            .map(|raw| raw.lines().count())
-            .unwrap_or(0);
+        // Seed `journaled` from the existing file on startup so the first
+        // accepted panel message after a restart only appends the new nonce
+        // instead of re-appending up to REPLAY_GUARD_CAPACITY loaded nonces.
+        let (lines, journaled) = match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let lines = raw.lines().count();
+                let mut seen = std::collections::HashSet::new();
+                let mut q = std::collections::VecDeque::new();
+                for n in parse_replay_nonces(&raw) {
+                    if seen.insert(n) {
+                        q.push_back(n);
+                        while q.len() > REPLAY_GUARD_CAPACITY {
+                            if let Some(evicted) = q.pop_front() {
+                                seen.remove(&evicted);
+                            }
+                        }
+                    }
+                }
+                (lines, q)
+            }
+            Err(_) => (0, std::collections::VecDeque::new()),
+        };
         Self {
             path,
-            mu: Mutex::new(ReplayJournalState {
-                lines,
-                journaled: std::collections::VecDeque::new(),
-            }),
+            mu: Mutex::new(ReplayJournalState { lines, journaled }),
         }
     }
 
@@ -134,37 +152,47 @@ impl ReplayPersister {
             return;
         }
         if state.lines + delta.len() >= REPLAY_COMPACT_LINES {
-            // Compact: rewrite with exactly the live set.
+            // Compact: rewrite with exactly the live set off the async loop.
             let mut out = String::new();
             for nonce in &nonces {
                 out.push_str(&hex::encode(nonce));
                 out.push('\n');
             }
-            match crate::config::write_file_atomic(&self.path, out.as_bytes()) {
-                Ok(()) => {
+            let path = self.path.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::config::write_file_atomic(&path, out.as_bytes())
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
                     state.lines = nonces.len();
                     state.journaled = nonces.into_iter().collect();
                 }
-                Err(e) => warn!(%e, "failed to compact agent replay journal"),
+                Ok(Err(e)) => warn!(%e, "failed to compact agent replay journal"),
+                Err(e) => warn!(%e, "replay journal compact task panicked"),
             }
             return;
         }
-        use std::io::Write;
         let mut out = String::new();
         for nonce in &delta {
             out.push_str(&hex::encode(nonce));
             out.push('\n');
         }
-        let appended = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| {
-                f.write_all(out.as_bytes())?;
-                f.sync_data()
-            });
+        let path = self.path.clone();
+        let appended = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| {
+                    f.write_all(out.as_bytes())?;
+                    f.sync_data()
+                })
+        })
+        .await;
         match appended {
-            Ok(()) => {
+            Ok(Ok(())) => {
                 state.lines += delta.len();
                 for nonce in delta {
                     state.journaled.push_back(nonce);
@@ -173,7 +201,8 @@ impl ReplayPersister {
                     }
                 }
             }
-            Err(e) => warn!(%e, "failed to persist agent replay guard"),
+            Ok(Err(e)) => warn!(%e, "failed to persist agent replay guard"),
+            Err(e) => warn!(%e, "replay journal append task panicked"),
         }
     }
 }
@@ -1360,6 +1389,23 @@ mod tests {
         let loaded = load_replay_guard(&path);
         assert!(loaded.export_nonces().contains(&[7u8; 12]));
         assert!(loaded.export_nonces().contains(&[8u8; 12]));
+
+        // Simulated restart: a fresh ReplayPersister seeded from disk
+        // must NOT re-append the 2 existing nonces on the first new message.
+        let restarted_guard = Arc::new(Mutex::new(loaded));
+        let restarted_persister = ReplayPersister::new(path.clone());
+        assert!(restarted_guard
+            .lock()
+            .await
+            .check_and_record(Utc::now().timestamp_millis(), [9u8; 12])
+            .is_ok());
+        restarted_persister.save(&restarted_guard).await;
+        let raw_after_restart = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            raw_after_restart.lines().count(),
+            3,
+            "restarted persister must append only the 1 new nonce: {raw_after_restart}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

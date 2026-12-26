@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v4.3.9 (2026-12-26)
+
+- TLS 自签证书自动生成与指纹固定（`certMode = "self"`）：纯 Rust 生成 X.509 v3 ECDSA P-256 自签证书与 PKCS#8 私钥（含 SAN/BasicConstraints/EKU serverAuth），保存入站自动签发并写入 `certFingerprint` 供客户端固定校验（pinSHA256），Xray 与 sing-box 自动下发 `self-cert-in-*.pem` / `self-key-in-*.pem`，入站列表接口自动掩码私钥，切换证书模式自动清理
+- 协议与安全加固：
+  - Xray 纯链式中转入站（`outbound_id > 0` 且无直连分流）不再触发中转节点本地 `IPOnDemand` DNS 解析（纯中转节点使用 `AsIs`，混合节点将 `ALWAYS_FORBIDDEN_CIDRS` 精确限定到可直连入站），避免中转 DNS 泄漏/污染
+  - sing-box 客户端订阅 Shadowsocks 自动将 `chacha20-poly1305` / `xchacha20-poly1305` 规范为 `chacha20-ietf-poly1305` / `xchacha20-ietf-poly1305`
+  - `totp_disable` 与 `totp_setup_confirm` 对齐：原子删除 2FA 并轮换 `token_version` 吊销其他会话，同时为当前会话重签 Cookie/JWT
+  - Cookie CSRF 防护新增 `Referer` 回退校验（缺失 `Origin` 时验证 `Referer` 同源性，拒绝跨站或非 http(s) Referer）
+  - 服务监控 `http`/`https` 探测保留完整 URL 路径，且面板本机执行（`node_id = 0`）改为真实 `state.http`（含 SSRF 防护与 `statusCode` 记录）而非裸 TCP 探测
+- 面板与 Agent 性能与并发优化：
+  - 面板：`process_system_info` 与 `open_subscription` 落盘/渲染下沉至 `spawn_blocking`，拉取订阅不再跨 `.await` 持有连接池且免去重复 60s 内的 `BEGIN IMMEDIATE` 写锁；`tunnel_list`/`tunnel_get` 合并 `chain_tunnel` 批量查询消除 5N+1 SQL；删除隧道清理 `failover` 锁与 `ENTRY_PROBE_CACHE`（并增加 TTL 淘汰）
+  - Agent：常规 10s 计数器轮询 `last_raw` 落盘节流至 60s（启动首次、apply/clear/settle、回退、裁剪仍立即 `fsync`），磁盘写入降低 6 倍；`StatsSettlement` 增加已删除订阅过期裁剪；`ReplayPersister` 启动预热 `journaled` 队列并将写盘移出 WS 异步循环，重启不再重复追加历史 nonce
+
 - v4.3.8 全量源码安全审计、内核协议参数优化（结合 `233boy/sing-box` 规范）与运行时 Bug 修复：
   - **sing-box 与多内核协议优化**：`sing-box >= 1.14` 自动采用顶层 `certificate_providers`（消除 inline ACME 弃用警告），补齐 `dns` + `route.default_domain_resolver` 与 `direct` 出站 `udp_fragment: true`；修复 `route.rules` 中全局无策略 `resolve` 排在 `sniff` 与入站 `outbound_ip_strategy` 前导致策略失效和重复解析的问题；禁止 AnyTLS 渲染不支持的 `fallback` 字段，修复不可用链式目标在 `sing-box 1.13+` 输出已移除的 `block` 出站导致启动崩溃；Xray `freedom` 出站增加 TCP Keep-Alive 与 `tcpNoDelay` 调优；修复 Mieru 协议类型与 `portRange` 防火墙端口遗漏，禁止 UDP 协议（TUIC/WireGuard）绑定 TCP SNI mux
   - **客户端订阅参数对齐**：移除 sing-box 客户端 Hysteria2 出站中会导致严格解码崩溃的服务端字段 `ignore_client_bandwidth`；修复 sing-box VLESS/VMess 输出无效 `packet_encoding: "none"`；WebSocket `maxEarlyData` 默认补齐 `Sec-WebSocket-Protocol`；修复 Reality `realityShortId` 与逗号分隔 `shortIds` 同步；移除 Mieru 客户端订阅中误透传的服务端 `listen` 字段

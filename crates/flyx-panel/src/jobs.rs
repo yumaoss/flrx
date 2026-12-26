@@ -1188,6 +1188,15 @@ async fn probe_latency_test_points(state: &AppState) {
 static ENTRY_PROBE_CACHE: std::sync::Mutex<Option<HashMap<i64, (i64, f64, f64, bool)>>> =
     std::sync::Mutex::new(None);
 const ENTRY_PROBE_MIN_INTERVAL_MS: i64 = 30_000;
+const ENTRY_PROBE_EVICT_AFTER_MS: i64 = 300_000;
+
+/// Drop a deleted tunnel's cached probe entry immediately.
+pub fn remove_entry_probe_cache(tunnel_id: i64) {
+    let mut guard = ENTRY_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(&tunnel_id);
+    }
+}
 
 async fn probe_entry_exit(
     state: &AppState,
@@ -1311,9 +1320,11 @@ async fn probe_entry_exit(
     };
     {
         let mut guard = ENTRY_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get_or_insert_with(HashMap::new)
-            .insert(tunnel_id, (now, result.0, result.1, result.2));
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.insert(tunnel_id, (now, result.0, result.1, result.2));
+        if map.len() > 64 {
+            map.retain(|_, (ts, _, _, _)| now.saturating_sub(*ts) <= ENTRY_PROBE_EVICT_AFTER_MS);
+        }
     }
     result
 }

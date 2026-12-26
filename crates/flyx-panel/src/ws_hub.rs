@@ -1213,126 +1213,136 @@ async fn process_system_info(state: &crate::state::AppState, node_id: i64, info:
                 None => (!host_sig.is_empty(), !ver_sig.is_empty()),
             }
         };
-        let mut recorded_metric_ts: Option<i64> = None;
-
-        if let Ok(mut conn) = state.db.get() {
-            if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-                let now_sec = Utc::now().timestamp();
-                let bucket = (now_sec / 600) * 600;
-                let cur_in = info.bytes_received as i64;
-                let cur_out = info.bytes_transmitted as i64;
-                let cur_uptime = info.uptime as i64;
-                let prev_base: Option<(i64, i64, i64)> = tx
-                    .query_row(
-                        "SELECT in_bytes, out_bytes, uptime FROM node_traffic_baseline WHERE node_id = ?1",
-                        params![node_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten();
-                if let Some((prev_in, prev_out, prev_uptime)) = prev_base {
-                    let (d_in, d_out) = if cur_uptime < prev_uptime {
-                        (cur_in.max(0), cur_out.max(0))
-                    } else {
-                        (
-                            cur_in.saturating_sub(prev_in).max(0),
-                            cur_out.saturating_sub(prev_out).max(0),
+        let db = state.db.clone();
+        let info_for_db = info.clone();
+        let recorded_metric_ts: Option<i64> = tokio::task::spawn_blocking(move || {
+            let mut recorded: Option<i64> = None;
+            if let Ok(mut conn) = db.get() {
+                if let Ok(tx) =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                {
+                    let now_sec = Utc::now().timestamp();
+                    let bucket = (now_sec / 600) * 600;
+                    let cur_in = info_for_db.bytes_received as i64;
+                    let cur_out = info_for_db.bytes_transmitted as i64;
+                    let cur_uptime = info_for_db.uptime as i64;
+                    let prev_base: Option<(i64, i64, i64)> = tx
+                        .query_row(
+                            "SELECT in_bytes, out_bytes, uptime FROM node_traffic_baseline WHERE node_id = ?1",
+                            params![node_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
-                    };
-                    if d_in > 0 || d_out > 0 {
-                        let _ = tx.execute(
-                            "INSERT INTO node_traffic_sample (node_id, bucket, in_bytes, out_bytes)
-                             VALUES (?1, ?2, ?3, ?4)
-                             ON CONFLICT(node_id, bucket) DO UPDATE SET
-                                in_bytes = in_bytes + excluded.in_bytes,
-                                out_bytes = out_bytes + excluded.out_bytes",
-                            params![node_id, bucket, d_in, d_out],
-                        );
+                        .optional()
+                        .ok()
+                        .flatten();
+                    if let Some((prev_in, prev_out, prev_uptime)) = prev_base {
+                        let (d_in, d_out) = if cur_uptime < prev_uptime {
+                            (cur_in.max(0), cur_out.max(0))
+                        } else {
+                            (
+                                cur_in.saturating_sub(prev_in).max(0),
+                                cur_out.saturating_sub(prev_out).max(0),
+                            )
+                        };
+                        if d_in > 0 || d_out > 0 {
+                            let _ = tx.execute(
+                                "INSERT INTO node_traffic_sample (node_id, bucket, in_bytes, out_bytes)
+                                 VALUES (?1, ?2, ?3, ?4)
+                                 ON CONFLICT(node_id, bucket) DO UPDATE SET
+                                    in_bytes = in_bytes + excluded.in_bytes,
+                                    out_bytes = out_bytes + excluded.out_bytes",
+                                params![node_id, bucket, d_in, d_out],
+                            );
+                        }
                     }
-                }
-                let _ = tx.execute(
-                    "INSERT INTO node_traffic_baseline (node_id, in_bytes, out_bytes, uptime, timestamp)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(node_id) DO UPDATE SET
-                        in_bytes = excluded.in_bytes,
-                        out_bytes = excluded.out_bytes,
-                        uptime = excluded.uptime,
-                        timestamp = excluded.timestamp",
-                    params![node_id, cur_in, cur_out, cur_uptime, now],
-                );
+                    let _ = tx.execute(
+                        "INSERT INTO node_traffic_baseline (node_id, in_bytes, out_bytes, uptime, timestamp)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(node_id) DO UPDATE SET
+                            in_bytes = excluded.in_bytes,
+                            out_bytes = excluded.out_bytes,
+                            uptime = excluded.uptime,
+                            timestamp = excluded.timestamp",
+                        params![node_id, cur_in, cur_out, cur_uptime, now],
+                    );
 
-                if host_changed {
-                    if let Some(host) = &info.host {
+                    if host_changed {
+                        if let Some(host) = &info_for_db.host {
+                            let _ = tx.execute(
+                                "UPDATE node SET host_os = ?1, host_kernel = ?2, host_arch = ?3, host_cpu_name = ?4, host_virtualization = ?5, updated_time = ?6 WHERE id = ?7",
+                                params![
+                                    host.os,
+                                    host.kernel,
+                                    host.arch,
+                                    host.cpu_name,
+                                    host.virtualization,
+                                    now,
+                                    node_id
+                                ],
+                            );
+                        }
+                    }
+                    if ver_changed {
+                        if let Some(ver) = &info_for_db.agent_version {
+                            let _ = tx.execute(
+                                "UPDATE node SET version = ?1 WHERE id = ?2",
+                                params![ver, node_id],
+                            );
+                        }
+                    }
+                    let last_ts = match cached_last_ts {
+                        Some(ts) => ts,
+                        None => tx
+                            .query_row(
+                                "SELECT COALESCE(MAX(timestamp), 0) FROM node_metric WHERE node_id = ?1",
+                                params![node_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0),
+                    };
+                    if now - last_ts >= 15_000 {
+                        let swap_usage = if info_for_db.swap_total > 0 {
+                            (info_for_db.swap_used.min(info_for_db.swap_total) as f64
+                                / info_for_db.swap_total as f64)
+                                * 100.0
+                        } else {
+                            0.0
+                        };
                         let _ = tx.execute(
-                            "UPDATE node SET host_os = ?1, host_kernel = ?2, host_arch = ?3, host_cpu_name = ?4, host_virtualization = ?5, updated_time = ?6 WHERE id = ?7",
+                            "INSERT INTO node_metric (node_id, timestamp, cpu_usage, memory_usage, disk_usage, net_in_bytes, net_out_bytes, net_in_speed, net_out_speed, load1, load5, load15, tcp_conns, udp_conns, uptime, swap_usage, process_count)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                             params![
-                                host.os,
-                                host.kernel,
-                                host.arch,
-                                host.cpu_name,
-                                host.virtualization,
+                                node_id,
                                 now,
-                                node_id
+                                info_for_db.cpu_usage,
+                                info_for_db.memory_usage,
+                                info_for_db.disk_usage,
+                                info_for_db.bytes_received as i64,
+                                info_for_db.bytes_transmitted as i64,
+                                info_for_db.net_in_speed,
+                                info_for_db.net_out_speed,
+                                info_for_db.load1,
+                                info_for_db.load5,
+                                info_for_db.load15,
+                                info_for_db.tcp_conns,
+                                info_for_db.udp_conns,
+                                info_for_db.uptime as i64,
+                                swap_usage,
+                                info_for_db.process_count.max(0)
                             ],
                         );
+                        recorded = Some(now);
+                    } else if cached_last_ts.is_none() {
+                        recorded = Some(last_ts);
                     }
+                    let _ = tx.commit();
                 }
-                if ver_changed {
-                    if let Some(ver) = &info.agent_version {
-                        let _ = tx.execute(
-                            "UPDATE node SET version = ?1 WHERE id = ?2",
-                            params![ver, node_id],
-                        );
-                    }
-                }
-                let last_ts = match cached_last_ts {
-                    Some(ts) => ts,
-                    None => tx
-                        .query_row(
-                            "SELECT COALESCE(MAX(timestamp), 0) FROM node_metric WHERE node_id = ?1",
-                            params![node_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0),
-                };
-                if now - last_ts >= 15_000 {
-                    let swap_usage = if info.swap_total > 0 {
-                        (info.swap_used.min(info.swap_total) as f64 / info.swap_total as f64)
-                            * 100.0
-                    } else {
-                        0.0
-                    };
-                    let _ = tx.execute(
-                        "INSERT INTO node_metric (node_id, timestamp, cpu_usage, memory_usage, disk_usage, net_in_bytes, net_out_bytes, net_in_speed, net_out_speed, load1, load5, load15, tcp_conns, udp_conns, uptime, swap_usage, process_count)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                        params![
-                            node_id,
-                            now,
-                            info.cpu_usage,
-                            info.memory_usage,
-                            info.disk_usage,
-                            info.bytes_received as i64,
-                            info.bytes_transmitted as i64,
-                            info.net_in_speed,
-                            info.net_out_speed,
-                            info.load1,
-                            info.load5,
-                            info.load15,
-                            info.tcp_conns,
-                            info.udp_conns,
-                            info.uptime as i64,
-                            swap_usage,
-                            info.process_count.max(0)
-                        ],
-                    );
-                    recorded_metric_ts = Some(now);
-                } else if cached_last_ts.is_none() {
-                    recorded_metric_ts = Some(last_ts);
-                }
-                let _ = tx.commit();
             }
-        }
+            recorded
+        })
+        .await
+        .ok()
+        .flatten();
         if host_changed || ver_changed {
             state
                 .ws

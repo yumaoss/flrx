@@ -14,7 +14,7 @@ use chrono::Utc;
 use flyx_common::nft::{parse_multi_target, parse_single_target};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::time::Duration;
 
 type TunnelExistingRow = (i64, f64, i64, i64, String, String, String, i64);
@@ -31,7 +31,7 @@ pub async fn tunnel_list(State(state): State<AppState>) -> ApiResult {
         Err(e) => return err_code(-2, e.to_string()),
     };
 
-    let rows: Vec<Value> = stmt
+    let tunnels: Vec<TunnelRowTuple> = stmt
         .query_map([], |r| {
             let id: i64 = r.get(0)?;
             let name: String = r.get(1)?;
@@ -52,12 +52,58 @@ pub async fn tunnel_list(State(state): State<AppState>) -> ApiResult {
             ))
         })
         .ok()
-        .map(|it| {
-            it.flatten()
-                .map(|t| build_tunnel_json(&conn, t))
-                .collect()
-        })
+        .map(|it| it.flatten().collect())
         .unwrap_or_default();
+
+    // Batch-load all chain_tunnel + node metadata in a single query instead
+    // of issuing 5 SQL queries per tunnel (eliminating 5N+1 overhead).
+    type ChainRow = (String, i64, i64, Value, bool, String);
+    let mut chains_by_tunnel: HashMap<i64, Vec<ChainRow>> = HashMap::new();
+    if let Ok(mut cstmt) = conn.prepare(
+        "SELECT ct.tunnel_id, COALESCE(ct.chain_type, '1'), COALESCE(ct.inx, 0), ct.node_id,
+                COALESCE(ct.protocol, 'nft'), COALESCE(ct.strategy, 'fifo'), COALESCE(ct.connect_ip, ''),
+                n.port, COALESCE(n.forward_mode, 'agent'), COALESCE(n.name, '')
+         FROM chain_tunnel ct LEFT JOIN node n ON n.id = ct.node_id
+         ORDER BY ct.tunnel_id ASC, COALESCE(ct.inx, 0) ASC, ct.id ASC",
+    ) {
+        if let Ok(it) = cstmt.query_map([], |r| {
+            let tid: i64 = r.get(0)?;
+            let chain_type: String = r.get(1)?;
+            let c_inx: i64 = r.get(2)?;
+            let node_id: i64 = r.get(3)?;
+            let protocol: String = r.get(4)?;
+            let strategy: String = r.get(5)?;
+            let connect_ip: String = r.get(6)?;
+            let port_range: String = r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "1-65535".into());
+            let forward_mode: String = r.get(8)?;
+            let node_name: String = r.get(9)?;
+            let item = json!({
+                "nodeId": node_id,
+                "protocol": protocol,
+                "strategy": strategy,
+                "connectIp": connect_ip,
+                "chainType": chain_type.parse::<i64>().unwrap_or(1),
+                "inx": c_inx,
+                "portRange": port_range,
+            });
+            Ok((tid, chain_type, c_inx, node_id, item, forward_mode == "external", node_name))
+        }) {
+            for (tid, chain_type, c_inx, node_id, item, is_ext, node_name) in it.flatten() {
+                chains_by_tunnel
+                    .entry(tid)
+                    .or_default()
+                    .push((chain_type, c_inx, node_id, item, is_ext, node_name));
+            }
+        }
+    }
+
+    let rows: Vec<Value> = tunnels
+        .into_iter()
+        .map(|t| {
+            let chain_rows = chains_by_tunnel.remove(&t.0).unwrap_or_default();
+            build_tunnel_json_from_rows(t, chain_rows)
+        })
+        .collect();
 
     ok(json!(rows))
 }
@@ -79,42 +125,67 @@ type TunnelRowTuple = (
 );
 
 fn build_tunnel_json(conn: &rusqlite::Connection, t: TunnelRowTuple) -> Value {
-    let (id, name, ratio, typ, protocol, flow, status, in_ip, inx, ip_pref, probe_host, probe_port, _engine) = t;
-    let load_chain = |chain_type: &str| -> Vec<(i64, Value)> {
-        conn.prepare(
-            "SELECT COALESCE(ct.inx, 0), ct.node_id, COALESCE(ct.protocol, 'nft'), COALESCE(ct.strategy, 'fifo'), COALESCE(ct.connect_ip, ''), n.port
+    let tid = t.0;
+    let chain_rows: Vec<(String, i64, i64, Value, bool, String)> = conn
+        .prepare(
+            "SELECT COALESCE(ct.chain_type, '1'), COALESCE(ct.inx, 0), ct.node_id,
+                    COALESCE(ct.protocol, 'nft'), COALESCE(ct.strategy, 'fifo'), COALESCE(ct.connect_ip, ''),
+                    n.port, COALESCE(n.forward_mode, 'agent'), COALESCE(n.name, '')
              FROM chain_tunnel ct LEFT JOIN node n ON n.id = ct.node_id
-             WHERE ct.tunnel_id = ?1 AND ct.chain_type = ?2 ORDER BY COALESCE(ct.inx, 0) ASC, ct.id ASC",
+             WHERE ct.tunnel_id = ?1
+             ORDER BY COALESCE(ct.inx, 0) ASC, ct.id ASC",
         )
         .ok()
         .and_then(|mut s| {
-            s.query_map(params![id, chain_type], |r| {
-                let c_inx: i64 = r.get(0)?;
-                Ok((
-                    c_inx,
-                    json!({
-                        "nodeId": r.get::<_, i64>(1)?,
-                        "protocol": r.get::<_, String>(2)?,
-                        "strategy": r.get::<_, String>(3)?,
-                        "connectIp": r.get::<_, String>(4)?,
-                        "chainType": chain_type.parse::<i64>().unwrap_or(1),
-                        "inx": c_inx,
-                        "portRange": r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "1-65535".into()),
-                    }),
-                ))
+            s.query_map(params![tid], |r| {
+                let chain_type: String = r.get(0)?;
+                let c_inx: i64 = r.get(1)?;
+                let node_id: i64 = r.get(2)?;
+                let protocol: String = r.get(3)?;
+                let strategy: String = r.get(4)?;
+                let connect_ip: String = r.get(5)?;
+                let port_range: String =
+                    r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "1-65535".into());
+                let forward_mode: String = r.get(7)?;
+                let node_name: String = r.get(8)?;
+                let item = json!({
+                    "nodeId": node_id,
+                    "protocol": protocol,
+                    "strategy": strategy,
+                    "connectIp": connect_ip,
+                    "chainType": chain_type.parse::<i64>().unwrap_or(1),
+                    "inx": c_inx,
+                    "portRange": port_range,
+                });
+                Ok((chain_type, c_inx, node_id, item, forward_mode == "external", node_name))
             })
             .ok()
             .map(|it| it.flatten().collect())
         })
-        .unwrap_or_default()
-    };
+        .unwrap_or_default();
+    build_tunnel_json_from_rows(t, chain_rows)
+}
 
-    let in_nodes: Vec<Value> = load_chain("1").into_iter().map(|(_, v)| v).collect();
-    let out_nodes: Vec<Value> = load_chain("3").into_iter().map(|(_, v)| v).collect();
-
+fn build_tunnel_json_from_rows(
+    t: TunnelRowTuple,
+    chain_rows: Vec<(String, i64, i64, Value, bool, String)>,
+) -> Value {
+    let (id, name, ratio, typ, protocol, flow, status, in_ip, inx, ip_pref, probe_host, probe_port, _engine) = t;
+    let mut in_nodes: Vec<Value> = Vec::new();
+    let mut out_nodes: Vec<Value> = Vec::new();
     let mut chain_grouped: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
-    for (c_inx, v) in load_chain("2") {
-        chain_grouped.entry(c_inx).or_default().push(v);
+    let mut node_meta: HashMap<i64, (bool, String)> = HashMap::new();
+
+    for (chain_type, c_inx, node_id, item, is_ext, node_name) in chain_rows {
+        if node_id > 0 {
+            node_meta.entry(node_id).or_insert((is_ext, node_name));
+        }
+        match chain_type.as_str() {
+            "1" => in_nodes.push(item),
+            "3" => out_nodes.push(item),
+            "2" => chain_grouped.entry(c_inx).or_default().push(item),
+            _ => {}
+        }
     }
     let chain_nodes: Vec<Vec<Value>> = chain_grouped.into_values().collect();
 
@@ -128,33 +199,20 @@ fn build_tunnel_json(conn: &rusqlite::Connection, t: TunnelRowTuple) -> Value {
         .and_then(|v| v.get("nodeId"))
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    let entry_external: bool = if entry_node_id > 0 {
-        conn.query_row(
-            "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
-            params![entry_node_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-            != 0
-    } else {
-        false
-    };
+    let entry_external = node_meta
+        .get(&entry_node_id)
+        .map(|(ext, _)| *ext)
+        .unwrap_or(false);
     let next_hop_id = chain_nodes
         .first()
         .and_then(|g| g.first())
         .and_then(|v| v.get("nodeId"))
         .and_then(|v| v.as_i64())
         .unwrap_or(exit_node_id);
-    let next_hop_name: String = if next_hop_id > 0 {
-        conn.query_row(
-            "SELECT COALESCE(name, '') FROM node WHERE id = ?1",
-            params![next_hop_id],
-            |r| r.get(0),
-        )
-        .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let next_hop_name = node_meta
+        .get(&next_hop_id)
+        .map(|(_, n)| n.clone())
+        .unwrap_or_default();
     let hop_count = in_nodes.len() + chain_nodes.len() + out_nodes.len();
 
     json!({
@@ -587,6 +645,8 @@ pub async fn tunnel_delete(State(state): State<AppState>, Json(req): Json<Value>
     let _ = conn.execute("DELETE FROM user_tunnel WHERE tunnel_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM tunnel_entry_failover WHERE tunnel_id = ?1", params![id]);
     let _ = conn.execute("DELETE FROM tunnel WHERE id = ?1", params![id]);
+    crate::failover::remove_tunnel_lock(id);
+    crate::jobs::remove_entry_probe_cache(id);
     ok_empty()
 }
 
@@ -773,6 +833,8 @@ pub async fn tunnel_delete_with_forwards(
         }
         (deleted_forwards, migrated, port_adjusted, nodes)
     };
+    crate::failover::remove_tunnel_lock(id);
+    crate::jobs::remove_entry_probe_cache(id);
 
     for nid in affected_nodes {
         if state.ws.is_node_online(nid).await {
@@ -808,6 +870,8 @@ pub async fn tunnel_batch_delete(
             let _ = conn.execute("DELETE FROM user_tunnel WHERE tunnel_id = ?1", params![id]);
             let _ = conn.execute("DELETE FROM tunnel_entry_failover WHERE tunnel_id = ?1", params![id]);
             let _ = conn.execute("DELETE FROM tunnel WHERE id = ?1", params![id]);
+            crate::failover::remove_tunnel_lock(id);
+            crate::jobs::remove_entry_probe_cache(id);
             success_count += 1;
         }
     }
