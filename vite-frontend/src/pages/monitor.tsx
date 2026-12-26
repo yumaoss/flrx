@@ -64,6 +64,7 @@ export function NodeMonitorDetail({
               name: String(n.name ?? ""),
               connectionStatus: n.status === 1 ? "online" : "offline",
               version: n.version,
+              external: Boolean(n.external),
             },
           ]),
       ),

@@ -82,7 +82,13 @@ import { useNodeRealtime } from "@/pages/node/use-node-realtime";
 interface MonitorViewProps {
   nodeMap: Map<
     number,
-    { id: number; name: string; connectionStatus: string; version?: string }
+    {
+      id: number;
+      name: string;
+      connectionStatus: string;
+      version?: string;
+      external?: boolean;
+    }
   >;
   onRefresh?: () => void;
   refreshing?: boolean;
@@ -634,8 +640,9 @@ export function MonitorView({
     });
   }, [nodeMap, realtimeNodeStatus]);
 
-  const onlineNodes = nodes.filter((n) => n.connectionStatus === "online");
-  const preferredNodeId = onlineNodes[0]?.id ?? nodes[0]?.id ?? 0;
+  const agentNodes = nodes.filter((n) => !n.external);
+  const onlineNodes = agentNodes.filter((n) => n.connectionStatus === "online");
+  const preferredNodeId = onlineNodes[0]?.id ?? agentNodes[0]?.id ?? 0;
 
   const resolvedServiceMonitorLimits =
     serviceMonitorLimits ?? DEFAULT_SERVICE_MONITOR_LIMITS;
@@ -1310,7 +1317,7 @@ export function MonitorView({
                     : "实时未连接"}
               </span>
               <span>
-                在线 {onlineNodes.length}/{nodes.length}
+                在线 {onlineNodes.length}/{agentNodes.length}
               </span>
               <span>
                 服务监控 成功 {monitorSummary.ok} · 失败 {monitorSummary.fail}
@@ -1337,11 +1344,11 @@ export function MonitorView({
             )}
           </div>
 
-          {nodes.length === 0 ? (
+          {agentNodes.length === 0 ? (
             <EmptyHint text="暂无服务器" />
           ) : (
             <ListGroup>
-              {nodes.map((node) => {
+              {agentNodes.map((node) => {
                 const metric = realtimeNodeMetrics[node.id] || null;
                 const isOnline = node.connectionStatus === "online";
                 const live = isOnline && metric;

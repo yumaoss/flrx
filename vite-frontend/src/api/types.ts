@@ -466,6 +466,7 @@ export interface MonitorNodeApiItem {
   name: string;
   status: number;
   version?: string;
+  external?: boolean;
   updatedTime: number;
 }
 

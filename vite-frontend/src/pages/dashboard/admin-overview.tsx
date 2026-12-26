@@ -393,7 +393,9 @@ export function AdminOverview() {
   if (loading) return <PageLoadingState message="正在加载..." />;
 
   const now = Date.now();
-  const online = nodes.filter((n) => n.status === 1).length;
+  const agentNodes = nodes.filter((n) => !n.external);
+  const externalCount = nodes.length - agentNodes.length;
+  const online = agentNodes.filter((n) => n.status === 1).length;
   const kernelDown = (i: InboundApiItem) =>
     i.enabled && !i.external && i.kernelStatus !== "running";
   const probeDown = (i: InboundApiItem) =>
@@ -426,7 +428,7 @@ export function AdminOverview() {
   const issues: Issue[] = [];
 
   for (const n of nodes) {
-    if (n.status !== 1) {
+    if (!n.external && n.status !== 1) {
       issues.push({
         kind: "offline",
         level: "danger",
@@ -564,7 +566,11 @@ export function AdminOverview() {
     .sort((a, b) => a.at - b.at)
     .slice(0, 6);
 
-  const shownNodes = [...nodes].sort((a, b) => a.status - b.status).slice(0, 8);
+  const nodeSortRank = (n: NodeApiItem) =>
+    n.external ? 2 : n.status === 1 ? 1 : 0;
+  const shownNodes = [...nodes]
+    .sort((a, b) => nodeSortRank(a) - nodeSortRank(b))
+    .slice(0, 8);
   const shownRelays = [...relays]
     .sort((a, b) => {
       const aOk = a.forwardExists && a.forwardStatus === 1 ? 1 : 0;
@@ -713,27 +719,31 @@ export function AdminOverview() {
       <div className="phone-card phone-card-fill grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-divider/80 bg-divider/70 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:grid-cols-4">
         <MetricCell
           foot={
-            nodes.length === 0
-              ? t("还没有服务器")
-              : online === nodes.length
-                ? t("全部在线")
-                : t("{count} 个离线", { count: nodes.length - online })
+            agentNodes.length === 0
+              ? externalCount > 0
+                ? t("外部入口 {count} 个", { count: externalCount })
+                : t("还没有服务器")
+              : online === agentNodes.length
+                ? externalCount > 0
+                  ? t("全部在线 · 外部入口 {count}", { count: externalCount })
+                  : t("全部在线")
+                : t("{count} 个离线", { count: agentNodes.length - online })
           }
           footRight={
-            nodes.length
-              ? `${Math.round((online / nodes.length) * 100)}%`
+            agentNodes.length
+              ? `${Math.round((online / agentNodes.length) * 100)}%`
               : undefined
           }
           footTone={
-            nodes.length > online
+            agentNodes.length > online
               ? "danger"
-              : nodes.length
+              : agentNodes.length
                 ? "success"
                 : undefined
           }
           icon={<Server className="h-3.5 w-3.5" />}
           label={t("服务器在线")}
-          total={nodes.length}
+          total={agentNodes.length}
           value={online}
           onPress={() => navigate("/node")}
         />
@@ -831,7 +841,8 @@ export function AdminOverview() {
             action={<MoreLink onPress={() => navigate("/node")} />}
             badge={
               <span className="text-xs tabular-nums text-default-400">
-                {online}/{nodes.length}
+                {online}/{agentNodes.length}
+                {externalCount > 0 ? ` · 外部 ${externalCount}` : ""}
               </span>
             }
             title={t("服务器")}
@@ -843,7 +854,8 @@ export function AdminOverview() {
             ) : (
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {shownNodes.map((n) => {
-                  const upStatus = n.status === 1;
+                  const isExternal = Boolean(n.external);
+                  const upStatus = !isExternal && n.status === 1;
                   const ip = String(n.serverIpV4 || n.serverIp || "");
                   const pair = monthTraffic[String(n.id)];
                   const monthBytes = pair ? (pair[0] || 0) + (pair[1] || 0) : 0;
@@ -869,9 +881,11 @@ export function AdminOverview() {
                         <div className="flex min-w-0 items-center gap-2">
                           <span
                             className={`h-2 w-2 shrink-0 rounded-full ${
-                              upStatus
-                                ? "bg-success ring-[3px] ring-success/20"
-                                : "bg-danger ring-[3px] ring-danger/20"
+                              isExternal
+                                ? "bg-primary ring-[3px] ring-primary/20"
+                                : upStatus
+                                  ? "bg-success ring-[3px] ring-success/20"
+                                  : "bg-danger ring-[3px] ring-danger/20"
                             }`}
                           />
                           <span className="truncate text-sm font-medium text-foreground">
@@ -880,22 +894,28 @@ export function AdminOverview() {
                         </div>
                         <span
                           className={`shrink-0 font-mono text-xs tabular-nums ${
-                            !upStatus
-                              ? "text-danger"
-                              : ms !== undefined
-                                ? ms < 80
-                                  ? "text-success"
-                                  : ms < 180
-                                    ? "text-warning-600 dark:text-warning"
-                                    : "text-danger"
-                                : "text-default-400"
+                            isExternal
+                              ? "text-primary"
+                              : !upStatus
+                                ? "text-danger"
+                                : ms !== undefined
+                                  ? ms < 80
+                                    ? "text-success"
+                                    : ms < 180
+                                      ? "text-warning-600 dark:text-warning"
+                                      : "text-danger"
+                                  : "text-default-400"
                           }`}
                         >
-                          {!upStatus
-                            ? t("离线")
-                            : ms !== undefined
-                              ? `${ms} ms`
-                              : t("在线")}
+                          {isExternal
+                            ? n.probePort
+                              ? `外部 :${n.probePort}`
+                              : t("外部入口")
+                            : !upStatus
+                              ? t("离线")
+                              : ms !== undefined
+                                ? `${ms} ms`
+                                : t("在线")}
                         </span>
                       </div>
 
