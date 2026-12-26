@@ -159,7 +159,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
             return err_code(-2, "数据库错误");
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, COALESCE(traffic_adjust_period, 0), COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0)
+            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, COALESCE(traffic_adjust_period, 0), COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0), COALESCE(allow_private_targets, 0)
              FROM node ORDER BY inx ASC, id ASC",
         ) {
             Ok(s) => s,
@@ -216,6 +216,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "downloadViaPanel": r.get::<_, i64>(39)? != 0,
                 "external": r.get::<_, String>(40)? == "external",
                 "probePort": r.get::<_, i64>(41)?,
+                "allowPrivateTargets": r.get::<_, i64>(42)? != 0,
             }), latency_targets_raw))
         }) {
             Ok(r) => r,
@@ -340,8 +341,8 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
 
     let key_id = flyx_common::crypto::ws_auth_key_id(&secret);
     if let Err(e) = conn.execute(
-        "INSERT INTO node (name, remark, expiry_time, renewal_cycle, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, created_time, updated_time, status, tcp_listen_addr, udp_listen_addr, inx, forward_mode, notify_events, region, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, download_via_panel, probe_port)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+        "INSERT INTO node (name, remark, expiry_time, renewal_cycle, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, created_time, updated_time, status, tcp_listen_addr, udp_listen_addr, inx, forward_mode, notify_events, region, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, download_via_panel, allow_private_targets, probe_port)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
         params![
             name,
             opt_str_field(&req, &["remark"]).filter(|s| !s.is_empty()),
@@ -374,6 +375,7 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
             str_field(&req, &["trafficCalc"]),
             i64_field(&req, &["trafficResetDay"], 0),
             if !is_external && bool_field(&req, &["downloadViaPanel", "download_via_panel"], false) { 1 } else { 0 },
+            if !is_external && bool_field(&req, &["allowPrivateTargets", "allow_private_targets"], false) { 1 } else { 0 },
             if is_external { probe_port } else { 0 },
         ],
     ) {
@@ -411,7 +413,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         }
     }
 
-    let (nodes_to_sync, switched_to_external): (Vec<i64>, bool) = {
+    let (nodes_to_sync, switched_to_external, private_targets_push): (Vec<i64>, bool, Option<bool>) = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -419,12 +421,13 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             Ok(t) => t,
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        let old_row: Option<(String, String, String, String, String, String, i64, String, i64)> = tx
+        let old_row: Option<(String, String, String, String, String, String, i64, String, i64, bool)> = tx
             .query_row(
                 "SELECT server_ip, COALESCE(server_ip_v4, ''), COALESCE(server_ip_v6, ''),
                         COALESCE(interface_name, ''), COALESCE(tcp_listen_addr, ''),
                         COALESCE(udp_listen_addr, ''), COALESCE(traffic_reset_day, 0),
-                        COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0)
+                        COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0),
+                        COALESCE(allow_private_targets, 0)
                  FROM node WHERE id = ?1",
                 params![id],
                 |r| {
@@ -438,6 +441,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get::<_, i64>(9)? != 0,
                     ))
                 },
             )
@@ -454,6 +458,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             old_reset_day,
             old_forward_mode,
             old_probe_port,
+            old_allow_private,
         )) = old_row
         else {
             return err_msg("服务器不存在");
@@ -581,6 +586,18 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                 params![via, id],
             );
         }
+        let mut private_targets_push: Option<bool> = None;
+        if req.get("allowPrivateTargets").is_some() || req.get("allow_private_targets").is_some() {
+            let allow_priv = !new_is_external
+                && bool_field(&req, &["allowPrivateTargets", "allow_private_targets"], false);
+            let _ = tx.execute(
+                "UPDATE node SET allow_private_targets = ?1 WHERE id = ?2",
+                params![if allow_priv { 1 } else { 0 }, id],
+            );
+            if allow_priv != old_allow_private && !new_is_external {
+                private_targets_push = Some(allow_priv);
+            }
+        }
         if req.get("trafficQuotaGb").is_some() {
             let _ = tx.execute(
                 "UPDATE node SET traffic_quota_gb = ?1, traffic_calc = ?2, traffic_reset_day = ?3 WHERE id = ?4",
@@ -683,11 +700,25 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         (
             affected.into_iter().collect(),
             new_is_external && old_forward_mode != "external",
+            private_targets_push,
         )
     };
 
     if switched_to_external {
         state.ws.evict_node(id).await;
+    } else if let Some(allow_priv) = private_targets_push {
+        if state.ws.is_node_online(id).await {
+            let _ = state
+                .ws
+                .send_command(
+                    id,
+                    "SetAllowPrivateTargets",
+                    json!({ "allowPrivateTargets": allow_priv }),
+                    Duration::from_secs(10),
+                )
+                .await;
+            let _ = sync_node_nft_forwards(&state, id).await;
+        }
     }
     for nid in nodes_to_sync {
         if nid > 0 && state.ws.is_node_online(nid).await {
@@ -1471,22 +1502,28 @@ pub async fn agent_install_script(
         return (StatusCode::FORBIDDEN, "invalid or expired install token").into_response();
     };
 
-    let (base_url_opt, secret_opt, download_via_panel) = {
+    let (base_url_opt, secret_opt, download_via_panel, allow_private_targets) = {
         let Ok(conn) = state.db.get() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
         };
         let row = conn
             .query_row(
-                "SELECT secret, COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+                "SELECT secret, COALESCE(download_via_panel, 0), COALESCE(allow_private_targets, 0) FROM node WHERE id = ?1",
                 params![node_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, i64>(2)? != 0,
+                    ))
+                },
             )
             .optional()
             .ok()
             .flatten();
-        let (secret, via_panel) = match row {
-            Some((secret, via)) => (Some(secret), via),
-            None => (None, false),
+        let (secret, via_panel, allow_priv) = match row {
+            Some((secret, via, priv_flag)) => (Some(secret), via, priv_flag),
+            None => (None, false, false),
         };
         // Panel-channel nodes prefer the direct panel address
         // (panel_direct_url, http allowed); others keep the public
@@ -1496,7 +1533,7 @@ pub async fn agent_install_script(
         } else {
             resolve_panel_public_url(&conn)
         };
-        (url, secret, via_panel)
+        (url, secret, via_panel, allow_priv)
     };
     let Some(secret) = secret_opt else {
         return (StatusCode::FORBIDDEN, "node not found").into_response();
@@ -1692,11 +1729,13 @@ fi
     } else {
         ""
     };
-    let allow_insecure_json = if scheme == "ws" {
-        ",\n  \"allow_insecure_ws\": true"
-    } else {
-        ""
-    };
+    let mut extra_config_json = String::new();
+    if scheme == "ws" {
+        extra_config_json.push_str(",\n  \"allow_insecure_ws\": true");
+    }
+    if allow_private_targets {
+        extra_config_json.push_str(",\n  \"allow_private_targets\": true");
+    }
 
     let script = build_agent_install_script(
         panel_host,
@@ -1704,7 +1743,7 @@ fi
         &secret,
         &download_block,
         insecure_ws_warning,
-        allow_insecure_json,
+        &extra_config_json,
     );
 
     // Every check passed and the script is built: consume the

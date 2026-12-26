@@ -244,6 +244,7 @@ CREATE TABLE IF NOT EXISTS node (
     traffic_adjust_period INTEGER NOT NULL DEFAULT 0,
     key_id TEXT NOT NULL DEFAULT '',
     download_via_panel INTEGER NOT NULL DEFAULT 0,
+    allow_private_targets INTEGER NOT NULL DEFAULT 0,
     probe_port INTEGER NOT NULL DEFAULT 0
 );
 
@@ -1082,6 +1083,12 @@ fn ensure_node_columns(conn: &Connection) -> Result<()> {
     if !cols.iter().any(|c| c == "download_via_panel") {
         conn.execute(
             "ALTER TABLE node ADD COLUMN download_via_panel INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "allow_private_targets") {
+        conn.execute(
+            "ALTER TABLE node ADD COLUMN allow_private_targets INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v4.3.12 (2026-12-27)
+
+- 面板新增「**允许内网转发与探测（`allowPrivateTargets`）**」节点开关：
+  - 在服务器新建/编辑弹窗即可一键开关（适用于 IX / VPC 内网中转与反测，如 `10.x` / `172.16-31.x` / `192.168.x`），无需 SSH 手改 `/etc/flyx-agent/config.json`
+  - 在线节点保存后通过 `SetAllowPrivateTargets` 指令热更新内存策略并原子写入节点本地 `config.json`（免重启、不丢连接），离线节点将在重连后自动同步开启；一键安装脚本也会自动写入 `"allow_private_targets": true`
+  - 安全边界保持不变：代理内核主动出站私网（`allow_kernel_private_egress`）仍默认拦截且不可由面板开启，云元数据与环回地址永远拦截
+
 ## v4.3.11 (2026-12-27)
 
 - 精简 `flrx-linux-arm64.tar.gz` 为 Agent 专用轻量静态包（仅含 `flyx-agent` 与 `scripts/`，体积由 ~14 MB 降至 ~4 MB，适用于甲骨文云 Ubuntu / Debian ARM64 节点）

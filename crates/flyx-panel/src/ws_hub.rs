@@ -927,6 +927,38 @@ async fn handle_node_ws(
 
     info!(node_id, "agent connected");
 
+    // If the admin enabled `allow_private_targets` for this node in the panel
+    // (e.g. while offline or prior to an agent upgrade), push `true` on connect
+    // without ever downgrading a manually configured local `true`.
+    let panel_allow_private: bool = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(allow_private_targets, 0) FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0)
+        != 0;
+    if panel_allow_private {
+        let st_priv = state.clone();
+        tokio::spawn(async move {
+            let _ = st_priv
+                .ws
+                .send_command(
+                    node_id,
+                    "SetAllowPrivateTargets",
+                    serde_json::json!({ "allowPrivateTargets": true }),
+                    Duration::from_secs(10),
+                )
+                .await;
+        });
+    }
+
     if let Some(hook) = state.ws.on_node_online.read().ok().and_then(|g| g.clone()) {
         tokio::spawn(async move {
             hook(node_id);

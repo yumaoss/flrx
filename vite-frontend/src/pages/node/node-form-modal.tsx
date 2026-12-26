@@ -224,6 +224,12 @@ export function NodeFormModal({
                       label="下载走面板通道"
                       onChange={(v) => set("downloadViaPanel", v)}
                     />
+                    <SwitchTile
+                      help="允许该节点对 RFC1918 私网目标（10.x / 172.16-31.x / 192.168.x）执行转发与反测（如 IX/VPC 内网入口联通测试）；代理内核主动出站内网仍默认拦截，云元数据与环回地址永远拦截。保存后在线节点立即生效并写入本地配置"
+                      isSelected={form.allowPrivateTargets}
+                      label="允许内网转发与探测"
+                      onChange={(v) => set("allowPrivateTargets", v)}
+                    />
                   </>
                 )}
               </div>

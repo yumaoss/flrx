@@ -35,6 +35,8 @@ export interface Node {
   statusVisible?: boolean;
   /** Agent 升级 / 内核下载经面板拉取（国内机器封 443 时用）。 */
   downloadViaPanel?: boolean;
+  /** 允许 Agent 对 RFC1918 私网目标执行转发与反测（代理内核主动私网出站仍默认拦截）。 */
+  allowPrivateTargets?: boolean;
   /** 外部入口（无 Agent）：仅作多跳隧道入口、拓扑展示与下一跳反测。 */
   external?: boolean;
   /** 外部入口被下一跳反测的 TCP 端口（0 表示不探测，仅展示拓扑）。 */
@@ -85,6 +87,7 @@ export interface NodeForm {
   publicNote: string;
   statusVisible: boolean;
   downloadViaPanel: boolean;
+  allowPrivateTargets: boolean;
   external: boolean;
   probePort: string;
   /** Typed values; "" is none. */
