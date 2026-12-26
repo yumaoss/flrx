@@ -892,17 +892,27 @@ pub async fn evaluate_failovers(state: &AppState) {
     }
 }
 
+static TUNNEL_LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
 /// Per-tunnel evaluation locks: overlapping rounds for the same
 /// tunnel are skipped, never queued.
 fn tunnel_lock(tunnel_id: i64) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
-        OnceLock::new();
-    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = TUNNEL_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .entry(tunnel_id)
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+/// Remove a deleted tunnel's lock entry so the map stays bounded over
+/// long panel lifetimes.
+pub fn remove_tunnel_lock(tunnel_id: i64) {
+    if let Some(map) = TUNNEL_LOCKS.get() {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&tunnel_id);
+    }
 }
 
 /// Reload and compare the config fingerprint; false when the row was

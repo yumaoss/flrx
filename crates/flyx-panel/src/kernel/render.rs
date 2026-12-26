@@ -4297,6 +4297,129 @@ pub(crate) fn ensure_inbound_credentials(
             // for validation to reject, never re-key silently.
             Err(_) => {}
         }
+    } else if sec_type == "tls"
+        && sec_str(security, &["certMode", "cert-mode"]).eq_ignore_ascii_case("self")
+    {
+        // Self-signed TLS certificate: generate once per (inbound, SNI)
+        // and reuse across edits so clients' pinned `certFingerprint`
+        // stays stable unless the admin changes SNI or rotates credentials.
+        let sni = resolve_sni(security).trim().to_string();
+        let existing_cert = security
+            .get("selfCertPem")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.contains("BEGIN CERTIFICATE"))
+            .map(str::to_string)
+            .or_else(|| {
+                existing_security
+                    .and_then(|e| e.get("selfCertPem"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.contains("BEGIN CERTIFICATE"))
+                    .map(str::to_string)
+            });
+        let existing_key = security
+            .get("selfKeyPem")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.contains("BEGIN PRIVATE KEY"))
+            .map(str::to_string)
+            .or_else(|| {
+                existing_security
+                    .and_then(|e| e.get("selfKeyPem"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.contains("BEGIN PRIVATE KEY"))
+                    .map(str::to_string)
+            });
+        let existing_sni = security
+            .get("selfCertSni")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                existing_security
+                    .and_then(|e| e.get("selfCertSni"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let prev_auto_fp = existing_security
+            .and_then(|e| e.get("selfCertSha256"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        if let (Some(cert_pem), Some(key_pem)) = (existing_cert, existing_key) {
+            if existing_sni.eq_ignore_ascii_case(&sni) {
+                let sha = crate::kernel::self_cert::cert_pem_sha256_hex(&cert_pem)
+                    .unwrap_or_default();
+                if security.get("selfCertPem").and_then(|v| v.as_str()) != Some(cert_pem.as_str()) {
+                    security["selfCertPem"] = json!(cert_pem);
+                    changed = true;
+                }
+                if security.get("selfKeyPem").and_then(|v| v.as_str()) != Some(key_pem.as_str()) {
+                    security["selfKeyPem"] = json!(key_pem);
+                    changed = true;
+                }
+                if security.get("selfCertSni").and_then(|v| v.as_str()) != Some(sni.as_str()) {
+                    security["selfCertSni"] = json!(sni);
+                    changed = true;
+                }
+                if !sha.is_empty() {
+                    if security.get("selfCertSha256").and_then(|v| v.as_str())
+                        != Some(sha.as_str())
+                    {
+                        security["selfCertSha256"] = json!(&sha);
+                        changed = true;
+                    }
+                    let cur_fp = sec_str(security, &["certFingerprint", "pinSHA256"]);
+                    if cur_fp.is_empty() {
+                        security["certFingerprint"] = json!(&sha);
+                        changed = true;
+                    }
+                }
+            } else {
+                let generated = crate::kernel::self_cert::generate_self_signed_tls_cert(&sni);
+                let cur_fp = sec_str(security, &["certFingerprint", "pinSHA256"]).to_string();
+                security["selfCertPem"] = json!(generated.cert_pem);
+                security["selfKeyPem"] = json!(generated.key_pem);
+                security["selfCertSni"] = json!(sni);
+                security["selfCertSha256"] = json!(&generated.sha256_hex);
+                if cur_fp.is_empty() || cur_fp.eq_ignore_ascii_case(&prev_auto_fp) {
+                    security["certFingerprint"] = json!(&generated.sha256_hex);
+                }
+                changed = true;
+            }
+        } else {
+            let generated = crate::kernel::self_cert::generate_self_signed_tls_cert(&sni);
+            let cur_fp = sec_str(security, &["certFingerprint", "pinSHA256"]).to_string();
+            security["selfCertPem"] = json!(generated.cert_pem);
+            security["selfKeyPem"] = json!(generated.key_pem);
+            security["selfCertSni"] = json!(sni);
+            security["selfCertSha256"] = json!(&generated.sha256_hex);
+            if cur_fp.is_empty() || cur_fp.eq_ignore_ascii_case(&prev_auto_fp) {
+                security["certFingerprint"] = json!(&generated.sha256_hex);
+            }
+            changed = true;
+        }
+    } else if let Some(obj) = security.as_object_mut() {
+        // Leaving certMode=self: clean up stored self-signed cert material.
+        let prev_auto_fp = obj
+            .remove("selfCertSha256")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let removed = obj.remove("selfCertPem").is_some()
+            | obj.remove("selfKeyPem").is_some()
+            | obj.remove("selfCertSni").is_some();
+        if !prev_auto_fp.is_empty() {
+            if obj
+                .get("certFingerprint")
+                .and_then(|v| v.as_str())
+                .is_some_and(|fp| fp.eq_ignore_ascii_case(&prev_auto_fp))
+            {
+                obj.remove("certFingerprint");
+            }
+            changed = true;
+        }
+        if removed {
+            changed = true;
+        }
     }
 
     changed
@@ -13107,7 +13230,11 @@ fn render_xray(
         per_ib_rules.push(expanded);
     }
     let mut strategy_outbounds: Vec<String> = Vec::new();
+    let mut extra_files: Vec<KernelFile> = Vec::new();
     let mut routing_rules: Vec<Value> = Vec::new();
+    let mut direct_inbounds: Vec<String> = Vec::new();
+    let mut has_chain_only_inbounds = false;
+    let mut has_admin_ip_rules = false;
 
     let mut xray_inbounds: Vec<Value> = inbounds
         .iter()
@@ -13283,19 +13410,51 @@ fn render_xray(
                         ib.id, ib.protocol
                     ));
                 }
-                let cert_file = sec_str(&ib.security, &["certFile", "certPath"]).trim();
-                let key_file = sec_str(&ib.security, &["keyFile", "keyPath"]).trim();
-                if cert_file.is_empty() != key_file.is_empty() {
-                    return Err(anyhow!(
-                        "入站 {} certFile 与 keyFile 必须成对填写（证书与私钥缺一不可）",
-                        ib.id
-                    ));
-                }
-                if !cert_file.is_empty() && !key_file.is_empty() {
+                if sec_str(&ib.security, &["certMode", "cert-mode"]).eq_ignore_ascii_case("self") {
+                    let (cert_pem, key_pem) = match (
+                        ib.security.get("selfCertPem").and_then(|v| v.as_str()),
+                        ib.security.get("selfKeyPem").and_then(|v| v.as_str()),
+                    ) {
+                        (Some(c), Some(k))
+                            if c.contains("BEGIN CERTIFICATE") && k.contains("BEGIN PRIVATE KEY") =>
+                        {
+                            (c.to_string(), k.to_string())
+                        }
+                        _ => {
+                            let generated =
+                                crate::kernel::self_cert::generate_self_signed_tls_cert(&sni);
+                            (generated.cert_pem, generated.key_pem)
+                        }
+                    };
+                    let cert_name = format!("self-cert-in-{}.pem", ib.id);
+                    let key_name = format!("self-key-in-{}.pem", ib.id);
+                    extra_files.push(KernelFile {
+                        name: cert_name.clone(),
+                        content: cert_pem,
+                    });
+                    extra_files.push(KernelFile {
+                        name: key_name.clone(),
+                        content: key_pem,
+                    });
                     tls_obj["certificates"] = json!([{
-                        "certificateFile": cert_file,
-                        "keyFile": key_file,
+                        "certificateFile": cert_name,
+                        "keyFile": key_name,
                     }]);
+                } else {
+                    let cert_file = sec_str(&ib.security, &["certFile", "certPath"]).trim();
+                    let key_file = sec_str(&ib.security, &["keyFile", "keyPath"]).trim();
+                    if cert_file.is_empty() != key_file.is_empty() {
+                        return Err(anyhow!(
+                            "入站 {} certFile 与 keyFile 必须成对填写（证书与私钥缺一不可）",
+                            ib.id
+                        ));
+                    }
+                    if !cert_file.is_empty() && !key_file.is_empty() {
+                        tls_obj["certificates"] = json!([{
+                            "certificateFile": cert_file,
+                            "keyFile": key_file,
+                        }]);
+                    }
                 }
                 stream["tlsSettings"] = tls_obj;
             }
@@ -13500,9 +13659,13 @@ fn render_xray(
                 }));
             }
             let mut needs_sniffing = false;
+            let mut can_exit_direct = !ib.default_block && ib.outbound_id <= 0;
             for (rule, matchers) in &per_ib_rules[idx] {
                 if !matchers.domains.is_empty() {
                     needs_sniffing = true;
+                }
+                if !matchers.ips.is_empty() {
+                    has_admin_ip_rules = true;
                 }
                 let out_tag: &str = match rule.action.as_str() {
                     "block" => "block",
@@ -13512,6 +13675,9 @@ fn render_xray(
                         .unwrap_or("direct"),
                     _ => direct_tag.as_str(),
                 };
+                if out_tag == "direct" || out_tag == direct_tag.as_str() {
+                    can_exit_direct = true;
+                }
                 let mut routing_rule = json!({
                     "type": "field",
                     "inboundTag": [&in_tag],
@@ -13536,17 +13702,22 @@ fn render_xray(
             }
             // Egress SSRF guard (private tier): after explicit admin
             // split rules (their intent), before the default outbound.
-            // RFC1918/ULA is blocked unless an admin rule above matched
-            // AND the agent-local allow_private_targets policy permits
-            // (agent nft egress guard is the final arbiter). The
-            // always-forbidden tier is a global rule ahead of every
-            // admin rule (cfg assembly) and cannot be re-opened.
-            routing_rules.push(json!({
-                "type": "field",
-                "inboundTag": [&in_tag],
-                "ip": xray_cidrs(EGRESS_PRIVATE_CIDRS),
-                "outboundTag": "block",
-            }));
+            // Only needed for inbounds that can exit directly on this
+            // node — pure-chain relay inbounds forward every destination
+            // to a downstream outbound and must not trigger IPOnDemand
+            // local DNS resolution on the relay node (which causes DNS
+            // leaks / latency / GFW pollution on transit hops).
+            if can_exit_direct {
+                direct_inbounds.push(in_tag.clone());
+                routing_rules.push(json!({
+                    "type": "field",
+                    "inboundTag": [&in_tag],
+                    "ip": xray_cidrs(EGRESS_PRIVATE_CIDRS),
+                    "outboundTag": "block",
+                }));
+            } else {
+                has_chain_only_inbounds = true;
+            }
             // Unmatched traffic: default_block wins over a default
             // chain outbound (UI keeps them exclusive); otherwise the
             // chain target, else the (possibly strategy) direct.
@@ -13699,28 +13870,42 @@ fn render_xray(
         });
     }
     // Egress SSRF guard (always-forbidden tier) ahead of every admin
-    // rule: metadata/loopback/link-local/CGNAT/reserved destinations
-    // are blocked no matter what split rules say. IPOnDemand resolves
-    // domain destinations before IP rules are evaluated, so a domain
-    // rebinding to a forbidden address matches the guard; the IP
-    // guard also matches the original destination IP when sniffing
-    // (routeOnly) supplies a spoofed SNI/Host domain.
-    all_rules.push(json!({
-        "type": "field",
-        "ip": xray_cidrs(ALWAYS_FORBIDDEN_CIDRS),
-        "outboundTag": "block",
-    }));
+    // rule for inbounds that can exit directly on this node:
+    // metadata/loopback/link-local/CGNAT/reserved destinations are
+    // blocked no matter what split rules say. When pure-chain relay
+    // inbounds coexist with direct inbounds, scope the IP rule to
+    // `direct_inbounds` so chained relay traffic does not trigger
+    // IPOnDemand local DNS lookups on the relay node; when all
+    // inbounds are pure-chain without admin IP rules, use `AsIs`.
+    if !direct_inbounds.is_empty() {
+        let mut always_rule = json!({
+            "type": "field",
+            "ip": xray_cidrs(ALWAYS_FORBIDDEN_CIDRS),
+            "outboundTag": "block",
+        });
+        if has_chain_only_inbounds {
+            always_rule["inboundTag"] = json!(direct_inbounds);
+        }
+        all_rules.push(always_rule);
+    }
     all_rules.extend(routing_rules);
+    let domain_strategy = if !direct_inbounds.is_empty() || has_admin_ip_rules {
+        "IPOnDemand"
+    } else {
+        "AsIs"
+    };
     cfg["routing"] = json!({
-        "domainStrategy": "IPOnDemand",
+        "domainStrategy": domain_strategy,
         "rules": all_rules,
     });
 
+    let mut files = vec![KernelFile {
+        name: "config.json".into(),
+        content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+    }];
+    files.extend(extra_files);
     Ok((
-        vec![KernelFile {
-            name: "config.json".into(),
-            content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
-        }],
+        files,
         vec!["run".into(), "-c".into(), "config.json".into()],
         vec![],
     ))
@@ -13746,6 +13931,7 @@ fn render_singbox(
     let mut sniff_rules: Vec<Value> = Vec::new();
     let mut route_rules: Vec<Value> = Vec::new();
     let mut cert_providers: Vec<Value> = Vec::new();
+    let mut extra_files: Vec<KernelFile> = Vec::new();
 
     // (inbounds, endpoints): WireGuard renders as an endpoint on
     // sing-box >= 1.11 (the legacy wireguard inbound is deprecated
@@ -14163,6 +14349,34 @@ fn render_singbox(
                     } else {
                         tls["acme"] = acme;
                     }
+                } else if sec_str(&ib.security, &["certMode", "cert-mode"]).eq_ignore_ascii_case("self") {
+                    let (cert_pem, key_pem) = match (
+                        ib.security.get("selfCertPem").and_then(|v| v.as_str()),
+                        ib.security.get("selfKeyPem").and_then(|v| v.as_str()),
+                    ) {
+                        (Some(c), Some(k))
+                            if c.contains("BEGIN CERTIFICATE") && k.contains("BEGIN PRIVATE KEY") =>
+                        {
+                            (c.to_string(), k.to_string())
+                        }
+                        _ => {
+                            let generated =
+                                crate::kernel::self_cert::generate_self_signed_tls_cert(&sni);
+                            (generated.cert_pem, generated.key_pem)
+                        }
+                    };
+                    let cert_name = format!("self-cert-in-{}.pem", ib.id);
+                    let key_name = format!("self-key-in-{}.pem", ib.id);
+                    extra_files.push(KernelFile {
+                        name: cert_name.clone(),
+                        content: cert_pem,
+                    });
+                    extra_files.push(KernelFile {
+                        name: key_name.clone(),
+                        content: key_pem,
+                    });
+                    tls["certificate_path"] = json!(cert_name);
+                    tls["key_path"] = json!(key_name);
                 } else {
                     let cert = sec_str(&ib.security, &["certFile", "certPath"]).trim();
                     let key = sec_str(&ib.security, &["keyFile", "keyPath"]).trim();
@@ -14565,11 +14779,13 @@ fn render_singbox(
     }
     cfg["route"] = route_obj;
 
+    let mut files = vec![KernelFile {
+        name: "config.json".into(),
+        content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+    }];
+    files.extend(extra_files);
     Ok((
-        vec![KernelFile {
-            name: "config.json".into(),
-            content: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
-        }],
+        files,
         vec!["run".into(), "-c".into(), "config.json".into()],
         vec![],
     ))
@@ -22087,5 +22303,93 @@ mod tests {
             .expect("detached sync task must keep running")
             .unwrap();
         assert!(SYNC_ALL_DEADLINE < Duration::from_secs(300));
+    }
+
+    #[test]
+    fn self_signed_tls_cert_auto_generates_pins_and_renders_both_kernels() {
+        let mut settings = json!({ "password": "pw" });
+        let mut security = json!({
+            "type": "tls",
+            "certMode": "self",
+            "sni": "self.example.com"
+        });
+        ensure_inbound_credentials("anytls", &mut settings, &mut security, None);
+        let cert_pem = security["selfCertPem"].as_str().unwrap().to_string();
+        let key_pem = security["selfKeyPem"].as_str().unwrap().to_string();
+        let fp = security["certFingerprint"].as_str().unwrap().to_string();
+        assert!(cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(key_pem.contains("BEGIN PRIVATE KEY"));
+        assert_eq!(fp.len(), 64);
+        assert_eq!(fp, security["selfCertSha256"].as_str().unwrap());
+
+        // Re-saving from frontend (which never receives selfCertPem/selfKeyPem)
+        // preserves the existing cert and fingerprint via `existing_security`.
+        let prev_security = security.clone();
+        let mut resaved_security = json!({
+            "type": "tls",
+            "certMode": "self",
+            "sni": "self.example.com"
+        });
+        ensure_inbound_credentials("anytls", &mut settings, &mut resaved_security, Some(&prev_security));
+        assert_eq!(resaved_security["certFingerprint"].as_str().unwrap(), fp);
+        assert_eq!(resaved_security["selfCertPem"].as_str().unwrap(), cert_pem);
+        assert_eq!(resaved_security["selfKeyPem"].as_str().unwrap(), key_pem);
+
+        // sing-box render emits self-cert/self-key files and wires certificate_path/key_path.
+        let mut ib_sb = sample_inbound(11, "anytls");
+        ib_sb.settings = settings.clone();
+        ib_sb.security = security.clone();
+        let (sb_files, _, _) = render_singbox(&[&ib_sb], &HashMap::new(), &empty_chain()).unwrap();
+        assert!(sb_files.iter().any(|f| f.name == "self-cert-in-11.pem" && f.content == cert_pem));
+        assert!(sb_files.iter().any(|f| f.name == "self-key-in-11.pem" && f.content == key_pem));
+        let sb_cfg: Value = serde_json::from_str(&sb_files[0].content).unwrap();
+        assert_eq!(sb_cfg["inbounds"][0]["tls"]["certificate_path"], "self-cert-in-11.pem");
+        assert_eq!(sb_cfg["inbounds"][0]["tls"]["key_path"], "self-key-in-11.pem");
+
+        // Xray render emits self-cert/self-key files and wires tlsSettings.certificates.
+        let mut ib_xr = sample_inbound(12, "vless");
+        ib_xr.settings = json!({ "uuid": "11111111-1111-1111-1111-111111111111" });
+        ib_xr.security = security.clone();
+        let (xr_files, _, _) = render_xray(&[&ib_xr], &HashMap::new(), &empty_chain()).unwrap();
+        assert!(xr_files.iter().any(|f| f.name == "self-cert-in-12.pem" && f.content == cert_pem));
+        assert!(xr_files.iter().any(|f| f.name == "self-key-in-12.pem" && f.content == key_pem));
+        let xr_cfg: Value = serde_json::from_str(&xr_files[0].content).unwrap();
+        assert_eq!(
+            xr_cfg["inbounds"][0]["streamSettings"]["tlsSettings"]["certificates"][0]["certificateFile"],
+            "self-cert-in-12.pem"
+        );
+
+        // Switching away from certMode=self clears the generated cert & auto-populated fingerprint.
+        security["certMode"] = json!("acme");
+        ensure_inbound_credentials("anytls", &mut settings, &mut security, Some(&prev_security));
+        assert!(security.get("selfCertPem").is_none());
+        assert!(security.get("selfKeyPem").is_none());
+        assert!(security.get("certFingerprint").is_none());
+    }
+
+    #[test]
+    fn xray_pure_chain_inbound_skips_local_dns_resolution() {
+        let mut t = sample_target(2, "vless", 2);
+        t.settings = json!({ "uuid": "22222222-2222-2222-2222-222222222222" });
+        let chain = ChainCtx::from_targets(vec![t], admin_cred());
+
+        // Pure-chain relay only: AsIs, no IP rules forcing relay-node DNS.
+        let mut relay = sample_inbound(1, "vless");
+        relay.outbound_id = 2;
+        let (files, _, _) = render_xray(&[&relay], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["routing"]["domainStrategy"], "AsIs");
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert!(rules.iter().all(|r| r.get("ip").is_none()), "{rules:#?}");
+
+        // Mixed direct + pure-chain: IPOnDemand kept, always-forbidden scoped to direct inbound.
+        let direct = sample_inbound(3, "vless");
+        let (files, _, _) = render_xray(&[&direct, &relay], &HashMap::new(), &chain).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        assert_eq!(cfg["routing"]["domainStrategy"], "IPOnDemand");
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let always = &rules[0];
+        assert_eq!(always["outboundTag"], "block");
+        assert_eq!(always["inboundTag"], json!(["in-3"]));
     }
 }

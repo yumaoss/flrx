@@ -186,6 +186,12 @@ fn normalize_declared_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Routine 10s counter-poll ticks only advance `last_raw`; persisting on
+/// every tick causes 360 atomic-write fsyncs/hour per node. Throttle pure
+/// `last_raw` advances to 60s while still persisting immediately on startup,
+/// apply/clear/settle, counter rollback, or prune.
+const COUNTER_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Default)]
 struct ForwardState {
     desired_plan: Option<NftForwardPlan>,
@@ -198,6 +204,7 @@ struct ForwardState {
     last_error: String,
     nft_checked: bool,
     nft_available: bool,
+    last_counter_persist: Option<std::time::Instant>,
 }
 
 fn load_persisted_state(path: &Path) -> PersistedState {
@@ -251,7 +258,7 @@ impl NftForwardManager {
         }
     }
 
-    fn persist_locked(&self, guard: &ForwardState) -> Result<()> {
+    fn persist_locked(&self, guard: &mut ForwardState) -> Result<()> {
         let persisted = PersistedState {
             plan: guard.desired_plan.clone(),
             quota_blocked_ports: guard.quota_blocked_ports.clone(),
@@ -261,7 +268,9 @@ impl NftForwardManager {
         let json = serde_json::to_string_pretty(&persisted)
             .map_err(|e| anyhow!("序列化 nft 转发状态失败: {e}"))?;
         write_file_atomic(&self.state_path, json.as_bytes())
-            .map_err(|e| anyhow!("持久化 nft 转发状态失败: {e}"))
+            .map_err(|e| anyhow!("持久化 nft 转发状态失败: {e}"))?;
+        guard.last_counter_persist = Some(std::time::Instant::now());
+        Ok(())
     }
 
     pub async fn restore_on_startup(&self) {
@@ -461,7 +470,7 @@ impl NftForwardManager {
             // Persistence failure is surfaced, not swallowed (M4). The
             // nft state is already live; the panel retrying the sync (or
             // the next apply) re-persists.
-            self.persist_locked(&guard)
+            self.persist_locked(&mut guard)
         };
         drop(_counter_guard);
         drop(_quota_guard);
@@ -533,7 +542,7 @@ impl NftForwardManager {
             guard.quota_blocked_ports.remove(&port);
         }
         guard.plan_version = guard.plan_version.saturating_add(1);
-        self.persist_locked(&guard)
+        self.persist_locked(&mut guard)
     }
 
     pub async fn clear(&self) -> Result<()> {
@@ -563,7 +572,7 @@ impl NftForwardManager {
             guard.last_applied_rules.clear();
             guard.plan_version = guard.plan_version.saturating_add(1);
             guard.last_error = join_warnings(&clear_warnings);
-            self.persist_locked(&guard)
+            self.persist_locked(&mut guard)
         };
         drop(_counter_guard);
         drop(_quota_guard);
@@ -605,15 +614,22 @@ impl NftForwardManager {
         } else {
             guard.counter_generation.clone()
         };
-        let (samples, counters_changed) =
+        let (samples, counters_changed, must_persist_now) =
             merge_counter_samples(&mut guard.counters, &raw_samples, &generation);
         // Persist last_raw too, not only settled offsets: after a
         // reboot the table is gone, and the persisted last_raw is what
         // keeps reported totals monotonic vs the panel baseline
-        // (otherwise the panel sees a rollback and re-bills).
+        // (otherwise the panel sees a rollback and re-bills). Routine
+        // monotonic advances are throttled to COUNTER_PERSIST_INTERVAL
+        // to cut disk fsync churn by 6x while still persisting immediately
+        // on startup, rollbacks/settles, and prunes.
         let mut error = guard.last_error.clone();
-        if counters_changed {
-            if let Err(err) = self.persist_locked(&guard) {
+        let due_for_persist = must_persist_now
+            || guard
+                .last_counter_persist
+                .is_none_or(|t| t.elapsed() >= COUNTER_PERSIST_INTERVAL);
+        if counters_changed && due_for_persist {
+            if let Err(err) = self.persist_locked(&mut guard) {
                 warn!(%err, "failed to persist settled nft counter offsets");
                 error = err.to_string();
             }
@@ -808,8 +824,9 @@ fn merge_counter_samples(
     counters: &mut BTreeMap<String, CounterState>,
     raw_samples: &[NftCounterSample],
     generation: &str,
-) -> (Vec<NftCounterSample>, bool) {
+) -> (Vec<NftCounterSample>, bool, bool) {
     let mut counters_changed = false;
+    let mut must_persist_now = false;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for raw in raw_samples {
@@ -823,6 +840,7 @@ fn merge_counter_samples(
             entry.offset_bytes = entry.offset_bytes.saturating_add(entry.last_raw_bytes);
             entry.offset_packets = entry.offset_packets.saturating_add(entry.last_raw_packets);
             counters_changed = true;
+            must_persist_now = true;
         }
         if entry.last_raw_bytes != raw.bytes
             || entry.last_raw_packets != raw.packets
@@ -883,10 +901,13 @@ fn merge_counter_samples(
             packets: total_packets,
         });
     }
+    if !to_prune.is_empty() {
+        must_persist_now = true;
+    }
     for key in to_prune {
         counters.remove(&key);
     }
-    (out, counters_changed)
+    (out, counters_changed, must_persist_now)
 }
 
 /// Delete conntrack entries for rules that were removed, paused, or had
@@ -1988,16 +2009,17 @@ mod tests {
                 packets: bytes / 100,
             }]
         };
-        let (samples, changed) = merge_counter_samples(&mut counters, &raw(1000), "g1");
+        let (samples, changed, _) = merge_counter_samples(&mut counters, &raw(1000), "g1");
         assert_eq!(samples[0].bytes, 1000);
         // last_raw changed -> must persist for reboot monotonicity.
         assert!(changed);
-        let (_, changed) = merge_counter_samples(&mut counters, &raw(1000), "g1");
+        let (_, changed, _) = merge_counter_samples(&mut counters, &raw(1000), "g1");
         assert!(!changed);
         // External flush: raw restarts, reported stays monotonic.
-        let (samples, changed) = merge_counter_samples(&mut counters, &raw(50), "g1");
+        let (samples, changed, must_persist) = merge_counter_samples(&mut counters, &raw(50), "g1");
         assert_eq!(samples[0].bytes, 1050);
         assert!(changed);
+        assert!(must_persist);
         assert_eq!(samples[0].generation, "g1");
     }
 
@@ -2256,7 +2278,7 @@ mod tests {
         assert_eq!(entry.offset_bytes, 150);
         assert_eq!(entry.last_raw_bytes, 0);
         // Settled-only merge emits the anchored total.
-        let (samples, _) = merge_counter_samples(&mut counters, &[], "g1");
+        let (samples, _, _) = merge_counter_samples(&mut counters, &[], "g1");
         assert_eq!(samples[0].bytes, 150);
     }
 

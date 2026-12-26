@@ -2285,3 +2285,6 @@ mod tests {
         assert_eq!(parse_reset_tz_offset_secs(Some("Mars/Olympus")), plus8);
     }
 }
+
+/// No-op on RC (topology link measurements replace legacy ENTRY_PROBE_CACHE).
+pub fn remove_entry_probe_cache(_tunnel_id: i64) {}

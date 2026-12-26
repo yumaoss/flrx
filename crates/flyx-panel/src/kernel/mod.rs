@@ -1,4 +1,5 @@
 pub mod render;
+pub mod self_cert;
 pub mod share;
 pub mod subscription;
 

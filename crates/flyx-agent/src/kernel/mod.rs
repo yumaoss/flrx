@@ -932,6 +932,9 @@ impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
 /// rollback handling). Totals reported to the panel are the sum
 /// over kernels and never decrease while this state file survives;
 /// losing it degrades to the panel's bounded rollback path.
+const STATS_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+const STATS_ABSENT_GRACE_POLLS: u32 = 18;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StatsSettlement {
     /// key: "{kernel}:{subscription_id}:{up|down}"
@@ -940,12 +943,18 @@ struct StatsSettlement {
     path: PathBuf,
     #[serde(skip)]
     dirty: bool,
+    #[serde(skip)]
+    must_persist: bool,
+    #[serde(skip)]
+    last_persisted: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct SettledCounter {
     offset: i64,
     last_raw: i64,
+    #[serde(default)]
+    absent_polls: u32,
 }
 
 impl StatsSettlement {
@@ -967,21 +976,66 @@ impl StatsSettlement {
             .or_default();
         if raw < entry.last_raw {
             entry.offset = entry.offset.saturating_add(entry.last_raw);
+            self.must_persist = true;
         }
-        if entry.last_raw != raw {
+        if entry.last_raw != raw || entry.absent_polls != 0 {
             entry.last_raw = raw;
+            entry.absent_polls = 0;
             self.dirty = true;
         }
         entry.offset.saturating_add(raw)
     }
 
-    fn persist(&mut self) {
+    /// Prune deleted/unmetered subscriptions for `kernel` after a grace
+    /// window so `stats-state.json` cannot grow unboundedly over months.
+    fn prune_inactive(&mut self, kernel: &str, active_users: &[i64]) {
+        let prefix = format!("{kernel}:");
+        let active: std::collections::HashSet<i64> = active_users.iter().copied().collect();
+        let mut to_remove: Vec<String> = Vec::new();
+        for (key, entry) in self.entries.iter_mut() {
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((sub_str, _)) = rest.split_once(':') else {
+                continue;
+            };
+            let Ok(sub_id) = sub_str.parse::<i64>() else {
+                continue;
+            };
+            if active.contains(&sub_id) {
+                continue;
+            }
+            entry.absent_polls = entry.absent_polls.saturating_add(1);
+            if entry.absent_polls > STATS_ABSENT_GRACE_POLLS {
+                to_remove.push(key.clone());
+            }
+        }
+        if !to_remove.is_empty() {
+            for k in to_remove {
+                self.entries.remove(&k);
+            }
+            self.dirty = true;
+            self.must_persist = true;
+        }
+    }
+
+    fn persist(&mut self, force: bool) {
         if !self.dirty || self.path.as_os_str().is_empty() {
+            return;
+        }
+        let due = force
+            || self.must_persist
+            || self
+                .last_persisted
+                .is_none_or(|t| t.elapsed() >= STATS_PERSIST_INTERVAL);
+        if !due {
             return;
         }
         if let Ok(json) = serde_json::to_vec(&*self) {
             if crate::config::write_file_atomic(&self.path, &json).is_ok() {
                 self.dirty = false;
+                self.must_persist = false;
+                self.last_persisted = Some(std::time::Instant::now());
             }
         }
     }
@@ -1967,7 +2021,8 @@ impl KernelManager {
             out.push((sub_id, "up", settlement.settle(ktype, sub_id, "up", traffic.up)));
             out.push((sub_id, "down", settlement.settle(ktype, sub_id, "down", traffic.down)));
         }
-        settlement.persist();
+        settlement.prune_inactive(ktype, users);
+        settlement.persist(false);
         Ok(out)
     }
 

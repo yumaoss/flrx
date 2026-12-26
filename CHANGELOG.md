@@ -1,5 +1,12 @@
 # Changelog
 
+## v4.3.9-rc26 (2026-12-26)
+
+- 同步 `v4.3.9` 全部改进（保留 `v4.1.0-rc` 拓扑与全量链路能力）：
+  - TLS 自签证书自动签发与指纹固定（`certMode = "self"`，纯 Rust X.509 v3 ECDSA P-256 + PKCS#8，自动写入 `certFingerprint`，Xray/sing-box 下发 PEM 文件，API 掩码私钥）
+  - Xray 纯链式中转 DNS 隔离、sing-box 客户端 Shadowsocks `chacha20-ietf-poly1305` 规范化、`totp_disable` 轮换 `token_version`、Cookie CSRF `Referer` 回退校验、服务监控 `http`/`https` 保留完整 URL 与面板本机真实 HTTP 探测
+  - 面板 `process_system_info` / `open_subscription` 下沉 `spawn_blocking`、消除 `tunnel_list` 5N+1 查询与 `failover` 锁泄漏；Agent 计数器 60s 落盘节流、`StatsSettlement` 裁剪、`ReplayPersister` 启动预热与异步落盘
+
 ## v4.3.8-rc25 (2026-12-26)
 
 - 同步正式线 v4.3.8：优化 sing-box（1.14+ `certificate_providers`、DNS、`udp_fragment`、路由 `sniff`/`resolve`/`outbound_ip_strategy` 顺序、AnyTLS/链式出站兼容）及 Xray/Mieru/客户端订阅参数；修复状态页主题预览沙箱逃逸 XSS、安装脚本与自升级防降级/符号链接提权、CBOR 整数溢出；修复 `cleanup_conntrack` 误杀连接、防火墙重定向 `fib daddr type local`、防火墙独立控制通道、SQLite `with_init` 与跨 `.await` 连接持有等核心 Bug

@@ -4613,7 +4613,16 @@ fn render_singbox_json_ctx(
             }
             "shadowsocks" => {
                 o.insert("type".into(), json!("shadowsocks"));
-                o.insert("method".into(), json!(node_ss_method(n)));
+                // sing-box requires IETF-prefixed AEAD ChaCha20 cipher names
+                // (`chacha20-ietf-poly1305` / `xchacha20-ietf-poly1305`),
+                // whereas `node_ss_method` keeps `chacha20-poly1305` for
+                // Clash/Mihomo compatibility.
+                let ss_method = match node_ss_method(n).as_str() {
+                    "chacha20-poly1305" => "chacha20-ietf-poly1305".to_string(),
+                    "xchacha20-poly1305" => "xchacha20-ietf-poly1305".to_string(),
+                    other => other.to_string(),
+                };
+                o.insert("method".into(), json!(ss_method));
                 o.insert("password".into(), json!(pwd));
                 if !node_udp_enabled(n) {
                     // Explicit udp=false, or the TCP-only
@@ -12072,7 +12081,7 @@ mod template_tests {
         let doc: Value = serde_json::from_str(&body).unwrap();
         let ss = doc["outbounds"].as_array().unwrap()
             .iter().find(|o| o["tag"] == "SS").unwrap();
-        assert_eq!(ss["method"], "chacha20-poly1305");
+        assert_eq!(ss["method"], "chacha20-ietf-poly1305");
         assert_eq!(ss["network"], "tcp");
         assert_eq!(ss["udp_over_tcp"], json!({ "enabled": true, "version": 1 }));
         assert_eq!(
@@ -14396,5 +14405,28 @@ mod template_tests {
             "extraHeaders": { "X-Test": "1" }, "extra_headers": { "X-Test": "2" } });
         assert!(body(&[nv.clone()], "stash").contains("# NV skipped"));
         assert!(!body(&[nv], "singbox").contains("\"NV\""));
+    }
+
+    #[test]
+    fn singbox_shadowsocks_uses_ietf_chacha20_name() {
+        let mut ss1 = plain_node("SS-ChaCha", "shadowsocks");
+        ss1.settings = json!({ "method": "chacha20-poly1305", "password": "pw1" });
+        ss1.security = json!({ "type": "none" });
+        let mut ss2 = plain_node("SS-XChaCha", "shadowsocks");
+        ss2.settings = json!({ "method": "xchacha20-poly1305", "password": "pw2" });
+        ss2.security = json!({ "type": "none" });
+
+        let sb = body(&[ss1.clone(), ss2.clone()], "singbox");
+        let parsed: Value = serde_json::from_str(&sb).unwrap();
+        let outs = parsed["outbounds"].as_array().unwrap();
+        let find_method = |tag: &str| {
+            outs.iter()
+                .find(|o| o["tag"] == tag)
+                .and_then(|o| o["method"].as_str())
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(find_method("SS-ChaCha"), "chacha20-ietf-poly1305");
+        assert_eq!(find_method("SS-XChaCha"), "xchacha20-ietf-poly1305");
     }
 }

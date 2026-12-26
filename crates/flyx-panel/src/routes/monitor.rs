@@ -1025,6 +1025,32 @@ fn split_host_port_target(target: &str, default_port: u16) -> (String, u16) {
     (t.to_string(), if default_port == 0 { 80 } else { default_port })
 }
 
+fn build_http_probe_url(typ: &str, target: &str, port: u16) -> Result<reqwest::Url, String> {
+    let t = target.trim();
+    if t.is_empty() {
+        return Err("探测目标不能为空".into());
+    }
+    let raw = if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else if typ.eq_ignore_ascii_case("https") {
+        format!("https://{t}")
+    } else {
+        format!("http://{t}")
+    };
+    let mut url = reqwest::Url::parse(&raw).map_err(|e| format!("非法 URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("仅支持 http/https 协议".into());
+    }
+    if url.port().is_none() && port > 0 {
+        let is_default =
+            (url.scheme() == "http" && port == 80) || (url.scheme() == "https" && port == 443);
+        if !is_default {
+            let _ = url.set_port(Some(port));
+        }
+    }
+    Ok(url)
+}
+
 pub async fn run_service_check(
     state: &AppState,
     service_id: i64,
@@ -1036,18 +1062,29 @@ pub async fn run_service_check(
 ) -> Value {
     let timeout_sec = timeout_sec.clamp(1, 60);
     let now = Utc::now().timestamp_millis();
+    let is_http = typ.eq_ignore_ascii_case("http") || typ.eq_ignore_ascii_case("https");
     let (host_only, eff_port) = split_host_port_target(target, port);
+    // For HTTP/HTTPS checks, preserve the full URL (including path/query and
+    // explicit port) instead of stripping it down to a bare hostname.
+    let agent_target = if is_http {
+        build_http_probe_url(typ, target, port)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| target.trim().to_string())
+    } else {
+        host_only.clone()
+    };
     // A check pinned to a node must run on that node. When it is
     // offline the result is explicitly unmeasured — never silently
     // downgraded to a panel-side TCP connect (which for ICMP would
     // also fake an ICMP result with a TCP probe to port 80).
     let node_offline = node_id > 0 && !state.ws.is_node_online(node_id).await;
-    let (success, latency_ms, err_msg_str, status) = if node_offline {
+    let (success, latency_ms, err_msg_str, status, status_code) = if node_offline {
         (
             false,
             0.0,
             "执行服务器离线，未测".to_string(),
             "offline",
+            0i64,
         )
     } else if node_id > 0 {
         match state
@@ -1058,7 +1095,7 @@ pub async fn run_service_check(
                 json!({
                     "serviceId": service_id,
                     "type": typ,
-                    "target": host_only,
+                    "target": agent_target,
                     "port": eff_port,
                     "timeout": timeout_sec * 1000,
                     "allowPrivate": true,
@@ -1075,10 +1112,66 @@ pub async fn run_service_check(
                     d.get("latencyMs").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     d.get("errorMessage").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     if ok_flag { "ok" } else { "error" },
+                    d.get("statusCode").and_then(|v| v.as_i64()).unwrap_or(0),
                 )
             }
-            Ok(r) => (false, 0.0, r.message, "error"),
-            Err(e) => (false, 0.0, e.to_string(), "error"),
+            Ok(r) => (false, 0.0, r.message, "error", 0),
+            Err(e) => (false, 0.0, e.to_string(), "error", 0),
+        }
+    } else if is_http {
+        let start = std::time::Instant::now();
+        match build_http_probe_url(typ, target, port) {
+            Ok(parsed) => {
+                let host_bad = match parsed.host_str().map(str::trim) {
+                    None | Some("") => Some("URL 缺少主机名".to_string()),
+                    Some(h) => {
+                        let bare = h.trim_start_matches('[').trim_end_matches(']');
+                        if bare.eq_ignore_ascii_case("localhost")
+                            || bare
+                                .parse::<std::net::IpAddr>()
+                                .is_ok_and(flyx_common::netsec::is_forbidden_ssrf_ip)
+                        {
+                            Some("目标地址不允许".to_string())
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(reason) = host_bad {
+                    (false, 0.0, reason, "error", 0)
+                } else {
+                    match state
+                        .http
+                        .get(parsed)
+                        .timeout(Duration::from_secs(timeout_sec.max(2)))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => {
+                            let ms = (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                            let code = resp.status().as_u16();
+                            let ok_flag = code < 500;
+                            let msg = if ok_flag {
+                                String::new()
+                            } else {
+                                format!("HTTP {}", resp.status())
+                            };
+                            (
+                                ok_flag,
+                                ms,
+                                msg,
+                                if ok_flag { "ok" } else { "error" },
+                                code as i64,
+                            )
+                        }
+                        Err(e) => {
+                            let ms = (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                            (false, ms, e.to_string(), "error", 0)
+                        }
+                    }
+                }
+            }
+            Err(e) => (false, 0.0, e, "error", 0),
         }
     } else {
         let start = std::time::Instant::now();
@@ -1091,12 +1184,12 @@ pub async fn run_service_check(
                 .await;
                 let ms = (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
                 match ok_res {
-                    Ok(Ok(_)) => (true, ms, String::new(), "ok"),
-                    Ok(Err(e)) => (false, ms, e.to_string(), "error"),
-                    Err(_) => (false, ms, "连接超时".into(), "error"),
+                    Ok(Ok(_)) => (true, ms, String::new(), "ok", 0),
+                    Ok(Err(e)) => (false, ms, e.to_string(), "error", 0),
+                    Err(_) => (false, ms, "连接超时".into(), "error", 0),
                 }
             }
-            Err(e) => (false, 0.0, e, "error"),
+            Err(e) => (false, 0.0, e, "error", 0),
         }
     };
 
@@ -1120,7 +1213,7 @@ pub async fn run_service_check(
         "success": if success { 1 } else { 0 },
         "status": status,
         "latencyMs": latency_ms,
-        "statusCode": 0,
+        "statusCode": status_code,
         "errorMessage": err_msg_str,
     })
 }

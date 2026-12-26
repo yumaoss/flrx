@@ -557,48 +557,99 @@ pub async fn totp_setup_confirm(
 pub async fn totp_disable(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
+    headers: HeaderMap,
     Json(req): Json<Value>,
-) -> ApiResult {
+) -> Response {
     if !state
         .check_rate_limit_ns("totp_mgmt", &auth.username, 15, 60)
         .await
     {
-        return err_code(429, "请求过于频繁，请稍后再试");
+        return err_code(429, "请求过于频繁，请稍后再试").into_response();
     }
     if let Some(remaining) = totp_attempt_locked(&state, &auth.username) {
-        return err_code(429, format!("尝试次数过多，请 {remaining} 秒后再试"));
+        return err_code(429, format!("尝试次数过多，请 {remaining} 秒后再试")).into_response();
     }
     let password = str_field(&req, &["password"]);
     let code = str_field(&req, &["code"]);
     if !check_password(&state, auth.user_id, &password).await {
         record_totp_failure(&state, &auth.username);
-        return err_msg("密码错误");
+        return err_msg("密码错误").into_response();
     }
     let now = Utc::now().timestamp_millis();
-    let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
+    let Ok(mut conn) = state.db.get() else {
+        return err_code(-2, "数据库错误").into_response();
     };
     match totp_enabled(&conn, auth.user_id) {
         Ok(true) => {}
-        Ok(false) => return err_msg("两步验证未启用"),
-        Err(e) => return err_code(-2, e),
+        Ok(false) => return err_msg("两步验证未启用").into_response(),
+        Err(e) => return err_code(-2, e).into_response(),
     }
     match verify_and_consume(&conn, &state.master_key, &state.jwt_secret, auth.user_id, &code, now) {
         Ok(true) => {}
         Ok(false) => {
             drop(conn);
             record_totp_failure(&state, &auth.username);
-            return err_msg("验证码不正确");
+            return err_msg("验证码不正确").into_response();
         }
-        Err(e) => return err_code(-2, e),
+        Err(e) => return err_code(-2, e).into_response(),
     }
     clear_totp_failures(&state, &auth.username);
-    if let Err(e) = conn.execute("DELETE FROM user_totp WHERE user_id = ?1", params![auth.user_id]) {
-        return err_code(-2, format!("关闭两步验证失败: {e}"));
-    }
+    // Atomically delete TOTP and rotate token_version (mirroring
+    // totp_setup_confirm): every other active session is revoked and
+    // this session is re-issued at the new token_version below.
+    let new_token_version = {
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(_) => return err_code(-2, "数据库错误").into_response(),
+        };
+        if let Err(e) = tx.execute("DELETE FROM user_totp WHERE user_id = ?1", params![auth.user_id]) {
+            return err_code(-2, format!("关闭两步验证失败: {e}")).into_response();
+        }
+        if tx
+            .execute(
+                "UPDATE \"user\" SET token_version = token_version + 1, updated_time = ?1 WHERE id = ?2",
+                params![now, auth.user_id],
+            )
+            .is_err()
+        {
+            return err_code(-2, "关闭两步验证失败").into_response();
+        }
+        let version: Result<i64, _> = tx.query_row(
+            "SELECT token_version FROM \"user\" WHERE id = ?1",
+            params![auth.user_id],
+            |r| r.get(0),
+        );
+        let Ok(version) = version else {
+            return err_code(-2, "数据库错误").into_response();
+        };
+        if tx.commit().is_err() {
+            return err_code(-2, "关闭两步验证失败").into_response();
+        }
+        version
+    };
     drop(conn);
     audit(&state, &auth, "totp.disable", "");
-    ok(json!({ "enabled": false }))
+    let token = generate_token_at(
+        auth.user_id,
+        &auth.username,
+        auth.role_id,
+        &state.jwt_secret,
+        now,
+        new_token_version,
+    )
+    .unwrap_or_default();
+    let mut resp = ok(json!({
+        "enabled": false,
+        "token": token,
+    }))
+    .into_response();
+    if !token.is_empty() {
+        let cookie = build_session_cookie(&token, request_is_secure(&headers));
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            resp.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    resp
 }
 
 pub async fn totp_recovery_regenerate(

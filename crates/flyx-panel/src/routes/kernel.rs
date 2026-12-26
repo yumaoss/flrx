@@ -1267,6 +1267,10 @@ fn mask_acme_credentials(security: &mut Value) {
         .is_some_and(|s| !s.trim().is_empty());
     obj.remove("acmeDnsKey");
     obj.remove("acmeDnsSecret");
+    // Never expose stored self-signed private key material in list responses;
+    // clients only need `certFingerprint` (already present in `security`).
+    obj.remove("selfKeyPem");
+    obj.remove("selfCertPem");
     let set = match provider.as_str() {
         "cloudflare" => has_key,
         "alidns" => has_key && has_secret,
