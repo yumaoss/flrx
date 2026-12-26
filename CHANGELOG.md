@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v4.3.10 (2026-12-26)
+
+- 新增 **Linux ARM64（甲骨文云 Oracle Cloud Ampere A1 适配）** 全静态链接二进制发布包 `flrx-linux-arm64.tar.gz`（基于 `aarch64-unknown-linux-musl` 静态编译，零 glibc 版本依赖，兼容 Oracle Linux 8/9、Ubuntu 20.04–24.04、Debian 11–13、Alpine 等全系 ARM64 发行版）
+- 完善全链路 ARM64 多架构支持：
+  - 面板在线自升级（`self_upgrade`）按宿主机架构自动选择 `flrx-linux-arm64.tar.gz` 或 `flrx-linux-amd64.tar.gz`
+  - 面板代理缓存通道（`agent_cache` 与节点安装/升级脚本）支持同时缓存并按节点 `host_arch` 自动下发与校验 `amd64` / `arm64` 安装包（支持 x86 面板管理 ARM64 节点或 ARM64 面板管理 x86 节点）
+  - 修复 `flyx-agent` 在 musl 目标下 `rlimit` 资源类型兼容问题
+
 ## v4.3.9 (2026-12-26)
 
 - TLS 自签证书自动生成与指纹固定（`certMode = "self"`）：纯 Rust 生成 X.509 v3 ECDSA P-256 自签证书与 PKCS#8 私钥（含 SAN/BasicConstraints/EKU serverAuth），保存入站自动签发并写入 `certFingerprint` 供客户端固定校验（pinSHA256），Xray 与 sing-box 自动下发 `self-cert-in-*.pem` / `self-key-in-*.pem`，入站列表接口自动掩码私钥，切换证书模式自动清理

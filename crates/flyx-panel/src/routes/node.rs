@@ -1569,38 +1569,60 @@ pub async fn agent_install_script(
         } else {
             ""
         };
+        let sha_amd64 = crate::agent_cache::cached_package_sha256(
+            &state,
+            &cached.version,
+            crate::agent_cache::RELEASE_PACKAGE_AMD64,
+        )
+        .unwrap_or_default();
+        let sha_arm64 = crate::agent_cache::cached_package_sha256(
+            &state,
+            &cached.version,
+            crate::agent_cache::RELEASE_PACKAGE_ARM64,
+        )
+        .unwrap_or_default();
         format!(
             r#"ARCH="$(uname -m)"
 case "$ARCH" in
-  x86_64|amd64) ;;
-  *) echo "面板通道安装目前仅支持 amd64 架构 (当前 $ARCH)，终止安装" >&2; exit 1 ;;
+  x86_64|amd64)
+    ASSET='flrx-linux-amd64.tar.gz'
+    PINNED_SHA='{sha_amd64}'
+    ;;
+  aarch64|arm64)
+    ASSET='flrx-linux-arm64.tar.gz'
+    PINNED_SHA='{sha_arm64}'
+    ;;
+  *) echo "面板通道安装仅支持 amd64/arm64 架构 (当前 $ARCH)，终止安装" >&2; exit 1 ;;
 esac
+if [ -z "$PINNED_SHA" ]; then
+  echo "v{version} 发布包的 checksums.txt 中缺少 $ASSET 指纹，终止安装" >&2
+  exit 1
+fi
 
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
 mkdir -p -m 755 /usr/local/bin
 {http_warning}TMP_DIR="$(mktemp -d)"
 chmod 700 "$TMP_DIR"
 curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/checksums.txt?token={dl_token}' -o "$TMP_DIR/checksums.txt"
-curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/flrx-linux-amd64.tar.gz?token={dl_token}' -o "$TMP_DIR/flrx-linux-amd64.tar.gz"
-EXPECTED_SHA="$(awk '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == "flrx-linux-amd64.tar.gz") {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
-if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != '{expected_sha}' ]; then
+curl -fsSL "{clean_base}/api/v1/open_api/agent/release/{version}/$ASSET?token={dl_token}" -o "$TMP_DIR/$ASSET"
+EXPECTED_SHA="$(awk -v asset="$ASSET" '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == asset) {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
+if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != "$PINNED_SHA" ]; then
   rm -rf "$TMP_DIR"
   echo "checksums.txt 中发布包 SHA-256 缺失或与面板记录不一致，终止安装" >&2
   exit 1
 fi
-if ! echo "$EXPECTED_SHA  $TMP_DIR/flrx-linux-amd64.tar.gz" | sha256sum -c -; then
+if ! echo "$EXPECTED_SHA  $TMP_DIR/$ASSET" | sha256sum -c -; then
   rm -rf "$TMP_DIR"
   echo "发布包 SHA-256 校验失败，终止安装" >&2
   exit 1
 fi
 mkdir -p "$TMP_DIR/extract"
-tar -xzf "$TMP_DIR/flrx-linux-amd64.tar.gz" -C "$TMP_DIR/extract" 'flrx-v{version}/target/release/flyx-agent'
+tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extract" 'flrx-v{version}/target/release/flyx-agent'
 install -m 0755 -o root -g root "$TMP_DIR/extract/flrx-v{version}/target/release/flyx-agent" "$BIN_PATH.tmp"
 mv -f "$BIN_PATH.tmp" "$BIN_PATH"
 rm -rf "$TMP_DIR"
 "#,
             version = cached.version,
-            expected_sha = cached.sha256,
         )
     } else {
         let sha_amd64 = resolve_agent_binary_sha256(&state, "amd64").await;
@@ -2354,15 +2376,15 @@ async fn upgrade_one_node(
     version: &str,
     allow_downgrade: bool,
 ) -> Value {
-    let node_row: Option<(Option<String>, bool, bool)> = state.db.get().ok().and_then(|conn| {
+    let node_row: Option<(Option<String>, bool, bool, String)> = state.db.get().ok().and_then(|conn| {
         conn.query_row(
-            "SELECT version, COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+            "SELECT version, COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent') = 'external', COALESCE(host_arch, '') FROM node WHERE id = ?1",
             params![id],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0)),
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0, r.get::<_, String>(3)?)),
         )
         .ok()
     });
-    let Some((current_version, download_via_panel, is_external)) = node_row else {
+    let Some((current_version, download_via_panel, is_external, host_arch)) = node_row else {
         return json!({ "id": id, "success": false, "message": "服务器不存在" });
     };
     if is_external {
@@ -2397,7 +2419,11 @@ async fn upgrade_one_node(
     // short-lived download token and the expected package hash.
     let payload = if download_via_panel {
         broadcast_upgrade_progress(state, id, "downloading", 5, "面板正在缓存并校验发布包", Some(version)).await;
-        match crate::agent_cache::ensure_cached(state, version).await {
+        let target_pkg = match host_arch.trim().to_ascii_lowercase().as_str() {
+            "aarch64" | "arm64" => crate::agent_cache::RELEASE_PACKAGE_ARM64,
+            _ => crate::agent_cache::RELEASE_PACKAGE_AMD64,
+        };
+        match crate::agent_cache::ensure_cached_package(state, version, target_pkg).await {
             Ok(cached) => {
                 let token = crate::agent_cache::issue_download_token(
                     &state.jwt_secret,

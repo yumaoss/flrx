@@ -230,7 +230,12 @@ mod linux {
         Ok(())
     }
 
-    pub fn set_rlimit(resource: libc::__rlimit_resource_t, wanted: libc::rlim_t) -> std::io::Result<()> {
+    #[cfg(target_env = "musl")]
+    pub type RlimitResource = libc::c_int;
+    #[cfg(not(target_env = "musl"))]
+    pub type RlimitResource = libc::__rlimit_resource_t;
+
+    pub fn set_rlimit(resource: RlimitResource, wanted: libc::rlim_t) -> std::io::Result<()> {
         let mut lim = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,

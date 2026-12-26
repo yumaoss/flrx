@@ -32,8 +32,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const RELEASE_PACKAGE: &str = "flrx-linux-amd64.tar.gz";
+pub const RELEASE_PACKAGE_AMD64: &str = "flrx-linux-amd64.tar.gz";
+pub const RELEASE_PACKAGE_ARM64: &str = "flrx-linux-arm64.tar.gz";
+#[cfg(target_arch = "aarch64")]
+pub const RELEASE_PACKAGE: &str = RELEASE_PACKAGE_ARM64;
+#[cfg(not(target_arch = "aarch64"))]
+pub const RELEASE_PACKAGE: &str = RELEASE_PACKAGE_AMD64;
 pub const CHECKSUMS_FILE: &str = "checksums.txt";
+
+pub fn is_allowed_release_package(file: &str) -> bool {
+    file == RELEASE_PACKAGE_AMD64 || file == RELEASE_PACKAGE_ARM64
+}
 /// TTL for upgrade download tokens.
 pub const TOKEN_TTL_SECS: i64 = 900;
 /// TTL for install-script download tokens (the operator may take a
@@ -197,10 +206,10 @@ pub(crate) fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Expected SHA-256 of the release package from a `checksums.txt`
-/// body. Lines are `<sha256>  <name>` (name may carry a `*` binary
-/// marker or a directory prefix; only the basename must match).
-fn parse_checksums(body: &[u8]) -> Option<String> {
+/// Expected SHA-256 of `package` from a `checksums.txt` body.
+/// Lines are `<sha256>  <name>` (name may carry a `*` binary marker
+/// or a directory prefix; only the basename must match).
+pub fn parse_checksums_for(body: &[u8], package: &str) -> Option<String> {
     let text = std::str::from_utf8(body).ok()?;
     for line in text.lines() {
         let mut fields = line.split_whitespace();
@@ -208,7 +217,7 @@ fn parse_checksums(body: &[u8]) -> Option<String> {
             continue;
         };
         let base = name.trim_start_matches('*').rsplit('/').next().unwrap_or("");
-        if base == RELEASE_PACKAGE
+        if base == package
             && sha.len() == 64
             && sha.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -216,6 +225,26 @@ fn parse_checksums(body: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_checksums(body: &[u8]) -> Option<String> {
+    parse_checksums_for(body, RELEASE_PACKAGE)
+}
+
+/// Read the expected SHA-256 of `package` (e.g. `flrx-linux-arm64.tar.gz`)
+/// from a version's cached `checksums.txt` without downloading the archive.
+pub fn cached_package_sha256(state: &AppState, version: &str, package: &str) -> Option<String> {
+    if !is_allowed_release_package(package) {
+        return None;
+    }
+    let version = normalize_version(version)?;
+    let checksums_path = version_dir(&cache_dir(&state.cfg), &version).join(CHECKSUMS_FILE);
+    let meta = std::fs::metadata(&checksums_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CHECKSUMS_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(&checksums_path).ok()?;
+    parse_checksums_for(&bytes, package)
 }
 
 struct CacheMeta {
@@ -385,15 +414,19 @@ pub(crate) async fn sha256_file(path: &FsPath) -> Option<String> {
 
 /// A cache entry is only trusted when the package on disk hashes to
 /// exactly what its `checksums.txt` promises.
-async fn valid_cached_entry(dir: &FsPath, version: &str) -> Option<CachedRelease> {
+async fn valid_cached_entry_for(
+    dir: &FsPath,
+    version: &str,
+    package_name: &str,
+) -> Option<CachedRelease> {
     let vdir = version_dir(dir, version);
     let checksums_path = vdir.join(CHECKSUMS_FILE);
     if tokio::fs::metadata(&checksums_path).await.ok()?.len() > MAX_CHECKSUMS_BYTES as u64 {
         return None;
     }
     let checksums = tokio::fs::read(&checksums_path).await.ok()?;
-    let expected = parse_checksums(&checksums)?;
-    let package = vdir.join(RELEASE_PACKAGE);
+    let expected = parse_checksums_for(&checksums, package_name)?;
+    let package = vdir.join(package_name);
     let meta = tokio::fs::metadata(&package).await.ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PACKAGE_BYTES {
         return None;
@@ -428,6 +461,17 @@ fn version_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
 /// calls for the same version share one download. On any failure the
 /// error is explicit and no unverified package is left in place.
 pub async fn ensure_cached(state: &AppState, version: &str) -> Result<CachedRelease, String> {
+    ensure_cached_package(state, version, RELEASE_PACKAGE).await
+}
+
+pub async fn ensure_cached_package(
+    state: &AppState,
+    version: &str,
+    package_name: &str,
+) -> Result<CachedRelease, String> {
+    if !is_allowed_release_package(package_name) {
+        return Err(format!("不支持的发布包文件名: {package_name}"));
+    }
     let version = normalize_version(version)
         .ok_or_else(|| format!("版本号格式无效: {version}"))?;
     let dir = cache_dir(&state.cfg);
@@ -443,19 +487,17 @@ pub async fn ensure_cached(state: &AppState, version: &str) -> Result<CachedRele
     set_perms(&dir, 0o700);
     set_perms(&vdir, 0o700);
 
-    if let Some(entry) = valid_cached_entry(&dir, &version).await {
-        for name in [RELEASE_PACKAGE, CHECKSUMS_FILE, "meta.json"] {
+    if let Some(entry) = valid_cached_entry_for(&dir, &version, package_name).await {
+        for name in [package_name, CHECKSUMS_FILE, "meta.json"] {
             set_perms(&vdir.join(name), 0o600);
         }
         prune_cache(&dir, &version);
         return Ok(entry);
     }
 
-    // Whatever is there is missing/incomplete/corrupt; remove it so a
-    // failed re-download never leaves a bad package servable.
-    for name in [RELEASE_PACKAGE, CHECKSUMS_FILE, "meta.json"] {
-        let _ = tokio::fs::remove_file(vdir.join(name)).await;
-    }
+    // Only remove the requested package if corrupt/missing; keep any
+    // already-verified companion architecture package intact.
+    let _ = tokio::fs::remove_file(vdir.join(package_name)).await;
 
     let base = format!("https://github.com/yumaoss/flrx/releases/download/v{version}");
     // The shared client is no_proxy with a public-only resolver and
@@ -492,12 +534,12 @@ pub async fn ensure_cached(state: &AppState, version: &str) -> Result<CachedRele
         }
         checksums.extend_from_slice(&chunk);
     }
-    let expected_sha = parse_checksums(&checksums).ok_or_else(|| {
-        format!("v{version} checksums.txt 中缺少 {RELEASE_PACKAGE} 的 SHA-256，拒绝缓存")
+    let expected_sha = parse_checksums_for(&checksums, package_name).ok_or_else(|| {
+        format!("v{version} checksums.txt 中缺少 {package_name} 的 SHA-256，拒绝缓存")
     })?;
 
     let tmp_package = vdir.join(format!(".tmp-package-{}", random_hex(8)));
-    let download_result = download_package(state, &base, &version, &tmp_package).await;
+    let download_result = download_package(state, &base, &version, package_name, &tmp_package).await;
     let (size, actual_sha) = match download_result {
         Ok(v) => v,
         Err(e) => {
@@ -520,6 +562,7 @@ pub async fn ensure_cached(state: &AppState, version: &str) -> Result<CachedRele
     };
     let tmp_checksums = vdir.join(format!(".tmp-checksums-{}", random_hex(8)));
     let tmp_meta = vdir.join(format!(".tmp-meta-{}", random_hex(8)));
+    let write_meta = package_name == RELEASE_PACKAGE || !vdir.join("meta.json").exists();
     let meta_json = json!({
         "version": entry.version,
         "size": entry.size,
@@ -529,14 +572,16 @@ pub async fn ensure_cached(state: &AppState, version: &str) -> Result<CachedRele
     .to_string();
     let write_result = async {
         tokio::fs::write(&tmp_checksums, &checksums).await?;
-        tokio::fs::write(&tmp_meta, meta_json.as_bytes()).await?;
         set_perms(&tmp_package, 0o600);
         set_perms(&tmp_checksums, 0o600);
-        set_perms(&tmp_meta, 0o600);
-        // Package lands last: its presence marks a complete entry.
         tokio::fs::rename(&tmp_checksums, vdir.join(CHECKSUMS_FILE)).await?;
-        tokio::fs::rename(&tmp_meta, vdir.join("meta.json")).await?;
-        tokio::fs::rename(&tmp_package, vdir.join(RELEASE_PACKAGE)).await?;
+        if write_meta {
+            tokio::fs::write(&tmp_meta, meta_json.as_bytes()).await?;
+            set_perms(&tmp_meta, 0o600);
+            tokio::fs::rename(&tmp_meta, vdir.join("meta.json")).await?;
+        }
+        // Package lands last: its presence marks a complete entry.
+        tokio::fs::rename(&tmp_package, vdir.join(package_name)).await?;
         Ok::<(), std::io::Error>(())
     }
     .await;
@@ -550,6 +595,7 @@ pub async fn ensure_cached(state: &AppState, version: &str) -> Result<CachedRele
     prune_cache(&dir, &version);
     tracing::info!(
         version = %entry.version,
+        package = package_name,
         size = entry.size,
         "agent release package cached on panel"
     );
@@ -562,11 +608,12 @@ async fn download_package(
     state: &AppState,
     base: &str,
     version: &str,
+    package_name: &str,
     tmp_path: &FsPath,
 ) -> Result<(u64, String), String> {
     let mut resp = state
         .http
-        .get(format!("{base}/{RELEASE_PACKAGE}"))
+        .get(format!("{base}/{package_name}"))
         .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(600))
         .send()
@@ -767,7 +814,7 @@ pub async fn agent_release_download(
     let Some(version) = normalize_version(&version_raw) else {
         return (StatusCode::BAD_REQUEST, "版本号格式无效").into_response();
     };
-    if file != RELEASE_PACKAGE && file != CHECKSUMS_FILE {
+    if !is_allowed_release_package(&file) && file != CHECKSUMS_FILE {
         return (StatusCode::NOT_FOUND, "文件不存在").into_response();
     }
     let token = query.token.trim().to_string();
@@ -802,6 +849,17 @@ pub async fn agent_release_download(
     }
 
     let path = version_dir(&cache_dir(&state.cfg), &version).join(&file);
+    // Lazily cache companion architecture (e.g. arm64 node served by an amd64
+    // panel, or vice versa) on first request when the release already exists.
+    if is_allowed_release_package(&file) && !path.is_file() {
+        if let Err(e) = ensure_cached_package(&state, &version, &file).await {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("面板拉取 {file} 缓存失败: {e}"),
+            )
+                .into_response();
+        }
+    }
     let Ok(opened) = tokio::fs::File::open(&path).await else {
         return (
             StatusCode::NOT_FOUND,
@@ -964,10 +1022,18 @@ mod tests {
 
     #[test]
     fn checksums_parsing() {
-        let sha = "a".repeat(64);
-        let body = format!("{sha}  flrx-linux-amd64.tar.gz\n{}  other.zip\n", "b".repeat(64));
-        assert_eq!(parse_checksums(body.as_bytes()).as_deref(), Some(sha.as_str()));
-        let starred = format!("{} *flrx-linux-amd64.tar.gz\n", "C".repeat(64));
+        let sha_amd = "a".repeat(64);
+        let sha_arm = "b".repeat(64);
+        let body = format!("{sha_amd}  flrx-linux-amd64.tar.gz\n{sha_arm}  flrx-linux-arm64.tar.gz\n");
+        assert_eq!(
+            parse_checksums_for(body.as_bytes(), RELEASE_PACKAGE_AMD64).as_deref(),
+            Some(sha_amd.as_str())
+        );
+        assert_eq!(
+            parse_checksums_for(body.as_bytes(), RELEASE_PACKAGE_ARM64).as_deref(),
+            Some(sha_arm.as_str())
+        );
+        let starred = format!("{} *{RELEASE_PACKAGE}\n", "C".repeat(64));
         assert_eq!(
             parse_checksums(starred.as_bytes()).as_deref(),
             Some("c".repeat(64).as_str())
