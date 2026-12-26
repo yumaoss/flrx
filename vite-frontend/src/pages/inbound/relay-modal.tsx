@@ -34,6 +34,7 @@ import {
   ModalHeader,
 } from "@/shadcn-bridge/heroui/modal";
 import { Select, SelectItem } from "@/shadcn-bridge/heroui/select";
+import { Switch } from "@/shadcn-bridge/heroui/switch";
 
 const modalBase = "!w-[calc(100%-32px)] !mx-auto sm:!w-full overflow-hidden";
 
@@ -89,6 +90,8 @@ export function RelayModal({
   const [form, setForm] = useState({
     tunnelId: "",
     inPort: "",
+    nextHopPort: "",
+    directInbound: false,
     name: "",
     shareHost: "",
   });
@@ -143,7 +146,14 @@ export function RelayModal({
 
   useEffect(() => {
     if (!item) return;
-    setForm({ tunnelId: "", inPort: "", name: "", shareHost: "" });
+    setForm({
+      tunnelId: "",
+      inPort: "",
+      nextHopPort: "",
+      directInbound: false,
+      name: "",
+      shareHost: "",
+    });
     setEditing(null);
     load();
   }, [item, load]);
@@ -160,9 +170,18 @@ export function RelayModal({
     [tunnels, item],
   );
   const usable = options.filter((o) => !o.blocker);
-  const selectedRoute = options.find(
+  const selectedOption = options.find(
     (o) => String(o.tunnel.id) === form.tunnelId,
-  )?.route;
+  );
+  const selectedRoute = selectedOption?.route;
+  const selectedTunnel = selectedOption?.tunnel;
+  const canDirectInbound = Boolean(
+    item &&
+      selectedTunnel?.entryExternal &&
+      selectedTunnel.hopCount === 2 &&
+      tunnelExits(selectedTunnel).includes(item.nodeId) &&
+      !isLoopback(item.listen),
+  );
 
   const create = async () => {
     if (creatingRef.current) return;
@@ -184,6 +203,23 @@ export function RelayModal({
         return;
       }
     }
+    const useDirectInbound = canDirectInbound && form.directInbound;
+    const parsedNextHopPort =
+      selectedTunnel?.entryExternal && !useDirectInbound && form.nextHopPort.trim()
+        ? Number(form.nextHopPort)
+        : undefined;
+
+    if (parsedNextHopPort !== undefined) {
+      if (
+        !Number.isInteger(parsedNextHopPort) ||
+        parsedNextHopPort < 1 ||
+        parsedNextHopPort > 65535
+      ) {
+        toast.error("下一跳端口必须在 1-65535 之间");
+
+        return;
+      }
+    }
     const tunnelId = Number(form.tunnelId);
     const trimmedName = form.name.trim() || undefined;
     const prevMaxId = relays.reduce((max, r) => Math.max(max, r.id), 0);
@@ -195,6 +231,8 @@ export function RelayModal({
         inboundId: item.id,
         tunnelId,
         inPort: parsedPort,
+        nextHopPort: parsedNextHopPort,
+        directInbound: useDirectInbound,
         name: trimmedName,
         shareHost: form.shareHost.trim() || undefined,
       });
@@ -226,7 +264,14 @@ export function RelayModal({
         "inbound",
         "admin-overview",
       );
-      setForm({ tunnelId: "", inPort: "", name: "", shareHost: "" });
+      setForm({
+        tunnelId: "",
+        inPort: "",
+        nextHopPort: "",
+        directInbound: false,
+        name: "",
+        shareHost: "",
+      });
       await load();
       onChanged();
     } finally {
@@ -390,12 +435,15 @@ export function RelayModal({
                               </span>
                               <Chip
                                 className="shrink-0 whitespace-nowrap"
+                                color={rel.directInbound ? "primary" : "default"}
                                 size="sm"
                                 variant="flat"
                               >
-                                {rel.mode === "tunnel"
-                                  ? "隧道转发"
-                                  : "端口转发"}
+                                {rel.directInbound
+                                  ? "直连入站"
+                                  : rel.mode === "tunnel"
+                                    ? "隧道转发"
+                                    : "端口转发"}
                               </Chip>
                               {!rel.forwardExists ? (
                                 <Chip
@@ -428,15 +476,17 @@ export function RelayModal({
                             </p>
                             {rel.entryExternal && rel.externalTarget ? (
                               <p className="mt-1 text-xs text-primary">
-                                外部入口请转发至：
+                                {rel.directInbound
+                                  ? "外部入口直连入站："
+                                  : "外部入口请转发至："}
                                 <button
                                   className="font-mono font-medium underline decoration-dashed underline-offset-2 hover:opacity-80"
-                                  title="点击复制下一跳目标地址"
+                                  title="点击复制目标地址"
                                   type="button"
                                   onClick={() =>
                                     void copyWithToast(
                                       rel.externalTarget!,
-                                      "已复制下一跳目标地址",
+                                      "已复制目标地址",
                                     )
                                   }
                                 >
@@ -513,12 +563,26 @@ export function RelayModal({
                       label="隧道"
                       placeholder="选择中转隧道"
                       selectedKeys={form.tunnelId ? [form.tunnelId] : []}
-                      onSelectionChange={(keys) =>
+                      onSelectionChange={(keys) => {
+                        const tid = String(Array.from(keys)[0] ?? "");
+                        const picked = options.find(
+                          (o) => String(o.tunnel.id) === tid,
+                        )?.tunnel;
+                        const defaultDirect = Boolean(
+                          item &&
+                            picked?.entryExternal &&
+                            picked.hopCount === 2 &&
+                            tunnelExits(picked).includes(item.nodeId) &&
+                            !isLoopback(item.listen),
+                        );
+
                         setForm((p) => ({
                           ...p,
-                          tunnelId: String(Array.from(keys)[0] ?? ""),
-                        }))
-                      }
+                          tunnelId: tid,
+                          nextHopPort: "",
+                          directInbound: defaultDirect,
+                        }));
+                      }}
                     >
                       {options.map(({ tunnel, blocker, route }) => {
                         const text = `${tunnel.name}（${route}）${
@@ -539,8 +603,38 @@ export function RelayModal({
                         开启入站白名单后，会自动放行出口服务器的地址。
                       </p>
                     )}
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {canDirectInbound && (
+                      <div className="flex items-center justify-between gap-3 rounded-lg border border-divider bg-default-50/70 px-3 py-2.5">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium">
+                            外部入口直连入站端口（不下发 nft 转发）
+                          </p>
+                          <p className="text-xs text-default-500">
+                            外部入口已直接转发到 {item?.nodeName}:{item?.port}{" "}
+                            时开启；不占用额外端口、不与入站端口冲突，正常生成订阅与拓扑
+                          </p>
+                        </div>
+                        <Switch
+                          aria-label="外部入口直连入站端口"
+                          isSelected={form.directInbound}
+                          size="sm"
+                          onValueChange={(v) =>
+                            setForm((p) => ({
+                              ...p,
+                              directInbound: v,
+                              nextHopPort: v ? "" : p.nextHopPort,
+                            }))
+                          }
+                        />
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <Input
+                        description={
+                          selectedTunnel?.entryExternal
+                            ? "客户端连接外部入口机使用的端口"
+                            : undefined
+                        }
                         label="入口端口"
                         placeholder="留空自动"
                         type="number"
@@ -550,6 +644,23 @@ export function RelayModal({
                           setForm((p) => ({ ...p, inPort: e.target.value }))
                         }
                       />
+                      {selectedTunnel?.entryExternal &&
+                        !(canDirectInbound && form.directInbound) && (
+                          <Input
+                            description={`外部入口已转发至 ${selectedTunnel.nextHopName || "下一跳"} 的端口，留空自动分配`}
+                            label={`下一跳端口（${selectedTunnel.nextHopName || "中转"}，可选）`}
+                            placeholder="留空自动分配"
+                            type="number"
+                            value={form.nextHopPort}
+                            variant="bordered"
+                            onChange={(e) =>
+                              setForm((p) => ({
+                                ...p,
+                                nextHopPort: e.target.value,
+                              }))
+                            }
+                          />
+                        )}
                       <Input
                         label="名称"
                         placeholder="默认：隧道 → 入站"

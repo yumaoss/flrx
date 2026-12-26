@@ -38,6 +38,9 @@ export interface TunnelApiItem {
   chainNodes?: TunnelChainNodePayload[][];
   entryNodeId: number;
   exitNodeId: number;
+  entryExternal?: boolean;
+  nextHopName?: string;
+  hopCount?: number;
   inx?: number;
   [key: string]: unknown;
 }
@@ -1018,6 +1021,8 @@ export interface InboundRelayApiItem {
   entryExternal?: boolean;
   /** Next-hop agent IP:port that the external entry machine should forward to. */
   externalTarget?: string;
+  /** True when external entry forwards directly to the inbound port without nft DNAT. */
+  directInbound?: boolean;
   /** Last measurement of the line, when made. */
   latency?: RelayLatency | null;
 }

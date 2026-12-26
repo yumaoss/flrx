@@ -371,6 +371,41 @@ pub(crate) fn rebuild_forward_ports(
     requested_entry_port: i64,
     entry_in_ip: &str,
 ) -> Result<(u16, Vec<i64>), String> {
+    // Preserve direct-inbound relays (external entry forwarding directly to
+    // the downstream node's inbound port without an intermediate nft DNAT).
+    let existing_direct_port: Option<u16> = tx
+        .query_row(
+            "SELECT ib.port FROM node_inbound_relay r
+             JOIN node_inbound ib ON ib.id = r.inbound_id
+             WHERE r.forward_id = ?1 AND COALESCE(r.direct_inbound, 0) = 1 LIMIT 1",
+            params![forward_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0);
+    rebuild_forward_ports_opts(
+        tx,
+        forward_id,
+        tunnel_id,
+        requested_entry_port,
+        0,
+        entry_in_ip,
+        existing_direct_port,
+    )
+}
+
+pub(crate) fn rebuild_forward_ports_opts(
+    tx: &rusqlite::Connection,
+    forward_id: i64,
+    tunnel_id: i64,
+    requested_entry_port: i64,
+    requested_next_hop_port: i64,
+    entry_in_ip: &str,
+    direct_inbound_port: Option<u16>,
+) -> Result<(u16, Vec<i64>), String> {
     let hops = load_tunnel_hops(tx, tunnel_id);
     if hops.is_empty() {
         return Err("隧道缺少入口服务器配置".into());
@@ -393,6 +428,73 @@ pub(crate) fn rebuild_forward_ports(
         }
     }
 
+    // Direct-inbound mode for a 2-hop external entry -> landing agent tunnel:
+    // record only hop 0 (external entry port -> landing connect_ip:ib_port) so
+    // the landing agent does not allocate or conflict with the inbound port.
+    if let Some(ib_port) = direct_inbound_port {
+        if hops.len() == 2 && hops[0].external {
+            if hops[1].connect_ip.is_empty() {
+                return Err(format!("服务器 {} 缺少连接IP", hops[1].node_name));
+            }
+            let entry_port = if requested_entry_port > 0 {
+                allocate_port(
+                    tx,
+                    hops[0].node_id,
+                    &hops[0].port_spec,
+                    requested_entry_port,
+                    Some(forward_id),
+                )?
+            } else if let Some(&prev_port) = old_ports.get(&hops[0].node_id) {
+                allocate_port(
+                    tx,
+                    hops[0].node_id,
+                    &hops[0].port_spec,
+                    prev_port,
+                    Some(forward_id),
+                )
+                .or_else(|_| {
+                    allocate_port(tx, hops[0].node_id, &hops[0].port_spec, 0, Some(forward_id))
+                })?
+            } else {
+                allocate_port(tx, hops[0].node_id, &hops[0].port_spec, 0, Some(forward_id))?
+            };
+
+            tx.execute(
+                "DELETE FROM forward_port WHERE forward_id = ?1",
+                params![forward_id],
+            )
+            .map_err(|e| format!("清理转发端口失败: {e}"))?;
+
+            let target_addr = format_host_port(&hops[1].connect_ip, ib_port);
+            tx.execute(
+                "INSERT INTO forward_port (forward_id, node_id, port, in_ip, hop_index, target_addr)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                params![
+                    forward_id,
+                    hops[0].node_id,
+                    entry_port as i64,
+                    entry_in_ip,
+                    target_addr
+                ],
+            )
+            .map_err(|e| format!("分配转发端口失败: {e}"))?;
+
+            let agent_affected: Vec<i64> = affected
+                .into_iter()
+                .filter(|nid| {
+                    tx.query_row(
+                        "SELECT COALESCE(forward_mode, 'agent') != 'external' FROM node WHERE id = ?1",
+                        params![nid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(1)
+                        != 0
+                })
+                .collect();
+            return Ok((entry_port, agent_affected));
+        }
+    }
+
     let mut allocated_ports: Vec<u16> = Vec::with_capacity(hops.len());
     for (idx, hop) in hops.iter().enumerate() {
         if idx > 0 && hop.connect_ip.is_empty() {
@@ -404,6 +506,14 @@ pub(crate) fn rebuild_forward_ports(
                 hop.node_id,
                 &hop.port_spec,
                 requested_entry_port,
+                Some(forward_id),
+            )?
+        } else if idx == 1 && hops[0].external && requested_next_hop_port > 0 {
+            allocate_port(
+                tx,
+                hop.node_id,
+                &hop.port_spec,
+                requested_next_hop_port,
                 Some(forward_id),
             )?
         } else if let Some(&prev_port) = old_ports.get(&hop.node_id) {
@@ -761,7 +871,19 @@ pub async fn forward_create(
             return err_code(-2, format!("创建转发失败: {e}"));
         }
         let fid = tx.last_insert_rowid();
-        let (_, nodes) = match rebuild_forward_ports(&tx, fid, tunnel_id, requested_port, &in_ip) {
+        let requested_next_hop_port = i64_field(&req, &["nextHopPort", "next_hop_port"], 0);
+        if !(0..=65535).contains(&requested_next_hop_port) {
+            return err_msg("下一跳端口必须在 1-65535 之间（留空自动分配）");
+        }
+        let (_, nodes) = match rebuild_forward_ports_opts(
+            &tx,
+            fid,
+            tunnel_id,
+            requested_port,
+            requested_next_hop_port,
+            &in_ip,
+            None,
+        ) {
             Ok(v) => v,
             Err(e) => return err_msg(e),
         };
@@ -917,7 +1039,23 @@ pub async fn forward_update(
                 return err_msg(e);
             }
         }
-        let (_, nodes) = match rebuild_forward_ports(&tx, id, target_tid, requested_port, &effective_in_ip) {
+        let requested_next_hop_port = i64_field(&req, &["nextHopPort", "next_hop_port"], 0);
+        if !(0..=65535).contains(&requested_next_hop_port) {
+            return err_msg("下一跳端口必须在 1-65535 之间（留空自动分配）");
+        }
+        let (_, nodes) = match if requested_next_hop_port > 0 {
+            rebuild_forward_ports_opts(
+                &tx,
+                id,
+                target_tid,
+                requested_port,
+                requested_next_hop_port,
+                &effective_in_ip,
+                None,
+            )
+        } else {
+            rebuild_forward_ports(&tx, id, target_tid, requested_port, &effective_in_ip)
+        } {
             Ok(v) => v,
             Err(e) => return err_msg(e),
         };

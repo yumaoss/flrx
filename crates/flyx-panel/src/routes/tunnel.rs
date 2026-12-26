@@ -128,6 +128,34 @@ fn build_tunnel_json(conn: &rusqlite::Connection, t: TunnelRowTuple) -> Value {
         .and_then(|v| v.get("nodeId"))
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    let entry_external: bool = if entry_node_id > 0 {
+        conn.query_row(
+            "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+            params![entry_node_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            != 0
+    } else {
+        false
+    };
+    let next_hop_id = chain_nodes
+        .first()
+        .and_then(|g| g.first())
+        .and_then(|v| v.get("nodeId"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(exit_node_id);
+    let next_hop_name: String = if next_hop_id > 0 {
+        conn.query_row(
+            "SELECT COALESCE(name, '') FROM node WHERE id = ?1",
+            params![next_hop_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let hop_count = in_nodes.len() + chain_nodes.len() + out_nodes.len();
 
     json!({
         "id": id,
@@ -148,6 +176,9 @@ fn build_tunnel_json(conn: &rusqlite::Connection, t: TunnelRowTuple) -> Value {
         "chainNodes": chain_nodes,
         "entryNodeId": entry_node_id,
         "exitNodeId": exit_node_id,
+        "entryExternal": entry_external,
+        "nextHopName": next_hop_name,
+        "hopCount": hop_count,
     })
 }
 
