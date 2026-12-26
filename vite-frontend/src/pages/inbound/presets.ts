@@ -716,14 +716,20 @@ export function applyPreset(
       preset.protocol === "hysteria2" || preset.protocol === "tuic"
         ? ""
         : form.alpn,
-    // QUIC (and Naïve) clients take no uTLS fingerprint; a leftover
-    // "chrome" must not ride along into the payload.
+    // Only Reality requires a uTLS fingerprint by default; QUIC/Naïve take
+    // none, and standard TLS presets (AnyTLS/Trojan/WS-TLS) leave it empty
+    // unless explicitly filled so switching away from Reality does not drag
+    // "chrome" along invisibly.
     fingerprint:
       preset.protocol === "hysteria2" ||
       preset.protocol === "tuic" ||
       preset.protocol === "naive"
         ? ""
-        : form.fingerprint,
+        : preset.security === "reality"
+          ? form.fingerprint || (caps?.defaults.fingerprint ?? "chrome")
+          : form.securityType === "reality"
+            ? ""
+            : form.fingerprint,
     flowVision: Boolean(preset.vision),
     flow: preset.vision ? "xtls-rprx-vision" : "",
     vlessEnc: Boolean(preset.vlessEnc),

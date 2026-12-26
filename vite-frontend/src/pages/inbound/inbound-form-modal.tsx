@@ -439,14 +439,19 @@ export function InboundFormModal({
         protocol,
         // QUIC protocols negotiate h3; drop any h2,http/1.1 leftover.
         alpn: protocol === "hysteria2" || protocol === "tuic" ? "" : prev.alpn,
-        // QUIC/Naïve take no uTLS fingerprint; clear it on switch so
-        // it is neither shown nor sent (payload also drops it).
+        // Only Reality needs a uTLS fingerprint by default; QUIC/Naïve take
+        // none, and switching away from Reality clears the Reality default
+        // instead of leaking "chrome" onto AnyTLS/standard TLS.
         fingerprint:
           protocol === "hysteria2" ||
           protocol === "tuic" ||
           protocol === "naive"
             ? ""
-            : prev.fingerprint,
+            : security === "reality"
+              ? prev.fingerprint || (caps?.defaults.fingerprint ?? "chrome")
+              : prev.securityType === "reality"
+                ? ""
+                : prev.fingerprint,
         // NaïveProxy cannot use a self-signed certificate.
         certMode:
           protocol === "naive" && prev.certMode === "self"
@@ -3023,17 +3028,17 @@ export function InboundFormModal({
                     {form.protocol === "anytls" && (
                       <div className="flex flex-col gap-3">
                         <Textarea
-                          description="每行一条：stop=N 与序号=min-max（段间可用 c 做检查点）；留空用面板默认方案（非 sing-box 全网默认），只写 stop=0 关闭填充"
+                          description="每行一条：stop=N 与序号=min-max（段间可用 c 做检查点）；留空不下发，使用 sing-box 官方默认；只写 stop=0 关闭填充"
                           label="Padding 方案（可选）"
                           minRows={4}
-                          placeholder={"stop=8\n0=36-84\n1=120-430\n…"}
+                          placeholder={"留空使用 sing-box 官方默认"}
                           value={form.paddingScheme}
                           variant="bordered"
                           onChange={(e) => set("paddingScheme", e.target.value)}
                         />
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                           <Input
-                            description="秒，留空默认 30"
+                            description="秒，留空不下发（官方默认 30）"
                             label="空闲检查间隔"
                             placeholder="30"
                             type="number"
@@ -3044,9 +3049,9 @@ export function InboundFormModal({
                             }
                           />
                           <Input
-                            description="秒，留空默认 60"
+                            description="秒，留空不下发（官方默认 30）"
                             label="空闲会话超时"
-                            placeholder="60"
+                            placeholder="30"
                             type="number"
                             value={form.idleSessionTimeout}
                             variant="bordered"
@@ -3055,9 +3060,9 @@ export function InboundFormModal({
                             }
                           />
                           <Input
-                            description="留空默认 1（保活一条）"
+                            description="留空不下发（官方默认 0）"
                             label="最少空闲会话"
-                            placeholder="1"
+                            placeholder="0"
                             type="number"
                             value={form.minIdleSession}
                             variant="bordered"

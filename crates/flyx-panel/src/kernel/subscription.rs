@@ -1,5 +1,5 @@
 use crate::kernel::share::{
-    anytls_idle_explicit, anytls_idle_session, build_share_uri, effective_client_password,
+    anytls_idle_explicit, anytls_idle_session_opt, build_share_uri, effective_client_password,
     effective_uuid, hy2_obfs_usable, mieru_handshake_mode, mieru_multiplexing, mieru_traffic_pattern_string,
     mieru_transport, naive_extra_headers, naive_extra_headers_invalid, node_alpn, node_alter_id, node_chain_target, node_fingerprint,
     node_gecko_packet_sizes, node_insecure, node_is_reality, node_multiplex_brutal, node_multiplex_enabled, node_multiplex_invalid, node_multiplex_opts, node_obfs,
@@ -2361,7 +2361,7 @@ fn stash_skip_reason(n: &ShareNode, net_raw: &str) -> Option<String> {
         }
         "anytls" => {
             if let Some(idle) = anytls_idle_explicit(&n.settings) {
-                if idle != (30, 60, 1) {
+                if idle != (30, 30, 0) {
                     return cannot("anytls idle-session settings");
                 }
             }
@@ -3413,10 +3413,16 @@ fn render_clash_yaml_ctx(
                 }
                 if !stash {
                     let (check, timeout, min_idle) =
-                        anytls_idle_session(&n.settings);
-                    p.insert("idle-session-check-interval".into(), json!(check));
-                    p.insert("idle-session-timeout".into(), json!(timeout));
-                    p.insert("min-idle-session".into(), json!(min_idle));
+                        anytls_idle_session_opt(&n.settings);
+                    if let Some(v) = check {
+                        p.insert("idle-session-check-interval".into(), json!(v));
+                    }
+                    if let Some(v) = timeout {
+                        p.insert("idle-session-timeout".into(), json!(v));
+                    }
+                    if let Some(v) = min_idle {
+                        p.insert("min-idle-session".into(), json!(v));
+                    }
                 }
             }
             "naive" if stash => {
@@ -4818,11 +4824,18 @@ fn render_singbox_json_ctx(
             "anytls" => {
                 o.insert("type".into(), json!("anytls"));
                 o.insert("password".into(), json!(pwd));
-                // sing-box idle intervals are Duration strings.
-                let (check, timeout, min_idle) = anytls_idle_session(&n.settings);
-                o.insert("idle_session_check_interval".into(), json!(format!("{check}s")));
-                o.insert("idle_session_timeout".into(), json!(format!("{timeout}s")));
-                o.insert("min_idle_session".into(), json!(min_idle));
+                // sing-box idle intervals are Duration strings; omit when
+                // unset so sing-box uses its official defaults (30s/30s/0).
+                let (check, timeout, min_idle) = anytls_idle_session_opt(&n.settings);
+                if let Some(v) = check {
+                    o.insert("idle_session_check_interval".into(), json!(format!("{v}s")));
+                }
+                if let Some(v) = timeout {
+                    o.insert("idle_session_timeout".into(), json!(format!("{v}s")));
+                }
+                if let Some(v) = min_idle {
+                    o.insert("min_idle_session".into(), json!(v));
+                }
                 if let Some(tls) = singbox_tls(n, &[]) {
                     o.insert("tls".into(), tls);
                 }
@@ -5417,10 +5430,15 @@ fn text_extra_fields(n: &ShareNode, parts: &mut Vec<String>, format: &str) {
         return;
     }
     if n.protocol == "anytls" {
-        if let Some((check, timeout, min_idle)) = anytls_idle_explicit(&n.settings) {
-            parts.push(format!("idle-session-check-interval={check}"));
-            parts.push(format!("idle-session-timeout={timeout}"));
-            parts.push(format!("min-idle-session={min_idle}"));
+        let (check, timeout, min_idle) = anytls_idle_session_opt(&n.settings);
+        if let Some(v) = check {
+            parts.push(format!("idle-session-check-interval={v}"));
+        }
+        if let Some(v) = timeout {
+            parts.push(format!("idle-session-timeout={v}"));
+        }
+        if let Some(v) = min_idle {
+            parts.push(format!("min-idle-session={v}"));
         }
     }
     if n.protocol == "hysteria2" {
@@ -5794,7 +5812,7 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
             if let Some((check, timeout, min_idle)) =
                 anytls_idle_explicit(&n.settings)
             {
-                if (check, timeout, min_idle) != (30, 60, 1) {
+                if (check, timeout, min_idle) != (30, 30, 0) {
                     return Some(format!(
                         "{label} cannot express anytls idle-session settings"
                     ));
@@ -7956,25 +7974,36 @@ mod tests {
         let mut node = sample_node("AnyTLS", "anytls", "JP");
         node.settings = json!({ "password": "p1" });
         node.security = json!({ "type": "tls", "sni": "a.example.com" });
+        // Unset: omitted everywhere so Mihomo / sing-box use official defaults (30/30/0).
         let (yaml, _) = render_subscription_body(&[node.clone()], "clash", None, None, None);
-        assert!(yaml.contains("idle-session-check-interval: 30"), "{yaml}");
-        assert!(yaml.contains("idle-session-timeout: 60"), "{yaml}");
-        assert!(yaml.contains("min-idle-session: 1"), "{yaml}");
+        assert!(!yaml.contains("idle-session-check-interval"), "{yaml}");
+        assert!(!yaml.contains("idle-session-timeout"), "{yaml}");
+        assert!(!yaml.contains("min-idle-session"), "{yaml}");
         let (sb, _) = render_subscription_body(&[node.clone()], "singbox", None, None, None);
-        assert!(sb.contains("\"idle_session_check_interval\": \"30s\""), "{sb}");
-        assert!(sb.contains("\"idle_session_timeout\": \"60s\""), "{sb}");
-        assert!(sb.contains("\"min_idle_session\": 1"), "{sb}");
+        assert!(!sb.contains("idle_session_check_interval"), "{sb}");
+        assert!(!sb.contains("idle_session_timeout"), "{sb}");
+        assert!(!sb.contains("min_idle_session"), "{sb}");
         let (uri, _) = render_subscription_body(&[node.clone()], "base64", None, None, None);
         let decoded = String::from_utf8(general_purpose::STANDARD.decode(uri.trim()).unwrap()).unwrap();
-        assert!(decoded.contains("idle-session-check-interval=30"), "{decoded}");
-        assert!(decoded.contains("min-idle-session=1"), "{decoded}");
-        // Configured values win over defaults in every format.
+        assert!(!decoded.contains("idle-session-check-interval"), "{decoded}");
+        assert!(!decoded.contains("idle-session-timeout"), "{decoded}");
+        assert!(!decoded.contains("min-idle-session"), "{decoded}");
+        // Explicitly configured values pass through in every format.
         node.settings = json!({ "password": "p1", "idleSessionCheckInterval": 15,
             "idleSessionTimeout": 90, "minIdleSession": 0 });
-        let (yaml, _) = render_subscription_body(&[node], "clash", None, None, None);
+        let (yaml, _) = render_subscription_body(&[node.clone()], "clash", None, None, None);
         assert!(yaml.contains("idle-session-check-interval: 15"), "{yaml}");
         assert!(yaml.contains("idle-session-timeout: 90"), "{yaml}");
         assert!(yaml.contains("min-idle-session: 0"), "{yaml}");
+        let (sb, _) = render_subscription_body(&[node.clone()], "singbox", None, None, None);
+        assert!(sb.contains("\"idle_session_check_interval\": \"15s\""), "{sb}");
+        assert!(sb.contains("\"idle_session_timeout\": \"90s\""), "{sb}");
+        assert!(sb.contains("\"min_idle_session\": 0"), "{sb}");
+        let (uri, _) = render_subscription_body(&[node], "base64", None, None, None);
+        let decoded = String::from_utf8(general_purpose::STANDARD.decode(uri.trim()).unwrap()).unwrap();
+        assert!(decoded.contains("idle-session-check-interval=15"), "{decoded}");
+        assert!(decoded.contains("idle-session-timeout=90"), "{decoded}");
+        assert!(decoded.contains("min-idle-session=0"), "{decoded}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::db::{get_config_value, set_config_value};
 use crate::kernel::share::{
-    anytls_idle_session, derive_ss2022_user_psk, mieru_handshake_mode, mieru_multiplexing,
+    anytls_idle_session_opt, derive_ss2022_user_psk, mieru_handshake_mode, mieru_multiplexing,
     settings_port_hopping, snell_mode, ss_subscription_users_enabled, valid_mlkem_string,
 };
 use crate::kernel::subscription::{collect_subscription_nodes, TEMPLATE_CATEGORIES};
@@ -4083,23 +4083,6 @@ pub(crate) fn ensure_inbound_credentials(
             settings[key] = value;
         }
     }
-    if proto == "anytls" {
-        // Assign a unique per-inbound randomized padding_scheme when
-        // unset so newly created AnyTLS nodes do not all share one
-        // static fingerprint across the fleet.
-        let has_scheme = settings
-            .get("paddingScheme")
-            .or_else(|| settings.get("padding_scheme"))
-            .is_some_and(|v| match v {
-                Value::Array(a) => !a.is_empty(),
-                Value::String(s) => !s.trim().is_empty(),
-                _ => false,
-            });
-        if !has_scheme {
-            settings["paddingScheme"] = json!(generate_anytls_padding_scheme());
-            changed = true;
-        }
-    }
     if proto == "wireguard" {
         // Heal alias-only private keys to the canonical key
         // instead of generating a fresh pair over a stored
@@ -6719,10 +6702,16 @@ fn singbox_chain_outbounds_mode(
         "anytls" => {
             require_cred(src_id, t, "密码", &cred.password)?;
             obj.insert("password".into(), json!(cred.password));
-            let (check, timeout, min_idle) = anytls_idle_session(&t.settings);
-            obj.insert("idle_session_check_interval".into(), json!(format!("{check}s")));
-            obj.insert("idle_session_timeout".into(), json!(format!("{timeout}s")));
-            obj.insert("min_idle_session".into(), json!(min_idle));
+            let (check, timeout, min_idle) = anytls_idle_session_opt(&t.settings);
+            if let Some(v) = check {
+                obj.insert("idle_session_check_interval".into(), json!(format!("{v}s")));
+            }
+            if let Some(v) = timeout {
+                obj.insert("idle_session_timeout".into(), json!(format!("{v}s")));
+            }
+            if let Some(v) = min_idle {
+                obj.insert("min_idle_session".into(), json!(v));
+            }
         }
         "hysteria2" => {
             require_cred(src_id, t, "密码", &cred.password)?;
@@ -7920,71 +7909,14 @@ fn merge_advanced_extra(ib: &InboundRow, target: &mut Value) -> Result<()> {
     deep_merge_extra(ib.id, target, &extra, "")
 }
 
-/// Panel default AnyTLS padding scheme (sing-box inbound
-/// `padding_scheme` line array). Deliberately not the sing-anytls
-/// built-in default (stop=8 / 0=30-30 / 1=100-400 / ...500-1000):
-/// same shape and comparable overhead, different record sizes so
-/// every panel node does not share the whole-network fingerprint.
-/// The scheme is negotiated in-protocol (client reports its
-/// padding-md5, server pushes its scheme), so mihomo/sing-box
-/// clients need no matching client-side setting.
-pub const ANYTLS_DEFAULT_PADDING_SCHEME: &[&str] = &[
-    "stop=8",
-    "0=36-84",
-    "1=120-430",
-    "2=430-560,c,520-980,c,520-980,c,480-920,c,520-980",
-    "3=12-24,520-980",
-    "4=520-980",
-    "5=480-920",
-    "6=520-980",
-    "7=480-920",
-];
-
-/// Generate a randomized, spec-valid AnyTLS `padding_scheme` per
-/// inbound so distinct nodes do not share a single static packet-size
-/// distribution.
-pub fn generate_anytls_padding_scheme() -> Vec<String> {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let stop: u32 = rng.gen_range(7..=9);
-    let mut out = Vec::with_capacity(stop as usize + 1);
-    out.push(format!("stop={stop}"));
-    let r0_lo = rng.gen_range(28..=48);
-    let r0_hi = rng.gen_range((r0_lo + 20)..=96);
-    out.push(format!("0={r0_lo}-{r0_hi}"));
-    let r1_lo = rng.gen_range(96..=160);
-    let r1_hi = rng.gen_range((r1_lo + 180)..=460);
-    out.push(format!("1={r1_lo}-{r1_hi}"));
-    let mut p2_segs = Vec::with_capacity(5);
-    let s0_lo = rng.gen_range(380..=460);
-    let s0_hi = rng.gen_range((s0_lo + 80)..=600);
-    p2_segs.push(format!("{s0_lo}-{s0_hi}"));
-    for _ in 0..4 {
-        let lo = rng.gen_range(440..=560);
-        let hi = rng.gen_range((lo + 340)..=1020);
-        p2_segs.push(format!("{lo}-{hi}"));
-    }
-    out.push(format!("2={}", p2_segs.join(",c,")));
-    let p3_a_lo = rng.gen_range(8..=20);
-    let p3_a_hi = rng.gen_range((p3_a_lo + 6)..=32);
-    let p3_b_lo = rng.gen_range(460..=560);
-    let p3_b_hi = rng.gen_range((p3_b_lo + 320)..=1020);
-    out.push(format!("3={p3_a_lo}-{p3_a_hi},{p3_b_lo}-{p3_b_hi}"));
-    for i in 4..stop {
-        let lo = rng.gen_range(440..=560);
-        let hi = rng.gen_range((lo + 340)..=1020);
-        out.push(format!("{i}={lo}-{hi}"));
-    }
-    out
-}
-
-/// Parse/validate an AnyTLS padding scheme from settings: array of
-/// lines or one newline-joined string. `None`/empty means the panel
-/// default above; `stop=0` alone disables padding. Grammar per
-/// sing-anytls: `stop=N`, then one `i=min-max[,c,min-max...]` line
-/// per packet index i < N (`c` = checkpoint: stop padding this
-/// record if no payload remains).
-pub fn anytls_padding_scheme(settings: &Value) -> Result<Vec<String>, String> {
+/// Parse/validate an optional AnyTLS padding scheme from settings:
+/// array of lines or one newline-joined string. `Ok(None)` when unset/empty
+/// so `render_singbox` omits `padding_scheme` and lets sing-box use its
+/// built-in official default (matching 233boy/sing-box). `stop=0` alone
+/// disables padding. Grammar per sing-anytls: `stop=N`, then one
+/// `i=min-max[,c,min-max...]` line per packet index i < N (`c` = checkpoint:
+/// stop padding this record if no payload remains).
+pub fn anytls_padding_scheme(settings: &Value) -> Result<Option<Vec<String>>, String> {
     // Both spellings present must describe the same scheme:
     // first-wins would let the shadowed alias resurface on a
     // consumer that reads the other spelling.
@@ -8028,12 +7960,10 @@ pub fn anytls_padding_scheme(settings: &Value) -> Result<Vec<String>, String> {
         }
     }
     let raw: Vec<String> = match alias_raw {
-        None => return Ok(ANYTLS_DEFAULT_PADDING_SCHEME.iter().map(|l| l.to_string()).collect()),
+        None => return Ok(None),
+        Some(lines) if lines.is_empty() => return Ok(None),
         Some(lines) => lines,
     };
-    if raw.is_empty() {
-        return Ok(ANYTLS_DEFAULT_PADDING_SCHEME.iter().map(|l| l.to_string()).collect());
-    }
     if raw.len() > 33 {
         return Err("AnyTLS padding_scheme 行数过多（上限 33）".into());
     }
@@ -8107,7 +8037,7 @@ pub fn anytls_padding_scheme(settings: &Value) -> Result<Vec<String>, String> {
     if let Some(&extra) = seen.iter().find(|&&i| i >= stop) {
         return Err(format!("AnyTLS padding_scheme 序号 {extra} 超出 stop={stop}"));
     }
-    Ok(raw)
+    Ok(Some(raw))
 }
 
 /// Whether a VLESS flow (XTLS Vision) may be carried on this
@@ -14060,11 +13990,11 @@ fn render_singbox(
                         "users".into(),
                         json!(creds.iter().map(|c| json!({ "name": c.label(), "password": c.password })).collect::<Vec<_>>()),
                     );
-                    // Always explicit: unset settings get the panel
-                    // default scheme, not the sing-anytls built-in.
-                    let scheme = anytls_padding_scheme(&ib.settings)
-                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
-                    obj.insert("padding_scheme".into(), json!(scheme));
+                    if let Some(scheme) = anytls_padding_scheme(&ib.settings)
+                        .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
+                    {
+                        obj.insert("padding_scheme".into(), json!(scheme));
+                    }
                 }
                 "naive" => {
                     // sing-box naive inbound users key the login as
@@ -16622,16 +16552,22 @@ mod tests {
                 assert_eq!(ob["username"], "admin");
             }
             if proto == "anytls" {
-                assert_eq!(ob["idle_session_check_interval"], "30s");
-                assert_eq!(ob["idle_session_timeout"], "60s");
-                assert_eq!(ob["min_idle_session"], 1);
+                assert!(ob.get("idle_session_check_interval").is_none());
+                assert!(ob.get("idle_session_timeout").is_none());
+                assert!(ob.get("min_idle_session").is_none());
             }
         }
     }
 
     #[test]
     fn anytls_padding_scheme_default_custom_and_invalid() {
-        // Unset: panel default, explicitly not the sing-anytls built-in.
+        // Unset: omitted so sing-box uses its official built-in default (like 233boy),
+        // and ensure_inbound_credentials does not inject a random paddingScheme.
+        let mut s = json!({ "password": "p1" });
+        let mut sec = json!({ "type": "tls", "sni": "a.example.com" });
+        ensure_inbound_credentials("anytls", &mut s, &mut sec, None);
+        assert!(s.get("paddingScheme").is_none(), "should not auto-inject paddingScheme: {s}");
+
         let mut ib = sample_inbound(1, "anytls");
         ib.settings = json!({ "password": "p1" });
         ib.security = json!({ "type": "tls", "sni": "a.example.com" });
@@ -16639,8 +16575,7 @@ mod tests {
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         let inbound = &cfg["inbounds"][0];
         assert_eq!(inbound["type"], "anytls");
-        assert_eq!(inbound["padding_scheme"][0], "stop=8");
-        assert_eq!(inbound["padding_scheme"][1], "0=36-84");
+        assert!(inbound.get("padding_scheme").is_none(), "unset padding_scheme must be omitted: {inbound}");
         // Custom scheme (array form) passes through verbatim.
         ib.settings = json!({ "password": "p1", "paddingScheme": ["stop=2", "0=40-40", "1=200-300,c,300-600"],
             "idleSessionCheckInterval": 15, "idleSessionTimeout": 90, "minIdleSession": 2 });
@@ -16648,7 +16583,8 @@ mod tests {
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert_eq!(cfg["inbounds"][0]["padding_scheme"][2], "1=200-300,c,300-600");
         // stop=0 disables.
-        assert_eq!(anytls_padding_scheme(&json!({ "paddingScheme": ["stop=0"] })).unwrap(), vec!["stop=0"]);
+        assert_eq!(anytls_padding_scheme(&json!({ "paddingScheme": ["stop=0"] })).unwrap(), Some(vec!["stop=0".to_string()]));
+        assert_eq!(anytls_padding_scheme(&json!({})).unwrap(), None);
         // Invalid shapes are explicit errors, never silently defaulted.
         for bad in [
             json!({ "paddingScheme": ["0=30-30"] }),

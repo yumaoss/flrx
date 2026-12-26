@@ -279,16 +279,17 @@ pub fn mieru_handshake_mode(settings: &Value) -> Option<&'static str> {
     }
 }
 
-/// AnyTLS client idle-session knobs: (check interval s, timeout s,
-/// min idle sessions). Defaults keep one warm session (avoids a fresh
-/// TLS handshake after short pauses) while still reaping extras:
-/// check every 30s, close sessions idle over 60s, keep at least 1.
-/// Imported aliases (mihomo kebab-case, sing-box snake_case, URI
-/// params) are honoured; out-of-range imported values fall back to
-/// the default instead of breaking the whole subscription (native
-/// inbounds are range-checked at save/render in render.rs).
-pub fn anytls_idle_session(settings: &Value) -> (i64, i64, i64) {
-    fn pick(settings: &Value, keys: &[&str], default: i64, range: std::ops::RangeInclusive<i64>) -> i64 {
+/// AnyTLS client idle-session knobs (explicitly configured fields only):
+/// `(check_interval_secs, timeout_secs, min_idle_session)`.
+/// Returns `None` for any field left unset so renderers omit it and let
+/// Mihomo / sing-box use their official defaults (`30s / 30s / 0`), matching
+/// 233boy/sing-box and official Mihomo docs without forcing zombie idle
+/// sessions (`min-idle-session: 1`) across multi-hop NAT relays.
+/// Imported aliases (mihomo kebab-case, sing-box snake_case, URI params)
+/// are honoured; out-of-range imported values are ignored rather than
+/// breaking the subscription (native inbounds are range-checked at save/render).
+pub fn anytls_idle_session_opt(settings: &Value) -> (Option<i64>, Option<i64>, Option<i64>) {
+    fn pick(settings: &Value, keys: &[&str], range: std::ops::RangeInclusive<i64>) -> Option<i64> {
         for k in keys {
             let v = match settings.get(k) {
                 Some(Value::Number(n)) => n.as_i64(),
@@ -304,16 +305,23 @@ pub fn anytls_idle_session(settings: &Value) -> (i64, i64, i64) {
                 _ => None,
             };
             if let Some(v) = v {
-                return if range.contains(&v) { v } else { default };
+                return if range.contains(&v) { Some(v) } else { None };
             }
         }
-        default
+        None
     }
     (
-        pick(settings, &["idleSessionCheckInterval", "idle-session-check-interval", "idle_session_check_interval"], 30, 5..=3600),
-        pick(settings, &["idleSessionTimeout", "idle-session-timeout", "idle_session_timeout"], 60, 5..=86400),
-        pick(settings, &["minIdleSession", "min-idle-session", "min_idle_session"], 1, 0..=16),
+        pick(settings, &["idleSessionCheckInterval", "idle-session-check-interval", "idle_session_check_interval"], 5..=3600),
+        pick(settings, &["idleSessionTimeout", "idle-session-timeout", "idle_session_timeout"], 5..=86400),
+        pick(settings, &["minIdleSession", "min-idle-session", "min_idle_session"], 0..=16),
     )
+}
+
+/// AnyTLS client idle-session knobs with official Mihomo / sing-box defaults
+/// `(30s, 30s, 0)` filled in for unset fields.
+pub fn anytls_idle_session(settings: &Value) -> (i64, i64, i64) {
+    let (check, timeout, min_idle) = anytls_idle_session_opt(settings);
+    (check.unwrap_or(30), timeout.unwrap_or(30), min_idle.unwrap_or(0))
 }
 
 // ---------- shared field accessors ----------
@@ -4939,10 +4947,16 @@ pub fn build_share_uri(
         "anytls" => {
             let mut params = Vec::new();
             push_tls_params(&mut params, node, "tls");
-            let (check, timeout, min_idle) = anytls_idle_session(&node.settings);
-            params.push(format!("idle-session-check-interval={check}"));
-            params.push(format!("idle-session-timeout={timeout}"));
-            params.push(format!("min-idle-session={min_idle}"));
+            let (check, timeout, min_idle) = anytls_idle_session_opt(&node.settings);
+            if let Some(v) = check {
+                params.push(format!("idle-session-check-interval={v}"));
+            }
+            if let Some(v) = timeout {
+                params.push(format!("idle-session-timeout={v}"));
+            }
+            if let Some(v) = min_idle {
+                params.push(format!("min-idle-session={v}"));
+            }
             if value_bool(&node.settings, &["udp"]) == Some(false) {
                 params.push("udp=0".into());
             }
