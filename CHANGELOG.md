@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.3.11-rc28 (2026-12-27)
+
+- 同步 `v4.3.11`：精简 `flrx-linux-arm64.tar.gz` 为 Agent 专用轻量静态包（~4 MB，适用甲骨文云 Ubuntu / Debian ARM64 节点），x86 面板一键安装脚本支持 ARM64 自动回退 GitHub Release 下载并完成 SHA-256 校验（完整保留 `v4.1.0-rc` 拓扑链路能力）
+
 ## v4.3.10-rc27 (2026-12-26)
 
 - 同步 `v4.3.10`：新增 Linux ARM64（甲骨文云 Oracle Cloud Ampere A1 适配）全静态链接二进制发布包 `flrx-linux-arm64.tar.gz`（`aarch64-unknown-linux-musl`），并补齐面板在线自升级与面板缓存下载通道的 `amd64`/`arm64` 多架构支持（完整保留 `v4.1.0-rc` 拓扑链路能力）

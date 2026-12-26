@@ -1625,33 +1625,65 @@ rm -rf "$TMP_DIR"
             version = cached.version,
         )
     } else {
+        let panel_version = env!("CARGO_PKG_VERSION");
         let sha_amd64 = resolve_agent_binary_sha256(&state, "amd64").await;
         let sha_arm64 = resolve_agent_binary_sha256(&state, "arm64").await;
         let sha_armv7 = resolve_agent_binary_sha256(&state, "armv7").await;
         format!(
             r#"ARCH="$(uname -m)"
+GH_ARCH=""
 case "$ARCH" in
-  x86_64|amd64) EXPECTED_SHA='{sha_amd64}' ;;
-  aarch64|arm64) EXPECTED_SHA='{sha_arm64}' ;;
+  x86_64|amd64) EXPECTED_SHA='{sha_amd64}'; GH_ARCH="amd64" ;;
+  aarch64|arm64) EXPECTED_SHA='{sha_arm64}'; GH_ARCH="arm64" ;;
   armv7l|armv7|arm) EXPECTED_SHA='{sha_armv7}' ;;
   *) EXPECTED_SHA='' ;;
 esac
-if [ -z "$EXPECTED_SHA" ]; then
-  echo "面板端未配置对应架构 ($ARCH) 的 flyx-agent 校验指纹，终止安装" >&2
-  exit 1
-fi
 
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
 mkdir -p -m 755 /usr/local/bin
-curl -fsSL -H "X-Node-Secret: $NODE_SECRET" '{clean_base}/api/v1/open_api/agent/binary?arch='"$ARCH" -o "$BIN_PATH.tmp"
-if ! echo "$EXPECTED_SHA  $BIN_PATH.tmp" | sha256sum -c -; then
-  rm -f "$BIN_PATH.tmp"
-  echo "flyx-agent 二进制 SHA-256 校验失败，终止安装" >&2
+if [ -n "$EXPECTED_SHA" ]; then
+  curl -fsSL -H "X-Node-Secret: $NODE_SECRET" '{clean_base}/api/v1/open_api/agent/binary?arch='"$ARCH" -o "$BIN_PATH.tmp"
+  if ! echo "$EXPECTED_SHA  $BIN_PATH.tmp" | sha256sum -c -; then
+    rm -f "$BIN_PATH.tmp"
+    echo "flyx-agent 二进制 SHA-256 校验失败，终止安装" >&2
+    exit 1
+  fi
+  chown root:root "$BIN_PATH.tmp"
+  chmod 0755 "$BIN_PATH.tmp"
+  mv -f "$BIN_PATH.tmp" "$BIN_PATH"
+elif [ -n "$GH_ARCH" ]; then
+  ASSET="flrx-linux-${{GH_ARCH}}.tar.gz"
+  GH_BASE="https://github.com/yumaoss/flrx/releases/download/v{panel_version}"
+  TMP_DIR="$(mktemp -d)"
+  chmod 700 "$TMP_DIR"
+  echo "面板端未预置 $ARCH 二进制，改为从 GitHub Release v{panel_version} 下载并校验 $ASSET ..."
+  curl -fsSL --proto '=https' --retry 3 "$GH_BASE/checksums.txt" -o "$TMP_DIR/checksums.txt"
+  curl -fsSL --proto '=https' --retry 3 "$GH_BASE/$ASSET" -o "$TMP_DIR/$ASSET"
+  EXPECTED_SHA="$(awk -v asset="$ASSET" '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == asset) {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
+  if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-fA-F]{{64}}$'; then
+    rm -rf "$TMP_DIR"
+    echo "checksums.txt 中缺少 $ASSET 的合法 SHA-256，终止安装" >&2
+    exit 1
+  fi
+  if ! echo "$EXPECTED_SHA  $TMP_DIR/$ASSET" | sha256sum -c -; then
+    rm -rf "$TMP_DIR"
+    echo "$ASSET SHA-256 校验失败，终止安装" >&2
+    exit 1
+  fi
+  if tar -tzf "$TMP_DIR/$ASSET" | grep -Eq '(^/|(^|/)\.\.(/|$))' || tar -tvzf "$TMP_DIR/$ASSET" | grep -Eq '^[lhcbps]'; then
+    rm -rf "$TMP_DIR"
+    echo "发布包包含不安全路径或链接条目，终止安装" >&2
+    exit 1
+  fi
+  mkdir -p "$TMP_DIR/extract"
+  tar --no-same-owner --no-same-permissions -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extract" 'flrx-v{panel_version}/target/release/flyx-agent'
+  install -m 0755 -o root -g root "$TMP_DIR/extract/flrx-v{panel_version}/target/release/flyx-agent" "$BIN_PATH.tmp"
+  mv -f "$BIN_PATH.tmp" "$BIN_PATH"
+  rm -rf "$TMP_DIR"
+else
+  echo "面板端未配置对应架构 ($ARCH) 的 flyx-agent 校验指纹，终止安装" >&2
   exit 1
 fi
-chown root:root "$BIN_PATH.tmp"
-chmod 0755 "$BIN_PATH.tmp"
-mv -f "$BIN_PATH.tmp" "$BIN_PATH"
 "#
         )
     };
