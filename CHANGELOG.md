@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v4.3.11 (2026-12-27)
+
+- 精简 `flrx-linux-arm64.tar.gz` 为 Agent 专用轻量静态包（仅含 `flyx-agent` 与 `scripts/`，体积由 ~14 MB 降至 ~4 MB，适用于甲骨文云 Ubuntu / Debian ARM64 节点）
+- x86 面板一键安装脚本优化：未开启「通过面板下载」且面板本机未预置 ARM64 二进制时，自动回退从对应版本 GitHub Release 下载 `flrx-linux-arm64.tar.gz` 并完成 `checksums.txt` SHA-256 校验与安装，免去手动配置
+
 ## v4.3.10 (2026-12-26)
 
 - 新增 **Linux ARM64（甲骨文云 Oracle Cloud Ampere A1 适配）** 全静态链接二进制发布包 `flrx-linux-arm64.tar.gz`（基于 `aarch64-unknown-linux-musl` 静态编译，零 glibc 版本依赖，兼容 Oracle Linux 8/9、Ubuntu 20.04–24.04、Debian 11–13、Alpine 等全系 ARM64 发行版）
