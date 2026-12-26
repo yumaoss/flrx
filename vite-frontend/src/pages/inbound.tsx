@@ -554,8 +554,10 @@ export default function InboundPage() {
   );
 
   useEffect(() => {
-    // With cached data on screen, reload without the loading state.
-    loadData(!pageCached(PAGE));
+    // With cached data on screen, reload silently without the loading state.
+    const cached = pageCached(PAGE);
+
+    loadData(!cached, { silent: cached });
   }, [loadData]);
   useVisiblePolling(
     useCallback(() => loadData(false, { silent: true }), [loadData]),

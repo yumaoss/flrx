@@ -45,20 +45,24 @@ export function useVisiblePolling(
         schedule();
       }
     };
+    // Brief settle delay with small jitter when waking from background
+    // / OS sleep / reconnect so concurrent polling hooks don't stampede
+    // waking proxy keep-alive connections at t=0ms.
+    const wakeDelay = () => 300 + Math.floor(Math.random() * 200);
     const resume = () => {
       clearTimeout(timer);
       if (stopped || !visible()) return;
       const elapsed = Date.now() - lastTickAt;
 
       if (elapsed >= interval) {
-        void tick();
+        schedule(wakeDelay());
       } else {
         schedule(interval - elapsed);
       }
     };
     const resumeOnline = () => {
       clearTimeout(timer);
-      if (visible()) void tick();
+      if (visible()) schedule(wakeDelay());
     };
 
     schedule();

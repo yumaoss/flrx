@@ -1755,7 +1755,7 @@ export default function SubscriptionPage() {
       if (res.code === 0) setTemplates(res.data ?? []);
     } catch {}
   }, []);
-  const load = useCallback(async () => {
+  const load = useCallback(async (silent = false) => {
     try {
       const [subRes, inRes, srcRes, groupRes] = await Promise.all([
         getSubscriptions(),
@@ -1772,7 +1772,7 @@ export default function SubscriptionPage() {
         setRegions(subRes.data.regions ?? []);
         setRuleGroups(subRes.data.ruleGroups ?? []);
         markPageCached(PAGE);
-      } else if (subRes.code !== -2) {
+      } else if (!silent && subRes.code !== -2) {
         // Code -2 is a cancelled request, not a failure — never toast it.
         toast.error(subRes.msg || "加载订阅失败");
       }
@@ -1783,7 +1783,7 @@ export default function SubscriptionPage() {
   }, []);
 
   useEffect(() => {
-    load();
+    load(pageCached(PAGE));
     void loadTemplates();
   }, [load, loadTemplates]);
 
