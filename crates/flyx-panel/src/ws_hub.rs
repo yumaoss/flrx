@@ -642,7 +642,7 @@ pub async fn ws_handler(
                 return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
             };
             let indexed: Vec<(i64, String)> = conn
-                .prepare("SELECT id, secret FROM node WHERE key_id = ?1")
+                .prepare("SELECT id, secret FROM node WHERE key_id = ?1 AND COALESCE(forward_mode, 'agent') != 'external'")
                 .ok()
                 .and_then(|mut s| {
                     s.query_map(params![&key_id_lower], |r| {
@@ -660,7 +660,7 @@ pub async fn ws_handler(
                 found
             } else {
                 let unindexed: Vec<(i64, String)> = conn
-                    .prepare("SELECT id, secret FROM node WHERE key_id = ''")
+                    .prepare("SELECT id, secret FROM node WHERE key_id = '' AND COALESCE(forward_mode, 'agent') != 'external'")
                     .ok()
                     .and_then(|mut s| {
                         s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))

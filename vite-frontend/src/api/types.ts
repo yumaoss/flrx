@@ -17,6 +17,8 @@ export interface NodeApiItem {
   expiryReminderDismissed?: number;
   syncError?: string;
   downloadViaPanel?: boolean;
+  external?: boolean;
+  probePort?: number;
   [key: string]: unknown;
 }
 
@@ -230,6 +232,8 @@ export interface NodeMutationPayload {
   publicNote?: string;
   statusVisible?: boolean;
   downloadViaPanel?: boolean;
+  external?: boolean;
+  probePort?: number;
   price?: number;
   currency?: string;
   trafficQuotaGb?: number;

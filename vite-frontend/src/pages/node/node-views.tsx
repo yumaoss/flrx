@@ -97,7 +97,7 @@ export function nodeNeedsAttention(
   node: Node,
   month?: [number, number],
 ): boolean {
-  if (node.connectionStatus !== "online") return true;
+  if (!node.external && node.connectionStatus !== "online") return true;
   const expiry = getNodeExpiryMeta(node.expiryTime, node.renewalCycle);
 
   if (
@@ -209,11 +209,13 @@ const NodeCardBody = memo(function NodeCardBody({
   const down = info ? (info.netInSpeed ?? info.downloadSpeed) : undefined;
   const address =
     node.serverIpV4?.trim() || node.serverIpV6?.trim() || node.serverIp.trim();
-  const dotCls = upgrading
-    ? "bg-warning ring-[3px] ring-warning/20"
-    : online
-      ? "bg-success ring-[3px] ring-success/20"
-      : "bg-danger ring-[3px] ring-danger/20";
+  const dotCls = node.external
+    ? "bg-primary ring-[3px] ring-primary/20"
+    : upgrading
+      ? "bg-warning ring-[3px] ring-warning/20"
+      : online
+        ? "bg-success ring-[3px] ring-success/20"
+        : "bg-danger ring-[3px] ring-danger/20";
 
   const activate = () =>
     selectMode
@@ -267,7 +269,11 @@ const NodeCardBody = memo(function NodeCardBody({
             )}
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${dotCls}`}
-              title={getConnectionStatusMeta(node.connectionStatus).text}
+              title={
+                node.external
+                  ? t("外部入口（无 Agent）")
+                  : getConnectionStatusMeta(node.connectionStatus).text
+              }
             />
             <span className="truncate text-sm font-medium text-foreground">
               {withRegionFlag(node)}
@@ -283,7 +289,17 @@ const NodeCardBody = memo(function NodeCardBody({
                 {node.group.trim()}
               </span>
             )}
-            {node.downloadViaPanel && (
+            {node.external && (
+              <Chip
+                color="primary"
+                size="sm"
+                title={t("外部入口（无 Agent）")}
+                variant="flat"
+              >
+                {t("外部入口")}
+              </Chip>
+            )}
+            {node.downloadViaPanel && !node.external && (
               <Chip
                 color="primary"
                 size="sm"
@@ -306,7 +322,9 @@ const NodeCardBody = memo(function NodeCardBody({
         </div>
         <div className="truncate font-mono text-xs text-default-400">
           {address}
-          {upgrading ? (
+          {node.external ? (
+            node.probePort ? ` · 反测 TCP :${node.probePort}` : ` · ${t("无 Agent")}`
+          ) : upgrading ? (
               <>
                 {` · ${t("升级中")} ${progress?.percent}% `}
                 <button
@@ -324,11 +342,21 @@ const NodeCardBody = memo(function NodeCardBody({
             ) : (
               ` · ${node.version || t("未连接过")}`
             )}
-          {online && info?.uptime ? ` · ${formatUptime(info.uptime)}` : ""}
+          {!node.external && online && info?.uptime ? ` · ${formatUptime(info.uptime)}` : ""}
         </div>
       </div>
 
       {/* Resource bars */}
+      {node.external ? (
+        <div className="rounded-lg bg-default-50 px-3 py-2 text-xs text-default-500">
+          <div className="flex items-center justify-between gap-2">
+            <span>{t("无 Agent 外部入口")}</span>
+            <span className="font-mono text-[11px] text-default-400">
+              {node.probePort ? `反测 :${node.probePort}` : t("仅展示拓扑")}
+            </span>
+          </div>
+        </div>
+      ) : (
       <div className="space-y-2.5">
           <div className="grid grid-cols-3 gap-2 text-xs tabular-nums">
             {metrics.map((m) => {
@@ -393,6 +421,7 @@ const NodeCardBody = memo(function NodeCardBody({
             )}
           </div>
       </div>
+      )}
 
       {/* Footer: cross-entity counts + expiry + latency */}
       <div
@@ -516,11 +545,13 @@ export function NodeTable({
             const down = info
               ? (info.netInSpeed ?? info.downloadSpeed)
               : undefined;
-            const dotCls = upgrading
-              ? "bg-warning"
-              : online
-                ? "bg-success"
-                : "bg-danger";
+            const dotCls = node.external
+              ? "bg-primary"
+              : upgrading
+                ? "bg-warning"
+                : online
+                  ? "bg-success"
+                  : "bg-danger";
             const expiryMeta = getNodeExpiryMeta(
               node.expiryTime,
               node.renewalCycle,
@@ -564,6 +595,11 @@ export function NodeTable({
                     <span className="truncate font-medium text-foreground">
                       {withRegionFlag(node)}
                     </span>
+                    {node.external && (
+                      <Chip color="primary" size="sm" variant="flat">
+                        {t("外部入口")}
+                      </Chip>
+                    )}
                     {showExpiry && (
                       <Chip color={expiryMeta.tone} size="sm" variant="flat">
                         {expiryMeta.label}
@@ -572,7 +608,9 @@ export function NodeTable({
                   </div>
                   <div className="truncate pl-4 font-mono text-[11px] text-default-400">
                     {address}
-                    {upgrading ? (
+                    {node.external ? (
+                      node.probePort ? ` · 反测 :${node.probePort}` : ` · ${t("无 Agent")}`
+                    ) : upgrading ? (
                         <>
                           {` · ${progress?.percent}% `}
                           <button
@@ -648,7 +686,7 @@ export function NodeTable({
                   <div className="inline-flex justify-end">
                     {renderLatency(node, probingIds.has(node.id), actions) ?? (
                       <span className="text-default-400">
-                        {online ? "—" : t("离线")}
+                        {node.external ? t("外部入口") : online ? "—" : t("离线")}
                       </span>
                     )}
                   </div>

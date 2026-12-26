@@ -1816,6 +1816,22 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
+    if node_id > 0 {
+        let is_external: bool = conn
+            .query_row(
+                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            != 0;
+        if is_external {
+            return err_msg("外部入口（无 Agent）不支持创建代理入站");
+        }
+    }
     if kernel_id <= 0 && node_id > 0 && !kernel_type.is_empty() {
         kernel_id = match conn
             .query_row(
@@ -4855,6 +4871,23 @@ pub async fn port_mux_save(State(state): State<AppState>, Json(req): Json<Value>
     let node_id = i64_field(&req, &["nodeId"], 0);
     if node_id <= 0 {
         return err_msg("服务器ID不能为空");
+    }
+    if state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0)
+        != 0
+    {
+        return err_msg("外部入口（无 Agent）不支持 443 端口复用");
     }
     let enabled = if bool_field(&req, &["enabled"], false) { 1 } else { 0 };
     let listen = {

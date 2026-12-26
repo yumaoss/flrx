@@ -159,7 +159,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
             return err_code(-2, "数据库错误");
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, COALESCE(traffic_adjust_period, 0), COALESCE(download_via_panel, 0)
+            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, COALESCE(traffic_adjust_period, 0), COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0)
              FROM node ORDER BY inx ASC, id ASC",
         ) {
             Ok(s) => s,
@@ -214,6 +214,8 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "trafficAdjustDown": r.get::<_, i64>(37)?,
                 "trafficAdjustPeriod": r.get::<_, i64>(38)?,
                 "downloadViaPanel": r.get::<_, i64>(39)? != 0,
+                "external": r.get::<_, String>(40)? == "external",
+                "probePort": r.get::<_, i64>(41)?,
             }), latency_targets_raw))
         }) {
             Ok(r) => r,
@@ -290,8 +292,14 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
     }
 
     let req_mode = str_field(&req, &["forwardMode"]);
-    if !req_mode.is_empty() && req_mode != "agent" {
-        return err_msg("当前仅支持 Agent 内核态 (nftables) 转发模式");
+    if !req_mode.is_empty() && req_mode != "agent" && req_mode != "external" {
+        return err_msg("不支持的转发模式（仅支持 Agent 内核态或外部入口）");
+    }
+    let is_external = bool_field(&req, &["external"], false) || req_mode == "external";
+    let forward_mode = if is_external { "external" } else { "agent" };
+    let probe_port = i64_field(&req, &["probePort", "probe_port"], 0);
+    if !(0..=65535).contains(&probe_port) {
+        return err_msg("探测端口必须在 0-65535 之间（0 表示不探测）");
     }
 
     let Ok(conn) = state.db.get() else {
@@ -332,8 +340,8 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
 
     let key_id = flyx_common::crypto::ws_auth_key_id(&secret);
     if let Err(e) = conn.execute(
-        "INSERT INTO node (name, remark, expiry_time, renewal_cycle, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, created_time, updated_time, status, tcp_listen_addr, udp_listen_addr, inx, forward_mode, notify_events, region, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, download_via_panel)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 0, ?14, ?15, ?16, 'agent', ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+        "INSERT INTO node (name, remark, expiry_time, renewal_cycle, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, created_time, updated_time, status, tcp_listen_addr, udp_listen_addr, inx, forward_mode, notify_events, region, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, download_via_panel, probe_port)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 0, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
         params![
             name,
             opt_str_field(&req, &["remark"]).filter(|s| !s.is_empty()),
@@ -351,11 +359,12 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
             tcp_listen,
             udp_listen,
             next_inx,
+            forward_mode,
             notify_events,
             str_field(&req, &["region"]).to_ascii_uppercase(),
             str_field(&req, &["group", "groupName"]),
             str_field(&req, &["publicNote"]),
-            if bool_field(&req, &["statusVisible"], true) { 1 } else { 0 },
+            if bool_field(&req, &["statusVisible"], !is_external) { 1 } else { 0 },
             f64_field(&req, &["price"], 0.0),
             {
                 let c = str_field(&req, &["currency"]);
@@ -364,7 +373,8 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
             i64_field(&req, &["trafficQuotaGb"], 0),
             str_field(&req, &["trafficCalc"]),
             i64_field(&req, &["trafficResetDay"], 0),
-            if bool_field(&req, &["downloadViaPanel", "download_via_panel"], false) { 1 } else { 0 },
+            if !is_external && bool_field(&req, &["downloadViaPanel", "download_via_panel"], false) { 1 } else { 0 },
+            if is_external { probe_port } else { 0 },
         ],
     ) {
         return err_code(-2, format!("创建服务器失败: {e}"));
@@ -387,7 +397,21 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         return err_msg("服务器名称和地址不能为空");
     }
 
-    let nodes_to_sync: Vec<i64> = {
+    let req_mode = str_field(&req, &["forwardMode"]);
+    if !req_mode.is_empty() && req_mode != "agent" && req_mode != "external" {
+        return err_msg("不支持的转发模式（仅支持 Agent 内核态或外部入口）");
+    }
+    let req_probe_port = req
+        .get("probePort")
+        .or_else(|| req.get("probe_port"))
+        .map(|_| i64_field(&req, &["probePort", "probe_port"], 0));
+    if let Some(pp) = req_probe_port {
+        if !(0..=65535).contains(&pp) {
+            return err_msg("探测端口必须在 0-65535 之间（0 表示不探测）");
+        }
+    }
+
+    let (nodes_to_sync, switched_to_external): (Vec<i64>, bool) = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -395,11 +419,12 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             Ok(t) => t,
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        let old_row: Option<(String, String, String, String, String, String, i64)> = tx
+        let old_row: Option<(String, String, String, String, String, String, i64, String, i64)> = tx
             .query_row(
                 "SELECT server_ip, COALESCE(server_ip_v4, ''), COALESCE(server_ip_v6, ''),
                         COALESCE(interface_name, ''), COALESCE(tcp_listen_addr, ''),
-                        COALESCE(udp_listen_addr, ''), COALESCE(traffic_reset_day, 0)
+                        COALESCE(udp_listen_addr, ''), COALESCE(traffic_reset_day, 0),
+                        COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0)
                  FROM node WHERE id = ?1",
                 params![id],
                 |r| {
@@ -411,6 +436,8 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
@@ -425,10 +452,58 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             old_tcp_listen,
             old_udp_listen,
             old_reset_day,
+            old_forward_mode,
+            old_probe_port,
         )) = old_row
         else {
             return err_msg("服务器不存在");
         };
+        let new_is_external = if req.get("external").is_some() {
+            bool_field(&req, &["external"], false)
+        } else if !req_mode.is_empty() {
+            req_mode == "external"
+        } else {
+            old_forward_mode == "external"
+        };
+        let new_forward_mode = if new_is_external { "external" } else { "agent" };
+        let new_probe_port = if new_is_external {
+            req_probe_port.unwrap_or(old_probe_port)
+        } else {
+            0
+        };
+        if new_is_external && old_forward_mode != "external" {
+            let inbound_cnt: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM node_inbound WHERE node_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if inbound_cnt > 0 {
+                return err_msg("该服务器已有代理入站，不能切换为外部入口（无 Agent）");
+            }
+            let fw_enabled: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM node_firewall WHERE node_id = ?1 AND enabled = 1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if fw_enabled > 0 {
+                return err_msg("该服务器已开启防火墙管理，请先关闭后再切换为外部入口");
+            }
+            let bad_tunnel_cnt: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM chain_tunnel ct JOIN tunnel t ON t.id = ct.tunnel_id
+                     WHERE ct.node_id = ?1 AND (t.type = 1 OR ct.chain_type != '1')",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if bad_tunnel_cnt > 0 {
+                return err_msg("该服务器已被单跳端口转发或隧道中转/出口引用，不能切换为外部入口");
+            }
+        }
         // Validate egress/listen before any write; effective values
         // mirror the update semantics below (empty listen = keep).
         let new_interface = opt_str_field(&req, &["interfaceName"])
@@ -462,8 +537,8 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             .unwrap_or_default();
 
         let _ = tx.execute(
-            "UPDATE node SET name = ?1, remark = ?2, expiry_time = ?3, renewal_cycle = ?4, server_ip = ?5, server_ip_v4 = ?6, server_ip_v6 = ?7, extra_ips = ?8, port = ?9, interface_name = ?10, updated_time = ?11, forward_mode = 'agent'
-             WHERE id = ?12",
+            "UPDATE node SET name = ?1, remark = ?2, expiry_time = ?3, renewal_cycle = ?4, server_ip = ?5, server_ip_v4 = ?6, server_ip_v6 = ?7, extra_ips = ?8, port = ?9, interface_name = ?10, updated_time = ?11, forward_mode = ?12, probe_port = ?13
+             WHERE id = ?14",
             params![
                 name,
                 opt_str_field(&req, &["remark"]).filter(|s| !s.is_empty()),
@@ -476,6 +551,8 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                 port,
                 opt_str_field(&req, &["interfaceName"]).filter(|s| !s.is_empty()),
                 now,
+                new_forward_mode,
+                new_probe_port,
                 id,
             ],
         );
@@ -603,9 +680,15 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         if tx.commit().is_err() {
             return err_code(-2, "提交服务器更新失败");
         }
-        affected.into_iter().collect()
+        (
+            affected.into_iter().collect(),
+            new_is_external && old_forward_mode != "external",
+        )
     };
 
+    if switched_to_external {
+        state.ws.evict_node(id).await;
+    }
     for nid in nodes_to_sync {
         if nid > 0 && state.ws.is_node_online(nid).await {
             let _ = sync_node_nft_forwards(&state, nid).await;
@@ -641,11 +724,25 @@ pub async fn node_billing(State(state): State<AppState>, Json(req): Json<Value>)
 
 pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
-    let uninstall = bool_field(&req, &["uninstall"], false);
+    let is_external = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0)
+        != 0;
+    let uninstall = !is_external && bool_field(&req, &["uninstall"], false);
     if id <= 0 {
         return err_msg("服务器ID不能为空");
     }
-    let mut outcome = "done";
+    let mut outcome = if is_external { "none" } else { "done" };
     if uninstall && state.ws.is_node_online(id).await {
         let res = state
             .ws
@@ -805,18 +902,21 @@ pub async fn node_install(
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let node_row: Option<(String, bool)> = conn
+    let node_row: Option<(String, bool, String)> = conn
         .query_row(
-            "SELECT secret, COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+            "SELECT secret, COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent') FROM node WHERE id = ?1",
             params![id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, String>(2)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((secret, download_via_panel)) = node_row else {
+    let Some((secret, download_via_panel, forward_mode)) = node_row else {
         return err_msg("服务器不存在");
     };
+    if forward_mode == "external" {
+        return err_msg("外部入口（无 Agent）无需安装脚本");
+    }
     if !is_valid_node_secret(&secret) {
         return err_msg("节点密钥格式非法，拒绝生成安装脚本");
     }
@@ -899,6 +999,20 @@ pub async fn node_rotate_secret(
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
+        let is_external: bool = conn
+            .query_row(
+                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            != 0;
+        if is_external {
+            return err_msg("外部入口（无 Agent）无需轮换密钥");
+        }
         // A DB failure is not "server does not exist": reporting
         // it as such hid a failed rotation behind a not-found,
         // and the caller could believe the old secret was gone.
@@ -2240,17 +2354,20 @@ async fn upgrade_one_node(
     version: &str,
     allow_downgrade: bool,
 ) -> Value {
-    let node_row: Option<(Option<String>, bool)> = state.db.get().ok().and_then(|conn| {
+    let node_row: Option<(Option<String>, bool, bool)> = state.db.get().ok().and_then(|conn| {
         conn.query_row(
-            "SELECT version, COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+            "SELECT version, COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
             params![id],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? != 0)),
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0)),
         )
         .ok()
     });
-    let Some((current_version, download_via_panel)) = node_row else {
+    let Some((current_version, download_via_panel, is_external)) = node_row else {
         return json!({ "id": id, "success": false, "message": "服务器不存在" });
     };
+    if is_external {
+        return json!({ "id": id, "success": false, "message": "外部入口（无 Agent）不支持升级" });
+    }
     // Downgrade needs explicit confirmation; old releases may
     // reintroduce fixed vulnerabilities.
     if let Some(current) = current_version.as_deref().filter(|v| !v.trim().is_empty()) {
@@ -2489,6 +2606,23 @@ pub async fn node_rollback(
     let id = i64_field(&req, &["id"], 0);
     if id <= 0 {
         return err_msg("服务器ID不能为空");
+    }
+    if state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0)
+        != 0
+    {
+        return err_msg("外部入口（无 Agent）不支持回退");
     }
     if !state.ws.is_node_online(id).await {
         return err_msg("服务器离线，无法回退");

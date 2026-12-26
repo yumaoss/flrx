@@ -108,9 +108,8 @@ function ipListValid(text: string): boolean {
 }
 
 export function eligibleNodes(nodes: NodeApiItem[]): NodeApiItem[] {
-  // Only agent-mode nodes exist (node/create rejects any other
-  // forwardMode); every listed node can host an inbound.
-  return nodes;
+  // Agentless external entry nodes cannot host proxy inbounds.
+  return nodes.filter((n) => !n.external);
 }
 
 /**

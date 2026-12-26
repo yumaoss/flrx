@@ -227,6 +227,8 @@ export default function NodePage({
     publicNote: "",
     statusVisible: true,
     downloadViaPanel: false,
+    external: false,
+    probePort: "",
     price: "",
     currency: "",
     trafficQuotaGb: "",
@@ -836,6 +838,14 @@ export default function NodePage({
       newErrors.port = portValidation.error || "端口格式错误";
     }
 
+    if (form.external && form.probePort.trim()) {
+      const pp = Number(form.probePort.trim());
+
+      if (!Number.isInteger(pp) || pp < 0 || pp > 65535) {
+        newErrors.probePort = "反测端口必须在 0-65535 之间";
+      }
+    }
+
     setErrors(newErrors);
 
     return Object.keys(newErrors).length === 0;
@@ -880,6 +890,8 @@ export default function NodePage({
       publicNote: node.publicNote || "",
       statusVisible: node.statusVisible !== false,
       downloadViaPanel: node.downloadViaPanel === true,
+      external: node.external === true,
+      probePort: node.probePort && node.probePort > 0 ? String(node.probePort) : "",
       price: node.price ? String(node.price) : "",
       currency: node.currency || "",
       trafficQuotaGb: node.trafficQuotaGb ? String(node.trafficQuotaGb) : "",
@@ -1270,8 +1282,10 @@ export default function NodePage({
         region: form.region,
         group: form.group.trim(),
         publicNote: form.publicNote.trim(),
-        statusVisible: form.statusVisible,
-        downloadViaPanel: form.downloadViaPanel,
+        statusVisible: form.external ? false : form.statusVisible,
+        downloadViaPanel: form.external ? false : form.downloadViaPanel,
+        external: form.external,
+        probePort: form.external ? Number(form.probePort) || 0 : 0,
         price: Number(form.price) || 0,
         currency: form.currency,
         trafficQuotaGb: Number(form.trafficQuotaGb) || 0,
@@ -1307,8 +1321,10 @@ export default function NodePage({
                     region: form.region,
                     group: form.group.trim(),
                     publicNote: form.publicNote.trim(),
-                    statusVisible: form.statusVisible,
-                    downloadViaPanel: form.downloadViaPanel,
+                    statusVisible: form.external ? false : form.statusVisible,
+                    downloadViaPanel: form.external ? false : form.downloadViaPanel,
+                    external: form.external,
+                    probePort: form.external ? Number(form.probePort) || 0 : 0,
                     price: Number(form.price) || 0,
                     currency: form.currency,
                     trafficQuotaGb: Number(form.trafficQuotaGb) || 0,
@@ -1358,6 +1374,8 @@ export default function NodePage({
       publicNote: "",
       statusVisible: true,
       downloadViaPanel: false,
+      external: false,
+      probePort: "",
       price: "",
       currency: "",
       trafficQuotaGb: "",
@@ -1629,7 +1647,10 @@ export default function NodePage({
       if (statusFilter === "online" && n.connectionStatus !== "online") {
         return false;
       }
-      if (statusFilter === "offline" && n.connectionStatus === "online") {
+      if (
+        statusFilter === "offline" &&
+        (n.external || n.connectionStatus === "online")
+      ) {
         return false;
       }
       if (
@@ -1755,7 +1776,7 @@ export default function NodePage({
           totalUp += info.netOutSpeed ?? info.uploadSpeed ?? 0;
           totalDown += info.netInSpeed ?? info.downloadSpeed ?? 0;
         }
-      } else {
+      } else if (!n.external) {
         offline++;
       }
       if (nodeNeedsAttention(n, m)) attention++;
@@ -2312,7 +2333,38 @@ export default function NodePage({
 
         return (
           <ActionSheet
-            actions={!node ? [] : [
+            actions={!node ? [] : node.external ? [
+                      {
+                        key: "edit",
+                        label: "编辑",
+                        color: "primary" as const,
+                        onPress: () => handleEdit(node),
+                      },
+                      {
+                        key: "billing",
+                        label: "价格与到期",
+                        onPress: () => setBillingNode(node),
+                      },
+                      ...(node.expiryTime &&
+                      node.renewalCycle &&
+                      !node.expiryReminderDismissed &&
+                      expiryMeta?.isHighlighted
+                        ? [
+                            {
+                              key: "dismiss",
+                              label: "关闭到期提醒",
+                              onPress: () =>
+                                handleDismissExpiryReminder(node.id),
+                            },
+                          ]
+                        : []),
+                      {
+                        key: "delete",
+                        label: "删除",
+                        color: "danger" as const,
+                        onPress: () => handleDelete(node),
+                      },
+                    ] : [
                       ...(onOpenMonitor
                         ? [
                             {
@@ -2401,7 +2453,12 @@ export default function NodePage({
             }
             isOpen={Boolean(node)}
             subtitle={
-              node && (online ? "在线" : "离线 · agent 没有连上面板")
+              node &&
+              (node.external
+                ? `外部入口（无 Agent）${node.probePort ? ` · 反测 TCP :${node.probePort}` : " · 仅展示拓扑"}`
+                : online
+                  ? "在线"
+                  : "离线 · agent 没有连上面板")
             }
             title={node?.name ?? ""}
             onClose={close}

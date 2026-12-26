@@ -54,6 +54,7 @@ export interface Node {
   id: number;
   name: string;
   status: number; // 1: 在线, 0: 离线
+  external?: boolean; // true: 外部入口（无 Agent）
   serverIp?: string;
   serverIpV4?: string;
   serverIpV6?: string;

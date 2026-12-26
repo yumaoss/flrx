@@ -108,7 +108,9 @@ const NodeRowContent = memo(function NodeRowContent({
     node.serverIpV4?.trim() || node.serverIpV6?.trim() || node.serverIp.trim();
   const meta = [
     address,
-    upgrading ? (
+    node.external ? (
+      node.probePort ? `反测 TCP :${node.probePort}` : t("无 Agent")
+    ) : upgrading ? (
       <span key="upgrading">
         {t("升级中 {pct}%", { pct: progress?.percent ?? 0 })}{" "}
         <button
@@ -126,7 +128,7 @@ const NodeRowContent = memo(function NodeRowContent({
     ) : (
       node.version || t("未连接过")
     ),
-    online && node.systemInfo
+    !node.external && online && node.systemInfo
       ? `${t("已运行")} ${formatUptime(node.systemInfo.uptime)}`
       : "",
   ];
@@ -150,7 +152,18 @@ const NodeRowContent = memo(function NodeRowContent({
     <ListRow
       badges={
         <>
-          {node.downloadViaPanel && (
+          {node.external && (
+            <Chip
+              className="shrink-0"
+              color="primary"
+              size="sm"
+              title={t("外部入口（无 Agent），可在多跳隧道中作为入口参与拓扑与订阅")}
+              variant="flat"
+            >
+              {t("外部入口")}
+            </Chip>
+          )}
+          {node.downloadViaPanel && !node.external && (
             <Chip
               className="shrink-0"
               color="primary"
@@ -199,7 +212,7 @@ const NodeRowContent = memo(function NodeRowContent({
         </>
       }
       footer={
-        !wide ? (
+        !wide && !node.external ? (
           <NodeLiveStats
             info={online ? (node.systemInfo ?? null) : null}
             month={month}
@@ -216,7 +229,7 @@ const NodeRowContent = memo(function NodeRowContent({
       ))}
       right={
         <>
-          {wide && (
+          {wide && !node.external && (
             <NodeLiveStats
               info={online ? (node.systemInfo ?? null) : null}
               month={month}
@@ -241,8 +254,12 @@ const NodeRowContent = memo(function NodeRowContent({
       }
       selectMode={selectMode}
       selected={selected}
-      status={upgrading ? "warn" : online ? "ok" : "bad"}
-      statusTitle={getConnectionStatusMeta(node.connectionStatus).text}
+      status={node.external ? "off" : upgrading ? "warn" : online ? "ok" : "bad"}
+      statusTitle={
+        node.external
+          ? t("外部入口（无 Agent）")
+          : getConnectionStatusMeta(node.connectionStatus).text
+      }
       title={withRegionFlag(node)}
       onPress={() => setSheetNodeId(node.id)}
       onSelect={() => toggleSelect(node.id)}

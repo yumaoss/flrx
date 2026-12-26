@@ -228,15 +228,32 @@ fn parse_and_validate_tunnel_chain(
         ordered.push(("3".to_string(), exit_nid, 0i64, exit_cip));
     }
 
-    for (_, nid, _, _) in &ordered {
-        let exists: bool = conn
-            .query_row("SELECT COUNT(*) FROM node WHERE id = ?1", params![nid], |r| {
-                r.get::<_, i64>(0)
-            })
-            .unwrap_or(0)
-            > 0;
-        if !exists {
+    for (chain_type, nid, _, _) in &ordered {
+        let mode: Option<String> = conn
+            .query_row(
+                "SELECT COALESCE(forward_mode, 'agent') FROM node WHERE id = ?1",
+                params![nid],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some(mode) = mode else {
             return Err(format!("服务器 ID {nid} 不存在"));
+        };
+        if mode == "external" {
+            if typ == 1 {
+                return Err(
+                    "外部入口（无 Agent）不能单独创建端口转发，请选择「多跳转发」并将其设为入口服务器"
+                        .into(),
+                );
+            }
+            if chain_type != "1" {
+                return Err(
+                    "外部入口（无 Agent）仅支持作为隧道的入口服务器，中转和出口需要安装 Agent"
+                        .into(),
+                );
+            }
         }
     }
 
@@ -1109,6 +1126,9 @@ fn prepare_tunnel_diagnose(
 
     let mut steps = Vec::new();
     for hop in &hops {
+        if hop.external {
+            continue;
+        }
         let role_label = match hop.chain_type {
             1 => "入口".to_string(),
             2 => format!("第{}跳", hop.inx),
@@ -1124,7 +1144,24 @@ fn prepare_tunnel_diagnose(
         });
     }
 
+    let entry_is_external = hops.first().is_some_and(|h| h.external);
+    if entry_is_external && hops.len() >= 2 && hops[0].probe_port > 0 && !hops[0].connect_ip.is_empty() {
+        let next = &hops[1];
+        steps.push(TunnelDiagnoseStep::Tcp {
+            node_id: next.node_id,
+            node_name: next.node_name.clone(),
+            description: format!("{} → 外部入口({}) 反测 TCP 连通性", next.node_name, hops[0].node_name),
+            host: hops[0].connect_ip.clone(),
+            port: hops[0].probe_port,
+            chain_type: next.chain_type,
+            inx: next.inx,
+        });
+    }
+
     for (idx, (hop_idx, nid, nname, hop_target)) in sample_links.iter().enumerate() {
+        if entry_is_external && *hop_idx == 0 {
+            continue;
+        }
         if hop_target.trim().is_empty() {
             continue;
         }

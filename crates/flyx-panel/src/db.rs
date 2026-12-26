@@ -248,7 +248,8 @@ CREATE TABLE IF NOT EXISTS node (
     traffic_adjust_down INTEGER NOT NULL DEFAULT 0,
     traffic_adjust_period INTEGER NOT NULL DEFAULT 0,
     key_id TEXT NOT NULL DEFAULT '',
-    download_via_panel INTEGER NOT NULL DEFAULT 0
+    download_via_panel INTEGER NOT NULL DEFAULT 0,
+    probe_port INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tunnel (
@@ -1084,6 +1085,12 @@ fn ensure_node_columns(conn: &Connection) -> Result<()> {
     if !cols.iter().any(|c| c == "download_via_panel") {
         conn.execute(
             "ALTER TABLE node ADD COLUMN download_via_panel INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "probe_port") {
+        conn.execute(
+            "ALTER TABLE node ADD COLUMN probe_port INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }

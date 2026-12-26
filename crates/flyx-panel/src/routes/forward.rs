@@ -250,6 +250,8 @@ pub(crate) struct TunnelHop {
     pub connect_ip: String,
     pub port_spec: String,
     pub node_name: String,
+    pub external: bool,
+    pub probe_port: u16,
 }
 
 /// Pick a hop's connect address honoring the tunnel ip_preference
@@ -305,7 +307,8 @@ pub(crate) fn load_tunnel_hops(conn: &rusqlite::Connection, tunnel_id: i64) -> V
         "SELECT ct.node_id, CAST(ct.chain_type AS INTEGER), COALESCE(ct.inx, 0),
                 COALESCE(ct.connect_ip, ''), COALESCE(n.server_ip, ''),
                 COALESCE(n.server_ip_v4, ''), COALESCE(n.server_ip_v6, ''),
-                COALESCE(n.port, '1-65535'), COALESCE(n.name, '')
+                COALESCE(n.port, '1-65535'), COALESCE(n.name, ''),
+                COALESCE(n.forward_mode, 'agent'), COALESCE(n.probe_port, 0)
          FROM chain_tunnel ct
          JOIN node n ON n.id = ct.node_id
          WHERE ct.tunnel_id = ?1
@@ -315,7 +318,7 @@ pub(crate) fn load_tunnel_hops(conn: &rusqlite::Connection, tunnel_id: i64) -> V
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    let rows: Vec<(i64, i32, i64, String, String, String, String, String, String)> = stmt
+    let rows: Vec<(i64, i32, i64, String, String, String, String, String, String, String, i64)> = stmt
         .query_map(params![tunnel_id], |r| {
             Ok((
                 r.get(0)?,
@@ -327,6 +330,8 @@ pub(crate) fn load_tunnel_hops(conn: &rusqlite::Connection, tunnel_id: i64) -> V
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
             ))
         })
         .ok()
@@ -334,7 +339,7 @@ pub(crate) fn load_tunnel_hops(conn: &rusqlite::Connection, tunnel_id: i64) -> V
         .unwrap_or_default();
     rows.into_iter()
         .map(
-            |(node_id, chain_type, inx, explicit, server_ip, v4, v6, port_spec, node_name)| {
+            |(node_id, chain_type, inx, explicit, server_ip, v4, v6, port_spec, node_name, forward_mode, probe_port)| {
                 TunnelHop {
                     node_id,
                     chain_type,
@@ -342,6 +347,8 @@ pub(crate) fn load_tunnel_hops(conn: &rusqlite::Connection, tunnel_id: i64) -> V
                     connect_ip: pick_connect_ip(&ip_preference, &explicit, &server_ip, &v4, &v6),
                     port_spec,
                     node_name,
+                    external: forward_mode == "external",
+                    probe_port: u16::try_from(probe_port).unwrap_or(0),
                 }
             },
         )

@@ -16,6 +16,7 @@ interface TunnelFormInput {
 interface TunnelNodeInput {
   id: number;
   status: number;
+  external?: boolean;
 }
 
 const isValidProbeIPv4 = (host: string) => {
@@ -142,17 +143,23 @@ export const validateTunnelForm = (
     errors.inNodeId = "请选择一个入口服务器";
   } else if (form.inNodeId.length > 1) {
     errors.inNodeId = "Agent nftables 转发每跳仅支持选择 1 台服务器";
-  } else if (!isEdit) {
-    // Only enforce online check for new tunnels. During edit the backend
-    // allows existing offline nodes (user may be removing them).
-    const offlineInNodes = form.inNodeId.filter((item) => {
-      const node = nodes.find((n) => n.id === item.nodeId);
+  } else {
+    const selectedInNode = nodes.find((n) => n.id === form.inNodeId[0].nodeId);
 
-      return node && node.status !== 1;
-    });
+    if (form.type === 1 && selectedInNode?.external) {
+      errors.inNodeId =
+        "外部入口（无 Agent）仅支持多跳转发模式，请将隧道类型切换为「多跳转发」";
+    } else if (!isEdit) {
+      // Only enforce online check for new tunnels; external entry nodes have no agent.
+      const offlineInNodes = form.inNodeId.filter((item) => {
+        const node = nodes.find((n) => n.id === item.nodeId);
 
-    if (offlineInNodes.length > 0) {
-      errors.inNodeId = "入口服务器必须在线";
+        return node && !node.external && node.status !== 1;
+      });
+
+      if (offlineInNodes.length > 0) {
+        errors.inNodeId = "入口服务器必须在线";
+      }
     }
   }
 
@@ -191,6 +198,12 @@ export const validateTunnelForm = (
 
     if (validChainGroups.some((group) => group.length > 1)) {
       errors.chainNodes = "每跳中转仅支持选择 1 台服务器";
+    } else if (
+      validChainGroups
+        .flat()
+        .some((item) => nodes.find((n) => n.id === item.nodeId)?.external)
+    ) {
+      errors.chainNodes = "外部入口（无 Agent）不能作为中转服务器";
     } else if (!isEdit) {
       const offlineChain = validChainGroups
         .flat()
@@ -205,6 +218,12 @@ export const validateTunnelForm = (
       errors.outNodeId = "请选择一个出口服务器";
     } else if (validOutNodes.length > 1) {
       errors.outNodeId = "多跳转发出口仅支持选择 1 台服务器";
+    } else if (
+      validOutNodes.some(
+        (item) => nodes.find((n) => n.id === item.nodeId)?.external,
+      )
+    ) {
+      errors.outNodeId = "外部入口（无 Agent）不能作为出口服务器";
     } else {
       if (!isEdit) {
         const offlineOutNodes = validOutNodes.filter((item) => {

@@ -199,29 +199,33 @@ export function NodeFormModal({
                   variant="bordered"
                   onChange={(e) => set("remark", e.target.value)}
                 />
-                <SwitchTile
-                  help="关闭后只在管理后台可见"
-                  isSelected={form.statusVisible}
-                  label="公开显示"
-                  onChange={(v) => set("statusVisible", v)}
-                />
-                <SwitchTile
-                  help="掉线、恢复时各推一条"
-                  isSelected={offlineNotify}
-                  label="离线通知"
-                  onChange={(v) =>
-                    setForm((prev) => ({
-                      ...prev,
-                      notifyEvents: { ...prev.notifyEvents, node_offline: v },
-                    }))
-                  }
-                />
-                <SwitchTile
-                  help="开启后 agent 升级/安装、内核与 geodata 下载均经面板缓存拉取（面板先从 GitHub 下载、校验后缓存），节点不用直连 GitHub；适用于封 443 的国内机器。需先在系统设置填「面板直连地址」，agent 发布包仍需先在升级弹窗缓存到面板"
-                  isSelected={form.downloadViaPanel}
-                  label="下载走面板通道"
-                  onChange={(v) => set("downloadViaPanel", v)}
-                />
+                {!form.external && (
+                  <>
+                    <SwitchTile
+                      help="关闭后只在管理后台可见"
+                      isSelected={form.statusVisible}
+                      label="公开显示"
+                      onChange={(v) => set("statusVisible", v)}
+                    />
+                    <SwitchTile
+                      help="掉线、恢复时各推一条"
+                      isSelected={offlineNotify}
+                      label="离线通知"
+                      onChange={(v) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          notifyEvents: { ...prev.notifyEvents, node_offline: v },
+                        }))
+                      }
+                    />
+                    <SwitchTile
+                      help="开启后 agent 升级/安装、内核与 geodata 下载均经面板缓存拉取（面板先从 GitHub 下载、校验后缓存），节点不用直连 GitHub；适用于封 443 的国内机器。需先在系统设置填「面板直连地址」，agent 发布包仍需先在升级弹窗缓存到面板"
+                      isSelected={form.downloadViaPanel}
+                      label="下载走面板通道"
+                      onChange={(v) => set("downloadViaPanel", v)}
+                    />
+                  </>
+                )}
               </div>
             </Section>
 
@@ -233,7 +237,8 @@ export function NodeFormModal({
               />
             </Section>
 
-            <Section title="流量">
+            {!form.external && (
+              <Section title="流量">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <Input
                   description="留空或 0 不限"
@@ -332,7 +337,8 @@ export function NodeFormModal({
                   </p>
                 </details>
               )}
-            </Section>
+              </Section>
+            )}
 
             <Section
               hint="至少填一个；是这台服务器自己的地址，不是面板的"
@@ -406,14 +412,55 @@ export function NodeFormModal({
             </Section>
 
             <Section title="转发方式">
-              <div className="rounded-xl border border-foreground bg-default-50 px-3.5 py-2.5 text-left">
-                <p className="text-sm font-medium">Agent 内核态 (nftables)</p>
-                <p className="text-xs text-default-500">
-                  服务器安装原生 flyx-agent（systemd），通过内核 nftables 转发与流量计量，并支持多内核代理与 443 SNI 复用
-                </p>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <button
+                  className={`rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                    !form.external
+                      ? "border-foreground bg-default-50"
+                      : "border-divider hover:border-default-400"
+                  }`}
+                  type="button"
+                  onClick={() => set("external", false)}
+                >
+                  <p className="text-sm font-medium">Agent 内核态 (nftables)</p>
+                  <p className="mt-0.5 text-xs text-default-500">
+                    安装原生 flyx-agent，支持内核转发、流量计量、多内核代理与防火墙管理
+                  </p>
+                </button>
+                <button
+                  className={`rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                    form.external
+                      ? "border-foreground bg-default-50"
+                      : "border-divider hover:border-default-400"
+                  }`}
+                  type="button"
+                  onClick={() => set("external", true)}
+                >
+                  <p className="text-sm font-medium">外部入口（无 Agent）</p>
+                  <p className="mt-0.5 text-xs text-default-500">
+                    无法安装 Agent 的第三方转发/NAT 入口机；不报离线告警，可在多跳隧道中作为入口参与拓扑展示与订阅生成
+                  </p>
+                </button>
               </div>
+              {form.external && (
+                <Input
+                  classNames={{ input: "font-mono" }}
+                  description="可选。填一个可被下一跳 Agent TCP 连通的端口（如转发端口或 SSH 端口），拓扑会由下一跳反测延迟；留空或 0 则仅展示静态链路不报红"
+                  errorMessage={errors.probePort}
+                  inputMode="numeric"
+                  isInvalid={!!errors.probePort}
+                  label="拓扑反测端口（选填）"
+                  placeholder="留空或 0 表示仅展示拓扑，不探测"
+                  value={form.probePort}
+                  variant="bordered"
+                  onChange={(e) =>
+                    set("probePort", e.target.value.replace(/[^\d]/g, ""))
+                  }
+                />
+              )}
             </Section>
 
+            {!form.external && (
             <Accordion className="px-0" variant="light">
               <AccordionItem
                 key="notifications"
@@ -532,6 +579,7 @@ export function NodeFormModal({
                 </div>
               </AccordionItem>
             </Accordion>
+            )}
           </div>
         </ModalBody>
         <ModalFooter>

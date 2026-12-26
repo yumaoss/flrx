@@ -143,10 +143,12 @@ export function DeleteNodeModal({
               <p className="text-small text-default-500">
                 此操作不可恢复，请谨慎操作。
               </p>
-              <UninstallAgentOption
-                isSelected={uninstall}
-                onValueChange={setUninstall}
-              />
+              {!nodeToDelete?.external && (
+                <UninstallAgentOption
+                  isSelected={uninstall}
+                  onValueChange={setUninstall}
+                />
+              )}
             </ModalBody>
             <ModalFooter>
               <Button variant="light" onPress={onClose}>
@@ -155,7 +157,7 @@ export function DeleteNodeModal({
               <Button
                 color="danger"
                 isLoading={deleteLoading}
-                onPress={() => void confirmDelete(uninstall)}
+                onPress={() => void confirmDelete(nodeToDelete?.external ? false : uninstall)}
               >
                 {deleteLoading ? "删除中..." : "删除"}
               </Button>

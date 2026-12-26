@@ -772,7 +772,7 @@ async fn sample_uptime_and_resets(state: &AppState) {
     let now_sec = Utc::now().timestamp();
     let bucket = (now_sec / 600) * 600;
     let node_ids: Vec<i64> = conn
-        .prepare("SELECT id FROM node")
+        .prepare("SELECT id FROM node WHERE COALESCE(forward_mode, 'agent') != 'external'")
         .ok()
         .and_then(|mut s| s.query_map([], |r| r.get(0)).ok().map(|it| it.flatten().collect()))
         .unwrap_or_default();

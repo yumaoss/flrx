@@ -189,6 +189,7 @@ struct NodeRow {
     name: String,
     notify_events: String,
     expiry_time: i64,
+    external: bool,
 }
 
 fn load_nodes(state: &AppState) -> Vec<NodeRow> {
@@ -198,7 +199,8 @@ fn load_nodes(state: &AppState) -> Vec<NodeRow> {
         .ok()
         .and_then(|conn| {
             conn.prepare(
-                "SELECT id, name, COALESCE(notify_events, ''), COALESCE(expiry_time, 0)
+                "SELECT id, name, COALESCE(notify_events, ''), COALESCE(expiry_time, 0),
+                        COALESCE(forward_mode, 'agent')
                  FROM node ORDER BY inx ASC, id ASC",
             )
             .ok()
@@ -209,6 +211,7 @@ fn load_nodes(state: &AppState) -> Vec<NodeRow> {
                         name: r.get(1)?,
                         notify_events: r.get(2)?,
                         expiry_time: r.get(3)?,
+                        external: r.get::<_, String>(4)? == "external",
                     })
                 })
                 .ok()
@@ -360,7 +363,7 @@ pub async fn evaluate_node_offline(state: &AppState) {
         let ids: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
         states.retain(|id, _| ids.contains(id));
         for node in &nodes {
-            if !node_event_enabled(&node.notify_events, "node_offline") {
+            if node.external || !node_event_enabled(&node.notify_events, "node_offline") {
                 states.remove(&node.id);
                 continue;
             }

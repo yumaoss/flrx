@@ -1898,7 +1898,7 @@ async fn backup_export_inner(
     }
 
     if has("nodes") {
-        payload.insert("nodes".into(), dump_table(&conn, &mut export_error, "SELECT id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, COALESCE(download_via_panel, 0) FROM node", |r| {
+        payload.insert("nodes".into(), dump_table(&conn, &mut export_error, "SELECT id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0) FROM node", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -1925,6 +1925,8 @@ async fn backup_export_inner(
                 "trafficResetDay": r.get::<_, i64>(22)?,
                 "createdTime": r.get::<_, i64>(23)?,
                 "downloadViaPanel": r.get::<_, i64>(24)? != 0,
+                "external": r.get::<_, String>(25)? == "external",
+                "probePort": r.get::<_, i64>(26)?,
                 }))
         }));
     }
@@ -2961,13 +2963,25 @@ pub async fn backup_import(
                         Some(v) => i64::from(v.as_i64().unwrap_or(0) != 0),
                         None => 0,
                     };
+                    let is_external = n.get("external").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || n.get("forwardMode").and_then(|v| v.as_str()) == Some("external");
+                    let forward_mode = if is_external { "external" } else { "agent" };
+                    let probe_port = if is_external {
+                        n.get("probePort")
+                            .or_else(|| n.get("probe_port"))
+                            .and_then(|v| v.as_i64())
+                            .filter(|p| (0..=65535).contains(p))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
 
                     let key_id = flyx_common::crypto::ws_auth_key_id(secret);
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO node (id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode, download_via_panel)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 0, 'agent', ?27)
+                            "INSERT INTO node (id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode, download_via_panel, probe_port)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 0, ?27, ?28, ?29)
                              ON CONFLICT(id) DO UPDATE SET
                                 name = excluded.name,
                                 secret = excluded.secret,
@@ -2992,33 +3006,37 @@ pub async fn backup_import(
                                 traffic_quota_gb = excluded.traffic_quota_gb,
                                 traffic_calc = excluded.traffic_calc,
                                 traffic_reset_day = excluded.traffic_reset_day,
+                                forward_mode = excluded.forward_mode,
                                 download_via_panel = excluded.download_via_panel,
+                                probe_port = excluded.probe_port,
                                 updated_time = excluded.updated_time",
                             params![
                                 id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips,
                                 port, interface_name, remark, expiry_time, renewal_cycle,
                                 tcp_listen_addr, udp_listen_addr, inx, region, group_name,
                                 public_note, price, currency, traffic_quota_gb, traffic_calc,
-                                traffic_reset_day, created_time, now, download_via_panel
+                                traffic_reset_day, created_time, now, forward_mode, download_via_panel, probe_port
                             ],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO node (name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode, download_via_panel)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0, 'agent', ?26)
+                            "INSERT INTO node (name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode, download_via_panel, probe_port)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0, ?26, ?27, ?28)
                              ON CONFLICT(secret) DO UPDATE SET
                                 name = excluded.name,
                                 key_id = excluded.key_id,
                                 server_ip = excluded.server_ip,
                                 port = excluded.port,
+                                forward_mode = excluded.forward_mode,
                                 download_via_panel = excluded.download_via_panel,
+                                probe_port = excluded.probe_port,
                                 updated_time = excluded.updated_time",
                             params![
                                 name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips,
                                 port, interface_name, remark, expiry_time, renewal_cycle,
                                 tcp_listen_addr, udp_listen_addr, inx, region, group_name,
                                 public_note, price, currency, traffic_quota_gb, traffic_calc,
-                                traffic_reset_day, created_time, now, download_via_panel
+                                traffic_reset_day, created_time, now, forward_mode, download_via_panel, probe_port
                             ],
                         )
                     };

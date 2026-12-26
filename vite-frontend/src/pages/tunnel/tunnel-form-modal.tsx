@@ -139,14 +139,19 @@ export function TunnelFormModal({
                   <Select
                     disabledKeys={[
                       ...nodes
-                        .filter(
-                          (node) =>
-                            node.status !== 1 &&
-                            !(
-                              isEdit &&
-                              form.inNodeId.some((ct) => ct.nodeId === node.id)
-                            ),
-                        )
+                        .filter((node) => {
+                          if (
+                            isEdit &&
+                            form.inNodeId.some((ct) => ct.nodeId === node.id)
+                          ) {
+                            return false;
+                          }
+                          if (node.external) {
+                            return form.type !== 2;
+                          }
+
+                          return node.status !== 1;
+                        })
                         .map((node) => node.id.toString()),
                       ...(form.outNodeId || []).map((ct) =>
                         ct.nodeId.toString(),
@@ -181,11 +186,23 @@ export function TunnelFormModal({
                           <span>{node.name}</span>
                           <div className="flex items-center gap-2">
                             <Chip
-                              color={node.status === 1 ? "success" : "default"}
+                              color={
+                                node.external
+                                  ? "primary"
+                                  : node.status === 1
+                                    ? "success"
+                                    : "default"
+                              }
                               size="sm"
                               variant="flat"
                             >
-                              {node.status === 1 ? "在线" : "离线"}
+                              {node.external
+                                ? form.type === 2
+                                  ? "外部入口"
+                                  : "外部入口（仅多跳）"
+                                : node.status === 1
+                                  ? "在线"
+                                  : "离线"}
                             </Chip>
                             {form.outNodeId &&
                               form.outNodeId.some(
@@ -308,7 +325,7 @@ export function TunnelFormModal({
                                       ...nodes
                                         .filter(
                                           (node) =>
-                                            node.status !== 1 &&
+                                            (node.external || node.status !== 1) &&
                                             !(
                                               isEdit &&
                                               groupNodes.some(
@@ -363,16 +380,20 @@ export function TunnelFormModal({
                                           <div className="flex items-center gap-2">
                                             <Chip
                                               color={
-                                                node.status === 1
-                                                  ? "success"
-                                                  : "default"
+                                                node.external
+                                                  ? "primary"
+                                                  : node.status === 1
+                                                    ? "success"
+                                                    : "default"
                                               }
                                               size="sm"
                                               variant="flat"
                                             >
-                                              {node.status === 1
-                                                ? "在线"
-                                                : "离线"}
+                                              {node.external
+                                                ? "外部入口（仅入口）"
+                                                : node.status === 1
+                                                  ? "在线"
+                                                  : "离线"}
                                             </Chip>
                                             {form.inNodeId.some(
                                               (ct) => ct.nodeId === node.id,
@@ -508,7 +529,7 @@ export function TunnelFormModal({
                                 ...nodes
                                   .filter(
                                     (node) =>
-                                      node.status !== 1 &&
+                                      (node.external || node.status !== 1) &&
                                       !(
                                         isEdit &&
                                         (form.outNodeId || []).some(
@@ -575,14 +596,20 @@ export function TunnelFormModal({
                                     <div className="flex items-center gap-2">
                                       <Chip
                                         color={
-                                          node.status === 1
-                                            ? "success"
-                                            : "default"
+                                          node.external
+                                            ? "primary"
+                                            : node.status === 1
+                                              ? "success"
+                                              : "default"
                                         }
                                         size="sm"
                                         variant="flat"
                                       >
-                                        {node.status === 1 ? "在线" : "离线"}
+                                        {node.external
+                                          ? "外部入口（仅入口）"
+                                          : node.status === 1
+                                            ? "在线"
+                                            : "离线"}
                                       </Chip>
                                       {form.inNodeId.some(
                                         (ct) => ct.nodeId === node.id,
