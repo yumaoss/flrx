@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.3.10-rc27 (2026-12-26)
+
+- 同步 `v4.3.10`：新增 Linux ARM64（甲骨文云 Oracle Cloud Ampere A1 适配）全静态链接二进制发布包 `flrx-linux-arm64.tar.gz`（`aarch64-unknown-linux-musl`），并补齐面板在线自升级与面板缓存下载通道的 `amd64`/`arm64` 多架构支持（完整保留 `v4.1.0-rc` 拓扑链路能力）
+
 ## v4.3.9-rc26 (2026-12-26)
 
 - 同步 `v4.3.9` 全部改进（保留 `v4.1.0-rc` 拓扑与全量链路能力）：
