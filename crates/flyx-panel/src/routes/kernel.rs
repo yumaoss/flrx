@@ -1793,6 +1793,23 @@ fn validate_int_field(req: &Value, key: &str) -> Result<(), String> {
     }
 }
 
+fn is_external_node(state: &AppState, node_id: i64) -> bool {
+    state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0)
+        != 0
+}
+
 pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let mut kernel_id = i64_field(&req, &["kernelId"], 0);
     let mut node_id = i64_field(&req, &["nodeId"], 0);
@@ -2484,6 +2501,9 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
     // plain success.
     let mut sync_errors: Vec<String> = Vec::new();
     for nid in relay_nodes {
+        if is_external_node(&state, nid) {
+            continue;
+        }
         if !state.ws.is_node_online(nid).await {
             sync_errors.push(format!(
                 "节点 {nid} 离线，中继转发规则未下发删除（节点仍运行旧规则）"
@@ -4095,6 +4115,18 @@ fn relay_probe_plan(
         if from.node_id == to.node_id {
             continue;
         }
+        if from.external {
+            if from.probe_port > 0 && !from.connect_ip.trim().is_empty() {
+                targets.push(RelayHopTarget {
+                    from_node_id: to.node_id,
+                    from_name: to.node_name.clone(),
+                    to_name: format!("{}（外部入口反测）", from.node_name),
+                    host: from.connect_ip.clone(),
+                    port: from.probe_port,
+                });
+            }
+            continue;
+        }
         let port = ports.get(&((i + 1) as i64)).copied().unwrap_or(0);
         targets.push(RelayHopTarget {
             from_node_id: from.node_id,
@@ -4295,7 +4327,8 @@ pub async fn inbound_relay_list(State(state): State<AppState>, Json(req): Json<V
                f.id, COALESCE(f.name, ''), COALESCE(f.status, 0), COALESCE(f.tunnel_id, 0),
                COALESCE(t.name, ''), COALESCE(f.remote_addr, ''),
                COALESCE(fp.port, 0), COALESCE(n.server_ip, ''), COALESCE(n.server_ip_v4, ''),
-               COALESCE(t.type, 1), COALESCE(fp.node_id, 0)
+               COALESCE(t.type, 1), COALESCE(fp.node_id, 0),
+               COALESCE(n.forward_mode, 'agent'), COALESCE(fp.target_addr, '')
         FROM node_inbound_relay r
         LEFT JOIN forward f ON f.id = r.forward_id
         LEFT JOIN tunnel t ON t.id = f.tunnel_id
@@ -4316,6 +4349,12 @@ pub async fn inbound_relay_list(State(state): State<AppState>, Json(req): Json<V
         let server_ip: String = r.get(14)?;
         let server_ip_v4: String = r.get(15)?;
         let tunnel_type: i32 = r.get(16)?;
+        let entry_external = r.get::<_, String>(18)? == "external";
+        let external_target: String = if entry_external {
+            r.get::<_, String>(19)?
+        } else {
+            String::new()
+        };
         let host = if !share_host.trim().is_empty() {
             share_host.trim().to_string()
         } else if !server_ip_v4.trim().is_empty() {
@@ -4345,6 +4384,8 @@ pub async fn inbound_relay_list(State(state): State<AppState>, Json(req): Json<V
             "entries": entries,
             "createdTime": r.get::<_, i64>(6)?,
             "entryNodeId": r.get::<_, i64>(17)?,
+            "entryExternal": entry_external,
+            "externalTarget": external_target,
         }))
     };
     let mut list: Vec<Value> = if inbound_id > 0 {
@@ -4484,7 +4525,7 @@ pub async fn inbound_relay_create(
 
     let mut sync_errors: Vec<String> = Vec::new();
     for nid in sync_nids {
-        if nid <= 0 {
+        if nid <= 0 || is_external_node(&state, nid) {
             continue;
         }
         if !state.ws.is_node_online(nid).await {
@@ -4615,7 +4656,7 @@ pub async fn inbound_relay_delete(State(state): State<AppState>, Json(req): Json
     };
     let mut sync_errors: Vec<String> = Vec::new();
     for sync_nid in sync_nids {
-        if sync_nid <= 0 {
+        if sync_nid <= 0 || is_external_node(&state, sync_nid) {
             continue;
         }
         if !state.ws.is_node_online(sync_nid).await {
