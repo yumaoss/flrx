@@ -3000,21 +3000,23 @@ fn render_clash_yaml_ctx(
                         json!(node_packet_encoding(n)),
                     );
                 }
-                if let Some(v) = value_bool(
+                if value_bool(
                     &n.settings,
                     &["globalPadding", "global-padding", "global_padding"],
-                ) {
-                    p.insert("global-padding".into(), json!(v));
+                ) == Some(true)
+                {
+                    p.insert("global-padding".into(), json!(true));
                 }
-                if let Some(v) = value_bool(
+                if value_bool(
                     &n.settings,
                     &[
                         "authenticatedLength",
                         "authenticated-length",
                         "authenticated_length",
                     ],
-                ) {
-                    p.insert("authenticated-length".into(), json!(v));
+                ) == Some(true)
+                {
+                    p.insert("authenticated-length".into(), json!(true));
                 }
                 if sec == "tls" || sec == "reality" {
                     p.insert("tls".into(), json!(true));
@@ -3115,32 +3117,31 @@ fn render_clash_yaml_ctx(
                 };
                 p.insert("cipher".into(), json!(method));
                 p.insert("password".into(), json!(pwd));
-                if let Some(v) =
-                    value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
+                if value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
+                    == Some(true)
                 {
-                    p.insert("udp-over-tcp".into(), json!(v));
-                    if v {
-                        let version = value_i64(
-                            &n.settings,
-                            &["udpOverTcpVersion", "udp-over-tcp-version", "udp_over_tcp_version"],
-                        )
-                        .unwrap_or(2);
+                    p.insert("udp-over-tcp".into(), json!(true));
+                    let version = value_i64(
+                        &n.settings,
+                        &["udpOverTcpVersion", "udp-over-tcp-version", "udp_over_tcp_version"],
+                    )
+                    .unwrap_or(2);
+                    p.insert("udp-over-tcp-version".into(), json!(version));
+                } else if value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
+                    .is_none()
+                {
+                    if let Some(version) = value_i64(
+                        &n.settings,
+                        &["udpOverTcpVersion", "udp-over-tcp-version", "udp_over_tcp_version"],
+                    ) {
                         p.insert("udp-over-tcp-version".into(), json!(version));
                     }
-                } else if let Some(version) = value_i64(
-                    &n.settings,
-                    &["udpOverTcpVersion", "udp-over-tcp-version", "udp_over_tcp_version"],
-                ) {
-                    p.insert("udp-over-tcp-version".into(), json!(version));
                 }
                 // smux (with multiplexOpts) is inserted by the
                 // generic block below so protocol/padding/
                 // max-connections survive for ss too.
-                if let Some(v) = value_bool(
-                    &n.settings,
-                    TCP_FAST_OPEN_KEYS,
-                ) {
-                    p.insert("tfo".into(), json!(v));
+                if value_bool(&n.settings, TCP_FAST_OPEN_KEYS) == Some(true) {
+                    p.insert("tfo".into(), json!(true));
                 }
                 if shadowtls_params(n).is_some() && !stash {
                     // Unset -> chrome; explicit `none` -> no
@@ -3217,15 +3218,16 @@ fn render_clash_yaml_ctx(
                 ) {
                     p.insert("bbr-profile".into(), json!(profile));
                 }
-                if let Some(v) = value_bool(
+                if value_bool(
                     &n.settings,
                     &[
                         "ignoreClientBandwidth",
                         "ignore-client-bandwidth",
                         "ignore_client_bandwidth",
                     ],
-                ) {
-                    p.insert("ignore-client-bandwidth".into(), json!(v));
+                ) == Some(true)
+                {
+                    p.insert("ignore-client-bandwidth".into(), json!(true));
                 }
                 if let Some((min, max)) = node_gecko_packet_sizes(n) {
                     if let Some(min) = min {
@@ -3681,58 +3683,50 @@ fn render_clash_yaml_ctx(
                 | "anytls"
         );
         if tcp_protocol && !stash && p.get("smux").is_none() {
-            if let Some(v) = node_multiplex_enabled(n) {
+            if node_multiplex_enabled(n) == Some(true) {
                 let mut smux = serde_json::Map::new();
-                smux.insert("enabled".into(), json!(v));
-                if v {
-                    // Defaults mirror the inbound side (sing-box
-                    // multiplex {enabled, padding: true}, smux
-                    // protocol): a bare multiplex=true must dial
-                    // with the same encapsulation it serves.
-                    // Orphan opts on a multiplex=false node are
-                    // not handed out.
-                    let (proto, padding, max_conn, min_streams, max_streams) =
-                        node_multiplex_opts(n);
-                    smux.insert(
-                        "protocol".into(),
-                        json!(proto.as_deref().unwrap_or("smux")),
-                    );
-                    smux.insert("padding".into(), json!(padding.unwrap_or(true)));
-                    if let Some(v) = max_conn {
-                        smux.insert("max-connections".into(), json!(v));
+                smux.insert("enabled".into(), json!(true));
+                // Defaults mirror the inbound side (sing-box
+                // multiplex {enabled, padding: true}, smux
+                // protocol): a bare multiplex=true must dial
+                // with the same encapsulation it serves.
+                let (proto, padding, max_conn, min_streams, max_streams) =
+                    node_multiplex_opts(n);
+                smux.insert(
+                    "protocol".into(),
+                    json!(proto.as_deref().unwrap_or("smux")),
+                );
+                smux.insert("padding".into(), json!(padding.unwrap_or(true)));
+                if let Some(v) = max_conn {
+                    smux.insert("max-connections".into(), json!(v));
+                }
+                if let Some(v) = min_streams {
+                    smux.insert("min-streams".into(), json!(v));
+                }
+                if let Some(v) = max_streams {
+                    smux.insert("max-streams".into(), json!(v));
+                }
+                let (brutal_on, brutal_up, brutal_down) =
+                    node_multiplex_brutal(n);
+                if brutal_on.is_some() || brutal_up.is_some() || brutal_down.is_some() {
+                    let mut brutal = serde_json::Map::new();
+                    if let Some(on) = brutal_on {
+                        brutal.insert("enabled".into(), json!(on));
                     }
-                    if let Some(v) = min_streams {
-                        smux.insert("min-streams".into(), json!(v));
+                    if let Some(up) = brutal_up {
+                        brutal.insert("up".into(), json!(up));
                     }
-                    if let Some(v) = max_streams {
-                        smux.insert("max-streams".into(), json!(v));
+                    if let Some(down) = brutal_down {
+                        brutal.insert("down".into(), json!(down));
                     }
-                    let (brutal_on, brutal_up, brutal_down) =
-                        node_multiplex_brutal(n);
-                    if brutal_on.is_some() || brutal_up.is_some() || brutal_down.is_some()
-                    {
-                        let mut brutal = serde_json::Map::new();
-                        if let Some(on) = brutal_on {
-                            brutal.insert("enabled".into(), json!(on));
-                        }
-                        if let Some(up) = brutal_up {
-                            brutal.insert("up".into(), json!(up));
-                        }
-                        if let Some(down) = brutal_down {
-                            brutal.insert("down".into(), json!(down));
-                        }
-                        smux.insert("brutal-opts".into(), Value::Object(brutal));
-                    }
+                    smux.insert("brutal-opts".into(), Value::Object(brutal));
                 }
                 p.insert("smux".into(), Value::Object(smux));
             }
         }
         if tcp_protocol && !stash && p.get("tfo").is_none() {
-            if let Some(v) = value_bool(
-                &n.settings,
-                TCP_FAST_OPEN_KEYS,
-            ) {
-                p.insert("tfo".into(), json!(v));
+            if value_bool(&n.settings, TCP_FAST_OPEN_KEYS) == Some(true) {
+                p.insert("tfo".into(), json!(true));
             }
         }
         if let Some(strategy) = value_str(&n.settings, &["dnsStrategy", "dns_strategy", "dns-strategy"])
@@ -4578,21 +4572,23 @@ fn render_singbox_json_ctx(
                         o.insert("packet_encoding".into(), json!(pe));
                     }
                 }
-                if let Some(v) = value_bool(
+                if value_bool(
                     &n.settings,
                     &["globalPadding", "global-padding", "global_padding"],
-                ) {
-                    o.insert("global_padding".into(), json!(v));
+                ) == Some(true)
+                {
+                    o.insert("global_padding".into(), json!(true));
                 }
-                if let Some(v) = value_bool(
+                if value_bool(
                     &n.settings,
                     &[
                         "authenticatedLength",
                         "authenticated-length",
                         "authenticated_length",
                     ],
-                ) {
-                    o.insert("authenticated_length".into(), json!(v));
+                ) == Some(true)
+                {
+                    o.insert("authenticated_length".into(), json!(true));
                 }
                 if !node_udp_enabled(n) {
                     o.insert("network".into(), json!("tcp"));
@@ -4635,8 +4631,8 @@ fn render_singbox_json_ctx(
                     // ShadowTLS wrapper below.
                     o.insert("network".into(), json!("tcp"));
                 }
-                if let Some(v) =
-                    value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
+                if value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
+                    == Some(true)
                 {
                     let version = value_i64(
                         &n.settings,
@@ -4645,17 +4641,14 @@ fn render_singbox_json_ctx(
                     .unwrap_or(2);
                     o.insert(
                         "udp_over_tcp".into(),
-                        json!({ "enabled": v, "version": version }),
+                        json!({ "enabled": true, "version": version }),
                     );
                 }
                 // multiplex (with multiplexOpts protocol/
                 // padding/max_connections) is inserted by the
                 // generic block below.
-                if let Some(v) = value_bool(
-                    &n.settings,
-                    TCP_FAST_OPEN_KEYS,
-                ) {
-                    o.insert("tcp_fast_open".into(), json!(v));
+                if value_bool(&n.settings, TCP_FAST_OPEN_KEYS) == Some(true) {
+                    o.insert("tcp_fast_open".into(), json!(true));
                 }
                 // Stored detour tag, or a clash dialer-proxy name
                 // mapped to the same-named sing-box detour.
@@ -4873,24 +4866,24 @@ fn render_singbox_json_ctx(
                 // settings.congestionControl (string) map to the
                 // official quic / udp_over_tcp /
                 // quic_congestion_control outbound fields.
-                if let Some(v) = value_bool(&n.settings, &["quic"]) {
-                    o.insert("quic".into(), json!(v));
+                if value_bool(&n.settings, &["quic"]) == Some(true) {
+                    o.insert("quic".into(), json!(true));
                 }
-                if let Some(v) =
-                    value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
+                if value_bool(&n.settings, &["udpOverTcp", "udp-over-tcp", "udp_over_tcp"])
+                    == Some(true)
                 {
                     match value_i64(
                         &n.settings,
                         &["udpOverTcpVersion", "udp-over-tcp-version", "udp_over_tcp_version"],
                     ) {
-                        Some(version) if v => {
+                        Some(version) => {
                             o.insert(
                                 "udp_over_tcp".into(),
                                 json!({ "enabled": true, "version": version }),
                             );
                         }
-                        _ => {
-                            o.insert("udp_over_tcp".into(), json!(v));
+                        None => {
+                            o.insert("udp_over_tcp".into(), json!(true));
                         }
                     }
                 }
@@ -5009,49 +5002,45 @@ fn render_singbox_json_ctx(
                     "vless" | "vmess" | "trojan" | "shadowsocks"
                 )
             {
-                if let Some(v) = node_multiplex_enabled(n) {
+                if node_multiplex_enabled(n) == Some(true) {
                     let mut mux = serde_json::Map::new();
-                    mux.insert("enabled".into(), json!(v));
-                    if v {
-                        // Paired with the inbound side: multiplex
-                        // serves {enabled, padding: true} over
-                        // smux, so the client dials the same.
-                        // Orphan opts on a multiplex=false node
-                        // are not handed out.
-                        let (proto, padding, max_conn, min_streams, max_streams) =
-                            node_multiplex_opts(n);
-                        mux.insert(
-                            "protocol".into(),
-                            json!(proto.as_deref().unwrap_or("smux")),
-                        );
-                        mux.insert("padding".into(), json!(padding.unwrap_or(true)));
-                        if let Some(v) = max_conn {
-                            mux.insert("max_connections".into(), json!(v));
+                    mux.insert("enabled".into(), json!(true));
+                    // Paired with the inbound side: multiplex
+                    // serves {enabled, padding: true} over
+                    // smux, so the client dials the same.
+                    let (proto, padding, max_conn, min_streams, max_streams) =
+                        node_multiplex_opts(n);
+                    mux.insert(
+                        "protocol".into(),
+                        json!(proto.as_deref().unwrap_or("smux")),
+                    );
+                    mux.insert("padding".into(), json!(padding.unwrap_or(true)));
+                    if let Some(v) = max_conn {
+                        mux.insert("max_connections".into(), json!(v));
+                    }
+                    if let Some(v) = min_streams {
+                        mux.insert("min_streams".into(), json!(v));
+                    }
+                    if let Some(v) = max_streams {
+                        mux.insert("max_streams".into(), json!(v));
+                    }
+                    let (brutal_on, brutal_up, brutal_down) =
+                        node_multiplex_brutal(n);
+                    if brutal_on.is_some()
+                        || brutal_up.is_some()
+                        || brutal_down.is_some()
+                    {
+                        let mut brutal = serde_json::Map::new();
+                        if let Some(on) = brutal_on {
+                            brutal.insert("enabled".into(), json!(on));
                         }
-                        if let Some(v) = min_streams {
-                            mux.insert("min_streams".into(), json!(v));
+                        if let Some(up) = brutal_up {
+                            brutal.insert("up_mbps".into(), json!(up));
                         }
-                        if let Some(v) = max_streams {
-                            mux.insert("max_streams".into(), json!(v));
+                        if let Some(down) = brutal_down {
+                            brutal.insert("down_mbps".into(), json!(down));
                         }
-                        let (brutal_on, brutal_up, brutal_down) =
-                            node_multiplex_brutal(n);
-                        if brutal_on.is_some()
-                            || brutal_up.is_some()
-                            || brutal_down.is_some()
-                        {
-                            let mut brutal = serde_json::Map::new();
-                            if let Some(on) = brutal_on {
-                                brutal.insert("enabled".into(), json!(on));
-                            }
-                            if let Some(up) = brutal_up {
-                                brutal.insert("up_mbps".into(), json!(up));
-                            }
-                            if let Some(down) = brutal_down {
-                                brutal.insert("down_mbps".into(), json!(down));
-                            }
-                            mux.insert("brutal".into(), Value::Object(brutal));
-                        }
+                        mux.insert("brutal".into(), Value::Object(brutal));
                     }
                     o.insert("multiplex".into(), Value::Object(mux));
                 }
@@ -5063,11 +5052,8 @@ fn render_singbox_json_ctx(
                         | "anytls" | "snell"
                 )
             {
-                if let Some(v) = value_bool(
-                    &n.settings,
-                    TCP_FAST_OPEN_KEYS,
-                ) {
-                    o.insert("tcp_fast_open".into(), json!(v));
+                if value_bool(&n.settings, TCP_FAST_OPEN_KEYS) == Some(true) {
+                    o.insert("tcp_fast_open".into(), json!(true));
                 }
             }
             if let Some(strategy) = value_str(&n.settings, &["dnsStrategy", "dns_strategy", "dns-strategy"]) {
@@ -9215,12 +9201,22 @@ mod tests {
             n.security = json!({ "type": "none" });
             n
         };
-        // Orphan opts (unset/false) are not handed out.
+        // Orphan opts (unset/false) are not handed out, and false default-off
+        // flags (multiplex/udpOverTcp/tfo) are omitted completely.
         for multiplex in [json!(null), json!(false)] {
-            let clash = body(&[mk(multiplex.clone())], "clash");
+            let mut n = mk(multiplex.clone());
+            n.settings["udpOverTcp"] = json!(false);
+            n.settings["tcpFastOpen"] = json!(false);
+            let clash = body(&[n.clone()], "clash");
+            assert!(!clash.contains("smux:"), "{clash}");
+            assert!(!clash.contains("udp-over-tcp"), "{clash}");
+            assert!(!clash.contains("tfo:"), "{clash}");
             assert!(!clash.contains("yamux"), "{clash}");
             assert!(!clash.contains("brutal"), "{clash}");
-            let sb = body(&[mk(multiplex)], "singbox");
+            let sb = body(&[n], "singbox");
+            assert!(!sb.contains("\"multiplex\""), "{sb}");
+            assert!(!sb.contains("\"udp_over_tcp\""), "{sb}");
+            assert!(!sb.contains("\"tcp_fast_open\""), "{sb}");
             assert!(!sb.contains("yamux"), "{sb}");
             assert!(!sb.contains("brutal"), "{sb}");
         }
