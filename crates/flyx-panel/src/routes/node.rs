@@ -1960,32 +1960,10 @@ fn normalize_release_version(raw: &str) -> Option<String> {
 }
 
 /// True when `target` is older than `current` (semver-ish;
-/// prerelease < release of the same core). Unparseable current
-/// version returns false (unknown, cannot prove downgrade).
+/// prerelease < release of the same core, natural rc18 > rc9 ordering).
+/// Unparseable current version returns false (unknown, cannot prove downgrade).
 fn is_version_downgrade(target: &str, current: &str) -> bool {
-    fn key(v: &str) -> Option<((u64, u64, u64), Option<String>)> {
-        let v = normalize_release_version(v)?;
-        let (core, pre) = match v.split_once('-') {
-            Some((c, p)) => (c.to_string(), Some(p.to_string())),
-            None => (v, None),
-        };
-        let mut nums = [0u64; 3];
-        for (i, part) in core.split('.').enumerate() {
-            nums[i] = part.parse().ok()?;
-        }
-        Some(((nums[0], nums[1], nums[2]), pre))
-    }
-    let (Some((t_core, t_pre)), Some((c_core, c_pre))) = (key(target), key(current)) else {
-        return false;
-    };
-    if t_core != c_core {
-        return t_core < c_core;
-    }
-    match (t_pre, c_pre) {
-        (Some(_), None) => true,
-        (Some(t), Some(c)) => t < c,
-        _ => false,
-    }
+    crate::self_upgrade::is_downgrade(current, target)
 }
 
 fn parse_github_releases(body: &Value) -> Vec<Value> {
@@ -2090,18 +2068,34 @@ async fn fetch_node_releases(state: &AppState) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
+fn effective_node_release_channel(raw: &str, panel_version: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dev" | "rc" | "prerelease" | "pre-release" | "beta" => "dev",
+        "stable" => "stable",
+        _ => {
+            if crate::routes::config::is_prerelease_version(panel_version) {
+                "dev"
+            } else {
+                "stable"
+            }
+        }
+    }
+}
+
 pub async fn node_releases(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
-    let channel = str_field(&req, &["channel"]);
+    let channel = effective_node_release_channel(&str_field(&req, &["channel"]), &state.cfg.version);
     match fetch_node_releases(&state).await {
         Ok(items) => {
-            let filtered: Vec<Value> = if channel == "dev" {
-                items
-            } else {
-                items
-                    .into_iter()
-                    .filter(|i| !i.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .collect()
-            };
+            let want_prerelease = channel == "dev";
+            let filtered: Vec<Value> = items
+                .into_iter()
+                .filter(|i| {
+                    i.get("prerelease")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        == want_prerelease
+                })
+                .collect();
             ok(json!(filtered))
         }
         Err(e) => err_msg(e),
@@ -2146,15 +2140,25 @@ async fn resolve_upgrade_version(
         return normalize_release_version(raw)
             .ok_or_else(|| format!("版本号格式无效: {raw}"));
     }
+    let effective = effective_node_release_channel(channel, &state.cfg.version);
+    let want_prerelease = effective == "dev";
     let items = fetch_node_releases(state).await?;
     items
         .iter()
         .find(|i| {
-            channel == "dev"
-                || !i.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+            i.get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                == want_prerelease
         })
         .and_then(|i| i.get("version").and_then(|v| v.as_str()).map(|s| s.to_string()))
-        .ok_or_else(|| "没有可用的发布版本".to_string())
+        .ok_or_else(|| {
+            if want_prerelease {
+                "没有可用的 RC 预发布版本".to_string()
+            } else {
+                "没有可用的稳定发布版本".to_string()
+            }
+        })
 }
 
 /// POST /api/v1/node/agent-cache/status — cached agent release
@@ -2188,15 +2192,11 @@ pub async fn agent_cache_refresh(
     if auth.role_id != 0 {
         return err_code(403, "仅管理员可刷新 agent 缓存");
     }
-    let channel = {
-        let c = str_field(&req, &["channel"]);
-        if c.trim().is_empty() {
-            "stable".to_string()
-        } else {
-            c
-        }
-    };
-    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), &channel).await
+    let channel = effective_node_release_channel(
+        &str_field(&req, &["channel"]),
+        &state.cfg.version,
+    );
+    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), channel).await
     {
         Ok(v) => v,
         Err(e) => return err_msg(e),

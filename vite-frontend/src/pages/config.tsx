@@ -104,7 +104,10 @@ import {
 import {
   type UpdateReleaseChannel,
   compareVersions,
+  getSavedUpdateReleaseChannel,
   getUpdateReleaseChannel,
+  inferChannelFromVersion,
+  setUpdateReleaseChannel,
 } from "@/utils/version-update";
 import {
   convertBrandAssetToPngDataURL,
@@ -662,7 +665,9 @@ export default function ConfigPage() {
     null,
   );
 
-  const updateChannel: UpdateReleaseChannel = getUpdateReleaseChannel();
+  const [updateChannel, setUpdateChannelState] = useState<UpdateReleaseChannel>(
+    () => getUpdateReleaseChannel(),
+  );
   const [systemUpgradeInfo, setSystemUpgradeInfo] =
     useState<SystemUpgradeVersionApiData | null>(null);
   const [systemUpgradeChecking, setSystemUpgradeChecking] = useState(false);
@@ -789,6 +794,31 @@ export default function ConfigPage() {
       const response = await getSystemUpgradeVersion(channel);
 
       if (response.code === 0 && response.data) {
+        const inferred =
+          !getSavedUpdateReleaseChannel() && response.data.currentVersion
+            ? inferChannelFromVersion(response.data.currentVersion)
+            : channel;
+
+        if (inferred !== channel) {
+          setUpdateChannelState(inferred);
+          const inferredResp = await getSystemUpgradeVersion(inferred);
+
+          if (inferredResp.code === 0 && inferredResp.data) {
+            setSystemUpgradeInfo({
+              ...inferredResp.data,
+              channel: inferred,
+              hasUpdate:
+                inferredResp.data.channel === inferred
+                  ? inferredResp.data.hasUpdate
+                  : false,
+              latestVersion:
+                inferredResp.data.channel === inferred
+                  ? inferredResp.data.latestVersion
+                  : "",
+            });
+            return;
+          }
+        }
         setSystemUpgradeInfo({
           ...response.data,
           channel,
@@ -1041,6 +1071,15 @@ export default function ConfigPage() {
 
     return () => clearTimeout(timer);
   }, []);
+
+  const handleSwitchUpdateChannel = (nextChannel: UpdateReleaseChannel) => {
+    if (nextChannel === updateChannel || systemUpgradeInProgress) return;
+    setUpdateReleaseChannel(nextChannel);
+    setUpdateChannelState(nextChannel);
+    setSystemUpgradeReleases([]);
+    setSystemUpgradeCheckedChannel(null);
+    void loadSystemUpgradeInfo(nextChannel);
+  };
 
   const handleCheckSystemUpgrade = async () => {
     const channel = updateChannel;
@@ -2368,6 +2407,41 @@ export default function ConfigPage() {
               </div>
             ) : (
               <>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-divider/80 bg-default-50/60 dark:bg-default-100/30 px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">
+                      {tr("更新通道")}
+                    </p>
+                    <p className="text-[11px] text-default-500">
+                      {updateChannel === "dev"
+                        ? tr(
+                            "当前跟踪 RC 预发布版本（含拓扑等实验特性），与正式版独立",
+                          )
+                        : tr("当前跟踪正式稳定版本，不包含 RC 预发布版本")}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1 rounded-lg border border-divider bg-content1 p-0.5">
+                    <Button
+                      color={updateChannel === "stable" ? "primary" : "default"}
+                      isDisabled={systemUpgradeInProgress}
+                      size="sm"
+                      variant={updateChannel === "stable" ? "solid" : "light"}
+                      onPress={() => handleSwitchUpdateChannel("stable")}
+                    >
+                      {tr("正式版")}
+                    </Button>
+                    <Button
+                      color={updateChannel === "dev" ? "warning" : "default"}
+                      isDisabled={systemUpgradeInProgress}
+                      size="sm"
+                      variant={updateChannel === "dev" ? "solid" : "light"}
+                      onPress={() => handleSwitchUpdateChannel("dev")}
+                    >
+                      {tr("RC 预发布")}
+                    </Button>
+                  </div>
+                </div>
+
                 {!systemUpgradeCapability &&
                 !systemUpgradeCapabilityFailed ? (
                   <div className="flex items-center gap-2 rounded-lg border border-divider px-3 py-2 text-xs text-default-500">

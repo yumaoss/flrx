@@ -157,10 +157,36 @@ fn parse_version_parts(raw: &str) -> Option<([u64; 3], Vec<String>)> {
     Some((parts, pre))
 }
 
+fn split_alpha_num(s: &str) -> Option<(&str, u64)> {
+    let idx = s.find(|c: char| c.is_ascii_digit())?;
+    let (prefix, rest) = s.split_at(idx);
+    if prefix.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((prefix, rest.parse::<u64>().ok()?))
+}
+
+/// Compare one prerelease dot-separated token naturally so `"rc18"` > `"rc9"`
+/// and `"rc10"` > `"rc9"` instead of ASCII `'1' < '9'`.
+fn compare_prerelease_ident(x: &str, y: &str) -> Ordering {
+    match (x.parse::<u64>(), y.parse::<u64>()) {
+        (Ok(nx), Ok(ny)) => return nx.cmp(&ny),
+        (Ok(_), Err(_)) => return Ordering::Less,
+        (Err(_), Ok(_)) => return Ordering::Greater,
+        (Err(_), Err(_)) => {}
+    }
+    if let (Some((px, nx)), Some((py, ny))) = (split_alpha_num(x), split_alpha_num(y)) {
+        match px.to_ascii_lowercase().cmp(&py.to_ascii_lowercase()) {
+            Ordering::Equal => return nx.cmp(&ny),
+            other => return other,
+        }
+    }
+    x.cmp(y)
+}
+
 /// Semver-ish ordering: core first, a release outranks the same core
 /// with a prerelease suffix, prerelease identifiers compare
-/// numerically when both numeric (numeric < alphanumeric, shorter
-/// list < longer when prefix-equal).
+/// numerically when both numeric or alpha+number (e.g. `rc18` > `rc9`).
 pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
     let (core_a, pre_a) = parse_version_parts(a)?;
     let (core_b, pre_b) = parse_version_parts(b)?;
@@ -177,12 +203,7 @@ pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
                 let (Some(x), Some(y)) = (pre_a.get(i), pre_b.get(i)) else {
                     return Some(pre_a.len().cmp(&pre_b.len()));
                 };
-                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-                    (Ok(nx), Ok(ny)) => nx.cmp(&ny),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => x.cmp(y),
-                };
+                let ord = compare_prerelease_ident(x, y);
                 if ord != Ordering::Equal {
                     return Some(ord);
                 }

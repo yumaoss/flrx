@@ -35,8 +35,8 @@ export function VersionFooter({
   // constant is only the offline fallback.
   const [runtimeVersion, setRuntimeVersion] = useState<string | null>(null);
   const displayVersion = runtimeVersion || version;
-  const [channel, setChannel] = useState<UpdateReleaseChannel>(
-    getUpdateReleaseChannel(),
+  const [channel, setChannel] = useState<UpdateReleaseChannel>(() =>
+    getUpdateReleaseChannel(version),
   );
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [latestUpdateVersion, setLatestUpdateVersion] = useState<string | null>(
@@ -44,8 +44,12 @@ export function VersionFooter({
   );
 
   useEffect(() => {
+    setChannel(getUpdateReleaseChannel(displayVersion));
+  }, [displayVersion]);
+
+  useEffect(() => {
     const handleChannelChange = () => {
-      setChannel(getUpdateReleaseChannel());
+      setChannel(getUpdateReleaseChannel(displayVersion));
     };
 
     window.addEventListener(UPDATE_CHANNEL_CHANGED_EVENT, handleChannelChange);
@@ -58,7 +62,7 @@ export function VersionFooter({
       );
       window.removeEventListener("storage", handleChannelChange);
     };
-  }, []);
+  }, [displayVersion]);
 
   useEffect(() => {
     let active = true;

@@ -1197,16 +1197,38 @@ pub async fn system_upgrade_status(
     ok(crate::self_upgrade::status_json(&state.cfg))
 }
 
+/// True when a version string carries a prerelease suffix (e.g. `4.3.1-rc18`,
+/// `4.2.0-beta.1`), used to auto-default RC installs to the RC update channel.
+pub(crate) fn is_prerelease_version(raw: &str) -> bool {
+    parse_version(raw).is_some_and(|(_, _, _, pre)| !pre.is_empty())
+}
+
 /// Normalize a requested release channel. The frontend speaks
-/// stable/dev; "prerelease" is accepted as an alias for dev. Returns
-/// (cache key, label to echo back).
-fn normalize_release_channel(raw: &str) -> Option<(&'static str, &'static str)> {
+/// stable/dev; "rc" / "prerelease" are accepted as aliases for dev.
+/// When `raw` is empty, defaults to `dev` if `current_version` is itself a
+/// prerelease/RC build, or `stable` otherwise. Returns (cache key, label).
+fn normalize_release_channel_for(
+    raw: &str,
+    current_version: &str,
+) -> Option<(&'static str, &'static str)> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "stable" => Some(("stable", "stable")),
-        "dev" => Some(("dev", "dev")),
+        "" => {
+            if is_prerelease_version(current_version) {
+                Some(("dev", "dev"))
+            } else {
+                Some(("stable", "stable"))
+            }
+        }
+        "stable" => Some(("stable", "stable")),
+        "dev" | "rc" => Some(("dev", "dev")),
         "prerelease" | "pre-release" | "beta" => Some(("dev", "prerelease")),
         _ => None,
     }
+}
+
+#[cfg(test)]
+fn normalize_release_channel(raw: &str) -> Option<(&'static str, &'static str)> {
+    normalize_release_channel_for(raw, "4.0.0")
 }
 
 #[derive(Clone)]
@@ -1233,8 +1255,10 @@ fn cached_update_check(channel_key: &str) -> Option<CachedUpdateCheck> {
 }
 
 /// Parse a GitHub releases list into the entries eligible for a
-/// channel: stable excludes prereleases, dev/prerelease includes them.
-/// Sorted newest-version-first; drafts and unparseable tags dropped.
+/// channel: `stable` keeps only non-prereleases (`prerelease == false`),
+/// `dev` (RC/prerelease) keeps only prereleases (`prerelease == true`) so
+/// RC installs stay strictly on the RC track instead of being pushed onto
+/// same-core stable releases. Sorted newest-version-first; drafts dropped.
 fn parse_panel_releases(body: &Value, channel_key: &str) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let Some(items) = body.as_array() else {
@@ -1249,6 +1273,9 @@ fn parse_panel_releases(body: &Value, channel_key: &str) -> Vec<Value> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if channel_key == "stable" && prerelease {
+            continue;
+        }
+        if channel_key == "dev" && !prerelease {
             continue;
         }
         let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else {
@@ -1307,9 +1334,9 @@ pub async fn public_version(
 pub async fn system_version(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let current = current_panel_version(&state.cfg.version);
     let Some((channel_key, channel_label)) =
-        normalize_release_channel(&str_field(&req, &["channel"]))
+        normalize_release_channel_for(&str_field(&req, &["channel"]), &current)
     else {
-        return err_msg("更新通道无效，可选 stable 或 prerelease");
+        return err_msg("更新通道无效，可选 stable 或 dev/rc");
     };
     // Only report what a previous check-updates actually learned.
     // Without a cache entry the latest version is unknown — never
@@ -1370,8 +1397,44 @@ fn parse_version(raw: &str) -> Option<(u64, u64, u64, String)> {
     Some((parts[0], parts[1], parts[2], pre))
 }
 
+fn split_alpha_num(s: &str) -> Option<(&str, u64)> {
+    let idx = s.find(|c: char| c.is_ascii_digit())?;
+    let (prefix, rest) = s.split_at(idx);
+    if prefix.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((prefix, rest.parse::<u64>().ok()?))
+}
+
+fn compare_prerelease_str(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts_a: Vec<&str> = a.split('.').collect();
+    let parts_b: Vec<&str> = b.split('.').collect();
+    for i in 0..parts_a.len().max(parts_b.len()) {
+        let (Some(x), Some(y)) = (parts_a.get(i), parts_b.get(i)) else {
+            return parts_a.len().cmp(&parts_b.len());
+        };
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => match (split_alpha_num(x), split_alpha_num(y)) {
+                (Some((px, nx)), Some((py, ny))) => px
+                    .to_ascii_lowercase()
+                    .cmp(&py.to_ascii_lowercase())
+                    .then_with(|| nx.cmp(&ny)),
+                _ => x.cmp(y),
+            },
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 /// True when `latest` is a newer release than `current`. A release
-/// without a prerelease suffix outranks the same core with one.
+/// without a prerelease suffix outranks the same core with one; prerelease
+/// suffixes compare naturally (`rc18` > `rc10` > `rc9`).
 fn version_is_newer(current: &str, latest: &str) -> bool {
     let (Some(cur), Some(lat)) = (parse_version(current), parse_version(latest)) else {
         return false;
@@ -1382,7 +1445,7 @@ fn version_is_newer(current: &str, latest: &str) -> bool {
     match (cur.3.is_empty(), lat.3.is_empty()) {
         (true, false) => false,
         (false, true) => true,
-        _ => lat.3 > cur.3,
+        _ => compare_prerelease_str(&lat.3, &cur.3) == std::cmp::Ordering::Greater,
     }
 }
 
@@ -1403,9 +1466,9 @@ pub async fn system_check_updates(
 ) -> ApiResult {
     let current = current_panel_version(&state.cfg.version);
     let Some((channel_key, channel_label)) =
-        normalize_release_channel(&str_field(&req, &["channel"]))
+        normalize_release_channel_for(&str_field(&req, &["channel"]), &current)
     else {
-        return err_msg("更新通道无效，可选 stable 或 prerelease");
+        return err_msg("更新通道无效，可选 stable 或 dev/rc");
     };
     // Really query GitHub; on any failure return an explicit error
     // instead of falsely reporting "already latest". The list endpoint
@@ -4480,8 +4543,13 @@ mod tests {
     #[test]
     fn release_channel_normalization() {
         assert_eq!(normalize_release_channel(""), Some(("stable", "stable")));
+        assert_eq!(
+            normalize_release_channel_for("", "4.3.1-rc18"),
+            Some(("dev", "dev"))
+        );
         assert_eq!(normalize_release_channel("stable"), Some(("stable", "stable")));
         assert_eq!(normalize_release_channel("dev"), Some(("dev", "dev")));
+        assert_eq!(normalize_release_channel("rc"), Some(("dev", "dev")));
         assert_eq!(
             normalize_release_channel("prerelease"),
             Some(("dev", "prerelease"))
@@ -4492,23 +4560,26 @@ mod tests {
     #[test]
     fn panel_releases_filtered_by_channel_and_sorted() {
         let body = json!([
-            { "tag_name": "v4.1.0", "name": "FLYX v4.1.0", "published_at": "2026-12-16T00:00:00Z", "prerelease": false, "draft": false, "html_url": "https://example/4.1.0", "body": "notes" },
-            { "tag_name": "v4.2.0-beta.1", "name": "", "published_at": "", "prerelease": true, "draft": false },
+            { "tag_name": "v4.3.1", "name": "FLYX v4.3.1", "published_at": "2026-12-26T00:00:00Z", "prerelease": false, "draft": false, "html_url": "https://example/4.3.1", "body": "notes" },
+            { "tag_name": "v4.3.1-rc18", "name": "", "published_at": "", "prerelease": true, "draft": false },
+            { "tag_name": "v4.3.1-rc9", "name": "", "published_at": "", "prerelease": true, "draft": false },
             { "tag_name": "v4.0.1", "name": "", "published_at": "", "prerelease": false, "draft": false },
             { "tag_name": "v9.9.9", "prerelease": false, "draft": true },
             { "tag_name": "not-a-version", "prerelease": false, "draft": false }
         ]);
         let stable = parse_panel_releases(&body, "stable");
         assert_eq!(stable.len(), 2);
-        assert_eq!(stable[0]["version"], "4.1.0");
+        assert_eq!(stable[0]["version"], "4.3.1");
         assert_eq!(stable[0]["channel"], "stable");
         assert_eq!(stable[1]["version"], "4.0.1");
 
+        // RC / dev channel stays strictly on prerelease track and orders rc18 > rc9.
         let dev = parse_panel_releases(&body, "dev");
-        assert_eq!(dev.len(), 3);
-        assert_eq!(dev[0]["version"], "4.2.0-beta.1");
+        assert_eq!(dev.len(), 2);
+        assert_eq!(dev[0]["version"], "4.3.1-rc18");
         assert_eq!(dev[0]["channel"], "dev");
         assert_eq!(dev[0]["prerelease"], true);
+        assert_eq!(dev[1]["version"], "4.3.1-rc9");
     }
 
     #[test]
@@ -4517,6 +4588,9 @@ mod tests {
         assert!(!version_is_newer("4.1.0", "4.1.0"));
         assert!(!version_is_newer("4.1.0", "4.1.0-beta.1"));
         assert!(version_is_newer("4.1.0-beta.1", "4.1.0"));
+        assert!(version_is_newer("4.3.1-rc9", "4.3.1-rc10"));
+        assert!(version_is_newer("4.3.1-rc9", "4.3.1-rc18"));
+        assert!(!version_is_newer("4.3.1-rc18", "4.3.1-rc9"));
         assert!(!version_is_newer("4.1.0", "garbage"));
     }
 }
