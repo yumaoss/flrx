@@ -273,7 +273,7 @@ enum CommandClass {
 fn classify_command(cmd_type: &str) -> CommandClass {
     match cmd_type {
         "NftForwardApply" | "NftForwardSetBlocked" | "NftForwardClear" | "UninstallAgent"
-        | "AgentUpgrade" | "AgentRollback" => CommandClass::ControlNft,
+        | "AgentUpgrade" | "AgentRollback" | "SetAllowPrivateTargets" => CommandClass::ControlNft,
         "FirewallApply" | "FirewallConfirm" | "FirewallRollback"
         | "FirewallTakeoverExternal" | "FirewallClear" => CommandClass::ControlFirewall,
         "KernelApply" | "KernelControl" | "KernelMuxApply" => CommandClass::ControlKernel,
@@ -965,6 +965,40 @@ async fn dispatch_command(
         "NftForwardCollect" => {
             let res = nft.collect_counters().await;
             ok_resp("NftForwardCollectResponse", "ok", serde_json::to_value(res).ok(), cmd.request_id)
+        }
+        "SetAllowPrivateTargets" => {
+            let Some(allow) = cmd
+                .data
+                .get("allowPrivateTargets")
+                .or_else(|| cmd.data.get("allow_private_targets"))
+                .and_then(|v| v.as_bool())
+            else {
+                return err_resp(
+                    "SetAllowPrivateTargetsResponse",
+                    "参数错误: 缺少 allowPrivateTargets 布尔值",
+                    cmd.request_id,
+                );
+            };
+            match crate::config::set_allow_private_targets_and_persist(allow) {
+                Ok(()) => {
+                    nft.set_allow_private_targets(allow);
+                    info!(
+                        allow_private_targets = allow,
+                        "updated allow_private_targets policy via panel request"
+                    );
+                    ok_resp(
+                        "SetAllowPrivateTargetsResponse",
+                        if allow {
+                            "已开启内网转发与探测（代理内核主动出站内网仍默认拦截）"
+                        } else {
+                            "已关闭内网转发与探测"
+                        },
+                        Some(json!({ "allowPrivateTargets": allow })),
+                        cmd.request_id,
+                    )
+                }
+                Err(e) => err_resp("SetAllowPrivateTargetsResponse", e.to_string(), cmd.request_id),
+            }
         }
         "FirewallStatus" => {
             let probe = firewall.probe_host().await;

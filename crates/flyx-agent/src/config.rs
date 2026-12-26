@@ -85,6 +85,7 @@ static ALLOW_KERNEL_PRIVATE_EGRESS: std::sync::atomic::AtomicBool =
 /// set once from config at startup. A panel request alone can never
 /// widen where kernel binaries are fetched from.
 static DOWNLOAD_HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+static CONFIG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 pub fn download_hosts() -> &'static [String] {
     DOWNLOAD_HOSTS.get_or_init(Vec::new)
@@ -121,6 +122,29 @@ pub fn parse_download_hosts(raw: &str) -> Vec<String> {
 
 pub fn allow_private_targets() -> bool {
     ALLOW_PRIVATE_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Update `allow_private_targets` in-process and persist it atomically into
+/// the active config.json (preserving all other fields including secret and
+/// `allow_kernel_private_egress`).
+pub fn set_allow_private_targets_and_persist(allow: bool) -> anyhow::Result<()> {
+    let path = CONFIG_PATH
+        .get()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
+    if path.is_file() {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("读取配置文件失败 {}: {e}", path.display()))?;
+        let mut fc: FileConfig = serde_json::from_str(&raw)
+            .map_err(|e| anyhow::anyhow!("解析配置文件失败 {}: {e}", path.display()))?;
+        fc.allow_private_targets = allow;
+        let json = serde_json::to_string_pretty(&fc)
+            .map_err(|e| anyhow::anyhow!("序列化配置文件失败: {e}"))?;
+        write_file_atomic(&path, json.as_bytes())
+            .map_err(|e| anyhow::anyhow!("写入配置文件失败 {}: {e}", path.display()))?;
+    }
+    ALLOW_PRIVATE_TARGETS.store(allow, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 pub fn allow_kernel_private_egress() -> bool {
@@ -299,6 +323,7 @@ impl AgentConfig {
             persisted_allow_kernel_private_egress: file_cfg.allow_kernel_private_egress,
             persisted_download_hosts: file_cfg.download_hosts.clone(),
         };
+        let _ = CONFIG_PATH.set(cfg.config_path.clone());
         let _ = DOWNLOAD_HOSTS.set(cfg.download_hosts.clone());
         if !cfg.download_hosts.is_empty() {
             tracing::warn!(

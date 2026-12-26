@@ -117,7 +117,7 @@ pub struct NftForwardManager {
     counter_mu: Arc<Mutex<()>>,
     /// Agent-local private-target policy (M5): private DNAT targets need
     /// this AND the rule's panel-side allow_private_target intent.
-    allow_private_targets: bool,
+    allow_private_targets: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Cumulative counter bookkeeping per (forward, direction, protocol).
@@ -233,9 +233,20 @@ impl NftForwardManager {
             .with_allow_private_targets(crate::config::allow_private_targets())
     }
 
-    pub fn with_allow_private_targets(mut self, allow: bool) -> Self {
-        self.allow_private_targets = allow;
+    pub fn with_allow_private_targets(self, allow: bool) -> Self {
+        self.allow_private_targets
+            .store(allow, std::sync::atomic::Ordering::Relaxed);
         self
+    }
+
+    pub fn set_allow_private_targets(&self, allow: bool) {
+        self.allow_private_targets
+            .store(allow, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn allow_private_targets_enabled(&self) -> bool {
+        self.allow_private_targets
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn with_executor(data_dir: &Path, executor: Arc<dyn NftCommandExecutor>) -> Self {
@@ -254,7 +265,7 @@ impl NftForwardManager {
             apply_mu: Arc::new(Mutex::new(())),
             quota_mu: Arc::new(Mutex::new(())),
             counter_mu: Arc::new(Mutex::new(())),
-            allow_private_targets: false,
+            allow_private_targets: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -380,7 +391,7 @@ impl NftForwardManager {
         // never stuck behind a slow plan (M18).
         let prev_targets = self.mu.lock().await.last_applied_targets.clone();
         let (resolved, warnings, new_prev) =
-            resolve_plan_hosts(&plan, &prev_targets, self.allow_private_targets).await?;
+            resolve_plan_hosts(&plan, &prev_targets, self.allow_private_targets_enabled()).await?;
         for w in &warnings {
             warn!("{w}");
         }
@@ -657,7 +668,7 @@ impl NftForwardManager {
         // primary fails over (and a recovered primary fails back)
         // within one refresh tick.
         let (resolved, warnings, new_prev) =
-            match resolve_plan_hosts(&plan, &prev_targets, self.allow_private_targets).await {
+            match resolve_plan_hosts(&plan, &prev_targets, self.allow_private_targets_enabled()).await {
                 Ok(v) => v,
                 Err(err) => {
                     warn!(%err, "failed to resolve nft forward plan on refresh");
