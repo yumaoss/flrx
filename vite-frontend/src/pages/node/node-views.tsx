@@ -1,4 +1,4 @@
-import { GripVertical } from "lucide-react";
+import { GripVertical, Shield, ShieldCheck } from "lucide-react";
 import { memo } from "react";
 
 import { LatencyCell, probePoints } from "@/components/latency-cell";
@@ -284,6 +284,36 @@ const NodeCardBody = memo(function NodeCardBody({
             role="presentation"
             onClick={(e) => e.stopPropagation()}
           >
+            {!node.external && (
+              <button
+                aria-label={
+                  node.firewallEnabled && node.firewallConfirmed
+                    ? t("宿主机防火墙已开启，点击管理")
+                    : t("宿主机防火墙未开启，点击配置")
+                }
+                className={`inline-flex items-center justify-center rounded-md p-1 transition-colors ${
+                  node.firewallEnabled && node.firewallConfirmed
+                    ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
+                    : "text-default-300 dark:text-default-500 hover:bg-default-100 hover:text-default-600"
+                }`}
+                title={
+                  node.firewallEnabled && node.firewallConfirmed
+                    ? t("宿主机防火墙已开启 · 点击管理")
+                    : t("宿主机防火墙未开启 · 点击配置")
+                }
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  actions.onOpenFirewall(node);
+                }}
+              >
+                {node.firewallEnabled && node.firewallConfirmed ? (
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                ) : (
+                  <Shield className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
             {node.group?.trim() && (
               <span className="max-w-[6.5rem] truncate rounded-md bg-default-100 px-1.5 py-0.5 text-[11px] text-default-600">
                 {node.group.trim()}
@@ -595,6 +625,36 @@ export function NodeTable({
                     <span className="truncate font-medium text-foreground">
                       {withRegionFlag(node)}
                     </span>
+                    {!node.external && (
+                      <button
+                        aria-label={
+                          node.firewallEnabled && node.firewallConfirmed
+                            ? t("宿主机防火墙已开启，点击管理")
+                            : t("宿主机防火墙未开启，点击配置")
+                        }
+                        className={`inline-flex shrink-0 items-center justify-center rounded-md p-0.5 transition-colors ${
+                          node.firewallEnabled && node.firewallConfirmed
+                            ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
+                            : "text-default-300 dark:text-default-500 hover:bg-default-100 hover:text-default-600"
+                        }`}
+                        title={
+                          node.firewallEnabled && node.firewallConfirmed
+                            ? t("宿主机防火墙已开启 · 点击管理")
+                            : t("宿主机防火墙未开启 · 点击配置")
+                        }
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          actions.onOpenFirewall(node);
+                        }}
+                      >
+                        {node.firewallEnabled && node.firewallConfirmed ? (
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                        ) : (
+                          <Shield className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    )}
                     {node.external && (
                       <Chip color="primary" size="sm" variant="flat">
                         {t("外部入口")}

@@ -133,9 +133,11 @@ function ToggleCard({
 export function NodeFirewallModal({
   node,
   onClose,
+  onStatusChange,
 }: {
   node: FirewallNode | null;
   onClose: () => void;
+  onStatusChange?: (nodeId: number, active: boolean) => void;
 }) {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -222,6 +224,10 @@ export function NodeFirewallModal({
           return;
         }
         setData(res.data);
+        onStatusChange?.(
+          nodeId,
+          Boolean(res.data.enabled && res.data.confirmed),
+        );
         const activeCfg = res.data.pendingConfig ?? res.data.config;
         hydrateConfig(activeCfg ?? DEFAULT_CONFIG);
         setPreviewScript(res.data.previewScript ?? "");
@@ -241,7 +247,7 @@ export function NodeFirewallModal({
         if (generation.current === cur) setLoading(false);
       }
     },
-    [hydrateConfig],
+    [hydrateConfig, onStatusChange],
   );
 
   useEffect(() => {
@@ -518,6 +524,7 @@ export function NodeFirewallModal({
       } else {
         setPendingToken(null);
         setRollbackAtMs(null);
+        onStatusChange?.(nodeId, Boolean(payload.enabled));
         toast.success(
           payload.enabled ? "防火墙规则已应用" : "宿主机防火墙已关闭并清理",
         );
@@ -546,6 +553,7 @@ export function NodeFirewallModal({
       }
       setPendingToken(null);
       setRollbackAtMs(null);
+      onStatusChange?.(node.id, true);
       toast.success("防火墙规则已确认并持久化（重启后自动恢复）");
       await fetchStatus(node.id, true);
     } catch {
@@ -1138,25 +1146,41 @@ export function NodeFirewallModal({
                   </div>
 
                   {cfg.rules.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-default-300 p-5 text-center text-xs text-default-500">
+                    <div className="rounded-lg border border-dashed border-default-300 py-4 px-3 text-center text-xs text-default-500">
                       暂无自定义规则，点击上方按钮添加（默认拒绝模式下请务必保留
                       SSH 端口放行规则）。
                     </div>
                   ) : (
-                    <div className="space-y-2.5">
-                      {cfg.rules.map((rule, idx) => (
-                        <div
-                          key={rule.id}
-                          className={`rounded-xl border p-3.5 space-y-3 transition-opacity ${
-                            rule.enabled
-                              ? "border-divider bg-content1"
-                              : "border-default-100 bg-default-50/50 opacity-65"
-                          }`}
-                        >
-                          {/* Rule header row */}
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2.5 flex-1 min-w-[220px]">
-                              <div className="inline-flex items-center gap-2 shrink-0">
+                    <div className="space-y-1.5">
+                      <div className="hidden sm:grid sm:grid-cols-[44px_76px_96px_minmax(100px,1.1fr)_minmax(130px,1.4fr)_minmax(100px,1fr)_76px] items-center gap-1.5 px-2.5 text-[11px] font-medium text-default-400">
+                        <span>启用</span>
+                        <span>动作</span>
+                        <span>协议</span>
+                        <span>端口 / 范围</span>
+                        <span>来源 IP / CIDR</span>
+                        <span>备注</span>
+                        <span className="text-right">顺序</span>
+                      </div>
+                      {cfg.rules.map((rule, idx) => {
+                        const otherNodes = sourceNodes.filter(
+                          (sn) => sn.id !== node?.id,
+                        );
+                        const showSecondRow =
+                          otherNodes.length > 0 || rule.action === "accept";
+                        return (
+                          <div
+                            key={rule.id}
+                            className={`rounded-lg border border-l-[3px] overflow-hidden transition-opacity ${
+                              !rule.enabled
+                                ? "border-default-200/80 border-l-default-300 bg-default-50/40 opacity-60"
+                                : rule.action === "accept"
+                                  ? "border-divider border-l-success bg-content1"
+                                  : "border-divider border-l-danger bg-content1"
+                            }`}
+                          >
+                            {/* Row 1: compact single-line primary fields */}
+                            <div className="grid grid-cols-2 sm:grid-cols-[44px_76px_96px_minmax(100px,1.1fr)_minmax(130px,1.4fr)_minmax(100px,1fr)_76px] items-center gap-1.5 px-2.5 py-2">
+                              <div className="flex items-center">
                                 <Switch
                                   aria-label={
                                     rule.enabled ? "禁用规则" : "启用规则"
@@ -1167,69 +1191,10 @@ export function NodeFirewallModal({
                                     updateRule(rule.id, { enabled: v })
                                   }
                                 />
-                                <span
-                                  className="text-xs font-medium text-default-600 cursor-pointer select-none w-9"
-                                  onClick={() =>
-                                    updateRule(rule.id, {
-                                      enabled: !rule.enabled,
-                                    })
-                                  }
-                                >
-                                  {rule.enabled ? "启用" : "停用"}
-                                </span>
                               </div>
-                              <Input
-                                aria-label="规则名称"
-                                classNames={{ base: "flex-1 max-w-[260px]" }}
-                                placeholder="备注（如 SSH / 落地端口）"
-                                size="sm"
-                                value={rule.name}
-                                variant="bordered"
-                                onChange={(e) =>
-                                  updateRule(rule.id, { name: e.target.value })
-                                }
-                              />
-                            </div>
-                            <div className="flex items-center gap-0.5 shrink-0">
-                              <Button
-                                isIconOnly
-                                aria-label="上移"
-                                isDisabled={idx === 0}
-                                size="sm"
-                                variant="light"
-                                onPress={() => moveRule(idx, -1)}
-                              >
-                                <ArrowUp className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                isIconOnly
-                                aria-label="下移"
-                                isDisabled={idx === cfg.rules.length - 1}
-                                size="sm"
-                                variant="light"
-                                onPress={() => moveRule(idx, 1)}
-                              >
-                                <ArrowDown className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                isIconOnly
-                                aria-label="删除"
-                                color="danger"
-                                size="sm"
-                                variant="light"
-                                onPress={() => removeRule(rule.id)}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </Button>
-                            </div>
-                          </div>
 
-                          {/* Rule core fields */}
-                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                            <div className="sm:col-span-2">
                               <Select
                                 aria-label="动作"
-                                label={<FieldLabel>动作</FieldLabel>}
                                 selectedKeys={[rule.action]}
                                 size="sm"
                                 onSelectionChange={(keys) => {
@@ -1248,11 +1213,9 @@ export function NodeFirewallModal({
                                 <SelectItem key="accept">放行</SelectItem>
                                 <SelectItem key="drop">拒绝</SelectItem>
                               </Select>
-                            </div>
-                            <div className="sm:col-span-2">
+
                               <Select
                                 aria-label="协议"
-                                label={<FieldLabel>协议</FieldLabel>}
                                 selectedKeys={[rule.protocol]}
                                 size="sm"
                                 onSelectionChange={(keys) => {
@@ -1272,18 +1235,17 @@ export function NodeFirewallModal({
                                 <SelectItem key="tcp">TCP</SelectItem>
                                 <SelectItem key="udp">UDP</SelectItem>
                                 <SelectItem key="both">TCP+UDP</SelectItem>
-                                <SelectItem key="any">全部(IP)</SelectItem>
+                                <SelectItem key="any">全部</SelectItem>
                               </Select>
-                            </div>
-                            <div className="sm:col-span-3">
+
                               <Input
-                                classNames={{ input: "font-mono tabular-nums" }}
+                                aria-label="端口或范围"
+                                classNames={{ input: "font-mono tabular-nums text-xs" }}
                                 isDisabled={rule.protocol === "any"}
-                                label={<FieldLabel>端口 / 范围</FieldLabel>}
                                 placeholder={
                                   rule.protocol === "any"
-                                    ? "全部协议留空"
-                                    : "443 或 80,443 或 8000-8100"
+                                    ? "留空"
+                                    : "443 / 80,443"
                                 }
                                 size="sm"
                                 value={rule.port}
@@ -1292,16 +1254,11 @@ export function NodeFirewallModal({
                                   updateRule(rule.id, { port: e.target.value })
                                 }
                               />
-                            </div>
-                            <div className="sm:col-span-5">
+
                               <Input
-                                classNames={{ input: "font-mono" }}
-                                label={
-                                  <FieldLabel>
-                                    来源 IP / CIDR（留空为任意）
-                                  </FieldLabel>
-                                }
-                                placeholder="1.2.3.4, 10.0.0.0/24"
+                                aria-label="来源 IP 或 CIDR"
+                                classNames={{ input: "font-mono text-xs" }}
+                                placeholder="任意（可填 IP/CIDR）"
                                 size="sm"
                                 value={sourcesTextMap[rule.id] ?? ""}
                                 variant="bordered"
@@ -1312,184 +1269,230 @@ export function NodeFirewallModal({
                                   }))
                                 }
                               />
-                            </div>
-                          </div>
 
-                          {/* Panel node source whitelist picker */}
-                          {sourceNodes.filter((sn) => sn.id !== node?.id)
-                            .length > 0 && (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-[11px] text-default-500 mr-0.5">
-                                快捷来源白名单（面板节点换 IP 自动同步）：
-                              </span>
-                              {sourceNodes
-                                .filter((sn) => sn.id !== node?.id)
-                                .map((sn) => {
-                                  const selected =
-                                    rule.sourceNodeIds.includes(sn.id);
-                                  return (
-                                    <button
-                                      key={sn.id}
-                                      className={`text-[11px] px-2 py-0.5 rounded-full border transition-colors ${
-                                        selected
-                                          ? "border-primary bg-primary/15 text-primary font-medium"
-                                          : "border-default-200 bg-default-50 text-default-600 hover:border-default-300"
-                                      }`}
-                                      title={
-                                        sn.ips.length > 0
-                                          ? sn.ips.join(", ")
-                                          : "未检测到字面量 IP"
-                                      }
-                                      type="button"
-                                      onClick={() =>
-                                        toggleRuleSourceNode(rule.id, sn.id)
-                                      }
-                                    >
-                                      {selected ? "✓ " : ""}
-                                      {sn.name}
-                                      {sn.ips.length > 0
-                                        ? ` (${sn.ips.length})`
-                                        : " (无IP)"}
-                                    </button>
-                                  );
-                                })}
-                            </div>
-                          )}
+                              <Input
+                                aria-label="备注"
+                                classNames={{ input: "text-xs" }}
+                                placeholder="备注"
+                                size="sm"
+                                value={rule.name}
+                                variant="bordered"
+                                onChange={(e) =>
+                                  updateRule(rule.id, { name: e.target.value })
+                                }
+                              />
 
-                          {/* Clean single-row rate-limit bar */}
-                          {rule.action === "accept" && (
-                            <div className="flex flex-wrap items-center gap-2 pt-2.5 border-t border-default-100">
-                              <div className="inline-flex items-center gap-2 shrink-0 mr-1">
-                                <Switch
-                                  aria-label="新建连接限流"
-                                  isSelected={Boolean(rule.rateLimit)}
+                              <div className="col-span-2 sm:col-span-1 flex items-center justify-end gap-0.5">
+                                <Button
+                                  isIconOnly
+                                  aria-label="上移"
+                                  className="h-7 w-7 min-w-7"
+                                  isDisabled={idx === 0}
                                   size="sm"
-                                  onValueChange={(on) =>
-                                    updateRule(rule.id, {
-                                      rateLimit: on
-                                        ? {
-                                            count: 10,
-                                            unit: "minute",
-                                            burst: 5,
-                                          }
-                                        : null,
-                                    })
-                                  }
-                                />
-                                <span
-                                  className="text-xs font-medium text-default-700 cursor-pointer select-none"
-                                  onClick={() =>
-                                    updateRule(rule.id, {
-                                      rateLimit: rule.rateLimit
-                                        ? null
-                                        : {
-                                            count: 10,
-                                            unit: "minute",
-                                            burst: 5,
-                                          },
-                                    })
-                                  }
+                                  variant="light"
+                                  onPress={() => moveRule(idx, -1)}
                                 >
-                                  新建连接限流
-                                </span>
+                                  <ArrowUp className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  isIconOnly
+                                  aria-label="下移"
+                                  className="h-7 w-7 min-w-7"
+                                  isDisabled={idx === cfg.rules.length - 1}
+                                  size="sm"
+                                  variant="light"
+                                  onPress={() => moveRule(idx, 1)}
+                                >
+                                  <ArrowDown className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  isIconOnly
+                                  aria-label="删除"
+                                  className="h-7 w-7 min-w-7"
+                                  color="danger"
+                                  size="sm"
+                                  variant="light"
+                                  onPress={() => removeRule(rule.id)}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
                               </div>
-
-                              {rule.rateLimit && (
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="text-xs text-default-500">
-                                    每
-                                  </span>
-                                  <Select
-                                    aria-label="限流单位"
-                                    classNames={{ base: "!w-24 shrink-0" }}
-                                    selectedKeys={[rule.rateLimit.unit]}
-                                    size="sm"
-                                    onSelectionChange={(keys) => {
-                                      const u = Array.from(keys)[0] as
-                                        | "second"
-                                        | "minute"
-                                        | "hour";
-                                      if (u) {
-                                        updateRule(rule.id, {
-                                          rateLimit: {
-                                            ...rule.rateLimit!,
-                                            unit: u,
-                                          },
-                                        });
-                                      }
-                                    }}
-                                  >
-                                    <SelectItem key="second">秒</SelectItem>
-                                    <SelectItem key="minute">分钟</SelectItem>
-                                    <SelectItem key="hour">小时</SelectItem>
-                                  </Select>
-                                  <span className="text-xs text-default-500">
-                                    上限
-                                  </span>
-                                  <Input
-                                    aria-label="限流次数"
-                                    classNames={{
-                                      base: "!w-20 shrink-0",
-                                      input:
-                                        "text-center font-mono tabular-nums",
-                                    }}
-                                    size="sm"
-                                    type="number"
-                                    value={String(rule.rateLimit.count)}
-                                    variant="bordered"
-                                    onChange={(e) =>
-                                      updateRule(rule.id, {
-                                        rateLimit: {
-                                          ...rule.rateLimit!,
-                                          count: Math.max(
-                                            1,
-                                            parseInt(
-                                              e.target.value || "1",
-                                              10,
-                                            ) || 1,
-                                          ),
-                                        },
-                                      })
-                                    }
-                                  />
-                                  <span className="text-xs text-default-500">
-                                    次，突发
-                                  </span>
-                                  <Input
-                                    aria-label="突发 burst"
-                                    classNames={{
-                                      base: "!w-20 shrink-0",
-                                      input:
-                                        "text-center font-mono tabular-nums",
-                                    }}
-                                    size="sm"
-                                    type="number"
-                                    value={String(rule.rateLimit.burst)}
-                                    variant="bordered"
-                                    onChange={(e) =>
-                                      updateRule(rule.id, {
-                                        rateLimit: {
-                                          ...rule.rateLimit!,
-                                          burst: Math.max(
-                                            0,
-                                            parseInt(
-                                              e.target.value || "0",
-                                              10,
-                                            ) || 0,
-                                          ),
-                                        },
-                                      })
-                                    }
-                                  />
-                                  <span className="text-xs text-default-500">
-                                    包
-                                  </span>
-                                </div>
-                              )}
                             </div>
-                          )}
-                        </div>
-                      ))}
+
+                            {/* Row 2: compact secondary strip (node whitelist chips + inline rate limit) */}
+                            {showSecondRow && (
+                              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-divider/60 bg-default-50/70 dark:bg-default-100/25 px-2.5 py-1.5">
+                                {otherNodes.length > 0 ? (
+                                  <div className="flex flex-wrap items-center gap-1 min-w-0">
+                                    <span className="text-[11px] text-default-400 shrink-0 mr-0.5">
+                                      节点白名单:
+                                    </span>
+                                    {otherNodes.map((sn) => {
+                                      const selected =
+                                        rule.sourceNodeIds.includes(sn.id);
+                                      return (
+                                        <button
+                                          key={sn.id}
+                                          className={`text-[11px] leading-tight px-1.5 py-0.5 rounded-md border transition-colors ${
+                                            selected
+                                              ? "border-primary/60 bg-primary/15 text-primary font-medium"
+                                              : "border-default-200/90 bg-content1 text-default-600 hover:border-default-300"
+                                          }`}
+                                          title={
+                                            sn.ips.length > 0
+                                              ? `${sn.name}: ${sn.ips.join(", ")}（换 IP 自动同步）`
+                                              : "未检测到字面量 IP"
+                                          }
+                                          type="button"
+                                          onClick={() =>
+                                            toggleRuleSourceNode(rule.id, sn.id)
+                                          }
+                                        >
+                                          {selected ? "✓ " : ""}
+                                          {sn.name}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : (
+                                  <span />
+                                )}
+
+                                {rule.action === "accept" && (
+                                  <div className="flex flex-wrap items-center gap-1.5 shrink-0 ml-auto">
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <Switch
+                                        aria-label="新建连接限流"
+                                        isSelected={Boolean(rule.rateLimit)}
+                                        size="sm"
+                                        onValueChange={(on) =>
+                                          updateRule(rule.id, {
+                                            rateLimit: on
+                                              ? {
+                                                  count: 10,
+                                                  unit: "minute",
+                                                  burst: 5,
+                                                }
+                                              : null,
+                                          })
+                                        }
+                                      />
+                                      <span
+                                        className="text-[11px] font-medium text-default-600 cursor-pointer select-none"
+                                        onClick={() =>
+                                          updateRule(rule.id, {
+                                            rateLimit: rule.rateLimit
+                                              ? null
+                                              : {
+                                                  count: 10,
+                                                  unit: "minute",
+                                                  burst: 5,
+                                                },
+                                          })
+                                        }
+                                      >
+                                        限流
+                                      </span>
+                                    </div>
+
+                                    {rule.rateLimit && (
+                                      <div className="flex items-center gap-1">
+                                        <Input
+                                          aria-label="限流次数"
+                                          classNames={{
+                                            base: "!w-14 shrink-0",
+                                            inputWrapper: "h-7 min-h-7 px-1.5",
+                                            input:
+                                              "text-center font-mono tabular-nums text-xs",
+                                          }}
+                                          size="sm"
+                                          type="number"
+                                          value={String(rule.rateLimit.count)}
+                                          variant="bordered"
+                                          onChange={(e) =>
+                                            updateRule(rule.id, {
+                                              rateLimit: {
+                                                ...rule.rateLimit!,
+                                                count: Math.max(
+                                                  1,
+                                                  parseInt(
+                                                    e.target.value || "1",
+                                                    10,
+                                                  ) || 1,
+                                                ),
+                                              },
+                                            })
+                                          }
+                                        />
+                                        <span className="text-[11px] text-default-400">
+                                          次/
+                                        </span>
+                                        <Select
+                                          aria-label="限流单位"
+                                          classNames={{
+                                            base: "!w-[68px] shrink-0",
+                                            trigger: "h-7 min-h-7 px-2",
+                                          }}
+                                          selectedKeys={[rule.rateLimit.unit]}
+                                          size="sm"
+                                          onSelectionChange={(keys) => {
+                                            const u = Array.from(keys)[0] as
+                                              | "second"
+                                              | "minute"
+                                              | "hour";
+                                            if (u) {
+                                              updateRule(rule.id, {
+                                                rateLimit: {
+                                                  ...rule.rateLimit!,
+                                                  unit: u,
+                                                },
+                                              });
+                                            }
+                                          }}
+                                        >
+                                          <SelectItem key="second">秒</SelectItem>
+                                          <SelectItem key="minute">分</SelectItem>
+                                          <SelectItem key="hour">时</SelectItem>
+                                        </Select>
+                                        <span className="text-[11px] text-default-400 ml-0.5">
+                                          突发
+                                        </span>
+                                        <Input
+                                          aria-label="突发 burst"
+                                          classNames={{
+                                            base: "!w-14 shrink-0",
+                                            inputWrapper: "h-7 min-h-7 px-1.5",
+                                            input:
+                                              "text-center font-mono tabular-nums text-xs",
+                                          }}
+                                          size="sm"
+                                          type="number"
+                                          value={String(rule.rateLimit.burst)}
+                                          variant="bordered"
+                                          onChange={(e) =>
+                                            updateRule(rule.id, {
+                                              rateLimit: {
+                                                ...rule.rateLimit!,
+                                                burst: Math.max(
+                                                  0,
+                                                  parseInt(
+                                                    e.target.value || "0",
+                                                    10,
+                                                  ) || 0,
+                                                ),
+                                              },
+                                            })
+                                          }
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1497,7 +1500,7 @@ export function NodeFirewallModal({
 
               {/* Local Port Redirects */}
               {cfg.enabled && (
-                <div className="space-y-2.5 pt-2 border-t border-divider">
+                <div className="space-y-2 pt-2 border-t border-divider">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <p className="text-[13px] font-semibold text-foreground">
@@ -1519,137 +1522,130 @@ export function NodeFirewallModal({
                   </div>
 
                   {cfg.localForwards.length > 0 && (
-                    <div className="space-y-2.5">
+                    <div className="space-y-1.5">
+                      <div className="hidden sm:grid sm:grid-cols-[44px_96px_84px_84px_minmax(130px,1.4fr)_minmax(100px,1fr)_32px] items-center gap-1.5 px-2.5 text-[11px] font-medium text-default-400">
+                        <span>启用</span>
+                        <span>协议</span>
+                        <span>入口端口</span>
+                        <span>目标端口</span>
+                        <span>来源 IP / CIDR</span>
+                        <span>备注</span>
+                        <span />
+                      </div>
                       {cfg.localForwards.map((lf) => (
                         <div
                           key={lf.id}
-                          className={`rounded-xl border p-3.5 space-y-3 transition-opacity ${
+                          className={`rounded-lg border px-2.5 py-2 transition-opacity ${
                             lf.enabled
                               ? "border-divider bg-content1"
-                              : "border-default-100 bg-default-50/50 opacity-65"
+                              : "border-default-200/80 bg-default-50/40 opacity-60"
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2.5 flex-1 min-w-[200px]">
-                              <div className="inline-flex items-center gap-2 shrink-0">
-                                <Switch
-                                  aria-label={
-                                    lf.enabled ? "禁用本机转发" : "启用本机转发"
-                                  }
-                                  isSelected={lf.enabled}
-                                  size="sm"
-                                  onValueChange={(v) =>
-                                    updateLocalForward(lf.id, { enabled: v })
-                                  }
-                                />
-                                <span
-                                  className="text-xs font-medium text-default-600 cursor-pointer select-none w-9"
-                                  onClick={() =>
-                                    updateLocalForward(lf.id, {
-                                      enabled: !lf.enabled,
-                                    })
-                                  }
-                                >
-                                  {lf.enabled ? "启用" : "停用"}
-                                </span>
-                              </div>
-                              <Input
-                                aria-label="名称"
-                                classNames={{ base: "flex-1 max-w-[260px]" }}
-                                placeholder="备注（如 8443 转 443）"
+                          <div className="grid grid-cols-2 sm:grid-cols-[44px_96px_84px_84px_minmax(130px,1.4fr)_minmax(100px,1fr)_32px] items-center gap-1.5">
+                            <div className="flex items-center">
+                              <Switch
+                                aria-label={
+                                  lf.enabled ? "禁用本机转发" : "启用本机转发"
+                                }
+                                isSelected={lf.enabled}
                                 size="sm"
-                                value={lf.name}
-                                variant="bordered"
-                                onChange={(e) =>
-                                  updateLocalForward(lf.id, {
-                                    name: e.target.value,
-                                  })
+                                onValueChange={(v) =>
+                                  updateLocalForward(lf.id, { enabled: v })
                                 }
                               />
                             </div>
-                            <Button
-                              isIconOnly
-                              aria-label="删除本机转发"
-                              color="danger"
-                              size="sm"
-                              variant="light"
-                              onPress={() => removeLocalForward(lf.id)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
 
-                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                            <div className="sm:col-span-3">
-                              <Select
-                                label={<FieldLabel>协议</FieldLabel>}
-                                selectedKeys={[lf.protocol]}
+                            <Select
+                              aria-label="协议"
+                              selectedKeys={[lf.protocol]}
+                              size="sm"
+                              onSelectionChange={(keys) => {
+                                const v = Array.from(keys)[0] as
+                                  | "tcp"
+                                  | "udp"
+                                  | "both";
+                                if (v)
+                                  updateLocalForward(lf.id, { protocol: v });
+                              }}
+                            >
+                              <SelectItem key="tcp">TCP</SelectItem>
+                              <SelectItem key="udp">UDP</SelectItem>
+                              <SelectItem key="both">TCP+UDP</SelectItem>
+                            </Select>
+
+                            <Input
+                              aria-label="入口端口"
+                              classNames={{ input: "font-mono tabular-nums text-xs" }}
+                              placeholder="入口"
+                              size="sm"
+                              type="number"
+                              value={String(lf.inPort || "")}
+                              variant="bordered"
+                              onChange={(e) =>
+                                updateLocalForward(lf.id, {
+                                  inPort:
+                                    parseInt(e.target.value || "0", 10) || 0,
+                                })
+                              }
+                            />
+
+                            <Input
+                              aria-label="目标端口"
+                              classNames={{ input: "font-mono tabular-nums text-xs" }}
+                              placeholder="目标"
+                              size="sm"
+                              type="number"
+                              value={String(lf.toPort || "")}
+                              variant="bordered"
+                              onChange={(e) =>
+                                updateLocalForward(lf.id, {
+                                  toPort:
+                                    parseInt(e.target.value || "0", 10) || 0,
+                                })
+                              }
+                            />
+
+                            <Input
+                              aria-label="来源 IP 或 CIDR"
+                              classNames={{ input: "font-mono text-xs" }}
+                              placeholder="任意（可填 IP/CIDR）"
+                              size="sm"
+                              value={lfSourcesTextMap[lf.id] ?? ""}
+                              variant="bordered"
+                              onChange={(e) =>
+                                setLfSourcesTextMap((m) => ({
+                                  ...m,
+                                  [lf.id]: e.target.value,
+                                }))
+                              }
+                            />
+
+                            <Input
+                              aria-label="备注"
+                              classNames={{ input: "text-xs" }}
+                              placeholder="备注"
+                              size="sm"
+                              value={lf.name}
+                              variant="bordered"
+                              onChange={(e) =>
+                                updateLocalForward(lf.id, {
+                                  name: e.target.value,
+                                })
+                              }
+                            />
+
+                            <div className="col-span-2 sm:col-span-1 flex justify-end">
+                              <Button
+                                isIconOnly
+                                aria-label="删除本机转发"
+                                className="h-7 w-7 min-w-7"
+                                color="danger"
                                 size="sm"
-                                onSelectionChange={(keys) => {
-                                  const v = Array.from(keys)[0] as
-                                    | "tcp"
-                                    | "udp"
-                                    | "both";
-                                  if (v)
-                                    updateLocalForward(lf.id, { protocol: v });
-                                }}
+                                variant="light"
+                                onPress={() => removeLocalForward(lf.id)}
                               >
-                                <SelectItem key="tcp">TCP</SelectItem>
-                                <SelectItem key="udp">UDP</SelectItem>
-                                <SelectItem key="both">TCP+UDP</SelectItem>
-                              </Select>
-                            </div>
-                            <div className="sm:col-span-2">
-                              <Input
-                                classNames={{ input: "font-mono tabular-nums" }}
-                                label={<FieldLabel>入口端口</FieldLabel>}
-                                size="sm"
-                                type="number"
-                                value={String(lf.inPort || "")}
-                                variant="bordered"
-                                onChange={(e) =>
-                                  updateLocalForward(lf.id, {
-                                    inPort:
-                                      parseInt(e.target.value || "0", 10) || 0,
-                                  })
-                                }
-                              />
-                            </div>
-                            <div className="sm:col-span-2">
-                              <Input
-                                classNames={{ input: "font-mono tabular-nums" }}
-                                label={<FieldLabel>本机目标端口</FieldLabel>}
-                                size="sm"
-                                type="number"
-                                value={String(lf.toPort || "")}
-                                variant="bordered"
-                                onChange={(e) =>
-                                  updateLocalForward(lf.id, {
-                                    toPort:
-                                      parseInt(e.target.value || "0", 10) || 0,
-                                  })
-                                }
-                              />
-                            </div>
-                            <div className="sm:col-span-5">
-                              <Input
-                                classNames={{ input: "font-mono" }}
-                                label={
-                                  <FieldLabel>
-                                    来源 IP / CIDR（留空为任意）
-                                  </FieldLabel>
-                                }
-                                placeholder="1.2.3.4, 10.0.0.0/24"
-                                size="sm"
-                                value={lfSourcesTextMap[lf.id] ?? ""}
-                                variant="bordered"
-                                onChange={(e) =>
-                                  setLfSourcesTextMap((m) => ({
-                                    ...m,
-                                    [lf.id]: e.target.value,
-                                  }))
-                                }
-                              />
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
                             </div>
                           </div>
                         </div>

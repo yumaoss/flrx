@@ -159,8 +159,10 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
             return err_code(-2, "数据库错误");
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, name, remark, expiry_time, renewal_cycle, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, version, status, tcp_listen_addr, udp_listen_addr, inx, expiry_reminder_dismissed, latency_targets, notify_events, nft_error, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, region, region_detected, group_name, public_note, status_visible, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, COALESCE(traffic_adjust_period, 0), COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0), COALESCE(allow_private_targets, 0)
-             FROM node ORDER BY inx ASC, id ASC",
+            "SELECT n.id, n.name, n.remark, n.expiry_time, n.renewal_cycle, n.secret, n.server_ip, n.server_ip_v4, n.server_ip_v6, n.extra_ips, n.port, n.interface_name, n.version, n.status, n.tcp_listen_addr, n.udp_listen_addr, n.inx, n.expiry_reminder_dismissed, n.latency_targets, n.notify_events, n.nft_error, n.host_os, n.host_kernel, n.host_arch, n.host_cpu_name, n.host_virtualization, n.region, n.region_detected, n.group_name, n.public_note, n.status_visible, n.price, n.currency, n.traffic_quota_gb, n.traffic_calc, n.traffic_reset_day, n.traffic_adjust_up, n.traffic_adjust_down, COALESCE(n.traffic_adjust_period, 0), COALESCE(n.download_via_panel, 0), COALESCE(n.forward_mode, 'agent'), COALESCE(n.probe_port, 0), COALESCE(n.allow_private_targets, 0), COALESCE(fw.enabled, 0), COALESCE(fw.confirmed, 0)
+             FROM node n
+             LEFT JOIN node_firewall fw ON fw.node_id = n.id
+             ORDER BY n.inx ASC, n.id ASC",
         ) {
             Ok(s) => s,
             Err(e) => return err_code(-2, e.to_string()),
@@ -217,6 +219,8 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "external": r.get::<_, String>(40)? == "external",
                 "probePort": r.get::<_, i64>(41)?,
                 "allowPrivateTargets": r.get::<_, i64>(42)? != 0,
+                "firewallEnabled": r.get::<_, i64>(43)? != 0,
+                "firewallConfirmed": r.get::<_, i64>(44)? != 0,
             }), latency_targets_raw))
         }) {
             Ok(r) => r,

@@ -41,6 +41,9 @@ export interface Node {
   external?: boolean;
   /** 外部入口被下一跳反测的 TCP 端口（0 表示不探测，仅展示拓扑）。 */
   probePort?: number;
+  /** 宿主机防火墙是否已启用并确认持久化。 */
+  firewallEnabled?: boolean;
+  firewallConfirmed?: boolean;
   expiryReminderDismissed?: number;
   ip: string;
   serverIp: string;

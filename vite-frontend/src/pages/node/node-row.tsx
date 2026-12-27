@@ -1,5 +1,5 @@
 import { Fragment, memo, type ReactNode } from "react";
-import { GripVertical } from "lucide-react";
+import { GripVertical, Shield, ShieldCheck } from "lucide-react";
 
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 import { LatencyCell, probePoints } from "@/components/latency-cell";
@@ -19,6 +19,7 @@ export interface NodeRowActions {
   setSheetNodeId: (id: number) => void;
   setRouteNode: (node: Node) => void;
   setTrendNode: (node: Node) => void;
+  onOpenFirewall: (node: Node) => void;
   refreshUpgradeStatus: (id: number) => void;
 }
 interface NodeRowProps {
@@ -60,6 +61,7 @@ const NodeRowContent = memo(function NodeRowContent({
     setSheetNodeId,
     setRouteNode,
     setTrendNode,
+    onOpenFirewall,
     refreshUpgradeStatus,
   } = actions;
   const renderLatency = (node: Node) =>
@@ -152,6 +154,36 @@ const NodeRowContent = memo(function NodeRowContent({
     <ListRow
       badges={
         <>
+          {!node.external && (
+            <button
+              aria-label={
+                node.firewallEnabled && node.firewallConfirmed
+                  ? t("宿主机防火墙已开启，点击管理")
+                  : t("宿主机防火墙未开启，点击配置")
+              }
+              className={`inline-flex shrink-0 items-center justify-center rounded-md p-1 transition-colors ${
+                node.firewallEnabled && node.firewallConfirmed
+                  ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
+                  : "text-default-300 dark:text-default-500 hover:bg-default-100 hover:text-default-600"
+              }`}
+              title={
+                node.firewallEnabled && node.firewallConfirmed
+                  ? t("宿主机防火墙已开启 · 点击管理")
+                  : t("宿主机防火墙未开启 · 点击配置")
+              }
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFirewall(node);
+              }}
+            >
+              {node.firewallEnabled && node.firewallConfirmed ? (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              ) : (
+                <Shield className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
           {node.external && (
             <Chip
               className="shrink-0"

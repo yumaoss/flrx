@@ -1888,6 +1888,7 @@ export default function NodePage({
       setSheetNodeId,
       setRouteNode,
       setTrendNode,
+      onOpenFirewall: setFirewallNode,
       onOpenInbounds: handleOpenInbounds,
       onOpenTunnels: handleOpenTunnels,
       refreshUpgradeStatus,
@@ -1899,6 +1900,7 @@ export default function NodePage({
       setSheetNodeId,
       setRouteNode,
       setTrendNode,
+      setFirewallNode,
       handleOpenInbounds,
       handleOpenTunnels,
       refreshUpgradeStatus,
@@ -2526,6 +2528,19 @@ export default function NodePage({
       <NodeFirewallModal
         node={firewallNode}
         onClose={() => setFirewallNode(null)}
+        onStatusChange={(nodeId, active) =>
+          setNodeList((prev) =>
+            prev.map((n) =>
+              n.id === nodeId
+                ? {
+                    ...n,
+                    firewallEnabled: active,
+                    firewallConfirmed: active,
+                  }
+                : n,
+            ),
+          )
+        }
       />
       <NodePortMuxModal
         node={portMuxNode}

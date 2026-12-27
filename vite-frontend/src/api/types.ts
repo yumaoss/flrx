@@ -20,6 +20,8 @@ export interface NodeApiItem {
   allowPrivateTargets?: boolean;
   external?: boolean;
   probePort?: number;
+  firewallEnabled?: boolean;
+  firewallConfirmed?: boolean;
   [key: string]: unknown;
 }
 
