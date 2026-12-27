@@ -938,9 +938,12 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     out.push_str("    ct state invalid drop\n");
     out.push_str("    iifname \"lo\" accept\n");
     out.push_str("    ct state established,related accept\n");
-    // Essential IPv6 NDP / PMTU / error ICMPv6 + link-local DHCPv6 client
+    // Essential IPv6 NDP / PMTU / error ICMPv6 + link-local DHCPv6 client,
+    // plus IPv4 PMTUD/error ICMP so disabling ping (`allow_icmp = false`)
+    // never drops IPv4 frag-needed and causes TCP blackholes.
     out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n");
     out.push_str("    ip6 saddr fe80::/10 udp dport 546 accept\n");
+    out.push_str("    ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept\n");
     if cfg.allow_icmp {
         out.push_str("    ip protocol icmp accept\n");
         out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } accept\n");
@@ -1156,6 +1159,7 @@ mod tests {
         assert!(script.contains("tcp dport 52021 ct state new limit rate 10/minute burst 5 packets accept"));
         assert!(script.contains("ip saddr 10.1.0.5 tcp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip6 saddr 2001:db8::/64 udp dport { 31500, 50880 } accept"));
+        assert!(script.contains("ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept"));
         assert!(script.contains("tcp dport 443 accept comment \"flyx_managed_inbounds\""));
         assert!(script.contains(
             "ct status dnat tcp flags syn / syn,rst tcp option maxseg size > 1420 tcp option maxseg size set 1420"

@@ -38,7 +38,15 @@ const INSPECT_KEYS: &[&str] = &[
     "net.ipv4.tcp_rmem",
     "net.ipv4.tcp_wmem",
     "net.core.somaxconn",
+    "net.core.netdev_max_backlog",
+    "net.ipv4.tcp_max_syn_backlog",
     "net.ipv4.tcp_fastopen",
+    "net.ipv4.tcp_slow_start_after_idle",
+    "net.ipv4.tcp_mtu_probing",
+    "net.ipv4.tcp_notsent_lowat",
+    "net.ipv4.tcp_tw_reuse",
+    "net.ipv4.tcp_fin_timeout",
+    "net.ipv4.tcp_keepalive_time",
     "net.netfilter.nf_conntrack_max",
 ];
 
@@ -47,7 +55,10 @@ pub fn get_tune_status() -> serde_json::Value {
     for key in INSPECT_KEYS {
         let path = format!("/proc/sys/{}", key.replace('.', "/"));
         if let Ok(v) = fs::read_to_string(&path) {
-            values.insert(*key, v.trim().to_string());
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                values.insert(*key, trimmed.to_string());
+            }
         }
     }
     let avail_cc = fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
@@ -67,6 +78,113 @@ pub fn get_tune_status() -> serde_json::Value {
     })
 }
 
+fn detect_total_mem_mb() -> u64 {
+    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    return (kb / 1024).max(1);
+                }
+            }
+        }
+    }
+    2048
+}
+
+fn read_proc_sys(key: &str) -> Option<String> {
+    let path = format!("/proc/sys/{}", key.replace('.', "/"));
+    let v = fs::read_to_string(&path).ok()?;
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn at_least_u64(existing: &HashMap<String, String>, key: &str, floor: u64, cap: u64) -> String {
+    let cur = existing
+        .get(key)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let chosen = if cur > floor && cur <= cap { cur } else { floor };
+    chosen.to_string()
+}
+
+/// Build the default BBR + TCP + conntrack sysctl profile scaled to host RAM.
+/// `existing` maps currently readable `/proc/sys/...` keys to their trimmed
+/// host values: optional knobs (e.g. `nf_conntrack_max` when nf_conntrack is
+/// not loaded yet) are only included when present in `existing`, and ceiling
+/// knobs (`rmem_max`, `wmem_max`, `somaxconn`, `nf_conntrack_max`, backlogs)
+/// are never downgraded below a higher valid host setting.
+fn default_tune_params_for_mem(
+    mem_mb: u64,
+    existing: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let (buf_max, rmem_def, conntrack_floor): (u64, u64, u64) = if mem_mb <= 1024 {
+        (16 * 1024 * 1024, 87380, 131_072)
+    } else if mem_mb <= 4096 {
+        (32 * 1024 * 1024, 87380, 262_144)
+    } else {
+        (64 * 1024 * 1024, 131_072, 524_288)
+    };
+    let rmem_max = at_least_u64(existing, "net.core.rmem_max", buf_max, 1 << 30);
+    let wmem_max = at_least_u64(existing, "net.core.wmem_max", buf_max, 1 << 30);
+
+    let mut params = HashMap::new();
+    params.insert("net.core.default_qdisc".into(), "fq".into());
+    params.insert("net.ipv4.tcp_congestion_control".into(), "bbr".into());
+    params.insert("net.ipv4.ip_forward".into(), "1".into());
+    params.insert("net.core.rmem_max".into(), rmem_max.clone());
+    params.insert("net.core.wmem_max".into(), wmem_max.clone());
+    params.insert(
+        "net.ipv4.tcp_rmem".into(),
+        format!("4096 {rmem_def} {rmem_max}"),
+    );
+    params.insert(
+        "net.ipv4.tcp_wmem".into(),
+        format!("4096 65536 {wmem_max}"),
+    );
+    params.insert(
+        "net.core.somaxconn".into(),
+        at_least_u64(existing, "net.core.somaxconn", 65535, 1_048_576),
+    );
+
+    // Optional TCP/conntrack refinements: include only when the host kernel
+    // exposes the knob so containers / nodes without nf_conntrack never fail.
+    let optional: [(&str, String); 9] = [
+        ("net.ipv4.tcp_slow_start_after_idle", "0".into()),
+        ("net.ipv4.tcp_mtu_probing", "1".into()),
+        ("net.ipv4.tcp_notsent_lowat", "131072".into()),
+        ("net.ipv4.tcp_tw_reuse", "1".into()),
+        ("net.ipv4.tcp_fin_timeout", "15".into()),
+        ("net.ipv4.tcp_keepalive_time", "600".into()),
+        (
+            "net.ipv4.tcp_max_syn_backlog",
+            at_least_u64(existing, "net.ipv4.tcp_max_syn_backlog", 8192, 1_048_576),
+        ),
+        (
+            "net.core.netdev_max_backlog",
+            at_least_u64(existing, "net.core.netdev_max_backlog", 16384, 1_048_576),
+        ),
+        (
+            "net.netfilter.nf_conntrack_max",
+            at_least_u64(
+                existing,
+                "net.netfilter.nf_conntrack_max",
+                conntrack_floor,
+                67_108_864,
+            ),
+        ),
+    ];
+    for (k, v) in optional {
+        if existing.contains_key(k) {
+            params.insert(k.to_string(), v);
+        }
+    }
+    params
+}
+
 pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, String> {
     if !matches!(
         req.profile.trim(),
@@ -76,12 +194,13 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     }
     let mut params: HashMap<String, String> = HashMap::new();
     if req.profile == "bbr" || req.profile == "default" || req.sysctl.is_empty() {
-        params.insert("net.core.default_qdisc".into(), "fq".into());
-        params.insert("net.ipv4.tcp_congestion_control".into(), "bbr".into());
-        params.insert("net.ipv4.ip_forward".into(), "1".into());
-        params.insert("net.core.rmem_max".into(), "33554432".into());
-        params.insert("net.core.wmem_max".into(), "33554432".into());
-        params.insert("net.core.somaxconn".into(), "65535".into());
+        let mut existing = HashMap::new();
+        for key in ALLOWED_TUNE_KEYS {
+            if let Some(val) = read_proc_sys(key) {
+                existing.insert((*key).to_string(), val);
+            }
+        }
+        params.extend(default_tune_params_for_mem(detect_total_mem_mb(), &existing));
     }
     // Every panel-supplied entry must validate for its specific key;
     // a malformed entry rejects the whole request instead of being
@@ -404,6 +523,46 @@ mod tests {
             ("kernel.core_pattern", "|/tmp/x"),
         ] {
             assert!(validate_sysctl_entry(k, v).is_err(), "{k}={v}");
+        }
+    }
+
+    #[test]
+    fn default_tune_scales_by_ram_preserves_higher_ceilings_and_has_no_empty_kv() {
+        let mut host = HashMap::new();
+        for k in ALLOWED_TUNE_KEYS {
+            host.insert((*k).to_string(), "1".to_string());
+        }
+        host.insert("net.netfilter.nf_conntrack_max".into(), "10485760".into());
+        host.insert("net.core.somaxconn".into(), "131072".into());
+
+        // Small VPS (512 MiB): 16 MiB TCP windows, never downgrades conntrack/somaxconn.
+        let small = default_tune_params_for_mem(512, &host);
+        assert_eq!(small.get("net.core.rmem_max").map(String::as_str), Some("16777216"));
+        assert_eq!(small.get("net.ipv4.tcp_wmem").map(String::as_str), Some("4096 65536 16777216"));
+        assert_eq!(small.get("net.netfilter.nf_conntrack_max").map(String::as_str), Some("10485760"));
+        assert_eq!(small.get("net.core.somaxconn").map(String::as_str), Some("131072"));
+        assert_eq!(small.get("net.ipv4.tcp_slow_start_after_idle").map(String::as_str), Some("0"));
+        assert_eq!(small.get("net.ipv4.tcp_mtu_probing").map(String::as_str), Some("1"));
+        assert_eq!(small.get("net.ipv4.tcp_notsent_lowat").map(String::as_str), Some("131072"));
+
+        // Large VPS (8192 MiB) without nf_conntrack loaded: 64 MiB windows, omits nf_conntrack_max.
+        host.remove("net.netfilter.nf_conntrack_max");
+        let large = default_tune_params_for_mem(8192, &host);
+        assert_eq!(large.get("net.core.rmem_max").map(String::as_str), Some("67108864"));
+        assert_eq!(large.get("net.ipv4.tcp_rmem").map(String::as_str), Some("4096 131072 67108864"));
+        assert!(!large.contains_key("net.netfilter.nf_conntrack_max"));
+
+        // Zero empty keys or empty values across every tier, and every entry passes validation.
+        for mem in [512, 2048, 8192] {
+            let p = default_tune_params_for_mem(mem, &host);
+            assert!(!p.is_empty());
+            for (k, v) in &p {
+                assert!(!k.trim().is_empty(), "empty sysctl key");
+                assert!(!v.trim().is_empty(), "empty sysctl value for {k}");
+                if k != "net.ipv4.tcp_congestion_control" {
+                    assert!(validate_sysctl_entry(k, v).is_ok(), "{k}={v}");
+                }
+            }
         }
     }
 }

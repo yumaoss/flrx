@@ -454,6 +454,19 @@ pub fn render_forward_table(plan: &NftForwardPlan) -> String {
     ] {
         out.push_str(&format!("  chain {chain} {{\n"));
         out.push_str(&format!("    {hook}\n"));
+        if !active_rules.is_empty() {
+            // O(1) early-return for all non-FLYX traffic (including local
+            // proxy kernels) so packets do not scan every forward counter rule.
+            out.push_str(&format!("    ct mark != {FLYX_DNAT_MARK} return\n"));
+            if chain == "forward" {
+                // Dynamic downward-only MSS clamp to outgoing route PMTU
+                // (works for both IPv4/IPv6 SYN & SYN-ACK) even when host
+                // firewall `flyx_fw` is disabled.
+                out.push_str(
+                    "    ct status dnat tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
+                );
+            }
+        }
         for (rule, targets) in &active_rules {
             for proto in normalized_protocols(&rule.protocols) {
                 let orig_daddr = orig_daddr_match(plan, rule, &proto);
@@ -997,6 +1010,12 @@ mod tests {
         // Egress IP SNATs instead of masquerade.
         assert!(rendered.contains("snat ip to 203.0.113.9"));
         assert!(!rendered.contains("masquerade"));
+        // Fast-path early return + dynamic route-MTU MSS clamp on forward chain.
+        assert_eq!(rendered.matches("ct mark != 0x464c5958 return").count(), 3, "{rendered}");
+        assert!(
+            rendered.contains("ct status dnat tcp flags syn / syn,rst tcp option maxseg size set rt mtu"),
+            "{rendered}"
+        );
     }
 
     #[test]

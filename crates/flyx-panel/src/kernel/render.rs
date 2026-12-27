@@ -6380,13 +6380,17 @@ fn xray_chain_outbound_mode(
             // error here instead of falling back to "none".
             let encryption = chain_vless_encryption(src_id, t, "xray")?
                 .unwrap_or_else(|| "none".to_string());
-            json!({
+            let flow = gated_vless_flow(&t.settings, net, sec);
+            let mut s = json!({
                 "address": host, "port": port, "id": cred.uuid,
                 "encryption": encryption,
-                "flow": gated_vless_flow(&t.settings, net, sec),
                 "packetEncoding": vless_packet_encoding(&t.settings)
                     .map_err(|e| anyhow!("入站 {src_id} 链式代理目标入站 {} {e}", t.id))?,
-            })
+            });
+            if !flow.is_empty() {
+                s["flow"] = json!(flow);
+            }
+            s
         }
         "vmess" => {
             require_cred(src_id, t, "UUID", &cred.uuid)?;
@@ -13425,12 +13429,22 @@ fn render_xray(
             };
             let settings = match ib.protocol.as_str() {
                 "vless" => {
+                    let flow = gated_vless_flow_inbound(&ib.settings, net_type, sec_type);
+                    let users: Vec<Value> = creds
+                        .iter()
+                        .map(|c| {
+                            let mut u = json!({
+                                "id": c.uuid,
+                                "email": c.label(),
+                            });
+                            if !flow.is_empty() {
+                                u["flow"] = json!(flow);
+                            }
+                            u
+                        })
+                        .collect();
                     let mut s = json!({
-                        "users": creds.iter().map(|c| json!({
-                            "id": c.uuid,
-                            "email": c.label(),
-                            "flow": gated_vless_flow_inbound(&ib.settings, net_type, sec_type),
-                        })).collect::<Vec<_>>(),
+                        "users": users,
                         "decryption": vless_decryption,
                     });
                     if let Some(fb) = &native_fallbacks {
@@ -17279,7 +17293,7 @@ mod tests {
         ib.security = json!({ "type": "tls", "sni": "a.example.com" });
         let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
-        assert_eq!(cfg["inbounds"][0]["settings"]["users"][0]["flow"], "");
+        assert!(cfg["inbounds"][0]["settings"]["users"][0].get("flow").is_none());
         let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert!(cfg["inbounds"][0]["users"][0].get("flow").is_none());
@@ -17301,7 +17315,7 @@ mod tests {
             "realityPublicKey": "pubkey", "realityShortIds": ["ab"]
         });
         let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
-        assert_eq!(ob["settings"]["flow"], "");
+        assert!(ob["settings"].get("flow").is_none());
         t.transport = json!({ "type": "ws", "path": "/ws" });
         t.security = json!({ "type": "tls", "sni": "a.example.com" });
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
