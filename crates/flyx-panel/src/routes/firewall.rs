@@ -28,6 +28,31 @@ struct StoredFirewallRow {
     updated_time: i64,
 }
 
+const WS_RECONNECT_WAIT_SECS: u64 = 12;
+
+fn is_ws_interrupt_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("等待节点响应被中断")
+        || msg.contains("发送 WebSocket 消息失败")
+        || msg.contains("服务器当前离线")
+        || msg.contains("等待节点响应超时")
+}
+
+/// Wait briefly for an agent to reconnect after a firewall rule change
+/// transiently bounced its pre-existing WebSocket connection.
+async fn wait_for_node_online(state: &AppState, node_id: i64, max_wait: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    // Small initial yield so a session replacement finishes cleanly before checking.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    while tokio::time::Instant::now() < deadline {
+        if state.ws.is_node_online(node_id).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    state.ws.is_node_online(node_id).await
+}
+
 fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRow> {
     let row: Option<(i32, i32, String, String, i64, String, i64)> = conn
         .query_row(
@@ -833,43 +858,83 @@ pub async fn node_firewall_apply(
         }
     }
 
-    let resp = match state
+    let apply_res: FirewallApplyResult = match state
         .ws
         .send_command(node_id, "FirewallApply", payload, Duration::from_secs(30))
         .await
     {
-        Ok(r) => r,
-        Err(e) => return err_msg(format!("下发防火墙规则失败: {e}")),
-    };
-    if !resp.success {
-        if let Ok(conn) = state.db.get() {
-            let _ = conn.execute(
-                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_error, updated_time)
-                 VALUES (?1, 0, 0, '{}', '', 0, ?2, ?3)
-                 ON CONFLICT(node_id) DO UPDATE SET
-                    pending_config_json = '',
-                    pending_expires_at = 0,
-                    last_error = excluded.last_error",
-                params![
-                    node_id,
-                    resp.message.chars().take(512).collect::<String>(),
-                    Utc::now().timestamp_millis()
-                ],
-            );
+        Ok(resp) => {
+            if !resp.success {
+                if let Ok(conn) = state.db.get() {
+                    let _ = conn.execute(
+                        "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_error, updated_time)
+                         VALUES (?1, 0, 0, '{}', '', 0, ?2, ?3)
+                         ON CONFLICT(node_id) DO UPDATE SET
+                            pending_config_json = '',
+                            pending_expires_at = 0,
+                            last_error = excluded.last_error",
+                        params![
+                            node_id,
+                            resp.message.chars().take(512).collect::<String>(),
+                            Utc::now().timestamp_millis()
+                        ],
+                    );
+                }
+                return err_msg(resp.message);
+            }
+            resp.data
+                .and_then(|d| serde_json::from_value(d).ok())
+                .unwrap_or(FirewallApplyResult {
+                    applied: true,
+                    pending_confirm: require_confirm,
+                    confirm_token: None,
+                    rollback_at_ms: None,
+                    rollback_in_secs: None,
+                })
         }
-        return err_msg(resp.message);
-    }
-
-    let apply_res: FirewallApplyResult = resp
-        .data
-        .and_then(|d| serde_json::from_value(d).ok())
-        .unwrap_or(FirewallApplyResult {
-            applied: true,
-            pending_confirm: require_confirm,
-            confirm_token: None,
-            rollback_at_ms: None,
-            rollback_in_secs: None,
-        });
+        Err(e) => {
+            // If enabling the firewall transiently dropped a pre-existing WS
+            // (e.g. cold nf_conntrack on first load), wait for the agent to
+            // reconnect on a fresh tracked WS and query FirewallStatus to
+            // recover the live confirmation token seamlessly.
+            let mut recovered: Option<FirewallApplyResult> = None;
+            if require_confirm
+                && is_ws_interrupt_error(&e)
+                && wait_for_node_online(&state, node_id, Duration::from_secs(WS_RECONNECT_WAIT_SECS)).await
+            {
+                if let Ok(st_resp) = state
+                    .ws
+                    .send_command(node_id, "FirewallStatus", json!({}), Duration::from_secs(10))
+                    .await
+                {
+                    if st_resp.success {
+                        if let Some(probe) = st_resp
+                            .data
+                            .and_then(|d| serde_json::from_value::<FirewallHostProbe>(d).ok())
+                        {
+                            if probe.pending_confirm && probe.confirm_token.is_some() {
+                                let now_ms = Utc::now().timestamp_millis();
+                                let rollback_in = probe.rollback_at_ms.map(|at| {
+                                    ((at - now_ms).max(0) as u64).div_ceil(1000)
+                                });
+                                recovered = Some(FirewallApplyResult {
+                                    applied: true,
+                                    pending_confirm: true,
+                                    confirm_token: probe.confirm_token,
+                                    rollback_at_ms: probe.rollback_at_ms,
+                                    rollback_in_secs: rollback_in,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            match recovered {
+                Some(res) => res,
+                None => return err_msg(format!("下发防火墙规则失败: {e}")),
+            }
+        }
+    };
 
     let now = Utc::now().timestamp_millis();
     let hash = sha256_hex(script.as_bytes());
@@ -944,7 +1009,12 @@ pub async fn node_firewall_confirm(
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
 
-    let resp = match state
+    // FirewallConfirm is token-scoped and idempotent: if the agent's pre-existing
+    // WS was replaced right as confirm was sent ("等待节点响应被中断"), wait briefly
+    // for the fresh WS session and retry once (or reconcile via FirewallStatus if
+    // the first attempt already committed on the agent before disconnect).
+    let mut agent_confirmed_cfg: Option<FirewallConfig> = None;
+    let first_attempt = state
         .ws
         .send_command(
             node_id,
@@ -952,21 +1022,79 @@ pub async fn node_firewall_confirm(
             json!({ "token": token }),
             Duration::from_secs(15),
         )
-        .await
-    {
-        Ok(r) => r,
+        .await;
+    match first_attempt {
+        Ok(r) if r.success => {
+            agent_confirmed_cfg = r
+                .data
+                .as_ref()
+                .and_then(|d| d.get("config"))
+                .and_then(|v| serde_json::from_value::<FirewallConfig>(v.clone()).ok());
+        }
+        Ok(r) => return err_msg(r.message),
+        Err(e) if is_ws_interrupt_error(&e) => {
+            if !wait_for_node_online(&state, node_id, Duration::from_secs(WS_RECONNECT_WAIT_SECS))
+                .await
+            {
+                return err_msg(format!("确认防火墙变更失败: {e}"));
+            }
+            match state
+                .ws
+                .send_command(
+                    node_id,
+                    "FirewallConfirm",
+                    json!({ "token": token }),
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                Ok(r) if r.success => {
+                    agent_confirmed_cfg = r
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("config"))
+                        .and_then(|v| serde_json::from_value::<FirewallConfig>(v.clone()).ok());
+                }
+                Ok(r) => {
+                    // If the first attempt actually committed right before the old WS
+                    // closed, the retry reports "没有待确认". Check FirewallStatus to
+                    // verify whether the agent is already confirmed and active.
+                    let mut already_confirmed = false;
+                    if r.message.contains("没有待确认") {
+                        if let Ok(st) = state
+                            .ws
+                            .send_command(
+                                node_id,
+                                "FirewallStatus",
+                                json!({}),
+                                Duration::from_secs(10),
+                            )
+                            .await
+                        {
+                            if st.success {
+                                if let Some(probe) = st.data.and_then(|d| {
+                                    serde_json::from_value::<FirewallHostProbe>(d).ok()
+                                }) {
+                                    if probe.confirmed && probe.table_active && !probe.pending_confirm
+                                    {
+                                        already_confirmed = true;
+                                        agent_confirmed_cfg = probe.active_config;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !already_confirmed {
+                        return err_msg(r.message);
+                    }
+                }
+                Err(e2) => return err_msg(format!("确认防火墙变更失败: {e2}")),
+            }
+        }
         Err(e) => return err_msg(format!("确认防火墙变更失败: {e}")),
-    };
-    if !resp.success {
-        return err_msg(resp.message);
     }
 
     let now = Utc::now().timestamp_millis();
-    let agent_confirmed_cfg: Option<FirewallConfig> = resp
-        .data
-        .as_ref()
-        .and_then(|d| d.get("config"))
-        .and_then(|v| serde_json::from_value::<FirewallConfig>(v.clone()).ok());
     if let Ok(conn) = state.db.get() {
         // Read pending_config_json directly without applying panel wall-clock
         // expiry: the agent already validated the token and confirmed the plan,

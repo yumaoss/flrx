@@ -1171,10 +1171,14 @@ export const applyNodeFirewall = (
     { timeout: 45 * 1000 },
   );
 export const confirmNodeFirewall = (nodeId: number, token: string) =>
-  Network.post<{ confirmed: boolean }>("/node/firewall/confirm", {
-    nodeId,
-    token,
-  });
+  Network.post<{ confirmed: boolean }>(
+    "/node/firewall/confirm",
+    {
+      nodeId,
+      token,
+    },
+    { timeout: 45 * 1000 },
+  );
 export const rollbackNodeFirewall = (nodeId: number, token?: string) =>
   Network.post<{ rolledBack: boolean }>("/node/firewall/rollback", {
     nodeId,

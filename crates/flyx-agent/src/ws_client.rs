@@ -24,7 +24,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval, sleep, sleep_until, timeout, Duration, Instant, MissedTickBehavior};
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -522,6 +522,8 @@ pub async fn run_agent(
                 let probe_sem = Arc::new(Semaphore::new(PROBE_POOL_SIZE));
                 let conn_alive = Arc::new(AtomicBool::new(true));
                 let cmd_seq = Arc::new(AtomicU64::new(0));
+                let ws_probe_notify = Arc::new(Notify::new());
+                let mut fast_reconnect = false;
                 let (nft_lane_tx, nft_lane_rx) = mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
                 let (fw_lane_tx, fw_lane_rx) = mpsc::channel::<QueuedCommand>(CONTROL_QUEUE_SIZE);
                 let (kernel_lane_tx, kernel_lane_rx) =
@@ -539,6 +541,7 @@ pub async fn run_agent(
                         out_tx.clone(),
                         conn_alive.clone(),
                         panel_http_base.clone(),
+                        ws_probe_notify.clone(),
                     );
                 }
 
@@ -585,6 +588,7 @@ pub async fn run_agent(
                 counter_tick.tick().await;
                 let counter_inflight = Arc::new(AtomicBool::new(false));
                 let mut idle_deadline = Instant::now() + Duration::from_secs(90);
+                let mut fast_probe_pending = false;
 
                 loop {
                     tokio::select! {
@@ -595,8 +599,23 @@ pub async fn run_agent(
                                 break;
                             }
                         }
+                        _ = ws_probe_notify.notified() => {
+                            // Fast post-FirewallApply liveness probe: if applying
+                            // table inet flyx_fw blackholed this pre-existing TCP
+                            // socket (cold nf_conntrack), detect missing Pong in 3s
+                            // and reconnect immediately instead of waiting ~26s for
+                            // kernel TCP ETIMEDOUT.
+                            let _ = out_tx.try_send(Message::Ping(b"fw-probe".to_vec()));
+                            fast_probe_pending = true;
+                            idle_deadline = idle_deadline.min(Instant::now() + Duration::from_secs(3));
+                        }
                         _ = sleep_until(idle_deadline) => {
-                            warn!("panel websocket read idle timeout");
+                            if fast_probe_pending {
+                                warn!("post-firewall websocket liveness probe timed out; reconnecting cleanly");
+                                fast_reconnect = true;
+                            } else {
+                                warn!("panel websocket read idle timeout");
+                            }
                             break;
                         }
                         _ = metrics_tick.tick() => {
@@ -685,6 +704,7 @@ pub async fn run_agent(
                                     }
                                 }
                                 Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                                    fast_probe_pending = false;
                                     idle_deadline = Instant::now() + Duration::from_secs(90);
                                 }
                                 Some(Ok(Message::Close(_))) | None => {
@@ -705,6 +725,9 @@ pub async fn run_agent(
                 // resyncs desired state after reconnecting.
                 conn_alive.store(false, Ordering::SeqCst);
                 write_task.abort();
+                if fast_reconnect {
+                    backoff_secs = 0;
+                }
             } else if let Some(Ok(Err(e))) = connect_outcome {
                 warn!(%e, "websocket connect failed");
             } else if let Some(Err(_)) = connect_outcome {
@@ -715,7 +738,11 @@ pub async fn run_agent(
         if *shutdown_rx.borrow() {
             break;
         }
-        let jitter: u64 = rand::thread_rng().gen_range(0..=1000);
+        let jitter: u64 = if backoff_secs == 0 {
+            200
+        } else {
+            rand::thread_rng().gen_range(0..=1000)
+        };
         let wait = Duration::from_secs(backoff_secs) + Duration::from_millis(jitter);
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -725,7 +752,7 @@ pub async fn run_agent(
             }
             _ = sleep(wait) => {}
         }
-        backoff_secs = (backoff_secs * 2).min(30);
+        backoff_secs = if backoff_secs == 0 { 2 } else { (backoff_secs * 2).min(30) };
     }
     if !*shutdown_rx.borrow() {
         sup_handle.abort();
@@ -846,6 +873,7 @@ fn spawn_probe(
 }
 
 /// One serial FIFO worker per control resource lane (M17).
+#[allow(clippy::too_many_arguments)]
 fn spawn_control_lane(
     mut rx: mpsc::Receiver<QueuedCommand>,
     nft: Arc<NftForwardManager>,
@@ -856,6 +884,7 @@ fn spawn_control_lane(
     out_tx: mpsc::Sender<Message>,
     conn_alive: Arc<AtomicBool>,
     panel_http_base: Option<Arc<str>>,
+    ws_probe_notify: Arc<Notify>,
 ) {
     tokio::spawn(async move {
         let mut last_seq = 0u64;
@@ -906,8 +935,12 @@ fn spawn_control_lane(
             .await;
             // If the timeout reply already went out, do not send the
             // late result as a second response for the same request.
+            let should_probe_ws = cmd_type == "FirewallApply" && resp.success;
             if !timed_out {
                 reply_response(&crypto, &out_tx, resp, req_id).await;
+            }
+            if should_probe_ws {
+                ws_probe_notify.notify_one();
             }
         }
     });
