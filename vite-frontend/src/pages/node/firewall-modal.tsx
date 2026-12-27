@@ -993,7 +993,7 @@ export function NodeFirewallModal({
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <Input
                         classNames={{ input: "font-mono tabular-nums" }}
-                        description="转发 TCP MSS 上限（0=仅用动态 rt mtu；IPv6 自动减 20，推荐 1420）"
+                        description="0=仅动态 rt mtu，IPv6 自动-20，推荐 1420"
                         label={<FieldLabel>DNAT MSS Clamp</FieldLabel>}
                         size="sm"
                         type="number"
@@ -1154,7 +1154,7 @@ export function NodeFirewallModal({
                     </div>
                   ) : (
                     <div className="space-y-1.5">
-                      <div className="hidden sm:grid sm:grid-cols-[44px_76px_96px_minmax(100px,1.1fr)_minmax(130px,1.4fr)_minmax(100px,1fr)_76px] items-center gap-1.5 px-2.5 text-[11px] font-medium text-default-400">
+                      <div className="hidden sm:grid sm:grid-cols-[44px_88px_108px_minmax(104px,1fr)_minmax(140px,1.35fr)_minmax(110px,1fr)_92px] items-center gap-2 border border-transparent border-l-[3px] px-2.5 text-[11px] font-medium text-default-400">
                         <span>启用</span>
                         <span>动作</span>
                         <span>协议</span>
@@ -1181,7 +1181,7 @@ export function NodeFirewallModal({
                             }`}
                           >
                             {/* Row 1: compact single-line primary fields */}
-                            <div className="grid grid-cols-2 sm:grid-cols-[44px_76px_96px_minmax(100px,1.1fr)_minmax(130px,1.4fr)_minmax(100px,1fr)_76px] items-center gap-1.5 px-2.5 py-2">
+                            <div className="grid grid-cols-2 sm:grid-cols-[44px_88px_108px_minmax(104px,1fr)_minmax(140px,1.35fr)_minmax(110px,1fr)_92px] items-center gap-2 px-2.5 py-2">
                               <div className="flex items-center">
                                 <Switch
                                   aria-label={
@@ -1197,6 +1197,7 @@ export function NodeFirewallModal({
 
                               <Select
                                 aria-label="动作"
+                                classNames={{ base: "min-w-0" }}
                                 selectedKeys={[rule.action]}
                                 size="sm"
                                 onSelectionChange={(keys) => {
@@ -1218,6 +1219,7 @@ export function NodeFirewallModal({
 
                               <Select
                                 aria-label="协议"
+                                classNames={{ base: "min-w-0" }}
                                 selectedKeys={[rule.protocol]}
                                 size="sm"
                                 onSelectionChange={(keys) => {
@@ -1242,7 +1244,10 @@ export function NodeFirewallModal({
 
                               <Input
                                 aria-label="端口或范围"
-                                classNames={{ input: "font-mono tabular-nums text-xs" }}
+                                classNames={{
+                                  base: "min-w-0",
+                                  input: "font-mono tabular-nums text-xs",
+                                }}
                                 isDisabled={rule.protocol === "any"}
                                 placeholder={
                                   rule.protocol === "any"
@@ -1259,7 +1264,10 @@ export function NodeFirewallModal({
 
                               <Input
                                 aria-label="来源 IP 或 CIDR"
-                                classNames={{ input: "font-mono text-xs" }}
+                                classNames={{
+                                  base: "min-w-0",
+                                  input: "font-mono text-xs",
+                                }}
                                 placeholder="任意（可填 IP/CIDR）"
                                 size="sm"
                                 value={sourcesTextMap[rule.id] ?? ""}
@@ -1274,7 +1282,10 @@ export function NodeFirewallModal({
 
                               <Input
                                 aria-label="备注"
-                                classNames={{ input: "text-xs" }}
+                                classNames={{
+                                  base: "min-w-0",
+                                  input: "text-xs",
+                                }}
                                 placeholder="备注"
                                 size="sm"
                                 value={rule.name}
@@ -1284,7 +1295,7 @@ export function NodeFirewallModal({
                                 }
                               />
 
-                              <div className="col-span-2 sm:col-span-1 flex items-center justify-end gap-0.5">
+                              <div className="col-span-2 sm:col-span-1 flex items-center justify-end gap-1">
                                 <Button
                                   isIconOnly
                                   aria-label="上移"
@@ -1398,33 +1409,36 @@ export function NodeFirewallModal({
                                     </div>
 
                                     {rule.rateLimit && (
-                                      <div className="flex items-center gap-1">
+                                      <div className="flex items-center gap-1.5">
                                         <Input
                                           aria-label="限流次数"
                                           classNames={{
-                                            base: "!w-14 shrink-0",
-                                            inputWrapper: "h-7 min-h-7 px-1.5",
+                                            base: "!w-[72px] shrink-0",
+                                            inputWrapper: "h-7 min-h-7 px-0",
                                             input:
-                                              "text-center font-mono tabular-nums text-xs",
+                                              "h-7 px-2 text-center font-mono tabular-nums text-xs",
                                           }}
+                                          inputMode="numeric"
                                           size="sm"
-                                          type="number"
+                                          type="text"
                                           value={String(rule.rateLimit.count)}
                                           variant="bordered"
-                                          onChange={(e) =>
+                                          onChange={(e) => {
+                                            const digits = e.target.value.replace(
+                                              /[^\d]/g,
+                                              "",
+                                            );
                                             updateRule(rule.id, {
                                               rateLimit: {
                                                 ...rule.rateLimit!,
                                                 count: Math.max(
                                                   1,
-                                                  parseInt(
-                                                    e.target.value || "1",
-                                                    10,
-                                                  ) || 1,
+                                                  parseInt(digits || "1", 10) ||
+                                                    1,
                                                 ),
                                               },
-                                            })
-                                          }
+                                            });
+                                          }}
                                         />
                                         <span className="text-[11px] text-default-400">
                                           次/
@@ -1432,8 +1446,8 @@ export function NodeFirewallModal({
                                         <Select
                                           aria-label="限流单位"
                                           classNames={{
-                                            base: "!w-[68px] shrink-0",
-                                            trigger: "h-7 min-h-7 px-2",
+                                            base: "!w-[76px] shrink-0",
+                                            trigger: "h-7 min-h-7 px-2.5",
                                           }}
                                           selectedKeys={[rule.rateLimit.unit]}
                                           size="sm"
@@ -1456,35 +1470,38 @@ export function NodeFirewallModal({
                                           <SelectItem key="minute">分</SelectItem>
                                           <SelectItem key="hour">时</SelectItem>
                                         </Select>
-                                        <span className="text-[11px] text-default-400 ml-0.5">
+                                        <span className="text-[11px] text-default-400">
                                           突发
                                         </span>
                                         <Input
                                           aria-label="突发 burst"
                                           classNames={{
-                                            base: "!w-14 shrink-0",
-                                            inputWrapper: "h-7 min-h-7 px-1.5",
+                                            base: "!w-[72px] shrink-0",
+                                            inputWrapper: "h-7 min-h-7 px-0",
                                             input:
-                                              "text-center font-mono tabular-nums text-xs",
+                                              "h-7 px-2 text-center font-mono tabular-nums text-xs",
                                           }}
+                                          inputMode="numeric"
                                           size="sm"
-                                          type="number"
+                                          type="text"
                                           value={String(rule.rateLimit.burst)}
                                           variant="bordered"
-                                          onChange={(e) =>
+                                          onChange={(e) => {
+                                            const digits = e.target.value.replace(
+                                              /[^\d]/g,
+                                              "",
+                                            );
                                             updateRule(rule.id, {
                                               rateLimit: {
                                                 ...rule.rateLimit!,
                                                 burst: Math.max(
                                                   0,
-                                                  parseInt(
-                                                    e.target.value || "0",
-                                                    10,
-                                                  ) || 0,
+                                                  parseInt(digits || "0", 10) ||
+                                                    0,
                                                 ),
                                               },
-                                            })
-                                          }
+                                            });
+                                          }}
                                         />
                                       </div>
                                     )}
@@ -1525,7 +1542,7 @@ export function NodeFirewallModal({
 
                   {cfg.localForwards.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="hidden sm:grid sm:grid-cols-[44px_96px_84px_84px_minmax(130px,1.4fr)_minmax(100px,1fr)_32px] items-center gap-1.5 px-2.5 text-[11px] font-medium text-default-400">
+                      <div className="hidden sm:grid sm:grid-cols-[44px_108px_84px_84px_minmax(130px,1.35fr)_minmax(100px,1fr)_36px] items-center gap-2 border border-transparent px-2.5 text-[11px] font-medium text-default-400">
                         <span>启用</span>
                         <span>协议</span>
                         <span>入口端口</span>
@@ -1543,7 +1560,7 @@ export function NodeFirewallModal({
                               : "border-default-200/80 bg-default-50/40 opacity-60"
                           }`}
                         >
-                          <div className="grid grid-cols-2 sm:grid-cols-[44px_96px_84px_84px_minmax(130px,1.4fr)_minmax(100px,1fr)_32px] items-center gap-1.5">
+                          <div className="grid grid-cols-2 sm:grid-cols-[44px_108px_84px_84px_minmax(130px,1.35fr)_minmax(100px,1fr)_36px] items-center gap-2">
                             <div className="flex items-center">
                               <Switch
                                 aria-label={
@@ -1559,6 +1576,7 @@ export function NodeFirewallModal({
 
                             <Select
                               aria-label="协议"
+                              classNames={{ base: "min-w-0" }}
                               selectedKeys={[lf.protocol]}
                               size="sm"
                               onSelectionChange={(keys) => {
@@ -1577,7 +1595,10 @@ export function NodeFirewallModal({
 
                             <Input
                               aria-label="入口端口"
-                              classNames={{ input: "font-mono tabular-nums text-xs" }}
+                              classNames={{
+                                base: "min-w-0",
+                                input: "font-mono tabular-nums text-xs",
+                              }}
                               placeholder="入口"
                               size="sm"
                               type="number"
@@ -1593,7 +1614,10 @@ export function NodeFirewallModal({
 
                             <Input
                               aria-label="目标端口"
-                              classNames={{ input: "font-mono tabular-nums text-xs" }}
+                              classNames={{
+                                base: "min-w-0",
+                                input: "font-mono tabular-nums text-xs",
+                              }}
                               placeholder="目标"
                               size="sm"
                               type="number"
@@ -1609,7 +1633,10 @@ export function NodeFirewallModal({
 
                             <Input
                               aria-label="来源 IP 或 CIDR"
-                              classNames={{ input: "font-mono text-xs" }}
+                              classNames={{
+                                base: "min-w-0",
+                                input: "font-mono text-xs",
+                              }}
                               placeholder="任意（可填 IP/CIDR）"
                               size="sm"
                               value={lfSourcesTextMap[lf.id] ?? ""}
@@ -1624,7 +1651,10 @@ export function NodeFirewallModal({
 
                             <Input
                               aria-label="备注"
-                              classNames={{ input: "text-xs" }}
+                              classNames={{
+                                base: "min-w-0",
+                                input: "text-xs",
+                              }}
                               placeholder="备注"
                               size="sm"
                               value={lf.name}
