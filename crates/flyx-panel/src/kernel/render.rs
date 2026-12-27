@@ -14511,6 +14511,27 @@ fn render_singbox(
                         }));
                     }
                 }
+            } else {
+                // Opposite-family literal IP reject sits after explicit
+                // admin split_rules (matching render_xray), so split rules
+                // routing to a downstream chain outbound are not shadowed.
+                match ib.outbound_ip_strategy.as_str() {
+                    "ipv4_only" => {
+                        route_rules.push(json!({
+                            "inbound": [&in_tag],
+                            "ip_version": 6,
+                            "action": "reject",
+                        }));
+                    }
+                    "ipv6_only" => {
+                        route_rules.push(json!({
+                            "inbound": [&in_tag],
+                            "ip_version": 4,
+                            "action": "reject",
+                        }));
+                    }
+                    _ => {}
+                }
             }
             // else: unmatched traffic falls to route.final = direct.
 
@@ -14728,26 +14749,6 @@ fn render_singbox(
         }
     }
     all_rules.push(json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" }));
-    for ib in &direct_inbounds {
-        let in_tag = format!("in-{}", ib.id);
-        match ib.outbound_ip_strategy.as_str() {
-            "ipv4_only" => {
-                all_rules.push(json!({
-                    "inbound": [&in_tag],
-                    "ip_version": 6,
-                    "action": "reject",
-                }));
-            }
-            "ipv6_only" => {
-                all_rules.push(json!({
-                    "inbound": [&in_tag],
-                    "ip_version": 4,
-                    "action": "reject",
-                }));
-            }
-            _ => {}
-        }
-    }
     all_rules.extend(route_rules);
     let mut route_obj = json!({
         "rules": all_rules,
@@ -14972,9 +14973,16 @@ fn render_mieru(
         if let Some(ip) = listen_ip {
             cfg["listenIPAddress"] = json!(ip);
         }
-        if let Some(strategy) = mieru_dns_strategy(&ib.settings)
+        let dns_strat = mieru_dns_strategy(&ib.settings)
             .map_err(|e| anyhow!("入站 {} {e}", ib.id))?
-        {
+            .or_else(|| match ib.outbound_ip_strategy.as_str() {
+                "ipv4_only" => Some("ONLY_IPv4"),
+                "ipv6_only" => Some("ONLY_IPv6"),
+                "prefer_ipv4" => Some("PREFER_IPv4"),
+                "prefer_ipv6" => Some("PREFER_IPv6"),
+                _ => None,
+            });
+        if let Some(strategy) = dns_strat {
             cfg["dns"] = json!({ "dualStack": strategy });
         }
         if let Some(pattern) = mieru_traffic_pattern(&ib.settings)
@@ -16153,6 +16161,9 @@ mod tests {
         let mut ib_v4 = sample_inbound(1, "shadowsocks");
         ib_v4.settings = json!({ "method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==" });
         ib_v4.outbound_ip_strategy = "ipv4_only".into();
+        ib_v4.split_rules = json!([
+            { "domains": ["full:allow-v6.example.com"], "ips": [], "action": "direct" }
+        ]);
 
         let mut ib_v6 = sample_inbound(2, "shadowsocks");
         ib_v6.settings = json!({ "method": "2022-blake3-aes-128-gcm", "password": "AQEBAQEBAQEBAQEBAQEBAQ==" });
@@ -16165,9 +16176,13 @@ mod tests {
         let (sb_files, _, _) = render_singbox(&[&ib_v4, &ib_v6, &ib_pref], &HashMap::new(), &empty_chain()).unwrap();
         let sb_cfg: Value = serde_json::from_str(&sb_files[0].content).unwrap();
         let sb_rules = sb_cfg["route"]["rules"].as_array().unwrap();
-        assert!(sb_rules.iter().any(|r| {
+        let split_pos = sb_rules.iter().position(|r| {
+            r["inbound"] == json!(["in-1"]) && r["domain"] == json!(["allow-v6.example.com"])
+        }).unwrap();
+        let reject_v6_pos = sb_rules.iter().position(|r| {
             r["inbound"] == json!(["in-1"]) && r["ip_version"] == 6 && r["action"] == "reject"
-        }));
+        }).unwrap();
+        assert!(split_pos < reject_v6_pos, "split_rules must precede ip_version reject in sing-box");
         assert!(sb_rules.iter().any(|r| {
             r["inbound"] == json!(["in-2"]) && r["ip_version"] == 4 && r["action"] == "reject"
         }));
@@ -16973,6 +16988,16 @@ mod tests {
         assert_eq!(processes.len(), 2);
         let cfg2: Value = serde_json::from_str(&files[1].content).unwrap();
         assert_eq!(cfg2["mtu"], 1280);
+        // outbound_ip_strategy falls through to dns.dualStack when
+        // settings.dnsStrategy is unset; explicit dnsStrategy wins.
+        m2.outbound_ip_strategy = "ipv4_only".into();
+        let (files_s, _, _) = render_mieru(&[&m2], &clients).unwrap();
+        let cfg_s: Value = serde_json::from_str(&files_s[0].content).unwrap();
+        assert_eq!(cfg_s["dns"]["dualStack"], "ONLY_IPv4");
+        m2.settings["dnsStrategy"] = json!("PREFER_IPv6");
+        let (files_o, _, _) = render_mieru(&[&m2], &clients).unwrap();
+        let cfg_o: Value = serde_json::from_str(&files_o[0].content).unwrap();
+        assert_eq!(cfg_o["dns"]["dualStack"], "PREFER_IPv6");
         // Invalid enum values error at validation.
         m1.settings["mieruMultiplexing"] = json!("MULTIPLEXING_TURBO");
         assert!(validate_inbound_combo("mieru", &m1).is_err());

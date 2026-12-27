@@ -991,7 +991,7 @@ export function NodeFirewallModal({
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <Input
                         classNames={{ input: "font-mono tabular-nums" }}
-                        description="DNAT TCP MSS 钳制（0 关闭，推荐 1420）"
+                        description="转发 TCP MSS 上限（0=仅用动态 rt mtu；IPv6 自动减 20，推荐 1420）"
                         label={<FieldLabel>DNAT MSS Clamp</FieldLabel>}
                         size="sm"
                         type="number"

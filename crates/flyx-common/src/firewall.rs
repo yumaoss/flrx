@@ -1020,13 +1020,17 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         cfg.forward_policy
     ));
     if cfg.mss_clamp > 0 {
-        // Clamp ONLY downward (`size > N`): in nftables, an unguarded
-        // `tcp option maxseg size set N` unconditionally raises smaller
-        // MSS values (e.g. 1228/1360/1388 from PPPoE/TUN/VPC links) up to
-        // N, causing PMTUD blackholes and TCP stalls on forwarded chains.
+        // Clamp ONLY downward (`size > N`) and scope to FLYX DNAT flows
+        // so Docker container forwards are untouched. IPv6 headers are
+        // 20 bytes larger than IPv4, so subtract 20 for IPv6 (min 536)
+        // to match the same effective path MTU.
+        let v4_mss = cfg.mss_clamp;
+        let v6_mss = cfg.mss_clamp.saturating_sub(20).max(536);
         out.push_str(&format!(
-            "    ct status dnat tcp flags syn / syn,rst tcp option maxseg size > {} tcp option maxseg size set {}\n",
-            cfg.mss_clamp, cfg.mss_clamp
+            "    meta nfproto ipv4 ct mark {FLYX_DNAT_MARK} ct status dnat tcp flags syn / syn,rst tcp option maxseg size > {v4_mss} tcp option maxseg size set {v4_mss}\n"
+        ));
+        out.push_str(&format!(
+            "    meta nfproto ipv6 ct mark {FLYX_DNAT_MARK} ct status dnat tcp flags syn / syn,rst tcp option maxseg size > {v6_mss} tcp option maxseg size set {v6_mss}\n"
         ));
     }
     out.push_str("    ct state established,related accept\n");
@@ -1167,7 +1171,10 @@ mod tests {
         assert!(script.contains("ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept"));
         assert!(script.contains("tcp dport 443 accept comment \"flyx_managed_inbounds\""));
         assert!(script.contains(
-            "ct status dnat tcp flags syn / syn,rst tcp option maxseg size > 1420 tcp option maxseg size set 1420"
+            "meta nfproto ipv4 ct mark 0x464c5958 ct status dnat tcp flags syn / syn,rst tcp option maxseg size > 1420 tcp option maxseg size set 1420"
+        ));
+        assert!(script.contains(
+            "meta nfproto ipv6 ct mark 0x464c5958 ct status dnat tcp flags syn / syn,rst tcp option maxseg size > 1400 tcp option maxseg size set 1400"
         ));
         assert!(script.contains("udp dport 20000-30000 accept comment \"flyx_managed_inbounds\""));
         assert!(script.contains("iifname \"tailscale0\" accept"));
@@ -1405,6 +1412,12 @@ mod tests {
 
         for plan in &cases {
             let script = render_firewall_script(plan).unwrap();
+            if plan.config.mss_clamp == 0 {
+                assert!(
+                    !script.contains("maxseg"),
+                    "mss_clamp=0 should omit maxseg rules:\n{script}"
+                );
+            }
             let mut child = Command::new(nft)
                 .args(["-c", "-f", "-"])
                 .stdin(Stdio::piped())
