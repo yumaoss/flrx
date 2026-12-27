@@ -457,7 +457,9 @@ export function NodeTuneModal({
                 </div>
               )}
               <p className="text-xs text-default-500">
-                参数应用后立即生效并保存；恢复原配置会撤销 FLYX 的调优和整形。
+                {isLegacyAgent
+                  ? "参数应用后立即生效并保存；恢复原配置会撤销 FLYX 的调优和整形。"
+                  : "参数应用后立即生效并写入 /etc/sysctl.d/99-flyx-tune.conf；恢复原配置会清空该文件并重载 sysctl。"}
               </p>
               {status.groups.map((group) => (
                 <details
@@ -474,11 +476,29 @@ export function NodeTuneModal({
                   >
                     {group.name}
                     <Chip
-                      color={group.applied ? "success" : "default"}
+                      color={
+                        isLegacyAgent
+                          ? group.applied
+                            ? "success"
+                            : "default"
+                          : status.warnings && status.warnings.length > 0
+                            ? "warning"
+                            : status.hasBackup
+                              ? "success"
+                              : "default"
+                      }
                       size="sm"
                       variant="flat"
                     >
-                      {group.applied ? "已满足" : "查看参数"}
+                      {isLegacyAgent
+                        ? group.applied
+                          ? "已满足"
+                          : "查看参数"
+                        : status.warnings && status.warnings.length > 0
+                          ? "待优化"
+                          : status.hasBackup
+                            ? "已应用"
+                            : "未应用"}
                     </Chip>
                   </summary>
                   <p className="mt-2 text-xs text-default-500">{group.desc}</p>

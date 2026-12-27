@@ -88,6 +88,19 @@ fn read_saved_profile() -> String {
     }
 }
 
+fn sysctl_conf_has_managed_key(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            return false;
+        }
+        let Some((key, _)) = trimmed.split_once('=') else {
+            return false;
+        };
+        ALLOWED_TUNE_KEYS.contains(&key.trim())
+    })
+}
+
 fn detect_tune_warnings(values: &HashMap<&str, String>) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(est) = values
@@ -110,23 +123,7 @@ fn detect_tune_warnings(values: &HashMap<&str, String>) -> Vec<String> {
         );
     }
     if let Ok(text) = fs::read_to_string("/etc/sysctl.conf") {
-        let has_override = text.lines().any(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-                return false;
-            }
-            let Some((key, _)) = trimmed.split_once('=') else {
-                return false;
-            };
-            matches!(
-                key.trim(),
-                "net.netfilter.nf_conntrack_tcp_timeout_established"
-                    | "net.ipv4.tcp_congestion_control"
-                    | "net.core.rmem_max"
-                    | "net.ipv4.ip_forward"
-            )
-        });
-        if has_override {
+        if sysctl_conf_has_managed_key(&text) {
             warnings.push(
                 "检测到 /etc/sysctl.conf 中存在自定义网络参数；在 Debian/Ubuntu 上 99-sysctl.conf 重启加载顺序晚于 99-flyx-tune.conf，建议清空或清理 /etc/sysctl.conf 中的第三方优化项以免重启后被覆盖"
                     .to_string(),
@@ -730,5 +727,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sysctl_conf_override_check_matches_all_managed_keys_only() {
+        assert!(sysctl_conf_has_managed_key("net.core.somaxconn = 4096\n"));
+        assert!(sysctl_conf_has_managed_key("  net.netfilter.nf_conntrack_max = 262144\n"));
+        assert!(!sysctl_conf_has_managed_key(
+            "# net.core.somaxconn = 4096\n; net.ipv4.ip_forward = 1\nvm.swappiness = 10\n"
+        ));
     }
 }

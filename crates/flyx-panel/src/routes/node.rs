@@ -2007,7 +2007,7 @@ pub async fn node_tune(State(state): State<AppState>, Json(req): Json<Value>) ->
                     "id": "core",
                     "name": "网络、BBR 与 conntrack 参数",
                     "desc": "当前内核 sysctl 转发、拥塞控制与连接追踪参数",
-                    "applied": has_backup || congestion == "bbr",
+                    "applied": has_backup && warnings.is_empty(),
                     "settings": settings,
                 })]
             };

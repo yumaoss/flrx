@@ -215,8 +215,35 @@ fn inbound_protocol_transport_kind(protocol: &str, transport_json: &str, setting
     let proto = protocol.trim().to_ascii_lowercase();
     match proto.as_str() {
         "hysteria2" | "tuic" | "wireguard" => "udp",
-        "shadowsocks" | "snell" | "socks" | "mixed" => "both",
+        "snell" => "both",
+        "shadowsocks" | "socks" | "mixed" => {
+            if let Ok(v) = serde_json::from_str::<Value>(settings_json) {
+                let udp_disabled = match v.get("udp") {
+                    Some(Value::Bool(b)) => !b,
+                    Some(Value::String(s)) => {
+                        let s = s.trim();
+                        s.eq_ignore_ascii_case("false") || s == "0"
+                    }
+                    _ => false,
+                };
+                if udp_disabled {
+                    return "tcp";
+                }
+            }
+            "both"
+        }
         "mieru" => {
+            let transport_type = serde_json::from_str::<Value>(transport_json)
+                .ok()
+                .and_then(|v| v.get("type").and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            let tr = transport_type.trim().to_ascii_uppercase();
+            if tr == "TCP" {
+                return "tcp";
+            }
+            if tr == "UDP" {
+                return "udp";
+            }
             if let Ok(v) = serde_json::from_str::<Value>(settings_json) {
                 let tr = v
                     .get("transport")
@@ -232,6 +259,22 @@ fn inbound_protocol_transport_kind(protocol: &str, transport_json: &str, setting
                 }
             }
             "both"
+        }
+        "naive" => {
+            if let Ok(v) = serde_json::from_str::<Value>(settings_json) {
+                let quic_enabled = match v.get("quic") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(s)) => {
+                        let s = s.trim();
+                        s.eq_ignore_ascii_case("true") || s == "1"
+                    }
+                    _ => false,
+                };
+                if quic_enabled {
+                    return "both";
+                }
+            }
+            "tcp"
         }
         _ => {
             if let Ok(v) = serde_json::from_str::<Value>(transport_json) {
@@ -1343,5 +1386,30 @@ mod tests {
         assert!(managed.iter().any(|p| p.protocol == "udp" && p.port == "8443"));
         assert!(managed.iter().any(|p| p.protocol == "udp" && p.port == "20000-25000"));
         assert!(managed.iter().any(|p| p.protocol == "tcp" && p.port == "80"));
+    }
+
+    #[test]
+    fn inbound_protocol_transport_kind_respects_udp_mieru_and_naive_quic() {
+        // shadowsocks / socks / mixed respect settings.udp == false (bool or string)
+        assert_eq!(inbound_protocol_transport_kind("shadowsocks", "{}", "{}"), "both");
+        assert_eq!(inbound_protocol_transport_kind("shadowsocks", "{}", r#"{"udp":true}"#), "both");
+        assert_eq!(inbound_protocol_transport_kind("shadowsocks", "{}", r#"{"udp":false}"#), "tcp");
+        assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":"false"}"#), "tcp");
+        assert_eq!(inbound_protocol_transport_kind("mixed", "{}", r#"{"udp":"0"}"#), "tcp");
+        assert_eq!(inbound_protocol_transport_kind("snell", "{}", r#"{"udp":false}"#), "both");
+
+        // mieru prefers transport.type and falls back to settings.transport
+        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":"TCP"}"#, "{}"), "tcp");
+        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":"udp"}"#, r#"{"transport":"TCP"}"#), "udp");
+        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", r#"{"transport":"TCP"}"#), "tcp");
+        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", r#"{"transport":"UDP"}"#), "udp");
+        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", "{}"), "both");
+
+        // naive opens UDP alongside TCP only when settings.quic is enabled
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", "{}"), "tcp");
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":false}"#), "tcp");
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":true}"#), "both");
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"true"}"#), "both");
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"1"}"#), "both");
     }
 }

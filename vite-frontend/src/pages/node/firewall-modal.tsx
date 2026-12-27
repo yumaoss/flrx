@@ -1079,11 +1079,13 @@ export function NodeFirewallModal({
                             size="sm"
                             variant="flat"
                           >
-                            <span className="font-mono text-[11px]">
-                              {mp.port}/{mp.protocol}
-                            </span>
-                            <span className="ml-1 text-[11px] opacity-80">
-                              {mp.source}
+                            <span className="inline-flex items-baseline gap-1 leading-none">
+                              <span className="font-mono text-[11px] font-medium">
+                                {mp.port}/{mp.protocol}
+                              </span>
+                              <span className="text-[11px] opacity-80">
+                                {mp.source}
+                              </span>
                             </span>
                           </Chip>
                         ))}
