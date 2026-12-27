@@ -32,10 +32,14 @@ export function NodeTuneModal({
   const [detail, setDetail] = useState<string | null>(null);
   const [showDeep, setShowDeep] = useState(false);
   const [allowTraffic, setAllowTraffic] = useState(false);
+  const [selectedProfile, setSelectedProfile] = useState<"relay" | "exit">(
+    "relay",
+  );
   const generation = useRef(0);
   const lastJob = useRef<NodeTuneStatus["job"]>(undefined);
   const running = status?.job?.state === "running";
   const detection = status?.detection;
+  const isLegacyAgent = Boolean(detection || status?.job);
   const hasRecentMeasurement = Boolean(
     detection?.applied &&
       Date.now() - detection.measuredAt < 24 * 60 * 60 * 1000,
@@ -87,6 +91,13 @@ export function NodeTuneModal({
           return;
         }
         setStatus(res.data);
+        if (res.data.profile === "exit" || res.data.profile === "relay") {
+          setSelectedProfile(res.data.profile);
+        } else if (res.data.recommendedProfile) {
+          setSelectedProfile(res.data.recommendedProfile);
+        } else {
+          setSelectedProfile("relay");
+        }
       })
       .catch(() => {
         if (generation.current === current) setError("读取服务器状态失败");
@@ -162,6 +173,15 @@ export function NodeTuneModal({
       setStatus(res.data);
       setShowDeep(continueToDeep);
       setAllowTraffic(false);
+      if (action === "relay" || action === "exit") {
+        toast.success(
+          action === "relay"
+            ? "已应用「中转 / 兼落地」调优并持久化"
+            : "已应用「纯落地」调优并持久化",
+        );
+      } else if (action === "restore" || action === "restoreAuto") {
+        toast.success("已清空 FLYX 调优配置并重载 sysctl");
+      }
     } catch {
       if (generation.current === current)
         setError("请求未完成，任务可能已开始；重新打开可查看服务器进度");
@@ -205,9 +225,72 @@ export function NodeTuneModal({
           ) : (
             <div className="space-y-3">
               <p className="text-xs text-default-500">
-                自动实测带宽，结合内存计算参数，无需填写带宽和延迟。首次会安装所需的测速依赖。测速流量发往公共对端，千兆线路基础测速约消耗
-                4 GB。
+                {isLegacyAgent
+                  ? "自动实测带宽，结合内存计算参数，无需填写带宽和延迟。首次会安装所需的测速依赖。测速流量发往公共对端，千兆线路基础测速约消耗 4 GB。"
+                  : "纯本地写入按内存分档的 BBR、TCP 与 conntrack sysctl 参数（零测速流量，不降级宿主机更高的缓冲区/表上限）。建议新机先清空 /etc/sysctl.conf 中的第三方优化项，避免重启后覆盖 99-flyx-tune.conf。"}
               </p>
+              {status.warnings && status.warnings.length > 0 && (
+                <div
+                  className="space-y-1 rounded-xl border border-warning/30 bg-warning/10 p-3 text-xs text-warning-800 dark:text-warning-200"
+                  role="alert"
+                >
+                  {status.warnings.map((w) => (
+                    <p key={w}>• {w}</p>
+                  ))}
+                </div>
+              )}
+              {!isLegacyAgent && (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(
+                    [
+                      {
+                        id: "relay" as const,
+                        title: "中转 / 兼落地（推荐）",
+                        desc: "开启 ip_forward=1，提升 conntrack 容量并加速回收短状态；同时完整保留直连/低延迟 TCP 优化（兼容本机 anytls / SS2022 与 Docker）。",
+                      },
+                      {
+                        id: "exit" as const,
+                        title: "纯落地",
+                        desc: "保持 ip_forward=0 收敛暴露面，保留全部 BBR、TCP 与 conntrack 防断流下限（≥7200s、be_liberal=1）。若运行 Docker 或有转发规则请选择「中转 / 兼落地」。",
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = selectedProfile === opt.id;
+
+                    return (
+                      <button
+                        key={opt.id}
+                        className={`rounded-xl border p-3 text-left transition-colors ${
+                          active
+                            ? "border-primary bg-primary/5"
+                            : "border-divider bg-content1 hover:border-default-400"
+                        }`}
+                        type="button"
+                        onClick={() => setSelectedProfile(opt.id)}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-medium text-foreground">
+                            {opt.title}
+                          </span>
+                          {status.profile === opt.id && (
+                            <Chip color="success" size="sm" variant="flat">
+                              当前已应用
+                            </Chip>
+                          )}
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-default-500">
+                          {opt.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                  {status.hasRelayRules && selectedProfile === "exit" && (
+                    <p className="text-xs text-warning-700 dark:text-warning-300 sm:col-span-2">
+                      检测到此节点当前关联了转发/隧道规则，关闭 ip_forward 会导致转发中断，建议切换回「中转 / 兼落地」。
+                    </p>
+                  )}
+                </div>
+              )}
               {!status.automatic && !showDeep && (
                 <p className="rounded-xl bg-warning/10 p-3 text-sm text-warning-800 dark:text-warning-200">
                   这台服务器的 Agent 不支持自动调优，请先升级 Agent。
@@ -441,7 +524,7 @@ export function NodeTuneModal({
             >
               停止任务
             </Button>
-          ) : (
+          ) : isLegacyAgent ? (
             <>
               <Button
                 isDisabled={!status || busy !== ""}
@@ -462,6 +545,15 @@ export function NodeTuneModal({
                 自动调优
               </Button>
             </>
+          ) : (
+            <Button
+              color="primary"
+              isDisabled={!status?.automatic || busy !== ""}
+              isLoading={busy === selectedProfile}
+              onPress={() => void run(selectedProfile)}
+            >
+              应用调优
+            </Button>
           )}
         </ModalFooter>
       </ModalContent>

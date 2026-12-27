@@ -4,7 +4,7 @@ import type { RowStatus } from "@/components/page-kit";
 import { Link2, Share2 } from "lucide-react";
 
 import { LatencyCell } from "@/components/latency-cell";
-import { EXTERNAL_LABEL } from "@/pages/inbound/external";
+import { EXTERNAL_LABEL, externalHost } from "@/pages/inbound/external";
 import {
   KERNEL_LABELS,
   describeInbound,
@@ -269,7 +269,7 @@ export function InboundCard({
   const where = item.external
     ? item.sourceId
       ? item.sourceName || EXTERNAL_LABEL
-      : item.listen || EXTERNAL_LABEL
+      : externalHost(item) || EXTERNAL_LABEL
     : showServer
       ? `${KERNEL_LABELS[item.kernelType] ?? item.kernelType} · ${item.nodeName}`
       : (KERNEL_LABELS[item.kernelType] ?? item.kernelType);
@@ -431,7 +431,7 @@ export function InboundTable({
             const sourceLabel = item.external
               ? item.sourceId
                 ? item.sourceName || EXTERNAL_LABEL
-                : EXTERNAL_LABEL
+                : externalHost(item) || EXTERNAL_LABEL
               : item.nodeName;
             const activate = () =>
               actions.selectMode

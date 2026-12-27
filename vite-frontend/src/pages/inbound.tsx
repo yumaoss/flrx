@@ -82,6 +82,7 @@ import {
   EXTERNAL_LABEL,
   ExternalEditModal,
   ImportModal,
+  externalHost,
 } from "@/pages/inbound/external";
 import { InboundFormModal } from "@/pages/inbound/inbound-form-modal";
 import { type NodeHubState } from "@/pages/node-hub";
@@ -1076,7 +1077,7 @@ export default function InboundPage() {
     // The group header already names the server.
     const where = item.external
       ? grouped
-        ? item.listen
+        ? externalHost(item) || EXTERNAL_LABEL
         : EXTERNAL_LABEL
       : grouped
         ? (KERNEL_LABELS[item.kernelType] ?? item.kernelType)
@@ -2096,11 +2097,17 @@ export default function InboundPage() {
         isOpen={Boolean(sheetItem)}
         subtitle={
           sheetItem &&
-          `${sheetItem.external ? EXTERNAL_LABEL : sheetItem.nodeName} · ${
-            sheetItem.listen === "::" || sheetItem.listen === "0.0.0.0"
-              ? ""
-              : `${sheetItem.listen}:`
-          }${sheetItem.port}`
+          (sheetItem.external
+            ? `${EXTERNAL_LABEL} · ${
+                externalHost(sheetItem)
+                  ? `${externalHost(sheetItem)}:`
+                  : ""
+              }${sheetItem.port}`
+            : `${sheetItem.nodeName} · ${
+                sheetItem.listen === "::" || sheetItem.listen === "0.0.0.0"
+                  ? ""
+                  : `${sheetItem.listen}:`
+              }${sheetItem.port}`)
         }
         title={sheetItem?.name ?? ""}
         onClose={() => setSheetFor(null)}

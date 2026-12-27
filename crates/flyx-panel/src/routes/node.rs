@@ -1905,23 +1905,41 @@ pub async fn node_check_status(State(state): State<AppState>, Json(req): Json<Va
 pub async fn node_tune(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let action = str_field(&req, &["action"]);
-    let host_kernel: String = state
+    let (host_kernel, relay_refs): (String, i64) = state
         .db
         .get()
         .ok()
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT host_kernel FROM node WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
+        .map(|conn| {
+            let kernel: String = conn
+                .query_row(
+                    "SELECT host_kernel FROM node WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let chain_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chain_tunnel WHERE node_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let fp_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM forward_port WHERE node_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            (kernel, chain_cnt + fp_cnt)
         })
         .unwrap_or_default();
+    let recommended_profile = "relay";
     let cmd_type = match action.as_str() {
-        "auto" | "deep" => "TuneApply",
+        "auto" | "deep" | "relay" | "exit" => "TuneApply",
         "restore" | "restoreAuto" => "TuneRestore",
         "cancel" => "TuneCancel",
         _ => "TuneStatus",
@@ -1968,13 +1986,27 @@ pub async fn node_tune(State(state): State<AppState>, Json(req): Json<Value>) ->
                 })
                 .unwrap_or_default();
             let has_backup = raw.get("confExists").and_then(|v| v.as_bool()).unwrap_or(false);
+            let profile = raw
+                .get("profile")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let warnings: Vec<String> = raw
+                .get("warnings")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
             let groups = if settings.is_empty() {
                 Vec::new()
             } else {
                 vec![json!({
                     "id": "core",
-                    "name": "网络与 BBR 参数",
-                    "desc": "当前内核 sysctl 转发与拥塞控制参数",
+                    "name": "网络、BBR 与 conntrack 参数",
+                    "desc": "当前内核 sysctl 转发、拥塞控制与连接追踪参数",
                     "applied": has_backup || congestion == "bbr",
                     "settings": settings,
                 })]
@@ -1985,7 +2017,11 @@ pub async fn node_tune(State(state): State<AppState>, Json(req): Json<Value>) ->
                 "congestion": congestion,
                 "available": available,
                 "hasBackup": has_backup,
+                "profile": profile,
+                "recommendedProfile": recommended_profile,
+                "hasRelayRules": relay_refs > 0,
                 "groups": groups,
+                "warnings": warnings,
             }))
         }
         Ok(resp) => err_msg(resp.message),

@@ -19,9 +19,15 @@ const ALLOWED_TUNE_KEYS: &[&str] = &[
     "net.ipv4.tcp_fastopen",
     "net.netfilter.nf_conntrack_max",
     "net.netfilter.nf_conntrack_tcp_be_liberal",
+    "net.netfilter.nf_conntrack_tcp_timeout_established",
+    "net.netfilter.nf_conntrack_tcp_timeout_time_wait",
+    "net.netfilter.nf_conntrack_tcp_timeout_fin_wait",
+    "net.netfilter.nf_conntrack_tcp_timeout_close_wait",
     "net.ipv4.tcp_tw_reuse",
     "net.ipv4.tcp_fin_timeout",
     "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
     "net.ipv4.tcp_max_syn_backlog",
     "net.core.netdev_max_backlog",
     "net.ipv4.tcp_mtu_probing",
@@ -48,9 +54,87 @@ const INSPECT_KEYS: &[&str] = &[
     "net.ipv4.tcp_tw_reuse",
     "net.ipv4.tcp_fin_timeout",
     "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
     "net.netfilter.nf_conntrack_max",
     "net.netfilter.nf_conntrack_tcp_be_liberal",
+    "net.netfilter.nf_conntrack_tcp_timeout_established",
+    "net.netfilter.nf_conntrack_tcp_timeout_time_wait",
+    "net.netfilter.nf_conntrack_tcp_timeout_fin_wait",
+    "net.netfilter.nf_conntrack_tcp_timeout_close_wait",
 ];
+
+fn normalize_tune_profile(profile: &str) -> &'static str {
+    if profile.trim() == "exit" {
+        "exit"
+    } else {
+        "relay"
+    }
+}
+
+fn read_saved_profile() -> String {
+    let Ok(text) = fs::read_to_string(SYSCTL_CONF_PATH) else {
+        return String::new();
+    };
+    let Some(first_line) = text.lines().next() else {
+        return String::new();
+    };
+    if first_line.contains("profile=exit") {
+        "exit".into()
+    } else if first_line.contains("profile=relay") {
+        "relay".into()
+    } else {
+        String::new()
+    }
+}
+
+fn detect_tune_warnings(values: &HashMap<&str, String>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(est) = values
+        .get("net.netfilter.nf_conntrack_tcp_timeout_established")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if est < 1800 {
+            warnings.push(format!(
+                "当前 nf_conntrack_tcp_timeout_established 过短（{est} 秒），空闲 TCP / SSH / 长连接极易断流，建议应用调优"
+            ));
+        }
+    }
+    if values
+        .get("net.netfilter.nf_conntrack_tcp_be_liberal")
+        .is_some_and(|v| v == "0")
+    {
+        warnings.push(
+            "当前 nf_conntrack_tcp_be_liberal = 0，开启状态防火墙时可能误杀合法连接包，建议应用调优开启"
+                .to_string(),
+        );
+    }
+    if let Ok(text) = fs::read_to_string("/etc/sysctl.conf") {
+        let has_override = text.lines().any(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                return false;
+            }
+            let Some((key, _)) = trimmed.split_once('=') else {
+                return false;
+            };
+            matches!(
+                key.trim(),
+                "net.netfilter.nf_conntrack_tcp_timeout_established"
+                    | "net.ipv4.tcp_congestion_control"
+                    | "net.core.rmem_max"
+                    | "net.ipv4.ip_forward"
+            )
+        });
+        if has_override {
+            warnings.push(
+                "检测到 /etc/sysctl.conf 中存在自定义网络参数；在 Debian/Ubuntu 上 99-sysctl.conf 重启加载顺序晚于 99-flyx-tune.conf，建议清空或清理 /etc/sysctl.conf 中的第三方优化项以免重启后被覆盖"
+                    .to_string(),
+            );
+        }
+    }
+    warnings
+}
 
 pub fn get_tune_status() -> serde_json::Value {
     let mut values = HashMap::new();
@@ -67,11 +151,15 @@ pub fn get_tune_status() -> serde_json::Value {
         .unwrap_or_default()
         .trim()
         .to_string();
+    let warnings = detect_tune_warnings(&values);
+    let profile = read_saved_profile();
 
     json!({
         "supported": true,
         "availableCongestionControls": avail_cc.split_whitespace().collect::<Vec<_>>(),
         "sysctl": values,
+        "profile": profile,
+        "warnings": warnings,
         // The install scripts pre-create the (empty) tune file so
         // the unit's single-file ReadWritePaths works, and restore
         // truncates instead of deleting — existence alone does not
@@ -121,14 +209,28 @@ fn at_least_u64(existing: &HashMap<String, String>, key: &str, floor: u64, cap: 
 /// are never downgraded below a higher valid host setting.
 fn default_tune_params_for_mem(
     mem_mb: u64,
+    profile: &str,
     existing: &HashMap<String, String>,
 ) -> HashMap<String, String> {
+    let is_exit = profile.trim() == "exit";
     let (buf_max, rmem_def, conntrack_floor): (u64, u64, u64) = if mem_mb <= 1024 {
-        (16 * 1024 * 1024, 87380, 131_072)
+        (
+            16 * 1024 * 1024,
+            87380,
+            if is_exit { 131_072 } else { 262_144 },
+        )
     } else if mem_mb <= 4096 {
-        (32 * 1024 * 1024, 87380, 262_144)
+        (
+            32 * 1024 * 1024,
+            87380,
+            if is_exit { 262_144 } else { 524_288 },
+        )
     } else {
-        (64 * 1024 * 1024, 131_072, 524_288)
+        (
+            64 * 1024 * 1024,
+            131_072,
+            if is_exit { 524_288 } else { 1_048_576 },
+        )
     };
     let rmem_max = at_least_u64(existing, "net.core.rmem_max", buf_max, 1 << 30);
     let wmem_max = at_least_u64(existing, "net.core.wmem_max", buf_max, 1 << 30);
@@ -136,7 +238,10 @@ fn default_tune_params_for_mem(
     let mut params = HashMap::new();
     params.insert("net.core.default_qdisc".into(), "fq".into());
     params.insert("net.ipv4.tcp_congestion_control".into(), "bbr".into());
-    params.insert("net.ipv4.ip_forward".into(), "1".into());
+    params.insert(
+        "net.ipv4.ip_forward".into(),
+        if is_exit { "0" } else { "1" }.into(),
+    );
     params.insert("net.core.rmem_max".into(), rmem_max.clone());
     params.insert("net.core.wmem_max".into(), wmem_max.clone());
     params.insert(
@@ -154,13 +259,16 @@ fn default_tune_params_for_mem(
 
     // Optional TCP/conntrack refinements: include only when the host kernel
     // exposes the knob so containers / nodes without nf_conntrack never fail.
-    let optional: [(&str, String); 10] = [
+    let mut optional: Vec<(&str, String)> = vec![
         ("net.ipv4.tcp_slow_start_after_idle", "0".into()),
         ("net.ipv4.tcp_mtu_probing", "1".into()),
         ("net.ipv4.tcp_notsent_lowat", "131072".into()),
         ("net.ipv4.tcp_tw_reuse", "1".into()),
         ("net.ipv4.tcp_fin_timeout", "15".into()),
-        ("net.ipv4.tcp_keepalive_time", "600".into()),
+        ("net.ipv4.tcp_fastopen", "3".into()),
+        ("net.ipv4.tcp_keepalive_time", "300".into()),
+        ("net.ipv4.tcp_keepalive_intvl", "30".into()),
+        ("net.ipv4.tcp_keepalive_probes", "5".into()),
         (
             "net.ipv4.tcp_max_syn_backlog",
             at_least_u64(existing, "net.ipv4.tcp_max_syn_backlog", 8192, 1_048_576),
@@ -179,7 +287,21 @@ fn default_tune_params_for_mem(
             ),
         ),
         ("net.netfilter.nf_conntrack_tcp_be_liberal", "1".into()),
+        (
+            "net.netfilter.nf_conntrack_tcp_timeout_established",
+            at_least_u64(
+                existing,
+                "net.netfilter.nf_conntrack_tcp_timeout_established",
+                7200,
+                432_000,
+            ),
+        ),
     ];
+    if !is_exit {
+        optional.push(("net.netfilter.nf_conntrack_tcp_timeout_time_wait", "30".into()));
+        optional.push(("net.netfilter.nf_conntrack_tcp_timeout_fin_wait", "60".into()));
+        optional.push(("net.netfilter.nf_conntrack_tcp_timeout_close_wait", "60".into()));
+    }
     for (k, v) in optional {
         if existing.contains_key(k) {
             params.insert(k.to_string(), v);
@@ -191,19 +313,28 @@ fn default_tune_params_for_mem(
 pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, String> {
     if !matches!(
         req.profile.trim(),
-        "" | "bbr" | "default" | "custom" | "auto" | "deep"
+        "" | "bbr" | "default" | "custom" | "auto" | "deep" | "relay" | "exit"
     ) {
         return Err(format!("未知 tune profile: {}", req.profile.trim()));
     }
+    let normalized_profile = normalize_tune_profile(&req.profile);
     let mut params: HashMap<String, String> = HashMap::new();
-    if req.profile == "bbr" || req.profile == "default" || req.sysctl.is_empty() {
+    if matches!(
+        req.profile.trim(),
+        "" | "bbr" | "default" | "auto" | "deep" | "relay" | "exit"
+    ) || req.sysctl.is_empty()
+    {
         let mut existing = HashMap::new();
         for key in ALLOWED_TUNE_KEYS {
             if let Some(val) = read_proc_sys(key) {
                 existing.insert((*key).to_string(), val);
             }
         }
-        params.extend(default_tune_params_for_mem(detect_total_mem_mb(), &existing));
+        params.extend(default_tune_params_for_mem(
+            detect_total_mem_mb(),
+            normalized_profile,
+            &existing,
+        ));
     }
     // Every panel-supplied entry must validate for its specific key;
     // a malformed entry rejects the whole request instead of being
@@ -247,7 +378,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
             .or_insert_with(|| "2".into());
     }
 
-    let mut content = String::from("# Generated by flyx-agent\n");
+    let mut content = format!("# Generated by flyx-agent (profile={normalized_profile})\n");
     let mut keys: Vec<_> = params.keys().cloned().collect();
     keys.sort();
     let mut applied_any = false;
@@ -411,8 +542,18 @@ fn validate_sysctl_entry(key: &str, value: &str) -> Result<(), String> {
         "net.netfilter.nf_conntrack_max" => {
             parse_uint_in(value, 1024, 67_108_864).is_some()
         }
+        "net.netfilter.nf_conntrack_tcp_timeout_established" => {
+            parse_uint_in(value, 60, 432_000).is_some()
+        }
+        "net.netfilter.nf_conntrack_tcp_timeout_time_wait"
+        | "net.netfilter.nf_conntrack_tcp_timeout_fin_wait"
+        | "net.netfilter.nf_conntrack_tcp_timeout_close_wait" => {
+            parse_uint_in(value, 1, 600).is_some()
+        }
         "net.ipv4.tcp_fin_timeout" => parse_uint_in(value, 1, 3600).is_some(),
         "net.ipv4.tcp_keepalive_time" => parse_uint_in(value, 1, 86400).is_some(),
+        "net.ipv4.tcp_keepalive_intvl" => parse_uint_in(value, 1, 3600).is_some(),
+        "net.ipv4.tcp_keepalive_probes" => parse_uint_in(value, 1, 100).is_some(),
         "net.ipv4.tcp_notsent_lowat" => parse_uint_in(value, 0, 1 << 30).is_some(),
         // "min default max" triples, non-decreasing.
         "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => {
@@ -539,8 +680,11 @@ mod tests {
         host.insert("net.netfilter.nf_conntrack_max".into(), "10485760".into());
         host.insert("net.core.somaxconn".into(), "131072".into());
 
-        // Small VPS (512 MiB): 16 MiB TCP windows, never downgrades conntrack/somaxconn.
-        let small = default_tune_params_for_mem(512, &host);
+        // Small VPS (512 MiB) relay mode: 16 MiB TCP windows, ip_forward=1,
+        // raises dangerous 30s conntrack timeout to 7200s, never downgrades higher ceilings.
+        host.insert("net.netfilter.nf_conntrack_tcp_timeout_established".into(), "30".into());
+        let small = default_tune_params_for_mem(512, "relay", &host);
+        assert_eq!(small.get("net.ipv4.ip_forward").map(String::as_str), Some("1"));
         assert_eq!(small.get("net.core.rmem_max").map(String::as_str), Some("16777216"));
         assert_eq!(small.get("net.ipv4.tcp_wmem").map(String::as_str), Some("4096 65536 16777216"));
         assert_eq!(small.get("net.netfilter.nf_conntrack_max").map(String::as_str), Some("10485760"));
@@ -548,23 +692,41 @@ mod tests {
         assert_eq!(small.get("net.ipv4.tcp_slow_start_after_idle").map(String::as_str), Some("0"));
         assert_eq!(small.get("net.ipv4.tcp_mtu_probing").map(String::as_str), Some("1"));
         assert_eq!(small.get("net.ipv4.tcp_notsent_lowat").map(String::as_str), Some("131072"));
+        assert_eq!(small.get("net.ipv4.tcp_fastopen").map(String::as_str), Some("3"));
+        assert_eq!(small.get("net.ipv4.tcp_keepalive_time").map(String::as_str), Some("300"));
+        assert_eq!(small.get("net.netfilter.nf_conntrack_tcp_timeout_established").map(String::as_str), Some("7200"));
+        assert_eq!(small.get("net.netfilter.nf_conntrack_tcp_timeout_time_wait").map(String::as_str), Some("30"));
+        assert_eq!(small.get("net.netfilter.nf_conntrack_tcp_timeout_fin_wait").map(String::as_str), Some("60"));
+        assert_eq!(small.get("net.netfilter.nf_conntrack_tcp_timeout_close_wait").map(String::as_str), Some("60"));
+
+        // Exit mode preserves higher conntrack timeout (21600s), disables ip_forward,
+        // and omits relay short-state GC overrides.
+        host.insert("net.netfilter.nf_conntrack_tcp_timeout_established".into(), "21600".into());
+        let exit_p = default_tune_params_for_mem(2048, "exit", &host);
+        assert_eq!(exit_p.get("net.ipv4.ip_forward").map(String::as_str), Some("0"));
+        assert_eq!(exit_p.get("net.netfilter.nf_conntrack_tcp_timeout_established").map(String::as_str), Some("21600"));
+        assert!(!exit_p.contains_key("net.netfilter.nf_conntrack_tcp_timeout_time_wait"));
+        assert!(!exit_p.contains_key("net.netfilter.nf_conntrack_tcp_timeout_fin_wait"));
+        assert!(!exit_p.contains_key("net.netfilter.nf_conntrack_tcp_timeout_close_wait"));
 
         // Large VPS (8192 MiB) without nf_conntrack loaded: 64 MiB windows, omits nf_conntrack_max.
         host.remove("net.netfilter.nf_conntrack_max");
-        let large = default_tune_params_for_mem(8192, &host);
+        let large = default_tune_params_for_mem(8192, "relay", &host);
         assert_eq!(large.get("net.core.rmem_max").map(String::as_str), Some("67108864"));
         assert_eq!(large.get("net.ipv4.tcp_rmem").map(String::as_str), Some("4096 131072 67108864"));
         assert!(!large.contains_key("net.netfilter.nf_conntrack_max"));
 
-        // Zero empty keys or empty values across every tier, and every entry passes validation.
-        for mem in [512, 2048, 8192] {
-            let p = default_tune_params_for_mem(mem, &host);
-            assert!(!p.is_empty());
-            for (k, v) in &p {
-                assert!(!k.trim().is_empty(), "empty sysctl key");
-                assert!(!v.trim().is_empty(), "empty sysctl value for {k}");
-                if k != "net.ipv4.tcp_congestion_control" {
-                    assert!(validate_sysctl_entry(k, v).is_ok(), "{k}={v}");
+        // Zero empty keys or empty values across every tier & profile, and every entry passes validation.
+        for profile in ["relay", "exit"] {
+            for mem in [512, 2048, 8192] {
+                let p = default_tune_params_for_mem(mem, profile, &host);
+                assert!(!p.is_empty());
+                for (k, v) in &p {
+                    assert!(!k.trim().is_empty(), "empty sysctl key");
+                    assert!(!v.trim().is_empty(), "empty sysctl value for {k}");
+                    if k != "net.ipv4.tcp_congestion_control" {
+                        assert!(validate_sysctl_entry(k, v).is_ok(), "{profile}/{mem}: {k}={v}");
+                    }
                 }
             }
         }

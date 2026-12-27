@@ -3551,6 +3551,14 @@ fn parse_external_link_replacement(
     Ok((kept.remove(0), degraded))
 }
 
+fn validate_external_host(host: &str) -> Result<String, &'static str> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed == "::" || trimmed == "0.0.0.0" {
+        return Err("外部入站服务器地址不能为空或通配地址（:: / 0.0.0.0）");
+    }
+    Ok(trimmed.to_string())
+}
+
 pub async fn inbound_external_update(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let name = str_field(&req, &["name"]);
@@ -3625,7 +3633,13 @@ pub async fn inbound_external_update(State(state): State<AppState>, Json(req): J
             node.port as i64,
             degraded.clone(),
         ),
-        None => (name.clone(), host.clone(), port, Vec::new()),
+        None => {
+            let valid_host = match validate_external_host(&host) {
+                Ok(h) => h,
+                Err(e) => return err_msg(e),
+            };
+            (name.clone(), valid_host, port, Vec::new())
+        }
     };
     let update_result = match &replacement {
         Some((node, _)) => {
@@ -3646,11 +3660,19 @@ pub async fn inbound_external_update(State(state): State<AppState>, Json(req): J
                 ],
             )
         }
-        None => conn.execute(
-            "UPDATE node_inbound SET name = ?1, share_host = ?2, port = ?3, remark = ?4, relay_only = ?5, settings = ?6, tags = CASE WHEN ?7 != '' THEN ?7 ELSE tags END, updated_time = ?8
-             WHERE id = ?9 AND (COALESCE(external, 0) = 1 OR source_id > 0)",
-            params![eff_name, eff_host, eff_port, remark, relay_only, settings.to_string(), tags, now, id],
-        ),
+        None => {
+            let mut extra: Value =
+                serde_json::from_str(&existing_extra).unwrap_or_else(|_| json!({}));
+            if !extra.is_object() {
+                extra = json!({});
+            }
+            extra["server"] = json!(eff_host);
+            conn.execute(
+                "UPDATE node_inbound SET name = ?1, share_host = ?2, port = ?3, remark = ?4, relay_only = ?5, settings = ?6, extra = ?7, tags = CASE WHEN ?8 != '' THEN ?8 ELSE tags END, updated_time = ?9
+                 WHERE id = ?10 AND (COALESCE(external, 0) = 1 OR source_id > 0)",
+                params![eff_name, eff_host, eff_port, remark, relay_only, settings.to_string(), extra.to_string(), tags, now, id],
+            )
+        }
     };
     match update_result {
         Ok(0) => return err_msg("外部入站不存在，未保存"),
@@ -5902,5 +5924,18 @@ mod tests {
         assert_eq!(settings["private-key"], settings["privateKey"]);
         assert_ne!(security["shadow_tls_password"], "old-st");
         assert_eq!(security["shadow_tls_password"], security["shadowTlsPassword"]);
+    }
+
+    #[test]
+    fn external_host_validation_rejects_empty_and_wildcards() {
+        assert!(validate_external_host("").is_err());
+        assert!(validate_external_host("   ").is_err());
+        assert!(validate_external_host("::").is_err());
+        assert!(validate_external_host("0.0.0.0").is_err());
+        assert_eq!(validate_external_host(" 1.2.3.4 ").unwrap(), "1.2.3.4");
+        assert_eq!(
+            validate_external_host("node.example.com").unwrap(),
+            "node.example.com"
+        );
     }
 }

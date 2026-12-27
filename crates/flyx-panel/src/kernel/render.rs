@@ -13694,6 +13694,21 @@ fn render_xray(
                     }));
                 }
             } else {
+                if strat == "ipv4_only" {
+                    routing_rules.push(json!({
+                        "type": "field",
+                        "inboundTag": [&in_tag],
+                        "ip": ["::/0"],
+                        "outboundTag": "block",
+                    }));
+                } else if strat == "ipv6_only" {
+                    routing_rules.push(json!({
+                        "type": "field",
+                        "inboundTag": [&in_tag],
+                        "ip": ["0.0.0.0/0"],
+                        "outboundTag": "block",
+                    }));
+                }
                 if direct_tag != "direct" {
                     routing_rules.push(json!({
                         "type": "field",
@@ -14713,6 +14728,26 @@ fn render_singbox(
         }
     }
     all_rules.push(json!({ "ip_cidr": ALWAYS_FORBIDDEN_CIDRS, "action": "reject" }));
+    for ib in &direct_inbounds {
+        let in_tag = format!("in-{}", ib.id);
+        match ib.outbound_ip_strategy.as_str() {
+            "ipv4_only" => {
+                all_rules.push(json!({
+                    "inbound": [&in_tag],
+                    "ip_version": 6,
+                    "action": "reject",
+                }));
+            }
+            "ipv6_only" => {
+                all_rules.push(json!({
+                    "inbound": [&in_tag],
+                    "ip_version": 4,
+                    "action": "reject",
+                }));
+            }
+            _ => {}
+        }
+    }
     all_rules.extend(route_rules);
     let mut route_obj = json!({
         "rules": all_rules,
@@ -16101,13 +16136,57 @@ mod tests {
         assert_eq!(cfg["outbounds"][2]["tag"], "direct-ipv4_only");
         assert_eq!(cfg["outbounds"][2]["streamSettings"]["sockopt"]["domainStrategy"], "UseIPv4");
         // [0] always-forbidden egress guard, [1] admin block rule,
-        // [2] private egress guard, [3] strategy direct default.
+        // [2] private egress guard, [3] ipv4_only literal IPv6 reject,
+        // [4] strategy direct default.
         assert_eq!(cfg["routing"]["domainStrategy"], "IPOnDemand");
         assert_eq!(cfg["routing"]["rules"][0]["outboundTag"], "block");
         assert!(cfg["routing"]["rules"][0]["ip"].as_array().unwrap()
             .iter().any(|c| c == "169.254.0.0/16"));
         assert_eq!(cfg["routing"]["rules"][1]["outboundTag"], "block");
-        assert_eq!(cfg["routing"]["rules"][3]["outboundTag"], "direct-ipv4_only");
+        assert_eq!(cfg["routing"]["rules"][3]["outboundTag"], "block");
+        assert_eq!(cfg["routing"]["rules"][3]["ip"][0], "::/0");
+        assert_eq!(cfg["routing"]["rules"][4]["outboundTag"], "direct-ipv4_only");
+    }
+
+    #[test]
+    fn outbound_ip_only_rejects_opposite_literal_family_in_singbox_and_xray() {
+        let mut ib_v4 = sample_inbound(1, "shadowsocks");
+        ib_v4.settings = json!({ "method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==" });
+        ib_v4.outbound_ip_strategy = "ipv4_only".into();
+
+        let mut ib_v6 = sample_inbound(2, "shadowsocks");
+        ib_v6.settings = json!({ "method": "2022-blake3-aes-128-gcm", "password": "AQEBAQEBAQEBAQEBAQEBAQ==" });
+        ib_v6.outbound_ip_strategy = "ipv6_only".into();
+
+        let mut ib_pref = sample_inbound(3, "shadowsocks");
+        ib_pref.settings = json!({ "method": "2022-blake3-aes-128-gcm", "password": "AgICAgICAgICAgICAgICAg==" });
+        ib_pref.outbound_ip_strategy = "prefer_ipv4".into();
+
+        let (sb_files, _, _) = render_singbox(&[&ib_v4, &ib_v6, &ib_pref], &HashMap::new(), &empty_chain()).unwrap();
+        let sb_cfg: Value = serde_json::from_str(&sb_files[0].content).unwrap();
+        let sb_rules = sb_cfg["route"]["rules"].as_array().unwrap();
+        assert!(sb_rules.iter().any(|r| {
+            r["inbound"] == json!(["in-1"]) && r["ip_version"] == 6 && r["action"] == "reject"
+        }));
+        assert!(sb_rules.iter().any(|r| {
+            r["inbound"] == json!(["in-2"]) && r["ip_version"] == 4 && r["action"] == "reject"
+        }));
+        assert!(!sb_rules.iter().any(|r| {
+            r["inbound"] == json!(["in-3"]) && r.get("ip_version").is_some()
+        }));
+
+        let (xr_files, _, _) = render_xray(&[&ib_v4, &ib_v6, &ib_pref], &HashMap::new(), &empty_chain()).unwrap();
+        let xr_cfg: Value = serde_json::from_str(&xr_files[0].content).unwrap();
+        let xr_rules = xr_cfg["routing"]["rules"].as_array().unwrap();
+        assert!(xr_rules.iter().any(|r| {
+            r["inboundTag"] == json!(["in-1"]) && r["ip"] == json!(["::/0"]) && r["outboundTag"] == "block"
+        }));
+        assert!(xr_rules.iter().any(|r| {
+            r["inboundTag"] == json!(["in-2"]) && r["ip"] == json!(["0.0.0.0/0"]) && r["outboundTag"] == "block"
+        }));
+        assert!(!xr_rules.iter().any(|r| {
+            r["inboundTag"] == json!(["in-3"]) && (r["ip"] == json!(["::/0"]) || r["ip"] == json!(["0.0.0.0/0"]))
+        }));
     }
 
     #[test]

@@ -424,6 +424,9 @@ export interface NodeTuneStatus {
   congestion: string;
   available: string;
   hasBackup: boolean;
+  profile?: string;
+  recommendedProfile?: "relay" | "exit";
+  hasRelayRules?: boolean;
   groups: NodeTuneGroup[];
   warnings?: string[];
 }
@@ -436,6 +439,8 @@ export type NodeTuneAction =
   | "status"
   | "auto"
   | "deep"
+  | "relay"
+  | "exit"
   | "cancel"
   | "restoreAuto"
   | "restore";

@@ -52,6 +52,18 @@ const modalBase = "!w-[calc(100%-32px)] !mx-auto sm:!w-full overflow-hidden";
 /** Label shown where a panel-managed inbound shows its node or kernel. */
 export const EXTERNAL_LABEL = "导入的节点";
 
+/** Resolve the real endpoint host for an imported/external inbound. */
+export function externalHost(
+  item: Pick<InboundApiItem, "shareHost" | "shareAddress" | "listen">,
+): string {
+  const h = (item.shareHost || item.shareAddress || "").trim();
+
+  if (h) return h;
+  const l = (item.listen || "").trim();
+
+  return l && l !== "::" && l !== "0.0.0.0" ? l : "";
+}
+
 /** A lone http(s) URL: a subscription that can be kept in sync. */
 function subscriptionURL(text: string): URL | null {
   const t = text.trim();
@@ -525,7 +537,7 @@ export function ExternalEditModal({
       item
         ? {
             name: item.name,
-            host: item.listen,
+            host: externalHost(item),
             port: String(item.port),
             // Stock rows may carry only the cipher/psk aliases;
             // reading the canonical keys alone would show blank
@@ -555,13 +567,23 @@ export function ExternalEditModal({
 
   const submit = async () => {
     if (savingRef.current || !item || !form) return;
+    const trimmedHost = form.host.trim();
+
+    if (
+      (legacy || !form.link.trim()) &&
+      (!trimmedHost || trimmedHost === "::" || trimmedHost === "0.0.0.0")
+    ) {
+      toast.error("请填写有效的服务器地址");
+
+      return;
+    }
     savingRef.current = true;
     setSaving(true);
     try {
       const res = await updateExternalInbound({
         id: item.id,
         name: form.name,
-        host: form.host.trim(),
+        host: trimmedHost,
         port: Number(form.port),
         ...(legacy
           ? { method: form.method, password: form.password }
