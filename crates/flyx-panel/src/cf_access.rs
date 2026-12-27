@@ -38,6 +38,12 @@ use tokio::sync::{Mutex, RwLock};
 
 pub const CF_ACCESS_HEADER: &str = "cf-access-jwt-assertion";
 pub const CF_ACCESS_COOKIE: &str = "CF_Authorization";
+/// Panel-bridged cookie carrying the exact Cloudflare-signed Access JWT
+/// captured from a verified `GET /login` request. Required when Cloudflare
+/// Access only protects `/login` and sends `Cf-Access-Jwt-Assertion` on
+/// `GET /login` without forwarding a `/`-scoped `CF_Authorization` cookie to
+/// `/api/v1/*` (e.g. when only `CF_AppSession` is attached to `/api/v1/*`).
+pub const FLYX_CF_ACCESS_BRIDGE_COOKIE: &str = "flyx_cf_access";
 
 /// How long a fetched JWKS stays usable before a refresh is attempted.
 const JWKS_TTL: Duration = Duration::from_secs(3600);
@@ -237,9 +243,9 @@ pub fn cf_access_protected_path(path: &str) -> bool {
     )
 }
 
-/// Extract the Access JWT from the assertion header or the
-/// CF_Authorization cookie.
-pub fn extract_cf_access_token(headers: &HeaderMap) -> Option<String> {
+/// Extract the Access JWT directly injected by Cloudflare (assertion header
+/// or `CF_Authorization` cookie), excluding the panel bridge cookie.
+pub fn extract_direct_cf_access_token(headers: &HeaderMap) -> Option<String> {
     if let Some(v) = headers
         .get(CF_ACCESS_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -249,6 +255,13 @@ pub fn extract_cf_access_token(headers: &HeaderMap) -> Option<String> {
         return Some(v.to_string());
     }
     crate::middleware::extract_cookie(headers, CF_ACCESS_COOKIE)
+}
+
+/// Extract the Access JWT from the assertion header, the `CF_Authorization`
+/// cookie, or the `flyx_cf_access` bridge cookie set on a verified `GET /login`.
+pub fn extract_cf_access_token(headers: &HeaderMap) -> Option<String> {
+    extract_direct_cf_access_token(headers)
+        .or_else(|| crate::middleware::extract_cookie(headers, FLYX_CF_ACCESS_BRIDGE_COOKIE))
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +538,67 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Build the `Set-Cookie` header value bridging a verified Cloudflare Access
+/// JWT to `/api/v1` login endpoints. Validates cookie-safe JWT characters and
+/// caps `Max-Age` to the token's remaining lifetime (max 3600s).
+fn build_cf_bridge_cookie(token: &str, exp: i64, now: i64, is_secure: bool) -> Option<String> {
+    if token.is_empty()
+        || token.len() > 8192
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let remaining = exp.saturating_sub(now);
+    if remaining <= 0 {
+        return None;
+    }
+    let max_age = remaining.clamp(60, 3600);
+    let secure_attr = if is_secure { "; Secure" } else { "" };
+    Some(format!(
+        "{FLYX_CF_ACCESS_BRIDGE_COOKIE}={token}; Path=/api/v1; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}"
+    ))
+}
+
+/// Called on `GET /login`: when Cloudflare Access is enabled and Cloudflare
+/// presented a valid Access JWT on the page request (`Cf-Access-Jwt-Assertion`
+/// header or `CF_Authorization` cookie), verify it fully and return a
+/// `Set-Cookie` bridging that exact Cloudflare-signed JWT to `/api/v1` so the
+/// login page's API calls succeed even when Cloudflare only sends
+/// `CF_AppSession` to `/api/v1/*`.
+pub async fn maybe_bridge_cookie_for_login(
+    state: &AppState,
+    headers: &HeaderMap,
+    is_secure: bool,
+) -> Option<String> {
+    let settings = {
+        let conn = state.db.get().ok()?;
+        load_settings(&conn)?
+    };
+    if settings.team_domain.is_empty() || !valid_aud(&settings.aud) {
+        return None;
+    }
+    let token = extract_direct_cf_access_token(headers)?;
+    let parsed = parse_jwt(&token).ok()?;
+    let now = now_secs();
+    check_claims(&parsed.claims, &settings, now).ok()?;
+    let keys = jwks_for(state, &settings.team_domain, &parsed.kid)
+        .await
+        .ok()?;
+    let token_verify = token.clone();
+    let exp = parsed.claims.get("exp").and_then(|v| v.as_i64())?;
+    let verified = tokio::task::spawn_blocking(move || {
+        verify_with_keys(&token_verify, &settings, &keys, now)
+    })
+    .await
+    .ok()?;
+    if verified.is_err() {
+        return None;
+    }
+    build_cf_bridge_cookie(&token, exp, now, is_secure)
 }
 
 /// Full request-time check used by the middleware. `Ok(())` when the
@@ -1008,9 +1082,39 @@ mod tests {
     fn token_extraction_header_then_cookie() {
         let mut headers = HeaderMap::new();
         assert!(extract_cf_access_token(&headers).is_none());
-        headers.insert("cookie", "CF_Authorization=cookie-token; other=1".parse().unwrap());
+        headers.insert(
+            "cookie",
+            format!("{FLYX_CF_ACCESS_BRIDGE_COOKIE}=bridge-token; other=1")
+                .parse()
+                .unwrap(),
+        );
+        assert!(extract_direct_cf_access_token(&headers).is_none());
+        assert_eq!(extract_cf_access_token(&headers).as_deref(), Some("bridge-token"));
+        headers.insert(
+            "cookie",
+            format!("CF_Authorization=cookie-token; {FLYX_CF_ACCESS_BRIDGE_COOKIE}=bridge-token")
+                .parse()
+                .unwrap(),
+        );
         assert_eq!(extract_cf_access_token(&headers).as_deref(), Some("cookie-token"));
         headers.insert(CF_ACCESS_HEADER, "header-token".parse().unwrap());
         assert_eq!(extract_cf_access_token(&headers).as_deref(), Some("header-token"));
+    }
+
+    #[test]
+    fn bridge_cookie_formats_and_validates_jwt_chars() {
+        let c = build_cf_bridge_cookie("aaa.bbb.ccc-1_2", 1_000_500, 1_000_000, true).unwrap();
+        assert_eq!(
+            c,
+            "flyx_cf_access=aaa.bbb.ccc-1_2; Path=/api/v1; HttpOnly; SameSite=Lax; Max-Age=500; Secure"
+        );
+        // Capped at 3600s and omits Secure on plain HTTP.
+        let capped = build_cf_bridge_cookie("a.b.c", 2_000_000, 1_000_000, false).unwrap();
+        assert!(capped.contains("Max-Age=3600"));
+        assert!(!capped.contains("Secure"));
+        // Rejects expired or cookie-injectable values.
+        assert!(build_cf_bridge_cookie("a.b.c", 1_000_000, 1_000_000, true).is_none());
+        assert!(build_cf_bridge_cookie("a.b.c; Path=/", 1_000_500, 1_000_000, true).is_none());
+        assert!(build_cf_bridge_cookie("", 1_000_500, 1_000_000, true).is_none());
     }
 }

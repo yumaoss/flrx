@@ -431,6 +431,7 @@ async fn api_or_frontend_fallback(
     State(state): State<AppState>,
     method: Method,
     uri: Uri,
+    req_headers: HeaderMap,
 ) -> impl IntoResponse {
     let path = uri.path();
     if path.starts_with("/api/") {
@@ -444,7 +445,22 @@ async fn api_or_frontend_fallback(
         return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
     }
     let clean = path.trim_start_matches('/');
-    serve_frontend_asset(&state, clean).await
+    let mut resp = serve_frontend_asset(&state, clean).await;
+    if method == Method::GET && (path == "/login" || path == "/login/") {
+        let is_secure = crate::middleware::request_is_secure(&req_headers);
+        if let Some(cookie) =
+            crate::cf_access::maybe_bridge_cookie_for_login(&state, &req_headers, is_secure).await
+        {
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, val);
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                );
+            }
+        }
+    }
+    resp
 }
 
 async fn serve_frontend_root(State(state): State<AppState>) -> impl IntoResponse {
