@@ -18,6 +18,7 @@ const ALLOWED_TUNE_KEYS: &[&str] = &[
     "net.core.somaxconn",
     "net.ipv4.tcp_fastopen",
     "net.netfilter.nf_conntrack_max",
+    "net.netfilter.nf_conntrack_tcp_be_liberal",
     "net.ipv4.tcp_tw_reuse",
     "net.ipv4.tcp_fin_timeout",
     "net.ipv4.tcp_keepalive_time",
@@ -48,6 +49,7 @@ const INSPECT_KEYS: &[&str] = &[
     "net.ipv4.tcp_fin_timeout",
     "net.ipv4.tcp_keepalive_time",
     "net.netfilter.nf_conntrack_max",
+    "net.netfilter.nf_conntrack_tcp_be_liberal",
 ];
 
 pub fn get_tune_status() -> serde_json::Value {
@@ -152,7 +154,7 @@ fn default_tune_params_for_mem(
 
     // Optional TCP/conntrack refinements: include only when the host kernel
     // exposes the knob so containers / nodes without nf_conntrack never fail.
-    let optional: [(&str, String); 9] = [
+    let optional: [(&str, String); 10] = [
         ("net.ipv4.tcp_slow_start_after_idle", "0".into()),
         ("net.ipv4.tcp_mtu_probing", "1".into()),
         ("net.ipv4.tcp_notsent_lowat", "131072".into()),
@@ -176,6 +178,7 @@ fn default_tune_params_for_mem(
                 67_108_864,
             ),
         ),
+        ("net.netfilter.nf_conntrack_tcp_be_liberal", "1".into()),
     ];
     for (k, v) in optional {
         if existing.contains_key(k) {
@@ -393,7 +396,8 @@ fn validate_sysctl_entry(key: &str, value: &str) -> Result<(), String> {
     let ok = match key {
         // Boolean switches.
         "net.ipv4.ip_forward" | "net.ipv6.conf.all.forwarding"
-        | "net.ipv4.tcp_slow_start_after_idle" => parse_uint_in(value, 0, 1).is_some(),
+        | "net.ipv4.tcp_slow_start_after_idle"
+        | "net.netfilter.nf_conntrack_tcp_be_liberal" => parse_uint_in(value, 0, 1).is_some(),
         "net.ipv4.tcp_tw_reuse" => parse_uint_in(value, 0, 2).is_some(),
         // Small enums.
         "net.ipv4.tcp_fastopen" => parse_uint_in(value, 0, 0x7ff).is_some(),

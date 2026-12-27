@@ -585,38 +585,98 @@ pub async fn node_firewall_get(
         }
     }
 
-    // If agent says no confirmation is pending anymore (e.g. timed out & rolled back),
-    // clean up stale pending_config_json in panel DB so UI reflects true confirmed state.
+    // Reconcile panel DB state against live agent probe:
+    // 1) If agent has a confirmed active flyx_fw table (e.g. previous confirm RPC
+    //    lost its response or panel DB was reset) and panel DB still says disabled/unconfirmed,
+    //    upsert the agent's live active_config so UI never shows "运行中 + 开关关闭".
+    // 2) If agent says no confirmation is pending anymore, clean up stale pending_config_json.
+    // 3) If agent says confirmation IS pending while panel DB missed pending_config_json,
+    //    hydrate active_pending from probe.active_config.
+    let mut effective_row = row;
+    let mut effective_preview = preview_script;
     let active_pending = if let Some(ref p) = probe {
-        if !p.pending_confirm && row.pending_config.is_some() {
-            if let Ok(conn) = state.db.get() {
-                let _ = conn.execute(
-                    "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0 WHERE node_id = ?1",
-                    params![node_id],
-                );
+        if !p.pending_confirm {
+            if effective_row.pending_config.is_some() {
+                if let Ok(conn) = state.db.get() {
+                    let _ = conn.execute(
+                        "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0 WHERE node_id = ?1",
+                        params![node_id],
+                    );
+                }
+            }
+            if p.table_active
+                && p.confirmed
+                && (!effective_row.enabled || !effective_row.confirmed)
+            {
+                if let Some(ref agent_cfg) = p.active_config {
+                    if agent_cfg.enabled {
+                        let now = Utc::now().timestamp_millis();
+                        if let Ok(conn) = state.db.get() {
+                            let cfg_json =
+                                serde_json::to_string(agent_cfg).unwrap_or_else(|_| "{}".into());
+                            let (script_hash, script_text) = build_plan_from_config(
+                                &conn,
+                                node_id,
+                                agent_cfg,
+                                false,
+                                DEFAULT_CONFIRM_TIMEOUT_SECS,
+                                true,
+                            )
+                            .and_then(|(plan, _, _, _)| {
+                                render_firewall_script(&plan).map_err(anyhow::Error::msg)
+                            })
+                            .map(|s| (sha256_hex(s.as_bytes()), s))
+                            .unwrap_or_default();
+                            let _ = conn.execute(
+                                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time)
+                                 VALUES (?1, 1, 1, ?2, '', 0, ?3, '', ?4)
+                                 ON CONFLICT(node_id) DO UPDATE SET
+                                    enabled = 1,
+                                    confirmed = 1,
+                                    config_json = excluded.config_json,
+                                    pending_config_json = '',
+                                    pending_expires_at = 0,
+                                    last_applied_hash = excluded.last_applied_hash,
+                                    last_error = '',
+                                    updated_time = excluded.updated_time",
+                                params![node_id, cfg_json, script_hash, now],
+                            );
+                            if !script_text.is_empty() {
+                                effective_preview = script_text;
+                            }
+                        }
+                        effective_row.enabled = true;
+                        effective_row.confirmed = true;
+                        effective_row.config = agent_cfg.clone();
+                        effective_row.updated_time = now;
+                    }
+                }
             }
             None
         } else {
-            row.pending_config.clone()
+            effective_row
+                .pending_config
+                .clone()
+                .or_else(|| p.active_config.clone())
         }
     } else {
-        row.pending_config.clone()
+        effective_row.pending_config.clone()
     };
 
     ok(json!({
         "nodeId": node_id,
         "online": online,
-        "enabled": row.enabled,
-        "confirmed": row.confirmed,
-        "config": row.config,
+        "enabled": effective_row.enabled,
+        "confirmed": effective_row.confirmed,
+        "config": effective_row.config,
         "pendingConfig": active_pending,
-        "lastError": if !probe_error.is_empty() { probe_error } else { row.last_error },
-        "updatedTime": row.updated_time,
+        "lastError": if !probe_error.is_empty() { probe_error } else { effective_row.last_error },
+        "updatedTime": effective_row.updated_time,
         "managedPorts": managed_ports,
         "hasActiveForwards": has_active_forwards,
         "sourceNodes": source_nodes,
         "probe": probe,
-        "previewScript": preview_script,
+        "previewScript": effective_preview,
     }))
 }
 
@@ -751,6 +811,28 @@ pub async fn node_firewall_apply(
         Err(e) => return err_code(-2, e.to_string()),
     };
 
+    let pre_now = Utc::now().timestamp_millis();
+    let cfg_json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into());
+    // Persist pending_config_json BEFORE dispatching FirewallApply when confirmation
+    // is required: if enabling table inet flyx_fw transiently drops the pre-existing
+    // agent WebSocket (e.g. cold nf_conntrack on first load), the panel DB still
+    // remembers the candidate config once the agent reconnects and the user confirms.
+    if require_confirm {
+        let pre_expires_at = pre_now + (timeout_secs as i64) * 1000 + 15_000;
+        if let Ok(conn) = state.db.get() {
+            let _ = conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time)
+                 VALUES (?1, 0, 0, '{}', ?2, ?3, '', '', ?4)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                    pending_config_json = excluded.pending_config_json,
+                    pending_expires_at = excluded.pending_expires_at,
+                    last_error = '',
+                    updated_time = excluded.updated_time",
+                params![node_id, cfg_json, pre_expires_at, pre_now],
+            );
+        }
+    }
+
     let resp = match state
         .ws
         .send_command(node_id, "FirewallApply", payload, Duration::from_secs(30))
@@ -762,9 +844,12 @@ pub async fn node_firewall_apply(
     if !resp.success {
         if let Ok(conn) = state.db.get() {
             let _ = conn.execute(
-                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, last_error, updated_time)
-                 VALUES (?1, 0, 0, '{}', '', ?2, ?3)
-                 ON CONFLICT(node_id) DO UPDATE SET last_error = excluded.last_error",
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_error, updated_time)
+                 VALUES (?1, 0, 0, '{}', '', 0, ?2, ?3)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                    pending_config_json = '',
+                    pending_expires_at = 0,
+                    last_error = excluded.last_error",
                 params![
                     node_id,
                     resp.message.chars().take(512).collect::<String>(),
@@ -787,7 +872,6 @@ pub async fn node_firewall_apply(
         });
 
     let now = Utc::now().timestamp_millis();
-    let cfg_json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into());
     let hash = sha256_hex(script.as_bytes());
     if let Ok(conn) = state.db.get() {
         if apply_res.pending_confirm {
@@ -878,10 +962,18 @@ pub async fn node_firewall_confirm(
     }
 
     let now = Utc::now().timestamp_millis();
+    let agent_confirmed_cfg: Option<FirewallConfig> = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("config"))
+        .and_then(|v| serde_json::from_value::<FirewallConfig>(v.clone()).ok());
     if let Ok(conn) = state.db.get() {
         // Read pending_config_json directly without applying panel wall-clock
         // expiry: the agent already validated the token and confirmed the plan,
-        // so >5s clock skew or late RPC arrival must not discard it.
+        // so >5s clock skew or late RPC arrival must not discard it. Fall back
+        // to the agent's returned confirmed config when pending_config_json was
+        // absent (e.g. FirewallApply response dropped mid-flight), and always
+        // UPSERT so a missing node_firewall row is never silently left uncreated.
         let pending_raw: Option<String> = conn
             .query_row(
                 "SELECT pending_config_json FROM node_firewall WHERE node_id = ?1",
@@ -891,14 +983,16 @@ pub async fn node_firewall_confirm(
             .optional()
             .ok()
             .flatten();
-        let pending_cfg: Option<FirewallConfig> = pending_raw
+        let effective_cfg: Option<FirewallConfig> = pending_raw
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|s| serde_json::from_str::<FirewallConfig>(s).ok());
-        if let Some(pending) = pending_cfg {
-            let pending_json = serde_json::to_string(&pending).unwrap_or_else(|_| "{}".into());
-            let hash = build_plan_from_config(&conn, node_id, &pending, false, 60, false)
+            .and_then(|s| serde_json::from_str::<FirewallConfig>(s).ok())
+            .or(agent_confirmed_cfg);
+        if let Some(confirmed_cfg) = effective_cfg {
+            let confirmed_json =
+                serde_json::to_string(&confirmed_cfg).unwrap_or_else(|_| "{}".into());
+            let hash = build_plan_from_config(&conn, node_id, &confirmed_cfg, false, 60, false)
                 .and_then(|(plan, _, _, _)| {
                     flyx_common::firewall::render_firewall_script(&plan)
                         .map_err(anyhow::Error::msg)
@@ -906,21 +1000,36 @@ pub async fn node_firewall_confirm(
                 .map(|script| sha256_hex(script.as_bytes()))
                 .unwrap_or_default();
             let _ = conn.execute(
-                "UPDATE node_firewall
-                 SET enabled = ?1, confirmed = 1, config_json = ?2, pending_config_json = '', pending_expires_at = 0, last_applied_hash = ?3, last_error = '', updated_time = ?4
-                 WHERE node_id = ?5",
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time)
+                 VALUES (?1, ?2, 1, ?3, '', 0, ?4, '', ?5)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    confirmed = 1,
+                    config_json = excluded.config_json,
+                    pending_config_json = '',
+                    pending_expires_at = 0,
+                    last_applied_hash = excluded.last_applied_hash,
+                    last_error = '',
+                    updated_time = excluded.updated_time",
                 params![
-                    if pending.enabled { 1 } else { 0 },
-                    pending_json,
+                    node_id,
+                    if confirmed_cfg.enabled { 1 } else { 0 },
+                    confirmed_json,
                     hash,
                     now,
-                    node_id
                 ],
             );
         } else {
             let _ = conn.execute(
-                "UPDATE node_firewall SET confirmed = 1, pending_config_json = '', pending_expires_at = 0, last_error = '', updated_time = ?1 WHERE node_id = ?2",
-                params![now, node_id],
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time)
+                 VALUES (?1, 1, 1, '{}', '', 0, '', '', ?2)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                    confirmed = 1,
+                    pending_config_json = '',
+                    pending_expires_at = 0,
+                    last_error = '',
+                    updated_time = excluded.updated_time",
+                params![node_id, now],
             );
         }
         record_audit(

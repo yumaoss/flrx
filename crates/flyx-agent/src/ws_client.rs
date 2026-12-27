@@ -1022,7 +1022,12 @@ async fn dispatch_command(
         },
         "FirewallConfirm" => match serde_json::from_value::<FirewallConfirmRequest>(cmd.data) {
             Ok(req) => match firewall.confirm(&req.token).await {
-                Ok(()) => ok_resp("FirewallConfirmResponse", "防火墙配置已确认并持久化", None, cmd.request_id),
+                Ok(confirmed_cfg) => ok_resp(
+                    "FirewallConfirmResponse",
+                    "防火墙配置已确认并持久化",
+                    Some(json!({ "confirmed": true, "config": confirmed_cfg })),
+                    cmd.request_id,
+                ),
                 Err(e) => err_resp("FirewallConfirmResponse", e.to_string(), cmd.request_id),
             },
             Err(e) => err_resp("FirewallConfirmResponse", format!("参数错误: {e}"), cmd.request_id),

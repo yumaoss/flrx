@@ -204,9 +204,26 @@ impl FirewallManager {
             .as_ref()
             .is_some_and(|p| p.config.enabled)
             && rt.pending.is_none();
-        let (pending_confirm, confirm_token, rollback_at_ms) = match &rt.pending {
-            Some(p) => (true, Some(p.token.clone()), Some(p.rollback_at_ms)),
-            None => (false, None, None),
+        let (pending_confirm, confirm_token, rollback_at_ms, active_config) = match &rt.pending {
+            Some(p) => (
+                true,
+                Some(p.token.clone()),
+                Some(p.rollback_at_ms),
+                Some(p.candidate_plan.config.clone()),
+            ),
+            None => (
+                false,
+                None,
+                None,
+                if table_active {
+                    rt.confirmed_plan
+                        .as_ref()
+                        .filter(|p| p.config.enabled)
+                        .map(|p| p.config.clone())
+                } else {
+                    None
+                },
+            ),
         };
         FirewallHostProbe {
             nft_available,
@@ -228,6 +245,7 @@ impl FirewallManager {
             other_nft_tables,
             can_takeover_external,
             last_error: rt.last_error.clone(),
+            active_config,
         }
     }
 
@@ -362,9 +380,9 @@ impl FirewallManager {
         })
     }
 
-    pub async fn confirm(&self, token: &str) -> Result<()> {
+    pub async fn confirm(&self, token: &str) -> Result<flyx_common::firewall::FirewallConfig> {
         let _guard = self.apply_mu.lock().await;
-        let snapshot = {
+        let (snapshot, confirmed_cfg) = {
             let rt = self.runtime.lock().await;
             let Some(pending) = &rt.pending else {
                 bail!("当前没有待确认的防火墙变更（可能已超时自动回滚或已确认）");
@@ -372,9 +390,12 @@ impl FirewallManager {
             if !constant_time_eq(pending.token.as_bytes(), token.trim().as_bytes()) {
                 bail!("确认令牌不匹配（规则已更新或已回滚）");
             }
-            PersistedFirewallState {
-                confirmed_plan: Some(pending.candidate_plan.clone()),
-            }
+            (
+                PersistedFirewallState {
+                    confirmed_plan: Some(pending.candidate_plan.clone()),
+                },
+                pending.candidate_plan.config.clone(),
+            )
         };
         // Persist first so a disk error keeps the pending timer alive instead of
         // silently losing confirmation state on restart.
@@ -386,7 +407,7 @@ impl FirewallManager {
             rt.last_error.clear();
         }
         info!("host firewall configuration confirmed and persisted");
-        Ok(())
+        Ok(confirmed_cfg)
     }
 
     pub async fn rollback(&self, token_opt: Option<&str>) -> Result<bool> {

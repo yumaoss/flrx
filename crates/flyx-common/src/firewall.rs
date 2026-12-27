@@ -207,6 +207,11 @@ pub struct FirewallHostProbe {
     pub can_takeover_external: bool,
     #[serde(default)]
     pub last_error: String,
+    /// Current effective host firewall config held by the agent (pending candidate
+    /// if awaiting confirmation, else active confirmed config). Allows the panel to
+    /// reconcile DB state if an apply/confirm response was lost mid-flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_config: Option<FirewallConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -935,9 +940,9 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         "    type filter hook input priority filter + 5; policy {};\n",
         cfg.input_policy
     ));
-    out.push_str("    ct state invalid drop\n");
     out.push_str("    iifname \"lo\" accept\n");
     out.push_str("    ct state established,related accept\n");
+    out.push_str("    ct state invalid drop\n");
     // Essential IPv6 NDP / PMTU / error ICMPv6 + link-local DHCPv6 client,
     // plus IPv4 PMTUD/error ICMP so disabling ping (`allow_icmp = false`)
     // never drops IPv4 frag-needed and causes TCP blackholes.
@@ -1024,8 +1029,8 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             cfg.mss_clamp, cfg.mss_clamp
         ));
     }
-    out.push_str("    ct state invalid drop\n");
     out.push_str("    ct state established,related accept\n");
+    out.push_str("    ct state invalid drop\n");
     if cfg.auto_allow_forwards {
         out.push_str(&format!(
             "    ct mark {FLYX_DNAT_MARK} ct status dnat ct state new accept\n"

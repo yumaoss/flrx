@@ -167,6 +167,15 @@ export function NodeFirewallModal({
   );
 
   const generation = useRef(0);
+  const confirmBannerRef = useRef<HTMLDivElement | null>(null);
+  const recoveryTimersRef = useRef<number[]>([]);
+
+  const clearRecoveryTimers = useCallback(() => {
+    for (const id of recoveryTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    recoveryTimersRef.current = [];
+  }, []);
 
   const hydrateConfig = useCallback((c: FirewallConfig) => {
     const normalized: FirewallConfig = {
@@ -236,6 +245,7 @@ export function NodeFirewallModal({
   );
 
   useEffect(() => {
+    clearRecoveryTimers();
     setData(null);
     setPendingToken(null);
     setRollbackAtMs(null);
@@ -245,8 +255,21 @@ export function NodeFirewallModal({
     void fetchStatus(node.id);
     return () => {
       generation.current++;
+      clearRecoveryTimers();
     };
-  }, [node?.id, fetchStatus]);
+  }, [node?.id, fetchStatus, clearRecoveryTimers]);
+
+  // Auto-scroll the 60s confirmation banner into view when it appears (e.g.
+  // after clicking "应用规则" at the bottom of a long rules list).
+  useEffect(() => {
+    if (!pendingToken) return;
+    window.requestAnimationFrame(() => {
+      confirmBannerRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    });
+  }, [pendingToken]);
 
   // Countdown tick while pending confirmation
   useEffect(() => {
@@ -454,14 +477,36 @@ export function NodeFirewallModal({
 
   const handleApply = async () => {
     if (!node) return;
+    clearRecoveryTimers();
     setBusy(true);
+    const nodeId = node.id;
+    const payload = buildPayloadConfig();
+    const scheduleReprobeAfterInterrupt = () => {
+      if (!payload.enabled) return;
+      for (const delayMs of [2500, 6500]) {
+        const timerId = window.setTimeout(() => {
+          void fetchStatus(nodeId, true);
+        }, delayMs);
+        recoveryTimersRef.current.push(timerId);
+      }
+    };
     try {
-      const payload = buildPayloadConfig();
-      const res = await applyNodeFirewall(node.id, payload, {
+      const res = await applyNodeFirewall(nodeId, payload, {
         confirmTimeoutSecs: 60,
       });
       if (res.code !== 0 || !res.data) {
-        toast.error(res.msg || "应用防火墙规则失败");
+        const msg = res.msg || "应用防火墙规则失败";
+        const mayBeMidFlightDisconnect =
+          payload.enabled &&
+          /中断|超时|timeout|502|503|504|离线|network|connection/i.test(msg);
+        if (mayBeMidFlightDisconnect) {
+          toast(
+            `${msg}；规则可能已在节点临时生效，正在自动重新探测以拉起确认倒计时…`,
+          );
+          scheduleReprobeAfterInterrupt();
+        } else {
+          toast.error(msg);
+        }
         return;
       }
       setPreviewScript(res.data.script ?? "");
@@ -476,10 +521,15 @@ export function NodeFirewallModal({
         toast.success(
           payload.enabled ? "防火墙规则已应用" : "宿主机防火墙已关闭并清理",
         );
-        await fetchStatus(node.id, true);
+        await fetchStatus(nodeId, true);
       }
     } catch {
-      toast.error("下发防火墙规则失败");
+      if (payload.enabled) {
+        toast("下发连接中断，规则可能已在节点临时生效，正在自动重新探测…");
+        scheduleReprobeAfterInterrupt();
+      } else {
+        toast.error("下发防火墙规则失败");
+      }
     } finally {
       setBusy(false);
     }
@@ -668,9 +718,20 @@ export function NodeFirewallModal({
                 />
               )}
 
+              {probe?.tableActive && !data?.enabled && !pendingToken && (
+                <Alert
+                  color="warning"
+                  description="检测到宿主机内核已有 table inet flyx_fw 在运行，但当前面板尚未记录其规则（通常来自旧版 Agent 持久化残留或下发时连接中断）。升级节点 Agent 后点击「刷新检测」可自动同步规则；也可直接在此重新配置应用，或点击下方「关闭并清理宿主机防火墙」。"
+                  title="宿主机规则与面板状态未同步"
+                />
+              )}
+
               {/* 60-second confirmation dead-man's switch banner */}
               {pendingToken && (
-                <div className="rounded-xl border-2 border-warning bg-warning-50/70 dark:bg-warning-900/20 p-3.5 space-y-3">
+                <div
+                  ref={confirmBannerRef}
+                  className="rounded-xl border-2 border-warning bg-warning-50/70 dark:bg-warning-900/20 p-3.5 space-y-3"
+                >
                   <div className="flex items-start gap-2.5">
                     <ShieldAlert className="h-5 w-5 text-warning shrink-0 mt-0.5" />
                     <div className="space-y-1">

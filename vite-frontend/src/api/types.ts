@@ -1109,6 +1109,7 @@ export interface FirewallHostProbe {
   otherNftTables: string[];
   canTakeoverExternal: boolean;
   lastError: string;
+  activeConfig?: FirewallConfig | null;
 }
 
 export interface FirewallSourceNodeOption {
