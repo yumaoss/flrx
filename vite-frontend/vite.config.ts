@@ -47,9 +47,11 @@ export default defineConfig({
       },
       workbox: {
         navigateFallback: "/index.html",
-        // Backend routes & status page must bypass the SPA offline shell fallback.
+        // Backend routes, status pages & embedded linkscope must bypass the SPA offline shell fallback.
         navigateFallbackDenylist: [
           /^\/status(\/|$)/,
+          /^\/status-preview(\/|$)/,
+          /^\/linkscope(\/|$)/,
           /^\/api(\/|$)/,
           /^\/flow(\/|$)/,
           /^\/system-info(\/|$)/,
