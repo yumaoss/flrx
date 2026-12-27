@@ -171,6 +171,8 @@ export function NodeFirewallModal({
   const generation = useRef(0);
   const confirmBannerRef = useRef<HTMLDivElement | null>(null);
   const recoveryTimersRef = useRef<number[]>([]);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
 
   const clearRecoveryTimers = useCallback(() => {
     for (const id of recoveryTimersRef.current) {
@@ -224,7 +226,7 @@ export function NodeFirewallModal({
           return;
         }
         setData(res.data);
-        onStatusChange?.(
+        onStatusChangeRef.current?.(
           nodeId,
           Boolean(res.data.enabled && res.data.confirmed),
         );
@@ -247,7 +249,7 @@ export function NodeFirewallModal({
         if (generation.current === cur) setLoading(false);
       }
     },
-    [hydrateConfig, onStatusChange],
+    [hydrateConfig],
   );
 
   useEffect(() => {
@@ -524,7 +526,7 @@ export function NodeFirewallModal({
       } else {
         setPendingToken(null);
         setRollbackAtMs(null);
-        onStatusChange?.(nodeId, Boolean(payload.enabled));
+        onStatusChangeRef.current?.(nodeId, Boolean(payload.enabled));
         toast.success(
           payload.enabled ? "防火墙规则已应用" : "宿主机防火墙已关闭并清理",
         );
@@ -553,7 +555,7 @@ export function NodeFirewallModal({
       }
       setPendingToken(null);
       setRollbackAtMs(null);
-      onStatusChange?.(node.id, true);
+      onStatusChangeRef.current?.(node.id, true);
       toast.success("防火墙规则已确认并持久化（重启后自动恢复）");
       await fetchStatus(node.id, true);
     } catch {

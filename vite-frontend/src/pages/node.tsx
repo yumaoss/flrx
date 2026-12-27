@@ -208,6 +208,32 @@ export default function NodePage({
   const [rollbackModalOpen, setRollbackModalOpen] = useState(false);
   const [tuneNode, setTuneNode] = useState<Node | null>(null);
   const [firewallNode, setFirewallNode] = useState<Node | null>(null);
+  const handleFirewallStatusChange = useCallback(
+    (nodeId: number, active: boolean) => {
+      setNodeList((prev) => {
+        const target = prev.find((n) => n.id === nodeId);
+
+        if (
+          !target ||
+          (Boolean(target.firewallEnabled) === active &&
+            Boolean(target.firewallConfirmed) === active)
+        ) {
+          return prev;
+        }
+
+        return prev.map((n) =>
+          n.id === nodeId
+            ? {
+                ...n,
+                firewallEnabled: active,
+                firewallConfirmed: active,
+              }
+            : n,
+        );
+      });
+    },
+    [],
+  );
   const [billingNode, setBillingNode] = useState<Node | null>(null);
   const [portMuxNode, setPortMuxNode] = useState<Node | null>(null);
   // The 分组 chip picked above the list ("" = all, "\u0000" = no group).
@@ -2528,19 +2554,7 @@ export default function NodePage({
       <NodeFirewallModal
         node={firewallNode}
         onClose={() => setFirewallNode(null)}
-        onStatusChange={(nodeId, active) =>
-          setNodeList((prev) =>
-            prev.map((n) =>
-              n.id === nodeId
-                ? {
-                    ...n,
-                    firewallEnabled: active,
-                    firewallConfirmed: active,
-                  }
-                : n,
-            ),
-          )
-        }
+        onStatusChange={handleFirewallStatusChange}
       />
       <NodePortMuxModal
         node={portMuxNode}
