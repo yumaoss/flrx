@@ -240,7 +240,13 @@ export const updateNodeBilling = (data: {
 export const updateNode = (data: NodeMutationPayload) =>
   Network.post("/node/update", data, { timeout: SYNC_TIMEOUT });
 /** Outcome of uninstalling the agent while deleting a server. */
-export type NodeUninstallOutcome = "done" | "pending" | "unsupported";
+/**
+ * "done": agent accepted the uninstall now. "pending": agent
+ * offline or uninstall failed — a tombstone is recorded and the
+ * agent is told to uninstall itself on its next connection.
+ * "none": no uninstall was requested (or external node).
+ */
+export type NodeUninstallOutcome = "done" | "pending" | "none" | "unsupported";
 export interface NodeDeleteResult {
   uninstall?: NodeUninstallOutcome;
   /** Agent tune restore was partial during uninstall. */

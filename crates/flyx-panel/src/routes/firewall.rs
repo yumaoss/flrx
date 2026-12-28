@@ -1008,6 +1008,34 @@ fn background_sync_block_reason(
     None
 }
 
+/// Persist a background-sync failure into `last_error`, merged
+/// with the panel's source warnings and any preserved notice —
+/// the same treatment the agent-returned failure branch gets.
+/// Transport errors (send/timeout/offline), render/serialization
+/// errors, and plan-build errors used to propagate with `?`
+/// only, leaving `last_error` showing a stale success while the
+/// confirmed firewall silently stopped syncing.
+fn store_background_sync_last_error(
+    state: &AppState,
+    node_id: i64,
+    message: &str,
+    source_warnings: &[String],
+) {
+    if let Ok(conn) = state.db.get() {
+        let existing = load_firewall_row(&conn, node_id)
+            .map(|r| r.last_error)
+            .unwrap_or_default();
+        let stored = merge_preserved_notices(
+            merge_warning_text(Some(message.to_string()), source_warnings),
+            &existing,
+        );
+        let _ = conn.execute(
+            "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
+            params![stored.chars().take(512).collect::<String>(), node_id],
+        );
+    }
+}
+
 /// Sync a node's already-confirmed host firewall (no confirmation prompt) when
 /// managed inbound ports, forwards, or referenced node IPs change, or on reconnect.
 pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> Result<()> {
@@ -1017,21 +1045,36 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
     let (mut plan, panel_cfg, mut source_warnings) = {
-        let conn = state.db.get()?;
-        let row = load_firewall_row(&conn, node_id)?;
-        if !row.enabled || !row.confirmed || row.pending_config.is_some() {
-            return Ok(());
+        let built = (|| -> Result<Option<_>> {
+            let conn = state.db.get()?;
+            let row = load_firewall_row(&conn, node_id)?;
+            if !row.enabled || !row.confirmed || row.pending_config.is_some() {
+                return Ok(None);
+            }
+            let (plan, _, _, _, source_warnings) = build_plan_from_config(
+                &conn,
+                node_id,
+                &row.config,
+                false,
+                DEFAULT_CONFIRM_TIMEOUT_SECS,
+                // Background sync never carries the SSH-lockout waiver.
+                false,
+            )?;
+            Ok(Some((plan, row.config, source_warnings)))
+        })();
+        match built {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                store_background_sync_last_error(
+                    state,
+                    node_id,
+                    &format!("后台同步防火墙失败：{e}"),
+                    &[],
+                );
+                return Err(e);
+            }
         }
-        let (plan, _, _, _, source_warnings) = build_plan_from_config(
-            &conn,
-            node_id,
-            &row.config,
-            false,
-            DEFAULT_CONFIRM_TIMEOUT_SECS,
-            // Background sync never carries the SSH-lockout waiver.
-            false,
-        )?;
-        (plan, row.config, source_warnings)
     };
     if plan.config.enabled {
         let (probe, probe_error) = match state
@@ -1095,25 +1138,35 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
         if let Some(reason) =
             background_sync_block_reason(&plan.config, probe.as_ref(), probe_error.as_deref())
         {
-            if let Ok(conn) = state.db.get() {
-                let existing = load_firewall_row(&conn, node_id)
-                    .map(|r| r.last_error)
-                    .unwrap_or_default();
-                let stored = merge_preserved_notices(
-                    merge_warning_text(Some(reason.clone()), &source_warnings),
-                    &existing,
-                );
-                let _ = conn.execute(
-                    "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
-                    params![stored.chars().take(512).collect::<String>(), node_id],
-                );
-            }
+            store_background_sync_last_error(state, node_id, &reason, &source_warnings);
             return Err(anyhow!(reason));
         }
     }
-    let script = render_firewall_script(&plan)?;
+    let script = match render_firewall_script(&plan) {
+        Ok(script) => script,
+        Err(e) => {
+            store_background_sync_last_error(
+                state,
+                node_id,
+                &format!("后台同步防火墙失败：渲染防火墙脚本失败：{e}"),
+                &source_warnings,
+            );
+            return Err(e);
+        }
+    };
     let hash = sha256_hex(script.as_bytes());
-    let payload = serde_json::to_value(&plan)?;
+    let payload = match serde_json::to_value(&plan) {
+        Ok(payload) => payload,
+        Err(e) => {
+            store_background_sync_last_error(
+                state,
+                node_id,
+                &format!("后台同步防火墙失败：序列化防火墙计划失败：{e}"),
+                &source_warnings,
+            );
+            return Err(e.into());
+        }
+    };
     match state
         .ws
         .send_command(node_id, "FirewallApply", payload, Duration::from_secs(30))
@@ -1151,22 +1204,22 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
             Ok(())
         }
         Ok(resp) => {
-            if let Ok(conn) = state.db.get() {
-                let existing = load_firewall_row(&conn, node_id)
-                    .map(|r| r.last_error)
-                    .unwrap_or_default();
-                let stored = merge_preserved_notices(
-                    merge_warning_text(Some(resp.message.clone()), &source_warnings),
-                    &existing,
-                );
-                let _ = conn.execute(
-                    "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
-                    params![stored.chars().take(512).collect::<String>(), node_id],
-                );
-            }
+            store_background_sync_last_error(state, node_id, &resp.message, &source_warnings);
             Err(anyhow!(resp.message))
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            // Transport failure (offline / send failed / timeout /
+            // interrupted): same last_error treatment as an
+            // agent-returned failure, merged with source warnings
+            // and preserved notices.
+            store_background_sync_last_error(
+                state,
+                node_id,
+                &format!("后台同步防火墙失败：{e}"),
+                &source_warnings,
+            );
+            Err(e)
+        }
     }
 }
 
@@ -2559,4 +2612,85 @@ mod tests {
             "已采纳 agent 已确认的防火墙配置（与面板原配置不一致，未后台推回旧配置）";
         assert!(merge_preserved_notices(String::new(), adopted).contains(adopted));
     }
+
+    #[tokio::test]
+    async fn background_sync_transport_failure_writes_last_error() {
+        let (pool, jwt) = init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = crate::config::PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: "test-jwt-secret".into(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let fw_cfg = FirewallConfig {
+            enabled: true,
+            input_policy: "accept".into(),
+            forward_policy: "accept".into(),
+            rules: vec![FirewallRule {
+                id: "r1".into(),
+                name: "partial-source".into(),
+                enabled: true,
+                action: "accept".into(),
+                protocol: "tcp".into(),
+                port: "443".into(),
+                sources: vec!["1.2.3.4".into()],
+                // Referenced node 99 does not exist: partial
+                // source warning must ride along in last_error.
+                source_node_ids: vec![99],
+                resolved_sources: vec![],
+                rate_limit: None,
+            }],
+            ..Default::default()
+        };
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (1, 'n1', 's1', '192.0.2.1', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, last_applied_hash, last_error, updated_time)
+                 VALUES (1, 1, 1, ?1, '', '', ?2, 0)",
+                params![
+                    serde_json::to_string(&fw_cfg).unwrap(),
+                    "待确认防火墙配置引用的来源节点 9 已变更，确认后将自动按最新 IP 重新同步"
+                ],
+            )
+            .unwrap();
+        }
+        // Online session with a dead receiver: send_command fails
+        // at the transport layer for both probe and apply.
+        let rx = state.ws.insert_test_session(1, "s1").await;
+        drop(rx);
+        let err = sync_node_firewall_if_confirmed(&state, 1).await.unwrap_err();
+        assert!(err.to_string().contains("发送 WebSocket 消息失败"), "{err}");
+        let last_error: String = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT last_error FROM node_firewall WHERE node_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(last_error.contains("后台同步防火墙失败"), "{last_error}");
+        assert!(last_error.contains("发送 WebSocket 消息失败"), "{last_error}");
+        assert!(last_error.contains("无可用 IP"), "{last_error}");
+        // Preserved notice is merged in, not cleared.
+        assert!(
+            last_error.contains("已变更，确认后将自动按最新 IP 重新同步"),
+            "{last_error}"
+        );
+    }
+
 }

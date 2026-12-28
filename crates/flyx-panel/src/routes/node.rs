@@ -794,27 +794,35 @@ fn uninstall_tune_partial_warning(data: Option<&Value>, message: &str) -> Option
     Some(warning.chars().take(512).collect())
 }
 
+/// `(is_external, secret)` for a node about to be deleted, or
+/// `None` when the row does not exist. The secret is needed to
+/// record a pending-uninstall tombstone (see
+/// `crate::pending_uninstall`) when the agent cannot be
+/// uninstalled synchronously.
+fn node_delete_info(state: &AppState, id: i64) -> Option<(bool, String)> {
+    let conn = state.db.get().ok()?;
+    conn.query_row(
+        "SELECT COALESCE(forward_mode, 'agent') = 'external', secret FROM node WHERE id = ?1",
+        params![id],
+        |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, String>(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
-    let is_external = state
-        .db
-        .get()
-        .ok()
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
-                params![id],
-                |r| r.get::<_, i64>(0),
-            )
-            .ok()
-        })
-        .unwrap_or(0)
-        != 0;
-    let uninstall = !is_external && bool_field(&req, &["uninstall"], false);
     if id <= 0 {
         return err_msg("服务器ID不能为空");
     }
-    let mut outcome = if is_external { "none" } else { "done" };
+    let info = node_delete_info(&state, id);
+    let is_external = info.as_ref().map(|(ext, _)| *ext).unwrap_or(false);
+    let uninstall = !is_external && bool_field(&req, &["uninstall"], false);
+    // "done" only when the agent actually accepted the uninstall;
+    // a delete that never asked for one reports "none".
+    let mut outcome = "none";
+    let mut pending_reason: Option<String> = None;
     let mut nft_clear_error: Option<String> = None;
     let mut tune_partial = false;
     let mut warnings: Vec<String> = Vec::new();
@@ -825,6 +833,7 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
             .await
         {
             Ok(resp) if resp.success => {
+                outcome = "done";
                 // Surface a partial tune restore instead of
                 // reporting a clean uninstall.
                 if let Some(w) =
@@ -835,18 +844,24 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
                 }
             }
             Ok(resp) => {
-                outcome = "pending";
-                warnings.push(format!("agent 卸载未完成：{}", resp.message));
+                pending_reason = Some(resp.message.clone());
+                warnings.push(format!(
+                    "agent 卸载未完成：{}；已安排在它下次连接面板时自动卸载",
+                    resp.message
+                ));
                 nft_clear_error = Some(resp.message);
             }
             Err(e) => {
-                outcome = "pending";
-                warnings.push(format!("agent 卸载未完成：{e}"));
+                pending_reason = Some(e.to_string());
+                warnings.push(format!(
+                    "agent 卸载未完成：{e}；已安排在它下次连接面板时自动卸载"
+                ));
                 nft_clear_error = Some(e.to_string());
             }
         }
     } else if uninstall {
-        outcome = "pending";
+        pending_reason = Some("服务器离线".to_string());
+        warnings.push("服务器离线，已安排 agent 在下次连接面板时自动卸载".to_string());
     } else if state.ws.is_node_online(id).await {
         // Report clear failure: the agent may retain forward /
         // firewall / kernel nft rules for a node the panel is
@@ -860,11 +875,48 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
         }
     }
 
+    // A pending uninstall is only promised when its tombstone is
+    // recorded in the same transaction that deletes the node row.
+    // If that cannot be arranged (no such node, empty secret,
+    // encryption failure), keep the row — deleting it would lose
+    // the secret and strand the agent with no way to uninstall.
+    let tombstone = match &pending_reason {
+        Some(reason) => {
+            let prepared = info
+                .as_ref()
+                .ok_or_else(|| "服务器不存在".to_string())
+                .and_then(|(_, secret)| {
+                    crate::pending_uninstall::prepare(&state.master_key, id, secret, reason)
+                });
+            match prepared {
+                Ok(t) => {
+                    outcome = "pending";
+                    Some(t)
+                }
+                Err(e) => {
+                    return err_code(
+                        -2,
+                        format!(
+                            "agent 尚未卸载，且无法安排下次连接时卸载（{e}），已保留服务器记录；请重试，或取消勾选卸载后删除并在该机手动清理 agent"
+                        ),
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+
+    let clear_key_id = if tombstone.is_none() {
+        info.as_ref()
+            .map(|(_, secret)| flyx_common::crypto::ws_auth_key_id(secret))
+    } else {
+        None
+    };
     let sibling_nodes = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        match delete_node_rows(&mut conn, id) {
+        match delete_node_rows(&mut conn, id, tombstone.as_ref(), clear_key_id.as_deref()) {
             Ok(sibs) => sibs,
             Err(e) => return err_code(-2, format!("删除服务器数据失败: {e}")),
         }
@@ -903,7 +955,12 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
     let mut warnings: Vec<String> = Vec::new();
 
     for id in ids {
-        if uninstall && state.ws.is_node_online(id).await {
+        let info = node_delete_info(&state, id);
+        // External nodes have no agent: never count them pending.
+        let uninstall_this =
+            uninstall && !info.as_ref().map(|(ext, _)| *ext).unwrap_or(false);
+        let mut pending_reason: Option<String> = None;
+        if uninstall_this && state.ws.is_node_online(id).await {
             match state
                 .ws
                 .send_command(id, "UninstallAgent", json!({}), Duration::from_secs(8))
@@ -921,20 +978,25 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
                     }
                 }
                 Ok(resp) => {
-                    pending += 1;
+                    pending_reason = Some(resp.message.clone());
                     clear_failed += 1;
                     clear_errors.push(format!("节点 {id}: {}", resp.message));
-                    warnings.push(format!("节点 {id}: agent 卸载未完成：{}", resp.message));
+                    warnings.push(format!(
+                        "节点 {id}: agent 卸载未完成：{}；已安排在它下次连接面板时自动卸载",
+                        resp.message
+                    ));
                 }
                 Err(e) => {
-                    pending += 1;
+                    pending_reason = Some(e.to_string());
                     clear_failed += 1;
                     clear_errors.push(format!("节点 {id}: {e}"));
-                    warnings.push(format!("节点 {id}: agent 卸载未完成：{e}"));
+                    warnings.push(format!(
+                        "节点 {id}: agent 卸载未完成：{e}；已安排在它下次连接面板时自动卸载"
+                    ));
                 }
             }
-        } else if uninstall {
-            pending += 1;
+        } else if uninstall_this {
+            pending_reason = Some("服务器离线".to_string());
         } else if state.ws.is_node_online(id).await {
             if let Err(e) = clear_node_nftables(&state, id).await {
                 tracing::warn!(node_id = id, %e, "clear node nftables on batch delete failed");
@@ -945,13 +1007,49 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
                 ));
             }
         }
+        // Same rule as single delete: "pending" is only counted
+        // when the tombstone commits with the row deletion. If it
+        // cannot be arranged, keep the row so the secret (and the
+        // chance to uninstall later) is not lost.
+        let tombstone = match &pending_reason {
+            Some(reason) => {
+                let prepared = info
+                    .as_ref()
+                    .ok_or_else(|| "服务器不存在".to_string())
+                    .and_then(|(_, secret)| {
+                        crate::pending_uninstall::prepare(&state.master_key, id, secret, reason)
+                    });
+                match prepared {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        failed += 1;
+                        clear_failed += 1;
+                        clear_errors.push(format!("节点 {id}: {e}"));
+                        warnings.push(format!(
+                            "节点 {id}: agent 尚未卸载且无法安排下次连接时卸载（{e}），已保留服务器记录"
+                        ));
+                        continue;
+                    }
+                }
+            }
+            None => None,
+        };
+        let clear_key_id = if tombstone.is_none() {
+            info.as_ref()
+                .map(|(_, secret)| flyx_common::crypto::ws_auth_key_id(secret))
+        } else {
+            None
+        };
         let mut was_deleted = false;
         let sibling_nodes = {
             if let Ok(mut conn) = state.db.get() {
-                match delete_node_rows(&mut conn, id) {
+                match delete_node_rows(&mut conn, id, tombstone.as_ref(), clear_key_id.as_deref()) {
                     Ok(sibs) => {
                         deleted += 1;
                         was_deleted = true;
+                        if tombstone.is_some() {
+                            pending += 1;
+                        }
                         sibs
                     }
                     Err(_) => {
@@ -964,6 +1062,9 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
                 Vec::new()
             }
         };
+        if !was_deleted {
+            continue;
+        }
         state.live_store.remove(id).await;
         state.latency_cache.write().await.remove(&id);
         state.nft_sync_locks.write().await.remove(&id);
@@ -973,12 +1074,7 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
                 let _ = sync_node_nft_forwards(&state, sib).await;
             }
         }
-        if was_deleted {
-            crate::routes::firewall::spawn_sync_firewalls_referencing_node(
-                state.clone(),
-                id,
-            );
-        }
+        crate::routes::firewall::spawn_sync_firewalls_referencing_node(state.clone(), id);
     }
     state.invalidate_public_status_cache().await;
     ok(json!({
@@ -994,8 +1090,21 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
     }))
 }
 
-fn delete_node_rows(conn: &mut rusqlite::Connection, node_id: i64) -> rusqlite::Result<Vec<i64>> {
+fn delete_node_rows(
+    conn: &mut rusqlite::Connection,
+    node_id: i64,
+    tombstone: Option<&crate::pending_uninstall::PreparedTombstone>,
+    clear_key_id: Option<&str>,
+) -> rusqlite::Result<Vec<i64>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // The pending-uninstall promise commits (or rolls back) with
+    // the row deletion; a delete without a pending uninstall
+    // clears any stale tombstone so a kept agent is never
+    // uninstalled by a superseded decision.
+    match tombstone {
+        Some(t) => crate::pending_uninstall::record_in_tx(&tx, node_id, t)?,
+        None => crate::pending_uninstall::clear_in_tx(&tx, node_id, clear_key_id)?,
+    }
     let orphan_fids: Vec<i64> = tx
         .prepare("SELECT DISTINCT forward_id FROM forward_port WHERE node_id = ?1")?
         .query_map(params![node_id], |r| r.get(0))?
@@ -3301,4 +3410,133 @@ mod upgrade_tests {
         let trap = script.find("trap on_exit EXIT").unwrap();
         assert!(backup < download && download < trap);
     }
+
+    fn delete_test_state() -> AppState {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = crate::config::PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: "test-jwt-secret".into(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        AppState::new(cfg, pool, jwt)
+    }
+
+    fn insert_delete_test_node(state: &AppState, id: i64, secret: &str, external: bool) {
+        let conn = state.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, created_time, forward_mode)
+             VALUES (?1, 'n', ?2, '192.0.2.1', 0, ?3)",
+            params![id, secret, if external { "external" } else { "agent" }],
+        )
+        .unwrap();
+    }
+
+    fn tombstone_count(state: &AppState) -> i64 {
+        state
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM pending_agent_uninstall", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn offline_uninstall_delete_records_tombstone() {
+        let state = delete_test_state();
+        insert_delete_test_node(&state, 1, "secret-offline-1", false);
+        let resp = node_delete(
+            State(state.clone()),
+            Json(json!({ "id": 1, "uninstall": true })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert_eq!(resp.0.data.unwrap()["uninstall"], "pending");
+        // Node row gone, but the promise is backed by a tombstone
+        // the reconnecting agent can authenticate against.
+        let conn = state.db.get().unwrap();
+        let nodes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM node WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(nodes, 0);
+        let key_id = flyx_common::crypto::ws_auth_key_id("secret-offline-1");
+        let found = crate::pending_uninstall::lookup_by_key_id(
+            &conn,
+            &state.master_key,
+            &state.jwt_secret,
+            &key_id,
+        )
+        .expect("tombstone must survive the node-row delete");
+        assert_eq!(found.node_id, 1);
+        assert_eq!(found.secret, "secret-offline-1");
+    }
+
+    #[tokio::test]
+    async fn delete_without_uninstall_reports_none_and_clears_stale_tombstone() {
+        let state = delete_test_state();
+        insert_delete_test_node(&state, 2, "secret-keep-2", false);
+        // Stale tombstone from a superseded decision.
+        {
+            let mut conn = state.db.get().unwrap();
+            let prepared = crate::pending_uninstall::prepare(
+                &state.master_key,
+                2,
+                "secret-keep-2",
+                "offline",
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            crate::pending_uninstall::record_in_tx(&tx, 2, &prepared).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(tombstone_count(&state), 1);
+        let resp = node_delete(
+            State(state.clone()),
+            Json(json!({ "id": 2, "uninstall": false })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        // Not "done": no uninstall was requested or performed.
+        assert_eq!(resp.0.data.unwrap()["uninstall"], "none");
+        assert_eq!(tombstone_count(&state), 0);
+    }
+
+    #[tokio::test]
+    async fn batch_delete_pending_only_for_agent_nodes() {
+        let state = delete_test_state();
+        insert_delete_test_node(&state, 3, "secret-batch-3", false);
+        insert_delete_test_node(&state, 4, "secret-ext-4", true);
+        let resp = node_batch_delete(
+            State(state.clone()),
+            Json(json!({ "ids": [3, 4], "uninstall": true })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let data = resp.0.data.unwrap();
+        assert_eq!(data["deleted"], 2);
+        // External node has no agent: not counted pending.
+        assert_eq!(data["pending"], 1);
+        assert_eq!(tombstone_count(&state), 1);
+    }
+
+    #[tokio::test]
+    async fn uninstall_delete_of_missing_node_fails_honestly() {
+        let state = delete_test_state();
+        let resp = node_delete(
+            State(state.clone()),
+            Json(json!({ "id": 99, "uninstall": true })),
+        )
+        .await;
+        assert_ne!(resp.0.code, 0);
+        assert_eq!(tombstone_count(&state), 0);
+    }
+
 }
