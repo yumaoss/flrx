@@ -7753,28 +7753,56 @@ const EXTRA_PROTECTED_PATHS: &[&str] = &[
     "tls.reality.handshake", "tls.insecure",
 ];
 
+/// Go `encoding/json` field-name folding: `foldName(x) ==
+/// foldName(y)` is identical to `bytes.EqualFold(x, y)`, i.e.
+/// Unicode SimpleFold equivalence, not just ASCII case. Every
+/// canonical field name compared here is ASCII, and the only
+/// non-ASCII runes in an ASCII letter's SimpleFold cycle are
+/// `ſ` (U+017F, folds with `s`/`S`) and `K` (U+212A KELVIN
+/// SIGN, folds with `k`/`K`) — digits, `_` and the remaining
+/// ASCII letters have no non-ASCII fold partners — so folding
+/// those two plus ASCII case is the complete equivalence for
+/// comparisons against the canonical tables. Without it,
+/// `{"ſettings": {"clientſ": [...]}}` or `{"networK": ...}`
+/// would slip past exact/ASCII-case checks while the kernel
+/// still applies them to the managed field.
+fn go_json_fold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'ſ' | 'S' => 's',
+            'K' | 'K' => 'k',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn go_json_fold_eq(a: &str, b: &str) -> bool {
+    go_json_fold(a) == go_json_fold(b)
+}
+
 /// Canonical spelling of the protected path `path` hits
-/// (case-insensitive prefix match), for error messages that
-/// name the managed field even when extra used a case variant
-/// (`realitySettings.Dest` -> `realitySettings.dest`).
+/// (Go-fold prefix match), for error messages that
+/// name the managed field even when extra used a case/fold
+/// variant (`realitySettings.Dest` -> `realitySettings.dest`).
 fn extra_protected_canonical(path: &str) -> Option<&'static str> {
-    let path = path.to_ascii_lowercase();
+    let path = go_json_fold(path);
     EXTRA_PROTECTED_PATHS.iter().copied().find(|p| {
-        let p = p.to_ascii_lowercase();
+        let p = go_json_fold(p);
         path == p || path.starts_with(&format!("{p}."))
     })
 }
 
 fn extra_path_protected(path: &str) -> bool {
-    // Case-insensitive: both kernels decode JSON with Go's
+    // Fold-insensitive: both kernels decode JSON with Go's
     // encoding/json, whose field matching falls back to a
-    // case-insensitive match, so `{"Port": 1234}` or
-    // `{"settings": {"Clients": [...]}}` would override the
+    // SimpleFold match, so `{"Port": 1234}`,
+    // `{"settings": {"Clients": [...]}}` or
+    // `{"ſettings": {"clientſ": [...]}}` would override the
     // managed field at the kernel while slipping past an
     // exact-case protected check here.
-    let path = path.to_ascii_lowercase();
+    let path = go_json_fold(path);
     EXTRA_PROTECTED_PATHS.iter().any(|p| {
-        let p = p.to_ascii_lowercase();
+        let p = go_json_fold(p);
         path == p || path.starts_with(&format!("{p}."))
     })
 }
@@ -7847,6 +7875,24 @@ fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec
         if allowed.contains(&key.as_str())
             || (kernel_type == "singbox" && SINGBOX_LISTEN_KEYS.contains(&key.as_str()))
         {
+            continue;
+        }
+        // A Go-fold variant of an allowed key (`ſettings`,
+        // `networK`, `tlſ`) is not the allowed key here, but
+        // the kernel would apply it as one; name the canonical
+        // spelling instead of a bare whitelist refusal.
+        if let Some(canon) = allowed
+            .iter()
+            .chain(
+                SINGBOX_LISTEN_KEYS
+                    .iter()
+                    .filter(|_| kernel_type == "singbox"),
+            )
+            .find(|c| go_json_fold_eq(c, key))
+        {
+            issues.push(format!(
+                "高级配置键名 {key} 大小写不规范（内核 JSON 解码大小写不敏感，会与标准字段分叉），请使用标准键名 {canon} 或删除该字段"
+            ));
             continue;
         }
         if proto == "shadowsocks"
@@ -8263,7 +8309,7 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
     for key in obj.keys() {
         if let Some(&canon) = CANONICAL_SENSITIVE_TOP_KEYS
             .iter()
-            .find(|&&c| c.eq_ignore_ascii_case(key) && c != key.as_str())
+            .find(|&&c| go_json_fold_eq(c, key) && c != key.as_str())
         {
             issues.push(format!(
                 "高级配置键名 {key} 大小写不规范，请使用标准键名 {canon}"
@@ -8272,7 +8318,7 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
     }
     if let Some(settings_obj) = obj.get("settings").and_then(|v| v.as_object()) {
         for key in settings_obj.keys() {
-            if key.eq_ignore_ascii_case("fallbacks") && key != "fallbacks" {
+            if go_json_fold_eq(key, "fallbacks") && key != "fallbacks" {
                 issues.push(format!(
                     "高级配置 settings.{key} 大小写不规范，请使用标准键名 settings.fallbacks"
                 ));
@@ -8281,7 +8327,7 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
     }
     if let Some(sniff_obj) = obj.get("sniffing").and_then(|v| v.as_object()) {
         for key in sniff_obj.keys() {
-            if key.eq_ignore_ascii_case("enabled") && key != "enabled" {
+            if go_json_fold_eq(key, "enabled") && key != "enabled" {
                 issues.push(format!(
                     "高级配置 sniffing.{key} 大小写不规范，请使用标准键名 sniffing.enabled"
                 ));
@@ -11347,7 +11393,7 @@ fn extra_object_field_issues(
             None => {
                 if let Some((canon, _)) = fields
                     .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                    .find(|(name, _)| go_json_fold_eq(name, key))
                 {
                     issues.push((
                         format!(
@@ -11369,6 +11415,284 @@ fn extra_object_field_issues(
 }
 
 
+/// Array-of-object expert channels: finalmask masks
+/// (`{type, settings}`, settings deep-checked per mask type)
+/// and customSockopt entries (`{system, network, type, level,
+/// opt, value}`, every field a string). A scalar element or a
+/// mistyped known field refuses the whole config at the kernel
+/// decoder; a case/fold variant (`Type`, `Level`, `ſettings`)
+/// forks the same way as in the parent tables, so it blocks,
+/// while a truly unknown element key stays a notice (Xray
+/// ignores it). Null field values read as unset, as elsewhere.
+#[allow(clippy::too_many_arguments)]
+fn extra_array_object_issues(
+    path: &str,
+    items: &[Value],
+    fields: &[(&str, &str)],
+    is_finalmask: bool,
+    tables: &[(&str, &[&str])],
+    type_checks: &[(&str, &str)],
+    issues: &mut Vec<(String, bool)>,
+    depth: usize,
+) {
+    for (i, item) in items.iter().enumerate() {
+        let Some(map) = item.as_object() else {
+            issues.push((
+                format!(
+                    "高级配置 {path}[{i}] 必须是 JSON 对象（当前类型为 {}），内核会拒绝该配置，请删除或修正",
+                    value_type_name(item)
+                ),
+                true,
+            ));
+            continue;
+        };
+        for (key, child_value) in map {
+            let child = format!("{path}[{i}].{key}");
+            match fields.iter().find(|(name, _)| *name == key.as_str()) {
+                Some((_, want)) => {
+                    if child_value.is_null() {
+                        continue;
+                    }
+                    if !extra_value_type_ok(child_value, want) {
+                        issues.push((
+                            format!(
+                                "高级配置 {child} 类型不合法（应为 {}，当前类型为 {}），内核会拒绝该配置",
+                                extra_type_label(want),
+                                value_type_name(child_value)
+                            ),
+                            true,
+                        ));
+                    }
+                }
+                None => {
+                    if child_value.is_null() {
+                        continue;
+                    }
+                    if let Some((canon, _)) = fields
+                        .iter()
+                        .find(|(name, _)| go_json_fold_eq(name, key))
+                    {
+                        issues.push((
+                            format!(
+                                "高级配置键名 {child} 大小写不规范（内核 JSON 解码大小写不敏感，会与标准字段分叉），请使用标准键名 {path}[{i}].{canon} 或删除该字段"
+                            ),
+                            true,
+                        ));
+                    } else {
+                        issues.push((
+                            format!(
+                                "高级配置含未知嵌套字段 {child}，Xray 多半会忽略它（不会生效），请删除或修正拼写"
+                            ),
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+        // finalmask settings content, per mask type.
+        if is_finalmask {
+            if let (Some(mask_type), Some(settings)) = (
+                map.get("type").and_then(|v| v.as_str()),
+                map.get("settings").and_then(|v| v.as_object()),
+            ) {
+                finalmask_settings_issues(
+                    &format!("{path}[{i}].settings"),
+                    mask_type,
+                    settings,
+                    tables,
+                    type_checks,
+                    issues,
+                    depth + 1,
+                );
+            }
+        }
+    }
+}
+
+/// Recursively check one Xray sub-block interior against the
+/// existing known-field tables, addressed by template path
+/// (`streamSettings.wsSettings`, `streamSettings.sockopt`,
+/// `streamSettings.finalmask.quicParams`, ...): mistyped
+/// known fields (integer fields included, via the same
+/// `type_checks` kinds), case/fold variants of known fields
+/// and mistyped header-map values block; truly unknown keys
+/// stay notices. This is what reaches the interiors the flat
+/// tables cannot name: `downloadSettings` sub-blocks (flat
+/// and inside `xhttpSettings.extra`, recursing through a
+/// nested `xhttpSettings.extra.downloadSettings` again) and
+/// finalmask `tlsConfig` / `quicConfig` objects. A
+/// `downloadSettings` template's sub-blocks map back to their
+/// `streamSettings.*` templates; every other child recurses
+/// by template-path extension (`tlsSettings.echSockopt`,
+/// `sockopt.happyEyeballs`, `xhttpSettings.extra`,
+/// `finalmask.quicParams.udpHop`, ...). Protected paths are
+/// not re-applied here: the actual path is a downstream /
+/// mask interior, not the panel-managed top-level block, so
+/// e.g. a download `tlsSettings.serverName` is a legitimate
+/// expert field that still gets its type checked.
+#[allow(clippy::too_many_arguments)]
+fn extra_deep_block_issues(
+    path: &str,
+    template: &str,
+    map: &serde_json::Map<String, Value>,
+    tables: &[(&str, &[&str])],
+    type_checks: &[(&str, &str)],
+    issues: &mut Vec<(String, bool)>,
+    depth: usize,
+) {
+    if depth > 32 {
+        issues.push((
+            format!("高级配置嵌套过深（{path} 超过 32 层）"),
+            true,
+        ));
+        return;
+    }
+    let Some(known) = tables
+        .iter()
+        .find(|(parent, _)| *parent == template)
+        .map(|(_, known)| *known)
+    else {
+        return;
+    };
+    const CUSTOM_SOCKOPT_FIELDS: &[(&str, &str)] = &[
+        ("system", "string"),
+        ("network", "string"),
+        ("type", "string"),
+        ("level", "string"),
+        ("opt", "string"),
+        ("value", "string"),
+    ];
+    for (key, child_value) in map {
+        if child_value.is_null() {
+            continue;
+        }
+        let child = format!("{path}.{key}");
+        if !known.contains(&key.as_str()) {
+            if let Some(canon) =
+                known.iter().find(|k| go_json_fold_eq(k, key))
+            {
+                issues.push((
+                    format!(
+                        "高级配置键名 {child} 大小写不规范（内核 JSON 解码大小写不敏感，会与标准字段分叉），请使用标准键名 {path}.{canon} 或删除该字段"
+                    ),
+                    true,
+                ));
+            } else {
+                issues.push((
+                    format!(
+                        "高级配置含未知嵌套字段 {child}，Xray 多半会忽略它（不会生效），请删除或修正拼写"
+                    ),
+                    false,
+                ));
+            }
+            continue;
+        }
+        let template_child = format!("{template}.{key}");
+        if let Some(want) = type_checks
+            .iter()
+            .find(|(p, _)| *p == template_child.as_str())
+            .map(|(_, want)| *want)
+        {
+            if !extra_value_type_ok(child_value, want) {
+                issues.push((
+                    format!(
+                        "高级配置 {child} 类型不合法（应为 {}，当前类型为 {}），内核会拒绝该配置",
+                        extra_type_label(want),
+                        value_type_name(child_value)
+                    ),
+                    true,
+                ));
+            }
+        }
+        // Header map values: map[string]string, except the TCP
+        // header request/response maps (map[string]*StringList).
+        if key == "headers" {
+            if let Some(headers) = child_value.as_object() {
+                let list_ok = template.contains("tcpSettings.header");
+                for (name, value) in headers {
+                    let ok = value.is_string()
+                        || (list_ok
+                            && value.as_array().is_some_and(|items| {
+                                items.iter().all(|i| i.is_string())
+                            }));
+                    if !ok {
+                        issues.push((
+                            format!(
+                                "高级配置 {child}.{name} 必须是{}（当前类型为 {}）",
+                                if list_ok {
+                                    "字符串或字符串数组"
+                                } else {
+                                    "字符串"
+                                },
+                                value_type_name(value)
+                            ),
+                            true,
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+        if key == "customSockopt" {
+            if let Some(items) = child_value.as_array() {
+                extra_array_object_issues(
+                    &child,
+                    items,
+                    CUSTOM_SOCKOPT_FIELDS,
+                    false,
+                    tables,
+                    type_checks,
+                    issues,
+                    depth + 1,
+                );
+            }
+            continue;
+        }
+        if template == "streamSettings.finalmask"
+            && matches!(key.as_str(), "tcp" | "udp")
+        {
+            if let Some(items) = child_value.as_array() {
+                extra_array_object_issues(
+                    &child,
+                    items,
+                    &[("type", "string"), ("settings", "object")],
+                    true,
+                    tables,
+                    type_checks,
+                    issues,
+                    depth + 1,
+                );
+            }
+            continue;
+        }
+        let child_template =
+            if tables.iter().any(|(p, _)| *p == template_child.as_str()) {
+                Some(template_child)
+            } else if template.ends_with("downloadSettings") {
+                let candidate = format!("streamSettings.{key}");
+                tables
+                    .iter()
+                    .any(|(p, _)| *p == candidate.as_str())
+                    .then_some(candidate)
+            } else {
+                None
+            };
+        if let (Some(child_template), Some(child_map)) =
+            (child_template, child_value.as_object())
+        {
+            extra_deep_block_issues(
+                &child,
+                &child_template,
+                child_map,
+                tables,
+                type_checks,
+                issues,
+                depth + 1,
+            );
+        }
+    }
+}
+
 /// Deep-check one finalmask element's `settings` object
 /// against its mask type's known fields (Project X FinalMask
 /// docs). A mistyped known field (`fragment.packets: 1`,
@@ -11376,11 +11700,15 @@ fn extra_object_field_issues(
 /// case variant (`Packets`) refuses/forks at the kernel, so
 /// both block; unknown keys stay notices and an unknown mask
 /// type is left alone (a newer kernel may know it).
+#[allow(clippy::too_many_arguments)]
 fn finalmask_settings_issues(
     path: &str,
     mask_type: &str,
     settings: &serde_json::Map<String, Value>,
+    tables: &[(&str, &[&str])],
+    type_checks: &[(&str, &str)],
     issues: &mut Vec<(String, bool)>,
+    depth: usize,
 ) {
     // header-custom packet entries (TCP clients/servers/errors
     // are arrays of arrays of these, UDP client/server flat).
@@ -11516,12 +11844,42 @@ fn finalmask_settings_issues(
             };
             for (entry_path, entry) in groups {
                 match entry.as_object() {
-                    Some(entry_map) => extra_object_field_issues(
-                        &entry_path,
-                        entry_map,
-                        entry_fields,
-                        issues,
-                    ),
+                    Some(entry_map) => {
+                        extra_object_field_issues(
+                            &entry_path,
+                            entry_map,
+                            entry_fields,
+                            issues,
+                        );
+                        // xdns resolver interiors: tlsConfig is
+                        // a TLS config (tlsSettings table),
+                        // quicConfig a QUIC params object
+                        // (quicParams table).
+                        if mask_type == "xdns" && *key == "resolvers" {
+                            for (cfg_key, template) in [
+                                ("tlsConfig", "streamSettings.tlsSettings"),
+                                (
+                                    "quicConfig",
+                                    "streamSettings.finalmask.quicParams",
+                                ),
+                            ] {
+                                if let Some(cfg) = entry_map
+                                    .get(cfg_key)
+                                    .and_then(|v| v.as_object())
+                                {
+                                    extra_deep_block_issues(
+                                        &format!("{entry_path}.{cfg_key}"),
+                                        template,
+                                        cfg,
+                                        tables,
+                                        type_checks,
+                                        issues,
+                                        depth + 1,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     None => issues.push((
                         format!(
                             "高级配置 {entry_path} 必须是 JSON 对象（当前类型为 {}），内核会拒绝该配置，请删除或修正",
@@ -11534,6 +11892,21 @@ fn finalmask_settings_issues(
         }
     }
     if mask_type == "realm" {
+        // realm tlsConfig is a TLS config: check its interior
+        // against the tlsSettings table.
+        if let Some(cfg) =
+            settings.get("tlsConfig").and_then(|v| v.as_object())
+        {
+            extra_deep_block_issues(
+                &format!("{path}.tlsConfig"),
+                "streamSettings.tlsSettings",
+                cfg,
+                tables,
+                type_checks,
+                issues,
+                depth + 1,
+            );
+        }
         if let Some(port_mapping) =
             settings.get("portMapping").and_then(|v| v.as_object())
         {
@@ -11704,7 +12077,7 @@ fn extra_nested_issues_parts(
                 // only a notice.
                 if let Some(canon) = known
                     .iter()
-                    .find(|k| k.eq_ignore_ascii_case(key))
+                    .find(|k| go_json_fold_eq(k, key))
                 {
                     issues.push((
                         format!(
@@ -11890,12 +12263,18 @@ fn extra_nested_issues_parts(
         ("multiplex.padding", "bool"), ("multiplex.brutal.enabled", "bool"),
         ("udp_over_tcp.enabled", "bool"), ("sniffing.enabled", "bool"),
         ("sniffing.metadataOnly", "bool"), ("sniffing.fakeDns", "bool"),
+        ("sniffing.routeOnly", "bool"),
         ("streamSettings.realitySettings.show", "bool"),
         ("streamSettings.grpcSettings.multiMode", "bool"),
         ("streamSettings.wsSettings.acceptProxyProtocol", "bool"),
         ("streamSettings.httpupgradeSettings.acceptProxyProtocol", "bool"),
         ("streamSettings.tcpSettings.acceptProxyProtocol", "bool"),
         ("streamSettings.tlsSettings.rejectUnknownSni", "bool"),
+        // Protected at the top level (type loop skips them
+        // there); listed so downloadSettings / tlsConfig
+        // interiors reuse the same table.
+        ("streamSettings.tlsSettings.allowInsecure", "bool"),
+        ("streamSettings.sockopt.acceptProxyProtocol", "bool"),
         ("ignore_client_bandwidth", "bool"),
         ("zero_rtt_handshake", "bool"), ("quic", "bool"),
         ("reuse_addr", "bool"), ("tcp_fast_open", "bool"),
@@ -11939,7 +12318,7 @@ fn extra_nested_issues_parts(
         ("bbr_profile", "string"), ("congestion_control", "string"),
         ("quic_congestion_control", "string"),
         ("auth_timeout", "string"), ("heartbeat", "string"),
-        ("network", "string"), ("stack", "string"),
+        ("network", "string-list"), ("stack", "string"),
         ("fallback_delay", "string"), ("listen_interface", "string"),
         ("bind_interface", "string"), ("netns", "string"),
         ("udp_timeout", "string"),
@@ -11988,6 +12367,8 @@ fn extra_nested_issues_parts(
         ("streamSettings.tlsSettings.maxVersion", "string"),
         ("streamSettings.tlsSettings.cipherSuites", "string"),
         ("streamSettings.realitySettings.dest", "string"),
+        ("streamSettings.realitySettings.privateKey", "string"),
+        ("streamSettings.tlsSettings.serverName", "string"),
         ("streamSettings.realitySettings.minClientVer", "string"),
         ("streamSettings.realitySettings.maxClientVer", "string"),
         ("streamSettings.realitySettings.spiderX", "string"),
@@ -11998,7 +12379,6 @@ fn extra_nested_issues_parts(
         ("streamSettings.xhttpSettings.path", "string"),
         ("streamSettings.xhttpSettings.host", "string"),
         ("streamSettings.xhttpSettings.mode", "string"),
-        ("streamSettings.xhttpSettings.xPaddingObfsMode", "string"),
         ("streamSettings.xhttpSettings.xPaddingKey", "string"),
         ("streamSettings.xhttpSettings.xPaddingHeader", "string"),
         ("streamSettings.xhttpSettings.xPaddingPlacement", "string"),
@@ -12095,7 +12475,7 @@ fn extra_nested_issues_parts(
         ("streamSettings.xhttpSettings.scMaxEachPostBytes", "number-or-string"),
         ("streamSettings.xhttpSettings.scMinPostsIntervalMs", "number-or-string"),
         ("streamSettings.xhttpSettings.scStreamUpServerSecs", "range-signed"),
-        ("tls.alpn", "string-array"),
+        ("tls.alpn", "string-list"),
         ("sniffing.destOverride", "string-array"),
         ("sniffing.domainsExcluded", "string-array"),
         ("sniffing.ipsExcluded", "string-array"),
@@ -12307,24 +12687,18 @@ fn extra_nested_issues_parts(
             }
         }
     }
-    // Array-of-object expert channels: finalmask masks
-    // (`{type, settings}`, settings deep-checked per mask
-    // type below) and customSockopt entries
-    // (`{system, network, type, level, opt, value}`, every
-    // field a string). A scalar element or a mistyped known
-    // field refuses the whole config at the kernel decoder;
-    // a case variant (`Type`, `Level`) forks the same way as
-    // in the parent tables above, so it blocks, while a
-    // truly unknown element key stays a notice (Xray ignores
-    // it). Null field values read as unset, as elsewhere.
-    for (path, fields) in [
+    // Array-of-object expert channels: finalmask masks and
+    // customSockopt entries (extra_array_object_issues).
+    for (path, fields, is_finalmask) in [
         (
             "streamSettings.finalmask.tcp",
             &[("type", "string"), ("settings", "object")][..],
+            true,
         ),
         (
             "streamSettings.finalmask.udp",
             &[("type", "string"), ("settings", "object")][..],
+            true,
         ),
         (
             "streamSettings.sockopt.customSockopt",
@@ -12336,6 +12710,7 @@ fn extra_nested_issues_parts(
                 ("opt", "string"),
                 ("value", "string"),
             ][..],
+            false,
         ),
         (
             "streamSettings.tlsSettings.echSockopt.customSockopt",
@@ -12347,84 +12722,60 @@ fn extra_nested_issues_parts(
                 ("opt", "string"),
                 ("value", "string"),
             ][..],
+            false,
         ),
     ] {
         let Some(items) = lookup(path).and_then(|v| v.as_array()) else {
             continue;
         };
-        for (i, item) in items.iter().enumerate() {
-            let Some(map) = item.as_object() else {
-                issues.push((
-                    format!(
-                        "高级配置 {path}[{i}] 必须是 JSON 对象（当前类型为 {}），内核会拒绝该配置，请删除或修正",
-                        value_type_name(item)
-                    ),
-                    true,
-                ));
+        extra_array_object_issues(
+            path,
+            items,
+            fields,
+            is_finalmask,
+            tables,
+            type_checks,
+            &mut issues,
+            0,
+        );
+    }
+    // downloadSettings interiors: the flat tables above name
+    // the download block's own keys and scalar types, but its
+    // sub-blocks (wsSettings / tlsSettings / sockopt / xmux
+    // via a nested xhttpSettings / finalmask, and every
+    // sibling sub-block) were unchecked inside. Recurse into
+    // each exact sub-block with its streamSettings template;
+    // a nested xhttpSettings.extra.downloadSettings recurses
+    // again from there. The download root itself is not
+    // rechecked (the tables loop already named its unknown /
+    // variant keys), and a fold-variant sub-block key
+    // (`wsSettingſ`) already blocked there.
+    if kernel_type == "xray" {
+        for root in [
+            "streamSettings.xhttpSettings.downloadSettings",
+            "streamSettings.xhttpSettings.extra.downloadSettings",
+        ] {
+            let Some(map) = lookup(root).and_then(|v| v.as_object())
+            else {
                 continue;
             };
-            for (key, child_value) in map {
-                let child = format!("{path}[{i}].{key}");
-                match fields.iter().find(|(name, _)| *name == key.as_str()) {
-                    Some((_, want)) => {
-                        if child_value.is_null() {
-                            continue;
-                        }
-                        let ok = match *want {
-                            "object" => child_value.is_object(),
-                            _ => child_value.is_string(),
-                        };
-                        if !ok {
-                            issues.push((
-                                format!(
-                                    "高级配置 {child} 类型不合法（应为 {}，当前类型为 {}），内核会拒绝该配置",
-                                    if *want == "object" {
-                                        "JSON 对象"
-                                    } else {
-                                        "字符串"
-                                    },
-                                    value_type_name(child_value)
-                                ),
-                                true,
-                            ));
-                        }
-                    }
-                    None => {
-                        if child_value.is_null() {
-                            continue;
-                        }
-                        if let Some((canon, _)) = fields
-                            .iter()
-                            .find(|(name, _)| name.eq_ignore_ascii_case(key))
-                        {
-                            issues.push((
-                                format!(
-                                    "高级配置键名 {child} 大小写不规范（内核 JSON 解码大小写不敏感，会与标准字段分叉），请使用标准键名 {path}[{i}].{canon} 或删除该字段"
-                                ),
-                                true,
-                            ));
-                        } else {
-                            issues.push((
-                                format!(
-                                    "高级配置含未知嵌套字段 {child}，Xray 多半会忽略它（不会生效），请删除或修正拼写"
-                                ),
-                                false,
-                            ));
-                        }
-                    }
+            for (key, value) in map {
+                if value.is_null() {
+                    continue;
                 }
-            }
-            // finalmask settings content, per mask type.
-            if path.starts_with("streamSettings.finalmask.") {
-                if let (Some(mask_type), Some(settings)) = (
-                    map.get("type").and_then(|v| v.as_str()),
-                    map.get("settings").and_then(|v| v.as_object()),
-                ) {
-                    finalmask_settings_issues(
-                        &format!("{path}[{i}].settings"),
-                        mask_type,
-                        settings,
+                let template = format!("streamSettings.{key}");
+                if !tables.iter().any(|(p, _)| *p == template.as_str()) {
+                    continue;
+                }
+                if let Some(sub) = value.as_object() {
+                    extra_deep_block_issues(
+                        &format!("{root}.{key}"),
+                        &template,
+                        sub,
+                        tables,
+                        type_checks,
                         &mut issues,
+                        1,
                     );
                 }
             }
@@ -25714,6 +26065,450 @@ mod tests {
                       json!({ "streamSettings": { "realitySettings": {
                           "show": false, "xver": 0, "maxTimeDiff": 60000 } } }))
         .is_ok());
+    }
+
+    #[test]
+    fn extra_deep_type_checks_round6() {
+        let check = |kernel: &str,
+                     proto: &str,
+                     transport: Value,
+                     security: Value,
+                     extra: Value| {
+            validate_inbound_combo_pub(
+                kernel, proto, &transport, &security, &json!({}), &extra,
+            )
+        };
+        let tcp = json!({ "type": "tcp" });
+        let none = json!({ "type": "none" });
+        let tls = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
+        let xh = json!({ "type": "xhttp", "path": "/xh" });
+
+        // P2-1: xhttpSettings.xPaddingObfsMode is a bool only
+        // (the contradictory string table entry made every
+        // value refuse).
+        for good in [json!(true), json!(false)] {
+            assert!(check("xray", "vless", xh.clone(), none.clone(),
+                          json!({ "streamSettings": { "xhttpSettings":
+                              { "xPaddingObfsMode": good } } }))
+            .is_ok());
+        }
+        for bad in [json!("x"), json!(1), json!(["x"])] {
+            let e = check("xray", "vless", xh.clone(), none.clone(),
+                          json!({ "streamSettings": { "xhttpSettings":
+                              { "xPaddingObfsMode": bad } } }))
+            .unwrap_err();
+            assert!(e.contains("xPaddingObfsMode"), "{e}");
+        }
+        // P2-1: sing-box network is Listable[string].
+        for (network, blocking) in [
+            (json!("tcp"), false),
+            (json!(["tcp", "udp"]), false),
+            (json!([1]), true),
+            (json!(["tcp", 1]), true),
+            (json!(1), true),
+            (json!({ "a": 1 }), true),
+            (json!(true), true),
+        ] {
+            let issues = extra_nested_issues_parts(
+                "singbox", "shadowsocks", "tcp", "none",
+                &json!({ "network": network }),
+            );
+            assert_eq!(
+                issues.iter().any(|(r, b)| *b && r.contains("network")),
+                blocking,
+                "{network}: {issues:#?}"
+            );
+        }
+        assert!(validate_inbound_combo_pub(
+            "singbox", "shadowsocks", &tcp, &none,
+            &json!({ "method": "aes-256-gcm", "password": "pw" }),
+            &json!({ "network": ["tcp", "udp"] }),
+        )
+        .is_ok());
+        // P2-1: sing-box tls.alpn is Listable[string]; the
+        // Xray tlsSettings.alpn []string form is unchanged.
+        for good in [json!("h2"), json!(["h2", "http/1.1"])] {
+            assert!(check("singbox", "vless", tcp.clone(), tls.clone(),
+                          json!({ "tls": { "alpn": good } }))
+            .is_ok());
+        }
+        for bad in [json!(1), json!([1]), json!(["h2", 1]),
+                    json!({ "a": 1 })] {
+            let e = check("singbox", "vless", tcp.clone(), tls.clone(),
+                          json!({ "tls": { "alpn": bad } }))
+            .unwrap_err();
+            assert!(e.contains("tls.alpn"), "{e}");
+        }
+        let e = check("xray", "vless", tcp.clone(), tls.clone(),
+                      json!({ "streamSettings": { "tlsSettings":
+                          { "alpn": "h2" } } }))
+        .unwrap_err();
+        assert!(e.contains("tlsSettings.alpn"), "{e}");
+        assert!(check("xray", "vless", tcp.clone(), tls.clone(),
+                      json!({ "streamSettings": { "tlsSettings":
+                          { "alpn": ["h2"] } } }))
+        .is_ok());
+
+        // P2-2: downloadSettings sub-block interiors (flat),
+        // checked against the existing tables recursively.
+        let dl = |v: Value| {
+            json!({ "streamSettings": { "xhttpSettings":
+                { "downloadSettings": v } } })
+        };
+        let dle = |v: Value| {
+            json!({ "streamSettings": { "xhttpSettings":
+                { "extra": { "downloadSettings": v } } } })
+        };
+        // Legitimate full download block, every sub-block.
+        assert!(check("xray", "vless", xh.clone(), none.clone(), dl(json!({
+            "address": "cdn.example.com", "port": 443,
+            "network": "ws", "security": "tls",
+            "wsSettings": { "path": "/ws", "host": "cdn.example.com",
+                "headers": { "X-Test": "y" }, "maxEarlyData": 2048,
+                "acceptProxyProtocol": false, "heartbeatPeriod": 30 },
+            "tlsSettings": { "serverName": "cdn.example.com",
+                "alpn": ["h2"], "allowInsecure": false,
+                "fingerprint": "chrome",
+                "echSockopt": { "mark": 7, "tcpFastOpen": true,
+                    "happyEyeballs": { "prioritizeIPv6": true,
+                        "tryDelayMs": 250, "interleave": 2,
+                        "maxConcurrentTry": 4 },
+                    "customSockopt": [{ "system": "linux",
+                        "network": "tcp", "type": "int",
+                        "level": "6", "opt": "1", "value": "1" }] } },
+            "sockopt": { "mark": 7, "tcpFastOpen": 256,
+                "acceptProxyProtocol": false,
+                "trustedXForwardedFor": ["X-Forwarded-For"],
+                "happyEyeballs": { "tryDelayMs": 250 },
+                "customSockopt": [{ "system": "linux",
+                    "network": "tcp", "type": "str", "level": "6",
+                    "opt": "13", "value": "bbr" }] },
+            "grpcSettings": { "serviceName": "svc",
+                "multiMode": true, "authority": "cdn.example.com" },
+            "realitySettings": { "dest": "cdn.example.com:443",
+                "serverNames": ["cdn.example.com"],
+                "shortIds": ["abcd"], "privateKey": "k",
+                "show": false, "xver": 0 },
+            "httpupgradeSettings": { "path": "/up",
+                "host": "cdn.example.com",
+                "headers": { "X-Test": "y" } },
+            "tcpSettings": { "header": { "type": "http",
+                "request": { "method": "GET", "path": ["/"],
+                    "headers": { "Host": ["cdn.example.com"] } },
+                "response": { "status": "200",
+                    "headers": { "Content-Type": ["text/html"] } } } },
+            "kcpSettings": { "mtu": 1350, "tti": 50,
+                "header": { "type": "srtp" } },
+            "quicSettings": { "security": "aes-128-gcm", "key": "k",
+                "header": { "type": "srtp" } },
+            "dsSettings": { "path": "/ds" },
+            "xhttpSettings": { "path": "/xh",
+                "xPaddingObfsMode": true,
+                "xmux": { "maxConcurrency": "16-32",
+                    "hKeepAlivePeriod": -1 },
+                "extra": { "scMaxBufferedPosts": 30,
+                    "xmux": { "maxConnections": 0 },
+                    "downloadSettings": {
+                        "address": "cdn2.example.com", "port": 443,
+                        "wsSettings": { "path": "/ws2" } } } },
+            "finalmask": {
+                "tcp": [{ "type": "fragment", "settings": {
+                    "packets": "tlshello",
+                    "lengths": ["100-200"] } }],
+                "udp": [
+                    { "type": "realm", "settings": {
+                        "url": "realm://public@h/id",
+                        "tlsConfig": {
+                            "serverName": "cdn.example.com",
+                            "alpn": ["h2"],
+                            "allowInsecure": false } } },
+                    { "type": "xdns", "settings": {
+                        "resolvers": [{ "addrs": ["udp://8.8.8.8:53"],
+                            "worker": 32,
+                            "tlsConfig": { "fingerprint": "chrome" },
+                            "quicConfig": { "maxIdleTimeout": 30,
+                                "udpHop": { "ports": "20000-50000",
+                                    "interval": "5-10" } } }] } },
+                ],
+                "quicParams": { "congestion": "bbr",
+                    "maxIdleTimeout": 30,
+                    "udpHop": { "ports": "20000-50000" } } }
+        })))
+        .is_ok());
+        for (bad, needle) in [
+            (json!({ "wsSettings": { "path": 1 } }), "wsSettings.path"),
+            (json!({ "wsSettings": { "Path": "/x" } }), "wsSettings.path"),
+            (json!({ "wsSettings": { "maxEarlyData": -1 } }), "maxEarlyData"),
+            (json!({ "wsSettings": { "maxEarlyData": 1.5 } }), "maxEarlyData"),
+            (json!({ "wsSettings": { "maxEarlyData": "1" } }), "maxEarlyData"),
+            (json!({ "wsSettings": { "headers": { "X-Test": 1 } } }), "wsSettings.headers"),
+            (json!({ "wsSettings": { "headers": { "X-Test": ["y"] } } }), "wsSettings.headers"),
+            (json!({ "wsSettings": { "acceptProxyProtocol": "x" } }), "acceptProxyProtocol"),
+            (json!({ "tlsSettings": { "alpn": "h2" } }), "tlsSettings.alpn"),
+            (json!({ "tlsSettings": { "alpn": [1] } }), "tlsSettings.alpn"),
+            (json!({ "tlsSettings": { "serverName": 1 } }), "tlsSettings.serverName"),
+            (json!({ "tlsSettings": { "ServerName": "x" } }), "tlsSettings.serverName"),
+            (json!({ "tlsSettings": { "allowInsecure": "x" } }), "allowInsecure"),
+            (json!({ "tlsSettings": { "fingerprint": 1 } }), "fingerprint"),
+            (json!({ "tlsSettings": { "echSockopt": { "mark": "7" } } }), "echSockopt.mark"),
+            (json!({ "tlsSettings": { "echSockopt": { "happyEyeballs": { "tryDelayMs": 1.5 } } } }), "tryDelayMs"),
+            (json!({ "tlsSettings": { "echSockopt": { "customSockopt": [{ "level": 6 }] } } }), "customSockopt[0].level"),
+            (json!({ "sockopt": { "mark": -1 } }), "sockopt.mark"),
+            (json!({ "sockopt": { "mark": 1.5 } }), "sockopt.mark"),
+            (json!({ "sockopt": { "Mark": 7 } }), "sockopt.mark"),
+            (json!({ "sockopt": { "tcpFastOpen": "yes" } }), "tcpFastOpen"),
+            (json!({ "sockopt": { "acceptProxyProtocol": "x" } }), "acceptProxyProtocol"),
+            (json!({ "sockopt": { "trustedXForwardedFor": "X-Forwarded-For" } }), "trustedXForwardedFor"),
+            (json!({ "sockopt": { "happyEyeballs": { "interleave": true } } }), "interleave"),
+            (json!({ "sockopt": { "customSockopt": [{ "Level": "6" }] } }), "customSockopt[0].level"),
+            (json!({ "xhttpSettings": { "xmux": { "maxConcurrency": true } } }), "xmux.maxConcurrency"),
+            (json!({ "xhttpSettings": { "xmux": { "hKeepAlivePeriod": 1.5 } } }), "hKeepAlivePeriod"),
+            (json!({ "xhttpSettings": { "xmux": { "MaxConcurrency": 1 } } }), "xmux.maxConcurrency"),
+            (json!({ "xhttpSettings": { "extra": { "xmux": { "maxConnections": -1 } } } }), "xmux.maxConnections"),
+            (json!({ "xhttpSettings": { "extra": { "scMaxBufferedPosts": 1.5 } } }), "scMaxBufferedPosts"),
+            (json!({ "xhttpSettings": { "extra": { "xPaddingObfsMode": "x" } } }), "xPaddingObfsMode"),
+            (json!({ "finalmask": { "tcp": [{ "type": "fragment", "settings": { "packets": 1 } }] } }), "settings.packets"),
+            (json!({ "finalmask": { "quicParams": { "maxIdleTimeout": "30" } } }), "maxIdleTimeout"),
+            (json!({ "finalmask": { "quicParams": { "udpHop": { "ports": 1234 } } } }), "udpHop.ports"),
+            (json!({ "finalmask": { "udp": [{ "type": "noise", "settings": { "noise": [{ "rand": true }] } }] } }), "noise[0].rand"),
+            (json!({ "grpcSettings": { "serviceName": 1 } }), "serviceName"),
+            (json!({ "realitySettings": { "xver": -1 } }), "realitySettings.xver"),
+            (json!({ "realitySettings": { "privateKey": 1 } }), "privateKey"),
+            (json!({ "httpupgradeSettings": { "path": 1 } }), "httpupgradeSettings.path"),
+            (json!({ "tcpSettings": { "header": { "request": { "method": 1 } } } }), "request.method"),
+            (json!({ "tcpSettings": { "header": { "request": { "headers": { "Host": 1 } } } } }), "request.headers"),
+            (json!({ "kcpSettings": { "mtu": "1350" } }), "kcpSettings.mtu"),
+            (json!({ "quicSettings": { "key": 1 } }), "quicSettings.key"),
+            (json!({ "dsSettings": { "path": 1 } }), "dsSettings.path"),
+            // Recursive downloadSettings inside the nested
+            // xhttpSettings.extra / flat xhttpSettings.
+            (json!({ "xhttpSettings": { "extra": { "downloadSettings": { "wsSettings": { "path": 1 } } } } }), "wsSettings.path"),
+            (json!({ "xhttpSettings": { "extra": { "downloadSettings": { "sockopt": { "mark": "7" } } } } }), "sockopt.mark"),
+            (json!({ "xhttpSettings": { "downloadSettings": { "tlsSettings": { "fingerprint": 1 } } } }), "fingerprint"),
+            (json!({ "xhttpSettings": { "extra": { "downloadSettings": { "port": "443" } } } }), "downloadSettings.port"),
+        ] {
+            let e = check("xray", "vless", xh.clone(), none.clone(),
+                          dl(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        // Same interiors via xhttpSettings.extra.downloadSettings.
+        for (bad, needle) in [
+            (json!({ "wsSettings": { "maxEarlyData": "1" } }), "maxEarlyData"),
+            (json!({ "tlsSettings": { "alpn": [1] } }), "tlsSettings.alpn"),
+            (json!({ "sockopt": { "mark": 1.5 } }), "sockopt.mark"),
+            (json!({ "xhttpSettings": { "xmux": { "hKeepAlivePeriod": "0" } } }), "hKeepAlivePeriod"),
+            (json!({ "finalmask": { "quicParams": { "debug": "x" } } }), "quicParams.debug"),
+        ] {
+            let e = check("xray", "vless", xh.clone(), none.clone(),
+                          dle(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        // Truly unknown keys inside a download sub-block stay
+        // precheck notices.
+        let issues = extra_nested_issues_parts(
+            "xray", "vless", "xhttp", "none",
+            &dl(json!({ "wsSettings": { "bogus": 1 } })),
+        );
+        assert!(
+            issues.iter().any(|(r, b)| !b && r.contains("wsSettings.bogus")),
+            "{issues:#?}"
+        );
+
+        // P2-2: finalmask realm.tlsConfig (tlsSettings table)
+        // and xdns resolvers[].tlsConfig / quicConfig
+        // (quicParams table), at the top level too.
+        let fm = |v: Value| json!({ "streamSettings": { "finalmask": v } });
+        assert!(check("xray", "vless", tcp.clone(), none.clone(), fm(json!({
+            "udp": [
+                { "type": "realm", "settings": {
+                    "url": "realm://public@h/id",
+                    "tlsConfig": { "serverName": "a.example.com",
+                        "alpn": ["h2"], "allowInsecure": false,
+                        "echSockopt": { "mark": 7 } } } },
+                { "type": "xdns", "settings": {
+                    "resolvers": [{ "addrs": ["udp://8.8.8.8:53"],
+                        "tlsConfig": { "fingerprint": "chrome" },
+                        "quicConfig": { "congestion": "bbr",
+                            "brutalUp": "60 mbps",
+                            "udpHop": { "ports": "20000-50000",
+                                "interval": "5-10" },
+                            "maxIdleTimeout": 30 } }] } },
+            ]
+        })))
+        .is_ok());
+        for (bad, needle) in [
+            (json!({ "udp": [{ "type": "realm", "settings": { "tlsConfig": { "serverName": 1 } } }] }), "tlsConfig.serverName"),
+            (json!({ "udp": [{ "type": "realm", "settings": { "tlsConfig": { "alpn": "h2" } } }] }), "tlsConfig.alpn"),
+            (json!({ "udp": [{ "type": "realm", "settings": { "tlsConfig": { "ServerName": "x" } } }] }), "tlsConfig.serverName"),
+            (json!({ "udp": [{ "type": "realm", "settings": { "tlsConfig": { "echSockopt": { "mark": "7" } } } }] }), "echSockopt.mark"),
+            (json!({ "udp": [{ "type": "xdns", "settings": { "resolvers": [{ "tlsConfig": { "fingerprint": 1 } }] } }] }), "tlsConfig.fingerprint"),
+            (json!({ "udp": [{ "type": "xdns", "settings": { "resolvers": [{ "tlsConfig": { "alpn": [1] } }] } }] }), "tlsConfig.alpn"),
+            (json!({ "udp": [{ "type": "xdns", "settings": { "resolvers": [{ "quicConfig": { "maxIdleTimeout": -1 } }] } }] }), "quicConfig.maxIdleTimeout"),
+            (json!({ "udp": [{ "type": "xdns", "settings": { "resolvers": [{ "quicConfig": { "maxIdleTimeout": 1.5 } }] } }] }), "quicConfig.maxIdleTimeout"),
+            (json!({ "udp": [{ "type": "xdns", "settings": { "resolvers": [{ "quicConfig": { "udpHop": { "ports": 1234 } } }] } }] }), "udpHop.ports"),
+            (json!({ "udp": [{ "type": "xdns", "settings": { "resolvers": [{ "quicConfig": { "MaxIdleTimeout": 1 } }] } }] }), "quicConfig.maxIdleTimeout"),
+            (json!({ "udp": [{ "type": "xdns", "settings": { "resolvers": [{ "quicConfig": { "debug": "x" } }] } }] }), "quicConfig.debug"),
+        ] {
+            let e = check("xray", "vless", tcp.clone(), none.clone(),
+                          fm(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        // Unknown tlsConfig keys stay notices.
+        let issues = extra_nested_issues_parts(
+            "xray", "vless", "tcp", "none",
+            &fm(json!({ "udp": [{ "type": "realm", "settings": {
+                "tlsConfig": { "bogus": 1 } } }] })),
+        );
+        assert!(
+            issues.iter().any(|(r, b)| !b && r.contains("tlsConfig.bogus")),
+            "{issues:#?}"
+        );
+
+        // P2-3: Go JSON Unicode fold (ſ->s, K->k) cannot
+        // bypass protected / known-field comparisons.
+        assert!(go_json_fold_eq("ſettings", "settings"));
+        assert!(go_json_fold_eq("networK", "network"));
+        assert!(go_json_fold_eq("S", "ſ"));
+        assert!(go_json_fold_eq("K", "K"));
+        assert!(!go_json_fold_eq("pâth", "path"));
+        assert!(!go_json_fold_eq("ı", "i"));
+        // Protected paths under fold variants.
+        for (kernel, proto, transport, security, extra, needle) in [
+            ("xray", "vless", tcp.clone(), none.clone(),
+             json!({ "ſettings": { "clients": [{ "id": "x" }] } }),
+             "settings.clients"),
+            ("xray", "vless", tcp.clone(), none.clone(),
+             json!({ "settings": { "clientſ": [{ "id": "x" }] } }),
+             "settings.clients"),
+            ("xray", "vless", tcp.clone(), none.clone(),
+             json!({ "ſtreamSettings": { "network": "ws" } }),
+             "streamSettings.network"),
+            ("xray", "vless", tcp.clone(), none.clone(),
+             json!({ "streamSettingſ": { "ſockopt":
+                 { "acceptProxyProtocol": true } } }),
+             "streamSettings.sockopt.acceptProxyProtocol"),
+            ("xray", "vless", tcp.clone(),
+             json!({ "type": "reality", "sni": "a.example.com",
+                 "realityDest": "a.example.com:443",
+                 "realityPrivateKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                 "realityShortIds": ["abcd"] }),
+             json!({ "streamSettings": { "realitySettings":
+                 { "deſt": "b.example.com:443" } } }),
+             "realitySettings.dest"),
+            ("xray", "vless", tcp.clone(),
+             json!({ "type": "reality", "sni": "a.example.com",
+                 "realityDest": "a.example.com:443",
+                 "realityPrivateKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                 "realityShortIds": ["abcd"] }),
+             json!({ "streamSettings": { "realitySettings":
+                 { "ſhortIds": ["ef01"] } } }),
+             "realitySettings.shortIds"),
+            ("singbox", "vless", tcp.clone(), tls.clone(),
+             json!({ "tlſ": { "enabled": true } }), "tls.enabled"),
+            ("singbox", "vless", tcp.clone(), tls.clone(),
+             json!({ "tls": { "ſerver_name": "b.example.com" } }),
+             "tls.server_name"),
+            ("singbox", "vless", tcp.clone(), tls.clone(),
+             json!({ "tls": { "reality": { "ſhort_id": "abcd" } } }),
+             "tls.reality.short_id"),
+            ("singbox", "hysteria2", json!({ "type": "quic" }),
+             tls.clone(),
+             json!({ "obfs": { "paſsword": "x" } }), "obfs.password"),
+        ] {
+            let e = check(kernel, proto, transport, security, extra.clone())
+            .unwrap_err();
+            assert!(e.contains(needle), "{extra}: {e}");
+        }
+        // Fold variant of an allowed top-level key.
+        let e = validate_inbound_combo_pub(
+            "singbox", "shadowsocks", &tcp, &none,
+            &json!({ "method": "aes-256-gcm", "password": "pw" }),
+            &json!({ "networK": ["tcp"] }),
+        )
+        .unwrap_err();
+        assert!(e.contains("network"), "{e}");
+        // Sensitive top keys / fallbacks under fold variants.
+        for (extra, needle) in [
+            (json!({ "ſniffing": { "enabled": false } }), "sniffing"),
+            (json!({ "settings": { "fallbackſ":
+                [{ "dest": "127.0.0.1:8080" }] } }),
+             "settings.fallbacks"),
+        ] {
+            let e = check("xray", "vless", tcp.clone(), none.clone(), extra)
+            .unwrap_err();
+            assert!(e.contains(needle), "{e}");
+        }
+        // Fold variants inside notice-only Xray sub-blocks
+        // block, naming the canonical field.
+        for (transport, security, extra, needle) in [
+            (json!({ "type": "ws", "path": "/ws" }), none.clone(),
+             json!({ "streamSettings": { "wsSettings":
+                 { "path": "/a", "hoſt": "b.example.com" } } }),
+             "wsSettings.host"),
+            (json!({ "type": "grpc", "serviceName": "s" }), none.clone(),
+             json!({ "streamSettings": { "grpcSettings":
+                 { "ſerviceName": "x" } } }),
+             "grpcSettings.serviceName"),
+            (xh.clone(), none.clone(),
+             json!({ "streamSettings": { "xhttpSettings":
+                 { "xPaddingObfſMode": true } } }),
+             "xPaddingObfsMode"),
+            (tcp.clone(), none.clone(),
+             json!({ "streamSettings": { "sockopt": { "marK": 7 } } }),
+             "sockopt.mark"),
+            (tcp.clone(), none.clone(),
+             json!({ "streamSettings": { "finalmask": { "tcp": [
+                 { "type": "fragment",
+                   "settings": { "pacKets": "tlshello" } }] } } }),
+             "settings.packets"),
+            (tcp.clone(), none.clone(),
+             json!({ "streamSettings": { "sockopt": {
+                 "customSockopt": [{ "ſystem": "linux",
+                     "level": "6", "opt": "1", "value": "1" }] } } }),
+             "customSockopt[0].system"),
+            (xh.clone(), none.clone(),
+             dl(json!({ "wsSettings": { "hoſt": "b.example.com" } })),
+             "wsSettings.host"),
+            (tcp.clone(), none.clone(),
+             fm(json!({ "udp": [{ "type": "realm", "settings": {
+                 "tlsConfig": { "ſerverName": "b.example.com" } } }] })),
+             "tlsConfig.serverName"),
+        ] {
+            let e = check("xray", "vless", transport, security, extra.clone())
+            .unwrap_err();
+            assert!(e.contains(needle), "{extra}: {e}");
+        }
+        // A non-fold Unicode lookalike is a truly unknown key:
+        // notice only, not a variant block.
+        let issues = extra_nested_issues_parts(
+            "xray", "vless", "ws", "none",
+            &json!({ "streamSettings": { "wsSettings":
+                { "pâth": "/x" } } }),
+        );
+        assert!(
+            issues.iter().any(|(r, b)| !b && r.contains("wsSettings.pâth")),
+            "{issues:#?}"
+        );
+        // Precheck classifies fold variants and download
+        // interior type errors as sync-blocks.
+        let mut ib = sample_inbound(5, "vless");
+        ib.transport = json!({ "type": "ws", "path": "/ws" });
+        ib.extra = json!({ "streamSettings": { "wsSettings":
+            { "hoſt": "b.example.com" } } });
+        assert!(precheck_stock_issues("xray", &ib)
+            .iter()
+            .any(|(r, c)| r.contains("wsSettings.host")
+                && *c == "sync-block"));
+        let mut ib = sample_inbound(6, "vless");
+        ib.transport = xh.clone();
+        ib.extra = dl(json!({ "sockopt": { "mark": "7" } }));
+        assert!(precheck_stock_issues("xray", &ib)
+            .iter()
+            .any(|(r, c)| r.contains("sockopt.mark")
+                && *c == "sync-block"));
     }
 
     #[test]
