@@ -175,6 +175,11 @@ pub struct FirewallApplyResult {
     pub rollback_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_in_secs: Option<u64>,
+    /// Non-fatal apply warnings the operator must see (unresolved
+    /// rule sources rendering nothing, established flows that may
+    /// bypass a tightening, ...). `None` on older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -704,6 +709,77 @@ pub fn config_allows_any_ssh_port(cfg: &FirewallConfig, ssh_ports: &[u16]) -> bo
         }
     }
     false
+}
+
+/// Explicit warnings for enabled rules / local forwards whose
+/// configured sources (user IPs or referenced panel nodes) resolved
+/// to zero valid IPs. Such entries render NO nft rule at all — never
+/// widened to any-source — which means an `accept` rule silently
+/// stops allowing (lockout risk) and a `drop` rule silently stops
+/// dropping (fail-open). Both directions must be surfaced at
+/// apply/confirm/preview time, not discovered from traffic.
+pub fn unresolved_source_warnings(cfg: &FirewallConfig) -> Vec<String> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, rule) in cfg.rules.iter().enumerate() {
+        if !rule.enabled {
+            continue;
+        }
+        let restricted = !rule.source_node_ids.is_empty()
+            || rule.sources.iter().any(|s| !s.trim().is_empty());
+        if !restricted {
+            continue;
+        }
+        let eff = effective_sources(&rule.sources, &rule.resolved_sources);
+        let resolved_any = split_v4_v6_sources(eff)
+            .map(|(v4, v6)| !v4.is_empty() || !v6.is_empty())
+            .unwrap_or(false);
+        if resolved_any {
+            continue;
+        }
+        let label = if rule.name.trim().is_empty() {
+            format!("#{}", idx + 1)
+        } else {
+            rule.name.trim().to_string()
+        };
+        if rule.action == "drop" {
+            out.push(format!(
+                "规则 {label}（drop）的来源节点/IP 解析为空，该 drop 规则未生效（fail-open，流量按默认策略/其他规则放行）；请检查引用节点是否已登记 IP"
+            ));
+        } else {
+            out.push(format!(
+                "规则 {label}（accept）的来源节点/IP 解析为空，该放行规则未生效；请检查引用节点是否已登记 IP"
+            ));
+        }
+    }
+    for (idx, lf) in cfg.local_forwards.iter().enumerate() {
+        if !lf.enabled {
+            continue;
+        }
+        let restricted = !lf.source_node_ids.is_empty()
+            || lf.sources.iter().any(|s| !s.trim().is_empty());
+        if !restricted {
+            continue;
+        }
+        let eff = effective_sources(&lf.sources, &lf.resolved_sources);
+        let resolved_any = split_v4_v6_sources(eff)
+            .map(|(v4, v6)| !v4.is_empty() || !v6.is_empty())
+            .unwrap_or(false);
+        if resolved_any {
+            continue;
+        }
+        let label = if lf.name.trim().is_empty() {
+            format!("#{}", idx + 1)
+        } else {
+            lf.name.trim().to_string()
+        };
+        out.push(format!(
+            "本机端口转发 {label} 的来源节点/IP 解析为空，该转发未生效；请检查引用节点是否已登记 IP"
+        ));
+    }
+    out
 }
 
 fn format_port_set(ranges: &[PortRange]) -> String {
@@ -1335,6 +1411,25 @@ mod tests {
         };
         let lines = render_input_rule_lines(&rule, 0).unwrap();
         assert!(lines.is_empty(), "must fail closed instead of opening to any");
+
+        // Both directions surface explicitly: accept unresolved is a
+        // lockout risk, drop unresolved is fail-open.
+        let mut drop_rule = rule.clone();
+        drop_rule.action = "drop".into();
+        let cfg = FirewallConfig {
+            enabled: true,
+            rules: vec![rule, drop_rule],
+            ..Default::default()
+        };
+        let warnings = unresolved_source_warnings(&cfg);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("放行规则未生效"), "{warnings:?}");
+        assert!(warnings[1].contains("fail-open"), "{warnings:?}");
+        // Resolved sources clear the warning.
+        let mut cfg2 = cfg.clone();
+        cfg2.rules[0].resolved_sources = vec!["1.2.3.4".into()];
+        cfg2.rules[1].resolved_sources = vec!["5.6.7.8".into()];
+        assert!(unresolved_source_warnings(&cfg2).is_empty());
     }
 
     #[test]

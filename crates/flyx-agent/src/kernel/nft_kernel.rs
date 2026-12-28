@@ -1,5 +1,7 @@
 use crate::config::write_file_atomic;
-use crate::nft_forward::{NftCommandExecutor, SystemNftExecutor};
+use crate::nft_forward::{
+    listing_matches_expected_script, nft_table_absent, NftCommandExecutor, SystemNftExecutor,
+};
 use anyhow::{bail, Result};
 use flyx_common::crypto::sha256_hex;
 use flyx_common::netsec::{ALWAYS_FORBIDDEN_CIDRS, PRIVATE_CIDRS};
@@ -363,7 +365,7 @@ impl KernelNftManager {
             Ok(raw) => Ok(parse_kernel_counter_listing(&raw)),
             Err(err) => {
                 let msg = err.to_string();
-                if msg.contains("No such file") || msg.contains("does not exist") {
+                if nft_table_absent(&msg) {
                     Ok(Vec::new())
                 } else {
                     Err(err)
@@ -396,17 +398,30 @@ impl KernelNftManager {
         let mut guard = self.mu.lock().await;
         // Signature skip requires the table to exist *and* be non-empty:
         // an externally flushed table still exists but enforces nothing.
-        let table_healthy = match self
+        let (table_present, table_healthy) = match self
             .executor
             .run(None, &["list", "table", "inet", KERNEL_NFT_TABLE])
             .await
         {
-            Ok(out) => out.contains("chain "),
-            Err(_) => false,
+            Ok(out) => (true, listing_matches_expected_script(&out, &script)),
+            Err(e) => {
+                if nft_table_absent(&e.to_string()) {
+                    (false, false)
+                } else {
+                    // Unknown live state (permission): never treat
+                    // as healthy/absent; the apply below surfaces it.
+                    (true, false)
+                }
+            }
         };
         let has_rules = !ports.is_empty() || !egress.uids.is_empty() || !egress.stats_ports.is_empty();
 
-        if guard.signature == sig && (!has_rules || table_healthy) {
+        // Signature skip only when the live table matches the
+        // script chain-for-chain, or when no table should exist
+        // AND none does. A residual table beside an empty desired
+        // state must be deleted by the script below, not skipped
+        // over because the signature already matches.
+        if guard.signature == sig && ((has_rules && table_healthy) || (!has_rules && !table_present)) {
             // Backfill heal/protection state for state files written by
             // older agents that did not persist them.
             let protection = ports_require_protection(ports)
@@ -484,19 +499,32 @@ impl KernelNftManager {
             );
             Vec::new()
         });
-        if self
+        match self
             .executor
             .run(None, &["list", "table", "inet", KERNEL_NFT_TABLE])
             .await
-            .is_ok()
         {
-            if let Err(err) = self
-                .executor
-                .run(None, &["delete", "table", "inet", KERNEL_NFT_TABLE])
-                .await
-            {
-                *self.last_error.lock().await = err.to_string();
-                return Err(err);
+            Ok(_) => {
+                if let Err(err) = self
+                    .executor
+                    .run(None, &["delete", "table", "inet", KERNEL_NFT_TABLE])
+                    .await
+                {
+                    *self.last_error.lock().await = err.to_string();
+                    return Err(err);
+                }
+            }
+            // Only a genuinely absent table clears applied state.
+            // A permission failure keeps applied_script/protection
+            // (and reports), so the guard rules are not forgotten
+            // while they may still be live.
+            Err(err) if nft_table_absent(&err.to_string()) => {}
+            Err(err) => {
+                let msg = format!(
+                    "无法确认内核 nft 表 inet {KERNEL_NFT_TABLE} 是否存在（非表不存在错误），未清理已应用状态: {err}"
+                );
+                *self.last_error.lock().await = msg.clone();
+                bail!("{msg}");
             }
         }
         settle_kernel_counters(&mut guard.counters, &captured);
@@ -527,20 +555,22 @@ impl KernelNftManager {
         // External flush self-heal: restore the last applied script if
         // the table vanished or was flushed empty (throttled; counters
         // are settled first so totals stay monotonic).
-        if guard.applied_script.contains("chain ")
-            && !guard
-                .last_heal_attempt
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
+        if !guard
+            .last_heal_attempt
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
         {
-            let healthy = match self
+            let listing = self
                 .executor
                 .run(None, &["list", "table", "inet", KERNEL_NFT_TABLE])
-                .await
-            {
-                Ok(out) => out.contains("chain "),
-                Err(_) => false,
-            };
-            if !healthy {
+                .await;
+            if guard.applied_script.contains("chain ") {
+                let healthy = match &listing {
+                    Ok(out) => {
+                        listing_matches_expected_script(out, &guard.applied_script)
+                    }
+                    Err(_) => false,
+                };
+                if !healthy {
                 guard.last_heal_attempt = Some(std::time::Instant::now());
                 let captured = self.capture_raw_counters().await.unwrap_or_default();
                 let script = guard.applied_script.clone();
@@ -558,6 +588,33 @@ impl KernelNftManager {
                         *self.last_error.lock().await = format!(
                             "检测到内核 nft 表缺失/为空且自动恢复失败: {err}"
                         );
+                    }
+                }
+                }
+            } else if let Ok(_out) = &listing {
+                // Residual table with no desired applied script
+                // (all kernels stopped/removed, or a clear that
+                // only partially landed): delete it instead of
+                // leaving guard/hop rules enforcing, and never
+                // resurrect it via self-heal.
+                guard.last_heal_attempt = Some(std::time::Instant::now());
+                let captured = self.capture_raw_counters().await.unwrap_or_default();
+                match self
+                    .executor
+                    .run(None, &["delete", "table", "inet", KERNEL_NFT_TABLE])
+                    .await
+                {
+                    Ok(_) => {
+                        warn!("deleted residual flyx_kernel table with no desired rules");
+                        settle_kernel_counters(&mut guard.counters, &captured);
+                        if let Err(err) = self.persist_locked(&mut guard) {
+                            warn!(%err, "failed to persist kernel nft state after residual delete");
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%err, "failed to delete residual flyx_kernel table");
+                        *self.last_error.lock().await =
+                            format!("清理残留内核 nft 表失败，防护/跳跃规则可能仍在生效: {err}");
                     }
                 }
             }
@@ -1615,7 +1672,7 @@ mod tests {
     impl NftCommandExecutor for FailingExecutor {
         fn run<'a>(
             &'a self,
-            _stdin: Option<&'a str>,
+            stdin: Option<&'a str>,
             _args: &'a [&'a str],
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>,
@@ -1771,26 +1828,31 @@ search localdomain
         table: std::sync::Mutex<bool>,
         flushed: std::sync::Mutex<bool>,
         applies: std::sync::Mutex<usize>,
+        script: std::sync::Mutex<String>,
+        list_error: std::sync::Mutex<Option<String>>,
     }
     impl NftCommandExecutor for CounterExecutor {
         fn run<'a>(
             &'a self,
-            _stdin: Option<&'a str>,
+            stdin: Option<&'a str>,
             args: &'a [&'a str],
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>,
         > {
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let stdin = stdin.map(|s| s.to_string());
             Box::pin(async move {
                 match args.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
                     ["list", "tables"] => Ok(String::new()),
                     ["list", "table", "inet", "flyx_kernel"] => {
-                        if !*self.table.lock().unwrap() {
+                        if let Some(e) = self.list_error.lock().unwrap().clone() {
+                            bail!("{e}")
+                        } else if !*self.table.lock().unwrap() {
                             bail!("Error: No such file or directory")
                         } else if *self.flushed.lock().unwrap() {
                             Ok("table inet flyx_kernel {\n}\n".into())
                         } else {
-                            Ok("table inet flyx_kernel {\n\tchain input {\n\t}\n}\n".into())
+                            Ok(self.script.lock().unwrap().clone())
                         }
                     }
                     ["list", "counters", "table", "inet", "flyx_kernel"] => {
@@ -1807,6 +1869,9 @@ search localdomain
                         Ok(String::new())
                     }
                     ["-f", "-"] => {
+                        if let Some(script) = stdin {
+                            *self.script.lock().unwrap() = script;
+                        }
                         *self.table.lock().unwrap() = true;
                         *self.flushed.lock().unwrap() = false;
                         *self.applies.lock().unwrap() += 1;
@@ -1833,6 +1898,8 @@ search localdomain
             table: std::sync::Mutex::new(false),
             flushed: std::sync::Mutex::new(false),
             applies: std::sync::Mutex::new(0),
+            script: std::sync::Mutex::new(String::new()),
+            list_error: std::sync::Mutex::new(None),
         });
         let mgr = KernelNftManager::with_executor(&dir, exec.clone());
         mgr.sync(&[base_port()]).await.unwrap();
@@ -1949,6 +2016,8 @@ search localdomain
             table: std::sync::Mutex::new(false),
             flushed: std::sync::Mutex::new(false),
             applies: std::sync::Mutex::new(0),
+            script: std::sync::Mutex::new(String::new()),
+            list_error: std::sync::Mutex::new(None),
         });
         let mgr = KernelNftManager::with_executor(&dir, exec.clone());
         let mut p = base_port();
@@ -1971,6 +2040,45 @@ search localdomain
         // Remove clears protection state.
         mgr.remove().await.unwrap();
         assert!(!mgr.applied_protection().await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn remove_permission_failure_keeps_applied_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-nft-kernel-perm-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exec = Arc::new(CounterExecutor {
+            bytes: std::sync::Mutex::new(0),
+            table: std::sync::Mutex::new(false),
+            flushed: std::sync::Mutex::new(false),
+            applies: std::sync::Mutex::new(0),
+            script: std::sync::Mutex::new(String::new()),
+            list_error: std::sync::Mutex::new(None),
+        });
+        let mgr = KernelNftManager::with_executor(&dir, exec.clone());
+        let mut p = base_port();
+        p.allow = Some(vec!["203.0.113.0/24".into()]);
+        mgr.sync(&[p]).await.unwrap();
+        assert!(mgr.applied_protection().await);
+        *exec.list_error.lock().unwrap() = Some("Error: Operation not permitted".into());
+        assert!(mgr.remove().await.is_err());
+        assert!(
+            mgr.applied_protection().await,
+            "applied protection must survive a permission-failed remove"
+        );
+        *exec.list_error.lock().unwrap() = None;
+        mgr.remove().await.unwrap();
+        assert!(!mgr.applied_protection().await);
+        // Residual table with no desired script is deleted on read,
+        // not resurrected.
+        *exec.table.lock().unwrap() = true;
+        let _ = mgr.read_counters().await;
+        assert!(!*exec.table.lock().unwrap(), "residual table deleted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -401,6 +401,7 @@ pub async fn run_agent(
     };
     let dns_handle = {
         let nft_bg = nft.clone();
+        let firewall_bg = firewall.clone();
         let mut sd = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut dns_tick = interval(Duration::from_secs(60));
@@ -413,6 +414,11 @@ pub async fn run_agent(
                     _ = dns_tick.tick() => {
                         if *sd.borrow() { break; }
                         nft_bg.refresh_dns_if_changed().await;
+                        // Periodic host-firewall reconciliation:
+                        // heal a flushed flyx_fw, delete a residual
+                        // table with no confirmed plan, even while
+                        // the panel is disconnected.
+                        firewall_bg.reconcile_periodic().await;
                     }
                 }
             }
@@ -1247,6 +1253,21 @@ async fn dispatch_command(
             )
         }
         "UninstallAgent" => {
+            // Restore kernel tuning first (runtime values +
+            // truncating 99-flyx-tune.conf via the shared restore
+            // path): if that fails, abort before anything else is
+            // torn down so tuned sysctls are not stranded with no
+            // agent left to restore them.
+            let tune_status = match tune::restore_tune().await {
+                Ok(v) => v,
+                Err(e) => {
+                    return err_resp(
+                        "UninstallAgentResponse",
+                        format!("卸载已中止：恢复内核调优失败: {e}"),
+                        cmd.request_id,
+                    );
+                }
+            };
             // Abort uninstall if any nft table cannot be removed:
             // uninstalling anyway would strand drop/DNAT/guard rules
             // with no agent left to clean them up.
@@ -1307,7 +1328,21 @@ systemctl disable --now "$u"
                 }
                 std::process::exit(0);
             });
-            ok_resp("UninstallAgentResponse", "正在卸载 agent", None, cmd.request_id)
+            let tune_note = if tune_status
+                .get("partial")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                "（内核调优为部分恢复，详见调优状态）"
+            } else {
+                ""
+            };
+            ok_resp(
+                "UninstallAgentResponse",
+                format!("正在卸载 agent{tune_note}"),
+                Some(tune_status),
+                cmd.request_id,
+            )
         }
         other => err_resp(
             format!("{other}Response"),

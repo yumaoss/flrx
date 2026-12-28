@@ -7,6 +7,18 @@
   - 高级配置（advanced extra）嵌套层闭环：sing-box 嵌套未知/类型错误字段、与当前 transport 不符的 transport 字段、`security=none` 入站的 extra `tls` 块（如 HTTP 入站）保存/渲染拒绝（严格解码本会拒绝整个配置），预检改为 sync-block；Xray 拒绝 `settings`/`streamSettings` 父级未知键（含已知键用错协议）与不适用于当前 transport/security 的 streamSettings 子块（如 TCP 入站的 `wsSettings`、`security=none` 的 `tlsSettings`），已知字段类型错误同样拒绝；适用子块内更深层的未知键仍为预检提示不阻断，嵌套表已有合法专家字段不受影响。`udp=false` 也不能再经 extra `settings.network`/`settings.udp` 重开。存量带上述字段的行需删除后才能保存/同步
   - 链式整证书 pin 别名表与订阅统一为同一来源（12 种拼写，含 `cert_fingerprint`/`certificate-fingerprint`/`server-cert-fingerprint`/`serverCertFingerprint`/`tls-cert-sha256`/`pin-sha256`）：此前链式与保存校验只认 6 种，以其他拼写存储的 pin 订阅生效、链式却静默丢弃；现在别名冲突/坏 pin 在保存与链式都显式报错
   - 链式目标包装层别名补齐与订阅同口径：`ech_opts`、restls/jls 的 `*Opts`/`*-opts`/`*_opts`、trojan `ss_opts` 此前链式漏检会静默丢弃包装层直连，现一律拒绝；空包装对象（如 `ech: {}`）同样拒绝，显式 `enabled/enable=false` 仍可链式
+- 防火墙 + 调优复查修复（3 P1 + 10 P2，上批审计修复的同面复查）：
+  - **清理失败不再吞**：转发/配额/内核 nft 表清理区分「表不存在」与权限失败，后者上报且保留 desired/applied 状态（解封同理）；内核 stop/remove 与禁用方向的 nft 同步失败透传报错，remove 失败保留内核目录与条目可重试；启动时无启用内核会 aggregate 对账删除残留 `flyx_kernel` 且不被自愈复活
+  - **卸载漏面补齐**：`uninstall-agent.sh` 删除全部 FLYX nft 表（含 `flyx_fw`），已存在的表删不掉/无法确认时非零退出；面板 `UninstallAgent` 先恢复调优并清空 `99-flyx-tune.conf`，恢复失败中止卸载；节点删除清理 nft 失败在响应中明示（`nftClearError`/`clearFailed`），卸载被 agent 拒绝不再误报成功
+  - **自愈 healthy 加强 + 周期对账**：healthy 核对关键 chain 齐全、规则数覆盖渲染脚本与 input/forward policy，不再只看 chain 存在；残留表（含仅 forward drop 残留、配额残留、内核残留）周期删除；agent 每 60 秒周期对账宿主防火墙（面板断连也执行），转发 collect 同步复检
+  - **后台免确认门控收紧（行为变化）**：仅当 agent 已确认启用、表生效且配置与面板一致时才免确认后台同步；后台同步不再携带 SSH 锁定豁免，drop 策略未放行 SSH（含 SSH accept 来源解析为空）时暂停并明示，需手动应用确认一次；agent 已确认新配置而面板为旧配置时面板采纳 agent 配置，不再后台推回旧配置
+  - **收紧清存量连接**：新增 drop、删除 accept/托管端口/本地转发入口时清理匹配的已建立 conntrack；policy accept→drop、Docker 模式收紧、关闭转发自动放行、移除信任网卡等无法逐流清理的收紧明示告警（存量连接可能持续到超时）
+  - **接管外部防火墙校验**：接管前核查 `flyx_fw` healthy（不健康先重应用），事后校验 ufw/firewalld 真停（链/表/systemd/配置），失败重应用 `flyx_fw` 并报接管未完成
+  - **托管端口口径对齐 render（行为变化）**：VLESS/VMess/Trojan/Snell 按 render 放行 TCP+UDP 且认 `udp=0/no/off` 等布尔拼写，Naive 认 `quic=1/yes`，mixed 只放行 TCP，未知协议/非法 Mieru transport 不自动放行；Mieru `settings.listen` override 生效（回环不放行、具体公网 IP 放行、冲突/非法 fail-closed）；跳跃拼写认 extra 字符串/双重编码 JSON、hop 分居 transport/extra，字符串数字与冲突 fail-closed，空别名按 render 语义处理
+  - **来源解析失败明示**：来源节点解析为空时预览/应用/确认/后台同步均告警，drop 规则明确标注 fail-open；引用节点变更的待确认候选也会被扫到并标注、确认后立即按最新 IP 重同步
+  - **警告不过期**：forward-drop 与 ip_forward/IPv6 forwarding 警告在 collect 时周期复检，DNS refresh 不再误清仍成立的 ip_forward 警告
+  - **调优恢复全键集（行为变化）**：恢复按当前 conf ∪ 快照全键集逐键写回，切档/跳过/手动删 conf 的键运行时值也恢复；快照仅在完整恢复后删除（Docker 守卫跳过/失败保留供重试），卸载脚本同口径；半套 apply 状态为 `applied=false`/`partial` 并持久明示跳过键，恢复用推定默认/未知键时 `partial=true` 如实标注
+
 - 系统调优审计修复（P1+P2）：
   - **恢复原配置不再假恢复**：首次应用前把全部受管 sysctl 原值快照到 Agent 数据目录 `tune-snapshot.conf`，恢复时逐键写回快照；无快照的旧调优写入内核默认推定值并明说（不冒充原值）；任一键写回失败即报错且保留持久化配置与快照以便重试（此前只清空配置文件、吞掉 `sysctl --system` 错误并无条件报成功，运行时调优值其实还在）
   - **状态逐键核对**：调优状态改为持久化配置期望值与运行时逐键比对得出已应用/部分生效/已偏离，`supported` 由 `/proc/sys/net` 实际可写探测 + BBR 可用性得出；警告扫描全部 sysctl.d 目录与 `/etc/sysctl.conf`，逐文件列出会被覆盖或重启后反覆盖 FLYX 的受管键

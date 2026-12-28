@@ -778,18 +778,33 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
         return err_msg("服务器ID不能为空");
     }
     let mut outcome = if is_external { "none" } else { "done" };
+    let mut nft_clear_error: Option<String> = None;
     if uninstall && state.ws.is_node_online(id).await {
-        let res = state
+        match state
             .ws
             .send_command(id, "UninstallAgent", json!({}), Duration::from_secs(10))
-            .await;
-        if res.is_err() {
-            outcome = "pending";
+            .await
+        {
+            Ok(resp) if resp.success => {}
+            Ok(resp) => {
+                outcome = "pending";
+                nft_clear_error = Some(resp.message);
+            }
+            Err(e) => {
+                outcome = "pending";
+                nft_clear_error = Some(e.to_string());
+            }
         }
     } else if uninstall {
         outcome = "pending";
     } else if state.ws.is_node_online(id).await {
-        let _ = clear_node_nftables(&state, id).await;
+        // Report clear failure: the agent may retain forward /
+        // firewall / kernel nft rules for a node the panel is
+        // about to forget.
+        if let Err(e) = clear_node_nftables(&state, id).await {
+            tracing::warn!(node_id = id, %e, "clear node nftables on delete failed");
+            nft_clear_error = Some(e.to_string());
+        }
     }
 
     let sibling_nodes = {
@@ -814,7 +829,7 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
     // re-sync so its IPs stop being allowed.
     crate::routes::firewall::spawn_sync_firewalls_referencing_node(state.clone(), id);
     state.invalidate_public_status_cache().await;
-    ok(json!({ "uninstall": outcome }))
+    ok(json!({ "uninstall": outcome, "nftClearError": nft_clear_error }))
 }
 
 pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -824,23 +839,36 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
     let mut failed = 0i64;
     let mut uninstalled = 0i64;
     let mut pending = 0i64;
+    let mut clear_failed = 0i64;
+    let mut clear_errors: Vec<String> = Vec::new();
 
     for id in ids {
         if uninstall && state.ws.is_node_online(id).await {
-            if state
+            match state
                 .ws
                 .send_command(id, "UninstallAgent", json!({}), Duration::from_secs(8))
                 .await
-                .is_ok()
             {
-                uninstalled += 1;
-            } else {
-                pending += 1;
+                Ok(resp) if resp.success => uninstalled += 1,
+                Ok(resp) => {
+                    pending += 1;
+                    clear_failed += 1;
+                    clear_errors.push(format!("节点 {id}: {}", resp.message));
+                }
+                Err(e) => {
+                    pending += 1;
+                    clear_failed += 1;
+                    clear_errors.push(format!("节点 {id}: {e}"));
+                }
             }
         } else if uninstall {
             pending += 1;
         } else if state.ws.is_node_online(id).await {
-            let _ = clear_node_nftables(&state, id).await;
+            if let Err(e) = clear_node_nftables(&state, id).await {
+                tracing::warn!(node_id = id, %e, "clear node nftables on batch delete failed");
+                clear_failed += 1;
+                clear_errors.push(format!("节点 {id}: {e}"));
+            }
         }
         let mut was_deleted = false;
         let sibling_nodes = {
@@ -883,6 +911,8 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
         "failed": failed,
         "uninstalled": uninstalled,
         "pending": pending,
+        "clearFailed": clear_failed,
+        "clearErrors": clear_errors,
         "unsupported": 0
     }))
 }

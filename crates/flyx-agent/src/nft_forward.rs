@@ -2,7 +2,8 @@ use crate::config::write_file_atomic;
 use anyhow::{anyhow, bail, Result};
 use flyx_common::netsec::target_ip_allowed;
 use flyx_common::nft::{
-    normalized_protocols, parse_nft_json_counters, render_atomic_apply_with_blocked_script,
+    normalized_protocols, parse_nft_json_counters, render_atomic_apply_script,
+    render_atomic_apply_with_blocked_script,
     validate_forward_plan, QUOTA_TABLE_SCRIPT,
 };
 use flyx_common::protocol::{
@@ -206,6 +207,12 @@ struct ForwardState {
     /// separate so apply-time warning joins cannot overwrite it; merged
     /// into the collect error surface on every report.
     forward_drop_warning: String,
+    /// ip_forward / IPv6-forwarding warning, kept separate like
+    /// `forward_drop_warning` so a DNS refresh with no rule change
+    /// cannot clear it while forwarding is still off; rechecked on
+    /// the collect cadence.
+    ip_forward_warning: String,
+    last_warning_recheck: Option<std::time::Instant>,
     last_heal_attempt: Option<std::time::Instant>,
     nft_checked: bool,
     nft_available: bool,
@@ -331,15 +338,27 @@ impl NftForwardManager {
 
     async fn delete_tables_locked(&self) -> Result<()> {
         for table in ["flyx", "flyx_quota"] {
-            if self
+            match self
                 .executor
                 .run(None, &["list", "table", "inet", table])
                 .await
-                .is_ok()
             {
-                self.executor
-                    .run(None, &["delete", "table", "inet", table])
-                    .await?;
+                Ok(_) => {
+                    self.executor
+                        .run(None, &["delete", "table", "inet", table])
+                        .await
+                        .map_err(|e| anyhow!("删除 nft 表 inet {table} 失败，规则可能仍在生效: {e}"))?;
+                }
+                // Only a genuinely absent table is a no-op. A
+                // permission failure must surface and keep the
+                // desired state: reporting a clean clear while the
+                // DNAT/quota rules may still be live (and forgetting
+                // the plan that would re-apply/heal them) is exactly
+                // the silent-stranding this guards against.
+                Err(e) if nft_table_absent(&e.to_string()) => {}
+                Err(e) => {
+                    bail!("无法确认 nft 表 inet {table} 是否存在（非表不存在错误），未清理期望状态: {e}");
+                }
             }
         }
         Ok(())
@@ -361,11 +380,12 @@ impl NftForwardManager {
                     if let Some(w) = &warning {
                         warn!("{w}");
                     }
-                    let mut guard = self.mu.lock().await;
-                    guard.forward_drop_warning = warning.unwrap_or_default();
-                    guard.last_error = guard.forward_drop_warning.clone();
-                } else {
-                    self.mu.lock().await.last_error.clear();
+                    // Only the dedicated field updates here; clearing
+                    // last_error on a clean probe would erase an
+                    // unrelated apply/DNS/ip_forward warning that is
+                    // still true. Collect merges the fields.
+                    self.mu.lock().await.forward_drop_warning =
+                        warning.unwrap_or_default();
                 }
                 Ok(())
             }
@@ -505,6 +525,17 @@ impl NftForwardManager {
             // nft_error instead of vanishing into the agent log while
             // the apply reports plain success.
             guard.last_error = join_warnings(&warnings);
+            guard.ip_forward_warning = join_warnings(
+                &warnings
+                    .iter()
+                    .filter(|w| {
+                        w.contains("ip_forward")
+                            || w.contains("IPv6 forwarding")
+                            || w.contains("accept_ra")
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
             // Persistence failure is surfaced, not swallowed (M4). The
             // nft state is already live; the panel retrying the sync (or
             // the next apply) re-persists.
@@ -565,13 +596,23 @@ impl NftForwardManager {
         if blocked {
             self.ensure_quota_table_locked().await?;
             self.set_blocked_locked(port, true).await?;
-        } else if self
-            .executor
-            .run(None, &["list", "table", "inet", "flyx_quota"])
-            .await
-            .is_ok()
-        {
-            self.set_blocked_locked(port, false).await?;
+        } else {
+            // Unblock: only a genuinely absent quota table is a
+            // no-op. A permission failure must surface BEFORE the
+            // persisted blocked set is cleared, or the panel would
+            // believe the port is unblocked while the live quota
+            // table may still be dropping it.
+            match self
+                .executor
+                .run(None, &["list", "table", "inet", "flyx_quota"])
+                .await
+            {
+                Ok(_) => self.set_blocked_locked(port, false).await?,
+                Err(e) if nft_table_absent(&e.to_string()) => {}
+                Err(e) => {
+                    bail!("无法确认配额表 inet flyx_quota 是否存在（非表不存在错误），未解除端口 {port} 的封锁状态: {e}");
+                }
+            }
         }
         let mut guard = self.mu.lock().await;
         if blocked {
@@ -610,6 +651,7 @@ impl NftForwardManager {
             guard.last_applied_rules.clear();
             guard.plan_version = guard.plan_version.saturating_add(1);
             guard.last_error = join_warnings(&clear_warnings);
+            guard.ip_forward_warning.clear();
             self.persist_locked(&mut guard)
         };
         drop(_counter_guard);
@@ -619,7 +661,7 @@ impl NftForwardManager {
     }
 
     async fn heal_external_flush_if_needed(&self) {
-        let (plan, quota_nonempty, plan_version) = {
+        let (plan, quota_ports, last_applied, plan_version) = {
             let guard = self.mu.lock().await;
             if guard
                 .last_heal_attempt
@@ -629,31 +671,92 @@ impl NftForwardManager {
             }
             (
                 guard.desired_plan.clone(),
-                !guard.quota_blocked_ports.is_empty(),
+                guard.quota_blocked_ports.clone(),
+                guard.last_applied_rules.clone(),
                 guard.plan_version,
             )
         };
         let has_active = plan
             .as_ref()
             .is_some_and(|p| p.rules.iter().any(|r| !r.paused));
-        if !has_active && !quota_nonempty {
-            return;
+        // Effective blocked set = paused-plan ports ∪ quota ports.
+        let mut blocked_ports: BTreeSet<u16> = quota_ports;
+        if let Some(p) = &plan {
+            blocked_ports.extend(
+                p.rules
+                    .iter()
+                    .filter(|r| r.paused && r.in_port > 0)
+                    .map(|r| r.in_port),
+            );
         }
         let mut needs_heal = false;
-        if has_active {
-            match self.executor.run(None, &["list", "table", "inet", "flyx"]).await {
-                Ok(out) if out.contains("chain prerouting") => {}
-                _ => needs_heal = true,
+        // flyx table: expected exactly when active rules exist, and
+        // then every rendered chain (prerouting/postrouting/
+        // forward/input/output) must still carry its rules — a
+        // surviving prerouting chain beside flushed counter/forward
+        // chains is not healthy.
+        match self.executor.run(None, &["list", "table", "inet", "flyx"]).await {
+            Ok(out) => {
+                if !has_active {
+                    // Residual DNAT table with no desired active
+                    // plan (external/manual residue, or a clear that
+                    // only partially landed): reconcile-delete it
+                    // instead of letting it keep forwarding.
+                    needs_heal = true;
+                } else {
+                    let mut expected_plan = plan.clone().unwrap_or_default();
+                    if !last_applied.is_empty() {
+                        expected_plan.rules = last_applied.clone();
+                    }
+                    // flyx table only: the quota table is
+                    // health-checked separately below, and its
+                    // chains must not make this listing look
+                    // incomplete (that would heal-reapply on
+                    // every collect and double-settle counters).
+                    let script = render_atomic_apply_script(&expected_plan);
+                    if !listing_matches_expected_script(&out, &script) {
+                        needs_heal = true;
+                    }
+                }
+            }
+            Err(e) => {
+                if has_active || !nft_table_absent(&e.to_string()) {
+                    needs_heal = true;
+                }
             }
         }
-        if quota_nonempty {
-            match self
-                .executor
-                .run(None, &["list", "table", "inet", "flyx_quota"])
-                .await
-            {
-                Ok(out) if out.contains("blocked_ports") => {}
-                _ => needs_heal = true,
+        match self
+            .executor
+            .run(None, &["list", "table", "inet", "flyx_quota"])
+            .await
+        {
+            Ok(out) => {
+                if blocked_ports.is_empty() {
+                    needs_heal = true;
+                } else {
+                    let counts = chain_rule_counts(&out);
+                    let chains_ok = ["incoming", "transit", "outgoing"]
+                        .iter()
+                        .all(|c| counts.get(*c).is_some_and(|n| *n >= 1));
+                    let elements_text: String = out
+                        .lines()
+                        .filter(|l| l.contains("elements"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let elements_ok = blocked_ports.iter().all(|port| {
+                        elements_text
+                            .split(|ch: char| !ch.is_ascii_digit())
+                            .any(|tok| tok.parse::<u16>().ok() == Some(*port))
+                    });
+                    if !out.contains("blocked_ports") || !chains_ok || !elements_ok {
+                        needs_heal = true;
+                    }
+                }
+            }
+            Err(e) => {
+                if !blocked_ports.is_empty() || !nft_table_absent(&e.to_string()) {
+                    needs_heal = true;
+                }
             }
         }
         if !needs_heal {
@@ -670,26 +773,91 @@ impl NftForwardManager {
             }
             guard.last_heal_attempt = Some(std::time::Instant::now());
         }
-        warn!("flyx nft table missing/empty while a plan is desired; re-applying (external flush self-heal)");
+        warn!("flyx nft table missing/empty/residual vs desired plan; reconciling (external flush self-heal)");
         let result = match plan {
             Some(plan) => {
                 self.apply_plan_inner_versioned(plan, true, Some(plan_version))
                     .await
             }
             None => {
-                self.apply_plan_inner_versioned(
-                    NftForwardPlan::default(),
-                    false,
-                    Some(plan_version),
-                )
-                .await
+                // No desired plan at all: delete residual tables
+                // directly instead of inventing an empty desired
+                // plan (which would change persisted state).
+                let _apply_guard = self.apply_mu.lock().await;
+                let _quota_guard = self.quota_mu.lock().await;
+                if self.mu.lock().await.plan_version != plan_version {
+                    return;
+                }
+                self.delete_tables_locked().await
             }
         };
         if let Err(err) = result {
             warn!(%err, "failed to self-heal nft forward table after external flush");
             self.mu.lock().await.last_error =
-                format!("检测到转发 nft 表缺失/为空且自动恢复失败: {err}");
+                format!("检测到转发 nft 表缺失/为空/残留且自动恢复失败: {err}");
         }
+    }
+
+    /// Periodic warning recheck on the collect cadence (throttled):
+    /// a Docker/UFW forward-drop chain or an ip_forward=0 that
+    /// appeared (or disappeared) after the last apply must not leave
+    /// a stale warning — or a missing one — on the panel surface.
+    async fn recheck_warnings_if_due(&self) {
+        {
+            let mut guard = self.mu.lock().await;
+            if guard
+                .last_warning_recheck
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
+            {
+                return;
+            }
+            guard.last_warning_recheck = Some(std::time::Instant::now());
+        }
+        if let Ok(chains) = self.executor.run(None, &["list", "chains"]).await {
+            let warning = forward_drop_warning(&chains).unwrap_or_default();
+            self.mu.lock().await.forward_drop_warning = warning;
+        }
+        let (active, has_ipv6) = {
+            let guard = self.mu.lock().await;
+            let active: Vec<&NftForwardRule> = guard
+                .last_applied_rules
+                .iter()
+                .filter(|r| !r.paused)
+                .collect();
+            let has_ipv6 = active.iter().any(|r| {
+                r.effective_targets().iter().any(|t| {
+                    t.host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<IpAddr>()
+                        .map(|ip| ip.is_ipv6())
+                        .unwrap_or(false)
+                })
+            });
+            (!active.is_empty(), has_ipv6)
+        };
+        let mut warnings = Vec::new();
+        if active {
+            let v4 = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default();
+            if v4 != "1" {
+                warnings.push(format!(
+                    "IPv4 ip_forward 当前为 {v4:?}（期望 1），转发可能不通"
+                ));
+            }
+            if has_ipv6 {
+                let v6 = std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding")
+                    .map(|v| v.trim().to_string())
+                    .unwrap_or_default();
+                if v6 != "1" {
+                    warnings.push(format!(
+                        "IPv6 forwarding 当前为 {v6:?}（期望 1），转发可能不通"
+                    ));
+                }
+            }
+        }
+        self.mu.lock().await.ip_forward_warning = join_warnings(&warnings);
     }
 
     pub async fn collect_counters(&self) -> NftForwardCollectResponse {
@@ -698,6 +866,7 @@ impl NftForwardManager {
         // flushed empty, re-apply instead of reporting settled counters
         // while forwarding is silently down.
         self.heal_external_flush_if_needed().await;
+        self.recheck_warnings_if_due().await;
         let _counter_guard = self.counter_mu.lock().await;
         {
             let guard = self.mu.lock().await;
@@ -740,7 +909,10 @@ impl NftForwardManager {
         // monotonic advances are throttled to COUNTER_PERSIST_INTERVAL
         // to cut disk fsync churn by 6x while still persisting immediately
         // on startup, rollbacks/settles, and prunes.
-        let mut error = merge_error(&guard.last_error, &guard.forward_drop_warning);
+        let mut error = merge_error(
+            &merge_error(&guard.last_error, &guard.forward_drop_warning),
+            &guard.ip_forward_warning,
+        );
         let due_for_persist = must_persist_now
             || guard
                 .last_counter_persist
@@ -786,6 +958,23 @@ impl NftForwardManager {
         for w in &warnings {
             warn!("{w}");
         }
+        // Recheck ip_forward on every refresh tick, changed or not:
+        // the no-change path below rewrites last_error from these
+        // warnings, and must not clear a still-true forwarding
+        // warning just because DNS did not move.
+        if resolved.rules.iter().any(|r| !r.paused) {
+            let has_ipv6 = resolved.rules.iter().any(|r| {
+                r.effective_targets().iter().any(|t| {
+                    t.host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<IpAddr>()
+                        .map(|ip| ip.is_ipv6())
+                        .unwrap_or(false)
+                })
+            });
+            warnings.extend(ensure_ip_forwarding(has_ipv6));
+        }
 
         let _apply_guard = self.apply_mu.lock().await;
         {
@@ -813,24 +1002,23 @@ impl NftForwardManager {
                 });
             if !changed {
                 // No re-apply, but warnings (prev-IP fallback, non-local
-                // bind/egress) still surface via collect's error field;
-                // a clean refresh clears a stale warning.
+                // bind/egress, ip_forward rechecked above) still
+                // surface via collect's error field; a clean refresh
+                // clears a stale warning.
                 guard.last_error = join_warnings(&warnings);
+                guard.ip_forward_warning = join_warnings(
+                    &warnings
+                        .iter()
+                        .filter(|w| {
+                            w.contains("ip_forward")
+                                || w.contains("IPv6 forwarding")
+                                || w.contains("accept_ra")
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
                 return;
             }
-        }
-        if !resolved.rules.is_empty() {
-            let has_ipv6 = resolved.rules.iter().any(|r| {
-                r.effective_targets().iter().any(|t| {
-                    t.host
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .parse::<IpAddr>()
-                        .map(|ip| ip.is_ipv6())
-                        .unwrap_or(false)
-                })
-            });
-            warnings.extend(ensure_ip_forwarding(has_ipv6));
         }
         // Generation stays stable across DNS refreshes; counter offsets
         // settled in apply_resolved keep samples monotonic, so flipping
@@ -845,16 +1033,21 @@ impl NftForwardManager {
     }
 
     async fn ensure_quota_table_locked(&self) -> Result<()> {
-        if self
+        match self
             .executor
             .run(None, &["list", "table", "inet", "flyx_quota"])
             .await
-            .is_err()
         {
-            let script = format!("add table inet flyx_quota\nflush table inet flyx_quota\n{QUOTA_TABLE_SCRIPT}");
-            self.executor.run(Some(&script), &["-f", "-"]).await?;
+            Ok(_) => Ok(()),
+            Err(e) if nft_table_absent(&e.to_string()) => {
+                let script = format!("add table inet flyx_quota\nflush table inet flyx_quota\n{QUOTA_TABLE_SCRIPT}");
+                self.executor.run(Some(&script), &["-f", "-"]).await?;
+                Ok(())
+            }
+            Err(e) => {
+                bail!("无法确认配额表 inet flyx_quota 是否存在（非表不存在错误）: {e}")
+            }
         }
-        Ok(())
     }
 
     async fn set_blocked_locked(&self, port: u16, blocked: bool) -> Result<()> {
@@ -866,31 +1059,115 @@ impl NftForwardManager {
                     &["add", "element", "inet", "flyx_quota", "blocked_ports", &elem],
                 )
                 .await?;
-        } else if self
-            .executor
-            .run(
-                None,
-                &["get", "element", "inet", "flyx_quota", "blocked_ports", &elem],
-            )
-            .await
-            .is_ok()
-        {
-            self.executor
+        } else {
+            match self
+                .executor
                 .run(
                     None,
-                    &[
-                        "delete",
-                        "element",
-                        "inet",
-                        "flyx_quota",
-                        "blocked_ports",
-                        &elem,
-                    ],
+                    &["get", "element", "inet", "flyx_quota", "blocked_ports", &elem],
                 )
-                .await?;
+                .await
+            {
+                Ok(_) => {
+                    self.executor
+                        .run(
+                            None,
+                            &[
+                                "delete",
+                                "element",
+                                "inet",
+                                "flyx_quota",
+                                "blocked_ports",
+                                &elem,
+                            ],
+                        )
+                        .await?;
+                }
+                Err(e) if nft_table_absent(&e.to_string()) => {}
+                Err(e) => {
+                    bail!("无法确认端口 {port} 的配额封锁元素是否存在（非不存在错误），未解除封锁: {e}");
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// Whether an nft error means the table/element simply does not
+/// exist, as opposed to a permission or other failure that leaves
+/// the live state unknown. Only the former may be treated as a
+/// successful no-op delete/unblock.
+pub(crate) fn nft_table_absent(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("no such file or directory")
+        || low.contains("does not exist")
+        || low.contains("no such file")
+}
+
+/// Rule-line count per chain in an nft script or `nft list table`
+/// output. Chain headers and the `type ... policy ...;` line are
+/// not rules; set/limit/counter objects outside chains are ignored.
+/// Live listings print one rule per line, matching the rendered
+/// scripts, so counts are comparable across the two.
+pub(crate) fn chain_rule_counts(text: &str) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut depth: i32 = 0;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if current.is_none() {
+            if let Some(rest) = line.strip_prefix("chain ") {
+                let name = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('{')
+                    .to_string();
+                if !name.is_empty() && line.contains('{') {
+                    counts.entry(name.clone()).or_insert(0);
+                    current = Some(name);
+                    depth = line.matches('{').count() as i32
+                        - line.matches('}').count() as i32;
+                    if depth <= 0 {
+                        current = None;
+                    }
+                }
+            }
+            continue;
+        }
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        if depth <= 0 {
+            current = None;
+            continue;
+        }
+        if line.is_empty()
+            || line.starts_with("type ")
+            || line == "}"
+            || line.starts_with('#')
+        {
+            continue;
+        }
+        if let Some(name) = &current {
+            *counts.entry(name.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Whether a live table listing still carries every chain (with at
+/// least the expected rule count) of the script that applied it.
+/// A chain that merely exists but was flushed of its rules — or a
+/// missing forward/input chain beside a surviving prerouting —
+/// enforces nothing and must trigger self-heal, not read healthy.
+pub(crate) fn listing_matches_expected_script(listing: &str, script: &str) -> bool {
+    let expected = chain_rule_counts(script);
+    if expected.is_empty() {
+        return false;
+    }
+    let live = chain_rule_counts(listing);
+    expected
+        .iter()
+        .all(|(chain, count)| live.get(chain).is_some_and(|live_count| live_count >= count))
 }
 
 /// Warning for non-FLYX forward-hook chains with policy drop, parsed
@@ -1826,6 +2103,7 @@ mod tests {
         counter_bytes: StdMutex<u64>,
         table_applied: StdMutex<bool>,
         chains_output: StdMutex<String>,
+        list_table_error: StdMutex<Option<String>>,
     }
 
     impl MockExecutor {
@@ -1837,6 +2115,7 @@ mod tests {
                 counter_bytes: StdMutex::new(512),
                 table_applied: StdMutex::new(false),
                 chains_output: StdMutex::new(String::new()),
+                list_table_error: StdMutex::new(None),
             }
         }
     }
@@ -1857,23 +2136,49 @@ mod tests {
                 if args_vec == ["list", "chains"] {
                     return Ok(self.chains_output.lock().unwrap().clone());
                 }
+                if args_vec.starts_with(&["list".into(), "table".into()]) {
+                    if let Some(e) = self.list_table_error.lock().unwrap().clone() {
+                        bail!("{e}");
+                    }
+                }
                 if args_vec == ["list", "table", "inet", "flyx_quota"] {
                     if !*self.quota_exists.lock().unwrap() {
                         bail!("Error: No such file or directory");
                     }
-                    return Ok(
-                        "table inet flyx_quota { set blocked_ports { type inet_service; } }"
-                            .into(),
-                    );
+                    let elems: Vec<String> = self
+                        .blocked_ports
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect();
+                    return Ok(format!(
+                        "table inet flyx_quota {{\n set blocked_ports {{\n  type inet_service\n  elements = {{ {} }}\n }}\n chain incoming {{\n  type filter hook prerouting priority -110; policy accept;\n  fib daddr type local meta l4proto {{ tcp, udp }} th dport @blocked_ports drop\n }}\n chain transit {{\n  type filter hook forward priority -10; policy accept;\n  ct status dnat meta l4proto {{ tcp, udp }} ct original proto-dst @blocked_ports drop\n }}\n chain outgoing {{\n  type filter hook output priority -10; policy accept;\n  ct status dnat meta l4proto {{ tcp, udp }} ct original proto-dst @blocked_ports drop\n }}\n}}",
+                        elems.join(", ")
+                    ));
                 }
                 if args_vec == ["list", "table", "inet", "flyx"] {
                     if !*self.table_applied.lock().unwrap() {
                         bail!("Error: No such file or directory");
                     }
-                    return Ok(
-                        "table inet flyx { chain prerouting { type nat hook prerouting priority dstnat; policy accept; } }"
-                            .into(),
-                    );
+                    // Full chain set with rules, like a real listing
+                    // of the rendered table (heal checks counts).
+                    let mut out = String::from("table inet flyx {\n");
+                    for (chain, hook) in [
+                        ("prerouting", "type nat hook prerouting priority dstnat; policy accept;"),
+                        ("postrouting", "type nat hook postrouting priority srcnat; policy accept;"),
+                        ("forward", "type filter hook forward priority filter; policy accept;"),
+                        ("input", "type filter hook input priority filter; policy accept;"),
+                        ("output", "type filter hook output priority filter; policy accept;"),
+                    ] {
+                        out.push_str(&format!(" chain {chain} {{\n  {hook}\n"));
+                        for i in 0..64 {
+                            out.push_str(&format!("  counter comment \"r{i}\"\n"));
+                        }
+                        out.push_str(" }\n");
+                    }
+                    out.push('}');
+                    return Ok(out);
                 }
                 if args_vec.starts_with(&["delete".into(), "table".into()]) {
                     if args_vec.last().map(|s| s.as_str()) == Some("flyx") {
@@ -1887,11 +2192,17 @@ mod tests {
                 }
                 if args_vec == ["-f", "-"] {
                     if let Some(s) = &stdin_opt {
-                        if s.contains("table inet flyx {") {
+                        if s.contains("delete table inet flyx\n")
+                            || s.contains("delete table inet flyx ")
+                        {
+                            *self.table_applied.lock().unwrap() = false;
+                        } else if s.contains("table inet flyx {") {
                             *self.table_applied.lock().unwrap() = true;
                         }
-                        if s.contains("flyx_quota") {
+                        if s.contains("add table inet flyx_quota") {
                             *self.quota_exists.lock().unwrap() = true;
+                        } else if s.contains("delete table inet flyx_quota") {
+                            *self.quota_exists.lock().unwrap() = false;
                         }
                         if s.contains("flush set inet flyx_quota blocked_ports") {
                             self.blocked_ports.lock().unwrap().clear();
@@ -2558,6 +2869,80 @@ mod tests {
         // Unwritable/missing path with wrong value: explicit warning.
         let missing = dir.join("nope").join("ip_forward");
         assert!(ensure_sysctl(&missing, "1", "test").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_and_unblock_permission_failure_keeps_desired_state() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false)]))
+            .await
+            .unwrap();
+        mgr.set_blocked(10001, true).await.unwrap();
+
+        // Permission failure listing tables: clear must report and
+        // keep the desired plan (not forget live rules).
+        *mock.list_table_error.lock().unwrap() =
+            Some("Error: Operation not permitted".into());
+        assert!(mgr.clear().await.is_err(), "clear must surface permission failure");
+        assert!(
+            mgr.mu.lock().await.desired_plan.is_some(),
+            "desired plan kept after failed clear"
+        );
+        // Unblock likewise: persisted blocked set stays.
+        assert!(mgr.set_blocked(10001, false).await.is_err());
+        assert!(mgr.mu.lock().await.quota_blocked_ports.contains(&10001));
+
+        // Table genuinely absent: clear/unblock are clean no-ops.
+        *mock.list_table_error.lock().unwrap() = None;
+        *mock.table_applied.lock().unwrap() = false;
+        *mock.quota_exists.lock().unwrap() = false;
+        mgr.set_blocked(10001, false).await.unwrap();
+        assert!(!mgr.mu.lock().await.quota_blocked_ports.contains(&10001));
+        mgr.clear().await.unwrap();
+        assert!(mgr.mu.lock().await.desired_plan.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chain_counts_and_listing_health() {
+        let script = "table inet flyx_fw {\n chain input {\n  type filter hook input priority filter + 5; policy drop;\n  iifname \"lo\" accept\n  ct state established,related accept\n }\n chain forward {\n  type filter hook forward priority filter + 5; policy drop;\n  ct state established,related accept\n }\n}\n";
+        let counts = chain_rule_counts(script);
+        assert_eq!(counts.get("input"), Some(&2));
+        assert_eq!(counts.get("forward"), Some(&1));
+        assert!(listing_matches_expected_script(script, script));
+        // Forward chain flushed empty beside a healthy input chain.
+        let flushed = script.replace("  ct state established,related accept\n }\n}", " }\n}");
+        assert!(!listing_matches_expected_script(&flushed, script));
+        assert!(nft_table_absent("Error: No such file or directory"));
+        assert!(!nft_table_absent("Error: Operation not permitted"));
+    }
+
+    #[tokio::test]
+    async fn collect_rechecks_forward_drop_warning() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-recheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false)]))
+            .await
+            .unwrap();
+        let resp = mgr.collect_counters().await;
+        assert!(!resp.error.contains("policy drop"), "{}", resp.error);
+        // External forward-drop chain appears after apply; the
+        // collect recheck (throttle expired) must surface it.
+        *mock.chains_output.lock().unwrap() =
+            "table ip filter {\n chain FORWARD {\n  type filter hook forward priority filter; policy drop;\n }\n}\n"
+                .into();
+        mgr.mu.lock().await.last_warning_recheck =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        let resp = mgr.collect_counters().await;
+        assert!(resp.error.contains("policy drop"), "{}", resp.error);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
