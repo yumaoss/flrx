@@ -4177,6 +4177,15 @@ pub async fn backup_import(
         // Preview rolled back, so its candidates must not evict.
         for node_id in nodes_to_evict {
             state.ws.evict_node(node_id).await;
+            // Same gate as the evict: a node overwritten with a
+            // new secret or switched to external (or back) is a
+            // new nft identity, so the old agent's retained
+            // sync failure / build warnings / dispatched
+            // generation / resync attempts and the stored
+            // nft_error + bindings must not carry over to it.
+            if let Err(e) = crate::nft_sync::forget_node_nft_state(&state, node_id, true) {
+                tracing::warn!(node_id, %e, "forget retained nft state on backup import overwrite failed");
+            }
         }
     }
 
@@ -4962,6 +4971,46 @@ mod tests {
         let _rx22 = state.ws.insert_test_session(22, secret_mode).await;
         assert!(state.ws.is_node_online(21).await);
         assert!(state.ws.is_node_online(22).await);
+        // Retained nft state of the old agent identity, plus its
+        // stored error and a binding row.
+        let seed_retained = |id: i64| {
+            crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "UPDATE node SET nft_error = 'retained sync failure' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nft_rule_binding
+                    (forward_id, node_id, in_port, target_addr, created_time, updated_time)
+                 VALUES (1, ?1, 443, '192.0.2.1:443', 0, 0)",
+                params![id],
+            )
+            .unwrap();
+        };
+        let assert_retained_cleared = |id: i64| {
+            assert_eq!(
+                crate::nft_sync::retained_node_nft_state_for_test(id),
+                (false, false, false, 0)
+            );
+            let conn = state.db.get().unwrap();
+            let nft_error: String = conn
+                .query_row("SELECT nft_error FROM node WHERE id = ?1", params![id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(nft_error, "");
+            let bindings: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM nft_rule_binding WHERE node_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(bindings, 0);
+        };
+        seed_retained(21);
 
         // Preview (unconfirmed) rolls back: no evict, row unchanged,
         // even though the previewed import changes secret + mode.
@@ -4988,6 +5037,11 @@ mod tests {
             .unwrap();
         assert_eq!(stored_secret, secret_old);
         assert_eq!(stored_mode, "agent");
+        // Preview must not forget the retained nft state either.
+        assert_eq!(
+            crate::nft_sync::retained_node_nft_state_for_test(21),
+            (true, true, true, 3)
+        );
 
         // Confirmed secret overwrite evicts the old session.
         let resp = backup_import(
@@ -5002,6 +5056,9 @@ mod tests {
         .await;
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
         assert!(!state.ws.is_node_online(21).await);
+        // The new secret is a new nft identity: retained state,
+        // stored error, and bindings do not carry over.
+        assert_retained_cleared(21);
 
         // id <= 0 upsert by secret conflict, same secret + mode:
         // session stays valid, no evict.
@@ -5020,6 +5077,7 @@ mod tests {
 
         // id <= 0 secret-conflict row switched to external: the
         // overwritten row's session is evicted after commit.
+        seed_retained(22);
         let resp = backup_import(
             State(state.clone()),
             None,
@@ -5039,5 +5097,82 @@ mod tests {
             .query_row("SELECT forward_mode FROM node WHERE id = 22", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stored_mode, "external");
+        assert_retained_cleared(22);
+    }
+
+    #[tokio::test]
+    async fn delete_then_import_reusing_id_does_not_inherit_retained_nft_state() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let id = 990_304;
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time, nft_error)
+                 VALUES (?1, 'old', 'secret-deleted-nft', '192.0.2.1', 0, 'retained sync failure')",
+                params![id],
+            )
+            .unwrap();
+        crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+        assert_eq!(
+            crate::nft_sync::retained_node_nft_state_for_test(id),
+            (true, true, true, 3)
+        );
+
+        // Deleting the node forgets its retained nft state.
+        let resp = crate::routes::node::node_delete(
+            State(state.clone()),
+            Json(json!({ "id": id, "uninstall": false })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert_eq!(
+            crate::nft_sync::retained_node_nft_state_for_test(id),
+            (false, false, false, 0)
+        );
+
+        // A backup import reusing the id (new secret) must not
+        // resurrect the deleted agent's retained error,
+        // generation, or resync budget.
+        let new_secret = "aB3dE5gH7jK9mN2pQ4sT6vX8zA1cE3gH5";
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "nodes": [{ "id": id, "name": "new", "secret": new_secret, "serverIp": "192.0.2.2" }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert_eq!(resp.0.data.unwrap()["nodesImported"], 1);
+        assert_eq!(
+            crate::nft_sync::retained_node_nft_state_for_test(id),
+            (false, false, false, 0)
+        );
+        let nft_error: String = state
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT nft_error FROM node WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(nft_error, "");
     }
 }

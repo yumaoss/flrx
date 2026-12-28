@@ -202,6 +202,83 @@ fn clear_retained_nft_error_state(
     Ok(())
 }
 
+/// Forget every retained panel-side nft state for a node whose
+/// nft identity has ended: the sync failure, build warnings,
+/// dispatched generation, and background-resync attempt count.
+/// Without this the in-memory maps outlive the node row — a
+/// deleted node's id reused by a backup import (or a node
+/// switched to external / overwritten with a new secret) would
+/// inherit the old agent's retained error (re-merged into
+/// `nft_error` at the next ingest), reject the new agent's
+/// counter samples for a generation it never dispatched, and
+/// start with its resync budget already spent.
+///
+/// `clear_db_state` additionally clears the stored `nft_error`
+/// and rule bindings in one transaction, for callers where the
+/// node row survives (external switch, import overwrite);
+/// node deletion passes `false` because the row and bindings
+/// are already gone. When the DB clear is requested the
+/// in-memory state is dropped only after it commits — on a DB
+/// failure it stays (and the error is returned) so the failure
+/// does not vanish from memory while the row still shows it,
+/// matching `clear_retained_nft_error_state`.
+pub fn forget_node_nft_state(
+    state: &AppState,
+    node_id: i64,
+    clear_db_state: bool,
+) -> Result<()> {
+    if clear_db_state {
+        let mut conn = state.db.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM nft_rule_binding WHERE node_id = ?1",
+            params![node_id],
+        )?;
+        tx.execute(
+            "UPDATE node SET nft_error = '' WHERE id = ?1",
+            params![node_id],
+        )?;
+        tx.commit()?;
+    }
+    clear_sync_error(node_id);
+    clear_build_warnings(node_id);
+    if let Ok(mut map) = dispatched_generations().lock() {
+        map.remove(&node_id);
+    }
+    clear_nft_resync_attempts(node_id);
+    Ok(())
+}
+
+/// Seed all four retained nft state tables for `node_id`
+/// (route tests for the forget lifecycle).
+#[cfg(test)]
+pub(crate) fn seed_retained_node_nft_state_for_test(node_id: i64) {
+    record_sync_error(node_id, "retained sync failure");
+    record_build_warnings(node_id, &["retained build warning".to_string()]);
+    record_dispatched_generation(node_id, "g-retained-old");
+    if let Ok(mut map) = nft_resync_attempts().lock() {
+        map.insert(node_id, 3);
+    }
+}
+
+/// `(sync error, build warnings, dispatched generation,
+/// resync attempts)` retained for `node_id`.
+#[cfg(test)]
+pub(crate) fn retained_node_nft_state_for_test(node_id: i64) -> (bool, bool, bool, u32) {
+    let has = |map: &StdMutex<HashMap<i64, String>>| {
+        map.lock().map(|m| m.contains_key(&node_id)).unwrap_or(false)
+    };
+    (
+        has(sync_errors_by_node()),
+        has(build_warnings_by_node()),
+        has(dispatched_generations()),
+        nft_resync_attempts()
+            .lock()
+            .map(|m| m.get(&node_id).copied().unwrap_or(0))
+            .unwrap_or(0),
+    )
+}
+
 /// nft_error as ingest should store it: the retained panel-side
 /// sync failure and build warnings merged with the agent's collect
 /// error, deduplicated, so no source overwrites another.
@@ -1632,6 +1709,44 @@ mod tests {
         assert_eq!(nft_error_of(&state, node_id), "");
         assert_eq!(merged_nft_error(node_id, ""), "");
         assert_eq!(binding_count(&state, node_id), 0);
+    }
+
+    #[test]
+    fn forget_node_nft_state_clears_all_retained_tables() {
+        // With DB clearing: all four retained tables plus the
+        // stored nft_error and bindings go.
+        let node_id = 990_220;
+        let state = sync_test_state(node_id);
+        seed_retained_nft_error(&state, node_id);
+        seed_retained_node_nft_state_for_test(node_id);
+        seed_binding(&state, node_id);
+        assert_eq!(
+            retained_node_nft_state_for_test(node_id),
+            (true, true, true, 3)
+        );
+        forget_node_nft_state(&state, node_id, true).unwrap();
+        assert_eq!(
+            retained_node_nft_state_for_test(node_id),
+            (false, false, false, 0)
+        );
+        assert_eq!(merged_nft_error(node_id, ""), "");
+        assert_eq!(nft_error_of(&state, node_id), "");
+        assert_eq!(binding_count(&state, node_id), 0);
+
+        // Without DB clearing (node deletion: row/bindings
+        // already gone): memory is dropped, DB state untouched.
+        let node_id = 990_221;
+        let state = sync_test_state(node_id);
+        seed_retained_nft_error(&state, node_id);
+        seed_retained_node_nft_state_for_test(node_id);
+        seed_binding(&state, node_id);
+        forget_node_nft_state(&state, node_id, false).unwrap();
+        assert_eq!(
+            retained_node_nft_state_for_test(node_id),
+            (false, false, false, 0)
+        );
+        assert!(nft_error_of(&state, node_id).contains("retained sync failure"));
+        assert_eq!(binding_count(&state, node_id), 1);
     }
 
     #[test]

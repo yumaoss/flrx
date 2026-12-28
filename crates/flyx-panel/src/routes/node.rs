@@ -1,7 +1,9 @@
 use crate::db::record_audit;
 use crate::kernel::render::sanitize_kernel_last_error;
 use crate::middleware::AuthUser;
-use crate::nft_sync::{clear_node_nftables, sync_node_nft_forwards, test_node_nftables};
+use crate::nft_sync::{
+    clear_node_nftables, forget_node_nft_state, sync_node_nft_forwards, test_node_nftables,
+};
 use crate::routes::helpers::{
     billing_cycle_start_sec, bool_field, effective_traffic_adjust, err_code, err_msg,
     extract_client_ip, f64_field,
@@ -730,6 +732,15 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
 
     if switched_to_external {
         state.ws.evict_node(id).await;
+        // The agent identity ended with the switch: drop the
+        // retained nft state (sync failure / build warnings /
+        // dispatched generation / resync attempts) and the
+        // stored nft_error + bindings, instead of leaving the
+        // pre-switch error on an external node nothing will
+        // ever sync or ingest to clear.
+        if let Err(e) = forget_node_nft_state(&state, id, true) {
+            tracing::warn!(node_id = id, %e, "forget retained nft state on external switch failed");
+        }
     } else if let Some(allow_priv) = private_targets_push {
         if state.ws.is_node_online(id).await {
             let _ = state
@@ -953,6 +964,10 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
     state.latency_cache.write().await.remove(&id);
     state.nft_sync_locks.write().await.remove(&id);
     state.ws.evict_node(id).await;
+    // Row and bindings are already deleted; drop the retained
+    // in-memory nft state too, so a later import reusing this
+    // id does not inherit the deleted agent's error/generation.
+    let _ = forget_node_nft_state(&state, id, false);
     for sib in sibling_nodes {
         if state.ws.is_node_online(sib).await {
             let _ = sync_node_nft_forwards(&state, sib).await;
@@ -1105,6 +1120,8 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
         state.latency_cache.write().await.remove(&id);
         state.nft_sync_locks.write().await.remove(&id);
         state.ws.evict_node(id).await;
+        // Same retained-state lifecycle as single delete.
+        let _ = forget_node_nft_state(&state, id, false);
         for sib in sibling_nodes {
             if state.ws.is_node_online(sib).await {
                 let _ = sync_node_nft_forwards(&state, sib).await;
@@ -3664,6 +3681,87 @@ mod upgrade_tests {
             .query_row("SELECT forward_mode FROM node WHERE id = 6", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "external");
+    }
+
+    #[tokio::test]
+    async fn switch_to_external_clears_retained_nft_state() {
+        let state = delete_test_state();
+        let id = 990_302;
+        insert_delete_test_node(&state, id, "secret-external-nft", false);
+        crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "UPDATE node SET nft_error = 'retained sync failure' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nft_rule_binding
+                    (forward_id, node_id, in_port, target_addr, created_time, updated_time)
+                 VALUES (1, ?1, 443, '192.0.2.1:443', 0, 0)",
+                params![id],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            crate::nft_sync::retained_node_nft_state_for_test(id),
+            (true, true, true, 3)
+        );
+        let resp = node_update(
+            State(state.clone()),
+            Json(json!({
+                "id": id,
+                "name": "n",
+                "serverIp": "192.0.2.1",
+                "forwardMode": "external",
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        // All four retained tables, the stored error, and the
+        // stale bindings are gone with the agent identity.
+        assert_eq!(
+            crate::nft_sync::retained_node_nft_state_for_test(id),
+            (false, false, false, 0)
+        );
+        let conn = state.db.get().unwrap();
+        let (mode, nft_error): (String, String) = conn
+            .query_row(
+                "SELECT forward_mode, nft_error FROM node WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(mode, "external");
+        assert_eq!(nft_error, "");
+        let bindings: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nft_rule_binding WHERE node_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bindings, 0);
+    }
+
+    #[tokio::test]
+    async fn batch_delete_clears_retained_nft_state() {
+        let state = delete_test_state();
+        let id = 990_303;
+        insert_delete_test_node(&state, id, "secret-batch-nft", false);
+        crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+        let resp = node_batch_delete(
+            State(state.clone()),
+            Json(json!({ "ids": [id], "uninstall": false })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert_eq!(resp.0.data.unwrap()["deleted"], 1);
+        assert_eq!(
+            crate::nft_sync::retained_node_nft_state_for_test(id),
+            (false, false, false, 0)
+        );
     }
 
     #[tokio::test]
