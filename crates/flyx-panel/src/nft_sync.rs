@@ -140,7 +140,9 @@ fn record_build_warnings(node_id: i64, warnings: &[String]) {
 /// memory like the build warnings and merged into nft_error at
 /// ingest time: telemetry from the still-running old plan must not
 /// clear a sync failure it knows nothing about. Only a successful
-/// sync (agent-confirmed and persisted) clears it.
+/// sync (agent-confirmed and persisted), a successful clear, or
+/// the external-node no-op clears it — never telemetry or a
+/// nftables test.
 fn sync_errors_by_node() -> &'static StdMutex<HashMap<i64, String>> {
     static MAP: OnceLock<StdMutex<HashMap<i64, String>>> = OnceLock::new();
     MAP.get_or_init(|| StdMutex::new(HashMap::new()))
@@ -160,6 +162,44 @@ fn clear_sync_error(node_id: i64) {
     if let Ok(mut map) = sync_errors_by_node().lock() {
         map.remove(&node_id);
     }
+}
+
+fn clear_build_warnings(node_id: i64) {
+    if let Ok(mut map) = build_warnings_by_node().lock() {
+        map.remove(&node_id);
+    }
+}
+
+/// Drop the retained panel-side sync failure and build warnings
+/// and clear the node's stored `nft_error` (optionally with its
+/// rule bindings, in the same transaction). For paths where no
+/// nft state remains to report: a successful agent clear, and
+/// the external-node no-op (no agent plan at all). The in-memory
+/// retained state is dropped only after the DB write commits —
+/// on a DB failure it stays, so the next ingest/sync re-merges
+/// it into `nft_error` instead of the failure vanishing while
+/// the row still shows it.
+fn clear_retained_nft_error_state(
+    state: &AppState,
+    node_id: i64,
+    delete_bindings: bool,
+) -> Result<()> {
+    let mut conn = state.db.get()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if delete_bindings {
+        tx.execute(
+            "DELETE FROM nft_rule_binding WHERE node_id = ?1",
+            params![node_id],
+        )?;
+    }
+    tx.execute(
+        "UPDATE node SET nft_error = '' WHERE id = ?1",
+        params![node_id],
+    )?;
+    tx.commit()?;
+    clear_sync_error(node_id);
+    clear_build_warnings(node_id);
+    Ok(())
 }
 
 /// nft_error as ingest should store it: the retained panel-side
@@ -470,7 +510,14 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
     })();
     let (plan, build_warnings) = match built {
         Ok(Some(pair)) => pair,
-        Ok(None) => return Ok(()),
+        // External no-op: no agent plan exists, so a retained
+        // sync failure / build warning from before the switch to
+        // external (and the stored nft_error) must not linger
+        // forever — nothing will ever sync or ingest to clear it.
+        Ok(None) => {
+            clear_retained_nft_error_state(state, node_id, false)?;
+            return Ok(());
+        }
         Err(err) => {
             record_nft_sync_failure(state, node_id, &err.to_string());
             schedule_nft_resync(state, node_id);
@@ -578,8 +625,10 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
                 schedule_nft_resync(state, node_id);
                 return Err(err);
             }
-            // Only a fully successful sync clears the retained
-            // panel-side failure; telemetry ingest never does.
+            // A fully successful sync clears the retained
+            // panel-side failure (build warnings stay: they are
+            // in the nft_error just persisted); telemetry ingest
+            // and nftables tests never do.
             clear_sync_error(node_id);
             Ok(())
         }
@@ -663,11 +712,15 @@ pub async fn test_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
         )
         .await?;
     if let Ok(conn) = state.db.get() {
-        let err_val = if resp.success {
-            String::new()
-        } else {
-            sanitize_kernel_last_error(&resp.message)
-        };
+        // A passing test only proves nftables itself works; it
+        // must not clear a retained panel-side sync failure or
+        // build warnings (the plan may still not be applied).
+        // Merge like telemetry ingest does, so the test result
+        // neither overwrites nor is overwritten by them.
+        let err_val = merged_nft_error(
+            node_id,
+            if resp.success { "" } else { &resp.message },
+        );
         let _ = conn.execute(
             "UPDATE node SET nft_error = ?1 WHERE id = ?2",
             params![err_val, node_id],
@@ -684,6 +737,30 @@ pub async fn clear_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
     // with an in-flight apply or block (see set_forward_port_blocked).
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
+    // External node: no agent plan to clear (same no-op as sync).
+    // Drop stale bindings plus the retained sync failure / build
+    // warnings and stored nft_error instead of failing on the
+    // offline agent command.
+    let is_external = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .unwrap_or(0)
+        != 0;
+    if is_external {
+        clear_retained_nft_error_state(state, node_id, true)?;
+        return Ok(());
+    }
     // Bill the tail before clearing, same as forward deletion. The
     // agent also settles offsets on clear and keeps reporting final
     // totals, so counter baselines must be kept: deleting them would
@@ -702,15 +779,13 @@ pub async fn clear_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
     if !resp.success {
         bail!("{}", resp.message);
     }
-    if let Ok(mut conn) = state.db.get() {
-        let cleared = (|| -> rusqlite::Result<()> {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute("DELETE FROM nft_rule_binding WHERE node_id = ?1", params![node_id])?;
-            tx.commit()
-        })();
-        if let Err(err) = cleared {
-            warn!(node_id, %err, "failed to clear nft bindings after agent clear");
-        }
+    // Agent confirmed the clear: no nft state remains, so the
+    // retained sync failure / build warnings and the stored
+    // nft_error go with the bindings. A DB failure here only
+    // warns (the agent side is already cleared) and keeps the
+    // retained state for the next ingest to re-merge.
+    if let Err(err) = clear_retained_nft_error_state(state, node_id, true) {
+        warn!(node_id, %err, "failed to clear nft bindings/error state after agent clear");
     }
     Ok(())
 }
@@ -748,7 +823,8 @@ pub fn ingest_nft_counters(state: &AppState, node_id: i64, resp: &NftForwardColl
     // of clearing nft_error over the top of it. A clean collect
     // from the still-running old plan likewise must not clear a
     // retained panel-side sync failure (plan build / transport /
-    // apply): only a successful sync clears that.
+    // apply): only a successful sync/clear (or the external
+    // no-op) clears that.
     let agent_error = merged_nft_error(node_id, &resp.error);
     if let Err(e) = conn.execute(
         "UPDATE node SET nft_error = ?1 WHERE id = ?2",
@@ -1410,6 +1486,152 @@ mod tests {
 
         clear_nft_resync_attempts(node_id);
         clear_sync_error(node_id);
+    }
+
+    fn seed_retained_nft_error(state: &AppState, node_id: i64) {
+        clear_sync_error(node_id);
+        clear_build_warnings(node_id);
+        record_sync_error(node_id, "retained sync failure");
+        record_build_warnings(node_id, &["retained build warning".to_string()]);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE node SET nft_error = 'retained sync failure; retained build warning'
+                 WHERE id = ?1",
+                params![node_id],
+            )
+            .unwrap();
+    }
+
+    fn seed_binding(state: &AppState, node_id: i64) {
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO nft_rule_binding
+                    (forward_id, node_id, in_port, target_addr, created_time, updated_time)
+                 VALUES (1, ?1, 443, '192.0.2.1:443', 0, 0)",
+                params![node_id],
+            )
+            .unwrap();
+    }
+
+    fn binding_count(state: &AppState, node_id: i64) -> i64 {
+        state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM nft_rule_binding WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Answer the next pending agent command for `node_id`,
+    /// polling until the spawned command task registers it.
+    async fn answer_command(state: &AppState, node_id: i64, success: bool, message: &str) {
+        for _ in 0..2000 {
+            let resp = flyx_common::protocol::CommandResponse {
+                r#type: "test".to_string(),
+                success,
+                message: message.to_string(),
+                data: None,
+                request_id: None,
+            };
+            if state.ws.complete_test_command(node_id, resp).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("no pending command for node {node_id}");
+    }
+
+    #[tokio::test]
+    async fn nftables_test_merges_retained_sync_error() {
+        let node_id = 990_210;
+        let state = sync_test_state(node_id);
+        seed_retained_nft_error(&state, node_id);
+        let _rx = state.ws.insert_test_session(node_id, "secret-nft-sync").await;
+
+        // A passing test must not clear the retained sync
+        // failure / build warnings from nft_error.
+        let st = state.clone();
+        let task = tokio::spawn(async move { test_node_nftables(&st, node_id).await });
+        answer_command(&state, node_id, true, "").await;
+        task.await.unwrap().unwrap();
+        let stored = nft_error_of(&state, node_id);
+        assert!(stored.contains("retained sync failure"), "{stored}");
+        assert!(stored.contains("retained build warning"), "{stored}");
+        assert!(merged_nft_error(node_id, "").contains("retained sync failure"));
+
+        // A failing test merges its message with, not over, the
+        // retained state.
+        let st = state.clone();
+        let task = tokio::spawn(async move { test_node_nftables(&st, node_id).await });
+        answer_command(&state, node_id, false, "agent test failed").await;
+        assert!(task.await.unwrap().is_err());
+        let stored = nft_error_of(&state, node_id);
+        assert!(stored.contains("retained sync failure"), "{stored}");
+        assert!(stored.contains("retained build warning"), "{stored}");
+        assert!(stored.contains("agent test failed"), "{stored}");
+
+        clear_sync_error(node_id);
+        clear_build_warnings(node_id);
+    }
+
+    #[tokio::test]
+    async fn clear_success_clears_retained_sync_error_and_warnings() {
+        let node_id = 990_211;
+        let state = sync_test_state(node_id);
+        seed_retained_nft_error(&state, node_id);
+        seed_binding(&state, node_id);
+        let _rx = state.ws.insert_test_session(node_id, "secret-nft-sync").await;
+
+        let st = state.clone();
+        let task = tokio::spawn(async move { clear_node_nftables(&st, node_id).await });
+        // Pre-clear counter collect, then the clear itself.
+        answer_command(&state, node_id, true, "").await;
+        answer_command(&state, node_id, true, "").await;
+        task.await.unwrap().unwrap();
+
+        assert_eq!(nft_error_of(&state, node_id), "");
+        assert_eq!(merged_nft_error(node_id, ""), "");
+        assert_eq!(binding_count(&state, node_id), 0);
+    }
+
+    #[tokio::test]
+    async fn external_noop_clears_retained_sync_error_and_warnings() {
+        // Sync on an external node is a no-op, but it must still
+        // drop retained state from before the switch.
+        let node_id = 990_212;
+        let state = sync_test_state(node_id);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE node SET forward_mode = 'external' WHERE id = ?1",
+                params![node_id],
+            )
+            .unwrap();
+        seed_retained_nft_error(&state, node_id);
+        sync_node_nft_forwards(&state, node_id).await.unwrap();
+        assert_eq!(nft_error_of(&state, node_id), "");
+        assert_eq!(merged_nft_error(node_id, ""), "");
+
+        // Clearing an external node is the same no-op (plus stale
+        // bindings), not an offline-agent failure.
+        seed_retained_nft_error(&state, node_id);
+        seed_binding(&state, node_id);
+        clear_node_nftables(&state, node_id).await.unwrap();
+        assert_eq!(nft_error_of(&state, node_id), "");
+        assert_eq!(merged_nft_error(node_id, ""), "");
+        assert_eq!(binding_count(&state, node_id), 0);
     }
 
     #[test]
