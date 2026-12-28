@@ -2475,6 +2475,11 @@ pub async fn backup_import(
     let mut remote_sources_imported = 0i64;
     let mut node_groups_imported = 0i64;
     let mut subscription_templates_imported = 0i64;
+    // Nodes whose live row this import overwrites with a different
+    // secret or forward_mode: their existing agent session was
+    // authenticated under the old secret/mode and must be evicted
+    // once the import commits (never on preview rollback).
+    let mut nodes_to_evict: HashSet<i64> = HashSet::new();
 
     {
         let Ok(mut conn) = state.db.get() else {
@@ -2984,16 +2989,30 @@ pub async fn backup_import(
                     // the tombstone stays latent while the live row
                     // matches, then fires on the kept agent once that
                     // match disappears (rotation / external switch).
-                    // Clear first, in this same import transaction: if
-                    // the clear fails, skip the node instead of
-                    // importing it over a live tombstone; if the
-                    // upsert then fails, the agent is kept (fail-safe)
-                    // and the import error is reported below.
-                    let replaced_secrets: Vec<String> = match tx
-                        .prepare("SELECT secret FROM node WHERE id = ?1 OR secret = ?2")
+                    // Reusing a deleted node's id with a different
+                    // secret supersedes its tombstone too: no live
+                    // row matches the old secret, so clearing by
+                    // key_id alone would leave the tombstone armed
+                    // under the resurrected id. Clear first, in this
+                    // same import transaction: if the clear fails,
+                    // skip the node instead of importing it over a
+                    // live tombstone; if the upsert then fails, the
+                    // agent is kept (fail-safe) and the import error
+                    // is reported below.
+                    let replaced_rows: Vec<(i64, String, String)> = match tx
+                        .prepare(
+                            "SELECT id, secret, COALESCE(forward_mode, 'agent')
+                             FROM node WHERE id = ?1 OR secret = ?2",
+                        )
                         .and_then(|mut stmt| {
-                            stmt.query_map(params![id, secret], |r| r.get::<_, String>(0))
-                                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                            stmt.query_map(params![id, secret], |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                ))
+                            })
+                            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
                         }) {
                         Ok(rows) => rows,
                         Err(e) => {
@@ -3006,8 +3025,25 @@ pub async fn backup_import(
                             continue;
                         }
                     };
+                    // Session to revoke if this upsert lands: the row
+                    // it actually overwrites (by id when id > 0, by
+                    // secret conflict when id <= 0) when its secret
+                    // or forward_mode changes under the live session.
+                    let evict_candidate: Option<i64> = replaced_rows
+                        .iter()
+                        .find(|(row_id, row_secret, _)| {
+                            if id > 0 {
+                                *row_id == id
+                            } else {
+                                row_secret == secret
+                            }
+                        })
+                        .filter(|(_, row_secret, row_mode)| {
+                            row_secret != secret || row_mode != forward_mode
+                        })
+                        .map(|(row_id, _, _)| *row_id);
                     let mut clear_keys: Vec<String> = vec![key_id.clone()];
-                    for old in &replaced_secrets {
+                    for (_, old, _) in &replaced_rows {
                         if !old.trim().is_empty() {
                             clear_keys.push(flyx_common::crypto::ws_auth_key_id(old));
                         }
@@ -3015,7 +3051,23 @@ pub async fn backup_import(
                     clear_keys.sort();
                     clear_keys.dedup();
                     let mut tombstone_clear_failed = false;
+                    if id > 0 {
+                        if let Err(e) =
+                            crate::pending_uninstall::clear_in_tx(&tx, id, None)
+                        {
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "nodes",
+                                &format!("清除待卸载记录失败，未导入该节点: {e}"),
+                            );
+                            tombstone_clear_failed = true;
+                        }
+                    }
                     for clear_key in &clear_keys {
+                        if tombstone_clear_failed {
+                            break;
+                        }
                         if let Err(e) =
                             crate::pending_uninstall::clear_by_key_id_in_tx(&tx, clear_key)
                         {
@@ -3096,7 +3148,12 @@ pub async fn backup_import(
                         )
                     };
                     match res {
-                        Ok(_) => nodes_imported += 1,
+                        Ok(_) => {
+                            nodes_imported += 1;
+                            if let Some(evict_id) = evict_candidate {
+                                nodes_to_evict.insert(evict_id);
+                            }
+                        }
                         Err(e) => record_import_error(
                             &mut import_errors,
                             &mut import_error_total,
@@ -4097,6 +4154,16 @@ pub async fn backup_import(
         }
     }
 
+    if confirm_sensitive {
+        // Import committed (commit failure returns above): revoke
+        // sessions authenticated under a secret/mode the import
+        // overwrote, like secret rotation / external switch do.
+        // Preview rolled back, so its candidates must not evict.
+        for node_id in nodes_to_evict {
+            state.ws.evict_node(node_id).await;
+        }
+    }
+
     state.invalidate_public_status_cache().await;
 
     // H6: no automatic nft/kernel sync after import. Restored rules only
@@ -4748,5 +4815,148 @@ mod tests {
         .await;
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
         assert_eq!(tombstones(), 0);
+
+        // Resurrecting a deleted node's id with a *different*
+        // secret: no live row matches the tombstone's secret, so
+        // key-id clearing alone would leave it armed under the
+        // reused id. Import clears by node id in the same tx.
+        let deleted_secret = "qW2eR4tY6uI8oP0aS3dF5gH7jK9lZ1xC3";
+        let reused_secret = "vB4nM6kJ8hG0fD2sA5qW7eR9tY1uI3oP5";
+        seed(13, deleted_secret);
+        assert_eq!(tombstones(), 1);
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "nodes": [{ "id": 13, "name": "n13", "secret": reused_secret, "serverIp": "192.0.2.13" }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert_eq!(resp.0.data.unwrap()["nodesImported"], 1);
+        assert_eq!(tombstones(), 0);
+        let stored: String = state
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT secret FROM node WHERE id = 13", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, reused_secret);
+    }
+
+    #[tokio::test]
+    async fn backup_import_evicts_session_on_secret_or_mode_overwrite() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let secret_old = "aS3dF5gH7jK9lZ1xC3vB5nM7qW9eR2tY4";
+        let secret_new = "uI6oP8aS0dF2gH4jK6lZ8xC1vB3nM5qW7";
+        let secret_mode = "eR8tY0uI2oP4aS6dF8gH1jK3lZ5xC7vB9";
+        for (id, secret) in [(21, secret_old), (22, secret_mode)] {
+            state
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "INSERT INTO node (id, name, secret, server_ip, created_time, forward_mode)
+                     VALUES (?1, 'n', ?2, '192.0.2.1', 0, 'agent')",
+                    params![id, secret],
+                )
+                .unwrap();
+        }
+        let _rx21 = state.ws.insert_test_session(21, secret_old).await;
+        let _rx22 = state.ws.insert_test_session(22, secret_mode).await;
+        assert!(state.ws.is_node_online(21).await);
+        assert!(state.ws.is_node_online(22).await);
+
+        // Preview (unconfirmed) rolls back: no evict, row unchanged,
+        // even though the previewed import changes secret + mode.
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "types": ["nodes"],
+                "nodes": [{ "id": 21, "name": "n21", "secret": secret_new, "serverIp": "192.0.2.21", "forwardMode": "external" }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert!(state.ws.is_node_online(21).await);
+        let (stored_secret, stored_mode): (String, String) = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT secret, forward_mode FROM node WHERE id = 21",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_secret, secret_old);
+        assert_eq!(stored_mode, "agent");
+
+        // Confirmed secret overwrite evicts the old session.
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "nodes": [{ "id": 21, "name": "n21", "secret": secret_new, "serverIp": "192.0.2.21" }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert!(!state.ws.is_node_online(21).await);
+
+        // id <= 0 upsert by secret conflict, same secret + mode:
+        // session stays valid, no evict.
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "nodes": [{ "name": "n22", "secret": secret_mode, "serverIp": "192.0.2.22" }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert!(state.ws.is_node_online(22).await);
+
+        // id <= 0 secret-conflict row switched to external: the
+        // overwritten row's session is evicted after commit.
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "nodes": [{ "name": "n22", "secret": secret_mode, "serverIp": "192.0.2.22", "forwardMode": "external" }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert!(!state.ws.is_node_online(22).await);
+        let stored_mode: String = state
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT forward_mode FROM node WHERE id = 22", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored_mode, "external");
     }
 }

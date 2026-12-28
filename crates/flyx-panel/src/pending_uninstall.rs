@@ -23,7 +23,11 @@
 //! or stops being agent-managed (switch to external): those
 //! paths clear the tombstone by the old key id in their own
 //! transaction, and the dedicated session rechecks tombstone
-//! and live-node state immediately before dispatching.
+//! and live-node state immediately before dispatching. A
+//! backup import that reuses a deleted node's id with a
+//! different secret clears by node id as well — no live row
+//! matches the old secret there, so key-id clearing alone
+//! would leave the tombstone armed under the resurrected id.
 
 use crate::master_key::MasterKey;
 use chrono::Utc;
