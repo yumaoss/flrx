@@ -2,8 +2,10 @@ use crate::kernel::share::{
     anytls_idle_explicit, anytls_idle_session_opt, build_share_uri, effective_client_password,
     effective_uuid, hy2_obfs_usable, mieru_handshake_mode, mieru_multiplexing, mieru_traffic_pattern_string,
     mieru_transport, naive_extra_headers, naive_extra_headers_invalid, node_alpn, node_alter_id, node_chain_target, node_fingerprint,
-    node_gecko_packet_sizes, node_insecure, node_is_reality, node_multiplex_brutal, node_multiplex_enabled, node_multiplex_invalid, node_multiplex_opts, node_obfs,
-    canonical_cert_pin_hex, node_cert_fingerprint, node_cert_fingerprint_invalid, node_chain_target_invalid,
+    node_fingerprint_raw, node_gecko_packet_sizes, node_insecure, node_is_reality, node_multiplex_brutal, node_multiplex_enabled, node_multiplex_invalid, node_multiplex_opts, node_obfs,
+    canonical_cert_pin_hex, node_cert_fingerprint_invalid, node_cert_fingerprint_owned,
+    node_cert_public_key_fingerprints_owned, node_chain_target_invalid, node_has_cert_pin,
+    node_spider_x_non_default,
     node_detour, node_dialer_proxy, node_fingerprint_invalid, node_flow_udp443, node_sni_invalid,
     node_vmess_cipher, normalize_protocol, shadowtls_params_conflict,
     node_packet_encoding, node_packet_encoding_invalid, node_ports,
@@ -1698,6 +1700,64 @@ fn common_conflict_reason(n: &ShareNode, label: &str) -> Option<String> {
             "certificate pin invalid or conflicting cannot be expressed in {label}"
         ));
     }
+    // Pin kinds are not interchangeable: the whole-certificate
+    // SHA-256 and the SPKI SHA-256 hash different bytes, and
+    // re-encoding one into the other's field pins nothing real.
+    // A node carrying only the kind this format cannot spell
+    // skips with the reason instead. (Both kinds present: each
+    // format emits its own; Loon spells both, sing-box naive
+    // trusts a stored certificate PEM instead of a pin.)
+    {
+        let whole = node_cert_fingerprint_owned(n);
+        let spki = node_cert_public_key_fingerprints_owned(n);
+        match format {
+            "sing-box" => {
+                if n.protocol == "naive" {
+                    let has_cert = n
+                        .security
+                        .get("certificate")
+                        .is_some_and(|v| !v.is_null())
+                        || n.security
+                            .get("certificatePath")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|v| !v.trim().is_empty())
+                        || n.security
+                            .get("selfCertPem")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|v| v.contains("BEGIN CERTIFICATE"));
+                    if (!whole.is_empty() || !spki.is_empty()) && !has_cert {
+                        return Some(
+                            "certificate pin cannot be expressed in sing-box naive (no pin field; needs a trusted certificate)"
+                                .to_string(),
+                        );
+                    }
+                } else if !whole.is_empty() && spki.is_empty() {
+                    return Some(
+                        "whole-certificate SHA-256 pin cannot be expressed in sing-box (certificate_public_key_sha256 needs the SPKI pin)"
+                            .to_string(),
+                    );
+                }
+            }
+            "loon" => {}
+            _ => {
+                if whole.is_empty() && !spki.is_empty() {
+                    return Some(format!(
+                        "certificate public-key (SPKI) pin cannot be expressed in {label} (needs the whole-certificate SHA-256 pin)"
+                    ));
+                }
+            }
+        }
+    }
+    // Reality spiderX: only Xray-shaped outputs (share URI,
+    // chain outbound) carry a non-default spx; mihomo/sing-box/
+    // text formats have no such field, so a stored non-default
+    // value skips with the reason instead of silently crawling
+    // "/" instead.
+    if node_is_reality(n) && node_spider_x_non_default(n) && format != "share" {
+        return Some(format!(
+            "reality spiderX (spx) cannot be expressed in {label}"
+        ));
+    }
     if node_fingerprint_invalid(n) {
         return Some(format!(
             "fingerprint invalid or conflicting cannot be expressed in {label}"
@@ -1951,7 +2011,7 @@ fn uri_subscription_lines(
                 r
             } else if let Some(r) = common_conflict_reason(n, "a share URI") {
                 r
-            } else if !node_cert_fingerprint(n).is_empty()
+            } else if node_has_cert_pin(n)
                 && matches!(n.protocol.as_str(), "shadowsocks" | "snell" | "mieru")
             {
                 "certificate pin cannot be expressed in a share URI".to_string()
@@ -2577,7 +2637,7 @@ fn render_clash_yaml_ctx(
         }
         // Cert pin has no key on snell/mieru/wireguard (and
         // naive outside Stash): skip instead of un-pinning.
-        if !node_cert_fingerprint(n).is_empty()
+        if node_has_cert_pin(n)
             && (matches!(n.protocol.as_str(), "snell" | "mieru" | "wireguard")
                 || (n.protocol == "naive" && !stash))
         {
@@ -2893,7 +2953,10 @@ fn render_clash_yaml_ctx(
                     // No authority / multi-mode keys exist in
                     // mihomo grpc-opts; nodes needing them were
                     // skipped above, never written or dropped.
-                    if let Some(ua) = value_str(&n.transport, &["grpcUserAgent"]) {
+                    if let Some(ua) = value_str(
+                        &n.transport,
+                        &["grpcUserAgent", "grpc-user-agent", "user-agent"],
+                    ) {
                         grpc.insert("grpc-user-agent".into(), json!(ua));
                     }
                     if !grpc.is_empty() {
@@ -3498,6 +3561,10 @@ fn render_clash_yaml_ctx(
                 )
                 .unwrap_or("");
                 if client_key.is_empty() || server_key.is_empty() {
+                    skipped_comments.push(skipped_comment(
+                        &n.name,
+                        "wireguard keys missing",
+                    ));
                     continue;
                 }
                 p.insert("type".into(), json!("wireguard"));
@@ -3747,7 +3814,7 @@ fn render_clash_yaml_ctx(
         // `client-fingerprint:` emitted per protocol: mihomo
         // spells it `fingerprint:`, Stash
         // `server-cert-fingerprint:`.
-        let cert_fp = node_cert_fingerprint(n);
+        let cert_fp = node_cert_fingerprint_owned(n);
         if !cert_fp.is_empty()
             && (matches!(
                 n.protocol.as_str(),
@@ -3771,14 +3838,14 @@ fn render_clash_yaml_ctx(
                 // mihomo/Stash expect the hex pin; a base64
                 // (sing-box spelling) stock pin converts to
                 // colon hex, a hex pin stays verbatim.
-                json!(match canonical_cert_pin_hex(cert_fp) {
+                json!(match canonical_cert_pin_hex(&cert_fp) {
                     Some(hex) if !cert_fp.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '-' | ' ')) => hex
                         .as_bytes()
                         .chunks(2)
                         .map(|c| std::str::from_utf8(c).unwrap_or("").to_ascii_uppercase())
                         .collect::<Vec<_>>()
                         .join(":"),
-                    _ => cert_fp.to_string(),
+                    _ => cert_fp.clone(),
                 }),
             );
         }
@@ -4142,11 +4209,13 @@ fn unique_names(
         .collect()
 }
 
-/// sing-box certificate_public_key_sha256 wants base64; a stored
-/// pin may be hex (with or without colons, the mihomo spelling) or
-/// already base64 (the sing-box spelling). Convert hex, pass the
-/// rest through unchanged.
-fn singbox_cert_pin(fp: &str) -> String {
+/// sing-box certificate_public_key_sha256 wants base64 of the
+/// SPKI hash; a stored SPKI pin may be hex (with or without
+/// colons) or already base64 (the sing-box spelling). Convert
+/// hex, pass the rest through unchanged. Only ever call this
+/// with an SPKI pin — the whole-certificate hash re-encoded
+/// here was the P1 mix-up this split fixes.
+fn singbox_spki_pin(fp: &str) -> String {
     let hex: String = fp
         .chars()
         .filter(|c| !matches!(c, ':' | ' ' | '-'))
@@ -4186,6 +4255,17 @@ fn singbox_tls(n: &ShareNode, default_alpn: &[&str]) -> Option<Value> {
         // even when the stored node carries them.
         if let Some(cert) = n.security.get("certificate").filter(|v| !v.is_null()) {
             tls.insert("certificate".into(), cert.clone());
+        } else if let Some(pem) = n
+            .security
+            .get("selfCertPem")
+            .and_then(|v| v.as_str())
+            .filter(|v| v.contains("BEGIN CERTIFICATE"))
+        {
+            // Self-signed naive target: naive TLS has no pin
+            // field, so trust rides the certificate itself
+            // (line array, the sing-box spelling).
+            let lines: Vec<&str> = pem.lines().filter(|l| !l.trim().is_empty()).collect();
+            tls.insert("certificate".into(), json!(lines));
         }
         if let Some(path) = value_str(
             &n.security,
@@ -4218,11 +4298,18 @@ fn singbox_tls(n: &ShareNode, default_alpn: &[&str]) -> Option<Value> {
     {
         tls.insert("disable_sni".into(), json!(true));
     }
-    let cert_fp = node_cert_fingerprint(n);
-    if !cert_fp.is_empty() {
+    // SPKI pin only: a whole-certificate pin has no sing-box
+    // field and the node was skipped in the render loop
+    // (common_conflict_reason) instead of being re-encoded
+    // into this field.
+    let spki_pins = node_cert_public_key_fingerprints_owned(n);
+    if !spki_pins.is_empty() {
         tls.insert(
             "certificate_public_key_sha256".into(),
-            json!([singbox_cert_pin(cert_fp)]),
+            json!(spki_pins
+                .iter()
+                .map(|pin| singbox_spki_pin(pin))
+                .collect::<Vec<_>>()),
         );
     }
     let alpn = node_alpn(n);
@@ -4354,6 +4441,34 @@ fn render_singbox_json_ctx(
     ctx: &PipelineCtx,
 ) -> String {
     let names = unique_names(nodes, &ctx.info_names, &ctx.reserved_names);
+    // ShadowTLS helper tags (`<name>-shadowtls`) join the same
+    // tag namespace as node tags: a node literally named
+    // `X-shadowtls` next to a shadowtls ss node `X` would
+    // otherwise emit two outbounds with one tag and sing-box
+    // rejects the profile. Allocate helper tags against every
+    // node/info/reserved name up front.
+    let helper_tags: HashMap<String, String> = {
+        let mut used: HashSet<String> = names.iter().cloned().collect();
+        used.extend(ctx.info_names.iter().cloned());
+        used.extend(ctx.reserved_names.iter().cloned());
+        used.insert("direct".to_string());
+        used.insert("block".to_string());
+        let mut map = HashMap::new();
+        for (n, name) in nodes.iter().zip(names.iter()) {
+            if shadowtls_params(n).is_some() {
+                let base = format!("{name}-shadowtls");
+                let mut tag = base.clone();
+                let mut suffix = 2usize;
+                while used.contains(&tag) {
+                    tag = format!("{base} #{suffix}");
+                    suffix += 1;
+                }
+                used.insert(tag.clone());
+                map.insert(name.clone(), tag);
+            }
+        }
+        map
+    };
     let mut outbounds = Vec::new();
     let mut endpoints = Vec::new();
     let mut tags = Vec::new();
@@ -4459,6 +4574,19 @@ fn render_singbox_json_ctx(
         {
             continue;
         }
+        // sing-box `multiplex` exists only on the vless/vmess/
+        // trojan/shadowsocks outbounds (their option structs
+        // carry it); anytls (own session multiplexing), socks,
+        // http and naive have no such field, and writing it
+        // would fail strict decoding while omitting it would
+        // silently change the dial shape a mihomo smux node
+        // expects. Skip instead. (JSON has no comment syntax,
+        // so the skip is silent here like every sing-box skip.)
+        if node_multiplex_enabled(n) == Some(true)
+            && matches!(n.protocol.as_str(), "anytls" | "socks" | "http" | "naive")
+        {
+            continue;
+        }
         if common_conflict_reason(n, "sing-box").is_some() {
             continue;
         }
@@ -4471,7 +4599,7 @@ fn render_singbox_json_ctx(
         // would be silently dropped. Naive keeps its narrowed
         // TLS form. ss+ShadowTLS emits the pin in its detour
         // TLS block, so it is expressible.
-        if !node_cert_fingerprint(n).is_empty()
+        if node_has_cert_pin(n)
             && n.protocol != "naive"
             && singbox_tls(n, &[]).is_none()
             && shadowtls_wrapper_params(n).is_none()
@@ -4665,7 +4793,10 @@ fn render_singbox_json_ctx(
                     // ss outbound detours through. ShadowTLS is
                     // TCP-only, so the ss outbound must not claim UDP.
                     o.insert("network".into(), json!("tcp"));
-                    let stls_tag = format!("{name}-shadowtls");
+                    let stls_tag = helper_tags
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| format!("{name}-shadowtls"));
                     let mut tls = json!({
                         "enabled": true,
                         "server_name": host,
@@ -4673,10 +4804,12 @@ fn render_singbox_json_ctx(
                     if node_insecure(n) {
                         tls["insecure"] = json!(true);
                     }
-                    let cert_fp = node_cert_fingerprint(n);
-                    if !cert_fp.is_empty() {
-                        tls["certificate_public_key_sha256"] =
-                            json!([singbox_cert_pin(cert_fp)]);
+                    let spki_pins = node_cert_public_key_fingerprints_owned(n);
+                    if !spki_pins.is_empty() {
+                        tls["certificate_public_key_sha256"] = json!(spki_pins
+                            .iter()
+                            .map(|pin| singbox_spki_pin(pin))
+                            .collect::<Vec<_>>());
                     }
                     // Unset -> chrome utls; explicit `none` ->
                     // no utls block at all; unknown values were
@@ -5117,7 +5250,9 @@ fn render_singbox_json_ctx(
         let mut edge: HashMap<String, Vec<String>> =
             pipeline_group_members(&emitted_nodes, &tags, ctx, chain);
         for tag in &tags {
-            for candidate in [tag.clone(), format!("{tag}-shadowtls")] {
+            for candidate in std::iter::once(tag.clone())
+                .chain(helper_tags.get(tag).cloned())
+            {
                 if let Some(target) = detour_of(&candidate) {
                     edge.insert(tag.clone(), vec![target]);
                 }
@@ -5130,7 +5265,9 @@ fn render_singbox_json_ctx(
                 invalid.push(i);
                 continue;
             }
-            for candidate in [tag.clone(), format!("{tag}-shadowtls")] {
+            for candidate in std::iter::once(tag.clone())
+                .chain(helper_tags.get(tag).cloned())
+            {
                 if let Some(target) = detour_of(&candidate) {
                     if !whitelist.contains(&target) {
                         invalid.push(i);
@@ -5145,7 +5282,10 @@ fn render_singbox_json_ctx(
         for i in invalid.into_iter().rev() {
             let tag = tags.remove(i);
             emitted_nodes.remove(i);
-            let helper = format!("{tag}-shadowtls");
+            let helper = helper_tags
+                .get(&tag)
+                .cloned()
+                .unwrap_or_else(|| format!("{tag}-shadowtls"));
             outbounds.retain(|ob| {
                 ob["tag"].as_str() != Some(tag.as_str())
                     && ob["tag"].as_str() != Some(helper.as_str())
@@ -5405,6 +5545,21 @@ fn shadowtls_text_params(n: &ShareNode) -> Option<(String, String, i64)> {
     Some((host, password, version))
 }
 
+/// Loon certificate pin parts: `tls-cert-sha256` for the
+/// whole-certificate pin, `tls-pubkey-sha256` for an SPKI-only
+/// pin (the two hashes are different values; Loon spells both,
+/// so neither kind has to be re-encoded into the other).
+fn loon_pin_parts(n: &ShareNode) -> Vec<String> {
+    let whole = node_cert_fingerprint_owned(n);
+    if !whole.is_empty() {
+        return vec![format!("tls-cert-sha256={whole}")];
+    }
+    node_cert_public_key_fingerprints_owned(n)
+        .into_iter()
+        .map(|pin| format!("tls-pubkey-sha256={pin}"))
+        .collect()
+}
+
 /// Extra key=value fields so stored values are not silently
 /// dropped: anytls idle session, hy2 bbr/ignore-bandwidth/
 /// gecko packet sizes, ss udp-over-tcp. Only the Surge
@@ -5507,10 +5662,15 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
     if n.protocol == "snell" && !node_snell_userkey(n).is_empty() {
         return Some(format!("{label} cannot express snell userkey"));
     }
-    // ECH gate is is_some(): a query-only ECH (empty config)
-    // is still ECH and no text format can spell it.
-    if node_ech(n).is_some() {
-        return Some(format!("{label} cannot express ECH"));
+    // ECH: Surge spells `ech-config=` when a config is stored
+    // (protocol/REALITY limits are named by
+    // security_layer_skip_reason via common_conflict_reason
+    // below); a query-only ECH (empty config) is still ECH and
+    // no text format can spell it, and Loon/QX have no ECH key.
+    if let Some((config, _query)) = node_ech(n) {
+        if !(format == "surge" && !config.is_empty()) {
+            return Some(format!("{label} cannot express ECH"));
+        }
     }
     // Empty credential cannot connect (socks/http no-auth is
     // legitimate; token-only TUIC survives only where a token
@@ -5585,8 +5745,9 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
         }
         let stls_fp = shadowtls_fingerprint(n);
         if format == "surge" {
-            // Tri-state: unset -> tls-profile=chrome, explicit
-            // `none` -> no tls-profile, unknown -> skip.
+            // Tri-state: unset -> client-fingerprint=
+            // chromium-155, explicit `none` -> client-
+            // fingerprint=none, unmappable -> skip.
             if shadowtls_utls_fingerprint(n, "surge").is_none() {
                 return Some(format!(
                     "Surge cannot express shadow-tls fingerprint {}",
@@ -5649,15 +5810,17 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
             "{label} cannot express grpc authority/multi-mode invalid"
         ));
     }
-    // uTLS fingerprint: Surge carries tls-profile; Loon/QX only
-    // survive the chrome default. QUIC fingerprints are stale
-    // residue and stay ignored.
+    // uTLS fingerprint: Surge carries client-fingerprint
+    // (chromium-155/apple-26/none only); Loon/QX only survive
+    // the chrome default. QUIC fingerprints are stale residue
+    // and stay ignored.
     if !matches!(n.protocol.as_str(), "hysteria2" | "tuic" | "wireguard" | "mieru" | "snell") {
         let fp = node_fingerprint(n);
         if format == "surge" {
-            // tls-profile knows the browser profiles only:
-            // 360/qq/unsafe/random/netscape skip, never emit a
-            // profile Surge does not have.
+            // client-fingerprint knows chromium-155/apple-26/
+            // none only: firefox/android/360/qq/unsafe/random/
+            // netscape skip, never emit a profile Surge does
+            // not have.
             if f.tls && normalize_fingerprint(fp, "surge").is_none() {
                 return Some(format!(
                     "Surge cannot express fingerprint {}",
@@ -5701,7 +5864,7 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
             "{label} cannot express flow xtls-rprx-vision-udp443"
         ));
     }
-    if !node_cert_fingerprint(n).is_empty() {
+    if node_has_cert_pin(n) {
         let pin_ok = match format {
             "surge" => !matches!(n.protocol.as_str(), "snell" | "mieru" | "wireguard"),
             "loon" => {
@@ -5849,7 +6012,7 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
     }
     // QX certificate pin key is unconfirmed; skip rather than
     // drop the pin. (Surge/Loon arms emit their pin keys.)
-    if format == "qx" && !node_cert_fingerprint(n).is_empty() {
+    if format == "qx" && node_has_cert_pin(n) {
         return Some("Quantumult X cannot express certificate pin".into());
     }
     // Text port-hopping interval is a single value.
@@ -6182,7 +6345,7 @@ fn render_surge_ctx(
                 push_kv(
                     &mut parts,
                     "server-cert-fingerprint-sha256",
-                    node_cert_fingerprint(n),
+                    &node_cert_fingerprint_owned(n),
                 );
                 if f.net == "ws" || f.net == "httpupgrade" {
                     parts.push("ws=true".into());
@@ -6275,7 +6438,7 @@ fn render_surge_ctx(
                 push_kv(
                     &mut parts,
                     "server-cert-fingerprint-sha256",
-                    node_cert_fingerprint(n),
+                    &node_cert_fingerprint_owned(n),
                 );
                 if f.net == "ws" || f.net == "httpupgrade" {
                     parts.push("ws=true".into());
@@ -6327,7 +6490,7 @@ fn render_surge_ctx(
                 push_kv(
                     &mut parts,
                     "server-cert-fingerprint-sha256",
-                    node_cert_fingerprint(n),
+                    &node_cert_fingerprint_owned(n),
                 );
                 format!("{} = hysteria2, {}, {}", f.name, f.server, f.port)
             }
@@ -6371,7 +6534,7 @@ fn render_surge_ctx(
                 push_kv(
                     &mut parts,
                     "server-cert-fingerprint-sha256",
-                    node_cert_fingerprint(n),
+                    &node_cert_fingerprint_owned(n),
                 );
                 if let Some(v) = value_str(
                     &n.settings,
@@ -6567,37 +6730,52 @@ fn render_surge_ctx(
             }
         };
         // Fields every Surge arm would otherwise drop:
-        // uTLS fingerprint, ALPN, cert pin (anytls/socks/http/
-        // ss arms), anytls idle, hy2 bbr/gecko, ss udp-over-tcp.
-        if !matches!(
-            n.protocol.as_str(),
-            "wireguard" | "snell" | "mieru" | "hysteria2" | "tuic"
-        ) {
-            let fp = if shadowtls_wrapper_params(n).is_some() {
-                // Tri-state flattened for the gate below: unset
-                // -> "chrome", explicit `none` -> "" (no
-                // tls-profile emitted), unknown -> "" (already
-                // skipped in text_skip_reason).
-                shadowtls_utls_fingerprint(n, "surge")
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                normalize_fingerprint(node_fingerprint(n), "surge")
-                    .unwrap_or_default()
-            };
-            if !fp.is_empty()
-                && (f.tls
-                    || node_is_reality(n)
-                    || shadowtls_wrapper_params(n).is_some())
-                && !parts.iter().any(|x| x.starts_with("tls-profile="))
-            {
-                push_kv(&mut parts, "tls-profile", &sanitize_kv_value(&fp));
+        // client-fingerprint, ALPN, ECH, cert pin (anytls/
+        // socks/http/ss arms), anytls idle, hy2 bbr/gecko,
+        // ss udp-over-tcp. QUIC arms (hysteria2/tuic) take
+        // alpn/ech-config but no client-fingerprint (Surge
+        // builds their ClientHello itself and ignores it).
+        if !matches!(n.protocol.as_str(), "wireguard" | "snell" | "mieru") {
+            let quic = matches!(n.protocol.as_str(), "hysteria2" | "tuic");
+            if !quic {
+                let fp = if shadowtls_wrapper_params(n).is_some() {
+                    // Tri-state: unset -> chromium-155, explicit
+                    // `none` -> "none" (Surge's default is auto,
+                    // so omitting it would re-enable a
+                    // fingerprint), unmappable -> "" (already
+                    // skipped in text_skip_reason).
+                    match shadowtls_utls_fingerprint(n, "surge") {
+                        Some(Some(fp)) => fp,
+                        Some(None) => "none".to_string(),
+                        None => String::new(),
+                    }
+                } else {
+                    normalize_fingerprint(node_fingerprint_raw(n), "surge")
+                        .unwrap_or_default()
+                };
+                if !fp.is_empty()
+                    && (f.tls
+                        || node_is_reality(n)
+                        || shadowtls_wrapper_params(n).is_some())
+                    && !parts.iter().any(|x| x.starts_with("client-fingerprint="))
+                {
+                    push_kv(
+                        &mut parts,
+                        "client-fingerprint",
+                        &sanitize_kv_value(&fp),
+                    );
+                }
             }
+            // ALPN: stored list, or the h3 default spelled out
+            // for hysteria2 like the tuic arm does (the generic
+            // block used to exclude hysteria2 and drop it).
             let alpn = node_alpn(n);
-            if !alpn.is_empty()
-                && n.protocol != "tuic"
-                && !parts.iter().any(|x| x.starts_with("alpn="))
-            {
+            let alpn = if alpn.is_empty() && n.protocol == "hysteria2" {
+                vec!["h3".to_string()]
+            } else {
+                alpn
+            };
+            if !alpn.is_empty() && !parts.iter().any(|x| x.starts_with("alpn=")) {
                 let joined = alpn.join(",");
                 if joined.contains(',') {
                     parts.push(format!("alpn=\"{joined}\""));
@@ -6605,7 +6783,12 @@ fn render_surge_ctx(
                     parts.push(format!("alpn={joined}"));
                 }
             }
-            if !node_cert_fingerprint(n).is_empty()
+            if let Some((config, _query)) = node_ech(n) {
+                if !config.is_empty() && !node_is_reality(n) {
+                    push_kv(&mut parts, "ech-config", &sanitize_kv_value(&config));
+                }
+            }
+            if !node_cert_fingerprint_owned(n).is_empty()
                 && !parts
                     .iter()
                     .any(|x| x.starts_with("server-cert-fingerprint-sha256="))
@@ -6613,7 +6796,7 @@ fn render_surge_ctx(
                 push_kv(
                     &mut parts,
                     "server-cert-fingerprint-sha256",
-                    node_cert_fingerprint(n),
+                    &node_cert_fingerprint_owned(n),
                 );
             }
         }
@@ -6853,10 +7036,7 @@ fn render_loon_ctx(
                 if f.insecure {
                     parts.push("skip-cert-verify=true".into());
                 }
-                let pin = node_cert_fingerprint(n);
-                if !pin.is_empty() {
-                    parts.push(format!("tls-cert-sha256={pin}"));
-                }
+                parts.extend(loon_pin_parts(n));
             }
         };
         let push_transport = |parts: &mut Vec<String>| {
@@ -7036,10 +7216,7 @@ fn render_loon_ctx(
                 if let Some(up) = value_bandwidth_mbps(&n.settings, &["up", "upMbps", "up_mbps", "up-mbps", "uploadBandwidth", "upload-bandwidth", "upload_bandwidth"]) {
                     parts.push(format!("upload-bandwidth={up}"));
                 }
-                let pin = node_cert_fingerprint(n);
-                if !pin.is_empty() {
-                    parts.push(format!("tls-cert-sha256={pin}"));
-                }
+                parts.extend(loon_pin_parts(n));
                 parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!(
                     "{} = hysteria2, {}, {}, {}",
@@ -7056,10 +7233,7 @@ fn render_loon_ctx(
                 if f.insecure {
                     parts.push("skip-cert-verify=true".into());
                 }
-                let pin = node_cert_fingerprint(n);
-                if !pin.is_empty() {
-                    parts.push(format!("tls-cert-sha256={pin}"));
-                }
+                parts.extend(loon_pin_parts(n));
                 parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!(
                     "{} = anytls, {}, {}, {}",
@@ -8091,10 +8265,19 @@ mod tests {
     fn surge_loon_qx_render_and_username_override() {
         let nodes = rich_nodes();
         let (surge, _) = render_subscription_body(&nodes, "surge", None, None, Some("sub-1"));
-        // Surge speaks vless (incl. Reality) and vmess AEAD; the
-        // legacy alterId vmess is skipped with a comment.
-        assert!(surge.contains("VL = vless"), "{surge}");
-        assert!(surge.contains("reality-public-key=PUBKEY"), "{surge}");
+        // The rich VL carries a firefox fingerprint, which has
+        // no Surge client-fingerprint equivalent: skipped with a
+        // comment. The chrome form renders vless + Reality.
+        assert!(surge.contains("# VL skipped: Surge cannot express fingerprint firefox"), "{surge}");
+        let mut chrome_nodes = nodes.clone();
+        chrome_nodes[0].security["fingerprint"] = json!("chrome");
+        let (surge_chrome, _) =
+            render_subscription_body(&chrome_nodes, "surge", None, None, Some("sub-1"));
+        assert!(surge_chrome.contains("VL = vless"), "{surge_chrome}");
+        assert!(surge_chrome.contains("reality-public-key=PUBKEY"), "{surge_chrome}");
+        assert!(surge_chrome.contains("client-fingerprint=chromium-155"), "{surge_chrome}");
+        // Surge speaks vmess AEAD; the legacy alterId vmess is
+        // skipped with a comment.
         assert!(surge.contains("# VM skipped"), "{surge}");
         assert!(surge.contains("HY = hysteria2"), "{surge}");
         assert!(surge.contains("sni=cdn.example.com"), "{surge}");
@@ -8836,9 +9019,15 @@ mod tests {
         });
         n.security = json!({
             "type": "tls", "sni": "cdn.example.com", "insecure": true,
-            "fingerprint": "chrome", "certFingerprint": "AA:BB",
+            "fingerprint": "chrome",
             "alpn": ["h2"]
         });
+        // A pin-only naive node has no sing-box spelling (naive
+        // TLS trusts a certificate, not a pin): skipped, not
+        // emitted un-pinned.
+        let mut pinned = n.clone();
+        pinned.security["certFingerprint"] = json!("AA:BB");
+        assert!(!body(&[pinned], "singbox").contains("\"NAIVE\""));
         let doc: Value = serde_json::from_str(&body(&[n.clone()], "singbox")).unwrap();
         let o = doc["outbounds"].as_array().unwrap().iter()
             .find(|o| o["tag"] == "NAIVE").unwrap();
@@ -9120,6 +9309,9 @@ mod tests {
         // clash writes no client-fingerprint.
         assert!(body(&[mk("none")], "loon").contains("= vless,"));
         assert!(!body(&[mk("none")], "clash").contains("client-fingerprint"));
+        // Surge default is client-fingerprint=auto, so explicit
+        // none must be spelled out, never omitted.
+        assert!(body(&[mk("none")], "surge").contains("client-fingerprint=none"));
         assert!(!body(&[mk("none")], "surge").contains("tls-profile"));
     }
 
@@ -12015,7 +12207,8 @@ mod template_tests {
             "type": "reality", "sni": "cdn.example.com",
             "realityPublicKey": "PUBKEY", "realityShortIds": ["abcd"],
             "fingerprint": "firefox",
-            "certFingerprint": "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+            "certFingerprint": "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+            "certPublicKeyFingerprint": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
         });
         let (yaml, _) = render_subscription_body(&[n.clone()], "clash", None, None, None);
         assert!(yaml.contains("packet-encoding: packetaddr"), "{yaml}");
@@ -12040,8 +12233,10 @@ mod template_tests {
         assert_eq!(vl["packet_encoding"], "packetaddr");
         assert_eq!(vl["network"], "tcp");
         assert_eq!(vl["tls"]["utls"]["fingerprint"], "firefox");
+        // sing-box pins the SPKI (base64 of 00112233...), never
+        // the whole-certificate certFingerprint re-encoded.
         let pin = vl["tls"]["certificate_public_key_sha256"][0].as_str().unwrap();
-        assert!(!pin.contains(':'), "{pin}");
+        assert_eq!(pin, "ABEiM0RVZneImaq7zN3u/wARIjNEVWZ3iJmqu8zd7v8=");
 
         // Defaults: xudp packet encoding, mlkem support on.
         let plain = sample_node("VL2", "vless", "JP");
@@ -12221,7 +12416,8 @@ mod template_tests {
     #[test]
     fn shadowtls_fingerprint_none_off_empty_chrome_invalid_skip() {
         // Explicit `none` = uTLS off (chained-rendering
-        // semantics): no fingerprint/utls/tls-profile anywhere,
+        // semantics): no fingerprint/utls anywhere (Surge spells
+        // client-fingerprint=none, its default being auto),
         // never re-defaulted to chrome. Unset = chrome spelled
         // out. Unknown = skipped, not degraded.
         let mk = |fp: Option<&str>| {
@@ -12251,10 +12447,12 @@ mod template_tests {
             .find(|o| o["tag"] == "STLS-shadowtls")
             .unwrap();
         assert!(stls["tls"].get("utls").is_none(), "{stls}");
-        // none: Surge emits the wrapper without tls-profile;
-        // Loon has no uTLS-off spelling and skips with a comment.
+        // none: Surge emits the wrapper with
+        // client-fingerprint=none; Loon has no uTLS-off spelling
+        // and skips with a comment.
         let surge = body(&[mk(Some("none"))], "surge");
         assert!(surge.contains("shadow-tls-version=3"), "{surge}");
+        assert!(surge.contains("client-fingerprint=none"), "{surge}");
         assert!(!surge.contains("tls-profile"), "{surge}");
         let loon = body(&[mk(Some("none"))], "loon");
         assert!(
@@ -12277,7 +12475,7 @@ mod template_tests {
             .find(|o| o["tag"] == "STLS-shadowtls")
             .unwrap();
         assert_eq!(stls["tls"]["utls"]["fingerprint"], "chrome");
-        assert!(body(&[mk(None)], "surge").contains("tls-profile=chrome"));
+        assert!(body(&[mk(None)], "surge").contains("client-fingerprint=chromium-155"));
         assert!(decoded_base64(&[mk(None)]).contains("fingerprint%3Dchrome"));
         // Unknown: skipped in every format, never chrome.
         for fmt in ["clash", "surge", "loon"] {
@@ -12858,11 +13056,15 @@ mod template_tests {
                 render_subscription_body(&[vl.clone()], fmt, None, None, None);
             assert!(out.contains("# VL skipped"), "{fmt} {out}");
         }
-        // Non-chrome fingerprint: Surge emits, Loon/QX skip.
+        // Firefox fingerprint has no Surge client-fingerprint
+        // equivalent (only chromium-155/apple-26/auto/none):
+        // Surge skips with a comment like Loon/QX instead of
+        // emitting the invented tls-profile key.
         let mut tj = plain_node("TJ", "trojan");
         tj.security["fingerprint"] = json!("firefox");
         let (surge, _) = render_subscription_body(&[tj.clone()], "surge", None, None, None);
-        assert!(surge.contains("tls-profile=firefox"), "{surge}");
+        assert!(surge.contains("# TJ skipped"), "{surge}");
+        assert!(!surge.contains("tls-profile"), "{surge}");
         for fmt in ["loon", "qx"] {
             let (out, _) =
                 render_subscription_body(&[tj.clone()], fmt, None, None, None);
@@ -14454,4 +14656,175 @@ mod template_tests {
         assert_eq!(find_method("SS-ChaCha"), "chacha20-ietf-poly1305");
         assert_eq!(find_method("SS-XChaCha"), "xchacha20-ietf-poly1305");
     }
+    #[test]
+    fn cert_pin_kinds_per_format() {
+        let whole = "aa".repeat(32);
+        let spki = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let mk = |security: Value| {
+            let mut n = plain_node("TJ", "trojan");
+            n.security = security;
+            n
+        };
+        let base = json!({ "type": "tls", "sni": "cdn.example.com" });
+        // Whole-certificate only: mihomo/Surge carry it, sing-box
+        // skips instead of re-encoding it as an SPKI pin.
+        let mut sec = base.clone();
+        sec["certFingerprint"] = json!(whole);
+        let n = mk(sec);
+        assert!(body(&[n.clone()], "clash").contains(&format!("fingerprint: {whole}")));
+        assert!(body(&[n.clone()], "surge")
+            .contains(&format!("server-cert-fingerprint-sha256={whole}")));
+        assert!(!body(&[n], "singbox").contains("\"TJ\""));
+        // SPKI only: sing-box/Loon carry it, whole-cert formats
+        // skip with a comment.
+        let mut sec = base.clone();
+        sec["certPublicKeyFingerprint"] = json!(spki);
+        let n = mk(sec);
+        let doc: Value = serde_json::from_str(&body(&[n.clone()], "singbox")).unwrap();
+        let tj = doc["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "TJ").unwrap();
+        assert_eq!(
+            tj["tls"]["certificate_public_key_sha256"][0],
+            "ABEiM0RVZneImaq7zN3u/wARIjNEVWZ3iJmqu8zd7v8="
+        );
+        assert!(body(&[n.clone()], "loon").contains("tls-pubkey-sha256="));
+        for fmt in ["clash", "surge", "qx"] {
+            let out = body(&[n.clone()], fmt);
+            assert!(out.contains("# TJ skipped"), "{fmt}: {out}");
+        }
+        assert!(decoded_base64(&[n]).contains("# TJ skipped"));
+        // Stock self-signed node (PEM, no pin fields): both pins
+        // derive from the certificate.
+        let generated =
+            crate::kernel::self_cert::generate_self_signed_tls_cert("cdn.example.com");
+        let mut sec = base.clone();
+        sec["certMode"] = json!("self");
+        sec["selfCertPem"] = json!(generated.cert_pem);
+        let n = mk(sec);
+        let doc: Value = serde_json::from_str(&body(&[n.clone()], "singbox")).unwrap();
+        let tj = doc["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "TJ").unwrap();
+        let pin = tj["tls"]["certificate_public_key_sha256"][0].as_str().unwrap();
+        assert_eq!(
+            canonical_cert_pin_hex(pin).as_deref(),
+            Some(generated.spki_sha256_hex.as_str())
+        );
+        assert!(body(&[n], "clash")
+            .contains(&format!("fingerprint: {}", generated.sha256_hex)));
+    }
+
+    #[test]
+    fn surge_ech_hy2_alpn_and_fingerprint_mapping() {
+        let mut tj = plain_node("TJ", "trojan");
+        tj.security["fingerprint"] = json!("chrome");
+        tj.security["ech"] = json!({ "enabled": true, "config": "QUJD" });
+        let surge = body(&[tj.clone()], "surge");
+        assert!(surge.contains("client-fingerprint=chromium-155"), "{surge}");
+        assert!(surge.contains("ech-config=QUJD"), "{surge}");
+        // Query-only ECH still skips in Surge (no DNS discovery),
+        // and ECH skips in Loon/QX even with a config.
+        tj.security["ech"] = json!({ "enabled": true, "queryServerName": "ech.example.com" });
+        assert!(body(&[tj.clone()], "surge").contains("# TJ skipped"));
+        tj.security["ech"] = json!({ "enabled": true, "config": "QUJD" });
+        for fmt in ["loon", "qx"] {
+            assert!(body(&[tj.clone()], fmt).contains("# TJ skipped"), "{fmt}");
+        }
+        // Hy2 carries alpn (stored, else the h3 default) and no
+        // client-fingerprint (QUIC ignores it).
+        let mut hy = plain_node("HY", "hysteria2");
+        hy.settings = json!({ "password": "pw" });
+        hy.transport = json!({ "type": "quic" });
+        let surge = body(&[hy.clone()], "surge");
+        assert!(surge.contains("alpn=h3"), "{surge}");
+        assert!(!surge.contains("client-fingerprint"), "{surge}");
+        hy.security["alpn"] = json!(["h3", "h2"]);
+        assert!(body(&[hy], "surge").contains("h3,h2"));
+    }
+
+    #[test]
+    fn singbox_multiplex_unsupported_protocols_skip() {
+        for proto in ["anytls", "socks", "http"] {
+            let mut n = plain_node("MX", proto);
+            n.settings = json!({
+                "username": "u", "password": "pw",
+                "multiplex": true,
+                "multiplexOpts": { "protocol": "yamux" }
+            });
+            let out = body(&[n], "singbox");
+            assert!(!out.contains("\"MX\""), "{proto}: {out}");
+        }
+        let mut vl = plain_node("MX", "vless");
+        vl.settings = json!({
+            "uuid": "u1", "multiplex": true,
+            "multiplexOpts": { "protocol": "yamux" }
+        });
+        let doc: Value = serde_json::from_str(&body(&[vl], "singbox")).unwrap();
+        let out = doc["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "MX").unwrap();
+        assert_eq!(out["multiplex"]["enabled"], true, "{out}");
+    }
+
+    #[test]
+    fn singbox_shadowtls_helper_tag_deduped() {
+        let mut ss = plain_node("X", "shadowsocks");
+        ss.settings = json!({ "method": "aes-256-gcm", "password": "pw" });
+        ss.security = json!({
+            "type": "shadowtls", "sni": "www.example.com",
+            "shadowTlsHandshakeHost": "handshake.example.com",
+            "shadowTlsPassword": "stlspw", "shadowTlsVersion": 3
+        });
+        let other = plain_node("X-shadowtls", "trojan");
+        let doc: Value =
+            serde_json::from_str(&body(&[ss, other], "singbox")).unwrap();
+        let tags: Vec<&str> = doc["outbounds"].as_array().unwrap()
+            .iter().filter_map(|o| o["tag"].as_str()).collect();
+        let mut unique = tags.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(tags.len(), unique.len(), "{tags:?}");
+        let ss_out = doc["outbounds"].as_array().unwrap()
+            .iter().find(|o| o["tag"] == "X").unwrap();
+        let detour = ss_out["detour"].as_str().unwrap();
+        assert!(tags.contains(&detour), "{tags:?}");
+        assert_ne!(detour, "X-shadowtls");
+    }
+
+    #[test]
+    fn reality_spx_non_default_skips_text_and_yaml_formats() {
+        let mut vl = sample_node("VL", "vless", "JP");
+        vl.security["spiderX"] = json!("/spx-path");
+        for fmt in ["clash", "singbox", "surge", "loon", "qx"] {
+            let out = body(&[vl.clone()], fmt);
+            if fmt == "singbox" {
+                assert!(!out.contains("\"VL\""), "{fmt}: {out}");
+            } else {
+                assert!(out.contains("# VL skipped"), "{fmt}: {out}");
+            }
+        }
+        // Share links carry spx; the default does not skip.
+        assert!(decoded_base64(&[vl.clone()]).contains("spx="));
+        vl.security["spiderX"] = json!("/");
+        assert!(body(&[vl], "clash").contains("name: VL"));
+    }
+
+    #[test]
+    fn grpc_kebab_user_agent_and_wg_missing_keys_comment() {
+        let mut vl = plain_node("VL", "vless");
+        vl.transport = json!({
+            "type": "grpc", "serviceName": "svc",
+            "grpc-user-agent": "grpc-go/1.0"
+        });
+        let yaml = body(&[vl], "clash");
+        assert!(yaml.contains("grpc-user-agent: grpc-go/1.0"), "{yaml}");
+        let mut wg = plain_node("WG", "wireguard");
+        wg.settings = json!({});
+        wg.security = json!({ "type": "none" });
+        wg.transport = json!({ "type": "udp" });
+        let yaml = body(&[wg], "clash");
+        assert!(
+            yaml.contains("# WG skipped: wireguard keys missing"),
+            "{yaml}"
+        );
+    }
+
 }

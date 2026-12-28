@@ -655,12 +655,33 @@ pub(crate) fn node_fingerprint(node: &ShareNode) -> &str {
 /// share chrome/firefox/safari/ios/android/edge/360/qq/
 /// randomized, with the xray spelling `random` mapped to
 /// `randomized` (that mapping is only known for those two);
-/// Surge `tls-profile` knows the browser profiles without
-/// 360/qq/random/unsafe; share-link `fp` (xray) also accepts
+/// share-link `fp` (xray) also accepts
 /// 360/qq/random/randomized/unsafe. `netscape` and anything
 /// else is unknown everywhere.
+///
+/// Surge has no `tls-profile` parameter: its TLS client
+/// fingerprint is `client-fingerprint` (manual.nssurge.com
+/// policies/tls.html) with values `auto` / `apple-26` /
+/// `chromium-155` / `none` only. The stored uTLS names map
+/// chrome/edge (Chromium) -> `chromium-155` and safari/ios
+/// (Apple stack) -> `apple-26`; explicit `none` stays `none`
+/// (Surge's default is `auto`, so omitting it would turn the
+/// fingerprint back on). firefox/android/360/qq/random/
+/// unsafe have no Surge equivalent and return `None` so the
+/// caller skips the node with a reason instead of emitting a
+/// profile Surge does not have.
 pub(crate) fn normalize_fingerprint(raw: &str, format: &str) -> Option<String> {
     let fp = raw.trim().to_ascii_lowercase();
+    if format == "surge" {
+        return match fp.as_str() {
+            "" => Some(String::new()),
+            "none" => Some("none".to_string()),
+            "chrome" | "edge" | "chromium-155" => Some("chromium-155".to_string()),
+            "safari" | "ios" | "apple-26" => Some("apple-26".to_string()),
+            "auto" => Some("auto".to_string()),
+            _ => None,
+        };
+    }
     if fp.is_empty() || fp == "none" {
         return Some(String::new());
     }
@@ -678,7 +699,6 @@ pub(crate) fn normalize_fingerprint(raw: &str, format: &str) -> Option<String> {
                 None
             }
         }
-        "surge" => browser.then_some(fp),
         "share" => {
             if browser
                 || matches!(fp.as_str(), "360" | "qq" | "random" | "randomized" | "unsafe")
@@ -712,9 +732,12 @@ pub(crate) fn wg_remote_dns_resolve(node: &ShareNode) -> Option<bool> {
     )
 }
 
-/// Certificate pin (security.certFingerprint), distinct from the
-/// uTLS client fingerprint in security.fingerprint. Clash spells the
-/// pin `fingerprint:` and the uTLS value `client-fingerprint:`.
+/// Whole-certificate SHA-256 pin (`security.certFingerprint`),
+/// distinct from the uTLS client fingerprint in
+/// security.fingerprint and from the SPKI pin below: this hash
+/// covers the DER certificate (mihomo `fingerprint:`, Surge
+/// `server-cert-fingerprint-sha256`, Loon/QX `tls-cert-sha256`,
+/// share-link `pinSHA256`/`pcs`, Xray `pinnedPeerCertSha256`).
 pub(crate) const CERT_FINGERPRINT_KEYS: &[&str] = &[
     "certFingerprint",
     "cert-fingerprint",
@@ -727,8 +750,27 @@ pub(crate) const CERT_FINGERPRINT_KEYS: &[&str] = &[
     "pinSHA256",
     "pin-sha256",
     "pcs",
+    // sing-box 1.15 whole-certificate spelling, stored verbatim
+    // by an importer that met it.
+    "certificate_sha256",
 ];
 
+/// SubjectPublicKeyInfo SHA-256 pin
+/// (`security.certPublicKeyFingerprint`): the hash of the
+/// certificate's public-key info, a different value from the
+/// whole-certificate hash above. sing-box spells it
+/// `certificate_public_key_sha256` (base64), Loon
+/// `tls-pubkey-sha256`. A format that needs one kind must never
+/// be handed the other with only the encoding changed.
+pub(crate) const CERT_PUBLIC_KEY_FINGERPRINT_KEYS: &[&str] = &[
+    "certPublicKeyFingerprint",
+    "cert-public-key-fingerprint",
+    "cert_public_key_fingerprint",
+    "certificatePublicKeyFingerprint",
+    "certificate-public-key-sha256",
+    "tls-pubkey-sha256",
+    "certificate_public_key_sha256",
+];
 
 /// Canonical hex form of a certificate pin stored as hex (with
 /// optional separators) or base64/base64url of the 32 pin bytes
@@ -750,6 +792,8 @@ pub(crate) fn canonical_cert_pin_hex(raw: &str) -> Option<String> {
     None
 }
 
+/// Stored whole-certificate pin under any alias ("" when none).
+/// The SPKI spellings are deliberately not read here.
 pub(crate) fn node_cert_fingerprint(node: &ShareNode) -> &str {
     for key in CERT_FINGERPRINT_KEYS {
         if let Some(v) = node.security.get(key).and_then(|v| v.as_str()) {
@@ -759,73 +803,163 @@ pub(crate) fn node_cert_fingerprint(node: &ShareNode) -> &str {
             }
         }
     }
-    // sing-box spelling stored verbatim: a string, or a list whose
-    // first pin is the one every format here can carry.
-    match node.security.get("certificate_public_key_sha256") {
-        Some(Value::String(v)) if !v.trim().is_empty() => v.trim(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(str::trim)
-            .find(|v| !v.is_empty())
-            .unwrap_or(""),
-        _ => "",
-    }
+    ""
 }
 
-/// Certificate-pin aliases that disagree, a non-string pin, or a
-/// pin list naming several distinct pins: emitting the first
-/// would pin a different certificate than another spelling
-/// demands, so renderers skip instead of silently taking one.
-pub(crate) fn node_cert_fingerprint_invalid(node: &ShareNode) -> bool {
-    let mut seen: Option<String> = None;
-    let mut push = |v: &str| -> bool {
+/// Stored SPKI pins under any alias: a string, or a list
+/// (sing-box allows several). Deduplicated canonically, stored
+/// spelling kept.
+pub(crate) fn node_cert_public_key_fingerprints(node: &ShareNode) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |v: &str| {
         let v = v.trim();
         if v.is_empty() {
-            return true;
+            return;
         }
         let canon = canonical_cert_pin_hex(v).unwrap_or_else(|| v.to_ascii_lowercase());
-        match &seen {
-            Some(prev) if *prev != canon => false,
-            _ => {
-                seen = Some(canon);
-                true
-            }
+        if !out
+            .iter()
+            .any(|prev| canonical_cert_pin_hex(prev).unwrap_or_else(|| prev.to_ascii_lowercase()) == canon)
+        {
+            out.push(v.to_string());
         }
     };
+    for key in CERT_PUBLIC_KEY_FINGERPRINT_KEYS {
+        match node.security.get(key) {
+            Some(Value::String(v)) => push(v),
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if let Some(v) = item.as_str() {
+                        push(v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whole-certificate pin, deriving it from a stored self-signed
+/// certificate PEM when no pin field is stored (stock rows whose
+/// pin was cleared, or a preview node built from the raw
+/// security block). "" when neither exists.
+pub(crate) fn node_cert_fingerprint_owned(node: &ShareNode) -> String {
+    let stored = node_cert_fingerprint(node);
+    if !stored.is_empty() {
+        return stored.to_string();
+    }
+    node.security
+        .get("selfCertPem")
+        .and_then(|v| v.as_str())
+        .and_then(crate::kernel::self_cert::cert_pem_sha256_hex)
+        .unwrap_or_default()
+}
+
+/// SPKI pins, deriving the pin from a stored self-signed
+/// certificate PEM when no SPKI field is stored: stock
+/// self-signed inbounds predate `certPublicKeyFingerprint`, and
+/// their whole-certificate pin cannot be re-encoded into an
+/// SPKI pin, but the PEM they already carry determines it.
+pub(crate) fn node_cert_public_key_fingerprints_owned(node: &ShareNode) -> Vec<String> {
+    let stored = node_cert_public_key_fingerprints(node);
+    if !stored.is_empty() {
+        return stored;
+    }
+    node.security
+        .get("selfCertPem")
+        .and_then(|v| v.as_str())
+        .and_then(crate::kernel::self_cert::cert_pem_spki_sha256_hex)
+        .into_iter()
+        .collect()
+}
+
+/// Any certificate pin at all (either kind, stored or derived
+/// from a self-signed PEM).
+pub(crate) fn node_has_cert_pin(node: &ShareNode) -> bool {
+    !node_cert_fingerprint_owned(node).is_empty()
+        || !node_cert_public_key_fingerprints_owned(node).is_empty()
+}
+
+/// Certificate-pin aliases that disagree within one kind, or a
+/// non-string pin: emitting the first would pin a different
+/// certificate than another spelling demands, so renderers skip
+/// instead of silently taking one. The two kinds are checked
+/// separately — a whole-certificate pin and an SPKI pin naming
+/// (necessarily) different hashes coexist legitimately, and
+/// several distinct SPKI pins are a valid sing-box list.
+pub(crate) fn node_cert_fingerprint_invalid(node: &ShareNode) -> bool {
+    let mut seen: Option<String> = None;
     for key in CERT_FINGERPRINT_KEYS {
         match node.security.get(key) {
             None | Some(Value::Null) => {}
             Some(Value::String(v)) => {
-                if !push(v) {
+                let v = v.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                let canon =
+                    canonical_cert_pin_hex(v).unwrap_or_else(|| v.to_ascii_lowercase());
+                match &seen {
+                    Some(prev) if *prev != canon => return true,
+                    _ => seen = Some(canon),
+                }
+            }
+            Some(_) => return true,
+        }
+    }
+    for key in CERT_PUBLIC_KEY_FINGERPRINT_KEYS {
+        match node.security.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(_)) => {}
+            Some(Value::Array(items)) => {
+                if items.iter().any(|item| !item.is_string()) {
                     return true;
                 }
             }
             Some(_) => return true,
         }
     }
-    match node.security.get("certificate_public_key_sha256") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(v)) => {
-            if !push(v) {
-                return true;
-            }
-        }
-        Some(Value::Array(items)) => {
-            for item in items {
-                match item.as_str() {
-                    Some(v) => {
-                        if !push(v) {
-                            return true;
-                        }
-                    }
-                    None => return true,
-                }
-            }
-        }
-        Some(_) => return true,
-    }
     false
+}
+
+/// Stored Reality spiderX (`spx`), "" when unset. "/" is the
+/// Xray default every client assumes; anything else is a real
+/// crawling path only Xray-shaped outputs can carry.
+pub(crate) fn node_spider_x(node: &ShareNode) -> &str {
+    value_str(
+        &node.security,
+        &["spiderX", "spider-x", "spider_x", "spx"],
+    )
+    .unwrap_or("")
+}
+
+pub(crate) fn node_spider_x_non_default(node: &ShareNode) -> bool {
+    let spx = node_spider_x(node).trim();
+    !spx.is_empty() && spx != "/"
+}
+
+/// Imported port in range: 1..=65535. A bare `as u16` cast
+/// wrapped 70000 to 4464 and -1 to 65535, silently dialing a
+/// different port than the source named.
+pub(crate) fn valid_import_port(port: i64) -> Option<u16> {
+    (1..=65535).contains(&port).then_some(port as u16)
+}
+
+pub(crate) fn parse_import_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<i64>().ok().and_then(valid_import_port)
+}
+
+/// Transport name normalized on import/output: Xray's `raw`
+/// is plain TCP, and storing/emitting `raw` made text and
+/// mihomo arms treat the node as an unknown transport.
+pub(crate) fn normalize_net_name(raw: &str) -> String {
+    let net = raw.trim().to_ascii_lowercase();
+    if net.is_empty() || net == "raw" {
+        "tcp".to_string()
+    } else {
+        net
+    }
 }
 
 pub(crate) const TCP_FAST_OPEN_KEYS: &[&str] =
@@ -2708,7 +2842,23 @@ pub(crate) fn security_layer_skip_reason(
                     }
                 }
             }
-            // Surge/Loon/QX have no ECH spelling at all.
+            // Surge carries `ech-config=<ECHConfigList>` on
+            // every TLS/QUIC proxy (not REALITY, which Surge
+            // forbids combining it with); it never does DNS
+            // discovery, so a query-only ECH (no config) still
+            // skips there. Loon/QX have no ECH spelling.
+            "surge" => {
+                if config.is_empty() || sec == "reality" {
+                    false
+                } else {
+                    match proto {
+                        "vless" | "vmess" => sec == "tls",
+                        "trojan" | "hysteria2" | "tuic" | "anytls" => true,
+                        "socks" | "http" => sec == "tls",
+                        _ => false,
+                    }
+                }
+            }
             _ => false,
         };
         if !ok {
@@ -3839,7 +3989,8 @@ pub(crate) fn shadowtls_fingerprint(node: &ShareNode) -> String {
 /// - `Some(Some(fp))`: emit `fp` (unset resolves to the chrome
 ///   default every format spells out for ShadowTLS);
 /// - `Some(None)`: explicit `none` — emit no fingerprint /
-///   `utls` / `tls-profile` at all (uTLS off);
+///   `utls` at all (uTLS off; Surge spells this
+///   `client-fingerprint=none` because its default is `auto`);
 /// - `None`: a value this format does not know — the caller
 ///   skips the node with a comment instead of degrading it to
 ///   the chrome default.
@@ -3852,7 +4003,11 @@ pub(crate) fn shadowtls_utls_fingerprint(
         return Some(None);
     }
     match normalize_fingerprint(&raw, format) {
-        Some(fp) if fp.is_empty() => Some(Some("chrome".to_string())),
+        // Unset resolves to the chrome default, in the target
+        // format's own spelling (Surge: chromium-155).
+        Some(fp) if fp.is_empty() => Some(Some(
+            if format == "surge" { "chromium-155" } else { "chrome" }.to_string(),
+        )),
         Some(fp) => Some(Some(fp)),
         None => None,
     }
@@ -4279,16 +4434,16 @@ fn push_tls_params(params: &mut Vec<String>, node: &ShareNode, sec_type: &str) {
     if sec_type == "reality" && !quic {
         push_param(params, "pbk", node_public_key(node));
         push_param(params, "sid", node_short_id(node));
-        if let Some(spx) = value_str(&node.security, &["spiderX", "spider-x", "spider_x", "spx"]) {
-            push_param(params, "spx", spx);
-        }
+        push_param(params, "spx", node_spider_x(node));
     }
     if node_insecure(node) {
         params.push("insecure=1".into());
     }
-    // Certificate pin, distinct from the uTLS fp above. The share
-    // link spelling is pinSHA256 (hysteria2/trojan/vless URI spec).
-    push_param(params, "pinSHA256", node_cert_fingerprint(node));
+    // Whole-certificate pin, distinct from the uTLS fp above.
+    // The share link spelling is pinSHA256 (hysteria2/trojan/
+    // vless URI spec); an SPKI-only pin has no share-link
+    // spelling and the node was skipped before this runs.
+    push_param(params, "pinSHA256", &node_cert_fingerprint_owned(node));
     if let Some((config, _query)) = node_ech(node) {
         if !config.is_empty() {
             push_param(params, "ech", &config);
@@ -4478,9 +4633,17 @@ pub fn build_share_uri(
     // A certificate pin on a protocol whose share link has no
     // pin parameter (ss/snell/mieru) would be silently dropped,
     // un-pinning the node; skip instead. (Naive keeps its
-    // documented narrowed TLS form.)
-    if !node_cert_fingerprint(node).is_empty()
+    // documented narrowed TLS form.) An SPKI-only pin likewise
+    // has no share-link spelling: pinSHA256 is the
+    // whole-certificate hash, and re-encoding the SPKI hash
+    // into it would pin a certificate that does not exist.
+    if node_has_cert_pin(node)
         && matches!(node.protocol.as_str(), "shadowsocks" | "snell" | "mieru")
+    {
+        return None;
+    }
+    if node_cert_fingerprint_owned(node).is_empty()
+        && !node_cert_public_key_fingerprints_owned(node).is_empty()
     {
         return None;
     }
@@ -4575,13 +4738,12 @@ pub fn build_share_uri(
     let port = node.port;
     let sec_owned = node_security_type(node);
     let sec_type = sec_owned.as_str();
-    let net_owned = node
-        .transport
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("tcp")
-        .trim()
-        .to_ascii_lowercase();
+    let net_owned = normalize_net_name(
+        node.transport
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tcp"),
+    );
     let net_type = net_owned.as_str();
     let sni = node_sni(node);
     // Transports no share URI for this protocol can carry
@@ -4681,6 +4843,13 @@ pub fn build_share_uri(
                 if !sid.is_empty() {
                     obj["sid"] = json!(sid);
                 }
+                // spiderX rides the vmess JSON like pbk/sid;
+                // dropping a non-default spx here silently
+                // changed the Reality crawling path.
+                let spx = node_spider_x(node);
+                if !spx.is_empty() {
+                    obj["spx"] = json!(spx);
+                }
             }
             if let Some(udp) = value_bool(&node.settings, &["udp"]) {
                 obj["udp"] = json!(udp);
@@ -4702,7 +4871,7 @@ pub fn build_share_uri(
             ) {
                 obj["authenticatedLength"] = json!(v);
             }
-            let pin = node_cert_fingerprint(node);
+            let pin = node_cert_fingerprint_owned(node);
             if !pin.is_empty() {
                 obj["pinSHA256"] = json!(pin);
             }
@@ -5364,7 +5533,7 @@ fn split_endpoint(raw: &str) -> Option<(String, u16)> {
     let raw = raw.trim();
     let (host, port) = raw.rsplit_once(':')?;
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let port = port.trim().parse::<u16>().ok()?;
+    let port = parse_import_port(port)?;
     if host.is_empty() {
         return None;
     }
@@ -5558,7 +5727,7 @@ const TEXT_IGNORE_KEYS: &[&str] = &[
 ];
 
 /// Layer the shared Surge/Loon parameters (sni, pin, shadow-tls,
-/// udp, tfo, chain, ip-mode, ech, tls-profile) onto a node and
+/// udp, tfo, chain, ip-mode, ech, client-fingerprint) onto a node and
 /// warn about anything unrecognized instead of dropping it
 /// silently. `handled` lists the keys the protocol arm consumed.
 #[allow(clippy::too_many_arguments)]
@@ -5605,6 +5774,8 @@ fn apply_text_common(
         "ech",
         "ech-config",
         "tls-profile",
+        "client-fingerprint",
+        "certPublicKeyFingerprint",
         "tls",
         "over-tls",
         "transport",
@@ -5677,12 +5848,16 @@ fn apply_text_common(
             security.insert("alpn".into(), json!(list));
         }
     }
-    // Certificate pin aliases: agreeing values collapse to the
-    // canonical key; disagreeing values are both kept so the
+    // Certificate pins, by kind: whole-certificate spellings
+    // (server-cert-fingerprint-sha256 / tls-cert-sha256 / ...)
+    // land in certFingerprint, SPKI spellings
+    // (tls-pubkey-sha256) in certPublicKeyFingerprint — the two
+    // hashes differ and must not collapse into one field.
+    // Agreeing aliases collapse to the canonical key;
+    // disagreeing whole-cert values are both kept so the
     // conflict check skips/warns instead of one silently winning.
     {
         let pins: Vec<&str> = [
-            "tls-pubkey-sha256",
             "server-cert-fingerprint-sha256",
             "tls-cert-sha256",
             "cert-fingerprint",
@@ -5698,28 +5873,61 @@ fn apply_text_common(
                 security.insert("pinSHA256".into(), json!(other));
             }
         }
+        insert_str(
+            security,
+            "certPublicKeyFingerprint",
+            kv_get(kv, &["tls-pubkey-sha256", "certPublicKeyFingerprint"]),
+        );
     }
     if let Some(ech) = kv_get(kv, &["ech", "ech-config"]) {
         security.insert("ech".into(), json!({ "enabled": true, "config": ech }));
     }
-    if let Some(profile) = kv_get(kv, &["tls-profile", "tlsProfile"]) {
-        if matches!(protocol, "hysteria2" | "tuic" | "naive") {
-            warnings.push(format!("{name}: tls-profile ignored on import"));
-        } else {
-            // Whole-value whitelist, never truncated:
-            // `chrome-120` is not `chrome`, and an unknown
-            // profile (netscape, ...) is warned about instead
-            // of being stored as a fingerprint no client knows.
-            let fp = profile.trim().to_ascii_lowercase();
-            if fp == "none" {
-                // Explicit none = no fingerprint.
-            } else if normalize_fingerprint(&fp, "share").is_some() {
-                security.insert("fingerprint".into(), json!(fp));
-            } else {
-                warnings.push(format!(
-                    "{name}: unknown tls-profile {} ignored on import",
-                    warning_token(profile)
-                ));
+    // Surge `client-fingerprint` (chromium-155/apple-26/auto/
+    // none) and the legacy invented `tls-profile` spelling both
+    // map back to the stored uTLS name. Whole-value whitelist,
+    // never truncated: `chrome-120` is not `chrome`, and an
+    // unknown profile (netscape, ...) is warned about instead
+    // of being stored as a fingerprint no client knows.
+    {
+        let mut mapped: Vec<String> = Vec::new();
+        for (key, raw) in [
+            ("client-fingerprint", kv_get(kv, &["client-fingerprint"])),
+            ("tls-profile", kv_get(kv, &["tls-profile", "tlsProfile"])),
+        ] {
+            let Some(raw) = raw else { continue };
+            if matches!(protocol, "hysteria2" | "tuic" | "naive") {
+                warnings.push(format!("{name}: {key} ignored on import"));
+                continue;
+            }
+            let fp = match raw.trim().to_ascii_lowercase().as_str() {
+                "chromium-155" => Some("chrome".to_string()),
+                // Surge `auto` currently means apple-26.
+                "apple-26" | "auto" => Some("safari".to_string()),
+                "none" => Some("none".to_string()),
+                // The legacy tls-profile spelling carried uTLS
+                // names; client-fingerprint itself only knows
+                // the four Surge values above.
+                other if key == "tls-profile"
+                    && normalize_fingerprint(other, "share").is_some() =>
+                {
+                    Some(other.to_string())
+                }
+                _ => None,
+            };
+            match fp {
+                Some(fp) => mapped.push(fp),
+                None => warnings.push(format!(
+                    "{name}: unknown {key} {} ignored on import",
+                    warning_token(raw)
+                )),
+            }
+        }
+        if let Some(fp) = mapped.first() {
+            security.insert("fingerprint".into(), json!(fp));
+            if let Some(other) = mapped.iter().find(|v| *v != fp) {
+                // Conflicting spellings kept as two aliases so
+                // the fingerprint conflict check skips/warns.
+                security.insert("fp".into(), json!(other));
             }
         }
     }
@@ -5918,6 +6126,117 @@ fn parse_kv_tokens(tokens: &[String]) -> (Vec<String>, TextKv) {
     (positional, kv)
 }
 
+
+/// Quantumult X `[server_local]` line:
+/// `protocol=host:port, key=value, ..., tag=Name`. Translated
+/// into the Surge/Loon text form and handed to
+/// `parse_text_node_line`, so protocol arms, common keys and
+/// unknown-key warnings stay single-sourced. QX spellings
+/// mapped here: method/password (uuid), obfs=ws/wss/over-tls,
+/// obfs-host/obfs-uri (ws), tls-host, tls-verification,
+/// vless-flow; everything else passes through under its own
+/// name (public-key, short-id, over-tls, udp-relay, aead...).
+fn parse_qx_node_line(
+    line: &str,
+    wg_sections: &std::collections::HashMap<String, Vec<(String, String)>>,
+    warnings: &mut Vec<String>,
+) -> Vec<ShareNode> {
+    let tokens = split_top_level(line);
+    let Some((proto_raw, endpoint)) = tokens.first().and_then(|t| t.split_once('=')) else {
+        warnings.push("line skipped (unrecognized Quantumult X line)".to_string());
+        return Vec::new();
+    };
+    let proto_owned = proto_raw.trim().to_ascii_lowercase();
+    let proto = match proto_owned.as_str() {
+        "ss" => "shadowsocks",
+        other => other,
+    };
+    let Some((host, port)) = split_endpoint(endpoint.trim()) else {
+        warnings.push(format!(
+            "{} line skipped: invalid server endpoint in Quantumult X line",
+            warning_token(proto)
+        ));
+        return Vec::new();
+    };
+    let mut tag: Option<String> = None;
+    let mut obfs_mode: Option<String> = None;
+    let mut obfs_host: Option<String> = None;
+    let mut obfs_uri: Option<String> = None;
+    let mut parts: Vec<String> = Vec::new();
+    for token in tokens.iter().skip(1) {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match key.as_str() {
+            "tag" => tag = Some(value.to_string()),
+            "method" => {
+                if proto != "vless" {
+                    parts.push(format!("encrypt-method={value}"));
+                }
+            }
+            "password" if matches!(proto, "vless" | "vmess") => {
+                parts.push(format!("username={value}"));
+            }
+            "obfs" => obfs_mode = Some(value.to_ascii_lowercase()),
+            "obfs-host" => obfs_host = Some(value.to_string()),
+            "obfs-uri" => obfs_uri = Some(value.to_string()),
+            "tls-host" | "tls-name" => parts.push(format!("sni={value}")),
+            "tls-verification" => {
+                let skip = matches!(value, "false" | "0" | "no");
+                parts.push(format!("skip-cert-verify={skip}"));
+            }
+            "vless-flow" => parts.push(format!("flow={value}")),
+            _ => parts.push(format!("{key}={value}")),
+        }
+    }
+    match obfs_mode.as_deref() {
+        Some("ws") | Some("wss") => {
+            parts.push("ws=true".to_string());
+            if obfs_mode.as_deref() == Some("wss") {
+                parts.push("tls=true".to_string());
+            }
+            if let Some(host) = obfs_host.take() {
+                parts.push(format!("host={host}"));
+            }
+            if let Some(uri) = obfs_uri.take() {
+                parts.push(format!("ws-path={uri}"));
+            }
+        }
+        Some("over-tls") => parts.push("over-tls=true".to_string()),
+        Some(mode) => {
+            // ss simple-obfs modes (http/tls) keep their
+            // spelling; the ss arm validates them.
+            parts.push(format!("obfs={mode}"));
+            if let Some(host) = obfs_host.take() {
+                parts.push(format!("obfs-host={host}"));
+            }
+            if let Some(uri) = obfs_uri.take() {
+                parts.push(format!("obfs-uri={uri}"));
+            }
+        }
+        None => {
+            if let Some(host) = obfs_host.take() {
+                parts.push(format!("obfs-host={host}"));
+            }
+            if let Some(uri) = obfs_uri.take() {
+                parts.push(format!("obfs-uri={uri}"));
+            }
+        }
+    }
+    let name = tag
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| format!("{proto}-{}", endpoint.trim()))
+        .replace('=', " ");
+    let translated = if parts.is_empty() {
+        format!("{name} = {proto}, {host}, {port}")
+    } else {
+        format!("{name} = {proto}, {host}, {port}, {}", parts.join(", "))
+    };
+    parse_text_node_line(&translated, wg_sections, warnings)
+}
+
 /// One Surge/Loon node line: `Name = protocol, host, port, ...`.
 /// Unsupported protocols/transports produce a warning and no node;
 /// nothing is dropped silently.
@@ -5931,18 +6250,14 @@ fn parse_text_node_line(
         return Vec::new();
     };
     let name = name_raw.trim();
-    // Quantumult X spells lines `protocol=host:port, k=v`: not
-    // imported here, say so instead of misparsing.
+    // Quantumult X spells lines `protocol=host:port, k=v`.
     if matches!(
         name.to_ascii_lowercase().as_str(),
         "shadowsocks" | "trojan" | "vmess" | "vless" | "hysteria2" | "snell" | "http"
-            | "socks5" | "anytls"
+            | "socks5" | "anytls" | "ss"
     ) && rest.trim().split(',').next().is_some_and(|t| t.contains(':'))
     {
-        warnings.push(format!(
-            "{name} line skipped: Quantumult X format is not imported"
-        ));
-        return Vec::new();
+        return parse_qx_node_line(line, wg_sections, warnings);
     }
     let tokens = split_top_level(rest);
     if tokens.is_empty() {
@@ -5973,7 +6288,7 @@ fn parse_text_node_line(
     }
     let host_port = |positional: &[String]| -> Option<(String, u16)> {
         let host = positional.first()?.clone();
-        let port = positional.get(1)?.trim().parse::<u16>().ok()?;
+        let port = parse_import_port(positional.get(1)?)?;
         if host.is_empty() {
             return None;
         }
@@ -6608,12 +6923,12 @@ fn parse_text_node_line(
             let port = port_token
                 .split('-')
                 .next()
-                .and_then(|p| p.trim().parse::<u16>().ok())
+                .and_then(parse_import_port)
                 .or_else(|| {
                     port_range
                         .as_deref()
                         .and_then(|r| r.split('-').next())
-                        .and_then(|p| p.trim().parse::<u16>().ok())
+                        .and_then(parse_import_port)
                 });
             let (Some(port), false) = (port, host.is_empty()) else {
                 warnings.push(format!("{name}: mieru line without host/port skipped"));
@@ -7319,7 +7634,9 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
             }
             continue;
         }
-        if seen_section && lower != "proxy" {
+        // [Proxy] (Surge/Loon) and [server_local] (Quantumult X)
+        // carry node lines; other sections do not.
+        if seen_section && lower != "proxy" && lower != "server_local" {
             continue;
         }
         lines.push(line.to_string());
@@ -7477,10 +7794,9 @@ fn fill_transport_security_for(
     security: &mut serde_json::Map<String, Value>,
 ) {
     let quic = matches!(protocol, "hysteria2" | "tuic");
-    let net_owned = qget(q, &["type", "net", "network", "transport"])
-        .unwrap_or(default_net)
-        .trim()
-        .to_ascii_lowercase();
+    let net_owned = normalize_net_name(
+        qget(q, &["type", "net", "network", "transport"]).unwrap_or(default_net),
+    );
     let net = net_owned.as_str();
     transport.insert("type".into(), json!(net));
     insert_str(
@@ -7670,6 +7986,20 @@ fn fill_transport_security_for(
                 security.insert("pinSHA256".into(), json!(other));
             }
         }
+        // SPKI pin spellings are a different hash from
+        // pinSHA256 above and store separately.
+        insert_str(
+            security,
+            "certPublicKeyFingerprint",
+            qget(
+                q,
+                &[
+                    "certPublicKeyFingerprint",
+                    "cert-public-key-fingerprint",
+                    "tls-pubkey-sha256",
+                ],
+            ),
+        );
     }
     if !quic
         && security.get("fingerprint").is_none()
@@ -7771,12 +8101,9 @@ fn parse_share_link_report(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&server)
                 .to_string();
-            let net_owned = obj
-                .get("net")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tcp")
-                .trim()
-                .to_ascii_lowercase();
+            let net_owned = normalize_net_name(
+                obj.get("net").and_then(|v| v.as_str()).unwrap_or("tcp"),
+            );
             let net = net_owned.as_str();
             let tls_owned = obj
                 .get("tls")
@@ -7940,6 +8267,19 @@ fn parse_share_link_report(
                         security.insert("pinSHA256".into(), json!(other));
                     }
                 }
+                insert_str(
+                    &mut security,
+                    "certPublicKeyFingerprint",
+                    value_str(
+                        &obj,
+                        &["certPublicKeyFingerprint", "tls-pubkey-sha256"],
+                    ),
+                );
+                insert_str(
+                    &mut security,
+                    "spiderX",
+                    value_str(&obj, &["spx", "spiderX", "spider-x", "spider_x"]),
+                );
             }
             if let Some(ech) = value_str(&obj, &["ech", "ech-config", "echConfig"]) {
                 security.insert(
@@ -7989,7 +8329,9 @@ fn parse_share_link_report(
                     "multiplexOpts", "multiplex-opts", "multiplex_opts",
                     "supportX25519Mlkem768", "support-x25519mlkem768",
                     "support_x25519_mlkem768", "serverNames", "server-names",
-                    "server_names", "cert-fingerprint",
+                    "server_names", "cert-fingerprint", "spx", "spiderX",
+                    "spider-x", "spider_x", "certPublicKeyFingerprint",
+                    "tls-pubkey-sha256",
                 ],
             );
             return Some(ShareNode {
@@ -8035,11 +8377,14 @@ fn parse_share_link_report(
                 matches!(k.as_ref(), "port" | "port_range" | "portRange" | "port-range")
             })
             .and_then(|(_, v)| {
-                v.split(['-', ':']).next().and_then(|a| a.trim().parse::<u16>().ok())
+                v.split(['-', ':']).next().and_then(parse_import_port)
             })
     } else {
         None
     };
+    if url.port() == Some(0) {
+        return None;
+    }
     let port = url.port().or(mieru_first_port).unwrap_or(match scheme.as_str() {
         "http" => 80,
         "socks" | "socks5" => 1080,
@@ -8100,6 +8445,8 @@ fn parse_share_link_report(
             "client-fingerprint", "clientFingerprint", "certFingerprint",
             "cert-fingerprint", "cert_fingerprint", "certificateFingerprint",
             "server-cert-fingerprint", "pinSHA256", "pcs",
+            "certPublicKeyFingerprint", "cert-public-key-fingerprint",
+            "tls-pubkey-sha256",
             "fingerprint", "pbk", "public-key", "publicKey", "sid", "short-id",
             "shortId", "spx", "spiderX", "spider-x", "spider_x", "ech", "ech-config", "echConfig", "ech-opts", "echOpts",
             "ech_opts", "ech-query", "echQuery", "ech_query", "queryServerName",
@@ -9120,7 +9467,7 @@ fn parse_share_links_report(
             if let Some(start) = port_value
                 .split(['-', ':'])
                 .next()
-                .and_then(|a| a.trim().parse::<u16>().ok())
+                .and_then(parse_import_port)
             {
                 node.port = start;
             }
@@ -9162,13 +9509,9 @@ fn parse_clash_proxy_report(
     // port); hysteria2/tuic only ports. The node port is the
     // range start, the range itself is kept in settings.
     let port = match value_i64(p, &["port"]) {
-        Some(port) => port as u16,
+        Some(port) => valid_import_port(port)?,
         None => value_str(p, &["port-range", "portRange", "port_range", "ports", "mport"])
-            .and_then(|r| {
-                r.split(['-', ':', ','])
-                    .next()
-                    .and_then(|a| a.trim().parse::<u16>().ok())
-            })?,
+            .and_then(|r| r.split(['-', ':', ',']).next().and_then(parse_import_port))?,
     };
     // Reality does not exist on QUIC transports.
     if matches!(typ.as_str(), "hysteria2" | "hy2" | "tuic") && p.get("reality-opts").is_some() {
@@ -9211,6 +9554,8 @@ fn parse_clash_proxy_report(
             "server_names", "alpn", "fingerprint",
             "client-fingerprint", "fp", "certFingerprint", "cert-fingerprint",
             "server-cert-fingerprint", "pinSHA256", "pcs",
+            "certPublicKeyFingerprint", "certificate-public-key-sha256",
+            "tls-pubkey-sha256",
             "gecko-password", "geckoPassword", "salamander-password",
             "salamanderPassword", "shadow-tls-password", "shadow-tls-pass",
             "shadow-tls-host", "support_x25519_mlkem768",
@@ -10063,6 +10408,18 @@ fn parse_clash_proxy_report(
                 security.insert("pinSHA256".into(), json!(other));
             }
         }
+        insert_str(
+            &mut security,
+            "certPublicKeyFingerprint",
+            value_str(
+                p,
+                &[
+                    "certPublicKeyFingerprint",
+                    "certificate-public-key-sha256",
+                    "tls-pubkey-sha256",
+                ],
+            ),
+        );
     }
     if let Some(v) = value_bool(p, &["skip-cert-verify", "insecure"]) {
         security.insert("insecure".into(), json!(v));
@@ -10311,7 +10668,7 @@ fn parse_clash_proxy_report(
     }
 
     let net = value_str(p, &["network", "transport"])
-        .map(|s| s.to_ascii_lowercase())
+        .map(normalize_net_name)
         .unwrap_or_else(|| {
             if matches!(protocol.as_str(), "hysteria2" | "tuic") {
                 "quic".into()
@@ -10498,9 +10855,11 @@ fn parse_singbox_outbound_report(
         .and_then(|d| d.get("server").and_then(|v| v.as_str()))
         .or_else(|| p.get("server").and_then(|v| v.as_str()))?
         .to_string();
-    let port = detour
-        .and_then(|d| value_i64(d, &["server_port"]))
-        .or_else(|| value_i64(p, &["server_port"]))? as u16;
+    let port = valid_import_port(
+        detour
+            .and_then(|d| value_i64(d, &["server_port"]))
+            .or_else(|| value_i64(p, &["server_port"]))?,
+    )?;
     let name = p
         .get("tag")
         .and_then(|v| v.as_str())
@@ -11167,24 +11526,36 @@ fn parse_singbox_outbound_report(
         if !alpn.is_empty() {
             security.insert("alpn".into(), json!(alpn));
         }
-        // Multiple distinct pins are kept as a list so the
-        // conflict check skips/warns instead of first-wins.
-        let cert_pins = value_str_list(t, &["certificate_public_key_sha256"]);
-        if cert_pins.len() > 1 {
+        // certificate_public_key_sha256 is the SPKI pin, not
+        // the whole-certificate certFingerprint: store it under
+        // its own field (a list stays a list — several SPKI
+        // pins are legitimate). certificate_sha256, where a
+        // newer sing-box spells the whole-certificate pin, is
+        // the certFingerprint kind.
+        let spki_pins = value_str_list(t, &["certificate_public_key_sha256"]);
+        if spki_pins.len() > 1 {
             security.insert(
-                "certificate_public_key_sha256".into(),
-                json!(cert_pins),
-            );
-            insert_str(
-                &mut security,
-                "certFingerprint",
-                cert_pins.first().map(|v| v.as_str()),
+                "certPublicKeyFingerprint".into(),
+                json!(spki_pins),
             );
         } else {
-            let cert_pin = cert_pins.into_iter().next().or_else(|| {
+            let spki_pin = spki_pins.into_iter().next().or_else(|| {
                 value_str(t, &["certificate_public_key_sha256"]).map(|v| v.to_string())
             });
-            insert_str(&mut security, "certFingerprint", cert_pin.as_deref());
+            insert_str(
+                &mut security,
+                "certPublicKeyFingerprint",
+                spki_pin.as_deref(),
+            );
+        }
+        let whole_pins = value_str_list(t, &["certificate_sha256"]);
+        if whole_pins.len() > 1 {
+            security.insert("certificate_sha256".into(), json!(whole_pins));
+        } else {
+            let whole_pin = whole_pins.into_iter().next().or_else(|| {
+                value_str(t, &["certificate_sha256"]).map(|v| v.to_string())
+            });
+            insert_str(&mut security, "certFingerprint", whole_pin.as_deref());
         }
         // A pinned CA certificate / path is carried verbatim
         // (the sing-box renderer re-emits it); dropping it here
@@ -11269,13 +11640,13 @@ fn parse_singbox_outbound_report(
 
     let tr = p.get("transport");
     let mut transport = serde_json::Map::new();
-    let net = tr
-        .and_then(|t| value_str(t, &["type"]))
-        .unwrap_or(if matches!(protocol.as_str(), "hysteria2" | "tuic") {
+    let net = normalize_net_name(tr.and_then(|t| value_str(t, &["type"])).unwrap_or(
+        if matches!(protocol.as_str(), "hysteria2" | "tuic") {
             "quic"
         } else {
             "tcp"
-        });
+        },
+    ));
     transport.insert("type".into(), json!(net));
     if let Some(t) = tr {
         insert_str(&mut transport, "path", value_str(t, &["path"]));
@@ -12319,7 +12690,10 @@ proxies:
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].settings["packetEncoding"], "packetaddr");
         assert_eq!(items[0].settings["udp"], false);
-        assert_eq!(items[0].security["certFingerprint"], "cGlu");
+        // SPKI pin stores under its own field, never as the
+        // whole-certificate certFingerprint.
+        assert_eq!(items[0].security["certPublicKeyFingerprint"], "cGlu");
+        assert!(items[0].security.get("certFingerprint").is_none());
         assert_eq!(items[0].security["fingerprint"], "safari");
     }
 
@@ -13771,16 +14145,21 @@ proxies:
         }
         let uri = build_share_uri(&n, None, None, None).unwrap();
         assert!(!uri.contains("fingerprint"), "{uri}");
-        // Unset -> chrome default in every format.
+        // Unset -> chrome default in every format (Surge spells
+        // it chromium-155).
         let n = stls(base.clone());
         assert_eq!(shadowtls_fingerprint(&n), "");
-        for fmt in ["mihomo", "singbox", "surge", "share"] {
+        for fmt in ["mihomo", "singbox", "share"] {
             assert_eq!(
                 shadowtls_utls_fingerprint(&n, fmt),
                 Some(Some("chrome".to_string())),
                 "{fmt}"
             );
         }
+        assert_eq!(
+            shadowtls_utls_fingerprint(&n, "surge"),
+            Some(Some("chromium-155".to_string()))
+        );
         let uri = build_share_uri(&n, None, None, None).unwrap();
         assert!(uri.contains("fingerprint%3Dchrome"), "{uri}");
         // Generic fingerprint=none fallback also means uTLS off.
@@ -13816,10 +14195,20 @@ proxies:
             Some("unsafe")
         );
         assert_eq!(normalize_fingerprint("netscape", "share"), None);
+        // Surge spells explicit none (its default is auto).
         assert_eq!(
             normalize_fingerprint("none", "surge").as_deref(),
-            Some("")
+            Some("none")
         );
+        assert_eq!(
+            normalize_fingerprint("chrome", "surge").as_deref(),
+            Some("chromium-155")
+        );
+        assert_eq!(
+            normalize_fingerprint("safari", "surge").as_deref(),
+            Some("apple-26")
+        );
+        assert_eq!(normalize_fingerprint("firefox", "surge"), None);
         // netscape share link skips instead of degrading.
         let n = mk_node(
             "vless",
@@ -14547,8 +14936,9 @@ proxies:
 
     #[test]
     fn residual_cert_pin_cross_format_alias() {
-        // Same pin as hex and as base64 (sing-box spelling) is
-        // one pin, not a conflict; mihomo emission uses hex.
+        // Whole-certificate hex and SPKI base64 are two
+        // different pins that coexist, not one pin in two
+        // encodings and not a conflict.
         let hex = "aa".repeat(32);
         let b64 = general_purpose::STANDARD.encode([0xaau8; 32]);
         assert_eq!(canonical_cert_pin_hex(&b64).as_deref(), Some(hex.as_str()));
@@ -14562,6 +14952,33 @@ proxies:
                     "certificate_public_key_sha256": b64 }),
         );
         assert!(!node_cert_fingerprint_invalid(&n));
+        assert_eq!(node_cert_fingerprint_owned(&n), hex);
+        let spki = node_cert_public_key_fingerprints_owned(&n);
+        assert_eq!(spki.len(), 1);
+        assert_eq!(
+            canonical_cert_pin_hex(&spki[0]).as_deref(),
+            Some(hex.as_str())
+        );
+        // Same-kind whole-certificate aliases disagreeing is
+        // still invalid; several SPKI pins are legitimate.
+        let conflict = mk_node(
+            "vless",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com",
+                    "certFingerprint": "aa".repeat(32),
+                    "pinSHA256": "bb".repeat(32) }),
+        );
+        assert!(node_cert_fingerprint_invalid(&conflict));
+        let multi_spki = mk_node(
+            "vless",
+            json!({ "uuid": "u1" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com",
+                    "certPublicKeyFingerprint": ["aa".repeat(32), "bb".repeat(32)] }),
+        );
+        assert!(!node_cert_fingerprint_invalid(&multi_spki));
+        assert_eq!(node_cert_public_key_fingerprints_owned(&multi_spki).len(), 2);
     }
 
     #[test]
@@ -15071,4 +15488,125 @@ peer = (public-key = SERVER_PUB, allowed_ips = \"10.0.0.0/8\", dns = 1.1.1.1, en
         );
         assert!(!hy2_obfs_usable(&hy_conflict));
     }
+    #[test]
+    fn surge_client_fingerprint_and_pin_kind_import() {
+        // client-fingerprint reverse mapping; none is kept.
+        for (raw, want) in [
+            ("chromium-155", "chrome"),
+            ("apple-26", "safari"),
+            ("auto", "safari"),
+            ("none", "none"),
+        ] {
+            let line = format!(
+                "VL = vless, example.com, 443, username=u1, tls=true, sni=cdn.example.com, client-fingerprint={raw}"
+            );
+            let (nodes, _) = parse_import_text_report(&line);
+            assert_eq!(nodes.len(), 1, "{raw}");
+            assert_eq!(nodes[0].security["fingerprint"], want, "{raw}");
+        }
+        let (nodes, warnings) = parse_import_text_report(
+            "VL = vless, example.com, 443, username=u1, tls=true, sni=cdn.example.com, client-fingerprint=firefox",
+        );
+        assert!(nodes[0].security.get("fingerprint").is_none());
+        assert!(
+            warnings.iter().any(|w| w.contains("client-fingerprint")),
+            "{warnings:?}"
+        );
+        // Pin kinds land in separate fields on text import.
+        let whole = "aa".repeat(32);
+        let spki = "bb".repeat(32);
+        let line = format!(
+            "TJ = trojan, example.com, 443, password=pw, sni=cdn.example.com, server-cert-fingerprint-sha256={whole}, tls-pubkey-sha256={spki}"
+        );
+        let (nodes, _) = parse_import_text_report(&line);
+        assert_eq!(nodes[0].security["certFingerprint"], whole);
+        assert_eq!(nodes[0].security["certPublicKeyFingerprint"], spki);
+    }
+
+    #[test]
+    fn qx_server_local_import_round_trip() {
+        let text = "[server_local]\n\
+            shadowsocks=example.com:8388, method=aes-256-gcm, password=pw1, udp-relay=true, tag=SS1\n\
+            trojan=example.com:443, password=pw2, obfs=wss, obfs-host=cdn.example.com, obfs-uri=/tj, tls-host=cdn.example.com, tls-verification=false, udp-relay=true, tag=TJ1\n\
+            vless=example.com:443, method=none, password=u1, obfs=over-tls, public-key=PUBKEY, short-id=abcd, vless-flow=xtls-rprx-vision, udp-relay=true, tag=VL1\n\
+            vmess=example.com:443, method=aes-128-gcm, password=u2, aead=false, udp-relay=true, tag=VM1\n\
+            trojan=example.com:0, password=pw3, tag=BAD\n";
+        let (nodes, warnings) = parse_import_text_report(text);
+        assert_eq!(nodes.len(), 4, "{nodes:?} {warnings:?}");
+        let by_name = |name: &str| nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(by_name("SS1").protocol, "shadowsocks");
+        assert_eq!(by_name("SS1").settings["method"], "aes-256-gcm");
+        assert_eq!(by_name("SS1").port, 8388);
+        let tj = by_name("TJ1");
+        assert_eq!(tj.transport["type"], "ws");
+        assert_eq!(tj.security["insecure"], true);
+        let vl = by_name("VL1");
+        assert_eq!(vl.settings["uuid"], "u1");
+        assert_eq!(vl.security["type"], "reality");
+        assert_eq!(by_name("VM1").settings["alterId"], 64);
+        assert!(
+            warnings.iter().any(|w| w.contains("skipped")),
+            "{warnings:?}"
+        );
+        // A bare QX line without the section header also parses.
+        let (nodes, _) = parse_import_text_report(
+            "shadowsocks=example.com:8388, method=aes-256-gcm, password=pw1, tag=SS2",
+        );
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "SS2");
+    }
+
+    #[test]
+    fn import_port_range_and_raw_transport_normalized() {
+        // Out-of-range ports skip instead of wrapping via `as u16`.
+        let (nodes, _) = parse_import_text_report(
+            "proxies:\n  - {name: t, type: trojan, server: example.com, port: 70000, password: pw}\n",
+        );
+        assert!(nodes.is_empty(), "{nodes:?}");
+        let singbox = json!({"outbounds": [{
+            "type": "trojan", "tag": "tj", "server": "example.com",
+            "server_port": 0, "password": "pw",
+            "tls": {"enabled": true, "server_name": "cdn.example.com"}
+        }]}).to_string();
+        let (nodes, _) = parse_import_text_report(&singbox);
+        assert!(nodes.is_empty(), "{nodes:?}");
+        let (nodes, _) = parse_import_text_report(
+            "TJ = trojan, example.com, 0, password=pw, sni=cdn.example.com",
+        );
+        assert!(nodes.is_empty(), "{nodes:?}");
+        // type=raw imports as tcp and never round-trips as raw.
+        let (nodes, _) = parse_import_text_report(
+            "vless://u1@example.com:443?type=raw&security=tls&sni=cdn.example.com#VL",
+        );
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].transport["type"], "tcp");
+        let uri = build_share_uri(&nodes[0], None, None, None).unwrap();
+        assert!(!uri.contains("type=raw"), "{uri}");
+    }
+
+    #[test]
+    fn vmess_reality_spx_share_round_trip() {
+        let n = mk_node(
+            "vmess",
+            json!({ "uuid": "u1", "alterId": 0, "cipher": "auto" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "reality", "sni": "cdn.example.com",
+                    "realityPublicKey": "PUBKEY", "realityShortIds": ["abcd"],
+                    "spiderX": "/spx-path" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        let payload = uri
+            .strip_prefix("vmess://")
+            .and_then(|b| b.split('#').next())
+            .unwrap();
+        let decoded = String::from_utf8(
+            general_purpose::STANDARD.decode(payload).unwrap(),
+        )
+        .unwrap();
+        assert!(decoded.contains("\"spx\":\"/spx-path\""), "{decoded}");
+        let (nodes, _) = parse_import_text_report(&uri);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].security["spiderX"], "/spx-path");
+    }
+
 }

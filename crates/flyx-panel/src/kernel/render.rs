@@ -178,12 +178,29 @@ fn shadowtls_version_alias(security: &Value) -> Option<Result<i64, ()>> {
     }
     seen.map(Ok)
 }
+/// Whole-certificate SHA-256 pin spellings (share.rs
+/// `CERT_FINGERPRINT_KEYS` reads the same set).
 pub(crate) const CERT_FINGERPRINT_KEYS: &[&str] = &[
     "certFingerprint",
     "cert-fingerprint",
     "certificateFingerprint",
     "pinSHA256",
     "pcs",
+    "certificate_sha256",
+];
+
+/// SPKI (public-key) SHA-256 pin spellings — a different hash
+/// from the whole-certificate pin above; the two must never
+/// substitute for each other (share.rs
+/// `CERT_PUBLIC_KEY_FINGERPRINT_KEYS`).
+pub(crate) const CERT_PUBLIC_KEY_FINGERPRINT_KEYS: &[&str] = &[
+    "certPublicKeyFingerprint",
+    "cert-public-key-fingerprint",
+    "cert_public_key_fingerprint",
+    "certificatePublicKeyFingerprint",
+    "certificate-public-key-sha256",
+    "tls-pubkey-sha256",
+    "certificate_public_key_sha256",
 ];
 
 /// Integral float (`600.0` from a YAML/JSON importer) as i64;
@@ -419,10 +436,44 @@ fn canonical_cert_pin(raw: &str) -> Option<String> {
     None
 }
 
-/// Validate the certificate pin under every alias share.rs
-/// `node_cert_fingerprint` reads: hex or base64 SHA-256 (see
-/// `canonical_cert_pin`), aliases must agree on the same pin.
+/// Validate the certificate pins under every alias share.rs
+/// reads, by kind: whole-certificate aliases must agree on one
+/// pin; SPKI aliases may name several pins (a list is the
+/// sing-box form) but every value must be a SHA-256 pin shape.
+/// The two kinds coexisting is normal (a self-signed inbound
+/// carries both) and is not a conflict.
 fn validate_cert_fingerprint_fields(security: &Value) -> Result<(), String> {
+    for key in CERT_PUBLIC_KEY_FINGERPRINT_KEYS {
+        match security.get(*key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(t)) if t.trim().is_empty() => {}
+            Some(Value::String(t)) => {
+                if canonical_cert_pin(t).is_none() {
+                    return Err(
+                        "certPublicKeyFingerprint 必须是 SPKI 的 64 位 SHA-256 十六进制（可带冒号分隔）或 32 字节 SHA-256 的 base64"
+                            .to_string(),
+                    );
+                }
+            }
+            Some(Value::Array(items)) => {
+                for item in items {
+                    match item.as_str() {
+                        Some(t) if canonical_cert_pin(t).is_some() => {}
+                        _ => {
+                            return Err(format!(
+                                "security.certPublicKeyFingerprint（{key}）列表元素必须是 SPKI SHA-256 pin 字符串"
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "security.certPublicKeyFingerprint（{key}）必须是字符串或字符串列表"
+                ));
+            }
+        }
+    }
     let mut seen: Option<String> = None;
     for key in CERT_FINGERPRINT_KEYS {
         match security.get(*key) {
@@ -4354,10 +4405,17 @@ pub(crate) fn ensure_inbound_credentials(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let prev_auto_spki = existing_security
+            .and_then(|e| e.get("selfCertPublicKeySha256"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
 
         if let (Some(cert_pem), Some(key_pem)) = (existing_cert, existing_key) {
             if existing_sni.eq_ignore_ascii_case(&sni) {
                 let sha = crate::kernel::self_cert::cert_pem_sha256_hex(&cert_pem)
+                    .unwrap_or_default();
+                let spki = crate::kernel::self_cert::cert_pem_spki_sha256_hex(&cert_pem)
                     .unwrap_or_default();
                 if security.get("selfCertPem").and_then(|v| v.as_str()) != Some(cert_pem.as_str()) {
                     security["selfCertPem"] = json!(cert_pem);
@@ -4384,6 +4442,31 @@ pub(crate) fn ensure_inbound_credentials(
                         changed = true;
                     }
                 }
+                // SPKI pin alongside the whole-certificate pin:
+                // sing-box pins the public key, not the
+                // certificate, so both hashes are stored.
+                if !spki.is_empty() {
+                    if security
+                        .get("selfCertPublicKeySha256")
+                        .and_then(|v| v.as_str())
+                        != Some(spki.as_str())
+                    {
+                        security["selfCertPublicKeySha256"] = json!(&spki);
+                        changed = true;
+                    }
+                    let cur_spki = sec_str(
+                        security,
+                        &["certPublicKeyFingerprint", "tls-pubkey-sha256"],
+                    );
+                    let has_spki_list = security
+                        .get("certPublicKeyFingerprint")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    if cur_spki.is_empty() && !has_spki_list {
+                        security["certPublicKeyFingerprint"] = json!(&spki);
+                        changed = true;
+                    }
+                }
             } else {
                 let generated = crate::kernel::self_cert::generate_self_signed_tls_cert(&sni);
                 let cur_fp = sec_str(security, &["certFingerprint", "pinSHA256"]).to_string();
@@ -4391,8 +4474,23 @@ pub(crate) fn ensure_inbound_credentials(
                 security["selfKeyPem"] = json!(generated.key_pem);
                 security["selfCertSni"] = json!(sni);
                 security["selfCertSha256"] = json!(&generated.sha256_hex);
+                security["selfCertPublicKeySha256"] =
+                    json!(&generated.spki_sha256_hex);
                 if cur_fp.is_empty() || cur_fp.eq_ignore_ascii_case(&prev_auto_fp) {
                     security["certFingerprint"] = json!(&generated.sha256_hex);
+                }
+                let cur_spki = sec_str(
+                    security,
+                    &["certPublicKeyFingerprint", "tls-pubkey-sha256"],
+                )
+                .to_string();
+                let cur_spki_canon = canonical_cert_pin(&cur_spki).unwrap_or_default();
+                if cur_spki.is_empty()
+                    || (!prev_auto_spki.is_empty()
+                        && cur_spki_canon.eq_ignore_ascii_case(&prev_auto_spki))
+                {
+                    security["certPublicKeyFingerprint"] =
+                        json!(&generated.spki_sha256_hex);
                 }
                 changed = true;
             }
@@ -4403,8 +4501,23 @@ pub(crate) fn ensure_inbound_credentials(
             security["selfKeyPem"] = json!(generated.key_pem);
             security["selfCertSni"] = json!(sni);
             security["selfCertSha256"] = json!(&generated.sha256_hex);
+            security["selfCertPublicKeySha256"] =
+                json!(&generated.spki_sha256_hex);
             if cur_fp.is_empty() || cur_fp.eq_ignore_ascii_case(&prev_auto_fp) {
                 security["certFingerprint"] = json!(&generated.sha256_hex);
+            }
+            let cur_spki = sec_str(
+                security,
+                &["certPublicKeyFingerprint", "tls-pubkey-sha256"],
+            )
+            .to_string();
+            let cur_spki_canon = canonical_cert_pin(&cur_spki).unwrap_or_default();
+            if cur_spki.is_empty()
+                || (!prev_auto_spki.is_empty()
+                    && cur_spki_canon.eq_ignore_ascii_case(&prev_auto_spki))
+            {
+                security["certPublicKeyFingerprint"] =
+                    json!(&generated.spki_sha256_hex);
             }
             changed = true;
         }
@@ -4414,6 +4527,21 @@ pub(crate) fn ensure_inbound_credentials(
             .remove("selfCertSha256")
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default();
+        let prev_auto_spki = obj
+            .remove("selfCertPublicKeySha256")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        if !prev_auto_spki.is_empty() {
+            let auto = obj
+                .get("certPublicKeyFingerprint")
+                .and_then(|v| v.as_str())
+                .and_then(canonical_cert_pin)
+                .is_some_and(|pin| pin.eq_ignore_ascii_case(&prev_auto_spki));
+            if auto {
+                obj.remove("certPublicKeyFingerprint");
+            }
+            changed = true;
+        }
         let removed = obj.remove("selfCertPem").is_some()
             | obj.remove("selfKeyPem").is_some()
             | obj.remove("selfCertSni").is_some();
@@ -6083,6 +6211,145 @@ fn target_ss_password(ctx: &ChainCtx, t: &ChainTarget) -> String {
     }
 }
 
+
+/// Certificate pins for a chain target, by kind, canonical hex:
+/// (whole-certificate, SPKI list). Stored aliases are read per
+/// kind; a missing kind is derived from the stored self-signed
+/// certificate PEM when present, so a stock self-signed target
+/// pins correctly on both kernels without re-issuing. Invalid
+/// shapes and disagreeing whole-certificate aliases error
+/// explicitly — a chain hop must never silently fall back to
+/// unverified TLS when a pin was configured.
+fn chain_cert_pins(
+    src_id: i64,
+    t: &ChainTarget,
+) -> Result<(Option<String>, Vec<String>)> {
+    let mut whole: Option<String> = None;
+    for key in CERT_FINGERPRINT_KEYS {
+        match t.security.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(raw)) if raw.trim().is_empty() => continue,
+            Some(Value::String(raw)) => {
+                let Some(canon) = canonical_cert_pin(raw) else {
+                    return Err(anyhow!(
+                        "入站 {src_id} 链式代理目标入站 {}（{}）certFingerprint 形状无效（须为整证书 SHA-256 的十六进制或 base64）",
+                        t.id, t.name
+                    ));
+                };
+                match &whole {
+                    None => whole = Some(canon),
+                    Some(prev) if *prev != canon => {
+                        return Err(anyhow!(
+                            "入站 {src_id} 链式代理目标入站 {}（{}）certFingerprint 的别名字段取值冲突，请只保留一处",
+                            t.id, t.name
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Some(_) => {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）certFingerprint（{key}）必须是字符串",
+                    t.id, t.name
+                ));
+            }
+        }
+    }
+    let mut spki: Vec<String> = Vec::new();
+    for key in CERT_PUBLIC_KEY_FINGERPRINT_KEYS {
+        let values: Vec<&str> = match t.security.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(raw)) if raw.trim().is_empty() => continue,
+            Some(Value::String(raw)) => vec![raw.as_str()],
+            Some(Value::Array(items)) => {
+                let mut out = Vec::new();
+                for item in items {
+                    match item.as_str() {
+                        Some(raw) if !raw.trim().is_empty() => out.push(raw),
+                        _ => {
+                            return Err(anyhow!(
+                                "入站 {src_id} 链式代理目标入站 {}（{}）certPublicKeyFingerprint（{key}）列表元素必须是 SPKI SHA-256 pin 字符串",
+                                t.id, t.name
+                            ));
+                        }
+                    }
+                }
+                out
+            }
+            Some(_) => {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）certPublicKeyFingerprint（{key}）必须是字符串或字符串列表",
+                    t.id, t.name
+                ));
+            }
+        };
+        for raw in values {
+            let Some(canon) = canonical_cert_pin(raw) else {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）certPublicKeyFingerprint 形状无效（须为 SPKI SHA-256 的十六进制或 base64）",
+                    t.id, t.name
+                ));
+            };
+            if !spki.contains(&canon) {
+                spki.push(canon);
+            }
+        }
+    }
+    if let Some(pem) = chain_cert_pem(t) {
+        if whole.is_none() {
+            whole = crate::kernel::self_cert::cert_pem_sha256_hex(&pem);
+        }
+        if spki.is_empty() {
+            if let Some(derived) =
+                crate::kernel::self_cert::cert_pem_spki_sha256_hex(&pem)
+            {
+                spki.push(derived);
+            }
+        }
+    }
+    Ok((whole, spki))
+}
+
+/// Stored certificate PEM for a chain target (self-signed
+/// material or an explicit `certificate`), if any. A
+/// `certificatePath` names a file on the target's machine and
+/// is not usable from the source kernel, so it does not count.
+fn chain_cert_pem(t: &ChainTarget) -> Option<String> {
+    for key in ["selfCertPem", "certificate"] {
+        match t.security.get(key) {
+            Some(Value::String(pem)) if pem.contains("BEGIN CERTIFICATE") => {
+                return Some(pem.clone());
+            }
+            Some(Value::Array(lines)) => {
+                let joined = lines
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if joined.contains("BEGIN CERTIFICATE") {
+                    return Some(joined);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// SPKI pins as the base64 list sing-box
+/// `certificate_public_key_sha256` expects.
+fn spki_pins_base64(spki: &[String]) -> Vec<String> {
+    spki.iter()
+        .filter_map(|hex| {
+            let bytes: Option<Vec<u8>> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                .collect();
+            bytes.map(|b| B64_STANDARD.encode(b))
+        })
+        .collect()
+}
+
 /// Whether the chain client must skip TLS certificate verification
 /// for this target: explicitly configured insecure, or the target
 /// serves a self-signed certificate (certMode=self), which no chain
@@ -6416,7 +6683,19 @@ fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value>
             if let Some(fp) = chain_fingerprint(t, "xray")? {
                 tls["fingerprint"] = json!(fp);
             }
-            if chain_tls_insecure(t) {
+            // Pin trust beats insecure: Xray pins the whole
+            // certificate (pinnedPeerCertSha256); a target with
+            // only an SPKI pin cannot be expressed and errors
+            // instead of degrading to unverified TLS.
+            let (whole_pin, spki_pins) = chain_cert_pins(src_id, t)?;
+            if let Some(pin) = whole_pin {
+                tls["pinnedPeerCertSha256"] = json!(pin);
+            } else if !spki_pins.is_empty() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）只有 SPKI 公钥 pin（certPublicKeyFingerprint），Xray 出站只能 pin 整证书（pinnedPeerCertSha256），无法表达；请为目标补整证书 certFingerprint，或改用 sing-box 源内核链式连接",
+                    t.id, t.name
+                ));
+            } else if chain_tls_insecure(t) {
                 tls["allowInsecure"] = json!(true);
             }
             if let Some(alpn) = sec_str_array(&t.security, &["alpn"]) {
@@ -6433,11 +6712,17 @@ fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value>
                 ));
             }
             let short_id = reality_client_short_id(&t.security);
+            let spider_x = sec_str(
+                &t.security,
+                &["spiderX", "spider-x", "spider_x", "spx"],
+            )
+            .trim();
+            let spider_x = if spider_x.is_empty() { "/" } else { spider_x };
             let mut reality = json!({
                 "serverName": target_sni_or_host(src_id, t, host)?,
                 "publicKey": public_key,
                 "shortId": short_id,
-                "spiderX": "/",
+                "spiderX": spider_x,
             });
             if let Some(fp) = chain_fingerprint(t, "xray")? {
                 reality["fingerprint"] = json!(fp);
@@ -6600,13 +6885,36 @@ fn singbox_client_tls(src_id: i64, t: &ChainTarget, host: &str) -> Result<Option
                 }
             }
             let proto = t.protocol.trim().to_ascii_lowercase();
+            // Pin trust beats insecure: sing-box pins the SPKI
+            // (certificate_public_key_sha256, base64); a target
+            // with only a whole-certificate pin cannot be
+            // expressed and errors instead of the whole-cert
+            // hash being re-encoded into the SPKI field.
             // Naive outbound TLS only supports server_name (plus
-            // certificate/ech): insecure/alpn/utls must not be
-            // written, and a self-signed/insecure naive target
-            // cannot be expressed at all — error explicitly in
-            // the naive chain arm instead of emitting a TLS block
-            // sing-box rejects or silently verifying against.
-            if proto != "naive" && chain_tls_insecure(t) {
+            // certificate/ech): it trusts a stored certificate
+            // PEM, and a pin-only/insecure naive target errors
+            // explicitly instead of emitting a TLS block sing-box
+            // rejects or silently verifying against.
+            let (whole_pin, spki_pins) = chain_cert_pins(src_id, t)?;
+            if proto == "naive" {
+                if let Some(pem) = chain_cert_pem(t) {
+                    tls["certificate"] =
+                        json!(pem.lines().collect::<Vec<_>>());
+                } else if whole_pin.is_some() || !spki_pins.is_empty() {
+                    return Err(anyhow!(
+                        "入站 {src_id} 链式代理目标入站 {}（{}）Naive 目标只有证书 pin，sing-box naive 出站无 pin 字段、只能信任证书本身；请为目标保存证书 PEM（自签名目标自动保存），或改用可信证书（certMode=file/acme）",
+                        t.id, t.name
+                    ));
+                }
+            } else if !spki_pins.is_empty() {
+                tls["certificate_public_key_sha256"] =
+                    json!(spki_pins_base64(&spki_pins));
+            } else if whole_pin.is_some() {
+                return Err(anyhow!(
+                    "入站 {src_id} 链式代理目标入站 {}（{}）只有整证书 pin（certFingerprint），sing-box 出站只能 pin SPKI 公钥（certificate_public_key_sha256），无法表达；请为目标补 certPublicKeyFingerprint，或改用 xray 源内核链式连接",
+                    t.id, t.name
+                ));
+            } else if chain_tls_insecure(t) {
                 tls["insecure"] = json!(true);
             }
             if proto == "tuic"
@@ -6954,7 +7262,11 @@ fn singbox_chain_outbounds_mode(
         }
         "naive" => {
             require_cred(src_id, t, "密码", &cred.password)?;
-            if chain_tls_insecure(t) {
+            // A stored certificate PEM is trusted via the TLS
+            // block's `certificate` (singbox_client_tls); only a
+            // self-signed/insecure target without certificate
+            // material is inexpressible.
+            if chain_tls_insecure(t) && chain_cert_pem(t).is_none() {
                 return Err(anyhow!(
                     "入站 {src_id} 链式代理目标入站 {}（{}）Naive 使用自签名/跳过校验的 TLS，sing-box naive 出站不支持 insecure，请为目标配置可信证书（certMode=file/acme）",
                     t.id, t.name
@@ -7150,7 +7462,16 @@ fn singbox_chain_outbounds_mode(
         {
             st_tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
         }
-        if chain_tls_insecure(t) {
+        let (whole_pin, spki_pins) = chain_cert_pins(src_id, t)?;
+        if !spki_pins.is_empty() {
+            st_tls["certificate_public_key_sha256"] =
+                json!(spki_pins_base64(&spki_pins));
+        } else if whole_pin.is_some() {
+            return Err(anyhow!(
+                "入站 {src_id} 链式代理目标入站 {}（{}）只有整证书 pin（certFingerprint），sing-box ShadowTLS 出站只能 pin SPKI 公钥（certificate_public_key_sha256），无法表达；请为目标补 certPublicKeyFingerprint",
+                t.id, t.name
+            ));
+        } else if chain_tls_insecure(t) {
             st_tls["insecure"] = json!(true);
         }
         let shadow = json!({
@@ -23278,4 +23599,71 @@ mod tests {
             assert!(e.contains("SNI"), "{bad}: {e}");
         }
     }
+    #[test]
+    fn chain_outbound_cert_pins_by_kind() {
+        let whole = "aa".repeat(32);
+        let spki = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let mk = |security: Value| {
+            let mut t = sample_target(7, "trojan", 1);
+            t.security = security;
+            t
+        };
+        // Xray pins the whole certificate and drops allowInsecure
+        // even for a self-signed/insecure target.
+        let t = mk(json!({
+            "type": "tls", "sni": "cdn.example.com", "insecure": true,
+            "certMode": "self", "certFingerprint": whole,
+            "certPublicKeyFingerprint": spki
+        }));
+        let stream = xray_client_stream(1, &t, "203.0.113.7").unwrap();
+        assert_eq!(stream["tlsSettings"]["pinnedPeerCertSha256"], whole);
+        assert!(stream["tlsSettings"].get("allowInsecure").is_none(), "{stream}");
+        // sing-box pins the SPKI (base64) and drops insecure.
+        let tls = singbox_client_tls(1, &t, "203.0.113.7").unwrap().unwrap();
+        assert_eq!(
+            tls["certificate_public_key_sha256"][0],
+            "ABEiM0RVZneImaq7zN3u/wARIjNEVWZ3iJmqu8zd7v8="
+        );
+        assert!(tls.get("insecure").is_none(), "{tls}");
+        // Only one kind: the kernel that needs the other errors.
+        let t = mk(json!({
+            "type": "tls", "sni": "cdn.example.com",
+            "certPublicKeyFingerprint": spki
+        }));
+        assert!(expect_err(xray_client_stream(1, &t, "203.0.113.7"))
+            .contains("SPKI"));
+        let t = mk(json!({
+            "type": "tls", "sni": "cdn.example.com",
+            "certFingerprint": whole
+        }));
+        assert!(expect_err(singbox_client_tls(1, &t, "203.0.113.7"))
+            .contains("certPublicKeyFingerprint"));
+        // Stock self-signed target (PEM only): both kernels
+        // derive their pin kind from the certificate.
+        let generated =
+            crate::kernel::self_cert::generate_self_signed_tls_cert("cdn.example.com");
+        let t = mk(json!({
+            "type": "tls", "sni": "cdn.example.com", "certMode": "self",
+            "selfCertPem": generated.cert_pem
+        }));
+        let stream = xray_client_stream(1, &t, "203.0.113.7").unwrap();
+        assert_eq!(
+            stream["tlsSettings"]["pinnedPeerCertSha256"],
+            generated.sha256_hex
+        );
+        assert!(stream["tlsSettings"].get("allowInsecure").is_none());
+        let tls = singbox_client_tls(1, &t, "203.0.113.7").unwrap().unwrap();
+        assert!(tls.get("certificate_public_key_sha256").is_some(), "{tls}");
+        assert!(tls.get("insecure").is_none(), "{tls}");
+        // Reality spiderX rides the stored value.
+        let mut t = sample_target(8, "vless", 1);
+        t.security = json!({
+            "type": "reality", "sni": "cdn.example.com",
+            "realityPublicKey": "PUBKEY", "realityShortIds": ["abcd"],
+            "spiderX": "/spx-path"
+        });
+        let stream = xray_client_stream(1, &t, "203.0.113.7").unwrap();
+        assert_eq!(stream["realitySettings"]["spiderX"], "/spx-path");
+    }
+
 }

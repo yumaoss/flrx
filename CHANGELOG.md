@@ -34,6 +34,15 @@
   - 目录新增 HTTPUpgrade 传输（VLESS/VMess，Xray 与 sing-box，TLS/无加密）：渲染、链式客户端、订阅/分享全链已支持，此前目录缺失选不到；Trojan HTTPUpgrade 与 VMess/Trojan XHTTP、http/quic 传输因订阅无法表达仍明确不支持，导入/存量行保存时错误会点名具体 transport
   - ShadowTLS 建模 `strict_mode`/`wildcard_sni`/`handshake_for_server_name` 进 `security`（`shadowTlsStrictMode`/`shadowTlsWildcardSni`/`shadowTlsHandshakeForServerName`，表单可填，snake_case 等别名可读并规范化）：`strict_mode`/`wildcard_sni` 仅 v3，`wildcard_sni` 另需 sing-box ≥ 1.12（预检与渲染同口径拦截），`handshake_for_server_name` 支持 v2/v3 按 SNI 分发握手目标，渲染落到 ShadowTLS 包装层
   - 顺带：监听地址保存期校验（域名/host:port 当场拒绝，不再等内核启动失败）；直接 SNI 验形（scheme/端口/路径/通配符/下划线等拒绝）；删除目录里不存在的 Snell + ShadowTLS 死预设并在 Snell 预设说明无 ShadowTLS 包装
+- 修复证书 pin 语义混同：`certFingerprint` 只表示整证书 SHA-256，新增 `certPublicKeyFingerprint` 表示 SPKI 公钥 SHA-256；自签证书同时生成/落库两种 pin，存量自签入站可由已存证书 PEM 现场派生。sing-box 订阅/链式出站只写 SPKI pin（`certificate_public_key_sha256`），不再把整证书哈希换编码塞入；只有一种 pin 时需要另一种 pin 的格式跳过该节点并注明原因（Loon 两种都可表达）。导入按字段名区分存储，sing-box 导入的 SPKI 不再写进 `certFingerprint`
+- 链式 outbound 不再丢 pin：Xray 链式写 `pinnedPeerCertSha256`（整证书）、sing-box 链式写 SPKI pin，自签目标靠 pin 信任而非仅 `allowInsecure`/`insecure`；无法表达的 pin 组合显式报错。Naive 链式可信任已存证书 PEM。Reality 链式 `spiderX` 改用存储值
+- Surge 修正：不存在的 `tls-profile` 改为官方 `client-fingerprint` 并映射取值（chrome/edge→`chromium-155`、safari/ios→`apple-26`、none 显式输出，firefox/android 等无等价物时跳过并注释；QUIC 不输出）；有 `ech-config` 时输出 ECH（无 config 的 query-only 仍跳过，Loon/QX 仍跳过）；Hysteria2 输出 `alpn`（缺省 `h3`）。导入识别 `client-fingerprint` 并逆映射
+- Quantumult X `[server_local]` 可导入（此前整段静默丢弃），含 ss/trojan/vless/vmess 等与 ws/tls/reality/aead 拼写转译，坏行给出 skipped 警告
+- sing-box：AnyTLS/SOCKS/HTTP/Naive 无 `multiplex` 字段，带 multiplex 的节点跳过而非静默丢弃；ShadowTLS helper tag 纳入去重，与同名节点不再撞 tag
+- Reality 非默认 `spx`：VMess 分享链接补 `spx` 且可往返导入；mihomo/sing-box/Surge/Loon/QX 无此字段，非默认 spx 时跳过并注释，不再静默丢弃
+- 前端 mihomo 预览多条目合并为单份 `proxies:`，不再拼接出重复键的坏 YAML
+- 小修：mihomo `grpc-user-agent` kebab 别名可输出；WireGuard 缺密钥在 mihomo 给 skipped 注释；`type=raw` 导入归一化为 `tcp`；导入端口做 1–65535 范围校验（此前 70000 会回绕、0 会被接受）
+- 存量影响：手工只填整证书 pin 的外部节点将不再出现在 sing-box 订阅（需补 SPKI pin），只填 SPKI pin 的节点不再出现在 mihomo/Surge/分享链接/QX；自签入站不受影响（两种 pin 自动生成/派生）。Surge 中 firefox/android 等指纹节点改为跳过注释，Chrome/Safari/iOS/Edge 节点改为官方 `client-fingerprint` 取值
 
 ## v4.3.28 (2026-12-28)
 
