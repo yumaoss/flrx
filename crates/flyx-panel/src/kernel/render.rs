@@ -7831,38 +7831,67 @@ fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec
     let Some(obj) = extra_obj.as_object() else {
         return Vec::new();
     };
-    // sing-box listen options every inbound accepts.
+    // sing-box listen options (option.ListenOptions) every
+    // inbound accepts. `listen_interface` is not one of them
+    // (that is an outbound dial field; the inbound spelling is
+    // `bind_interface`). WireGuard renders as an endpoint
+    // (>= 1.11), which carries no ListenOptions at all, so the
+    // shared listen keys do not apply to it.
     const SINGBOX_LISTEN_KEYS: &[&str] = &[
-        "listen_interface", "bind_interface", "routing_mark", "reuse_addr",
+        "bind_interface", "routing_mark", "reuse_addr",
         "netns", "tcp_fast_open", "tcp_multi_path", "udp_fragment",
-        "udp_timeout",
+        "udp_timeout", "disable_tcp_keep_alive", "tcp_keep_alive",
+        "tcp_keep_alive_interval",
     ];
+    // The Hysteria2/TUIC lists below additionally carry the
+    // QUIC fields (option.QUICOptions).
+    let listen_keys: &[&str] = if proto == "wireguard" {
+        &[]
+    } else {
+        SINGBOX_LISTEN_KEYS
+    };
     let allowed: &[&str] = match (kernel_type.as_str(), proto.as_str()) {
         // Xray WireGuard has no streamSettings (its own UDP
         // transport); every other Xray inbound carries one.
         ("xray", "wireguard") => &["settings", "sniffing", "allocate"],
         ("xray", _) => &["settings", "streamSettings", "sniffing", "allocate"],
         ("singbox", "vless" | "vmess") => &["transport", "tls", "multiplex"],
+        // `fallback_delay` is a Trojan *outbound* field; the
+        // inbound fallback surface is fallback/fallback_for_alpn.
         ("singbox", "trojan") => &[
             "transport", "tls", "multiplex", "fallback", "fallback_for_alpn",
-            "fallback_delay",
         ],
         ("singbox", "anytls") => &["tls"],
         ("singbox", "hysteria2") => &[
             "obfs", "up_mbps", "down_mbps", "ignore_client_bandwidth",
-            "bbr_profile", "tls",
+            "bbr_profile", "brutal_debug", "tls",
+            "initial_packet_size", "disable_path_mtu_discovery",
+            "idle_timeout", "keep_alive_period", "stream_receive_window",
+            "connection_receive_window", "max_concurrent_streams",
         ],
         ("singbox", "tuic") => &[
             "congestion_control", "auth_timeout", "zero_rtt_handshake",
             "heartbeat", "tls",
+            "initial_packet_size", "disable_path_mtu_discovery",
+            "idle_timeout", "keep_alive_period", "stream_receive_window",
+            "connection_receive_window", "max_concurrent_streams",
         ],
-        ("singbox", "naive") => &["network", "quic", "quic_congestion_control", "tls"],
-        ("singbox", "shadowsocks") => &["network", "multiplex", "udp_over_tcp"],
-        ("singbox", "socks") => &[],
-        ("singbox", "http") => &["tls"],
+        // Naive inbound has no `quic` field (outbound only);
+        // QUIC listening is `network` including udp, driven by
+        // the modeled settings.quic.
+        ("singbox", "naive") => &["network", "quic_congestion_control", "tls"],
+        // `udp_over_tcp` is Shadowsocks outbound only; UoT
+        // framing rides the plain TCP inbound.
+        ("singbox", "shadowsocks") => &["network", "multiplex"],
+        ("singbox", "socks") => &["domain_resolver"],
+        ("singbox", "http") => &["tls", "domain_resolver", "set_system_proxy"],
+        // WireGuard endpoint fields only: `local_address` is
+        // the legacy (< 1.11) inbound spelling and
+        // auto_route/strict_route/stack/endpoint_independent_nat
+        // are TUN/outbound fields, none of which the endpoint
+        // object carries.
         ("singbox", "wireguard") => &[
-            "address", "local_address", "mtu", "auto_route", "strict_route",
-            "stack", "endpoint_independent_nat",
+            "address", "mtu", "system", "name", "workers",
         ],
         // Unknown kernel/protocol: the combo whitelist rejects
         // the row itself; do not pile extra complaints on it.
@@ -7874,8 +7903,41 @@ fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec
             continue;
         }
         if allowed.contains(&key.as_str())
-            || (kernel_type == "singbox" && SINGBOX_LISTEN_KEYS.contains(&key.as_str()))
+            || (kernel_type == "singbox" && listen_keys.contains(&key.as_str()))
         {
+            continue;
+        }
+        // Official inbound fields the panel deliberately does
+        // not model: reject by name with the reason instead of
+        // a bare whitelist refusal (and never merge them
+        // silently). Hysteria Realm carries a bearer token and
+        // NAT-traversal routing; Shadowsocks destinations is
+        // the SIP022 relay table (per-destination passwords and
+        // egress) and managed hands user management to the SSM
+        // API — all three change credential/routing semantics
+        // the panel accounts for elsewhere.
+        if kernel_type == "singbox" && proto == "hysteria2"
+            && go_json_fold_eq(key, "realm")
+        {
+            issues.push(format!(
+                "高级配置 {key} 不受支持（Hysteria Realm 含 token 凭据与 NAT 穿透路由语义，面板未建模），请删除该字段"
+            ));
+            continue;
+        }
+        if kernel_type == "singbox" && proto == "shadowsocks"
+            && go_json_fold_eq(key, "destinations")
+        {
+            issues.push(format!(
+                "高级配置 {key} 不受支持（Shadowsocks destinations 是 SIP022 中继目标表，含逐目标密码与出站路由语义，面板未建模），请删除该字段"
+            ));
+            continue;
+        }
+        if kernel_type == "singbox" && proto == "shadowsocks"
+            && go_json_fold_eq(key, "managed")
+        {
+            issues.push(format!(
+                "高级配置 {key} 不受支持（Shadowsocks managed 把用户管理交给 SSM API，与面板用户/计量语义冲突，面板未建模），请删除该字段"
+            ));
             continue;
         }
         // A Go-fold variant of an allowed key (`ſettings`,
@@ -7885,7 +7947,7 @@ fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec
         if let Some(canon) = allowed
             .iter()
             .chain(
-                SINGBOX_LISTEN_KEYS
+                listen_keys
                     .iter()
                     .filter(|_| kernel_type == "singbox"),
             )
@@ -8303,7 +8365,6 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
         "domain_resolver",
         "fallback",
         "fallback_for_alpn",
-        "udp_over_tcp",
         "extra_headers",
         "network",
     ];
@@ -8337,8 +8398,8 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
     }
     for key in [
         "settings", "streamSettings", "sniffing", "allocate", "transport",
-        "tls", "multiplex", "obfs", "domain_resolver", "fallback",
-        "fallback_for_alpn", "udp_over_tcp", "extra_headers",
+        "tls", "multiplex", "obfs", "fallback",
+        "fallback_for_alpn", "extra_headers",
     ] {
         if let Some(value) = obj.get(key) {
             if !value.is_null() && !value.is_object() {
@@ -8347,6 +8408,18 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
                     value_type_name(value)
                 ));
             }
+        }
+    }
+    // domain_resolver is option.DomainResolverOptions: a DNS
+    // server tag string or the resolver object; anything else
+    // is a decoder refusal. (Which protocols may carry it is
+    // extra_top_key_issues' call.)
+    if let Some(value) = obj.get("domain_resolver") {
+        if !value.is_null() && !value.is_string() && !value.is_object() {
+            issues.push(format!(
+                "高级配置 domain_resolver 必须是字符串（DNS 服务器标签）或 JSON 对象（当前类型为 {}）",
+                value_type_name(value)
+            ));
         }
     }
     // Unknown / protocol-inapplicable top-level keys are
@@ -11250,6 +11323,75 @@ fn kernel_version_issues(
                 Ok(_) => {}
             }
         }
+        // Advanced-extra fields with a sing-box version floor:
+        // strict decoding on an older binary refuses the whole
+        // config for the unknown field, so presence in extra
+        // (any value, null included) sync-blocks until the
+        // kernel is upgraded or the field is removed. Save-time
+        // validation cannot do this check (it does not know
+        // the node kernel version); render and the stock
+        // precheck share this口径.
+        let extra = normalize_extra(&ib.extra);
+        let extra_has = |path: &str| -> bool {
+            let mut cur = &extra;
+            for part in path.split('.') {
+                match cur.get(part) {
+                    Some(v) => cur = v,
+                    None => return false,
+                }
+            }
+            true
+        };
+        let gate = |path: &str, minor: u64, issues: &mut Vec<String>| {
+            if extra_has(path)
+                && !singbox_version_at_least(kernel_version, 1, minor)
+            {
+                issues.push(format!(
+                    "入站 {} 高级配置 {path} 需要 sing-box >= 1.{minor}，节点内核版本为 {}，请升级内核或删除该字段",
+                    ib.id, kernel_version
+                ));
+            }
+        };
+        if ib.protocol == "hysteria2" {
+            gate("bbr_profile", 14, &mut issues);
+            // Gecko via extra obfs (the settings form is gated
+            // above): same 1.14 floor.
+            if extra
+                .get("obfs")
+                .and_then(|o| o.get("type"))
+                .and_then(|t| t.as_str())
+                == Some("gecko")
+                && !singbox_version_at_least(kernel_version, 1, 14)
+            {
+                issues.push(format!(
+                    "入站 {} 高级配置 obfs.type=gecko 需要 sing-box >= 1.14，节点内核版本为 {}，请升级内核或改用 salamander",
+                    ib.id, kernel_version
+                ));
+            }
+        }
+        gate("tls.handshake_timeout", 14, &mut issues);
+        for path in [
+            "tls.client_certificate",
+            "tls.client_certificate_path",
+            "tls.client_certificate_sha256",
+            "tls.client_certificate_public_key_sha256",
+            "tls.curve_preferences",
+            "tls.kernel_tx",
+            "tls.kernel_rx",
+        ] {
+            gate(path, 13, &mut issues);
+        }
+        if ib.protocol != "wireguard" {
+            gate("bind_interface", 12, &mut issues);
+            gate("routing_mark", 12, &mut issues);
+        } else {
+            // Endpoint-form fields: a pre-1.11 kernel renders
+            // the legacy inbound, whose strict decoding refuses
+            // them.
+            for path in ["address", "system", "name", "workers"] {
+                gate(path, 11, &mut issues);
+            }
+        }
     }
     issues
 }
@@ -11349,6 +11491,22 @@ fn extra_value_type_ok(value: &Value, kind: &str) -> bool {
                         .all(|i| i.as_u64().is_some_and(|n| n <= 255))
                 })
         }
+        // sing-box routing_mark (FwMark, uint32): an integer or
+        // a hexadecimal string (`"0x1234"`).
+        "routing-mark" => {
+            value
+                .as_u64()
+                .is_some_and(|n| n <= u64::from(u32::MAX))
+                || value.as_str().is_some_and(|t| {
+                    t.strip_prefix("0x")
+                        .or_else(|| t.strip_prefix("0X"))
+                        .is_some_and(|hex| {
+                            !hex.is_empty()
+                                && u32::from_str_radix(hex, 16).is_ok()
+                        })
+                })
+        }
+        "string-or-object" => value.is_string() || value.is_object(),
         _ => true,
     }
 }
@@ -11370,6 +11528,8 @@ fn extra_type_label(kind: &str) -> &'static str {
         "uint-array" => "非负整数数组",
         "range-array" => "非负整数或字符串组成的数组",
         "byte-array-or-string" => "字节数组（0-255 整数）或字符串",
+        "routing-mark" => "非负整数或十六进制字符串（如 \"0x1234\")",
+        "string-or-object" => "字符串或 JSON 对象",
         _ => "数字",
     }
 }
@@ -12000,19 +12160,30 @@ fn extra_nested_issues_parts(
     // (parent path, known child keys)
     let tables: &[(&str, &[&str])] = if kernel_type == "singbox" {
         &[
-            ("tls", &["enabled", "server_name", "alpn", "insecure", "certificate_path", "key_path", "certificate", "key", "certificate_provider", "utls", "reality", "acme", "ech", "min_version", "max_version", "cipher_suites", "curve_preferences", "client_authentication", "client_certificate", "client_certificate_path", "kernel_tx", "kernel_rx", "handshake_timeout"]),
-            ("tls.utls", &["enabled", "fingerprint"]),
+            // Inbound TLS only: `utls` is client-only and has
+            // no place in the inbound object.
+            ("tls", &["enabled", "server_name", "alpn", "insecure", "certificate_path", "key_path", "certificate", "key", "certificate_provider", "reality", "acme", "ech", "min_version", "max_version", "cipher_suites", "curve_preferences", "client_authentication", "client_certificate", "client_certificate_path", "client_certificate_sha256", "client_certificate_public_key_sha256", "kernel_tx", "kernel_rx", "handshake_timeout"]),
             ("tls.reality", &["enabled", "handshake", "private_key", "short_id", "max_time_difference"]),
             ("tls.reality.handshake", &["server", "server_port"]),
-            ("tls.acme", &["domain", "email", "data_directory", "default_server_name", "disable_http_challenge", "disable_tls_alpn_challenge", "alternative_http_port", "alternative_tls_port", "external_account", "dns01_challenge"]),
+            // provider/profile are official ACME fields; the
+            // tls.acme subtree itself stays a protected path
+            // (panel-managed, and >= 1.14 it renders as a
+            // certificate_provider), so they are recognized and
+            // type-checked here but not writable via extra.
+            ("tls.acme", &["domain", "email", "provider", "profile", "data_directory", "default_server_name", "disable_http_challenge", "disable_tls_alpn_challenge", "alternative_http_port", "alternative_tls_port", "external_account", "dns01_challenge"]),
             ("tls.acme.dns01_challenge", &["provider", "api_token", "access_key_id", "access_key_secret", "zone_token", "ttl", "propagation_delay", "propagation_timeout", "resolvers", "override_domain"]),
             ("tls.acme.external_account", &["key_id", "mac_key"]),
-            ("tls.ech", &["enabled", "config", "config_path", "query_server_name"]),
+            // Inbound ECH carries the server key pair;
+            // config/config_path/query_server_name are the
+            // client-side fields.
+            ("tls.ech", &["enabled", "key", "key_path"]),
             ("transport", &["type", "path", "host", "headers", "max_early_data", "early_data_header_name", "service_name", "method", "idle_timeout", "ping_timeout", "permit_without_stream"]),
-            ("multiplex", &["enabled", "protocol", "padding", "brutal", "max_connections", "min_streams", "max_streams"]),
+            // Inbound multiplex is enabled/padding/brutal only;
+            // protocol/max_connections/min_streams/max_streams
+            // are the outbound multiplex fields.
+            ("multiplex", &["enabled", "padding", "brutal"]),
             ("multiplex.brutal", &["enabled", "up_mbps", "down_mbps"]),
             ("obfs", &["type", "password", "min_packet_size", "max_packet_size"]),
-            ("udp_over_tcp", &["enabled", "version"]),
             ("domain_resolver", &["server", "server_port", "strategy", "detour", "client_subnet", "disable_cache", "disable_expire", "rewrite_ttl"]),
         ]
     } else if kernel_type == "xray" {
@@ -12083,6 +12254,10 @@ fn extra_nested_issues_parts(
         // named here: `tls.acme.external_account.bogus` must
         // not hide behind the generic protected-path verdict.
         let acme_subtree = parent.starts_with("tls.acme");
+        // domain_resolver also accepts the tag-string form.
+        if *parent == "domain_resolver" && value.is_string() {
+            continue;
+        }
         let Some(map) = value.as_object() else {
             // A scalar/array where the kernel expects an object
             // replaces the rendered block on merge and the
@@ -12306,10 +12481,10 @@ fn extra_nested_issues_parts(
     // (negative disables the default keepalive, `int`).
     let type_checks: &[(&str, &str)] = &[
         ("tls.enabled", "bool"), ("tls.insecure", "bool"),
-        ("tls.utls.enabled", "bool"), ("tls.reality.enabled", "bool"),
+        ("tls.reality.enabled", "bool"),
         ("tls.ech.enabled", "bool"), ("multiplex.enabled", "bool"),
         ("multiplex.padding", "bool"), ("multiplex.brutal.enabled", "bool"),
-        ("udp_over_tcp.enabled", "bool"), ("sniffing.enabled", "bool"),
+        ("sniffing.enabled", "bool"),
         ("sniffing.metadataOnly", "bool"), ("sniffing.fakeDns", "bool"),
         ("sniffing.routeOnly", "bool"),
         ("streamSettings.realitySettings.show", "bool"),
@@ -12324,11 +12499,12 @@ fn extra_nested_issues_parts(
         ("streamSettings.tlsSettings.allowInsecure", "bool"),
         ("streamSettings.sockopt.acceptProxyProtocol", "bool"),
         ("ignore_client_bandwidth", "bool"),
-        ("zero_rtt_handshake", "bool"), ("quic", "bool"),
+        ("zero_rtt_handshake", "bool"), ("brutal_debug", "bool"),
+        ("disable_path_mtu_discovery", "bool"),
         ("reuse_addr", "bool"), ("tcp_fast_open", "bool"),
         ("tcp_multi_path", "bool"), ("udp_fragment", "bool"),
-        ("auto_route", "bool"), ("strict_route", "bool"),
-        ("endpoint_independent_nat", "bool"),
+        ("disable_tcp_keep_alive", "bool"),
+        ("set_system_proxy", "bool"), ("system", "bool"),
         ("tls.kernel_tx", "bool"), ("tls.kernel_rx", "bool"),
         ("tls.acme.disable_http_challenge", "bool"),
         ("tls.acme.disable_tls_alpn_challenge", "bool"),
@@ -12361,21 +12537,22 @@ fn extra_nested_issues_parts(
         ("streamSettings.tlsSettings.echSockopt.tcpFastOpen", "bool-or-signed-int"),
         ("tls.server_name", "string"), ("transport.type", "string"),
         ("transport.path", "string"), ("transport.service_name", "string"),
-        ("multiplex.protocol", "string"), ("obfs.type", "string"),
+        ("obfs.type", "string"),
         ("streamSettings.wsSettings.path", "string"),
         ("streamSettings.grpcSettings.serviceName", "string"),
         ("bbr_profile", "string"), ("congestion_control", "string"),
         ("quic_congestion_control", "string"),
         ("auth_timeout", "string"), ("heartbeat", "string"),
-        ("network", "string-list"), ("stack", "string"),
-        ("fallback_delay", "string"), ("listen_interface", "string"),
+        ("network", "string-list"),
         ("bind_interface", "string"), ("netns", "string"),
         ("udp_timeout", "string"),
+        ("tcp_keep_alive", "string"),
+        ("tcp_keep_alive_interval", "string"),
+        ("idle_timeout", "string"), ("keep_alive_period", "string"),
+        ("name", "string"),
         ("tls.min_version", "string"), ("tls.max_version", "string"),
         ("tls.client_authentication", "string"),
-        ("tls.client_certificate_path", "string"),
         ("tls.handshake_timeout", "string"),
-        ("tls.utls.fingerprint", "string"),
         ("tls.reality.max_time_difference", "string"),
         ("tls.reality.handshake.server", "string"),
         ("tls.acme.email", "string"),
@@ -12392,8 +12569,9 @@ fn extra_nested_issues_parts(
         ("tls.acme.dns01_challenge.propagation_timeout", "string"),
         ("tls.acme.external_account.key_id", "string"),
         ("tls.acme.external_account.mac_key", "string"),
-        ("tls.ech.config_path", "string"),
-        ("tls.ech.query_server_name", "string"),
+        ("tls.ech.key_path", "string"),
+        ("tls.acme.provider", "string"),
+        ("tls.acme.profile", "string"),
         ("transport.method", "string"),
         ("transport.early_data_header_name", "string"),
         ("transport.idle_timeout", "string"),
@@ -12477,19 +12655,19 @@ fn extra_nested_issues_parts(
         ("streamSettings.quicSettings.header.type", "string"),
         ("streamSettings.quicSettings.header.domain", "string"),
         ("up_mbps", "uint"), ("down_mbps", "uint"),
-        ("routing_mark", "uint"), ("mtu", "uint"),
+        ("routing_mark", "routing-mark"), ("mtu", "uint"),
+        ("initial_packet_size", "uint"),
+        ("stream_receive_window", "uint"),
+        ("connection_receive_window", "uint"),
+        ("max_concurrent_streams", "uint"), ("workers", "uint"),
         ("tls.reality.handshake.server_port", "uint"),
         ("tls.acme.alternative_http_port", "uint"),
         ("tls.acme.alternative_tls_port", "uint"),
         ("transport.max_early_data", "uint"),
-        ("multiplex.max_connections", "uint"),
-        ("multiplex.min_streams", "uint"),
-        ("multiplex.max_streams", "uint"),
         ("multiplex.brutal.up_mbps", "uint"),
         ("multiplex.brutal.down_mbps", "uint"),
         ("obfs.min_packet_size", "uint"),
         ("obfs.max_packet_size", "uint"),
-        ("udp_over_tcp.version", "uint"),
         ("domain_resolver.server_port", "uint"),
         ("domain_resolver.rewrite_ttl", "uint"),
         ("settings.userLevel", "uint"),
@@ -12549,16 +12727,20 @@ fn extra_nested_issues_parts(
         ("tls.cipher_suites", "string-list"),
         ("tls.curve_preferences", "string-list"),
         ("tls.client_certificate", "string-list"),
+        ("tls.client_certificate_path", "string-list"),
+        ("tls.client_certificate_sha256", "string-list"),
+        ("tls.client_certificate_public_key_sha256", "string-list"),
+        ("tls.ech.key", "string-list"),
         ("tls.reality.short_id", "string-list"),
         ("tls.acme.domain", "string-list"),
         ("tls.acme.dns01_challenge.resolvers", "string-list"),
-        ("tls.ech.config", "string-list"),
-        ("address", "string-list"), ("local_address", "string-list"),
+        ("address", "string-list"),
         // sing-box http transport host is Listable[string];
         // httpupgrade host is a plain string (the loop below
         // narrows this entry by transport).
         ("transport.host", "string-list"),
         ("streamSettings.tcpSettings.header.request.path", "string-list"),
+        ("domain_resolver", "string-or-object"),
         ("transport.headers", "object"),
         ("streamSettings.wsSettings.headers", "object"),
         ("streamSettings.httpupgradeSettings.headers", "object"),
@@ -25189,7 +25371,7 @@ mod tests {
             json!({
                 "transport": { "max_early_data": 2048 },
                 "tls": { "min_version": "1.2", "ech": { "enabled": true } },
-                "multiplex": { "enabled": true, "protocol": "smux",
+                "multiplex": { "enabled": true, "padding": true,
                                "brutal": { "enabled": true, "up_mbps": 100 } }
             }),
         )
@@ -27135,6 +27317,252 @@ mod tests {
             let e = check("singbox", "shadowsocks", shadow.clone(),
                           json!({ key: true })).unwrap_err();
             assert!(e.contains("shadowTlsStrictMode"), "{key}: {e}");
+        }
+    }
+
+    #[test]
+    fn singbox_extra_official_fields_round8() {
+        // Save-path check with a valid combo per protocol.
+        let check = |proto: &str, extra: Value| {
+            let (transport, security, settings) = match proto {
+                "hysteria2" | "tuic" => (
+                    json!({ "type": "quic" }),
+                    json!({ "type": "tls", "certMode": "self",
+                            "sni": "h.example.com" }),
+                    json!({ "password": "pw" }),
+                ),
+                "naive" | "trojan" | "anytls" => (
+                    json!({ "type": "tcp" }),
+                    json!({ "type": "tls", "certMode": "self",
+                            "sni": "h.example.com" }),
+                    json!({ "password": "pw" }),
+                ),
+                "shadowsocks" => (
+                    json!({ "type": "tcp" }),
+                    json!({ "type": "none" }),
+                    json!({ "method": "aes-256-gcm", "password": "pw" }),
+                ),
+                "wireguard" => (
+                    json!({ "type": "udp" }),
+                    json!({ "type": "none" }),
+                    json!({ "privateKey":
+                        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" }),
+                ),
+                _ => (
+                    json!({ "type": "tcp" }),
+                    json!({ "type": "none" }),
+                    json!({}),
+                ),
+            };
+            validate_inbound_combo_pub(
+                "singbox", proto, &transport, &security, &settings, &extra,
+            )
+        };
+        // P2-1: fields the inbound object does not carry are
+        // save-rejected (client/outbound/TUN/legacy spellings).
+        for (proto, extra) in [
+            ("naive", json!({ "quic": true })),
+            ("vless", json!({ "listen_interface": "eth0" })),
+            ("trojan", json!({ "fallback_delay": "1s" })),
+            ("shadowsocks", json!({ "udp_over_tcp": { "enabled": true } })),
+            ("vless", json!({ "multiplex": { "protocol": "smux" } })),
+            ("vless", json!({ "multiplex": { "max_connections": 4 } })),
+            ("vless", json!({ "multiplex": { "min_streams": 4 } })),
+            ("vless", json!({ "multiplex": { "max_streams": 4 } })),
+            ("trojan", json!({ "tls": { "utls": { "enabled": true } } })),
+            ("trojan", json!({ "tls": { "ech": { "config": ["x"] } } })),
+            ("trojan", json!({ "tls": { "ech": { "config_path": "e.pem" } } })),
+            ("trojan", json!({ "tls": { "ech": { "query_server_name": "a" } } })),
+            ("wireguard", json!({ "auto_route": true })),
+            ("wireguard", json!({ "strict_route": true })),
+            ("wireguard", json!({ "stack": "system" })),
+            ("wireguard", json!({ "endpoint_independent_nat": true })),
+            ("wireguard", json!({ "local_address": ["10.0.0.1/32"] })),
+            // Shared listen keys do not apply to the WG endpoint.
+            ("wireguard", json!({ "bind_interface": "eth0" })),
+            ("wireguard", json!({ "routing_mark": 7 })),
+            ("wireguard", json!({ "tcp_fast_open": true })),
+            ("wireguard", json!({ "udp_timeout": "5m" })),
+            ("wireguard", json!({ "disable_tcp_keep_alive": true })),
+        ] {
+            let e = check(proto, extra.clone()).unwrap_err();
+            assert!(e.contains("高级配置"), "{proto} {extra}: {e}");
+        }
+        // Inbound multiplex remainder still passes.
+        assert!(check("vless", json!({ "multiplex": {
+            "enabled": true, "padding": true,
+            "brutal": { "enabled": true, "up_mbps": 10, "down_mbps": 10 }
+        } })).is_ok());
+        // P2-2: official inbound fields pass, types checked.
+        let quic = json!({
+            "initial_packet_size": 1200,
+            "disable_path_mtu_discovery": true,
+            "idle_timeout": "30s", "keep_alive_period": "10s",
+            "stream_receive_window": 8388608,
+            "connection_receive_window": 20971520,
+            "max_concurrent_streams": 100
+        });
+        for proto in ["hysteria2", "tuic"] {
+            assert!(check(proto, quic.clone()).is_ok(), "{proto}");
+            for (key, bad) in [
+                ("initial_packet_size", json!("1200")),
+                ("disable_path_mtu_discovery", json!("yes")),
+                ("idle_timeout", json!(30)),
+                ("keep_alive_period", json!(10)),
+                ("stream_receive_window", json!(-1)),
+                ("connection_receive_window", json!(1.5)),
+                ("max_concurrent_streams", json!("100")),
+            ] {
+                assert!(check(proto, json!({ key: bad })).is_err(),
+                        "{proto} {key}");
+            }
+        }
+        assert!(check("hysteria2", json!({ "brutal_debug": true })).is_ok());
+        assert!(check("hysteria2", json!({ "brutal_debug": "yes" })).is_err());
+        // realm / destinations / managed: explicit unsupported,
+        // naming the unmodeled semantics (fold variants too).
+        let e = check("hysteria2", json!({ "realm": {
+            "server_url": "https://realm.example.com", "token": "t"
+        } })).unwrap_err();
+        assert!(e.contains("不受支持") && e.contains("token"), "{e}");
+        let e = check("hysteria2", json!({ "Realm": {} })).unwrap_err();
+        assert!(e.contains("不受支持"), "{e}");
+        let e = check("shadowsocks", json!({ "destinations": [] }))
+            .unwrap_err();
+        assert!(e.contains("不受支持") && e.contains("中继"), "{e}");
+        let e = check("shadowsocks", json!({ "managed": true }))
+            .unwrap_err();
+        assert!(e.contains("不受支持") && e.contains("SSM"), "{e}");
+        // Listen keep-alive fields on a plain inbound.
+        assert!(check("vless", json!({
+            "disable_tcp_keep_alive": true, "tcp_keep_alive": "5m",
+            "tcp_keep_alive_interval": "75s"
+        })).is_ok());
+        assert!(check("vless", json!({ "disable_tcp_keep_alive": 1 }))
+            .is_err());
+        assert!(check("vless", json!({ "tcp_keep_alive": 300 })).is_err());
+        assert!(check("vless", json!({ "tcp_keep_alive_interval": 75 }))
+            .is_err());
+        // TLS inbound additions.
+        assert!(check("trojan", json!({ "tls": {
+            "client_certificate_public_key_sha256": ["AAAA"],
+            "client_certificate_sha256": "AAAA",
+            "ech": { "enabled": true, "key": ["-----BEGIN-----"],
+                     "key_path": "ech.pem" }
+        } })).is_ok());
+        assert!(check("trojan", json!({ "tls": {
+            "client_certificate_public_key_sha256": [1]
+        } })).is_err());
+        assert!(check("trojan", json!({ "tls": {
+            "ech": { "key": [1] }
+        } })).is_err());
+        assert!(check("trojan", json!({ "tls": {
+            "ech": { "key_path": 1 }
+        } })).is_err());
+        // tls.acme.provider/profile are recognized official
+        // fields (nested table + types), but the acme subtree
+        // stays panel-managed: writing it via extra is still
+        // the protected-path rejection, not an unknown field.
+        let e = check("trojan", json!({ "tls": { "acme": {
+            "provider": "zerossl", "profile": "shortlived"
+        } } })).unwrap_err();
+        assert!(e.contains("不能覆盖关键字段"), "{e}");
+        let nested = extra_nested_issues_parts(
+            "singbox", "trojan", "tcp", "tls",
+            &json!({ "tls": { "acme": {
+                "provider": "zerossl", "profile": "shortlived" } } }),
+        );
+        assert!(nested.is_empty(), "{nested:?}");
+        let nested = extra_nested_issues_parts(
+            "singbox", "trojan", "tcp", "tls",
+            &json!({ "tls": { "acme": { "provider": 1 } } }),
+        );
+        assert!(nested.iter().any(|(m, b)| *b && m.contains("provider")),
+                "{nested:?}");
+        // socks/http domain_resolver (tag string or object),
+        // http set_system_proxy.
+        for proto in ["socks", "http"] {
+            assert!(check(proto, json!({ "domain_resolver": "local" }))
+                .is_ok(), "{proto}");
+            assert!(check(proto, json!({ "domain_resolver": {
+                "server": "local", "strategy": "prefer_ipv4"
+            } })).is_ok(), "{proto}");
+            assert!(check(proto, json!({ "domain_resolver": 1 }))
+                .is_err(), "{proto}");
+            assert!(check(proto, json!({ "domain_resolver": {
+                "bogus": 1
+            } })).is_err(), "{proto}");
+        }
+        assert!(check("http", json!({ "set_system_proxy": true })).is_ok());
+        assert!(check("http", json!({ "set_system_proxy": "yes" }))
+            .is_err());
+        assert!(check("socks", json!({ "set_system_proxy": true }))
+            .is_err());
+        // WG endpoint system/name/workers (+ address/mtu).
+        assert!(check("wireguard", json!({
+            "system": true, "name": "wg0", "workers": 4,
+            "address": ["10.0.0.1/32"], "mtu": 1408
+        })).is_ok());
+        assert!(check("wireguard", json!({ "system": "yes" })).is_err());
+        assert!(check("wireguard", json!({ "name": 1 })).is_err());
+        assert!(check("wireguard", json!({ "workers": -1 })).is_err());
+        // P2-3: routing_mark integer or hex string;
+        // client_certificate_path string or string list.
+        for good in [json!(1234), json!("0x1234"), json!("0XAB")] {
+            assert!(check("vless", json!({ "routing_mark": good }))
+                .is_ok(), "{good}");
+        }
+        for bad in [json!(-1), json!(1.5), json!("1234"), json!("0x"),
+                    json!("0xzz"), json!(4294967296u64)] {
+            assert!(check("vless", json!({ "routing_mark": bad }))
+                .is_err(), "{bad}");
+        }
+        assert!(check("trojan", json!({ "tls": {
+            "client_certificate_path": "ca.pem" } })).is_ok());
+        assert!(check("trojan", json!({ "tls": {
+            "client_certificate_path": ["ca.pem", "ca2.pem"] } })).is_ok());
+        assert!(check("trojan", json!({ "tls": {
+            "client_certificate_path": [1] } })).is_err());
+        // P2-4: extra version floors sync-block on old kernels
+        // (kernel_version_issues is the precheck/render口径).
+        let gated = |proto: &str, extra: Value, version: &str| {
+            let mut ib = sample_inbound(1, proto);
+            ib.extra = extra;
+            kernel_version_issues("singbox", version, &ib)
+        };
+        for (proto, extra, old, new) in [
+            ("hysteria2", json!({ "bbr_profile": "standard" }),
+             "1.13.0", "1.14.0"),
+            ("hysteria2", json!({ "obfs": { "type": "gecko" } }),
+             "1.13.0", "1.14.0"),
+            ("trojan", json!({ "tls": { "handshake_timeout": "15s" } }),
+             "1.13.0", "1.14.0"),
+            ("trojan", json!({ "tls": { "client_certificate": ["x"] } }),
+             "1.12.0", "1.13.0"),
+            ("trojan", json!({ "tls": { "client_certificate_path": "x" } }),
+             "1.12.0", "1.13.0"),
+            ("trojan", json!({ "tls": {
+                "client_certificate_public_key_sha256": ["x"] } }),
+             "1.12.0", "1.13.0"),
+            ("trojan", json!({ "tls": { "curve_preferences": ["x25519"] } }),
+             "1.12.0", "1.13.0"),
+            ("trojan", json!({ "tls": { "kernel_tx": true } }),
+             "1.12.0", "1.13.0"),
+            ("trojan", json!({ "tls": { "kernel_rx": true } }),
+             "1.12.0", "1.13.0"),
+            ("vless", json!({ "bind_interface": "eth0" }),
+             "1.11.0", "1.12.0"),
+            ("vless", json!({ "routing_mark": "0x7" }),
+             "1.11.0", "1.12.0"),
+            ("wireguard", json!({ "workers": 4 }), "1.10.0", "1.11.0"),
+        ] {
+            let issues = gated(proto, extra.clone(), old);
+            assert!(issues.iter().any(|m| m.contains("需要 sing-box")),
+                    "{proto} {extra} @{old}: {issues:?}");
+            assert!(gated(proto, extra.clone(), new).is_empty(),
+                    "{proto} {extra} @{new}");
+            // Empty/latest is the current release line: passes.
+            assert!(gated(proto, extra, "").is_empty(), "{proto}");
         }
     }
 
