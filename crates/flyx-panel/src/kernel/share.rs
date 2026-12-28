@@ -2295,11 +2295,21 @@ pub(crate) fn hop_interval_string(min: i64, max: i64) -> String {
     }
 }
 
-/// TUIC 0-RTT: canonical `zeroRtt`, honouring the historical
-/// `zeroRttHandshake` / `reduceRtt` spellings on read.
+/// Congestion-control spellings, the one table every layer
+/// reads (render `CONGESTION_KEYS` aliases this, subscription
+/// TUIC/Naive arms read it directly): canonical
+/// `congestionControl`, sing-box `congestion_control` (TUIC) /
+/// `quic_congestion_control` (Naive), mihomo
+/// `congestion-controller`, Surge `congestion-control`, and
+/// the camelCase `quicCongestionControl` /
+/// `congestionController` forms importers store. A narrower
+/// per-layer table silently dropped a TUIC node stored under
+/// `quicCongestionControl` in subscriptions while render
+/// honoured it.
 pub(crate) const TUIC_CONGESTION_KEYS: &[&str] = &[
     "congestionControl", "congestion_control", "congestion-control",
     "congestion", "congestion-controller", "congestion_controller",
+    "congestionController", "quicCongestionControl",
     "quic_congestion_control", "quic-congestion-control",
 ];
 pub(crate) const TUIC_UDP_RELAY_KEYS: &[&str] =
@@ -2444,10 +2454,10 @@ fn ech_alias_form(v: &Value) -> Option<(bool, String, String)> {
     if !v.is_object() {
         return None;
     }
-    let enabled = match (v.get("enabled"), v.get("enable")) {
-        (None, None) => true,
-        _ => value_bool(v, &["enabled", "enable"])?,
-    };
+    // Same enabled/enable contract as the other wrappers
+    // (`wrapper_enabled`): conflicting spellings are malformed,
+    // never first-wins.
+    let enabled = wrapper_enabled(v).ok()?.unwrap_or(true);
     let config = match v.get("config") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(c)) => c.trim().to_string(),
@@ -2532,12 +2542,43 @@ pub(crate) const JLS_KEYS: &[&str] = &["jls", "jlsOpts", "jls-opts", "jls_opts"]
 /// Enabled state of a wrapper object: `Some(true/false)` when a
 /// parsable enabled/enable is stored, `None` when absent, and
 /// `Err(())` when present but unparsable (garbage must not fold
-/// to either on or off).
+/// to either on or off) or when the two spellings conflict
+/// (`enabled: true` + `enable: false`): first-wins here while
+/// the chain renderer treated any `false` as a clean disable
+/// made subscriptions honour a wrapper the chain hop silently
+/// stripped, so a conflict is malformed on both layers and
+/// callers skip/reject instead of picking a side.
 fn wrapper_enabled(v: &Value) -> Result<Option<bool>, ()> {
-    if v.get("enabled").is_none() && v.get("enable").is_none() {
-        return Ok(None);
+    let enabled = value_bool(v, &["enabled"]);
+    let enable = value_bool(v, &["enable"]);
+    match (enabled, enable) {
+        (Some(a), Some(b)) if a != b => Err(()),
+        (Some(a), _) => Ok(Some(a)),
+        (_, Some(b)) => Ok(Some(b)),
+        _ if v.get("enabled").is_none() && v.get("enable").is_none() => {
+            Ok(None)
+        }
+        _ => Err(()),
     }
-    value_bool(v, &["enabled", "enable"]).map(Some).ok_or(())
+}
+
+/// Import-side counterpart: when an imported wrapper object
+/// carries conflicting enabled/enable spellings, keep both in
+/// the stored object so the invalid checks above name it
+/// instead of the importer silently picking the first.
+fn preserve_wrapper_enabled_conflict(
+    opts: &Value,
+    map: &mut serde_json::Map<String, Value>,
+) {
+    if let (Some(a), Some(b)) = (
+        value_bool(opts, &["enabled"]),
+        value_bool(opts, &["enable"]),
+    ) {
+        if a != b {
+            map.insert("enabled".into(), json!(a));
+            map.insert("enable".into(), json!(b));
+        }
+    }
 }
 
 /// Restls wrapper (`security.restls`): (password, version hint).
@@ -9972,6 +10013,7 @@ fn parse_clash_proxy_report(
                 value_str(opts, &["method", "cipher"]),
             );
             insert_str(&mut ss, "password", value_str(opts, &["password"]));
+            preserve_wrapper_enabled_conflict(opts, &mut ss);
             settings.insert("ssOpts".into(), Value::Object(ss));
         }
     }
@@ -10479,6 +10521,7 @@ fn parse_clash_proxy_report(
                 &["query-server-name", "query_server_name", "queryServerName"],
             ),
         );
+        preserve_wrapper_enabled_conflict(opts, &mut ech);
         security.insert("ech".into(), Value::Object(ech));
     }
     if let Some(opts) = p.get("shadow-tls-opts") {
@@ -10539,6 +10582,7 @@ fn parse_clash_proxy_report(
             value_str(opts, &["version-hint", "versionHint", "version_hint"]),
         );
         insert_str(&mut restls, "script", value_str(opts, &["script"]));
+        preserve_wrapper_enabled_conflict(opts, &mut restls);
         security.insert("restls".into(), Value::Object(restls));
     }
     if let Some(opts) = ["jls-opts", "jlsOpts", "jls_opts"]
@@ -10551,6 +10595,7 @@ fn parse_clash_proxy_report(
         }
         insert_str(&mut jls, "username", value_str(opts, &["username", "user"]));
         insert_str(&mut jls, "password", value_str(opts, &["password"]));
+        preserve_wrapper_enabled_conflict(opts, &mut jls);
         security.insert("jls".into(), Value::Object(jls));
     }
 
@@ -14324,6 +14369,95 @@ proxies:
         assert_eq!(value_bool(&v, &["d"]), Some(false));
         assert_eq!(value_bool(&json!({ "x": 0 }), &["x"]), Some(false));
         assert_eq!(value_bool(&json!({ "x": 1 }), &["x"]), Some(true));
+    }
+
+    #[test]
+    fn wrapper_enabled_enable_conflict_is_invalid() {
+        // Conflicting enabled/enable spellings are malformed
+        // on every wrapper, in either order: subscriptions
+        // skip the node instead of honouring the first
+        // spelling while the chain hop strips the wrapper.
+        for (enabled, enable) in [(true, false), (false, true)] {
+            let ech = mk_node(
+                "vless",
+                json!({ "uuid": "u" }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "a.example.com",
+                        "ech": { "enabled": enabled, "enable": enable,
+                                 "config": "abc" } }),
+            );
+            assert!(node_ech_invalid(&ech), "{enabled}/{enable}");
+            assert!(node_ech(&ech).is_none());
+            let restls = mk_node(
+                "trojan",
+                json!({ "password": "pw" }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "a.example.com",
+                        "restls": { "enabled": enabled, "enable": enable,
+                                    "password": "x" } }),
+            );
+            assert!(node_restls_invalid(&restls), "{enabled}/{enable}");
+            assert!(node_restls(&restls).is_none());
+            let jls = mk_node(
+                "trojan",
+                json!({ "password": "pw" }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "a.example.com",
+                        "jls": { "enabled": enabled, "enable": enable,
+                                 "username": "u", "password": "x" } }),
+            );
+            assert!(node_jls_invalid(&jls), "{enabled}/{enable}");
+            assert!(node_jls(&jls).is_none());
+            let ss = mk_node(
+                "trojan",
+                json!({ "password": "pw",
+                        "ssOpts": { "enabled": enabled, "enable": enable,
+                                    "method": "aes-128-gcm",
+                                    "password": "x" } }),
+                json!({ "type": "tcp" }),
+                json!({ "type": "tls", "sni": "a.example.com" }),
+            );
+            assert!(node_trojan_ss_invalid(&ss), "{enabled}/{enable}");
+            assert!(node_trojan_ss(&ss).is_none());
+        }
+        // Agreeing spellings keep their meaning: both-false is
+        // the clean disable, both-true is enabled.
+        let off = mk_node(
+            "vless",
+            json!({ "uuid": "u" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "a.example.com",
+                    "ech": { "enabled": false, "enable": false } }),
+        );
+        assert!(!node_ech_invalid(&off));
+        assert!(node_ech(&off).is_none());
+        let on = mk_node(
+            "trojan",
+            json!({ "password": "pw" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "a.example.com",
+                    "restls": { "enabled": true, "enable": true,
+                                "password": "x" } }),
+        );
+        assert!(!node_restls_invalid(&on));
+        assert!(node_restls(&on).is_some());
+    }
+
+    #[test]
+    fn tuic_quic_congestion_control_alias_in_subscription() {
+        // quicCongestionControl is in the one congestion table
+        // render reads, so subscription/share output honours
+        // it instead of falling back to the bbr default.
+        assert!(TUIC_CONGESTION_KEYS.contains(&"quicCongestionControl"));
+        let n = mk_node(
+            "tuic",
+            json!({ "uuid": "u1", "password": "pw",
+                    "quicCongestionControl": "cubic" }),
+            json!({ "type": "tcp" }),
+            json!({ "type": "tls", "sni": "cdn.example.com" }),
+        );
+        let uri = build_share_uri(&n, None, None, None).unwrap();
+        assert!(uri.contains("congestion_control=cubic"), "{uri}");
     }
 
     #[test]

@@ -3,7 +3,8 @@ use crate::kernel::share::{
     anytls_idle_session_opt, derive_ss2022_user_psk, mieru_handshake_mode, mieru_multiplexing,
     settings_port_hopping, snell_mode, ss_subscription_users_enabled, valid_mlkem_string,
     CERT_FINGERPRINT_KEYS, CERT_PUBLIC_KEY_FINGERPRINT_KEYS, ECH_KEYS, JLS_KEYS, RESTLS_KEYS,
-    TROJAN_SS_KEYS,
+    SERVER_NAMES_KEYS, SHADOWTLS_HOST_KEYS, SHADOWTLS_PASSWORD_KEYS, SNI_SCALAR_KEYS,
+    TROJAN_SS_KEYS, TUIC_CONGESTION_KEYS,
 };
 use crate::kernel::subscription::{collect_subscription_nodes, TEMPLATE_CATEGORIES};
 use crate::kernel::{
@@ -133,12 +134,14 @@ pub(crate) const SHADOWTLS_FINGERPRINT_KEYS: &[&str] = &[
 /// Stored spellings of the ShadowTLS version (share.rs reads
 /// exactly these): render/validate reading only the canonical
 /// key silently re-versioned an alias-stored v2 inbound to v3.
-pub(crate) const SHADOWTLS_PASSWORD_KEYS: &[&str] = &[
-    "shadowTlsPassword",
-    "password",
-    "shadow-tls-password",
-    "shadow_tls_password",
-];
+// ShadowTLS password / handshake-host spellings are imported
+// from share.rs (`SHADOWTLS_PASSWORD_KEYS` /
+// `SHADOWTLS_HOST_KEYS`) so render, chain and subscription
+// read exactly one alias set: a narrower local table missed
+// `shadowTlsPass` / `shadow-tls-pass` passwords and
+// `shadowTlsSni` / `handshakeHost` handshake hosts that
+// subscriptions honoured, so render demanded/regenerated a
+// password the node already carried under an alias.
 pub(crate) const SHADOWTLS_VERSION_KEYS: &[&str] = &[
     "shadowTlsVersion",
     "shadow-tls-version",
@@ -2069,17 +2072,7 @@ fn hy2_obfs(settings: &Value) -> Result<Option<Value>, String> {
 /// under `congestion-controller=cubic` (render fell back to the
 /// bbr default) and a Naive node stored under
 /// `quic_congestion_control`.
-pub(crate) const CONGESTION_KEYS: &[&str] = &[
-    "congestionControl",
-    "congestion_control",
-    "congestion-control",
-    "congestion",
-    "congestion-controller",
-    "congestion_controller",
-    "quicCongestionControl",
-    "quic_congestion_control",
-    "quic-congestion-control",
-];
+pub(crate) const CONGESTION_KEYS: &[&str] = TUIC_CONGESTION_KEYS;
 
 /// Congestion control stored as `settings.congestionControl`
 /// (aliases above). TUIC accepts cubic/new_reno/bbr (`reno`
@@ -5877,13 +5870,25 @@ fn validate_chain_target<'a>(
     // `ech: {}` as enabled ECH and `restls: {}` / `ss_opts: {}`
     // as a malformed wrapper that must skip, never strip; only
     // an explicit enabled/enable=false is a clean disable.
+    // Conflicting spellings (`enabled: true` + `enable: false`)
+    // count as present and reject here, the same verdict
+    // share.rs `wrapper_enabled` gives subscriptions: treating
+    // any `false` as a clean disable stripped a wrapper the
+    // subscription layer honoured as enabled.
     let wrapper_present = |obj: &Value, keys: &[&str]| -> bool {
         keys.iter().any(|k| match obj.get(*k) {
             None | Some(Value::Null) => false,
             Some(Value::Object(map)) => {
                 let probe = Value::Object(map.clone());
-                setting_bool(&probe, "enabled").ok().flatten() != Some(false)
-                    && setting_bool(&probe, "enable").ok().flatten() != Some(false)
+                let enabled = setting_bool(&probe, "enabled").ok().flatten();
+                let enable = setting_bool(&probe, "enable").ok().flatten();
+                // Any parsable true (incl. a true/false
+                // conflict) is present; a parsable false with
+                // no true is the clean disable; neither (empty
+                // object / garbage switch) is malformed-present.
+                enabled == Some(true)
+                    || enable == Some(true)
+                    || (enabled != Some(false) && enable != Some(false))
             }
             Some(Value::String(t)) => !t.trim().is_empty(),
             Some(Value::Bool(b)) => *b,
@@ -11204,9 +11209,13 @@ fn kernel_version_issues(
 /// Non-blocking (precheck notice only): deeper Xray unknown
 /// keys inside an applicable sub-block (`wsSettings.bogus`) —
 /// Xray ignores them and the known-key tables cannot prove a
-/// newer kernel field is not legitimate there. Known-key
-/// tables are generous (kernel fields the panel does not model
-/// are legitimate extra), and protected paths are already
+/// newer kernel field is not legitimate there. A case variant
+/// of a known field (`wsSettings.Path`) is blocking instead:
+/// Go JSON matching is case-insensitive, so the kernel would
+/// apply it while exact-case checks read the canonical key.
+/// Known-key tables are generous (kernel fields the panel
+/// does not model are legitimate extra), and protected paths
+/// are already
 /// sync-blocks via the combo check, so they are skipped here.
 /// An empty-object / null inapplicable sub-block is a harmless
 /// placeholder and is not reported.
@@ -11248,6 +11257,7 @@ fn extra_nested_issues_parts(
             ("tls.reality.handshake", &["server", "server_port"]),
             ("tls.acme", &["domain", "email", "data_directory", "default_server_name", "disable_http_challenge", "disable_tls_alpn_challenge", "alternative_http_port", "alternative_tls_port", "external_account", "dns01_challenge"]),
             ("tls.acme.dns01_challenge", &["provider", "api_token", "access_key_id", "access_key_secret", "zone_token", "ttl", "propagation_delay", "propagation_timeout", "resolvers", "override_domain"]),
+            ("tls.acme.external_account", &["key_id", "mac_key"]),
             ("tls.ech", &["enabled", "config", "config_path", "query_server_name"]),
             ("transport", &["type", "path", "host", "headers", "max_early_data", "early_data_header_name", "service_name", "method", "idle_timeout", "ping_timeout", "permit_without_stream"]),
             ("multiplex", &["enabled", "protocol", "padding", "brutal", "max_connections", "min_streams", "max_streams"]),
@@ -11267,6 +11277,14 @@ fn extra_nested_issues_parts(
             ("streamSettings.xhttpSettings", &["path", "host", "mode", "headers", "xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader", "xPaddingPlacement", "xPaddingMethod", "uplinkHTTPMethod", "sessionPlacement", "sessionKey", "seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize", "noGRPCHeader", "scMaxEachPostBytes", "scMinPostsIntervalMs", "scMaxBufferedPosts", "scStreamUpServerSecs", "serverMaxHeaderBytes", "extra"]),
             ("streamSettings.httpupgradeSettings", &["path", "host", "headers", "acceptProxyProtocol"]),
             ("streamSettings.tcpSettings", &["header", "acceptProxyProtocol"]),
+            ("streamSettings.tcpSettings.header", &["type", "request", "response"]),
+            ("streamSettings.kcpSettings", &["mtu", "tti", "uplinkCapacity", "downlinkCapacity", "congestion", "readBufferSize", "writeBufferSize", "header", "seed"]),
+            ("streamSettings.quicSettings", &["security", "key", "header"]),
+            ("streamSettings.dsSettings", &["path"]),
+            ("streamSettings.finalmask", &["tcp", "udp"]),
+            ("streamSettings.tlsSettings.echSockopt", &["mark", "tcpFastOpen", "tproxy", "tcpMptcp", "penetrate", "acceptProxyProtocol", "domainStrategy", "dialerProxy", "tcpKeepAliveInterval", "tcpKeepAliveIdle", "tcpUserTimeout", "tcpWindowClamp", "tcpCongestion", "interface", "V6Only", "tcpMaxSeg", "tcpNoDelay", "customSockopt", "happyEyeballs", "addressPortStrategy"]),
+            ("streamSettings.sockopt.happyEyeballs", &["prioritizeIPv6", "tryDelayMs", "interleave", "maxConcurrentTry"]),
+            ("settings.detour", &["to"]),
             ("streamSettings.sockopt", &["mark", "tcpFastOpen", "tproxy", "tcpMptcp", "penetrate", "acceptProxyProtocol", "domainStrategy", "dialerProxy", "tcpKeepAliveInterval", "tcpKeepAliveIdle", "tcpUserTimeout", "tcpWindowClamp", "tcpCongestion", "interface", "V6Only", "tcpMaxSeg", "tcpNoDelay", "customSockopt", "happyEyeballs", "addressPortStrategy"]),
             ("sniffing", &["enabled", "destOverride", "metadataOnly", "routeOnly", "domainsExcluded", "ipsExcluded", "fakeDns"]),
             ("allocate", &["strategy", "refresh", "concurrency"]),
@@ -11289,11 +11307,17 @@ fn extra_nested_issues_parts(
         if value.is_null() {
             continue;
         }
+        // The tls.acme subtree is a protected path (extra may
+        // not override the panel-managed ACME block at all),
+        // but its precise unknown/mistyped children are still
+        // named here: `tls.acme.external_account.bogus` must
+        // not hide behind the generic protected-path verdict.
+        let acme_subtree = parent.starts_with("tls.acme");
         let Some(map) = value.as_object() else {
             // A scalar/array where the kernel expects an object
             // replaces the rendered block on merge and the
             // kernel decoder refuses the whole config.
-            if !extra_path_protected(parent) {
+            if acme_subtree || !extra_path_protected(parent) {
                 issues.push((
                     format!(
                         "高级配置 {parent} 必须是 JSON 对象（当前类型为 {}），内核会拒绝该配置，请删除或修正",
@@ -11306,13 +11330,37 @@ fn extra_nested_issues_parts(
         };
         for (key, child_value) in map {
             let child = format!("{parent}.{key}");
-            if extra_path_protected(&child) {
+            if extra_path_protected(&child) && !acme_subtree {
                 continue;
             }
             if !known.contains(&key.as_str()) {
                 // Xray ignores a null unknown field; sing-box
                 // strict decoding refuses it either way.
                 if kernel_type == "xray" && child_value.is_null() {
+                    continue;
+                }
+                // A case variant of a known field
+                // (`wsSettings.Path`, `grpcSettings.ServiceName`,
+                // `realitySettings.Dest`/`ServerNames`/`ShortIds`)
+                // is not an inert unknown: Go's encoding/json
+                // matches struct fields case-insensitively, so
+                // the kernel applies it while every exact-case
+                // check here (protected paths, type checks,
+                // applicability) reads the canonical spelling —
+                // the two fork. Blocking, with the canonical
+                // spelling named, even inside an applicable
+                // Xray sub-block where a truly unknown key is
+                // only a notice.
+                if let Some(canon) = known
+                    .iter()
+                    .find(|k| k.eq_ignore_ascii_case(key))
+                {
+                    issues.push((
+                        format!(
+                            "高级配置键名 {child} 大小写不规范（内核 JSON 解码大小写不敏感，会与标准字段分叉），请使用标准键名 {parent}.{canon} 或删除该字段"
+                        ),
+                        true,
+                    ));
                     continue;
                 }
                 let blocking = kernel_type == "singbox"
@@ -11460,7 +11508,20 @@ fn extra_nested_issues_parts(
             }
         }
     }
-    // Mistyped known nested fields reach the kernel verbatim.
+    // Mistyped known fields reach the kernel verbatim: a
+    // string where a number belongs (`up_mbps: "100"`,
+    // `settings.userLevel: "1"`, `sockopt.mark: "7"`), a
+    // non-string element in a string list (`tls.alpn: [1]`),
+    // a non-string header value, ... Both kernels' decoders
+    // refuse those, so they are save/render errors here, not
+    // startup surprises. The table covers the known fields of
+    // the parent tables above plus the sing-box top-level
+    // scalar fields; `string-list` is sing-box Listable[string]
+    // (one string or a string array), `string-array` is a
+    // plain []string. Xray range fields that accept a number
+    // or a "min-max" string (xPaddingBytes, scMaxEachPostBytes,
+    // scMinPostsIntervalMs, scStreamUpServerSecs) are absent:
+    // either shape is legitimate there.
     let type_checks: &[(&str, &str)] = &[
         ("tls.enabled", "bool"), ("tls.insecure", "bool"),
         ("tls.utls.enabled", "bool"), ("tls.reality.enabled", "bool"),
@@ -11475,27 +11536,217 @@ fn extra_nested_issues_parts(
         ("streamSettings.httpupgradeSettings.acceptProxyProtocol", "bool"),
         ("streamSettings.tcpSettings.acceptProxyProtocol", "bool"),
         ("streamSettings.tlsSettings.rejectUnknownSni", "bool"),
+        ("ignore_client_bandwidth", "bool"),
+        ("zero_rtt_handshake", "bool"), ("quic", "bool"),
+        ("reuse_addr", "bool"), ("tcp_fast_open", "bool"),
+        ("tcp_multi_path", "bool"), ("udp_fragment", "bool"),
+        ("auto_route", "bool"), ("strict_route", "bool"),
+        ("endpoint_independent_nat", "bool"),
+        ("tls.kernel_tx", "bool"), ("tls.kernel_rx", "bool"),
+        ("tls.acme.disable_http_challenge", "bool"),
+        ("tls.acme.disable_tls_alpn_challenge", "bool"),
+        ("transport.permit_without_stream", "bool"),
+        ("domain_resolver.disable_cache", "bool"),
+        ("domain_resolver.disable_expire", "bool"),
+        ("settings.testpre", "bool"), ("settings.ivCheck", "bool"),
+        ("settings.udp", "bool"), ("settings.allowTransparent", "bool"),
+        ("streamSettings.sockopt.tcpMptcp", "bool"),
+        ("streamSettings.sockopt.penetrate", "bool"),
+        ("streamSettings.sockopt.V6Only", "bool"),
+        ("streamSettings.sockopt.tcpNoDelay", "bool"),
+        ("streamSettings.tlsSettings.echSockopt.tcpFastOpen", "bool"),
+        ("streamSettings.grpcSettings.permit_without_stream", "bool"),
+        ("streamSettings.xhttpSettings.noGRPCHeader", "bool"),
+        ("streamSettings.tlsSettings.enableSessionResumption", "bool"),
+        ("streamSettings.tlsSettings.disableSystemRoot", "bool"),
+        ("streamSettings.kcpSettings.congestion", "bool"),
+        ("streamSettings.sockopt.happyEyeballs.prioritizeIPv6", "bool"),
+        ("streamSettings.sockopt.happyEyeballs.interleave", "bool"),
         ("tls.server_name", "string"), ("transport.type", "string"),
         ("transport.path", "string"), ("transport.service_name", "string"),
         ("multiplex.protocol", "string"), ("obfs.type", "string"),
         ("streamSettings.wsSettings.path", "string"),
         ("streamSettings.grpcSettings.serviceName", "string"),
-        ("tls.alpn", "array"), ("sniffing.destOverride", "array"),
+        ("bbr_profile", "string"), ("congestion_control", "string"),
+        ("quic_congestion_control", "string"),
+        ("auth_timeout", "string"), ("heartbeat", "string"),
+        ("network", "string"), ("stack", "string"),
+        ("fallback_delay", "string"), ("listen_interface", "string"),
+        ("bind_interface", "string"), ("netns", "string"),
+        ("udp_timeout", "string"),
+        ("tls.min_version", "string"), ("tls.max_version", "string"),
+        ("tls.client_authentication", "string"),
+        ("tls.client_certificate_path", "string"),
+        ("tls.handshake_timeout", "string"),
+        ("tls.utls.fingerprint", "string"),
+        ("tls.reality.max_time_difference", "string"),
+        ("tls.reality.handshake.server", "string"),
+        ("tls.acme.email", "string"),
+        ("tls.acme.data_directory", "string"),
+        ("tls.acme.default_server_name", "string"),
+        ("tls.acme.dns01_challenge.provider", "string"),
+        ("tls.acme.dns01_challenge.api_token", "string"),
+        ("tls.acme.dns01_challenge.access_key_id", "string"),
+        ("tls.acme.dns01_challenge.access_key_secret", "string"),
+        ("tls.acme.dns01_challenge.zone_token", "string"),
+        ("tls.acme.dns01_challenge.override_domain", "string"),
+        ("tls.acme.external_account.key_id", "string"),
+        ("tls.acme.external_account.mac_key", "string"),
+        ("tls.ech.config_path", "string"),
+        ("tls.ech.query_server_name", "string"),
+        ("transport.method", "string"),
+        ("transport.early_data_header_name", "string"),
+        ("transport.idle_timeout", "string"),
+        ("transport.ping_timeout", "string"),
+        ("obfs.password", "string"),
+        ("domain_resolver.server", "string"),
+        ("domain_resolver.strategy", "string"),
+        ("domain_resolver.detour", "string"),
+        ("domain_resolver.client_subnet", "string"),
+        ("settings.network", "string"), ("settings.ip", "string"),
+        ("settings.detour.to", "string"),
+        ("allocate.strategy", "string"),
+        ("streamSettings.tlsSettings.fingerprint", "string"),
+        ("streamSettings.tlsSettings.echConfigList", "string"),
+        ("streamSettings.tlsSettings.echForceQuery", "string"),
+        ("streamSettings.tlsSettings.pinnedPeerCertSha256", "string"),
+        ("streamSettings.tlsSettings.masterKeyLog", "string"),
+        ("streamSettings.tlsSettings.minVersion", "string"),
+        ("streamSettings.tlsSettings.maxVersion", "string"),
+        ("streamSettings.tlsSettings.cipherSuites", "string"),
+        ("streamSettings.realitySettings.dest", "string"),
+        ("streamSettings.realitySettings.minClientVer", "string"),
+        ("streamSettings.realitySettings.maxClientVer", "string"),
+        ("streamSettings.realitySettings.spiderX", "string"),
+        ("streamSettings.realitySettings.mldsa65Seed", "string"),
+        ("streamSettings.wsSettings.host", "string"),
+        ("streamSettings.grpcSettings.authority", "string"),
+        ("streamSettings.grpcSettings.user_agent", "string"),
+        ("streamSettings.xhttpSettings.path", "string"),
+        ("streamSettings.xhttpSettings.host", "string"),
+        ("streamSettings.xhttpSettings.mode", "string"),
+        ("streamSettings.xhttpSettings.xPaddingObfsMode", "string"),
+        ("streamSettings.xhttpSettings.xPaddingKey", "string"),
+        ("streamSettings.xhttpSettings.xPaddingHeader", "string"),
+        ("streamSettings.xhttpSettings.xPaddingPlacement", "string"),
+        ("streamSettings.xhttpSettings.xPaddingMethod", "string"),
+        ("streamSettings.xhttpSettings.uplinkHTTPMethod", "string"),
+        ("streamSettings.xhttpSettings.sessionPlacement", "string"),
+        ("streamSettings.xhttpSettings.sessionKey", "string"),
+        ("streamSettings.xhttpSettings.seqPlacement", "string"),
+        ("streamSettings.xhttpSettings.seqKey", "string"),
+        ("streamSettings.xhttpSettings.uplinkDataPlacement", "string"),
+        ("streamSettings.xhttpSettings.uplinkDataKey", "string"),
+        ("streamSettings.httpupgradeSettings.path", "string"),
+        ("streamSettings.httpupgradeSettings.host", "string"),
+        ("streamSettings.kcpSettings.seed", "string"),
+        ("streamSettings.quicSettings.security", "string"),
+        ("streamSettings.quicSettings.key", "string"),
+        ("streamSettings.dsSettings.path", "string"),
+        ("streamSettings.sockopt.tproxy", "string"),
+        ("streamSettings.sockopt.domainStrategy", "string"),
+        ("streamSettings.sockopt.dialerProxy", "string"),
+        ("streamSettings.sockopt.tcpCongestion", "string"),
+        ("streamSettings.sockopt.interface", "string"),
+        ("streamSettings.sockopt.addressPortStrategy", "string"),
+        ("streamSettings.tcpSettings.header.type", "string"),
+        ("up_mbps", "number"), ("down_mbps", "number"),
+        ("routing_mark", "number"), ("mtu", "number"),
+        ("tls.reality.handshake.server_port", "number"),
+        ("tls.acme.alternative_http_port", "number"),
+        ("tls.acme.alternative_tls_port", "number"),
+        ("transport.max_early_data", "number"),
+        ("multiplex.max_connections", "number"),
+        ("multiplex.min_streams", "number"),
+        ("multiplex.max_streams", "number"),
         ("multiplex.brutal.up_mbps", "number"),
         ("multiplex.brutal.down_mbps", "number"),
-        ("transport.max_early_data", "number"),
+        ("obfs.min_packet_size", "number"),
+        ("obfs.max_packet_size", "number"),
+        ("udp_over_tcp.version", "number"),
+        ("domain_resolver.server_port", "number"),
+        ("domain_resolver.rewrite_ttl", "number"),
+        ("settings.userLevel", "number"),
+        ("settings.mtu", "number"), ("settings.workers", "number"),
         ("allocate.refresh", "number"), ("allocate.concurrency", "number"),
+        ("streamSettings.realitySettings.xver", "number"),
+        ("streamSettings.realitySettings.maxTimeDiff", "number"),
+        ("streamSettings.wsSettings.maxEarlyData", "number"),
+        ("streamSettings.wsSettings.heartbeatPeriod", "number"),
+        ("streamSettings.grpcSettings.idle_timeout", "number"),
+        ("streamSettings.grpcSettings.health_check_timeout", "number"),
+        ("streamSettings.grpcSettings.initial_windows_size", "number"),
+        ("streamSettings.xhttpSettings.uplinkChunkSize", "number"),
+        ("streamSettings.xhttpSettings.scMaxBufferedPosts", "number"),
+        ("streamSettings.xhttpSettings.serverMaxHeaderBytes", "number"),
+        ("streamSettings.kcpSettings.mtu", "number"),
+        ("streamSettings.kcpSettings.tti", "number"),
+        ("streamSettings.kcpSettings.uplinkCapacity", "number"),
+        ("streamSettings.kcpSettings.downlinkCapacity", "number"),
+        ("streamSettings.kcpSettings.readBufferSize", "number"),
+        ("streamSettings.kcpSettings.writeBufferSize", "number"),
+        ("streamSettings.sockopt.mark", "number"),
+        ("streamSettings.sockopt.tcpKeepAliveInterval", "number"),
+        ("streamSettings.sockopt.tcpKeepAliveIdle", "number"),
+        ("streamSettings.sockopt.tcpUserTimeout", "number"),
+        ("streamSettings.sockopt.tcpWindowClamp", "number"),
+        ("streamSettings.sockopt.tcpMaxSeg", "number"),
+        ("streamSettings.tlsSettings.echSockopt.mark", "number"),
+        ("streamSettings.sockopt.happyEyeballs.tryDelayMs", "number"),
+        ("streamSettings.sockopt.happyEyeballs.maxConcurrentTry", "number"),
+        ("tls.alpn", "string-array"),
+        ("sniffing.destOverride", "string-array"),
+        ("sniffing.domainsExcluded", "string-array"),
+        ("sniffing.ipsExcluded", "string-array"),
+        ("streamSettings.tlsSettings.alpn", "string-array"),
+        ("streamSettings.realitySettings.serverNames", "string-array"),
+        ("streamSettings.realitySettings.shortIds", "string-array"),
+        ("settings.address", "string-array"),
+        ("tls.cipher_suites", "string-list"),
+        ("tls.curve_preferences", "string-list"),
+        ("tls.client_certificate", "string-list"),
+        ("tls.reality.short_id", "string-list"),
+        ("tls.acme.domain", "string-list"),
+        ("tls.acme.dns01_challenge.resolvers", "string-list"),
+        ("tls.ech.config", "string-list"),
+        ("address", "string-list"), ("local_address", "string-list"),
+        ("transport.headers", "object"),
+        ("streamSettings.wsSettings.headers", "object"),
+        ("streamSettings.httpupgradeSettings.headers", "object"),
+        ("streamSettings.xhttpSettings.headers", "object"),
+        ("streamSettings.xhttpSettings.extra", "object"),
+        ("streamSettings.tcpSettings.header", "object"),
+        ("streamSettings.kcpSettings.header", "object"),
+        ("streamSettings.quicSettings.header", "object"),
+        ("settings.detour", "object"),
+        ("streamSettings.sockopt.happyEyeballs", "object"),
+        ("streamSettings.tlsSettings.echSockopt", "object"),
+        ("streamSettings.finalmask", "object"),
+        ("settings.fallbacks", "array"),
+        ("streamSettings.tlsSettings.certificates", "array"),
+        ("streamSettings.sockopt.customSockopt", "array"),
+        ("streamSettings.finalmask.tcp", "array"),
+        ("streamSettings.finalmask.udp", "array"),
     ];
     for (path, want) in type_checks {
         let Some(value) = lookup(path) else { continue };
-        if value.is_null() || extra_path_protected(path) {
+        if value.is_null()
+            || (extra_path_protected(path) && !path.starts_with("tls.acme"))
+        {
             continue;
         }
+        let string_array = |v: &Value| {
+            v.as_array()
+                .is_some_and(|items| items.iter().all(|i| i.is_string()))
+        };
         let ok = match *want {
             "bool" => value.is_boolean(),
             "string" => value.is_string(),
             "array" => value.is_array(),
             "number" => value.is_number(),
+            "string-array" => string_array(value),
+            "string-list" => value.is_string() || string_array(value),
+            "object" => value.is_object(),
             _ => true,
         };
         if !ok {
@@ -11506,6 +11757,9 @@ fn extra_nested_issues_parts(
                         "bool" => "布尔值",
                         "string" => "字符串",
                         "array" => "数组",
+                        "string-array" => "字符串数组",
+                        "string-list" => "字符串或字符串数组",
+                        "object" => "JSON 对象",
                         _ => "数字",
                     },
                     value_type_name(value)
@@ -11514,13 +11768,36 @@ fn extra_nested_issues_parts(
             ));
         }
     }
-    // extra_headers values must be strings.
-    if let Some(map) = obj.get("extra_headers").and_then(|v| v.as_object()) {
+    // Header map values must be strings (sing-box transport
+    // headers also accept a string list per name, its
+    // Listable[string] shape; Xray header maps are
+    // map[string]string only). A numeric/object value reaches
+    // the kernel decoder verbatim and refuses the config.
+    for (path, list_ok) in [
+        ("transport.headers", true),
+        ("streamSettings.wsSettings.headers", false),
+        ("streamSettings.httpupgradeSettings.headers", false),
+        ("streamSettings.xhttpSettings.headers", false),
+        ("extra_headers", false),
+    ] {
+        let Some(map) = lookup(path).and_then(|v| v.as_object()) else {
+            continue;
+        };
         for (k, v) in map {
-            if !v.is_string() {
+            let ok = v.is_string()
+                || (list_ok
+                    && v.as_array().is_some_and(|items| {
+                        items.iter().all(|i| i.is_string())
+                    }));
+            if !ok {
                 issues.push((
                     format!(
-                        "高级配置 extra_headers.{k} 必须是字符串（当前类型为 {}）",
+                        "高级配置 {path}.{k} 必须是{}（当前类型为 {}）",
+                        if list_ok {
+                            "字符串或字符串数组"
+                        } else {
+                            "字符串"
+                        },
                         value_type_name(v)
                     ),
                     true,
@@ -13380,12 +13657,14 @@ fn build_allow_list(conn: &Connection, ib: &InboundRow) -> Result<Option<Vec<Str
     Ok(Some(cidrs))
 }
 
-/// Stored SNI spellings, in share.rs `node_sni` order. Reading
-/// only `sni`/`serverName` here made a `tlsHost`-only (or
+/// Stored SNI spellings: the share.rs `node_sni` table itself,
+/// imported so the sets cannot drift. Reading only
+/// `sni`/`serverName` here made a `tlsHost`-only (or
 /// `servername`-only) stored row fail the SNI-required check
 /// and render an empty server_name while subscription
-/// rendering used the alias.
-pub(crate) const SNI_KEYS: &[&str] = &["sni", "serverName", "servername", "tlsHost"];
+/// rendering used the alias; `server-name` / `tls-host` were
+/// the same drift one round later.
+pub(crate) const SNI_KEYS: &[&str] = SNI_SCALAR_KEYS;
 
 /// String list stored as an array or a comma-separated string
 /// (the form YAML/clash importers write for `serverNames` /
@@ -13417,16 +13696,22 @@ fn parse_string_list(v: &Value, label: &str) -> Result<Vec<String>, String> {
 }
 
 /// `security.serverNames` as a list (array or comma string),
-/// deduplicated case-insensitively, order preserved.
+/// deduplicated case-insensitively, order preserved. Every
+/// spelling share.rs reads (`serverNames` / `server-names` /
+/// `server_names`, one imported table) contributes: reading
+/// only the canonical key rendered an empty Reality whitelist
+/// for a row stored under `server_names` while subscriptions
+/// handed that SNI to clients.
 fn server_names_list(security: &Value) -> Result<Vec<String>, String> {
-    let Some(v) = security.get("serverNames") else {
-        return Ok(Vec::new());
-    };
-    let items = parse_string_list(v, "security.serverNames")?;
     let mut out: Vec<String> = Vec::new();
-    for item in items {
-        if !out.iter().any(|x| x.eq_ignore_ascii_case(&item)) {
-            out.push(item);
+    for key in SERVER_NAMES_KEYS {
+        let Some(v) = security.get(key) else {
+            continue;
+        };
+        for item in parse_string_list(v, "security.serverNames")? {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&item)) {
+                out.push(item);
+            }
         }
     }
     Ok(out)
@@ -13718,11 +14003,7 @@ fn validate_insecure_fields(security: &Value, ctx: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) const SHADOWTLS_HANDSHAKE_HOST_KEYS: &[&str] = &[
-    "shadowTlsHandshakeHost",
-    "shadow-tls-handshake-host",
-    "shadow_tls_handshake_host",
-];
+pub(crate) const SHADOWTLS_HANDSHAKE_HOST_KEYS: &[&str] = SHADOWTLS_HOST_KEYS;
 pub(crate) const SHADOWTLS_HANDSHAKE_PORT_KEYS: &[&str] = &[
     "shadowTlsHandshakePort",
     "shadow-tls-handshake-port",
@@ -13951,6 +14232,12 @@ fn validate_shadowtls_fields(security: &Value, sec: &str, ctx: &str) -> Result<(
         "shadowTlsPassword",
         "shadow-tls-password",
         "shadow_tls_password",
+        "shadowTlsPass",
+        "shadow-tls-pass",
+        "shadowTlsSni",
+        "shadow-tls-sni",
+        "handshakeHost",
+        "handshake-host",
         "shadowTlsVersion",
         "shadow-tls-version",
         "shadow_tls_version",
@@ -16672,6 +16959,8 @@ pub fn rotate_single_credential_inbound_ids_result(
                     sec_map.remove("password");
                     sec_map.remove("shadow-tls-password");
                     sec_map.remove("shadow_tls_password");
+                    sec_map.remove("shadowTlsPass");
+                    sec_map.remove("shadow-tls-pass");
                     sec_map.insert(
                         "shadowTlsPassword".into(),
                         json!(Uuid::new_v4().simple().to_string()),
@@ -23194,6 +23483,31 @@ mod tests {
                 json!({ "ss_opts": { "enabled": true, "method": "aes-128-gcm", "password": "x" } }),
                 "ss-opts",
             ),
+            // enabled/enable conflicts: subscriptions treat the
+            // wrapper as malformed (share.rs wrapper_enabled),
+            // so the chain hop must reject too — any-false-is-
+            // disabled silently stripped a wrapper the
+            // subscription layer honoured as enabled.
+            (
+                "vless",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
+                        "ech": { "enabled": true, "enable": false, "config": "abc" } }),
+                json!({}),
+                "ECH",
+            ),
+            (
+                "trojan",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
+                        "restls": { "enabled": false, "enable": true, "password": "x" } }),
+                json!({}),
+                "restls",
+            ),
+            (
+                "trojan",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" }),
+                json!({ "ss_opts": { "enabled": true, "enable": false, "password": "x" } }),
+                "ss-opts",
+            ),
             (
                 "hysteria2",
                 json!({ "type": "reality", "sni": "a.example.com" }),
@@ -23227,6 +23541,8 @@ mod tests {
                     "ech_opts": { "enabled": false } }),
             json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
                     "restls-opts": { "enable": false, "password": "x" } }),
+            json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
+                    "ech": { "enabled": false, "enable": false } }),
         ] {
             let mut t = sample_target(2, "trojan", 1);
             t.security = security;
@@ -23921,6 +24237,240 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("udp=false"), "{e}");
+    }
+
+    #[test]
+    fn extra_known_field_types_and_case_variants_rejected() {
+        let check = |kernel: &str,
+                     proto: &str,
+                     transport: Value,
+                     security: Value,
+                     settings: Value,
+                     extra: Value| {
+            validate_inbound_combo_pub(
+                kernel, proto, &transport, &security, &settings, &extra,
+            )
+        };
+        let tcp = json!({ "type": "tcp" });
+        let none = json!({ "type": "none" });
+        let tls = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
+        // sing-box Hysteria2 bandwidth as a string.
+        let e = check(
+            "singbox", "hysteria2", json!({ "type": "quic" }), tls.clone(),
+            json!({}), json!({ "up_mbps": "100" }),
+        )
+        .unwrap_err();
+        assert!(e.contains("up_mbps"), "{e}");
+        assert!(check(
+            "singbox", "hysteria2", json!({ "type": "quic" }), tls.clone(),
+            json!({}), json!({ "up_mbps": 100, "down_mbps": 200 }),
+        )
+        .is_ok());
+        // tls.alpn elements must be strings.
+        let e = check(
+            "singbox", "vless", tcp.clone(), tls.clone(), json!({}),
+            json!({ "tls": { "alpn": [1] } }),
+        )
+        .unwrap_err();
+        assert!(e.contains("tls.alpn"), "{e}");
+        assert!(check(
+            "singbox", "vless", tcp.clone(), tls.clone(), json!({}),
+            json!({ "tls": { "alpn": ["h2"] } }),
+        )
+        .is_ok());
+        // transport.headers values: string (or string list on
+        // sing-box), never a number/object.
+        for headers in [json!({ "X-Test": 1 }), json!({ "X-Test": { "a": 1 } })] {
+            let e = check(
+                "singbox", "vless", json!({ "type": "ws", "path": "/ws" }),
+                tls.clone(), json!({}),
+                json!({ "transport": { "headers": headers } }),
+            )
+            .unwrap_err();
+            assert!(e.contains("transport.headers"), "{e}");
+        }
+        for headers in [json!({ "X-Test": "y" }), json!({ "X-Test": ["y"] })] {
+            assert!(check(
+                "singbox", "vless", json!({ "type": "ws", "path": "/ws" }),
+                tls.clone(), json!({}),
+                json!({ "transport": { "headers": headers } }),
+            )
+            .is_ok());
+        }
+        // tls.acme.external_account unknown keys are named
+        // precisely (the acme subtree is protected, but the
+        // unknown child must not hide behind that verdict).
+        let issues = extra_nested_issues_parts(
+            "singbox", "vless", "tcp", "tls",
+            &json!({ "tls": { "acme": { "external_account": { "bogus": 1 } } } }),
+        );
+        assert!(
+            issues.iter().any(|(r, b)| *b
+                && r.contains("tls.acme.external_account.bogus")),
+            "{issues:#?}"
+        );
+        let issues = extra_nested_issues_parts(
+            "singbox", "vless", "tcp", "tls",
+            &json!({ "tls": { "acme": { "external_account": { "key_id": 1 } } } }),
+        );
+        assert!(
+            issues.iter().any(|(r, b)| *b
+                && r.contains("tls.acme.external_account.key_id")),
+            "{issues:#?}"
+        );
+        // Xray known-field types: settings.userLevel and
+        // sockopt.mark as strings.
+        let e = check(
+            "xray", "vless", tcp.clone(), none.clone(), json!({}),
+            json!({ "settings": { "userLevel": "1" } }),
+        )
+        .unwrap_err();
+        assert!(e.contains("settings.userLevel"), "{e}");
+        assert!(check(
+            "xray", "vless", tcp.clone(), none.clone(), json!({}),
+            json!({ "settings": { "userLevel": 1 } }),
+        )
+        .is_ok());
+        let e = check(
+            "xray", "vless", tcp.clone(), none.clone(), json!({}),
+            json!({ "streamSettings": { "sockopt": { "mark": "7" } } }),
+        )
+        .unwrap_err();
+        assert!(e.contains("sockopt.mark"), "{e}");
+        assert!(check(
+            "xray", "vless", tcp.clone(), none.clone(), json!({}),
+            json!({ "streamSettings": { "sockopt": { "mark": 7 } } }),
+        )
+        .is_ok());
+        // Xray header maps are map[string]string: a list value
+        // is a type error there.
+        let e = check(
+            "xray", "vless", json!({ "type": "ws", "path": "/ws" }),
+            none.clone(), json!({}),
+            json!({ "streamSettings": { "wsSettings": { "headers": { "X-Test": ["y"] } } } }),
+        )
+        .unwrap_err();
+        assert!(e.contains("wsSettings.headers"), "{e}");
+        // Case variants of known fields inside applicable
+        // sub-blocks block (Go JSON matching is
+        // case-insensitive, so the kernel would apply them
+        // while exact-case checks read the canonical key),
+        // unlike truly unknown keys, which stay notices.
+        for (transport, security, extra, needle) in [
+            (json!({ "type": "ws", "path": "/ws" }), none.clone(),
+             json!({ "streamSettings": { "wsSettings": { "Path": "/x" } } }),
+             "wsSettings.path"),
+            (json!({ "type": "ws", "path": "/ws" }), none.clone(),
+             json!({ "streamSettings": { "wsSettings": { "path": "/a", "Path": "/b" } } }),
+             "wsSettings.path"),
+            (json!({ "type": "grpc", "serviceName": "s" }), none.clone(),
+             json!({ "streamSettings": { "grpcSettings": { "ServiceName": "x" } } }),
+             "grpcSettings.serviceName"),
+            (tcp.clone(),
+             json!({ "type": "reality", "sni": "a.example.com",
+                     "realityDest": "a.example.com:443",
+                     "realityPrivateKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                     "realityShortIds": ["abcd"] }),
+             json!({ "streamSettings": { "realitySettings": { "Dest": "b.example.com:443" } } }),
+             "realitySettings.dest"),
+            (tcp.clone(),
+             json!({ "type": "reality", "sni": "a.example.com",
+                     "realityDest": "a.example.com:443",
+                     "realityPrivateKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                     "realityShortIds": ["abcd"] }),
+             json!({ "streamSettings": { "realitySettings": { "ServerNames": ["b.example.com"] } } }),
+             "realitySettings.serverNames"),
+            (tcp.clone(),
+             json!({ "type": "reality", "sni": "a.example.com",
+                     "realityDest": "a.example.com:443",
+                     "realityPrivateKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                     "realityShortIds": ["abcd"] }),
+             json!({ "streamSettings": { "realitySettings": { "ShortIds": ["ef01"] } } }),
+             "realitySettings.shortIds"),
+        ] {
+            let e = check("xray", "vless", transport, security, json!({}), extra.clone())
+                .unwrap_err();
+            assert!(e.contains(needle), "{extra}: {e}");
+        }
+        // Precheck classifies the case variant as sync-block,
+        // the truly unknown key as notice (covered above).
+        let mut ib = sample_inbound(5, "vless");
+        ib.transport = json!({ "type": "ws", "path": "/ws" });
+        ib.extra = json!({ "streamSettings": { "wsSettings": { "Path": "/x" } } });
+        assert!(precheck_stock_issues("xray", &ib)
+            .iter()
+            .any(|(r, c)| r.contains("wsSettings.Path") && *c == "sync-block"));
+    }
+
+    #[test]
+    fn sni_shadowtls_congestion_alias_tables_unified() {
+        // SNI scalar aliases share.rs reads render here too.
+        assert_eq!(
+            resolve_sni(&json!({ "server-name": "cdn.example.com" })),
+            "cdn.example.com"
+        );
+        assert_eq!(
+            resolve_sni(&json!({ "tls-host": "cdn.example.com" })),
+            "cdn.example.com"
+        );
+        // serverNames list aliases contribute (union, deduped).
+        assert_eq!(
+            resolve_sni(&json!({ "server_names": ["a.example.com"] })),
+            "a.example.com"
+        );
+        assert_eq!(
+            server_names_list(&json!({
+                "serverNames": ["a.example.com"],
+                "server-names": ["b.example.com", "A.example.com"],
+                "server_names": "c.example.com",
+            }))
+            .unwrap(),
+            vec!["a.example.com", "b.example.com", "c.example.com"]
+        );
+        // A conflicting scalar alias is a save error, not
+        // first-wins.
+        assert!(validate_inbound_combo_pub(
+            "singbox", "vless", &json!({ "type": "tcp" }),
+            &json!({ "type": "tls", "certMode": "self",
+                     "sni": "a.example.com", "server-name": "b.example.com" }),
+            &json!({}), &json!({}),
+        )
+        .is_err());
+        // ShadowTLS password / handshake-host aliases.
+        for key in ["shadowTlsPass", "shadow-tls-pass"] {
+            let sec = json!({ "type": "shadowtls", key: "st-pw" });
+            assert_eq!(
+                shadowtls_password(&sec).unwrap().as_deref(),
+                Some("st-pw"),
+                "{key}"
+            );
+        }
+        for key in ["shadowTlsSni", "shadow-tls-sni", "handshakeHost", "handshake-host"] {
+            let sec = json!({ "type": "shadowtls", key: "hs.example.com" });
+            assert_eq!(shadowtls_params(&sec).1, "hs.example.com", "{key}");
+        }
+        // A ShadowTLS row stored only under aliases validates
+        // (no phantom missing-password regeneration).
+        assert!(validate_inbound_combo_pub(
+            "singbox", "shadowsocks", &json!({ "type": "tcp" }),
+            &json!({ "type": "shadowtls", "shadowTlsPass": "st-pw",
+                     "handshakeHost": "hs.example.com" }),
+            &json!({ "method": "aes-128-gcm", "password": "pw" }),
+            &json!({}),
+        )
+        .is_ok());
+        // TUIC congestion under quicCongestionControl renders.
+        assert_eq!(
+            congestion_control(
+                &json!({ "quicCongestionControl": "cubic" }),
+                "tuic",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("cubic")
+        );
+        assert!(CONGESTION_KEYS.contains(&"quicCongestionControl"));
+        assert!(CONGESTION_KEYS.contains(&"congestionController"));
     }
 
     #[test]

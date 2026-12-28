@@ -9,9 +9,10 @@ use crate::kernel::render::{
     WG_PEER_ADDRESS_KEYS,
 };
 use crate::kernel::share::{
-    build_share_uri, parse_import_text_report_split, resolve_share_address,
-    ss_subscription_users_enabled,
-    ShareNode,
+    build_share_uri, canonical_cert_pin_hex, parse_import_text_report_split,
+    resolve_share_address, ss_subscription_users_enabled, ShareNode,
+    CERT_FINGERPRINT_KEYS, CERT_PUBLIC_KEY_FINGERPRINT_KEYS, SERVER_NAMES_KEYS,
+    SHADOWTLS_HOST_KEYS, SHADOWTLS_PASSWORD_KEYS, SNI_SCALAR_KEYS,
 };
 use crate::kernel::subscription::render_surge_proxy_line;
 use crate::middleware::AuthUser;
@@ -1410,9 +1411,10 @@ fn preserve_and_validate_acme(
 /// base domain's A/AAAA says nothing about the subdomains clients
 /// dial, so checking it would only produce noise.
 fn acme_dns_check_domain(security: &Value) -> Option<String> {
-    // Same aliases the render layer honors (`cert-mode`, SNI_KEYS,
-    // `serverNames` list): an aliased ACME shape must not slip
-    // past the precheck while still rendering an ACME config.
+    // Same aliases the render layer honors (`cert-mode`, the
+    // share.rs SNI_SCALAR_KEYS / SERVER_NAMES_KEYS tables): an
+    // aliased ACME shape must not slip past the precheck while
+    // still rendering an ACME config.
     let cert_mode = {
         let direct = security_str(security, "certMode");
         if !direct.is_empty() {
@@ -1427,7 +1429,7 @@ fn acme_dns_check_domain(security: &Value) -> Option<String> {
     let sni_owned;
     let sni = {
         let mut found = "";
-        for key in ["sni", "serverName", "servername", "tlsHost"] {
+        for key in SNI_SCALAR_KEYS {
             let value = security_str(security, key);
             if !value.is_empty() {
                 found = value;
@@ -1437,22 +1439,23 @@ fn acme_dns_check_domain(security: &Value) -> Option<String> {
         if !found.is_empty() {
             found
         } else {
-            sni_owned = match security.get("serverNames") {
-                Some(Value::Array(list)) => list
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(str::trim)
-                    .find(|v| !v.is_empty())
-                    .unwrap_or("")
-                    .to_string(),
-                Some(Value::String(text)) => text
-                    .split(',')
-                    .map(str::trim)
-                    .find(|v| !v.is_empty())
-                    .unwrap_or("")
-                    .to_string(),
-                _ => String::new(),
-            };
+            sni_owned = SERVER_NAMES_KEYS
+                .iter()
+                .find_map(|key| match security.get(key) {
+                    Some(Value::Array(list)) => list
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::trim)
+                        .find(|v| !v.is_empty())
+                        .map(str::to_string),
+                    Some(Value::String(text)) => text
+                        .split(',')
+                        .map(str::trim)
+                        .find(|v| !v.is_empty())
+                        .map(str::to_string),
+                    _ => None,
+                })
+                .unwrap_or_default();
             &sni_owned
         }
     };
@@ -1781,6 +1784,7 @@ const MODELED_SETTINGS_KEYS: &[&str] = &[
     // congestion-controller, sing-box quic_congestion_control):
     // clearing the form field must strip these too.
     "congestion-controller", "congestion_controller",
+    "congestionController",
     "quicCongestionControl", "quic_congestion_control",
     "quic-congestion-control",
     "dns-server", "dns-servers", "dnsServer", "dns_servers", "extra-headers",
@@ -1839,6 +1843,29 @@ const MODELED_SECURITY_KEYS: &[&str] = &[
     "insecure", "allowInsecure", "allow-insecure", "skipCertVerify",
     "skip-cert-verify",
     "xver",
+    // Whole-certificate pin aliases (share.rs
+    // CERT_FINGERPRINT_KEYS, all 12 spellings) and SPKI pin
+    // aliases (CERT_PUBLIC_KEY_FINGERPRINT_KEYS): an alias the
+    // modeled table missed survived an edit that cleared or
+    // replaced the canonical pin, resurrecting the old pin or
+    // conflicting with the new one at validation. The test
+    // below pins this table against the share.rs tables so
+    // the sets cannot drift again. `merged_security`
+    // normalizes both groups to their canonical key.
+    "cert_fingerprint", "certificate-fingerprint",
+    "server-cert-fingerprint", "serverCertFingerprint",
+    "tls-cert-sha256", "pin-sha256", "certificate_sha256",
+    "certPublicKeyFingerprint", "cert-public-key-fingerprint",
+    "cert_public_key_fingerprint", "certificatePublicKeyFingerprint",
+    "certificate-public-key-sha256", "tls-pubkey-sha256",
+    "certificate_public_key_sha256",
+    // SNI / serverNames aliases share.rs reads
+    // (SNI_SCALAR_KEYS / SERVER_NAMES_KEYS).
+    "server-name", "tls-host", "server-names", "server_names",
+    // ShadowTLS password / handshake-host aliases share.rs
+    // reads (SHADOWTLS_PASSWORD_KEYS / SHADOWTLS_HOST_KEYS).
+    "shadowTlsPass", "shadow-tls-pass", "shadowTlsSni",
+    "shadow-tls-sni", "handshakeHost", "handshake-host",
 ];
 const DERIVED_SECURITY_KEYS: &[&str] = &["realityPublicKey", "publicKey", "acmeDnsSet"];
 const MODELED_TRANSPORT_KEYS: &[&str] = &[
@@ -2320,6 +2347,7 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     let mut security_val = strip_clear_markers(
         req.get("security").cloned().unwrap_or_else(|| json!({})),
     );
+    normalize_security_pin_aliases(&mut security_val);
     ensure_inbound_credentials(&protocol, &mut settings, &mut security_val, None);
     drop(conn);
     if let Err(e) = ensure_vless_encryption(&state, node_id, &protocol, &mut settings, None).await {
@@ -2498,7 +2526,8 @@ fn merged_security(req: &Value, cur_security: &Value) -> Value {
                     .to_ascii_lowercase();
                 if t.is_empty() { "none".to_string() } else { t }
             };
-            if type_of(v) == type_of(cur_security) {
+            let same_type = type_of(v) == type_of(cur_security);
+            let mut out = if same_type {
                 merge_preserved_object(
                     cur_security,
                     v.clone(),
@@ -2507,9 +2536,137 @@ fn merged_security(req: &Value, cur_security: &Value) -> Value {
                 )
             } else {
                 strip_clear_markers(v.clone())
+            };
+            if let Some(map) = out.as_object_mut() {
+                // Pin alias groups normalize to the canonical
+                // key on edit: a payload alias (or an equal
+                // canonical+alias pair) collapses to one
+                // canonical entry, an explicit clear removes
+                // every spelling, and a conflicting pair stays
+                // verbatim for validation to reject — no alias
+                // residue survives to resurrect or conflict
+                // with the edited value. The whole-certificate
+                // pin is a form field, so an absent group is
+                // the form clearing it (modeled keys already
+                // stripped the stored spellings); the SPKI pin
+                // has no form field, so an absent group keeps
+                // the stored pin, normalized.
+                normalize_pin_group(map, v, CERT_FINGERPRINT_KEYS, "certFingerprint");
+                if !normalize_pin_group(
+                    map,
+                    v,
+                    CERT_PUBLIC_KEY_FINGERPRINT_KEYS,
+                    "certPublicKeyFingerprint",
+                ) && same_type
+                {
+                    normalize_pin_group(
+                        map,
+                        cur_security,
+                        CERT_PUBLIC_KEY_FINGERPRINT_KEYS,
+                        "certPublicKeyFingerprint",
+                    );
+                }
             }
+            out
         }
         None => cur_security.clone(),
+    }
+}
+
+/// Comparable form of one stored pin value (string or SPKI
+/// list): canonical pin hexes, sorted; `None` for an
+/// empty/clear value, a marker string for a mistyped value
+/// (kept verbatim for validation to reject).
+fn pin_value_key(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::String(t) => {
+            let t = t.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(
+                    canonical_cert_pin_hex(t)
+                        .unwrap_or_else(|| t.to_ascii_lowercase()),
+                )
+            }
+        }
+        Value::Array(items) => {
+            let mut parts: Vec<String> = items
+                .iter()
+                .filter_map(pin_value_key)
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                parts.sort();
+                parts.dedup();
+                Some(parts.join(","))
+            }
+        }
+        other => Some(format!("invalid:{other}")),
+    }
+}
+
+/// Normalize one pin alias group in `map` from the spellings
+/// `source` carries. Returns whether `source` mentioned the
+/// group at all (any spelling, clear markers included).
+fn normalize_pin_group(
+    map: &mut serde_json::Map<String, Value>,
+    source: &Value,
+    keys: &[&str],
+    canonical: &str,
+) -> bool {
+    let present: Vec<(&str, &Value)> = keys
+        .iter()
+        .filter_map(|k| source.get(k).map(|v| (*k, v)))
+        .collect();
+    if present.is_empty() {
+        return false;
+    }
+    for key in keys {
+        map.remove(*key);
+    }
+    let valued: Vec<(&str, &Value, String)> = present
+        .iter()
+        .filter_map(|(k, v)| pin_value_key(v).map(|key| (*k, *v, key)))
+        .collect();
+    if valued.is_empty() {
+        // Explicit clear: every spelling is gone.
+        return true;
+    }
+    if valued.iter().all(|(_, _, key)| *key == valued[0].2) {
+        // One pin under several spellings (or one spelling):
+        // keep the canonical spelling's value when present.
+        let value = valued
+            .iter()
+            .find(|(k, _, _)| *k == canonical)
+            .map(|(_, v, _)| (*v).clone())
+            .unwrap_or_else(|| valued[0].1.clone());
+        map.insert(canonical.to_string(), value);
+    } else {
+        // Conflicting pins: keep every spelling verbatim so
+        // save validation rejects the conflict explicitly
+        // instead of the merge silently picking a side.
+        for (k, v, _) in valued {
+            map.insert(k.to_string(), v.clone());
+        }
+    }
+    true
+}
+
+/// Create-path pin normalization: alias-only storage becomes
+/// canonical before ensure/validation read it.
+fn normalize_security_pin_aliases(security: &mut Value) {
+    let source = security.clone();
+    if let Some(map) = security.as_object_mut() {
+        normalize_pin_group(map, &source, CERT_FINGERPRINT_KEYS, "certFingerprint");
+        normalize_pin_group(
+            map,
+            &source,
+            CERT_PUBLIC_KEY_FINGERPRINT_KEYS,
+            "certPublicKeyFingerprint",
+        );
     }
 }
 
@@ -3430,7 +3587,13 @@ fn rotate_inbound_credentials(
         set_aliases(
             security,
             "shadowTlsPassword",
-            &["password", "shadow-tls-password", "shadow_tls_password"],
+            &[
+                "password",
+                "shadow-tls-password",
+                "shadow_tls_password",
+                "shadowTlsPass",
+                "shadow-tls-pass",
+            ],
             json!(password),
         );
         rotated = true;
@@ -6271,6 +6434,104 @@ mod tests {
         assert_eq!(out["type"], "tls");
         // Absent security keeps the stored object whole.
         assert_eq!(merged_security(&json!({}), &cur), cur);
+    }
+
+    #[test]
+    fn merged_security_pin_aliases_normalize_and_clear() {
+        // The modeled table covers every pin/SNI/ShadowTLS
+        // spelling share.rs reads, so no alias can drift out
+        // of the edit merge again.
+        for keys in [
+            CERT_FINGERPRINT_KEYS,
+            CERT_PUBLIC_KEY_FINGERPRINT_KEYS,
+            SNI_SCALAR_KEYS,
+            SERVER_NAMES_KEYS,
+            SHADOWTLS_PASSWORD_KEYS,
+            SHADOWTLS_HOST_KEYS,
+        ] {
+            for key in keys {
+                assert!(MODELED_SECURITY_KEYS.contains(key), "{key}");
+            }
+        }
+        let pin_a = "aa".repeat(32);
+        let pin_b = "bb".repeat(32);
+        let spki = "cc".repeat(32);
+        // Stored under an alias, edited via the canonical
+        // field: one canonical entry, no alias residue.
+        let cur = json!({
+            "type": "tls", "sni": "a.example.com",
+            "cert_fingerprint": pin_a, "tls-pubkey-sha256": spki,
+        });
+        let out = merged_security(
+            &json!({ "security": { "type": "tls", "sni": "a.example.com",
+                                   "certFingerprint": pin_b } }),
+            &cur,
+        );
+        assert_eq!(out["certFingerprint"], pin_b, "{out}");
+        assert!(out.get("cert_fingerprint").is_none(), "{out}");
+        // SPKI has no form field: absent from the payload it
+        // is preserved, normalized to the canonical key.
+        assert_eq!(out["certPublicKeyFingerprint"], spki, "{out}");
+        assert!(out.get("tls-pubkey-sha256").is_none(), "{out}");
+        // Clearing the form field clears every spelling; the
+        // SPKI pin still survives the same edit.
+        let out = merged_security(
+            &json!({ "security": { "type": "tls", "sni": "a.example.com" } }),
+            &cur,
+        );
+        for key in CERT_FINGERPRINT_KEYS {
+            assert!(out.get(key).is_none(), "{key}: {out}");
+        }
+        assert_eq!(out["certPublicKeyFingerprint"], spki, "{out}");
+        // A payload alias alone normalizes to canonical; an
+        // equal canonical+alias pair collapses; a conflicting
+        // pair stays verbatim for validation to reject.
+        let out = merged_security(
+            &json!({ "security": { "type": "tls", "pin-sha256": pin_a } }),
+            &json!({ "type": "tls" }),
+        );
+        assert_eq!(out["certFingerprint"], pin_a, "{out}");
+        assert!(out.get("pin-sha256").is_none(), "{out}");
+        let out = merged_security(
+            &json!({ "security": { "type": "tls",
+                                   "certFingerprint": pin_a,
+                                   "pcs": pin_a.to_uppercase() } }),
+            &json!({ "type": "tls" }),
+        );
+        assert_eq!(out["certFingerprint"], pin_a, "{out}");
+        assert!(out.get("pcs").is_none(), "{out}");
+        let out = merged_security(
+            &json!({ "security": { "type": "tls",
+                                   "certFingerprint": pin_a,
+                                   "pcs": pin_b } }),
+            &json!({ "type": "tls" }),
+        );
+        assert_eq!(out["certFingerprint"], pin_a, "{out}");
+        assert_eq!(out["pcs"], pin_b, "{out}");
+        // Explicit SPKI clear removes every spelling and does
+        // not resurrect the stored pin.
+        let out = merged_security(
+            &json!({ "security": { "type": "tls",
+                                   "certPublicKeyFingerprint": null } }),
+            &cur,
+        );
+        for key in CERT_PUBLIC_KEY_FINGERPRINT_KEYS {
+            assert!(out.get(key).is_none(), "{key}: {out}");
+        }
+        // Create-path normalization: alias-only becomes
+        // canonical for both pin groups.
+        let mut sec = json!({
+            "type": "tls", "certificate_sha256": pin_a,
+            "certificate_public_key_sha256": spki,
+        });
+        normalize_security_pin_aliases(&mut sec);
+        assert_eq!(sec["certFingerprint"], pin_a, "{sec}");
+        assert_eq!(sec["certPublicKeyFingerprint"], spki, "{sec}");
+        assert!(sec.get("certificate_sha256").is_none(), "{sec}");
+        assert!(
+            sec.get("certificate_public_key_sha256").is_none(),
+            "{sec}"
+        );
     }
 
     #[test]
