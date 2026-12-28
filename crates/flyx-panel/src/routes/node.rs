@@ -757,6 +757,43 @@ pub async fn node_billing(State(state): State<AppState>, Json(req): Json<Value>)
     ok_empty()
 }
 
+/// Warning for an agent uninstall whose tune restore was only
+/// partial (`partial: true` in the returned tune status, e.g.
+/// estimated kernel defaults written instead of originals, or
+/// forwarding keys skipped for Docker). The panel used to drop
+/// the agent's response data/message on success, so the delete
+/// reported a clean uninstall while tuned sysctls may not have
+/// been restored to their original values. `None` when the
+/// restore was complete (or an older agent reported nothing).
+fn uninstall_tune_partial_warning(data: Option<&Value>, message: &str) -> Option<String> {
+    let partial = data
+        .and_then(|d| d.get("partial"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !partial && !message.contains("部分恢复") {
+        return None;
+    }
+    let notes: Vec<String> = data
+        .and_then(|d| d.get("notes"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| n.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut warning = "agent 卸载时内核调优为部分恢复（partial），部分参数未恢复为原值或被跳过，卸载后请在该机核查 sysctl 现值"
+        .to_string();
+    if !notes.is_empty() {
+        warning.push_str("：");
+        warning.push_str(&notes.join("；"));
+    }
+    Some(warning.chars().take(512).collect())
+}
+
 pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let is_external = state
@@ -779,19 +816,32 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
     }
     let mut outcome = if is_external { "none" } else { "done" };
     let mut nft_clear_error: Option<String> = None;
+    let mut tune_partial = false;
+    let mut warnings: Vec<String> = Vec::new();
     if uninstall && state.ws.is_node_online(id).await {
         match state
             .ws
             .send_command(id, "UninstallAgent", json!({}), Duration::from_secs(10))
             .await
         {
-            Ok(resp) if resp.success => {}
+            Ok(resp) if resp.success => {
+                // Surface a partial tune restore instead of
+                // reporting a clean uninstall.
+                if let Some(w) =
+                    uninstall_tune_partial_warning(resp.data.as_ref(), &resp.message)
+                {
+                    tune_partial = true;
+                    warnings.push(w);
+                }
+            }
             Ok(resp) => {
                 outcome = "pending";
+                warnings.push(format!("agent 卸载未完成：{}", resp.message));
                 nft_clear_error = Some(resp.message);
             }
             Err(e) => {
                 outcome = "pending";
+                warnings.push(format!("agent 卸载未完成：{e}"));
                 nft_clear_error = Some(e.to_string());
             }
         }
@@ -803,6 +853,9 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
         // about to forget.
         if let Err(e) = clear_node_nftables(&state, id).await {
             tracing::warn!(node_id = id, %e, "clear node nftables on delete failed");
+            warnings.push(format!(
+                "清理该节点 nft 规则失败，agent 上可能残留转发/防火墙/内核规则：{e}"
+            ));
             nft_clear_error = Some(e.to_string());
         }
     }
@@ -829,7 +882,12 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
     // re-sync so its IPs stop being allowed.
     crate::routes::firewall::spawn_sync_firewalls_referencing_node(state.clone(), id);
     state.invalidate_public_status_cache().await;
-    ok(json!({ "uninstall": outcome, "nftClearError": nft_clear_error }))
+    ok(json!({
+        "uninstall": outcome,
+        "tunePartial": tune_partial,
+        "nftClearError": nft_clear_error,
+        "warnings": warnings,
+    }))
 }
 
 pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -841,6 +899,8 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
     let mut pending = 0i64;
     let mut clear_failed = 0i64;
     let mut clear_errors: Vec<String> = Vec::new();
+    let mut tune_partial = 0i64;
+    let mut warnings: Vec<String> = Vec::new();
 
     for id in ids {
         if uninstall && state.ws.is_node_online(id).await {
@@ -849,16 +909,28 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
                 .send_command(id, "UninstallAgent", json!({}), Duration::from_secs(8))
                 .await
             {
-                Ok(resp) if resp.success => uninstalled += 1,
+                Ok(resp) if resp.success => {
+                    uninstalled += 1;
+                    // Surface a partial tune restore per node
+                    // instead of counting a clean uninstall.
+                    if let Some(w) =
+                        uninstall_tune_partial_warning(resp.data.as_ref(), &resp.message)
+                    {
+                        tune_partial += 1;
+                        warnings.push(format!("节点 {id}: {w}"));
+                    }
+                }
                 Ok(resp) => {
                     pending += 1;
                     clear_failed += 1;
                     clear_errors.push(format!("节点 {id}: {}", resp.message));
+                    warnings.push(format!("节点 {id}: agent 卸载未完成：{}", resp.message));
                 }
                 Err(e) => {
                     pending += 1;
                     clear_failed += 1;
                     clear_errors.push(format!("节点 {id}: {e}"));
+                    warnings.push(format!("节点 {id}: agent 卸载未完成：{e}"));
                 }
             }
         } else if uninstall {
@@ -868,6 +940,9 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
                 tracing::warn!(node_id = id, %e, "clear node nftables on batch delete failed");
                 clear_failed += 1;
                 clear_errors.push(format!("节点 {id}: {e}"));
+                warnings.push(format!(
+                    "节点 {id}: 清理 nft 规则失败，agent 上可能残留转发/防火墙/内核规则：{e}"
+                ));
             }
         }
         let mut was_deleted = false;
@@ -913,6 +988,8 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
         "pending": pending,
         "clearFailed": clear_failed,
         "clearErrors": clear_errors,
+        "tunePartial": tune_partial,
+        "warnings": warnings,
         "unsupported": 0
     }))
 }
@@ -2934,6 +3011,28 @@ pub async fn node_rollback(
 #[cfg(test)]
 mod upgrade_tests {
     use super::*;
+
+    #[test]
+    fn uninstall_tune_partial_warning_surfaces_partial_only() {
+        // Partial restore with notes: warning carries them.
+        let data = json!({
+            "partial": true,
+            "notes": ["以下 2 个参数无快照记录，已写入内核默认推定值", ""],
+        });
+        let w = uninstall_tune_partial_warning(Some(&data), "正在卸载 agent").unwrap();
+        assert!(w.contains("partial"), "{w}");
+        assert!(w.contains("内核默认推定值"), "{w}");
+        // Complete restore: no warning.
+        let data = json!({ "partial": false, "notes": ["已按快照写回"] });
+        assert!(uninstall_tune_partial_warning(Some(&data), "正在卸载 agent").is_none());
+        // Older agent without data: message note still surfaces.
+        assert!(uninstall_tune_partial_warning(
+            None,
+            "正在卸载 agent（内核调优为部分恢复，详见调优状态）"
+        )
+        .is_some());
+        assert!(uninstall_tune_partial_warning(None, "正在卸载 agent").is_none());
+    }
 
     #[test]
     fn version_and_release_parsing() {

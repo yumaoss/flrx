@@ -548,13 +548,13 @@ impl KernelNftManager {
         self.mu.lock().await.applied_protection
     }
 
-    pub async fn read_counters(&self) -> (Vec<KernelCounter>, String, bool, String) {
-        // Hold mu across capture+merge so a concurrent sync settle
-        // cannot interleave and double-count or lose a tail.
-        let mut guard = self.mu.lock().await;
-        // External flush self-heal: restore the last applied script if
-        // the table vanished or was flushed empty (throttled; counters
-        // are settled first so totals stay monotonic).
+    /// External-flush self-heal / residual delete, with `mu`
+    /// already held (so a concurrent sync settle cannot
+    /// interleave): restore the last applied script if the table
+    /// vanished or was flushed empty (throttled; counters are
+    /// settled first so totals stay monotonic), or delete a
+    /// residual table when no script should be applied.
+    async fn heal_locked(&self, guard: &mut NftKernelState) {
         if !guard
             .last_heal_attempt
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
@@ -571,26 +571,26 @@ impl KernelNftManager {
                     Err(_) => false,
                 };
                 if !healthy {
-                guard.last_heal_attempt = Some(std::time::Instant::now());
-                let captured = self.capture_raw_counters().await.unwrap_or_default();
-                let script = guard.applied_script.clone();
-                match self.executor.run(Some(&script), &["-f", "-"]).await {
-                    Ok(_) => {
-                        warn!("flyx_kernel table was missing/empty; re-applied last script (external flush self-heal)");
-                        settle_kernel_counters(&mut guard.counters, &captured);
-                        guard.epoch = random_epoch();
-                        if let Err(err) = self.persist_locked(&mut guard) {
-                            warn!(%err, "failed to persist kernel nft state after self-heal");
+                    guard.last_heal_attempt = Some(std::time::Instant::now());
+                    let captured = self.capture_raw_counters().await.unwrap_or_default();
+                    let script = guard.applied_script.clone();
+                    match self.executor.run(Some(&script), &["-f", "-"]).await {
+                        Ok(_) => {
+                            warn!("flyx_kernel table was missing/empty; re-applied last script (external flush self-heal)");
+                            settle_kernel_counters(&mut guard.counters, &captured);
+                            guard.epoch = random_epoch();
+                            if let Err(err) = self.persist_locked(&mut *guard) {
+                                warn!(%err, "failed to persist kernel nft state after self-heal");
+                            }
+                        }
+                        Err(err) => {
+                            warn!(%err, "failed to self-heal flyx_kernel table after external flush");
+                            *self.last_error.lock().await = format!(
+                                "检测到内核 nft 表缺失/为空且自动恢复失败: {err}"
+                            );
                         }
                     }
-                    Err(err) => {
-                        warn!(%err, "failed to self-heal flyx_kernel table after external flush");
-                        *self.last_error.lock().await = format!(
-                            "检测到内核 nft 表缺失/为空且自动恢复失败: {err}"
-                        );
                     }
-                }
-                }
             } else if let Ok(_out) = &listing {
                 // Residual table with no desired applied script
                 // (all kernels stopped/removed, or a clear that
@@ -607,7 +607,7 @@ impl KernelNftManager {
                     Ok(_) => {
                         warn!("deleted residual flyx_kernel table with no desired rules");
                         settle_kernel_counters(&mut guard.counters, &captured);
-                        if let Err(err) = self.persist_locked(&mut guard) {
+                        if let Err(err) = self.persist_locked(&mut *guard) {
                             warn!(%err, "failed to persist kernel nft state after residual delete");
                         }
                     }
@@ -619,6 +619,23 @@ impl KernelNftManager {
                 }
             }
         }
+    }
+
+    /// Periodic reconciliation on the agent's own 60s cadence,
+    /// independent of panel connectivity. Previously the heal
+    /// only ran inside the panel-driven `read_counters`, so an
+    /// external flush (or a residual guard table) during a panel
+    /// outage stayed unenforced / enforcing until reconnect.
+    pub async fn reconcile_periodic(&self) {
+        let mut guard = self.mu.lock().await;
+        self.heal_locked(&mut guard).await;
+    }
+
+    pub async fn read_counters(&self) -> (Vec<KernelCounter>, String, bool, String) {
+        // Hold mu across capture+merge so a concurrent sync settle
+        // cannot interleave and double-count or lose a tail.
+        let mut guard = self.mu.lock().await;
+        self.heal_locked(&mut guard).await;
         let epoch = guard.epoch.clone();
         let last_err = self.last_error.lock().await.clone();
         match self.capture_raw_counters().await {
@@ -2036,6 +2053,13 @@ search localdomain
         *exec.flushed.lock().unwrap() = true;
         let _ = mgr.read_counters().await;
         assert_eq!(*exec.applies.lock().unwrap(), 3);
+        assert!(!*exec.flushed.lock().unwrap());
+        // Flush again: the panel-independent periodic reconcile
+        // self-heals without any counter read.
+        *exec.flushed.lock().unwrap() = true;
+        mgr.mu.lock().await.last_heal_attempt = None;
+        mgr.reconcile_periodic().await;
+        assert_eq!(*exec.applies.lock().unwrap(), 4);
         assert!(!*exec.flushed.lock().unwrap());
         // Remove clears protection state.
         mgr.remove().await.unwrap();

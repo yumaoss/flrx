@@ -463,6 +463,17 @@ export function NodeFirewallModal({
     }));
   };
 
+  const showFirewallWarnings = (warnings?: string[]) => {
+    if (warnings?.length) {
+      const shown = warnings.slice(0, 5);
+      const rest = warnings.length - shown.length;
+      toast(shown.join("\n") + (rest > 0 ? `\n…另有 ${rest} 条提示` : ""), {
+        icon: "⚠️",
+        duration: 10000,
+      });
+    }
+  };
+
   const handlePreview = async () => {
     if (!node) return;
     setPreviewLoading(true);
@@ -475,6 +486,7 @@ export function NodeFirewallModal({
       }
       setPreviewScript(res.data.script);
       setPreviewSshCovered(res.data.sshCovered);
+      showFirewallWarnings(res.data.warnings);
       setPreviewOpen(true);
     } catch {
       toast.error("请求预览失败");
@@ -518,6 +530,7 @@ export function NodeFirewallModal({
         return;
       }
       setPreviewScript(res.data.script ?? "");
+      showFirewallWarnings(res.data.warnings);
       const apply = res.data.apply;
       if (apply.pendingConfirm && apply.confirmToken && apply.rollbackAtMs) {
         setPendingToken(apply.confirmToken);
@@ -557,6 +570,7 @@ export function NodeFirewallModal({
       setRollbackAtMs(null);
       onStatusChangeRef.current?.(node.id, true);
       toast.success("防火墙规则已确认并持久化（重启后自动恢复）");
+      showFirewallWarnings(res.data?.warnings);
       await fetchStatus(node.id, true);
     } catch {
       toast.error("确认请求失败");

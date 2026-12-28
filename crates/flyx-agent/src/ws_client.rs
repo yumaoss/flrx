@@ -402,6 +402,7 @@ pub async fn run_agent(
     let dns_handle = {
         let nft_bg = nft.clone();
         let firewall_bg = firewall.clone();
+        let kernel_bg = kernel.clone();
         let mut sd = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut dns_tick = interval(Duration::from_secs(60));
@@ -414,11 +415,19 @@ pub async fn run_agent(
                     _ = dns_tick.tick() => {
                         if *sd.borrow() { break; }
                         nft_bg.refresh_dns_if_changed().await;
-                        // Periodic host-firewall reconciliation:
-                        // heal a flushed flyx_fw, delete a residual
-                        // table with no confirmed plan, even while
-                        // the panel is disconnected.
+                        // Periodic reconciliation of every FLYX
+                        // nft table, even while the panel is
+                        // disconnected: host firewall (heal a
+                        // flushed flyx_fw, delete a residual table
+                        // with no confirmed plan), forward + quota
+                        // tables, and the kernel table. The
+                        // forward/kernel heals previously only ran
+                        // on panel-driven counter collects, so an
+                        // external flush during a panel outage
+                        // stayed down until reconnect.
                         firewall_bg.reconcile_periodic().await;
+                        nft_bg.reconcile_periodic().await;
+                        kernel_bg.reconcile_kernel_nft_periodic().await;
                     }
                 }
             }
@@ -1071,9 +1080,10 @@ async fn dispatch_command(
             },
             Err(e) => err_resp("FirewallConfirmResponse", format!("参数错误: {e}"), cmd.request_id),
         },
-        "FirewallRollback" => {
-            let req = serde_json::from_value::<FirewallRollbackRequest>(cmd.data).unwrap_or_default();
-            match firewall.rollback(req.token.as_deref()).await {
+        "FirewallRollback" => match serde_json::from_value::<FirewallRollbackRequest>(cmd.data) {
+            // A malformed payload must not degrade to a
+            // token-less rollback of whatever change is pending.
+            Ok(req) => match firewall.rollback(req.token.as_deref()).await {
                 Ok(rolled) => ok_resp(
                     "FirewallRollbackResponse",
                     if rolled { "已回滚防火墙变更" } else { "当前无待确认变更" },
@@ -1081,8 +1091,13 @@ async fn dispatch_command(
                     cmd.request_id,
                 ),
                 Err(e) => err_resp("FirewallRollbackResponse", e.to_string(), cmd.request_id),
-            }
-        }
+            },
+            Err(e) => err_resp(
+                "FirewallRollbackResponse",
+                format!("参数错误: {e}"),
+                cmd.request_id,
+            ),
+        },
         "FirewallTakeoverExternal" => match serde_json::from_value::<FirewallTakeoverRequest>(cmd.data) {
             Ok(req) => match firewall.takeover_external(&req.target).await {
                 Ok(probe) => ok_resp(
@@ -1158,13 +1173,21 @@ async fn dispatch_command(
             Err(e) => err_resp("ServiceMonitorCheckResponse", format!("参数错误: {e}"), cmd.request_id),
         },
         "TuneStatus" => ok_resp("TuneStatusResponse", "ok", Some(tune::get_tune_status()), cmd.request_id),
-        "TuneApply" | "TuneStart" => {
-            let req = serde_json::from_value::<TuneApplyRequest>(cmd.data).unwrap_or_default();
-            match tune::apply_tune(req).await {
+        "TuneApply" | "TuneStart" => match serde_json::from_value::<TuneApplyRequest>(cmd.data) {
+            // A malformed payload must not degrade to the
+            // default (empty-profile) tune and report success:
+            // the operator's requested profile/sysctl would
+            // silently not be what got applied.
+            Ok(req) => match tune::apply_tune(req).await {
                 Ok(v) => ok_resp("TuneApplyResponse", "内核参数已应用", Some(v), cmd.request_id),
                 Err(e) => err_resp("TuneApplyResponse", e, cmd.request_id),
-            }
-        }
+            },
+            Err(e) => err_resp(
+                "TuneApplyResponse",
+                format!("参数错误: {e}"),
+                cmd.request_id,
+            ),
+        },
         "TuneRestore" => match tune::restore_tune().await {
             Ok(v) => ok_resp("TuneRestoreResponse", "已恢复默认内核参数", Some(v), cmd.request_id),
             Err(e) => err_resp("TuneRestoreResponse", e, cmd.request_id),
@@ -1422,6 +1445,74 @@ mod tests {
         assert!(command_timeout("KernelApply") > command_timeout("TcpPing"));
         assert_eq!(response_type("TcpPing"), "TcpPingResponse");
         assert_eq!(response_type("info_request"), "info_response");
+    }
+
+    #[tokio::test]
+    async fn malformed_tune_and_rollback_payloads_error_not_default() {
+        // Parse failure must not degrade to the default request:
+        // TuneApply would apply the empty-profile tune and report
+        // success, FirewallRollback would roll back token-less.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-agent-parse-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nft = NftForwardManager::new(&dir);
+        let firewall = FirewallManager::new(&dir);
+        let kernel = KernelManager::new(&dir, None);
+        let metrics = Arc::new(std::sync::Mutex::new(MetricsCollector::new()));
+        for (cmd_type, data, resp_type) in [
+            ("TuneApply", json!({ "profile": 123 }), "TuneApplyResponse"),
+            (
+                "TuneApply",
+                json!({ "profile": "relay", "sysctl": { "net.core.somaxconn": 4096 } }),
+                "TuneApplyResponse",
+            ),
+            (
+                "FirewallRollback",
+                json!({ "token": 123 }),
+                "FirewallRollbackResponse",
+            ),
+        ] {
+            let resp = dispatch_command(
+                WsCommand {
+                    r#type: cmd_type.into(),
+                    data,
+                    request_id: Some("r-parse".into()),
+                },
+                &nft,
+                &firewall,
+                &kernel,
+                &metrics,
+                None,
+            )
+            .await;
+            assert!(!resp.success, "{cmd_type} malformed must fail: {resp:?}");
+            assert_eq!(resp.r#type, resp_type);
+            assert!(resp.message.contains("参数错误"), "{resp:?}");
+        }
+        // A well-formed token-less rollback still parses (panel
+        // sends {} when no token is known) and reports no pending
+        // change instead of a parameter error.
+        let resp = dispatch_command(
+            WsCommand {
+                r#type: "FirewallRollback".into(),
+                data: json!({}),
+                request_id: None,
+            },
+            &nft,
+            &firewall,
+            &kernel,
+            &metrics,
+            None,
+        )
+        .await;
+        assert!(resp.success, "{resp:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

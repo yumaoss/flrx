@@ -1141,6 +1141,9 @@ export interface NodeFirewallPreviewResult {
   managedPorts: FirewallManagedPort[];
   hasActiveForwards: boolean;
   sshCovered: boolean;
+  /** Source-resolution warnings, incl. a referenced node with
+   * no IPs beside literal sources (partial fail-open). */
+  warnings?: string[];
 }
 
 export interface NodeFirewallApplyResult {
@@ -1150,6 +1153,9 @@ export interface NodeFirewallApplyResult {
     confirmToken?: string | null;
     rollbackAtMs?: number | null;
     rollbackInSecs?: number | null;
+    warning?: string | null;
   };
   script: string;
+  /** Same warning set as preview, merged with agent warnings. */
+  warnings?: string[];
 }

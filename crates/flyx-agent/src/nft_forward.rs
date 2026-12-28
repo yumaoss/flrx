@@ -860,6 +860,19 @@ impl NftForwardManager {
         self.mu.lock().await.ip_forward_warning = join_warnings(&warnings);
     }
 
+    /// Periodic reconciliation on the agent's own 60s cadence,
+    /// independent of panel connectivity: heal a flushed/residual
+    /// forward (`flyx`) or quota (`flyx_quota`) table and recheck
+    /// forward-drop / ip_forward warnings. Previously this only
+    /// ran on the panel-driven collect cadence, so an external
+    /// flush while the panel was disconnected left forwarding /
+    /// quota enforcement down (or a residual table enforcing)
+    /// until reconnect.
+    pub async fn reconcile_periodic(&self) {
+        self.heal_external_flush_if_needed().await;
+        self.recheck_warnings_if_due().await;
+    }
+
     pub async fn collect_counters(&self) -> NftForwardCollectResponse {
         // External flush self-heal on the telemetry cadence: if the
         // desired plan's table (or the quota table) vanished or was
@@ -2853,6 +2866,55 @@ mod tests {
             *mock.table_applied.lock().unwrap(),
             "collect must re-apply the desired plan after external flush"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconcile_periodic_heals_forward_and_quota_without_collect() {
+        // Panel-disconnected cadence: no collect_counters call,
+        // the periodic reconcile alone must restore a flushed
+        // forward + quota table, and delete residual tables
+        // when no plan is desired.
+        let dir = std::env::temp_dir().join(format!("flyx-nft-periodic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false)]))
+            .await
+            .unwrap();
+        mgr.set_blocked(10001, true).await.unwrap();
+        assert!(*mock.table_applied.lock().unwrap());
+        assert!(*mock.quota_exists.lock().unwrap());
+        // External flush of both tables while panel is away.
+        *mock.table_applied.lock().unwrap() = false;
+        *mock.quota_exists.lock().unwrap() = false;
+        mgr.mu.lock().await.last_heal_attempt = None;
+        mgr.reconcile_periodic().await;
+        assert!(
+            *mock.table_applied.lock().unwrap(),
+            "periodic reconcile must re-apply the forward table"
+        );
+        assert!(
+            *mock.quota_exists.lock().unwrap(),
+            "periodic reconcile must re-apply the quota table"
+        );
+        assert!(mock.blocked_ports.lock().unwrap().contains(&10001));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Residual tables with no desired plan are deleted, not
+        // left enforcing.
+        let dir = std::env::temp_dir().join(format!("flyx-nft-periodic-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        *mock.table_applied.lock().unwrap() = true;
+        *mock.quota_exists.lock().unwrap() = true;
+        mock.blocked_ports.lock().unwrap().push(10001);
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.reconcile_periodic().await;
+        assert!(!*mock.table_applied.lock().unwrap(), "residual flyx deleted");
+        assert!(!*mock.quota_exists.lock().unwrap(), "residual flyx_quota deleted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
