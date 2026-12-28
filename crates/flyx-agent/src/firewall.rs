@@ -4,9 +4,9 @@ use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use flyx_common::crypto::constant_time_eq;
 use flyx_common::firewall::{
-    config_allows_any_ssh_port, render_firewall_script, validate_firewall_plan,
-    FirewallApplyResult, FirewallHostProbe, FirewallPlan, MAX_CONFIRM_TIMEOUT_SECS,
-    MIN_CONFIRM_TIMEOUT_SECS,
+    config_allows_any_ssh_port, parse_cidr_or_ip, parse_port_expr, render_firewall_script,
+    validate_firewall_plan, FirewallApplyResult, FirewallHostProbe, FirewallPlan,
+    MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -71,16 +71,18 @@ impl FirewallManager {
     /// Re-apply the last confirmed firewall plan on agent startup so protection
     /// survives host reboots immediately, even before the panel reconnects.
     /// Unconfirmed plans are never persisted, so a reboot during a bad change
-    /// automatically restores the previous confirmed state.
+    /// automatically restores the previous confirmed state. When there is no
+    /// confirmed *enabled* plan, any residual `flyx_fw` table is deleted: a
+    /// candidate applied before an agent restart (never confirmed, so its
+    /// rollback timer died with the old process) must not keep enforcing
+    /// rules nobody confirmed.
     pub async fn restore_on_startup(&self) {
         let _guard = self.apply_mu.lock().await;
         let plan_opt = { self.runtime.lock().await.confirmed_plan.clone() };
-        let Some(plan) = plan_opt else {
+        let Some(plan) = plan_opt.filter(|p| p.config.enabled) else {
+            self.delete_residual_table_on_startup().await;
             return;
         };
-        if !plan.config.enabled {
-            return;
-        }
         match render_firewall_script(&plan) {
             Ok(script) => {
                 if let Err(e) = self.executor.run(Some(&script), &["-f", "-"]).await {
@@ -88,12 +90,45 @@ impl FirewallManager {
                     self.runtime.lock().await.last_error = format!("启动恢复防火墙失败: {e}");
                 } else {
                     info!("restored persisted flyx_fw host firewall on startup");
-                    self.runtime.lock().await.last_error.clear();
+                    let warning = self.cleanup_new_drop_flows(None, &plan).await;
+                    self.runtime.lock().await.last_error = warning.unwrap_or_default();
                 }
             }
             Err(e) => {
                 warn!(%e, "invalid persisted firewall plan skipped on startup");
                 self.runtime.lock().await.last_error = format!("持久化防火墙规则无效: {e}");
+            }
+        }
+    }
+
+    /// Delete a residual `flyx_fw` table when no confirmed enabled plan
+    /// exists. Only a table that is actually present (or a permission
+    /// failure that prevents even checking) is surfaced; hosts without
+    /// nftables and without a table stay quiet.
+    async fn delete_residual_table_on_startup(&self) {
+        match self.executor.run(None, &["list", "tables"]).await {
+            Ok(out) => {
+                let (active, _) = parse_nft_tables(&out);
+                if !active {
+                    return;
+                }
+                match self.executor.run(Some(FLYX_FW_DELETE_SCRIPT), &["-f", "-"]).await {
+                    Ok(_) => {
+                        info!("deleted residual unconfirmed flyx_fw table on startup");
+                    }
+                    Err(e) => {
+                        warn!(%e, "failed to delete residual flyx_fw table on startup");
+                        self.runtime.lock().await.last_error =
+                            format!("启动清理残留未确认防火墙表失败: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                if nft_permission_denied(&e.to_string()) {
+                    warn!(%e, "cannot check for residual flyx_fw table on startup: permission denied");
+                    self.runtime.lock().await.last_error =
+                        format!("无 nftables 权限（需要 CAP_NET_ADMIN），无法检查/清理残留防火墙表: {e}");
+                }
             }
         }
     }
@@ -107,13 +142,30 @@ impl FirewallManager {
             Err(_) => (false, String::new()),
         };
 
-        let (table_active, other_nft_tables, has_ufw_nft_chain) = if nft_available {
-            let tables_out = self
-                .executor
-                .run(None, &["list", "tables"])
-                .await
-                .unwrap_or_default();
-            let (active, others) = parse_nft_tables(&tables_out);
+        // `nft -v` only proves the binary exists. Listing tables is the
+        // capability check: without CAP_NET_ADMIN it fails, and the probe
+        // must report that instead of a clean-looking empty host.
+        let mut nft_permission_ok = nft_available;
+        let mut probe_error = String::new();
+        let (mut table_active, other_nft_tables, has_ufw_nft_chain) = if nft_available {
+            let tables_out = match self.executor.run(None, &["list", "tables"]).await {
+                Ok(out) => out,
+                Err(e) => {
+                    if nft_permission_denied(&e.to_string()) {
+                        nft_permission_ok = false;
+                        probe_error = format!(
+                            "无 nftables 权限（需要 CAP_NET_ADMIN），宿主防火墙无法读取/应用: {e}"
+                        );
+                    } else {
+                        probe_error = format!("读取 nftables 表列表失败: {e}");
+                    }
+                    String::new()
+                }
+            };
+            let (present, others) = parse_nft_tables(&tables_out);
+            // A table that exists but was externally flushed (no chains)
+            // enforces nothing: it must not count as active.
+            let active = present && self.flyx_fw_table_healthy().await;
             let mut has_ufw_chain = false;
             for (fam, tbl) in [("ip", "filter"), ("inet", "filter")] {
                 if others.iter().any(|t| t == &format!("{fam} {tbl}")) {
@@ -198,12 +250,38 @@ impl FirewallManager {
             )
         });
 
+        // External flush self-heal: a confirmed enabled plan whose table
+        // vanished (or was flushed empty) is re-applied on probe, so the
+        // host does not stay unprotected until the next panel sync.
+        if nft_available && nft_permission_ok && !table_active {
+            let (healed, heal_error) = self.heal_confirmed_table().await;
+            if healed {
+                table_active = true;
+            } else if let Some(e) = heal_error {
+                if probe_error.is_empty() {
+                    probe_error = e;
+                }
+            }
+        } else if nft_available && nft_permission_ok && table_active {
+            // Residual table with no confirmed enabled plan and no
+            // pending change (e.g. candidate from before a restart
+            // that startup cleanup could not delete): remove it so
+            // unconfirmed rules do not keep enforcing.
+            if self.delete_residual_table_if_unconfirmed().await {
+                table_active = false;
+            }
+        }
+
         let rt = self.runtime.lock().await;
-        let confirmed = rt
-            .confirmed_plan
-            .as_ref()
-            .is_some_and(|p| p.config.enabled)
+        // Confirmed means the confirmed rules are actually live in the
+        // kernel, not merely remembered by the agent.
+        let confirmed = table_active
+            && rt
+                .confirmed_plan
+                .as_ref()
+                .is_some_and(|p| p.config.enabled)
             && rt.pending.is_none();
+        let has_confirmed_state = rt.confirmed_plan.is_some();
         let (pending_confirm, confirm_token, rollback_at_ms, active_config) = match &rt.pending {
             Some(p) => (
                 true,
@@ -244,8 +322,111 @@ impl FirewallManager {
             firewalld_active,
             other_nft_tables,
             can_takeover_external,
-            last_error: rt.last_error.clone(),
+            nft_permission_ok,
+            has_confirmed_state: Some(has_confirmed_state),
+            last_error: if rt.last_error.is_empty() {
+                probe_error
+            } else if probe_error.is_empty() || rt.last_error.contains(&probe_error) {
+                rt.last_error.clone()
+            } else {
+                format!("{}; {probe_error}", rt.last_error)
+            },
             active_config,
+        }
+    }
+
+    /// Whether `table inet flyx_fw` exists *and* still carries its input
+    /// chain (an externally flushed table exists but enforces nothing).
+    async fn flyx_fw_table_healthy(&self) -> bool {
+        match self
+            .executor
+            .run(None, &["list", "table", "inet", "flyx_fw"])
+            .await
+        {
+            Ok(out) => out.contains("chain input"),
+            Err(_) => false,
+        }
+    }
+
+    /// Re-apply the confirmed enabled plan when its table is missing or
+    /// flushed empty. Returns `(table_now_active, error_to_surface)`.
+    /// No-op (false, None) when a change is pending confirmation or no
+    /// confirmed enabled plan exists.
+    async fn heal_confirmed_table(&self) -> (bool, Option<String>) {
+        let _guard = self.apply_mu.lock().await;
+        let plan = {
+            let rt = self.runtime.lock().await;
+            if rt.pending.is_some() {
+                return (false, None);
+            }
+            match &rt.confirmed_plan {
+                Some(p) if p.config.enabled => p.clone(),
+                _ => return (false, None),
+            }
+        };
+        if self.flyx_fw_table_healthy().await {
+            return (true, None);
+        }
+        let script = match render_firewall_script(&plan) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("已确认防火墙规则无效，无法自动恢复: {e}");
+                self.runtime.lock().await.last_error = msg.clone();
+                return (false, Some(msg));
+            }
+        };
+        match self.executor.run(Some(&script), &["-f", "-"]).await {
+            Ok(_) => {
+                warn!("flyx_fw table was missing/empty; re-applied confirmed plan (external flush self-heal)");
+                let warning = self.cleanup_new_drop_flows(None, &plan).await;
+                if let Some(w) = warning {
+                    self.runtime.lock().await.last_error = w;
+                }
+                (true, None)
+            }
+            Err(e) => {
+                let msg = format!("检测到 flyx_fw 表缺失/为空且自动恢复失败: {e}");
+                warn!(%e, "failed to self-heal flyx_fw table after external flush");
+                self.runtime.lock().await.last_error = msg.clone();
+                (false, Some(msg))
+            }
+        }
+    }
+
+    /// Delete `flyx_fw` when neither a confirmed enabled plan nor a
+    /// pending change justifies its existence. Returns true when the
+    /// table was deleted.
+    async fn delete_residual_table_if_unconfirmed(&self) -> bool {
+        let _guard = self.apply_mu.lock().await;
+        {
+            let rt = self.runtime.lock().await;
+            if rt.pending.is_some()
+                || rt
+                    .confirmed_plan
+                    .as_ref()
+                    .is_some_and(|p| p.config.enabled)
+            {
+                return false;
+            }
+        }
+        if !self.flyx_fw_table_healthy().await {
+            return false;
+        }
+        match self
+            .executor
+            .run(Some(FLYX_FW_DELETE_SCRIPT), &["-f", "-"])
+            .await
+        {
+            Ok(_) => {
+                warn!("deleted residual flyx_fw table with no confirmed plan");
+                true
+            }
+            Err(e) => {
+                warn!(%e, "failed to delete residual flyx_fw table");
+                self.runtime.lock().await.last_error =
+                    format!("清理残留未确认防火墙表失败: {e}");
+                false
+            }
         }
     }
 
@@ -273,6 +454,17 @@ impl FirewallManager {
             .run(Some(&script), &["-c", "-f", "-"])
             .await
             .map_err(|e| anyhow!("nftables 规则预检失败: {e}"))?;
+
+        // Effective plan before this apply (pending candidate wins over
+        // confirmed): newly added drop rules are diffed against it so
+        // established flows matching them can be conntrack-cleaned.
+        let old_effective: Option<FirewallPlan> = {
+            let rt = self.runtime.lock().await;
+            match &rt.pending {
+                Some(p) => Some(p.candidate_plan.clone()),
+                None => rt.confirmed_plan.clone(),
+            }
+        };
 
         // Disabling firewall: cancel any pending rollback, delete table, persist disabled state.
         if !plan.config.enabled {
@@ -312,9 +504,12 @@ impl FirewallManager {
                 .run(Some(&script), &["-f", "-"])
                 .await
                 .map_err(|e| anyhow!("应用防火墙规则失败: {e}"))?;
+            let cleanup_warning = self
+                .cleanup_new_drop_flows(old_effective.as_ref(), &plan)
+                .await;
             let mut rt = self.runtime.lock().await;
             rt.confirmed_plan = Some(plan);
-            rt.last_error.clear();
+            rt.last_error = cleanup_warning.unwrap_or_default();
             let snapshot = PersistedFirewallState {
                 confirmed_plan: rt.confirmed_plan.clone(),
             };
@@ -347,6 +542,9 @@ impl FirewallManager {
             .run(Some(&script), &["-f", "-"])
             .await
             .map_err(|e| anyhow!("应用防火墙规则失败: {e}"))?;
+        let cleanup_warning = self
+            .cleanup_new_drop_flows(old_effective.as_ref(), &plan)
+            .await;
 
         let token = random_token_hex();
         let rollback_at_ms = Utc::now().timestamp_millis() + (timeout_secs as i64) * 1000;
@@ -369,7 +567,7 @@ impl FirewallManager {
             rollback_at_ms,
             abort_handle: handle.abort_handle(),
         });
-        rt.last_error.clear();
+        rt.last_error = cleanup_warning.unwrap_or_default();
 
         Ok(FirewallApplyResult {
             applied: true,
@@ -397,6 +595,23 @@ impl FirewallManager {
                 pending.candidate_plan.config.clone(),
             )
         };
+        // The candidate table may have been externally flushed during the
+        // confirmation window: never persist a confirmation for rules that
+        // are not actually live. Re-apply first; on failure the pending
+        // state (and its rollback timer) stays intact.
+        let mut cleanup_warning: Option<String> = None;
+        if let Some(candidate) = &snapshot.confirmed_plan {
+            if candidate.config.enabled && !self.flyx_fw_table_healthy().await {
+                let script = render_firewall_script(candidate)?;
+                self.executor
+                    .run(Some(&script), &["-f", "-"])
+                    .await
+                    .map_err(|e| {
+                        anyhow!("确认前检测到防火墙表缺失/为空且重新应用失败，未确认: {e}")
+                    })?;
+                cleanup_warning = self.cleanup_new_drop_flows(None, candidate).await;
+            }
+        }
         // Persist first so a disk error keeps the pending timer alive instead of
         // silently losing confirmation state on restart.
         persist_state(&self.state_path, &snapshot)?;
@@ -404,7 +619,13 @@ impl FirewallManager {
         if let Some(pending) = rt.pending.take() {
             pending.abort_handle.abort();
             rt.confirmed_plan = Some(pending.candidate_plan);
-            rt.last_error.clear();
+            // Keep a conntrack-cleanup warning from apply time visible;
+            // confirming does not retroactively kill those flows.
+            if let Some(w) = cleanup_warning {
+                rt.last_error = w;
+            } else if !rt.last_error.contains("存量连接") {
+                rt.last_error.clear();
+            }
         }
         info!("host firewall configuration confirmed and persisted");
         Ok(confirmed_cfg)
@@ -412,7 +633,7 @@ impl FirewallManager {
 
     pub async fn rollback(&self, token_opt: Option<&str>) -> Result<bool> {
         let _guard = self.apply_mu.lock().await;
-        let rollback_plan = {
+        let (rollback_plan, candidate_plan) = {
             let rt = self.runtime.lock().await;
             let Some(pending) = &rt.pending else {
                 return Ok(false);
@@ -422,39 +643,89 @@ impl FirewallManager {
                     bail!("回滚令牌不匹配");
                 }
             }
-            pending.rollback_plan.clone()
+            (
+                pending.rollback_plan.clone(),
+                pending.candidate_plan.clone(),
+            )
         };
         // Apply rollback before clearing pending state so a transient nft error
         // still allows retrying rollback or letting the dead-man timer retry.
         self.apply_rollback_plan(rollback_plan.as_ref()).await?;
+        let cleanup_warning = match &rollback_plan {
+            Some(plan) => {
+                self.cleanup_new_drop_flows(Some(&candidate_plan), plan)
+                    .await
+            }
+            None => None,
+        };
         let mut rt = self.runtime.lock().await;
         if let Some(pending) = rt.pending.take() {
             pending.abort_handle.abort();
+        }
+        if let Some(w) = cleanup_warning {
+            rt.last_error = w;
         }
         info!("host firewall rolled back to previous confirmed state");
         Ok(true)
     }
 
     async fn execute_timeout_rollback(&self, token: &str) {
-        let _guard = self.apply_mu.lock().await;
-        let rollback_plan = {
-            let mut rt = self.runtime.lock().await;
-            let Some(pending) = &rt.pending else {
-                return;
-            };
-            if !constant_time_eq(pending.token.as_bytes(), token.as_bytes()) {
-                return;
+        self.execute_timeout_rollback_with_delay(token, Duration::from_secs(30))
+            .await;
+    }
+
+    /// Dead-man rollback with retry: a transient nft failure must not
+    /// strand the unconfirmed candidate forever. Pending state is only
+    /// cleared after the rollback actually applies (or a confirm / new
+    /// apply supersedes this token); between attempts the apply lock is
+    /// released so the user can still confirm or roll back manually.
+    async fn execute_timeout_rollback_with_delay(&self, token: &str, retry_delay: Duration) {
+        loop {
+            {
+                let _guard = self.apply_mu.lock().await;
+                let (rollback_plan, candidate_plan) = {
+                    let rt = self.runtime.lock().await;
+                    let Some(pending) = &rt.pending else {
+                        return;
+                    };
+                    if !constant_time_eq(pending.token.as_bytes(), token.as_bytes()) {
+                        return;
+                    }
+                    (
+                        pending.rollback_plan.clone(),
+                        pending.candidate_plan.clone(),
+                    )
+                };
+                warn!("host firewall confirmation timed out; automatically rolling back");
+                match self.apply_rollback_plan(rollback_plan.as_ref()).await {
+                    Ok(()) => {
+                        let cleanup_warning = match &rollback_plan {
+                            Some(plan) => {
+                                self.cleanup_new_drop_flows(Some(&candidate_plan), plan)
+                                    .await
+                            }
+                            None => None,
+                        };
+                        let mut rt = self.runtime.lock().await;
+                        if let Some(pending) = &rt.pending {
+                            if constant_time_eq(pending.token.as_bytes(), token.as_bytes()) {
+                                rt.pending = None;
+                            }
+                        }
+                        rt.last_error = cleanup_warning.unwrap_or_else(|| {
+                            "防火墙变更超时未确认，已自动回滚至上一次确认状态".to_string()
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        warn!(%e, "automatic firewall rollback failed; will retry");
+                        self.runtime.lock().await.last_error = format!(
+                            "自动回滚失败，将自动重试（待确认规则仍在生效）: {e}"
+                        );
+                    }
+                }
             }
-            let pending = rt.pending.take().unwrap();
-            pending.rollback_plan
-        };
-        warn!("host firewall confirmation timed out; automatically rolling back");
-        if let Err(e) = self.apply_rollback_plan(rollback_plan.as_ref()).await {
-            warn!(%e, "automatic firewall rollback failed");
-            self.runtime.lock().await.last_error = format!("自动回滚失败: {e}");
-        } else {
-            self.runtime.lock().await.last_error =
-                "防火墙变更超时未确认，已自动回滚至上一次确认状态".to_string();
+            tokio::time::sleep(retry_delay).await;
         }
     }
 
@@ -552,30 +823,292 @@ esac
         .map_err(|e| anyhow!("外部防火墙接管任务异常: {e}"))??;
 
         // Re-apply flyx_fw right after external firewall shutdown in case
-        // ufw/firewalld teardown touched netfilter hooks.
+        // ufw/firewalld teardown touched netfilter hooks. If this fails the
+        // host may be left with neither firewall: report failure, never a
+        // clean takeover success.
         let script = render_firewall_script(&confirmed_plan)?;
         if let Err(e) = self.executor.run(Some(&script), &["-f", "-"]).await {
             warn!(%e, "re-applying flyx_fw after external firewall takeover failed");
+            let msg = format!(
+                "外部防火墙已停用，但重新应用 flyx_fw 失败，主机当前可能无防火墙防护: {e}"
+            );
+            self.runtime.lock().await.last_error = msg.clone();
+            bail!("{msg}");
+        }
+
+        // Flows established while the external firewall was in charge
+        // must not bypass flyx_fw drop rules after takeover.
+        if let Some(w) = self.cleanup_new_drop_flows(None, &confirmed_plan).await {
+            self.runtime.lock().await.last_error = w;
         }
 
         drop(_guard);
         Ok(self.probe_host().await)
     }
 
+    /// Delete conntrack entries matching drop rules that are new in
+    /// `new_plan` relative to `old_plan`. The input/forward chains accept
+    /// established flows before user rules, so without this a freshly
+    /// added drop rule would not affect already-established connections
+    /// until they time out. Returns a warning to surface (probe
+    /// `last_error`) when cleanup could not be done completely.
+    async fn cleanup_new_drop_flows(
+        &self,
+        old_plan: Option<&FirewallPlan>,
+        new_plan: &FirewallPlan,
+    ) -> Option<String> {
+        let (calls, partial) = conntrack_delete_calls(old_plan, new_plan);
+        if calls.is_empty() && !partial {
+            return None;
+        }
+        let mut problems: Vec<String> = Vec::new();
+        if partial {
+            problems.push("drop 规则范围过大，仅清理了部分端口".to_string());
+        }
+        // Bounded total time: cleanup runs under the apply lock, so a
+        // hanging conntrack must not stall confirm/rollback handling.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        for args in &calls {
+            if std::time::Instant::now() >= deadline {
+                problems.push("conntrack 清理超时，仅清理了部分连接".to_string());
+                break;
+            }
+            let mut cmd = match crate::privs::helper_tokio(
+                "conntrack",
+                crate::privs::MASK_NET_ADMIN,
+            ) {
+                Ok(c) => c,
+                Err(_) => {
+                    problems.push(
+                        "未找到 conntrack 工具，无法清理存量连接".to_string(),
+                    );
+                    break;
+                }
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                cmd.args(args.iter().map(String::as_str))
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            match result {
+                Ok(Ok(output)) if output.status.success() => {}
+                Ok(Ok(output)) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    // conntrack exits non-zero when nothing matched.
+                    if !stderr.contains("0 flow entries") && problems.is_empty() {
+                        problems.push(format!(
+                            "conntrack 清理失败: {}",
+                            stderr.trim().chars().take(160).collect::<String>()
+                        ));
+                    }
+                }
+                Ok(Err(e)) => {
+                    if problems.is_empty() {
+                        problems.push(format!("conntrack 清理失败: {e}"));
+                    }
+                }
+                Err(_) => {
+                    if problems.is_empty() {
+                        problems.push("conntrack 清理超时".to_string());
+                    }
+                }
+            }
+        }
+        if problems.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "新增 drop 规则的存量连接清理未完全完成（{}），已建立连接可能持续到超时",
+                problems.join("; ")
+            ))
+        }
+    }
+
+    /// Remove the host firewall entirely. The kernel table is deleted
+    /// first and any failure is reported with state intact, so a failed
+    /// clear never leaves a live drop table that the agent has forgotten
+    /// (the uninstall path depends on this error to abort).
     pub async fn clear(&self) -> Result<()> {
         let _guard = self.apply_mu.lock().await;
+        if let Err(e) = self
+            .executor
+            .run(Some(FLYX_FW_DELETE_SCRIPT), &["-f", "-"])
+            .await
         {
-            let mut rt = self.runtime.lock().await;
-            if let Some(old) = rt.pending.take() {
-                old.abort_handle.abort();
-            }
-            rt.confirmed_plan = None;
-            rt.last_error.clear();
+            let msg = format!("删除 flyx_fw 防火墙表失败，规则可能仍在生效: {e}");
+            self.runtime.lock().await.last_error = msg.clone();
+            bail!("{msg}");
         }
-        let _ = std::fs::remove_file(&self.state_path);
-        let _ = self.executor.run(Some(FLYX_FW_DELETE_SCRIPT), &["-f", "-"]).await;
+        match std::fs::remove_file(&self.state_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let msg = format!(
+                    "flyx_fw 表已删除，但删除持久化状态失败，重启后可能恢复旧规则: {e}"
+                );
+                self.runtime.lock().await.last_error = msg.clone();
+                bail!("{msg}");
+            }
+        }
+        let mut rt = self.runtime.lock().await;
+        if let Some(old) = rt.pending.take() {
+            old.abort_handle.abort();
+        }
+        rt.confirmed_plan = None;
+        rt.last_error.clear();
         Ok(())
     }
+}
+
+/// Whether an nft error message indicates missing CAP_NET_ADMIN rather
+/// than a missing table/binary.
+pub fn nft_permission_denied(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("operation not permitted")
+        || low.contains("permission denied")
+        || low.contains("you must be root")
+}
+
+/// One drop-rule matcher for conntrack cleanup. `port_from == 0` means
+/// all ports (protocol `any`); `source` empty means any source.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DropMatcher {
+    proto: String,
+    port_from: u16,
+    port_to: u16,
+    source: String,
+    source_is_v6: bool,
+}
+
+fn drop_matchers(plan: Option<&FirewallPlan>) -> BTreeSet<DropMatcher> {
+    let mut out = BTreeSet::new();
+    let Some(plan) = plan.filter(|p| p.config.enabled) else {
+        return out;
+    };
+    for rule in &plan.config.rules {
+        if !rule.enabled || rule.action != "drop" {
+            continue;
+        }
+        let srcs: &[String] = if !rule.resolved_sources.is_empty() {
+            &rule.resolved_sources
+        } else {
+            &rule.sources
+        };
+        // A source-restricted rule that resolved to zero IPs renders no
+        // nft rule at all; there is nothing to clean up for it.
+        if (!rule.source_node_ids.is_empty() || !rule.sources.is_empty()) && srcs.is_empty() {
+            continue;
+        }
+        let mut sources: Vec<(String, bool)> = Vec::new();
+        if srcs.is_empty() {
+            sources.push((String::new(), false));
+        } else {
+            for raw in srcs {
+                if let Ok((canon, is_v6)) = parse_cidr_or_ip(raw) {
+                    sources.push((canon, is_v6));
+                }
+            }
+            if sources.is_empty() {
+                continue;
+            }
+        }
+        let (protos, ranges): (&[&str], Vec<(u16, u16)>) = match rule.protocol.as_str() {
+            // `any` also drops ICMP etc.; conntrack cleanup covers the
+            // TCP/UDP flows that carry established sessions.
+            "any" => (&["tcp", "udp"], vec![(0, 0)]),
+            "tcp" | "udp" => {
+                let proto: &[&str] = if rule.protocol == "tcp" {
+                    &["tcp"]
+                } else {
+                    &["udp"]
+                };
+                let ranges = parse_port_expr(&rule.port)
+                    .map(|rs| rs.iter().map(|r| (r.start, r.end)).collect())
+                    .unwrap_or_default();
+                (proto, ranges)
+            }
+            "both" => {
+                let ranges = parse_port_expr(&rule.port)
+                    .map(|rs| rs.iter().map(|r| (r.start, r.end)).collect())
+                    .unwrap_or_default();
+                (&["tcp", "udp"], ranges)
+            }
+            _ => continue,
+        };
+        for proto in protos {
+            for (from, to) in &ranges {
+                for (source, is_v6) in &sources {
+                    out.insert(DropMatcher {
+                        proto: (*proto).to_string(),
+                        port_from: *from,
+                        port_to: *to,
+                        source: source.clone(),
+                        source_is_v6: *is_v6,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Upper bound on conntrack invocations per apply; wider drop ranges
+/// are partially cleaned and reported instead of stalling the apply.
+const MAX_CONNTRACK_DELETE_CALLS: usize = 256;
+
+/// Build `conntrack -D` argument lists for drop matchers present in
+/// `new_plan` but not in `old_plan`. Returns `(calls, truncated)`.
+fn conntrack_delete_calls(
+    old_plan: Option<&FirewallPlan>,
+    new_plan: &FirewallPlan,
+) -> (Vec<Vec<String>>, bool) {
+    let old = drop_matchers(old_plan);
+    let new = drop_matchers(Some(new_plan));
+    let mut calls: Vec<Vec<String>> = Vec::new();
+    let mut truncated = false;
+    for m in new.difference(&old) {
+        let families: &[&str] = if m.source.is_empty() {
+            &["ipv4", "ipv6"]
+        } else if m.source_is_v6 {
+            &["ipv6"]
+        } else {
+            &["ipv4"]
+        };
+        let ports: Vec<Option<u16>> = if m.port_from == 0 {
+            vec![None]
+        } else {
+            (m.port_from..=m.port_to).map(Some).collect()
+        };
+        for family in families {
+            for port in &ports {
+                if calls.len() >= MAX_CONNTRACK_DELETE_CALLS {
+                    truncated = true;
+                    return (calls, truncated);
+                }
+                let mut args = vec![
+                    "-D".to_string(),
+                    "-f".to_string(),
+                    (*family).to_string(),
+                    "-p".to_string(),
+                    m.proto.clone(),
+                ];
+                if let Some(port) = port {
+                    args.push("--orig-port-dst".to_string());
+                    args.push(port.to_string());
+                }
+                if !m.source.is_empty() {
+                    args.push("-s".to_string());
+                    args.push(m.source.clone());
+                }
+                calls.push(args);
+            }
+        }
+    }
+    (calls, truncated)
 }
 
 fn load_persisted_state(path: &Path) -> PersistedFirewallState {
@@ -770,6 +1303,9 @@ mod tests {
     struct FakeNft {
         scripts: Arc<StdMutex<Vec<(Vec<String>, String)>>>,
         fail_next: Arc<StdMutex<Option<String>>>,
+        tables_output: Arc<StdMutex<String>>,
+        table_listing: Arc<StdMutex<String>>,
+        list_tables_error: Arc<StdMutex<Option<String>>>,
     }
 
     impl FakeNft {
@@ -777,6 +1313,13 @@ mod tests {
             Self {
                 scripts: Arc::new(StdMutex::new(Vec::new())),
                 fail_next: Arc::new(StdMutex::new(None)),
+                tables_output: Arc::new(StdMutex::new(
+                    "table inet flyx_fw\ntable ip my_fw\ntable inet flyx\n".into(),
+                )),
+                table_listing: Arc::new(StdMutex::new(
+                    "table inet flyx_fw {\n chain input {\n }\n}\n".into(),
+                )),
+                list_tables_error: Arc::new(StdMutex::new(None)),
             }
         }
     }
@@ -791,6 +1334,9 @@ mod tests {
             let input = stdin.unwrap_or("").to_string();
             let scripts = self.scripts.clone();
             let fail_next = self.fail_next.clone();
+            let tables_output = self.tables_output.clone();
+            let table_listing = self.table_listing.clone();
+            let list_tables_error = self.list_tables_error.clone();
             Box::pin(async move {
                 if let Some(err) = fail_next.lock().unwrap().take() {
                     bail!("{err}");
@@ -800,7 +1346,17 @@ mod tests {
                     return Ok("nftables v1.1.3".into());
                 }
                 if args_vec == ["list", "tables"] {
-                    return Ok("table inet flyx_fw\ntable ip my_fw\ntable inet flyx\n".into());
+                    if let Some(err) = list_tables_error.lock().unwrap().clone() {
+                        bail!("{err}");
+                    }
+                    return Ok(tables_output.lock().unwrap().clone());
+                }
+                if args_vec == ["list", "table", "inet", "flyx_fw"] {
+                    let listing = table_listing.lock().unwrap().clone();
+                    if listing.is_empty() {
+                        bail!("Error: No such file or directory");
+                    }
+                    return Ok(listing);
                 }
                 Ok(String::new())
             })
@@ -891,5 +1447,159 @@ Match User backup
         assert!(mgr.confirm("bad").await.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-fw-{tag}-{}-{}",
+            std::process::id(),
+            random_token_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn restore_without_confirmed_plan_deletes_residual_table() {
+        let dir = temp_dir("residual");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        // No persisted confirmed plan, but a candidate table is live:
+        // startup must delete it instead of leaving it enforcing.
+        mgr.restore_on_startup().await;
+        {
+            let calls = fake.scripts.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .any(|(_, input)| input.contains("delete table inet flyx_fw")),
+                "residual table must be deleted: {calls:?}"
+            );
+        }
+        // No table present -> no delete attempt.
+        *fake.tables_output.lock().unwrap() = "table ip my_fw\n".into();
+        fake.scripts.lock().unwrap().clear();
+        mgr.restore_on_startup().await;
+        assert!(fake
+            .scripts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, input)| !input.contains("delete table inet flyx_fw")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_failure_reports_and_keeps_state() {
+        let dir = temp_dir("clear");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        mgr.apply_plan(enabled_plan(52021, false)).await.unwrap();
+        assert!(dir.join("firewall-state.json").exists());
+
+        *fake.fail_next.lock().unwrap() = Some("nft: Operation not permitted".into());
+        assert!(mgr.clear().await.is_err(), "delete failure must surface");
+        assert!(
+            dir.join("firewall-state.json").exists(),
+            "state must survive a failed clear so the table is not forgotten"
+        );
+        let probe = mgr.probe_host().await;
+        assert!(probe.confirmed && probe.table_active);
+        assert!(probe.last_error.contains("删除 flyx_fw"));
+
+        mgr.clear().await.unwrap();
+        assert!(!dir.join("firewall-state.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn timeout_rollback_retries_until_it_applies() {
+        let dir = temp_dir("rollback-retry");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        let res = mgr.apply_plan(enabled_plan(52021, true)).await.unwrap();
+        let token = res.confirm_token.unwrap();
+        // First rollback attempt fails transiently; pending must be kept
+        // and the retry must eventually roll back.
+        *fake.fail_next.lock().unwrap() = Some("nft: transient failure".into());
+        mgr.execute_timeout_rollback_with_delay(&token, Duration::from_millis(10))
+            .await;
+        let probe = mgr.probe_host().await;
+        assert!(!probe.pending_confirm);
+        assert!(probe.last_error.contains("已自动回滚"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_reports_permission_and_heals_flushed_table() {
+        let dir = temp_dir("probe");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        mgr.apply_plan(enabled_plan(52021, false)).await.unwrap();
+
+        // Externally flushed: table gone from listing. Probe re-applies
+        // the confirmed plan and reports confirmed only once live again.
+        *fake.tables_output.lock().unwrap() = "table ip my_fw\n".into();
+        *fake.table_listing.lock().unwrap() = String::new();
+        fake.scripts.lock().unwrap().clear();
+        let probe = mgr.probe_host().await;
+        assert!(probe.table_active && probe.confirmed, "{probe:?}");
+        assert!(fake
+            .scripts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, input)| input.contains("chain input")));
+
+        // Permission denied listing tables: reported, not a clean host,
+        // and confirmed must not claim live rules.
+        *fake.list_tables_error.lock().unwrap() =
+            Some("nft: Operation not permitted".into());
+        let probe = mgr.probe_host().await;
+        assert!(!probe.nft_permission_ok);
+        assert!(!probe.confirmed);
+        assert!(probe.last_error.contains("CAP_NET_ADMIN"), "{}", probe.last_error);
+        assert_eq!(probe.has_confirmed_state, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conntrack_calls_only_for_new_drop_rules() {
+        let mut old = enabled_plan(52021, false);
+        let mut new = old.clone();
+        new.config.rules.push(FirewallRule {
+            id: "block".into(),
+            name: "block".into(),
+            enabled: true,
+            action: "drop".into(),
+            protocol: "tcp".into(),
+            port: "8443".into(),
+            sources: vec!["203.0.113.0/24".into()],
+            ..Default::default()
+        });
+        let (calls, truncated) = conntrack_delete_calls(Some(&old), &new);
+        assert!(!truncated);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains(&"8443".to_string()));
+        assert!(calls[0].contains(&"203.0.113.0/24".to_string()));
+        // Same plan again: nothing new to clean.
+        old = new.clone();
+        let (calls, _) = conntrack_delete_calls(Some(&old), &new);
+        assert!(calls.is_empty());
+        // Unresolved source-node drop renders nothing and cleans nothing.
+        let mut unresolved = enabled_plan(52021, false);
+        unresolved.config.rules.push(FirewallRule {
+            id: "block2".into(),
+            enabled: true,
+            action: "drop".into(),
+            protocol: "tcp".into(),
+            port: "9443".into(),
+            source_node_ids: vec![99],
+            ..Default::default()
+        });
+        let (calls, _) = conntrack_delete_calls(None, &unresolved);
+        assert!(calls.is_empty());
+        assert!(nft_permission_denied("Error: Operation not permitted"));
+        assert!(!nft_permission_denied("No such file or directory"));
     }
 }

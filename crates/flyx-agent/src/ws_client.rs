@@ -1247,9 +1247,30 @@ async fn dispatch_command(
             )
         }
         "UninstallAgent" => {
-            let _ = nft.clear().await;
-            let _ = firewall.clear().await;
-            kernel.clear_nft().await;
+            // Abort uninstall if any nft table cannot be removed:
+            // uninstalling anyway would strand drop/DNAT/guard rules
+            // with no agent left to clean them up.
+            if let Err(e) = nft.clear().await {
+                return err_resp(
+                    "UninstallAgentResponse",
+                    format!("卸载已中止：清理转发 nft 表失败: {e}"),
+                    cmd.request_id,
+                );
+            }
+            if let Err(e) = firewall.clear().await {
+                return err_resp(
+                    "UninstallAgentResponse",
+                    format!("卸载已中止：清理宿主防火墙失败: {e}"),
+                    cmd.request_id,
+                );
+            }
+            if let Err(e) = kernel.clear_nft().await {
+                return err_resp(
+                    "UninstallAgentResponse",
+                    format!("卸载已中止：清理内核 nft 表失败: {e}"),
+                    cmd.request_id,
+                );
+            }
             kernel.stop_all().await;
             tokio::spawn(async {
                 sleep(Duration::from_millis(500)).await;

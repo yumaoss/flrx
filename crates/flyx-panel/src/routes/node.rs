@@ -810,6 +810,9 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
             let _ = sync_node_nft_forwards(&state, sib).await;
         }
     }
+    // Firewalls referencing the deleted node as a rule source must
+    // re-sync so its IPs stop being allowed.
+    crate::routes::firewall::spawn_sync_firewalls_referencing_node(state.clone(), id);
     state.invalidate_public_status_cache().await;
     ok(json!({ "uninstall": outcome }))
 }
@@ -839,11 +842,13 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
         } else if state.ws.is_node_online(id).await {
             let _ = clear_node_nftables(&state, id).await;
         }
+        let mut was_deleted = false;
         let sibling_nodes = {
             if let Ok(mut conn) = state.db.get() {
                 match delete_node_rows(&mut conn, id) {
                     Ok(sibs) => {
                         deleted += 1;
+                        was_deleted = true;
                         sibs
                     }
                     Err(_) => {
@@ -864,6 +869,12 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
             if state.ws.is_node_online(sib).await {
                 let _ = sync_node_nft_forwards(&state, sib).await;
             }
+        }
+        if was_deleted {
+            crate::routes::firewall::spawn_sync_firewalls_referencing_node(
+                state.clone(),
+                id,
+            );
         }
     }
     state.invalidate_public_status_cache().await;

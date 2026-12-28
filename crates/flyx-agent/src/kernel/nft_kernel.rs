@@ -19,13 +19,53 @@ const KERNEL_NFT_TABLE: &str = "flyx_kernel";
 struct CounterRule {
     inbound_id: i64,
     proto: String,
-    port: u16,
+    /// Inclusive port interval. A Mieru `portRange` inbound is one
+    /// interval rule (`tcp dport 10000-20000 ...`) covering the whole
+    /// range, not one rule per port and never just the main port.
+    from: u16,
+    to: u16,
 }
 
 impl CounterRule {
     fn name(&self, dir: &str) -> String {
         format!("{dir}_{}_{}", self.inbound_id, self.proto)
     }
+
+    fn port_expr(&self) -> String {
+        port_interval_expr(self.from, self.to)
+    }
+}
+
+fn port_interval_expr(from: u16, to: u16) -> String {
+    if from == to {
+        from.to_string()
+    } else {
+        format!("{from}-{to}")
+    }
+}
+
+fn guard_set_name(prefix: &str, inbound_id: i64, from: u16, to: u16) -> String {
+    if from == to {
+        format!("{prefix}_{inbound_id}_{from}")
+    } else {
+        format!("{prefix}_{inbound_id}_{from}_{to}")
+    }
+}
+
+/// Merge overlapping/adjacent intervals for egress loopback matchers.
+fn merge_intervals(mut intervals: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
+    intervals.sort_unstable();
+    let mut out: Vec<(u16, u16)> = Vec::with_capacity(intervals.len());
+    for (from, to) in intervals {
+        if let Some(last) = out.last_mut() {
+            if from <= last.1.saturating_add(1) {
+                last.1 = last.1.max(to);
+                continue;
+            }
+        }
+        out.push((from, to));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,8 +193,22 @@ struct NftKernelState {
     epoch: String,
     #[serde(default)]
     counters: BTreeMap<String, KernelCounterState>,
+    /// Last successfully applied script, retained so an externally
+    /// flushed table can be restored on the telemetry cadence without
+    /// waiting for the next panel kernel sync. Empty when no table
+    /// should exist (or for state files written by older agents).
+    #[serde(default)]
+    applied_script: String,
+    /// Whether the applied table carries protection (allow-list / rate
+    /// limit / hop / egress guard / stats guard), as opposed to
+    /// counters only. Callers must fail closed when a sync that would
+    /// remove or replace such a table fails.
+    #[serde(default)]
+    applied_protection: bool,
     #[serde(skip)]
     last_counter_persist: Option<std::time::Instant>,
+    #[serde(skip)]
+    last_heal_attempt: Option<std::time::Instant>,
 }
 
 /// Fold captured pre-flush counters into offsets. Counters missing
@@ -340,14 +394,38 @@ impl KernelNftManager {
         }
         let sig = sha256_hex(script.as_bytes());
         let mut guard = self.mu.lock().await;
-        let table_exists = self
+        // Signature skip requires the table to exist *and* be non-empty:
+        // an externally flushed table still exists but enforces nothing.
+        let table_healthy = match self
             .executor
             .run(None, &["list", "table", "inet", KERNEL_NFT_TABLE])
             .await
-            .is_ok();
+        {
+            Ok(out) => out.contains("chain "),
+            Err(_) => false,
+        };
         let has_rules = !ports.is_empty() || !egress.uids.is_empty() || !egress.stats_ports.is_empty();
 
-        if guard.signature == sig && (!has_rules || table_exists) {
+        if guard.signature == sig && (!has_rules || table_healthy) {
+            // Backfill heal/protection state for state files written by
+            // older agents that did not persist them.
+            let protection = ports_require_protection(ports)
+                || !egress.uids.is_empty()
+                || !egress.stats_ports.is_empty();
+            let script_state = if has_rules {
+                script.clone()
+            } else {
+                String::new()
+            };
+            if guard.applied_script != script_state
+                || guard.applied_protection != protection
+            {
+                guard.applied_script = script_state;
+                guard.applied_protection = protection;
+                if let Err(err) = self.persist_locked(&mut guard) {
+                    warn!(%err, "failed to persist kernel nft heal state");
+                }
+            }
             *self.last_error.lock().await = String::new();
             return Ok(());
         }
@@ -375,6 +453,14 @@ impl KernelNftManager {
         settle_kernel_counters(&mut guard.counters, &captured);
         guard.signature = sig;
         guard.epoch = random_epoch();
+        guard.applied_script = if has_rules {
+            script.clone()
+        } else {
+            String::new()
+        };
+        guard.applied_protection = ports_require_protection(ports)
+            || !egress.uids.is_empty()
+            || !egress.stats_ports.is_empty();
         if let Err(err) = self.persist_locked(&mut guard) {
             warn!(%err, "failed to persist kernel nft counter offsets");
             if warning.is_empty() {
@@ -415,6 +501,8 @@ impl KernelNftManager {
         }
         settle_kernel_counters(&mut guard.counters, &captured);
         guard.signature.clear();
+        guard.applied_script.clear();
+        guard.applied_protection = false;
         if let Err(err) = self.persist_locked(&mut guard) {
             warn!(%err, "failed to persist kernel nft counter offsets");
             if warning.is_empty() {
@@ -425,10 +513,55 @@ impl KernelNftManager {
         Ok(())
     }
 
+    /// Whether the currently applied table carries protection. Used by
+    /// the kernel manager to fail closed when a sync that stops a
+    /// kernel or removes protection cannot be applied.
+    pub async fn applied_protection(&self) -> bool {
+        self.mu.lock().await.applied_protection
+    }
+
     pub async fn read_counters(&self) -> (Vec<KernelCounter>, String, bool, String) {
         // Hold mu across capture+merge so a concurrent sync settle
         // cannot interleave and double-count or lose a tail.
         let mut guard = self.mu.lock().await;
+        // External flush self-heal: restore the last applied script if
+        // the table vanished or was flushed empty (throttled; counters
+        // are settled first so totals stay monotonic).
+        if guard.applied_script.contains("chain ")
+            && !guard
+                .last_heal_attempt
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
+        {
+            let healthy = match self
+                .executor
+                .run(None, &["list", "table", "inet", KERNEL_NFT_TABLE])
+                .await
+            {
+                Ok(out) => out.contains("chain "),
+                Err(_) => false,
+            };
+            if !healthy {
+                guard.last_heal_attempt = Some(std::time::Instant::now());
+                let captured = self.capture_raw_counters().await.unwrap_or_default();
+                let script = guard.applied_script.clone();
+                match self.executor.run(Some(&script), &["-f", "-"]).await {
+                    Ok(_) => {
+                        warn!("flyx_kernel table was missing/empty; re-applied last script (external flush self-heal)");
+                        settle_kernel_counters(&mut guard.counters, &captured);
+                        guard.epoch = random_epoch();
+                        if let Err(err) = self.persist_locked(&mut guard) {
+                            warn!(%err, "failed to persist kernel nft state after self-heal");
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%err, "failed to self-heal flyx_kernel table after external flush");
+                        *self.last_error.lock().await = format!(
+                            "检测到内核 nft 表缺失/为空且自动恢复失败: {err}"
+                        );
+                    }
+                }
+            }
+        }
         let epoch = guard.epoch.clone();
         let last_err = self.last_error.lock().await.clone();
         match self.capture_raw_counters().await {
@@ -467,34 +600,121 @@ pub fn port_requires_protection(p: &KernelPort) -> bool {
         || p.hop_to > 0
 }
 
+/// Whether a port entry covers `port` (main port or interval range).
+pub fn kernel_port_covers(p: &KernelPort, port: u16) -> bool {
+    if p.port == port {
+        return true;
+    }
+    parse_network(p)
+        .map(|v| v.iter().any(|(_, from, to)| port >= *from && port <= *to))
+        .unwrap_or(false)
+}
+
 pub fn ports_require_protection(ports: &[KernelPort]) -> bool {
     ports.iter().any(port_requires_protection)
 }
 
-fn parse_network(p: &KernelPort) -> Result<Vec<String>> {
-    let mut protos: Vec<String> = Vec::new();
+/// Parse `network` into `(proto, from, to)` intervals. Plain entries
+/// are `tcp` / `udp` (comma-separated) covering `p.port` only. A Mieru
+/// portRange entry is `tcp@10000-20000` (or `udp@...`): one interval
+/// rule covers the whole range the kernel listens on, so allow-list
+/// and rate-limit protection cannot be bypassed via a non-main port
+/// in the range. Older agents reject the `@` form in validation,
+/// which fails the kernel sync closed instead of silently protecting
+/// only the main port.
+fn parse_network(p: &KernelPort) -> Result<Vec<(String, u16, u16)>> {
+    let mut out: Vec<(String, u16, u16)> = Vec::new();
     for raw_proto in p.network.split(',') {
-        let proto = raw_proto.trim().to_ascii_lowercase();
+        let token = raw_proto.trim().to_ascii_lowercase();
+        let (proto, range) = match token.split_once('@') {
+            Some((proto, range)) => (proto.to_string(), Some(range.to_string())),
+            None => (token.clone(), None),
+        };
         if proto != "tcp" && proto != "udp" {
             bail!(
-                "入站 {} 端口 {} 的 network 非法: {:?}（只允许 tcp/udp 逗号分隔）",
+                "入站 {} 端口 {} 的 network 非法: {:?}（只允许 tcp/udp 逗号分隔，或 tcp@起始-结束 区间）",
                 p.inbound_id,
                 p.port,
                 p.network
             );
         }
-        if !protos.contains(&proto) {
-            protos.push(proto);
+        let (from, to) = match range {
+            None => (p.port, p.port),
+            Some(range) => {
+                let Some((a, b)) = range.split_once('-') else {
+                    bail!(
+                        "入站 {} 端口 {} 的 network 区间非法: {:?}（应为 tcp@起始-结束）",
+                        p.inbound_id,
+                        p.port,
+                        p.network
+                    );
+                };
+                let from: u32 = a.trim().parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "入站 {} 端口 {} 的 network 区间非法: {:?}",
+                        p.inbound_id,
+                        p.port,
+                        p.network
+                    )
+                })?;
+                let to: u32 = b.trim().parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "入站 {} 端口 {} 的 network 区间非法: {:?}",
+                        p.inbound_id,
+                        p.port,
+                        p.network
+                    )
+                })?;
+                if from < 1 || to > 65535 || from > to {
+                    bail!(
+                        "入站 {} 端口 {} 的 network 区间非法: {}-{}（需 1 <= 起始 <= 结束 <= 65535）",
+                        p.inbound_id,
+                        p.port,
+                        from,
+                        to
+                    );
+                }
+                if to - from > MAX_HOP_SPAN {
+                    bail!(
+                        "入站 {} 端口区间 {}-{} 过宽（上限 {} 个端口）",
+                        p.inbound_id,
+                        from,
+                        to,
+                        MAX_HOP_SPAN
+                    );
+                }
+                if p.port < from as u16 || p.port > to as u16 {
+                    bail!(
+                        "入站 {} 端口 {} 不在 network 区间 {}-{} 内，拒绝下发",
+                        p.inbound_id,
+                        p.port,
+                        from,
+                        to
+                    );
+                }
+                (from as u16, to as u16)
+            }
+        };
+        let entry = (proto, from, to);
+        if !out.contains(&entry) {
+            out.push(entry);
         }
     }
-    if protos.is_empty() {
+    if out.is_empty() {
         bail!(
             "入站 {} 端口 {} 的 network 为空（只允许 tcp/udp 逗号分隔）",
             p.inbound_id,
             p.port
         );
     }
-    Ok(protos)
+    Ok(out)
+}
+
+/// Whether a port entry covers a whole interval (Mieru portRange).
+fn entry_has_interval(p: &KernelPort) -> bool {
+    parse_network(p)
+        .map(|v| v.iter().any(|(_, from, to)| to > from))
+        .unwrap_or(false)
 }
 
 fn parse_allow(p: &KernelPort) -> Result<Option<AllowGuard>> {
@@ -589,37 +809,47 @@ pub fn validate_kernel_ports(ports: &[KernelPort]) -> Result<()> {
                 );
             }
         }
+        if p.hop_from > 0 && entry_has_interval(p) {
+            bail!(
+                "入站 {} 同时配置端口跳跃与端口区间，拒绝下发（两者语义冲突）",
+                p.inbound_id
+            );
+        }
     }
-    // M13 cross-entry checks: hop ranges must not swallow other inbounds'
-    // ports or overlap each other, and duplicate entries for one inbound
-    // must agree on protection settings instead of silently taking the
-    // union of allowlists / max of limits across ports.
+    // M13 cross-entry checks: hop ranges must not swallow other
+    // inbounds' ports/intervals or overlap each other, and a port
+    // interval (Mieru portRange) must not overlap another inbound's
+    // same-protocol port/interval. Duplicate entries for one inbound
+    // are modeled per (inbound, interval) in rendering; limits are
+    // aggregated per inbound at the stricter value, never loosened.
+    let intervals: Vec<Vec<(String, u16, u16)>> = ports
+        .iter()
+        .map(|p| parse_network(p).unwrap_or_default())
+        .collect();
     for (i, a) in ports.iter().enumerate() {
-        for b in ports.iter().skip(i + 1) {
+        for (j, b) in ports.iter().enumerate().skip(i + 1) {
             if a.inbound_id > 0 && a.inbound_id == b.inbound_id {
-                // Same inbound on multiple ports is modeled per
-                // (inbound, port) in rendering; no union/max loosening.
                 continue;
             }
-            if a.hop_from > 0 && b.port >= a.hop_from && b.port <= a.hop_to {
-                bail!(
-                    "入站 {} 的端口跳跃范围 {}-{} 覆盖入站 {} 的端口 {}",
-                    a.inbound_id,
-                    a.hop_from,
-                    a.hop_to,
-                    b.inbound_id,
-                    b.port
-                );
-            }
-            if b.hop_from > 0 && a.port >= b.hop_from && a.port <= b.hop_to {
-                bail!(
-                    "入站 {} 的端口跳跃范围 {}-{} 覆盖入站 {} 的端口 {}",
-                    b.inbound_id,
-                    b.hop_from,
-                    b.hop_to,
-                    a.inbound_id,
-                    a.port
-                );
+            // Hop range covering the other inbound's port/interval.
+            for (hop_owner, other, other_intervals) in [
+                (a, b, &intervals[j]),
+                (b, a, &intervals[i]),
+            ] {
+                if hop_owner.hop_from > 0
+                    && other_intervals.iter().any(|(_, from, to)| {
+                        *from <= hop_owner.hop_to && hop_owner.hop_from <= *to
+                    })
+                {
+                    bail!(
+                        "入站 {} 的端口跳跃范围 {}-{} 覆盖入站 {} 的端口 {}",
+                        hop_owner.inbound_id,
+                        hop_owner.hop_from,
+                        hop_owner.hop_to,
+                        other.inbound_id,
+                        other.port
+                    );
+                }
             }
             if a.hop_from > 0
                 && b.hop_from > 0
@@ -635,6 +865,45 @@ pub fn validate_kernel_ports(ports: &[KernelPort]) -> Result<()> {
                     b.hop_from,
                     b.hop_to
                 );
+            }
+            // Interval vs other inbound same-protocol overlap.
+            for (proto_a, from_a, to_a) in &intervals[i] {
+                if to_a <= from_a {
+                    continue;
+                }
+                for (proto_b, from_b, to_b) in &intervals[j] {
+                    if proto_a == proto_b && from_a <= to_b && from_b <= to_a {
+                        bail!(
+                            "入站 {} 的端口区间 {}-{} 与入站 {} 的 {} 端口 {}-{} 重叠",
+                            a.inbound_id,
+                            from_a,
+                            to_a,
+                            b.inbound_id,
+                            proto_b,
+                            from_b,
+                            to_b
+                        );
+                    }
+                }
+            }
+            for (proto_b, from_b, to_b) in &intervals[j] {
+                if to_b <= from_b {
+                    continue;
+                }
+                for (proto_a, from_a, to_a) in &intervals[i] {
+                    if proto_a == proto_b && from_a <= to_b && from_b <= to_a {
+                        bail!(
+                            "入站 {} 的端口区间 {}-{} 与入站 {} 的 {} 端口 {}-{} 重叠",
+                            b.inbound_id,
+                            from_b,
+                            to_b,
+                            a.inbound_id,
+                            proto_a,
+                            from_a,
+                            to_a
+                        );
+                    }
+                }
             }
         }
     }
@@ -666,8 +935,12 @@ pub fn render_kernel_nft_script_with_egress(
     }
 
     let mut rules_set = BTreeSet::new();
-    let mut guards: BTreeMap<(i64, u16), AllowGuard> = BTreeMap::new();
-    let mut limits: BTreeMap<(i64, u16), RateLimit> = BTreeMap::new();
+    let mut guards: BTreeMap<(i64, u16, u16), AllowGuard> = BTreeMap::new();
+    // Rate limits are per inbound, not per port: a Mieru multi-port
+    // inbound (interval entry, or expanded entries from an older
+    // panel) shares one named limit object / token bucket per
+    // direction instead of multiplying the cap by the port count.
+    let mut limits: BTreeMap<i64, RateLimit> = BTreeMap::new();
     let mut hops: Vec<HopRule> = Vec::new();
 
     for p in ports {
@@ -682,26 +955,34 @@ pub fn render_kernel_nft_script_with_egress(
             );
             continue;
         }
-        for proto in parse_network(p)? {
+        let entry_intervals = parse_network(p)?;
+        for (proto, from, to) in &entry_intervals {
             rules_set.insert(CounterRule {
                 inbound_id: p.inbound_id,
-                proto,
-                port: p.port,
+                proto: proto.clone(),
+                from: *from,
+                to: *to,
             });
         }
         if let Some(tmp) = parse_allow(p)? {
-            let g = guards.entry((p.inbound_id, p.port)).or_default();
-            g.v4.extend(tmp.v4);
-            g.v6.extend(tmp.v6);
-            g.v4.sort();
-            g.v4.dedup();
-            g.v6.sort();
-            g.v6.dedup();
+            let mut ranges: Vec<(u16, u16)> =
+                entry_intervals.iter().map(|(_, f, t)| (*f, *t)).collect();
+            ranges.sort_unstable();
+            ranges.dedup();
+            for (from, to) in ranges {
+                let g = guards.entry((p.inbound_id, from, to)).or_default();
+                g.v4.extend(tmp.v4.iter().cloned());
+                g.v6.extend(tmp.v6.iter().cloned());
+                g.v4.sort();
+                g.v4.dedup();
+                g.v6.sort();
+                g.v6.dedup();
+            }
         }
         if p.limit_up_mbps > 0 || p.limit_down_mbps > 0 {
-            let l = limits.entry((p.inbound_id, p.port)).or_default();
-            // Duplicate entries for the same (inbound, port) take the
-            // stricter (smaller) nonzero limit, never the max.
+            let l = limits.entry(p.inbound_id).or_default();
+            // Duplicate entries for one inbound take the stricter
+            // (smaller) nonzero limit, never the max.
             if p.limit_up_mbps > 0 {
                 l.up = if l.up == 0 { p.limit_up_mbps } else { l.up.min(p.limit_up_mbps) };
             }
@@ -741,23 +1022,33 @@ pub fn render_kernel_nft_script_with_egress(
         b.push_str(&format!("\tcounter in_{inbound_id}_{proto} {{}}\n"));
         b.push_str(&format!("\tcounter out_{inbound_id}_{proto} {{}}\n"));
     }
-    for ((id, port), lim) in &limits {
+    for (id, lim) in &limits {
         if lim.up > 0 {
             b.push_str(&format!(
-                "\tlimit rl_up_{id}_{port} {{ {} }}\n",
+                "\tlimit rl_up_{id} {{ {} }}\n",
                 limit_spec(lim.up)
             ));
         }
         if lim.down > 0 {
             b.push_str(&format!(
-                "\tlimit rl_down_{id}_{port} {{ {} }}\n",
+                "\tlimit rl_down_{id} {{ {} }}\n",
                 limit_spec(lim.down)
             ));
         }
     }
-    for ((id, port), g) in &guards {
-        write_set(&mut b, &format!("allow4_{id}_{port}"), "ipv4_addr", &g.v4);
-        write_set(&mut b, &format!("allow6_{id}_{port}"), "ipv6_addr", &g.v6);
+    for ((id, from, to), g) in &guards {
+        write_set(
+            &mut b,
+            &guard_set_name("allow4", *id, *from, *to),
+            "ipv4_addr",
+            &g.v4,
+        );
+        write_set(
+            &mut b,
+            &guard_set_name("allow6", *id, *from, *to),
+            "ipv6_addr",
+            &g.v6,
+        );
     }
     if !egress.uids.is_empty() {
         let split = |cidrs: &[&str]| -> (Vec<String>, Vec<String>) {
@@ -794,26 +1085,28 @@ pub fn render_kernel_nft_script_with_egress(
         ));
     }
     for r in &rules {
-        if guards.contains_key(&(r.inbound_id, r.port)) {
+        if guards.contains_key(&(r.inbound_id, r.from, r.to)) {
             b.push_str(&format!(
-                "\t\tmeta nfproto ipv4 {} dport {} ip saddr != @allow4_{}_{} drop\n",
-                r.proto, r.port, r.inbound_id, r.port
+                "\t\tmeta nfproto ipv4 {} dport {} ip saddr != @{} drop\n",
+                r.proto,
+                r.port_expr(),
+                guard_set_name("allow4", r.inbound_id, r.from, r.to)
             ));
             b.push_str(&format!(
-                "\t\tmeta nfproto ipv6 {} dport {} ip6 saddr != @allow6_{}_{} drop\n",
-                r.proto, r.port, r.inbound_id, r.port
+                "\t\tmeta nfproto ipv6 {} dport {} ip6 saddr != @{} drop\n",
+                r.proto,
+                r.port_expr(),
+                guard_set_name("allow6", r.inbound_id, r.from, r.to)
             ));
         }
     }
     for r in &rules {
-        if limits
-            .get(&(r.inbound_id, r.port))
-            .map(|l| l.up > 0)
-            .unwrap_or(false)
-        {
+        if limits.get(&r.inbound_id).map(|l| l.up > 0).unwrap_or(false) {
             b.push_str(&format!(
-                "\t\t{} dport {} limit name \"rl_up_{}_{}\" drop\n",
-                r.proto, r.port, r.inbound_id, r.port
+                "\t\t{} dport {} limit name \"rl_up_{}\" drop\n",
+                r.proto,
+                r.port_expr(),
+                r.inbound_id
             ));
         }
     }
@@ -821,7 +1114,7 @@ pub fn render_kernel_nft_script_with_egress(
         b.push_str(&format!(
             "\t\t{} dport {} counter name {}\n",
             r.proto,
-            r.port,
+            r.port_expr(),
             r.name("in")
         ));
     }
@@ -835,13 +1128,15 @@ pub fn render_kernel_nft_script_with_egress(
     b.push_str("\tchain output {\n\t\ttype filter hook output priority -150; policy accept;\n");
     for r in &rules {
         if limits
-            .get(&(r.inbound_id, r.port))
+            .get(&r.inbound_id)
             .map(|l| l.down > 0)
             .unwrap_or(false)
         {
             b.push_str(&format!(
-                "\t\t{} sport {} limit name \"rl_down_{}_{}\" drop\n",
-                r.proto, r.port, r.inbound_id, r.port
+                "\t\t{} sport {} limit name \"rl_down_{}\" drop\n",
+                r.proto,
+                r.port_expr(),
+                r.inbound_id
             ));
         }
     }
@@ -849,7 +1144,7 @@ pub fn render_kernel_nft_script_with_egress(
         b.push_str(&format!(
             "\t\t{} sport {} counter name {}\n",
             r.proto,
-            r.port,
+            r.port_expr(),
             r.name("out")
         ));
     }
@@ -860,34 +1155,22 @@ pub fn render_kernel_nft_script_with_egress(
         // inbound ports, and kernels may use a stub resolver on
         // loopback:53. Everything else forbidden/private is dropped
         // at dial time regardless of kernel routing config.
-        let mut tcp_ports: Vec<u16> = rules
+        let mut tcp_intervals: Vec<(u16, u16)> = rules
             .iter()
             .filter(|r| r.proto == "tcp")
-            .map(|r| r.port)
+            .map(|r| (r.from, r.to))
             .collect();
-        tcp_ports.extend(stats_ports.iter().copied());
-        tcp_ports.push(53);
-        tcp_ports.sort_unstable();
-        tcp_ports.dedup();
-        let tcp_port_set = tcp_ports
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        tcp_intervals.extend(stats_ports.iter().map(|p| (*p, *p)));
+        tcp_intervals.push((53, 53));
+        let tcp_intervals = merge_intervals(tcp_intervals);
 
-        let mut udp_ports: Vec<u16> = rules
+        let mut udp_intervals: Vec<(u16, u16)> = rules
             .iter()
             .filter(|r| r.proto == "udp")
-            .map(|r| r.port)
+            .map(|r| (r.from, r.to))
             .collect();
-        udp_ports.push(53);
-        udp_ports.sort_unstable();
-        udp_ports.dedup();
-        let udp_port_set = udp_ports
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        udp_intervals.push((53, 53));
+        let udp_intervals = merge_intervals(udp_intervals);
 
         let mut dns_v4: Vec<String> = egress
             .dns_servers
@@ -915,23 +1198,26 @@ pub fn render_kernel_nft_script_with_egress(
         uids.dedup();
         b.push_str("\tchain egress_guard {\n\t\ttype filter hook output priority -160; policy accept;\n");
         for uid in &uids {
-            for (proto, port_set) in [("tcp", &tcp_port_set), ("udp", &udp_port_set)] {
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} dport {{ {port_set} }} accept\n"
-                ));
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} dport {{ {port_set} }} accept\n"
-                ));
-                // Replies from a listening local port (inbound/stats)
-                // to a loopback client: require ct state established,related
-                // so a compromised kernel cannot bind a local port as
-                // source port to initiate new loopback connections.
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 ct state established,related {proto} sport {{ {port_set} }} accept\n"
-                ));
-                b.push_str(&format!(
-                    "\t\tmeta skuid {uid} ip6 daddr ::1 ct state established,related {proto} sport {{ {port_set} }} accept\n"
-                ));
+            for (proto, intervals) in [("tcp", &tcp_intervals), ("udp", &udp_intervals)] {
+                for (from, to) in intervals {
+                    let port_expr = port_interval_expr(*from, *to);
+                    b.push_str(&format!(
+                        "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} dport {port_expr} accept\n"
+                    ));
+                    b.push_str(&format!(
+                        "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} dport {port_expr} accept\n"
+                    ));
+                    // Replies from a listening local port (inbound/stats)
+                    // to a loopback client: require ct state established,related
+                    // so a compromised kernel cannot bind a local port as
+                    // source port to initiate new loopback connections.
+                    b.push_str(&format!(
+                        "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 ct state established,related {proto} sport {port_expr} accept\n"
+                    ));
+                    b.push_str(&format!(
+                        "\t\tmeta skuid {uid} ip6 daddr ::1 ct state established,related {proto} sport {port_expr} accept\n"
+                    ));
+                }
             }
             if !dns_v4.is_empty() {
                 let set = dns_v4.join(", ");
@@ -1382,8 +1668,8 @@ mod tests {
         // from the stats port excepted from the egress drop.
         assert!(script.contains("chain egress_guard"));
         assert!(script.contains("tcp dport 29100 ip saddr != 127.0.0.0/8 drop"));
-        assert!(script.contains("ct state established,related tcp sport { 53, 29100 } accept"));
-        assert!(!script.contains("udp sport { 53, 29100 }"));
+        assert!(script.contains("ct state established,related tcp sport 29100 accept"));
+        assert!(!script.contains("udp sport 29100"));
         let open = EgressGuard { uids: vec![61100], allow_private: true, stats_ports: vec![], dns_servers: vec![] };
         let script = render_kernel_nft_script_with_egress(&[], &open).unwrap();
         assert!(!script.contains("egress_private"));
@@ -1483,6 +1769,8 @@ search localdomain
     struct CounterExecutor {
         bytes: std::sync::Mutex<i64>,
         table: std::sync::Mutex<bool>,
+        flushed: std::sync::Mutex<bool>,
+        applies: std::sync::Mutex<usize>,
     }
     impl NftCommandExecutor for CounterExecutor {
         fn run<'a>(
@@ -1497,10 +1785,12 @@ search localdomain
                 match args.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
                     ["list", "tables"] => Ok(String::new()),
                     ["list", "table", "inet", "flyx_kernel"] => {
-                        if *self.table.lock().unwrap() {
-                            Ok(String::new())
-                        } else {
+                        if !*self.table.lock().unwrap() {
                             bail!("Error: No such file or directory")
+                        } else if *self.flushed.lock().unwrap() {
+                            Ok("table inet flyx_kernel {\n}\n".into())
+                        } else {
+                            Ok("table inet flyx_kernel {\n\tchain input {\n\t}\n}\n".into())
                         }
                     }
                     ["list", "counters", "table", "inet", "flyx_kernel"] => {
@@ -1518,6 +1808,8 @@ search localdomain
                     }
                     ["-f", "-"] => {
                         *self.table.lock().unwrap() = true;
+                        *self.flushed.lock().unwrap() = false;
+                        *self.applies.lock().unwrap() += 1;
                         Ok(String::new())
                     }
                     other => bail!("unexpected nft args: {other:?}"),
@@ -1539,6 +1831,8 @@ search localdomain
         let exec = Arc::new(CounterExecutor {
             bytes: std::sync::Mutex::new(0),
             table: std::sync::Mutex::new(false),
+            flushed: std::sync::Mutex::new(false),
+            applies: std::sync::Mutex::new(0),
         });
         let mgr = KernelNftManager::with_executor(&dir, exec.clone());
         mgr.sync(&[base_port()]).await.unwrap();
@@ -1572,4 +1866,111 @@ search localdomain
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn mieru_interval_rule_covers_whole_range_with_shared_limit() {
+        let mut p = base_port();
+        p.port = 15000;
+        p.network = "tcp@10000-20000".into();
+        p.allow = Some(vec!["203.0.113.0/24".into()]);
+        p.limit_up_mbps = 100;
+        p.limit_down_mbps = 200;
+        let script = render_kernel_nft_script(&[p]).unwrap();
+        // One interval rule per direction covers every port mita
+        // listens on; guard and limit cannot be bypassed off-main-port.
+        assert!(script.contains("tcp dport 10000-20000 ip saddr != @allow4_9_10000_20000 drop"), "{script}");
+        assert!(script.contains("tcp dport 10000-20000 limit name \"rl_up_9\" drop"));
+        assert!(script.contains("tcp sport 10000-20000 limit name \"rl_down_9\" drop"));
+        assert!(script.contains("tcp dport 10000-20000 counter name in_9_tcp"));
+        assert_eq!(script.matches("limit rl_up_9 {").count(), 1);
+
+        // Expanded multi-port entries of one inbound (older panel)
+        // also share a single limit object.
+        let mut a = base_port();
+        a.limit_up_mbps = 100;
+        let mut b = base_port();
+        b.port = 8444;
+        b.limit_up_mbps = 100;
+        let script = render_kernel_nft_script(&[a, b]).unwrap();
+        assert_eq!(script.matches("limit rl_up_9 {").count(), 1, "{script}");
+        assert_eq!(script.matches("limit name \"rl_up_9\"").count(), 2);
+    }
+
+    #[test]
+    fn rejects_invalid_interval_entries() {
+        for network in [
+            "tcp@20000-10000",
+            "tcp@0-10000",
+            "tcp@10000-65536",
+            "tcp@1000-20000",   // span > 16384
+            "tcp@20000-30000",  // main port 8443 outside interval
+            "tcp@10000",
+            "sctp@10000-20000",
+        ] {
+            let mut p = base_port();
+            p.network = network.into();
+            assert!(
+                render_kernel_nft_script(&[p]).is_err(),
+                "expected network {network:?} to be rejected"
+            );
+        }
+        // Interval + hop conflict.
+        let mut p = base_port();
+        p.port = 15000;
+        p.network = "udp@10000-20000".into();
+        p.hop_from = 30000;
+        p.hop_to = 31000;
+        assert!(validate_kernel_ports(&[p]).is_err());
+        // Interval overlapping another inbound's same-protocol port.
+        let mut p = base_port();
+        p.port = 15000;
+        p.network = "tcp@10000-20000".into();
+        let mut other = base_port();
+        other.inbound_id = 10;
+        other.port = 16000;
+        assert!(validate_kernel_ports(&[p.clone(), other.clone()]).is_err());
+        // Different protocol on an in-range port is fine.
+        other.network = "udp".into();
+        assert!(validate_kernel_ports(&[p, other]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn signature_skip_requires_nonempty_table_and_read_heals_flush() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-nft-kernel-heal-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exec = Arc::new(CounterExecutor {
+            bytes: std::sync::Mutex::new(0),
+            table: std::sync::Mutex::new(false),
+            flushed: std::sync::Mutex::new(false),
+            applies: std::sync::Mutex::new(0),
+        });
+        let mgr = KernelNftManager::with_executor(&dir, exec.clone());
+        let mut p = base_port();
+        p.allow = Some(vec!["203.0.113.0/24".into()]);
+        mgr.sync(&[p.clone()]).await.unwrap();
+        assert_eq!(*exec.applies.lock().unwrap(), 1);
+        assert!(mgr.applied_protection().await);
+        // Same signature + healthy table: skipped.
+        mgr.sync(&[p.clone()]).await.unwrap();
+        assert_eq!(*exec.applies.lock().unwrap(), 1);
+        // Same signature but externally flushed empty: must re-apply.
+        *exec.flushed.lock().unwrap() = true;
+        mgr.sync(&[p]).await.unwrap();
+        assert_eq!(*exec.applies.lock().unwrap(), 2);
+        // Flush again: telemetry read_counters self-heals.
+        *exec.flushed.lock().unwrap() = true;
+        let _ = mgr.read_counters().await;
+        assert_eq!(*exec.applies.lock().unwrap(), 3);
+        assert!(!*exec.flushed.lock().unwrap());
+        // Remove clears protection state.
+        mgr.remove().await.unwrap();
+        assert!(!mgr.applied_protection().await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
