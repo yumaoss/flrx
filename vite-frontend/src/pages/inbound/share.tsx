@@ -245,6 +245,27 @@ export function ShareModal({
   );
 }
 
+/**
+ * Merge per-entry mihomo snippets into one `proxies:` section.
+ * Each entry's snippet is a complete `proxies:` document, so
+ * concatenating them verbatim produced duplicate `proxies:`
+ * keys (invalid YAML) whenever an inbound had several entries.
+ * Comment lines (skipped-node notes) are kept above the items.
+ */
+export function mergeMihomoSnippets(snippets: string[]): string {
+  const comments: string[] = [];
+  const items: string[] = [];
+  for (const snippet of snippets) {
+    for (const line of snippet.split("\n")) {
+      if (/^proxies:\s*$/.test(line)) continue;
+      if (line.startsWith("#")) comments.push(line);
+      else if (line.trim()) items.push(line);
+    }
+  }
+  if (!items.length && !comments.length) return "";
+  return [...comments, "proxies:", ...items].join("\n") + "\n";
+}
+
 /** Preview a single inbound as a mihomo (Clash Meta) proxies snippet. */
 export function MihomoPreviewModal({
   item,
@@ -263,7 +284,7 @@ export function MihomoPreviewModal({
     getInboundShare(item.id)
       .then((res) => {
         if (res.code === 0) {
-          setYaml((res.data || []).map((e) => e.mihomo || "").join(""));
+          setYaml(mergeMihomoSnippets((res.data || []).map((e) => e.mihomo || "")));
         } else {
           toast.error(res.msg || "获取节点预览失败");
         }
@@ -286,8 +307,8 @@ export function MihomoPreviewModal({
             <ModalHeader closable className="flex flex-col gap-1">
               <h2 className="text-lg font-bold">预览 · {item?.name}</h2>
               <p className="text-small text-default-500">
-                mihomo（Clash Meta）节点配置，复制后粘贴到配置文件的
-                proxies 段即可
+                mihomo（Clash Meta）节点配置（含完整的 proxies 段），
+                复制后粘贴到配置文件即可
               </p>
             </ModalHeader>
             <ModalBody>

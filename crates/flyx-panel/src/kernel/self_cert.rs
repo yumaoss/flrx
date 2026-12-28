@@ -2,9 +2,12 @@
 //!
 //! Used for `security.certMode == "self"` inbounds so sing-box and Xray
 //! receive real PEM certificate/key pairs without external `openssl`
-//! invocations, while the panel automatically computes and pins the
-//! certificate's SHA-256 fingerprint (`security.certFingerprint` /
-//! `pinSHA256`) in subscriptions and share links.
+//! invocations, while the panel automatically computes and pins both
+//! SHA-256 fingerprints clients distinguish: the whole certificate
+//! (`security.certFingerprint` / `pinSHA256`, mihomo/Surge/Xray) and
+//! the SubjectPublicKeyInfo (`security.certPublicKeyFingerprint`,
+//! sing-box `certificate_public_key_sha256`). The two hashes cover
+//! different bytes and are never interchangeable.
 
 use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use chrono::{DateTime, Duration, Utc};
@@ -22,6 +25,12 @@ pub struct SelfSignedCert {
     /// Lowercase 64-hex SHA-256 of the DER-encoded X.509 certificate
     /// (matches `openssl x509 -noout -fingerprint -sha256`).
     pub sha256_hex: String,
+    /// Lowercase 64-hex SHA-256 of the DER-encoded
+    /// SubjectPublicKeyInfo (matches sing-box
+    /// `certificate_public_key_sha256` once base64-encoded, and
+    /// `openssl x509 -pubkey -noout | openssl pkey -pubin -outform
+    /// der | openssl dgst -sha256`).
+    pub spki_sha256_hex: String,
 }
 
 // ASN.1 DER OID value encodings (without tag/length).
@@ -240,16 +249,18 @@ pub fn generate_self_signed_tls_cert(sni: &str) -> SelfSignedCert {
     let cert_pem = encode_pem("CERTIFICATE", &cert_der);
     let digest = Sha256::digest(&cert_der);
     let sha256_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let spki_digest = Sha256::digest(&spki);
+    let spki_sha256_hex: String = spki_digest.iter().map(|b| format!("{b:02x}")).collect();
 
     SelfSignedCert {
         cert_pem,
         key_pem,
         sha256_hex,
+        spki_sha256_hex,
     }
 }
 
-/// Compute lowercase 64-hex SHA-256 fingerprint of a PEM-encoded X.509 cert.
-pub fn cert_pem_sha256_hex(cert_pem: &str) -> Option<String> {
+fn cert_pem_der(cert_pem: &str) -> Option<Vec<u8>> {
     let body: String = cert_pem
         .lines()
         .map(str::trim)
@@ -258,8 +269,76 @@ pub fn cert_pem_sha256_hex(cert_pem: &str) -> Option<String> {
     if body.is_empty() {
         return None;
     }
-    let der = B64_STANDARD.decode(body).ok()?;
+    B64_STANDARD.decode(body).ok()
+}
+
+/// Compute lowercase 64-hex SHA-256 fingerprint of a PEM-encoded X.509 cert.
+pub fn cert_pem_sha256_hex(cert_pem: &str) -> Option<String> {
+    let der = cert_pem_der(cert_pem)?;
     let digest = Sha256::digest(&der);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// One DER TLV at `input[0..]`: (tag, header length, total length).
+fn der_tlv_header(input: &[u8]) -> Option<(u8, usize, usize)> {
+    let tag = *input.first()?;
+    let first_len = *input.get(1)?;
+    let (len, header) = if first_len < 0x80 {
+        (first_len as usize, 2usize)
+    } else {
+        let n = (first_len & 0x7f) as usize;
+        if n == 0 || n > 4 || input.len() < 2 + n {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | input[2 + i] as usize;
+        }
+        (len, 2 + n)
+    };
+    let total = header.checked_add(len)?;
+    (total <= input.len()).then_some((tag, header, total))
+}
+
+/// The SubjectPublicKeyInfo TLV inside a DER certificate:
+/// Certificate ::= SEQUENCE { tbsCertificate SEQUENCE {
+/// [0] version OPTIONAL, serialNumber, signature, issuer,
+/// validity, subject, subjectPublicKeyInfo, ... }, ... }.
+fn cert_der_spki(der: &[u8]) -> Option<&[u8]> {
+    let (tag, header, total) = der_tlv_header(der)?;
+    if tag != 0x30 || total != der.len() {
+        return None;
+    }
+    let mut rest = &der[header..];
+    let (tag, tbs_header, tbs_total) = der_tlv_header(rest)?;
+    if tag != 0x30 {
+        return None;
+    }
+    rest = &rest[tbs_header..tbs_total];
+    // Optional [0] EXPLICIT version, then serial, signature,
+    // issuer, validity, subject: five fields before the SPKI.
+    if rest.first() == Some(&0xa0) {
+        let (_, _, total) = der_tlv_header(rest)?;
+        rest = &rest[total..];
+    }
+    for _ in 0..5 {
+        let (_, _, total) = der_tlv_header(rest)?;
+        rest = &rest[total..];
+    }
+    let (tag, _, total) = der_tlv_header(rest)?;
+    (tag == 0x30).then_some(&rest[..total])
+}
+
+/// Lowercase 64-hex SHA-256 of the SubjectPublicKeyInfo of a
+/// PEM-encoded X.509 cert (the sing-box
+/// `certificate_public_key_sha256` pin, hex spelling). Lets a
+/// stock self-signed inbound whose stored security predates the
+/// SPKI field still pin correctly in sing-box formats without
+/// re-issuing the certificate.
+pub fn cert_pem_spki_sha256_hex(cert_pem: &str) -> Option<String> {
+    let der = cert_pem_der(cert_pem)?;
+    let spki = cert_der_spki(&der)?;
+    let digest = Sha256::digest(spki);
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -279,6 +358,15 @@ mod tests {
             cert_pem_sha256_hex(&cert.cert_pem).as_deref(),
             Some(cert.sha256_hex.as_str())
         );
+        // SPKI pin: a different hash over different bytes, and
+        // re-derivable from the stored PEM alone (stock rows).
+        assert_eq!(cert.spki_sha256_hex.len(), 64);
+        assert_ne!(cert.spki_sha256_hex, cert.sha256_hex);
+        assert_eq!(
+            cert_pem_spki_sha256_hex(&cert.cert_pem).as_deref(),
+            Some(cert.spki_sha256_hex.as_str())
+        );
+        assert_eq!(cert_pem_spki_sha256_hex("not a pem"), None);
 
         let ip_cert = generate_self_signed_tls_cert("203.0.113.10");
         assert_eq!(ip_cert.sha256_hex.len(), 64);
@@ -314,6 +402,31 @@ mod tests {
                 text.contains(&expected_colon),
                 "SHA-256 fingerprint mismatch: expected {expected_colon} in {text}"
             );
+
+            // SPKI pin matches the documented openssl pipeline
+            // sing-box clients use for certificate_public_key_sha256.
+            let pubkey = std::process::Command::new("openssl")
+                .args(["x509", "-in", cert_path.to_str().unwrap(), "-pubkey", "-noout"])
+                .output()
+                .unwrap();
+            assert!(pubkey.status.success());
+            let spki_der = {
+                use std::io::Write as _;
+                let mut child = std::process::Command::new("openssl")
+                    .args(["pkey", "-pubin", "-outform", "der"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child.stdin.take().unwrap().write_all(&pubkey.stdout).unwrap();
+                child.wait_with_output().unwrap()
+            };
+            assert!(spki_der.status.success());
+            let spki_hex: String = Sha256::digest(&spki_der.stdout)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(spki_hex, cert.spki_sha256_hex);
 
             let pkey = std::process::Command::new("openssl")
                 .args(["pkey", "-in", key_path.to_str().unwrap(), "-check", "-noout"])

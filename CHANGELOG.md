@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- 修复证书 pin 语义混同：`certFingerprint` 只表示整证书 SHA-256，新增 `certPublicKeyFingerprint` 表示 SPKI 公钥 SHA-256；自签证书同时生成/落库两种 pin，存量自签入站可由已存证书 PEM 现场派生。sing-box 订阅/链式出站只写 SPKI pin（`certificate_public_key_sha256`），不再把整证书哈希换编码塞入；只有一种 pin 时需要另一种 pin 的格式跳过该节点并注明原因（Loon 两种都可表达）。导入按字段名区分存储，sing-box 导入的 SPKI 不再写进 `certFingerprint`
+- 链式 outbound 不再丢 pin：Xray 链式写 `pinnedPeerCertSha256`（整证书）、sing-box 链式写 SPKI pin，自签目标靠 pin 信任而非仅 `allowInsecure`/`insecure`；无法表达的 pin 组合显式报错。Naive 链式可信任已存证书 PEM。Reality 链式 `spiderX` 改用存储值
+- Surge 修正：不存在的 `tls-profile` 改为官方 `client-fingerprint` 并映射取值（chrome/edge→`chromium-155`、safari/ios→`apple-26`、none 显式输出，firefox/android 等无等价物时跳过并注释；QUIC 不输出）；有 `ech-config` 时输出 ECH（无 config 的 query-only 仍跳过，Loon/QX 仍跳过）；Hysteria2 输出 `alpn`（缺省 `h3`）。导入识别 `client-fingerprint` 并逆映射
+- Quantumult X `[server_local]` 可导入（此前整段静默丢弃），含 ss/trojan/vless/vmess 等与 ws/tls/reality/aead 拼写转译，坏行给出 skipped 警告
+- sing-box：AnyTLS/SOCKS/HTTP/Naive 无 `multiplex` 字段，带 multiplex 的节点跳过而非静默丢弃；ShadowTLS helper tag 纳入去重，与同名节点不再撞 tag
+- Reality 非默认 `spx`：VMess 分享链接补 `spx` 且可往返导入；mihomo/sing-box/Surge/Loon/QX 无此字段，非默认 spx 时跳过并注释，不再静默丢弃
+- 前端 mihomo 预览多条目合并为单份 `proxies:`，不再拼接出重复键的坏 YAML
+- 小修：mihomo `grpc-user-agent` kebab 别名可输出；WireGuard 缺密钥在 mihomo 给 skipped 注释；`type=raw` 导入归一化为 `tcp`；导入端口做 1–65535 范围校验（此前 70000 会回绕、0 会被接受）
+- 存量影响：手工只填整证书 pin 的外部节点将不再出现在 sing-box 订阅（需补 SPKI pin），只填 SPKI pin 的节点不再出现在 mihomo/Surge/分享链接/QX；自签入站不受影响（两种 pin 自动生成/派生）。Surge 中 firefox/android 等指纹节点改为跳过注释，Chrome/Safari/iOS/Edge 节点改为官方 `client-fingerprint` 取值
+
 ## v4.3.28 (2026-12-28)
 
 - 修复 ACME 域名解析到错误 IP 时静默失败：面板新建/编辑/启用 `certMode=acme` 入站时做保存时 DNS 预检（3 秒超时、只查 DNS 不连接），域名无 A/AAAA、解析失败，或任一地址族解析结果与节点登记 IP（`server_ip`/`server_ip_v4`/`server_ip_v6`/`extra_ips`，含 CIDR）不匹配时保存照常但明确警告并列出解析结果与节点 IP（中转入口/CDN/NAT 等特殊拓扑可忽略）；agent 证书缺失上报宽限由 10 分钟缩到 2 分钟，文案提示检查解析是否指向本机；概览页「需要处理」新增 running 但带 lastError 的内核（如 ACME 未签发），不再报了看不见
