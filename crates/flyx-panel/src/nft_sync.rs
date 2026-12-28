@@ -11,7 +11,7 @@ use flyx_common::protocol::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::time::Duration;
 use tracing::warn;
 
@@ -170,11 +170,85 @@ fn clear_build_warnings(node_id: i64) {
     }
 }
 
+/// The nft identity of a node row: its forward mode plus the
+/// secret its agent session authenticated with. A sync or ingest
+/// captures this when it starts and rechecks it before recording
+/// anything, so work dispatched under an identity that has since
+/// ended (secret rotation, external switch, import overwrite,
+/// deletion / id reuse) cannot write the old agent's error,
+/// generation, bindings, or resync attempts back onto the row.
+#[derive(Clone, PartialEq, Eq)]
+struct NodeNftIdentity {
+    forward_mode: String,
+    secret: String,
+}
+
+impl NodeNftIdentity {
+    fn is_external(&self) -> bool {
+        self.forward_mode == "external"
+    }
+}
+
+/// Per-node gate serializing `forget_node_nft_state` against every
+/// retained-state writeback (sync success/failure recording,
+/// telemetry ingest, nftables test/clear error writes, quota
+/// block markers). The per-node nft lock alone cannot do this:
+/// forget runs from route handlers that must not wait out an
+/// in-flight apply (up to the 60s command timeout), and ingest
+/// never takes that lock. Instead the gate is held only for the
+/// brief recheck-and-record sections: either a writeback lands
+/// before forget (which then clears it) or after forget (when
+/// the identity recheck sees the new/missing/external row and
+/// drops it, without clearing state the new identity recorded).
+/// Lock order is nft lock -> identity gate; ingest and forget
+/// take the gate only, so no inversion is possible.
+fn node_nft_identity_gates() -> &'static StdMutex<HashMap<i64, Arc<StdMutex<()>>>> {
+    static MAP: OnceLock<StdMutex<HashMap<i64, Arc<StdMutex<()>>>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn node_nft_identity_gate(node_id: i64) -> Arc<StdMutex<()>> {
+    let mut map = node_nft_identity_gates()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.entry(node_id)
+        .or_insert_with(|| Arc::new(StdMutex::new(())))
+        .clone()
+}
+
+/// Current identity of `node_id`, or `None` when the row is gone.
+fn read_node_nft_identity(state: &AppState, node_id: i64) -> Result<Option<NodeNftIdentity>> {
+    let conn = state.db.get()?;
+    let row = conn
+        .query_row(
+            "SELECT COALESCE(forward_mode, 'agent'), COALESCE(secret, '')
+             FROM node WHERE id = ?1",
+            params![node_id],
+            |r| {
+                Ok(NodeNftIdentity {
+                    forward_mode: r.get(0)?,
+                    secret: r.get(1)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Whether `identity` is still the node's current identity.
+/// A DB failure counts as "not current": recording is dropped
+/// rather than risk writing onto a row whose identity could not
+/// be verified (the next sync/ingest retries).
+fn node_nft_identity_current(state: &AppState, node_id: i64, identity: &NodeNftIdentity) -> bool {
+    matches!(read_node_nft_identity(state, node_id), Ok(Some(current)) if current == *identity)
+}
+
 /// Drop the retained panel-side sync failure and build warnings
 /// and clear the node's stored `nft_error` (optionally with its
 /// rule bindings, in the same transaction). For paths where no
-/// nft state remains to report: a successful agent clear, and
-/// the external-node no-op (no agent plan at all). The in-memory
+/// nft state remains to report: a successful agent clear (the
+/// missing/external no-op forgets all four retained tables
+/// instead). The in-memory
 /// retained state is dropped only after the DB write commits —
 /// on a DB failure it stays, so the next ingest/sync re-merges
 /// it into `nft_error` instead of the failure vanishing while
@@ -222,7 +296,24 @@ fn clear_retained_nft_error_state(
 /// failure it stays (and the error is returned) so the failure
 /// does not vanish from memory while the row still shows it,
 /// matching `clear_retained_nft_error_state`.
+///
+/// Serialized on the per-node identity gate against sync/ingest
+/// writebacks (see `node_nft_identity_gates`): a writeback that
+/// started under the ended identity either lands before this
+/// clear (and is wiped by it) or rechecks after it and drops.
 pub fn forget_node_nft_state(
+    state: &AppState,
+    node_id: i64,
+    clear_db_state: bool,
+) -> Result<()> {
+    let gate = node_nft_identity_gate(node_id);
+    let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    forget_node_nft_state_locked(state, node_id, clear_db_state)
+}
+
+/// `forget_node_nft_state` for callers already holding the
+/// node's identity gate.
+fn forget_node_nft_state_locked(
     state: &AppState,
     node_id: i64,
     clear_db_state: bool,
@@ -344,10 +435,16 @@ fn clear_nft_resync_attempts(node_id: i64) {
     }
 }
 
-fn schedule_nft_resync(state: &AppState, node_id: i64) {
+/// Reserve one background-resync attempt: bump the retained
+/// attempt count and return the attempt to spawn, or `None`
+/// when the budget is spent. Split from spawning so sync failure
+/// recording can reserve inside the identity gate — reserving
+/// after the gate drops would let a forget in between clear the
+/// count and the reservation then re-pollute the new identity.
+fn reserve_nft_resync_attempt(node_id: i64) -> Option<u32> {
     let attempt = {
         let Ok(mut map) = nft_resync_attempts().lock() else {
-            return;
+            return None;
         };
         let entry = map.entry(node_id).or_insert(0);
         *entry += 1;
@@ -355,8 +452,12 @@ fn schedule_nft_resync(state: &AppState, node_id: i64) {
     };
     if attempt > 5 {
         warn!(node_id, attempt, "nft resync retries exhausted; waiting for next write/reconnect");
-        return;
+        return None;
     }
+    Some(attempt)
+}
+
+fn spawn_nft_resync(state: &AppState, node_id: i64, attempt: u32) {
     let st = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(30 * u64::from(attempt))).await;
@@ -376,6 +477,14 @@ pub async fn collect_node_nft_counters(state: &AppState, node_id: i64) {
     if !state.ws.is_node_online(node_id).await {
         return;
     }
+    // Capture the identity the collect is dispatched under; if
+    // it ends while the command is in flight (rotation, external
+    // switch, deletion), ingest drops the reply instead of
+    // writing the old agent's generation/error back.
+    let identity = match read_node_nft_identity(state, node_id) {
+        Ok(Some(identity)) if !identity.is_external() => identity,
+        _ => return,
+    };
     match state
         .ws
         .send_command(
@@ -389,7 +498,9 @@ pub async fn collect_node_nft_counters(state: &AppState, node_id: i64) {
         Ok(resp) if resp.success => {
             if let Some(data) = resp.data {
                 match serde_json::from_value::<NftForwardCollectResponse>(data) {
-                    Ok(collect) => ingest_nft_counters(state, node_id, &collect),
+                    Ok(collect) => {
+                        ingest_nft_counters(state, node_id, &identity.secret, &collect)
+                    }
                     Err(err) => warn!(node_id, %err, "pre-delete counter collect: bad payload"),
                 }
             }
@@ -530,13 +641,40 @@ pub fn build_node_nft_plan(
     ))
 }
 
+/// Record a sync failure only if the identity the sync started
+/// under is still current, reserving the background-resync
+/// attempt in the same identity-gate section. Returns the
+/// attempt to spawn, or `None` when the identity has ended
+/// (nothing recorded, no resync — forget owns the cleanup and
+/// the new identity syncs on its own reconnect/write) or the
+/// resync budget is spent.
+fn record_nft_sync_failure_if_current(
+    state: &AppState,
+    node_id: i64,
+    identity: &NodeNftIdentity,
+    err_msg: &str,
+) -> Option<u32> {
+    let gate = node_nft_identity_gate(node_id);
+    let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !node_nft_identity_current(state, node_id, identity) {
+        warn!(
+            node_id,
+            "dropping nft sync failure record: node identity changed during sync"
+        );
+        return None;
+    }
+    record_nft_sync_failure_locked(state, node_id, err_msg);
+    reserve_nft_resync_attempt(node_id)
+}
+
 /// Best-effort record of a sync failure on the node row (and its
 /// bindings), symmetric for every failure source — plan build,
 /// serialization, transport, and agent-returned failure. A DB
 /// failure here is only logged: callers must still schedule the
 /// background resync, so this never returns an error that could
-/// short-circuit it.
-fn record_nft_sync_failure(state: &AppState, node_id: i64, err_msg: &str) {
+/// short-circuit it. Caller must hold the identity gate and
+/// have verified the identity is current.
+fn record_nft_sync_failure_locked(state: &AppState, node_id: i64, err_msg: &str) {
     let stored_err = sanitize_kernel_last_error(err_msg);
     // Retain panel-side even if the DB write below fails: the next
     // telemetry ingest merges it back into nft_error instead of
@@ -565,49 +703,69 @@ fn record_nft_sync_failure(state: &AppState, node_id: i64, err_msg: &str) {
 pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()> {
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
-    // `None` = external node (no agent plan). Plan-build failures
-    // surface in nft_error and schedule a resync like every other
-    // failure source, instead of vanishing into the caller's log
-    // while nft_error keeps its last success state.
-    let built = (|| -> Result<Option<(NftForwardPlan, Vec<String>)>> {
-        let conn = state.db.get()?;
-        let is_external: bool = conn
-            .query_row(
-                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
-                params![node_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(0)
-            != 0;
-        if is_external {
-            return Ok(None);
+    // Capture the identity this sync runs under. A missing node
+    // is the same no-op as an external one (no agent plan): all
+    // four retained tables plus the stored nft_error/bindings
+    // are forgotten instead of the sync building an empty plan,
+    // failing on the offline agent, and retaining that failure
+    // for a future node reusing the id. The check-and-clear
+    // runs inside the identity gate so it cannot wipe state a
+    // concurrently recreated node's ingest just recorded, and
+    // vice versa. Plan-build failures below surface in
+    // nft_error and schedule a resync like every other failure
+    // source, instead of vanishing into the caller's log while
+    // nft_error keeps its last success state.
+    let identity = {
+        let gate = node_nft_identity_gate(node_id);
+        let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match read_node_nft_identity(state, node_id)? {
+            Some(identity) if !identity.is_external() => identity,
+            _ => {
+                forget_node_nft_state_locked(state, node_id, true)?;
+                return Ok(());
+            }
         }
-        Ok(Some(build_node_nft_plan(&conn, node_id)?))
+    };
+    let built = (|| -> Result<(NftForwardPlan, Vec<String>)> {
+        let conn = state.db.get()?;
+        build_node_nft_plan(&conn, node_id)
     })();
     let (plan, build_warnings) = match built {
-        Ok(Some(pair)) => pair,
-        // External no-op: no agent plan exists, so a retained
-        // sync failure / build warning from before the switch to
-        // external (and the stored nft_error) must not linger
-        // forever — nothing will ever sync or ingest to clear it.
-        Ok(None) => {
-            clear_retained_nft_error_state(state, node_id, false)?;
-            return Ok(());
-        }
+        Ok(pair) => pair,
         Err(err) => {
-            record_nft_sync_failure(state, node_id, &err.to_string());
-            schedule_nft_resync(state, node_id);
+            if let Some(attempt) =
+                record_nft_sync_failure_if_current(state, node_id, &identity, &err.to_string())
+            {
+                spawn_nft_resync(state, node_id, attempt);
+            }
             return Err(err);
         }
     };
-    record_build_warnings(node_id, &build_warnings);
+    // Record build warnings only if the identity is still
+    // current; if it ended during the build, dispatching the
+    // plan would target a session that no longer owns the node
+    // (or the new identity's agent), so abort instead.
+    {
+        let gate = node_nft_identity_gate(node_id);
+        let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !node_nft_identity_current(state, node_id, &identity) {
+            warn!(
+                node_id,
+                "aborting nft sync: node identity changed during plan build"
+            );
+            return Err(anyhow!("节点身份已变更，nft 同步已取消"));
+        }
+        record_build_warnings(node_id, &build_warnings);
+    }
     let hashes = plan_hashes(&plan);
     let payload = match serde_json::to_value(&plan) {
         Ok(payload) => payload,
         Err(err) => {
-            record_nft_sync_failure(state, node_id, &err.to_string());
-            schedule_nft_resync(state, node_id);
+            if let Some(attempt) =
+                record_nft_sync_failure_if_current(state, node_id, &identity, &err.to_string())
+            {
+                spawn_nft_resync(state, node_id, attempt);
+            }
             return Err(err.into());
         }
     };
@@ -624,10 +782,24 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
     let now = Utc::now().timestamp_millis();
 
     // No `state.db.get()?` before the match: a pool failure there
-    // used to return early and skip schedule_nft_resync for both
-    // failure branches below.
+    // used to return early and skip the background resync for
+    // both failure branches below.
     match resp {
         Ok(r) if r.success => {
+            // Recheck the identity inside the gate before
+            // recording anything: if it ended while the apply
+            // was in flight, the generation/bindings/nft_error
+            // must not be written back over forget's cleanup
+            // (or over state the new identity already recorded).
+            let gate = node_nft_identity_gate(node_id);
+            let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !node_nft_identity_current(state, node_id, &identity) {
+                warn!(
+                    node_id,
+                    "dropping nft sync success record: node identity changed during sync"
+                );
+                return Err(anyhow!("节点身份已变更，nft 同步结果已丢弃"));
+            }
             // Agent confirmed: bind the generation immediately so
             // samples from the new plan are accepted.
             record_dispatched_generation(node_id, &plan.generation);
@@ -697,9 +869,16 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             if let Err(err) = persisted {
                 // Agent applied but panel state did not persist:
                 // still a sync failure, retained like the others
-                // until a sync fully succeeds.
-                record_nft_sync_failure(state, node_id, &err.to_string());
-                schedule_nft_resync(state, node_id);
+                // until a sync fully succeeds. Still inside the
+                // gate with the identity verified above; reserve
+                // the resync here and spawn it after dropping
+                // the gate.
+                record_nft_sync_failure_locked(state, node_id, &err.to_string());
+                let attempt = reserve_nft_resync_attempt(node_id);
+                drop(_gate);
+                if let Some(attempt) = attempt {
+                    spawn_nft_resync(state, node_id, attempt);
+                }
                 return Err(err);
             }
             // A fully successful sync clears the retained
@@ -715,8 +894,11 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             } else {
                 r.message
             };
-            record_nft_sync_failure(state, node_id, &err_msg);
-            schedule_nft_resync(state, node_id);
+            if let Some(attempt) =
+                record_nft_sync_failure_if_current(state, node_id, &identity, &err_msg)
+            {
+                spawn_nft_resync(state, node_id, attempt);
+            }
             Err(anyhow!("{err_msg}"))
         }
         Err(err) => {
@@ -724,8 +906,11 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             // node.nft_error symmetrically with an agent-returned
             // failure; previously only the binding rows were
             // marked and the node page kept showing success.
-            record_nft_sync_failure(state, node_id, &err.to_string());
-            schedule_nft_resync(state, node_id);
+            if let Some(attempt) =
+                record_nft_sync_failure_if_current(state, node_id, &identity, &err.to_string())
+            {
+                spawn_nft_resync(state, node_id, attempt);
+            }
             Err(err)
         }
     }
@@ -779,6 +964,9 @@ async fn set_forward_port_blocked_locked(
 }
 
 pub async fn test_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
+    // Capture the identity the test is dispatched under so a
+    // result landing after it ended cannot write nft_error back.
+    let identity = read_node_nft_identity(state, node_id).ok().flatten();
     let resp = state
         .ws
         .send_command(
@@ -788,20 +976,26 @@ pub async fn test_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
             Duration::from_secs(10),
         )
         .await?;
-    if let Ok(conn) = state.db.get() {
-        // A passing test only proves nftables itself works; it
-        // must not clear a retained panel-side sync failure or
-        // build warnings (the plan may still not be applied).
-        // Merge like telemetry ingest does, so the test result
-        // neither overwrites nor is overwritten by them.
-        let err_val = merged_nft_error(
-            node_id,
-            if resp.success { "" } else { &resp.message },
-        );
-        let _ = conn.execute(
-            "UPDATE node SET nft_error = ?1 WHERE id = ?2",
-            params![err_val, node_id],
-        );
+    if let Some(identity) = identity.filter(|identity| !identity.is_external()) {
+        let gate = node_nft_identity_gate(node_id);
+        let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if node_nft_identity_current(state, node_id, &identity) {
+            if let Ok(conn) = state.db.get() {
+                // A passing test only proves nftables itself works; it
+                // must not clear a retained panel-side sync failure or
+                // build warnings (the plan may still not be applied).
+                // Merge like telemetry ingest does, so the test result
+                // neither overwrites nor is overwritten by them.
+                let err_val = merged_nft_error(
+                    node_id,
+                    if resp.success { "" } else { &resp.message },
+                );
+                let _ = conn.execute(
+                    "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+                    params![err_val, node_id],
+                );
+            }
+        }
     }
     if !resp.success {
         bail!("{}", resp.message);
@@ -814,30 +1008,22 @@ pub async fn clear_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
     // with an in-flight apply or block (see set_forward_port_blocked).
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
-    // External node: no agent plan to clear (same no-op as sync).
-    // Drop stale bindings plus the retained sync failure / build
-    // warnings and stored nft_error instead of failing on the
-    // offline agent command.
-    let is_external = state
-        .db
-        .get()
-        .ok()
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
-                params![node_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-        })
-        .unwrap_or(0)
-        != 0;
-    if is_external {
-        clear_retained_nft_error_state(state, node_id, true)?;
-        return Ok(());
-    }
+    // Missing/external node: no agent plan to clear (same
+    // no-op as sync). Forget all four retained tables plus the
+    // stored nft_error/bindings instead of failing on the
+    // offline agent command; check-and-clear inside the
+    // identity gate, capturing the identity otherwise.
+    let identity = {
+        let gate = node_nft_identity_gate(node_id);
+        let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match read_node_nft_identity(state, node_id)? {
+            Some(identity) if !identity.is_external() => identity,
+            _ => {
+                forget_node_nft_state_locked(state, node_id, true)?;
+                return Ok(());
+            }
+        }
+    };
     // Bill the tail before clearing, same as forward deletion. The
     // agent also settles offsets on clear and keeps reporting final
     // totals, so counter baselines must be kept: deleting them would
@@ -858,16 +1044,51 @@ pub async fn clear_node_nftables(state: &AppState, node_id: i64) -> Result<()> {
     }
     // Agent confirmed the clear: no nft state remains, so the
     // retained sync failure / build warnings and the stored
-    // nft_error go with the bindings. A DB failure here only
-    // warns (the agent side is already cleared) and keeps the
-    // retained state for the next ingest to re-merge.
-    if let Err(err) = clear_retained_nft_error_state(state, node_id, true) {
-        warn!(node_id, %err, "failed to clear nft bindings/error state after agent clear");
+    // nft_error go with the bindings — but only if the identity
+    // is still current; if it ended during the clear, forget
+    // already cleaned up and this must not wipe state the new
+    // identity recorded. A DB failure here only warns (the
+    // agent side is already cleared) and keeps the retained
+    // state for the next ingest to re-merge.
+    let gate = node_nft_identity_gate(node_id);
+    let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if node_nft_identity_current(state, node_id, &identity) {
+        if let Err(err) = clear_retained_nft_error_state(state, node_id, true) {
+            warn!(node_id, %err, "failed to clear nft bindings/error state after agent clear");
+        }
     }
     Ok(())
 }
 
-pub fn ingest_nft_counters(state: &AppState, node_id: i64, resp: &NftForwardCollectResponse) {
+/// Ingest one collect/telemetry report from the agent session
+/// that authenticated with `session_secret`. The session
+/// identity is verified against the current row inside the
+/// identity gate, held for the whole ingest: telemetry queued
+/// before a rotation / external switch / deletion (or from a
+/// superseded session) must not write the old agent's
+/// nft_error back, re-adopt its generation after forget
+/// cleared it, or bill against the new identity. A mismatch
+/// drops the report without clearing anything — forget owns
+/// cleanup, and state the new identity recorded stays.
+pub fn ingest_nft_counters(
+    state: &AppState,
+    node_id: i64,
+    session_secret: &str,
+    resp: &NftForwardCollectResponse,
+) {
+    let gate = node_nft_identity_gate(node_id);
+    let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let session_current = matches!(
+        read_node_nft_identity(state, node_id),
+        Ok(Some(identity)) if !identity.is_external() && identity.secret == session_secret
+    );
+    if !session_current {
+        warn!(
+            node_id,
+            "dropping nft counter ingest from a session whose node identity has ended"
+        );
+        return;
+    }
     let Ok(mut conn) = state.db.get() else {
         return;
     };
@@ -1294,17 +1515,33 @@ pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
                 continue;
             }
         }
+        // Capture the node identity before dispatching the
+        // block; a missing/external node has no agent to block
+        // on, and a marker landing after the identity ends
+        // would resurrect a binding forget just deleted.
+        let identity = match read_node_nft_identity(state, nid) {
+            Ok(Some(identity)) if !identity.is_external() => identity,
+            _ => continue,
+        };
         // set_forward_port_blocked takes the per-node lock, so this cannot
         // be flushed by an in-flight full apply: either the apply already
         // finished (block lands after it) or it starts later and builds
         // its plan from status=0 (paused -> blocked in quota table).
         match set_forward_port_blocked(state, nid, port, true).await {
-            Ok(()) => mark_block_state(state, fid, nid, port, "blocked", ""),
+            Ok(()) => mark_block_state(state, fid, nid, &identity, port, "blocked", ""),
             Err(err) => {
                 warn!(forward_id = fid, %err, "failed to block port on quota enforcement; will retry on next enforce");
                 // Dirty marker: next enforce round (triggered by counter
                 // ingest / quota checks) sees 'block_pending' and retries.
-                mark_block_state(state, fid, nid, port, "block_pending", &err.to_string());
+                mark_block_state(
+                    state,
+                    fid,
+                    nid,
+                    &identity,
+                    port,
+                    "block_pending",
+                    &err.to_string(),
+                );
             }
         }
     }
@@ -1319,10 +1556,20 @@ fn mark_block_state(
     state: &AppState,
     forward_id: i64,
     node_id: i64,
+    identity: &NodeNftIdentity,
     port: u16,
     status: &str,
     err: &str,
 ) {
+    let gate = node_nft_identity_gate(node_id);
+    let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !node_nft_identity_current(state, node_id, identity) {
+        warn!(
+            forward_id,
+            node_id, "dropping block marker: node identity changed during enforcement"
+        );
+        return;
+    }
     let now = Utc::now().timestamp_millis();
     let Ok(conn) = state.db.get() else {
         warn!(forward_id, "db unavailable marking block state {status}");
@@ -1524,6 +1771,7 @@ mod tests {
         ingest_nft_counters(
             &state,
             node_id,
+            "secret-nft-sync",
             &NftForwardCollectResponse {
                 available: true,
                 error: String::new(),
@@ -1537,6 +1785,7 @@ mod tests {
         ingest_nft_counters(
             &state,
             node_id,
+            "secret-nft-sync",
             &NftForwardCollectResponse {
                 available: true,
                 error: "agent partial failure".to_string(),
@@ -1551,6 +1800,7 @@ mod tests {
         ingest_nft_counters(
             &state,
             node_id,
+            "secret-nft-sync",
             &NftForwardCollectResponse {
                 available: false,
                 error: "nft unavailable".to_string(),
@@ -1697,18 +1947,164 @@ mod tests {
             )
             .unwrap();
         seed_retained_nft_error(&state, node_id);
+        seed_retained_node_nft_state_for_test(node_id);
+        seed_binding(&state, node_id);
         sync_node_nft_forwards(&state, node_id).await.unwrap();
         assert_eq!(nft_error_of(&state, node_id), "");
         assert_eq!(merged_nft_error(node_id, ""), "");
+        // All four retained tables and the stale bindings go,
+        // not just the error/warnings.
+        assert_eq!(
+            retained_node_nft_state_for_test(node_id),
+            (false, false, false, 0)
+        );
+        assert_eq!(binding_count(&state, node_id), 0);
 
-        // Clearing an external node is the same no-op (plus stale
-        // bindings), not an offline-agent failure.
+        // Clearing an external node is the same no-op, not an
+        // offline-agent failure.
         seed_retained_nft_error(&state, node_id);
+        seed_retained_node_nft_state_for_test(node_id);
         seed_binding(&state, node_id);
         clear_node_nftables(&state, node_id).await.unwrap();
         assert_eq!(nft_error_of(&state, node_id), "");
         assert_eq!(merged_nft_error(node_id, ""), "");
+        assert_eq!(
+            retained_node_nft_state_for_test(node_id),
+            (false, false, false, 0)
+        );
         assert_eq!(binding_count(&state, node_id), 0);
+    }
+
+    #[tokio::test]
+    async fn missing_node_sync_is_external_noop_clearing_retained_state() {
+        // A sync for a deleted node (queued resync, stale
+        // caller) is a no-op like external: it must not retain
+        // an offline failure / generation / resync attempts for
+        // a future node reusing the id.
+        let node_id = 990_213;
+        let state = sync_test_state(node_id);
+        seed_retained_nft_error(&state, node_id);
+        seed_retained_node_nft_state_for_test(node_id);
+        seed_binding(&state, node_id);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute("DELETE FROM node WHERE id = ?1", params![node_id])
+            .unwrap();
+        sync_node_nft_forwards(&state, node_id).await.unwrap();
+        assert_eq!(
+            retained_node_nft_state_for_test(node_id),
+            (false, false, false, 0)
+        );
+        assert_eq!(merged_nft_error(node_id, ""), "");
+        assert_eq!(binding_count(&state, node_id), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_result_after_identity_change_is_not_recorded() {
+        // Failure and success landing after a rotation (secret
+        // changed + forget) must not write the old identity's
+        // error, generation, bindings, or resync attempts back.
+        for (node_id, success) in [(990_214, false), (990_215, true)] {
+            let state = sync_test_state(node_id);
+            seed_binding(&state, node_id);
+            let mut rx = state.ws.insert_test_session(node_id, "secret-nft-sync").await;
+            let st = state.clone();
+            let task = tokio::spawn(async move { sync_node_nft_forwards(&st, node_id).await });
+            // The apply command reaching the session means the
+            // sync captured the old identity and is in flight.
+            rx.recv().await.expect("apply command dispatched");
+            state
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE node SET secret = 'secret-rotated' WHERE id = ?1",
+                    params![node_id],
+                )
+                .unwrap();
+            forget_node_nft_state(&state, node_id, true).unwrap();
+            answer_command(&state, node_id, success, "agent apply failed").await;
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(nft_error_of(&state, node_id), "");
+            assert_eq!(
+                retained_node_nft_state_for_test(node_id),
+                (false, false, false, 0)
+            );
+            assert_eq!(binding_count(&state, node_id), 0);
+        }
+    }
+
+    #[test]
+    fn ingest_from_ended_session_identity_is_dropped() {
+        // Telemetry queued under the old secret arriving after
+        // rotation + forget: no nft_error writeback and the old
+        // generation is not re-adopted. The new secret ingests.
+        let node_id = 990_216;
+        let state = sync_test_state(node_id);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE node SET secret = 'secret-rotated' WHERE id = ?1",
+                params![node_id],
+            )
+            .unwrap();
+        forget_node_nft_state(&state, node_id, true).unwrap();
+        let report = NftForwardCollectResponse {
+            available: true,
+            error: "stale agent failure".to_string(),
+            samples: vec![flyx_common::protocol::NftCounterSample {
+                generation: "g-old-session".to_string(),
+                forward_id: 1,
+                direction: COUNTER_DIR_TO_TARGET.to_string(),
+                protocol: "tcp".to_string(),
+                bytes: 100,
+                packets: 1,
+            }],
+        };
+        ingest_nft_counters(&state, node_id, "secret-nft-sync", &report);
+        assert_eq!(nft_error_of(&state, node_id), "");
+        assert_eq!(
+            retained_node_nft_state_for_test(node_id),
+            (false, false, false, 0)
+        );
+        // External mode drops even a secret-matching report.
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE node SET forward_mode = 'external' WHERE id = ?1",
+                params![node_id],
+            )
+            .unwrap();
+        ingest_nft_counters(&state, node_id, "secret-rotated", &report);
+        assert_eq!(nft_error_of(&state, node_id), "");
+        assert_eq!(
+            retained_node_nft_state_for_test(node_id),
+            (false, false, false, 0)
+        );
+        // Back to agent mode, the current secret ingests and
+        // adopts its generation.
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE node SET forward_mode = 'agent' WHERE id = ?1",
+                params![node_id],
+            )
+            .unwrap();
+        ingest_nft_counters(&state, node_id, "secret-rotated", &report);
+        assert_eq!(nft_error_of(&state, node_id), "stale agent failure");
+        assert_eq!(
+            retained_node_nft_state_for_test(node_id),
+            (false, false, true, 0)
+        );
+        forget_node_nft_state(&state, node_id, true).unwrap();
     }
 
     #[test]

@@ -1363,6 +1363,16 @@ pub async fn node_rotate_secret(
         }
     }
     state.ws.evict_node(id).await;
+    // Rotation ends the old agent's nft identity like an
+    // external switch or import overwrite: drop the retained
+    // nft state (sync failure / build warnings / dispatched
+    // generation / resync attempts) and the stored nft_error +
+    // bindings, so the re-keyed agent does not inherit the old
+    // session's error or have its samples rejected for a
+    // generation dispatched to its predecessor.
+    if let Err(e) = forget_node_nft_state(&state, id, true) {
+        tracing::warn!(node_id = id, %e, "forget retained nft state on secret rotation failed");
+    }
     info!(node_id = id, "node secret rotated; existing node session was evicted");
     if let Ok(conn) = state.db.get() {
         record_audit(
@@ -3734,6 +3744,69 @@ mod upgrade_tests {
             )
             .unwrap();
         assert_eq!(mode, "external");
+        assert_eq!(nft_error, "");
+        let bindings: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nft_rule_binding WHERE node_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bindings, 0);
+    }
+
+    #[tokio::test]
+    async fn rotate_secret_clears_retained_nft_state() {
+        let state = delete_test_state();
+        let id = 990_304;
+        insert_delete_test_node(&state, id, "secret-rotate-nft", false);
+        crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "UPDATE node SET nft_error = 'retained sync failure' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nft_rule_binding
+                    (forward_id, node_id, in_port, target_addr, created_time, updated_time)
+                 VALUES (1, ?1, 443, '192.0.2.1:443', 0, 0)",
+                params![id],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            crate::nft_sync::retained_node_nft_state_for_test(id),
+            (true, true, true, 3)
+        );
+        let resp = node_rotate_secret(
+            State(state.clone()),
+            Extension(AuthUser {
+                user_id: 1,
+                username: "admin".into(),
+                role_id: 0,
+            }),
+            Json(json!({ "id": id })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        // All four retained tables, the stored error, and the
+        // stale bindings are gone with the old secret; the
+        // secret itself actually rotated.
+        assert_eq!(
+            crate::nft_sync::retained_node_nft_state_for_test(id),
+            (false, false, false, 0)
+        );
+        let conn = state.db.get().unwrap();
+        let (secret, nft_error): (String, String) = conn
+            .query_row(
+                "SELECT secret, nft_error FROM node WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(secret, "secret-rotate-nft");
         assert_eq!(nft_error, "");
         let bindings: i64 = conn
             .query_row(

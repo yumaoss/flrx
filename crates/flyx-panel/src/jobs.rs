@@ -68,10 +68,11 @@ pub fn register_ws_hooks(state: AppState) {
     let tele_state = state.clone();
     let on_telemetry = Arc::new(
         move |node_id: i64,
+              session_secret: String,
               nft_opt: Option<NftForwardCollectResponse>,
               kernel_opt: Option<KernelStatus>| {
             if let Some(nft) = nft_opt {
-                ingest_nft_counters(&tele_state, node_id, &nft);
+                ingest_nft_counters(&tele_state, node_id, &session_secret, &nft);
             }
             if let Some(ks) = kernel_opt {
                 // Event-triggered access reconcile: a telemetry frame
