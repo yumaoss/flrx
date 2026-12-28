@@ -8430,7 +8430,7 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
             }
         }
     }
-    // domain_resolver is option.DomainResolverOptions: a DNS
+    // domain_resolver is option.DomainResolveOptions: a DNS
     // server tag string or the resolver object; anything else
     // is a decoder refusal. (Which protocols may carry it is
     // extra_top_key_issues' call.)
@@ -11441,7 +11441,8 @@ fn kernel_version_issues(
             gate("routing_mark", 12, &mut issues);
             // Listen-side reuse_addr landed in 1.12; the
             // dial-side field (WireGuard endpoint) predates
-            // it, like bind_interface/routing_mark above.
+            // it, like bind_interface/routing_mark above, so
+            // WG only carries the 1.11 endpoint floor below.
             gate("reuse_addr", 12, &mut issues);
             // ListenOptions tcp_keep_alive_count landed in
             // 1.13; the endpoint object has no such field
@@ -11450,8 +11451,32 @@ fn kernel_version_issues(
         } else {
             // Endpoint-form fields: a pre-1.11 kernel renders
             // the legacy inbound, whose strict decoding refuses
-            // them.
-            for path in ["address", "system", "name", "workers"] {
+            // them. The dial-only DialerOptions fields below
+            // are in the same boat: bind_interface/
+            // routing_mark/reuse_addr only became listen
+            // fields in 1.12, and connect_timeout/
+            // inet4_bind_address/inet6_bind_address/
+            // network_strategy/network_type/
+            // fallback_network_type/fallback_delay have no
+            // listen form at all, so a 1.10 legacy inbound
+            // refuses every one of them while the 1.11
+            // endpoint accepts them. WG fields with a higher
+            // floor (netns/domain_resolver 1.12,
+            // disable_tcp_keep_alive/tcp_keep_alive/
+            // bind_address_no_port/tcp_keep_alive_interval
+            // 1.13, udp_mapping/udp_filtering/udp_nat_max
+            // 1.14) keep only that gate — no duplicate 1.11
+            // issue. Listen-shared fields the legacy inbound
+            // already carries (tcp_fast_open/tcp_multi_path/
+            // udp_fragment/udp_timeout/mtu) stay ungated.
+            for path in [
+                "address", "system", "name", "workers",
+                "bind_interface", "routing_mark", "reuse_addr",
+                "connect_timeout", "inet4_bind_address",
+                "inet6_bind_address", "network_strategy",
+                "network_type", "fallback_network_type",
+                "fallback_delay",
+            ] {
                 gate(path, 11, &mut issues);
             }
             // Dial-side floors: bind_address_no_port and
@@ -12256,11 +12281,17 @@ fn extra_nested_issues_parts(
             ("multiplex", &["enabled", "padding", "brutal"]),
             ("multiplex.brutal", &["enabled", "up_mbps", "down_mbps"]),
             ("obfs", &["type", "password", "min_packet_size", "max_packet_size"]),
-            // option.DomainResolverOptions (route DNS rule
-            // action form): server/timeout/strategy/
+            // option.DomainResolveOptions (the dial-fields
+            // domain_resolver form): server/timeout/strategy/
             // disable_cache/disable_optimistic_cache/
             // rewrite_ttl/client_subnet. server_port/detour/
-            // disable_expire are not resolver fields.
+            // disable_expire are not resolver fields, and
+            // neither are speculative/remove_client_subnet:
+            // those are DNS rule action fields (1.14
+            // AbstractDNSRouteActionOptions, route/evaluate/
+            // route-options), absent from the official
+            // domain_resolver field list and from the route
+            // resolve action form alike.
             ("domain_resolver", &["server", "timeout", "strategy", "disable_cache", "disable_optimistic_cache", "rewrite_ttl", "client_subnet"]),
         ]
     } else if kernel_type == "xray" {
@@ -27872,8 +27903,9 @@ mod tests {
             assert!(gated(proto, extra, "").is_empty(), "{proto}");
         }
         // Dial-side reuse_addr predates the 1.12 listen-side
-        // floor (like bind_interface/routing_mark): WG is
-        // exempt, plain inbounds are not (case above).
+        // floor (like bind_interface/routing_mark): WG only
+        // carries the 1.11 endpoint floor (round11 test),
+        // plain inbounds need 1.12 (case above).
         assert!(gated("wireguard", json!({ "reuse_addr": true }),
                       "1.11.0").is_empty());
         // The tcp_keep_alive_interval 1.13 floor is dial-side
@@ -27932,6 +27964,138 @@ mod tests {
         let stock = precheck_stock_issues("singbox", &ib);
         assert!(stock.iter().any(|(m, c)| *c == "sync-block"
                 && m.contains("udp_nat_max")), "{stock:?}");
+    }
+
+    #[test]
+    fn singbox_wg_dial_only_version_gate_round11() {
+        // kernel_version_issues is the render/precheck口径:
+        // precheck_enabled_inbounds reports every issue from
+        // it as category sync-block, so a 1.10 issue here is
+        // a 1.10 node precheck sync-block.
+        let gated = |proto: &str, extra: Value, version: &str| {
+            let mut ib = sample_inbound(1, proto);
+            ib.extra = extra;
+            kernel_version_issues("singbox", version, &ib)
+        };
+        // Dial-only WG fields join the 1.11 endpoint floor:
+        // a pre-1.11 kernel renders the legacy inbound,
+        // whose strict decoding refuses each of them.
+        for (field, extra) in [
+            ("bind_interface", json!({ "bind_interface": "eth0" })),
+            ("routing_mark", json!({ "routing_mark": "0x7" })),
+            ("reuse_addr", json!({ "reuse_addr": true })),
+            ("connect_timeout", json!({ "connect_timeout": "5s" })),
+            ("inet4_bind_address",
+             json!({ "inet4_bind_address": "192.0.2.1" })),
+            ("inet6_bind_address",
+             json!({ "inet6_bind_address": "2001:db8::1" })),
+            ("network_strategy",
+             json!({ "network_strategy": "fallback" })),
+            ("network_type", json!({ "network_type": ["wifi"] })),
+            ("fallback_network_type",
+             json!({ "fallback_network_type": "cellular" })),
+            ("fallback_delay", json!({ "fallback_delay": "300ms" })),
+        ] {
+            let issues = gated("wireguard", extra.clone(), "1.10.0");
+            assert_eq!(issues.len(), 1, "{field} @1.10: {issues:?}");
+            assert!(issues[0].contains(field)
+                    && issues[0].contains(">= 1.11"),
+                    "{field} @1.10: {issues:?}");
+            assert!(gated("wireguard", extra.clone(), "1.11.0")
+                    .is_empty(), "{field} @1.11");
+            // Empty/latest is the current release line.
+            assert!(gated("wireguard", extra, "").is_empty(),
+                    "{field} @latest");
+        }
+        // WG fields with a higher floor keep only that gate:
+        // exactly one issue at 1.10 naming the higher floor
+        // (no duplicate 1.11 issue), still gated at 1.11.
+        for (field, extra, floor) in [
+            ("netns", json!({ "netns": "ns1" }), 12),
+            ("domain_resolver",
+             json!({ "domain_resolver": "local" }), 12),
+            ("disable_tcp_keep_alive",
+             json!({ "disable_tcp_keep_alive": true }), 13),
+            ("tcp_keep_alive",
+             json!({ "tcp_keep_alive": "5m" }), 13),
+            ("bind_address_no_port",
+             json!({ "bind_address_no_port": true }), 13),
+            ("tcp_keep_alive_interval",
+             json!({ "tcp_keep_alive_interval": "75s" }), 13),
+            ("udp_mapping",
+             json!({ "udp_mapping": "endpoint_independent" }), 14),
+            ("udp_filtering",
+             json!({ "udp_filtering": "endpoint_independent" }), 14),
+            ("udp_nat_max", json!({ "udp_nat_max": 1024 }), 14),
+        ] {
+            let issues = gated("wireguard", extra.clone(), "1.10.0");
+            assert_eq!(issues.len(), 1, "{field} @1.10: {issues:?}");
+            assert!(issues[0].contains(field)
+                    && issues[0].contains(&format!(">= 1.{floor}")),
+                    "{field} @1.10: {issues:?}");
+            assert!(!gated("wireguard", extra, "1.11.0").is_empty(),
+                    "{field} @1.11 still gated by 1.{floor}");
+        }
+        // Listen-shared fields the legacy inbound already
+        // carries stay ungated on WG at 1.10.
+        for extra in [
+            json!({ "tcp_fast_open": true }),
+            json!({ "tcp_multi_path": true }),
+            json!({ "udp_fragment": true }),
+            json!({ "udp_timeout": "5m" }),
+            json!({ "mtu": 1408 }),
+        ] {
+            assert!(gated("wireguard", extra.clone(), "1.10.0")
+                    .is_empty(), "{extra} @1.10");
+        }
+        // Plain inbounds keep the 1.12 listen floor for the
+        // shared spellings (the 1.11 floor is WG-endpoint
+        // only).
+        for extra in [
+            json!({ "bind_interface": "eth0" }),
+            json!({ "routing_mark": "0x7" }),
+            json!({ "reuse_addr": true }),
+        ] {
+            assert!(!gated("vless", extra.clone(), "1.11.0")
+                    .is_empty(), "vless {extra} @1.11");
+            assert!(gated("vless", extra, "1.12.0").is_empty());
+        }
+        // domain_resolver.remove_client_subnet is not a
+        // resolver field: it (and speculative) belong to
+        // the DNS rule action form, so every protocol that
+        // may carry domain_resolver still refuses it at
+        // save, and a stock WG row carrying it sync-blocks
+        // in the precheck.
+        for proto in ["socks", "http", "wireguard"] {
+            let (transport, security, settings) = if proto == "wireguard" {
+                (json!({ "type": "udp" }), json!({ "type": "none" }),
+                 json!({ "privateKey":
+                     "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" }))
+            } else {
+                (json!({ "type": "tcp" }), json!({ "type": "none" }),
+                 json!({}))
+            };
+            for key in ["remove_client_subnet", "speculative"] {
+                let e = validate_inbound_combo_pub(
+                    "singbox", proto, &transport, &security, &settings,
+                    &json!({ "domain_resolver": {
+                        "server": "local", key: true } }),
+                ).unwrap_err();
+                assert!(e.contains(key), "{proto} {key}: {e}");
+            }
+        }
+        let mut ib = sample_inbound(1, "wireguard");
+        ib.settings = json!({ "privateKey":
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "peerPrivateKey":
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" });
+        ib.transport = json!({ "type": "udp" });
+        ib.security = json!({ "type": "none" });
+        ib.extra = json!({ "domain_resolver": {
+            "server": "local", "remove_client_subnet": true } });
+        let stock = precheck_stock_issues("singbox", &ib);
+        assert!(stock.iter().any(|(m, c)| *c == "sync-block"
+                && m.contains("remove_client_subnet")), "{stock:?}");
     }
 
     #[test]
