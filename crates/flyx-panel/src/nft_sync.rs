@@ -362,10 +362,42 @@ pub fn build_node_nft_plan(
     ))
 }
 
+/// Best-effort record of a sync failure on the node row (and its
+/// bindings), symmetric for every failure source — plan build,
+/// serialization, transport, and agent-returned failure. A DB
+/// failure here is only logged: callers must still schedule the
+/// background resync, so this never returns an error that could
+/// short-circuit it.
+fn record_nft_sync_failure(state: &AppState, node_id: i64, err_msg: &str) {
+    let stored_err = sanitize_kernel_last_error(err_msg);
+    let now = Utc::now().timestamp_millis();
+    let recorded = (|| -> Result<()> {
+        let mut conn = state.db.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+            params![stored_err, node_id],
+        )?;
+        tx.execute(
+            "UPDATE nft_rule_binding SET status = 'error', last_error = ?1, updated_time = ?2 WHERE node_id = ?3",
+            params![stored_err, now, node_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(db_err) = recorded {
+        warn!(node_id, %db_err, "failed to record nft sync error state");
+    }
+}
+
 pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()> {
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
-    let (plan, build_warnings) = {
+    // `None` = external node (no agent plan). Plan-build failures
+    // surface in nft_error and schedule a resync like every other
+    // failure source, instead of vanishing into the caller's log
+    // while nft_error keeps its last success state.
+    let built = (|| -> Result<Option<(NftForwardPlan, Vec<String>)>> {
         let conn = state.db.get()?;
         let is_external: bool = conn
             .query_row(
@@ -377,13 +409,29 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             .unwrap_or(0)
             != 0;
         if is_external {
-            return Ok(());
+            return Ok(None);
         }
-        build_node_nft_plan(&conn, node_id)?
+        Ok(Some(build_node_nft_plan(&conn, node_id)?))
+    })();
+    let (plan, build_warnings) = match built {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            record_nft_sync_failure(state, node_id, &err.to_string());
+            schedule_nft_resync(state, node_id);
+            return Err(err);
+        }
     };
     record_build_warnings(node_id, &build_warnings);
     let hashes = plan_hashes(&plan);
-    let payload = serde_json::to_value(&plan)?;
+    let payload = match serde_json::to_value(&plan) {
+        Ok(payload) => payload,
+        Err(err) => {
+            record_nft_sync_failure(state, node_id, &err.to_string());
+            schedule_nft_resync(state, node_id);
+            return Err(err.into());
+        }
+    };
     // M2/H8: bind future counter samples to this generation only
     // after the agent confirms the apply. Recording before dispatch
     // made every sample from the still-running old plan mismatch and
@@ -395,8 +443,10 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
         .await;
 
     let now = Utc::now().timestamp_millis();
-    let mut conn = state.db.get()?;
 
+    // No `state.db.get()?` before the match: a pool failure there
+    // used to return early and skip schedule_nft_resync for both
+    // failure branches below.
     match resp {
         Ok(r) if r.success => {
             // Agent confirmed: bind the generation immediately so
@@ -405,60 +455,70 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             clear_nft_resync_attempts(node_id);
             // M3: binding writes are one transaction; a DB failure is
             // reported instead of leaving panel state half-applied while
-            // claiming success. Retrying sync is idempotent.
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            // Skipped-rule warnings stay visible instead of the sync
-            // reporting plain success; agent-side partial failures
-            // additionally arrive via collect's error field.
-            let nft_error = sanitize_kernel_last_error(&build_warnings.join("; "));
-            tx.execute(
-                "UPDATE node SET nft_error = ?1 WHERE id = ?2",
-                params![nft_error, node_id],
-            )?;
-            let mut active_ids = HashSet::new();
-            for rule in &plan.rules {
-                active_ids.insert(rule.forward_id);
-                let hash = hashes.get(&rule.forward_id).cloned().unwrap_or_default();
-                let target_addr = format!("{}:{}", rule.target_host, rule.target_port);
+            // claiming success. Retrying sync is idempotent, so a
+            // persistence failure also schedules the background
+            // resync instead of waiting for the next write/reconnect.
+            let persisted = (|| -> Result<()> {
+                let mut conn = state.db.get()?;
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                // Skipped-rule warnings stay visible instead of the sync
+                // reporting plain success; agent-side partial failures
+                // additionally arrive via collect's error field.
+                let nft_error = sanitize_kernel_last_error(&build_warnings.join("; "));
                 tx.execute(
-                    "INSERT INTO nft_rule_binding (forward_id, node_id, in_port, protocols, target_addr, bind_ip, rule_hash, status, last_error, applied_time, created_time, updated_time)
-                     VALUES (?1, ?2, ?3, 'tcp,udp', ?4, ?5, ?6, 'applied', '', ?7, ?7, ?7)
-                     ON CONFLICT(forward_id, node_id) DO UPDATE SET
-                        in_port = excluded.in_port,
-                        target_addr = excluded.target_addr,
-                        bind_ip = excluded.bind_ip,
-                        rule_hash = excluded.rule_hash,
-                        status = 'applied',
-                        last_error = '',
-                        applied_time = excluded.applied_time,
-                        updated_time = excluded.updated_time",
-                    params![
-                        rule.forward_id,
-                        node_id,
-                        rule.in_port as i64,
-                        target_addr,
-                        rule.bind_ip,
-                        hash,
-                        now
-                    ],
+                    "UPDATE node SET nft_error = ?1 WHERE id = ?2",
+                    params![nft_error, node_id],
                 )?;
-            }
-            // Remove stale bindings for this node
-            let existing: Vec<i64> = {
-                let mut stmt =
-                    tx.prepare("SELECT forward_id FROM nft_rule_binding WHERE node_id = ?1")?;
-                let rows = stmt.query_map(params![node_id], |r| r.get(0))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            for fid in existing {
-                if !active_ids.contains(&fid) {
+                let mut active_ids = HashSet::new();
+                for rule in &plan.rules {
+                    active_ids.insert(rule.forward_id);
+                    let hash = hashes.get(&rule.forward_id).cloned().unwrap_or_default();
+                    let target_addr = format!("{}:{}", rule.target_host, rule.target_port);
                     tx.execute(
-                        "DELETE FROM nft_rule_binding WHERE node_id = ?1 AND forward_id = ?2",
-                        params![node_id, fid],
+                        "INSERT INTO nft_rule_binding (forward_id, node_id, in_port, protocols, target_addr, bind_ip, rule_hash, status, last_error, applied_time, created_time, updated_time)
+                         VALUES (?1, ?2, ?3, 'tcp,udp', ?4, ?5, ?6, 'applied', '', ?7, ?7, ?7)
+                         ON CONFLICT(forward_id, node_id) DO UPDATE SET
+                            in_port = excluded.in_port,
+                            target_addr = excluded.target_addr,
+                            bind_ip = excluded.bind_ip,
+                            rule_hash = excluded.rule_hash,
+                            status = 'applied',
+                            last_error = '',
+                            applied_time = excluded.applied_time,
+                            updated_time = excluded.updated_time",
+                        params![
+                            rule.forward_id,
+                            node_id,
+                            rule.in_port as i64,
+                            target_addr,
+                            rule.bind_ip,
+                            hash,
+                            now
+                        ],
                     )?;
                 }
+                // Remove stale bindings for this node
+                let existing: Vec<i64> = {
+                    let mut stmt =
+                        tx.prepare("SELECT forward_id FROM nft_rule_binding WHERE node_id = ?1")?;
+                    let rows = stmt.query_map(params![node_id], |r| r.get(0))?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                for fid in existing {
+                    if !active_ids.contains(&fid) {
+                        tx.execute(
+                            "DELETE FROM nft_rule_binding WHERE node_id = ?1 AND forward_id = ?2",
+                            params![node_id, fid],
+                        )?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })();
+            if let Err(err) = persisted {
+                schedule_nft_resync(state, node_id);
+                return Err(err);
             }
-            tx.commit()?;
             Ok(())
         }
         Ok(r) => {
@@ -467,28 +527,16 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             } else {
                 r.message
             };
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let stored_err = sanitize_kernel_last_error(&err_msg);
-            tx.execute(
-                "UPDATE node SET nft_error = ?1 WHERE id = ?2",
-                params![stored_err, node_id],
-            )?;
-            tx.execute(
-                "UPDATE nft_rule_binding SET status = 'error', last_error = ?1, updated_time = ?2 WHERE node_id = ?3",
-                params![stored_err, now, node_id],
-            )?;
-            tx.commit()?;
+            record_nft_sync_failure(state, node_id, &err_msg);
             schedule_nft_resync(state, node_id);
             Err(anyhow!("{err_msg}"))
         }
         Err(err) => {
-            let err_msg = err.to_string();
-            if let Err(db_err) = conn.execute(
-                "UPDATE nft_rule_binding SET status = 'error', last_error = ?1, updated_time = ?2 WHERE node_id = ?3",
-                params![sanitize_kernel_last_error(&err_msg), now, node_id],
-            ) {
-                warn!(node_id, %db_err, "failed to record nft sync error state");
-            }
+            // Transport failure (offline / send / timeout) writes
+            // node.nft_error symmetrically with an agent-returned
+            // failure; previously only the binding rows were
+            // marked and the node page kept showing success.
+            record_nft_sync_failure(state, node_id, &err.to_string());
             schedule_nft_resync(state, node_id);
             Err(err)
         }
@@ -1157,6 +1205,89 @@ mod tests {
         // Unknown node adopts its first generation (panel restart).
         assert!(generation_accepted(990_002, "g777"));
         assert!(!generation_accepted(990_002, "g778"));
+    }
+
+    fn sync_test_state(node_id: i64) -> AppState {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = crate::config::PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (?1, 'n', 'secret-nft-sync', '192.0.2.1', 0)",
+                params![node_id],
+            )
+            .unwrap();
+        state
+    }
+
+    fn nft_error_of(state: &AppState, node_id: i64) -> String {
+        state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT nft_error FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn resync_attempts(node_id: i64) -> u32 {
+        nft_resync_attempts()
+            .lock()
+            .unwrap()
+            .get(&node_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn transport_failure_writes_nft_error_and_schedules_resync() {
+        // Agent offline: send_command fails before any agent reply.
+        let node_id = 990_201;
+        clear_nft_resync_attempts(node_id);
+        let state = sync_test_state(node_id);
+        let err = sync_node_nft_forwards(&state, node_id).await.unwrap_err();
+        assert!(err.to_string().contains("离线"), "{err}");
+        // Symmetric with an agent-returned failure: the node row
+        // shows the error instead of keeping its success state.
+        assert!(nft_error_of(&state, node_id).contains("离线"));
+        assert_eq!(resync_attempts(node_id), 1);
+        clear_nft_resync_attempts(node_id);
+    }
+
+    #[tokio::test]
+    async fn plan_build_failure_writes_nft_error_and_schedules_resync() {
+        let node_id = 990_202;
+        clear_nft_resync_attempts(node_id);
+        let state = sync_test_state(node_id);
+        // Break plan building only; the node row stays writable.
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute("DROP TABLE forward_port", [])
+            .unwrap();
+        assert!(sync_node_nft_forwards(&state, node_id).await.is_err());
+        assert!(!nft_error_of(&state, node_id).is_empty());
+        assert_eq!(resync_attempts(node_id), 1);
+        clear_nft_resync_attempts(node_id);
     }
 
     #[test]

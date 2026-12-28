@@ -2977,6 +2977,62 @@ pub async fn backup_import(
 
                     let key_id = flyx_common::crypto::ws_auth_key_id(secret);
 
+                    // Resurrecting/overwriting a live node supersedes
+                    // any pending-uninstall tombstone for the imported
+                    // secret or for the secret of a row this upsert
+                    // replaces (matched by id or by secret): otherwise
+                    // the tombstone stays latent while the live row
+                    // matches, then fires on the kept agent once that
+                    // match disappears (rotation / external switch).
+                    // Clear first, in this same import transaction: if
+                    // the clear fails, skip the node instead of
+                    // importing it over a live tombstone; if the
+                    // upsert then fails, the agent is kept (fail-safe)
+                    // and the import error is reported below.
+                    let replaced_secrets: Vec<String> = match tx
+                        .prepare("SELECT secret FROM node WHERE id = ?1 OR secret = ?2")
+                        .and_then(|mut stmt| {
+                            stmt.query_map(params![id, secret], |r| r.get::<_, String>(0))
+                                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                        }) {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "nodes",
+                                &format!("查询被覆盖节点失败，未导入该节点: {e}"),
+                            );
+                            continue;
+                        }
+                    };
+                    let mut clear_keys: Vec<String> = vec![key_id.clone()];
+                    for old in &replaced_secrets {
+                        if !old.trim().is_empty() {
+                            clear_keys.push(flyx_common::crypto::ws_auth_key_id(old));
+                        }
+                    }
+                    clear_keys.sort();
+                    clear_keys.dedup();
+                    let mut tombstone_clear_failed = false;
+                    for clear_key in &clear_keys {
+                        if let Err(e) =
+                            crate::pending_uninstall::clear_by_key_id_in_tx(&tx, clear_key)
+                        {
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "nodes",
+                                &format!("清除待卸载记录失败，未导入该节点: {e}"),
+                            );
+                            tombstone_clear_failed = true;
+                            break;
+                        }
+                    }
+                    if tombstone_clear_failed {
+                        continue;
+                    }
+
                     let res = if id > 0 {
                         tx.execute(
                             "INSERT INTO node (id, name, secret, key_id, server_ip, server_ip_v4, server_ip_v6, extra_ips, port, interface_name, remark, expiry_time, renewal_cycle, tcp_listen_addr, udp_listen_addr, inx, region, group_name, public_note, price, currency, traffic_quota_gb, traffic_calc, traffic_reset_day, created_time, updated_time, status, forward_mode, download_via_panel, probe_port)
@@ -4609,5 +4665,88 @@ mod tests {
         assert!(version_is_newer("4.3.1-rc9", "4.3.1-rc18"));
         assert!(!version_is_newer("4.3.1-rc18", "4.3.1-rc9"));
         assert!(!version_is_newer("4.1.0", "garbage"));
+    }
+
+    #[tokio::test]
+    async fn backup_import_node_clears_latent_tombstone() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let secret = "aB3dE5gH7jK9mN2pQ4sT6vX8zA1cE3gH5";
+        let seed = |id: i64, secret: &str| {
+            let mut conn = state.db.get().unwrap();
+            let prepared =
+                crate::pending_uninstall::prepare(&state.master_key, id, secret, "offline")
+                    .unwrap();
+            let tx = conn.transaction().unwrap();
+            crate::pending_uninstall::record_in_tx(&tx, id, &prepared).unwrap();
+            tx.commit().unwrap();
+        };
+        let tombstones = || -> i64 {
+            state
+                .db
+                .get()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM pending_agent_uninstall", [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+
+        // Resurrecting a deleted node from backup supersedes its
+        // pending uninstall.
+        seed(11, secret);
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "nodes": [{ "id": 11, "name": "n11", "secret": secret, "serverIp": "192.0.2.11" }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert_eq!(resp.0.data.unwrap()["nodesImported"], 1);
+        assert_eq!(tombstones(), 0);
+
+        // Overwriting an existing node with a different secret
+        // clears the tombstone recorded for the replaced secret.
+        let old_secret = "zY9xW8vU7tS6rQ5pO4nM3lK2jH1gF0dS9";
+        let new_secret = "mN4bV6cX8zL0kJ2hG4fD6sA8qW0eR2tY4";
+        seed(12, old_secret);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (12, 'n12', ?1, '192.0.2.12', 0)",
+                params![old_secret],
+            )
+            .unwrap();
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "nodes": [{ "id": 12, "name": "n12", "secret": new_secret, "serverIp": "192.0.2.12" }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert_eq!(tombstones(), 0);
     }
 }
