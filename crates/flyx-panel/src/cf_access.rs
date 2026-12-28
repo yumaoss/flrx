@@ -582,21 +582,44 @@ pub async fn maybe_bridge_cookie_for_login(
         return None;
     }
     let token = extract_direct_cf_access_token(headers)?;
-    let parsed = parse_jwt(&token).ok()?;
+    let parsed = match parse_jwt(&token) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(reason = %e, "CF Access bridge skipped on GET /login: failed to parse JWT");
+            return None;
+        }
+    };
     let now = now_secs();
-    check_claims(&parsed.claims, &settings, now).ok()?;
-    let keys = jwks_for(state, &settings.team_domain, &parsed.kid)
-        .await
-        .ok()?;
+    if let Err(e) = check_claims(&parsed.claims, &settings, now) {
+        tracing::warn!(reason = %e, "CF Access bridge skipped on GET /login: invalid JWT claims");
+        return None;
+    }
+    let keys = match jwks_for(state, &settings.team_domain, &parsed.kid).await {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!(reason = %e, "CF Access bridge skipped on GET /login: JWKS fetch failed");
+            return None;
+        }
+    };
     let token_verify = token.clone();
-    let exp = parsed.claims.get("exp").and_then(|v| v.as_i64())?;
+    let Some(exp) = parsed.claims.get("exp").and_then(|v| v.as_i64()) else {
+        tracing::warn!("CF Access bridge skipped on GET /login: JWT missing numeric exp claim");
+        return None;
+    };
     let verified = tokio::task::spawn_blocking(move || {
         verify_with_keys(&token_verify, &settings, &keys, now)
     })
-    .await
-    .ok()?;
-    if verified.is_err() {
-        return None;
+    .await;
+    match verified {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(reason = %e, "CF Access bridge skipped on GET /login: JWT signature verification failed");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("CF Access bridge skipped on GET /login: verification task aborted");
+            return None;
+        }
     }
     build_cf_bridge_cookie(&token, exp, now, is_secure)
 }

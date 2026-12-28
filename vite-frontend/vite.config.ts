@@ -47,8 +47,12 @@ export default defineConfig({
       },
       workbox: {
         navigateFallback: "/index.html",
-        // Backend routes, status pages & embedded linkscope must bypass the SPA offline shell fallback.
+        // Backend routes, status pages, embedded linkscope, and /login + /cdn-cgi
+        // must bypass the SPA offline shell so Cloudflare Zero Trust and the
+        // panel's GET /login bridge-cookie handler always run on navigation.
         navigateFallbackDenylist: [
+          /^\/login(\/|$)/,
+          /^\/cdn-cgi(\/|$)/,
           /^\/status(\/|$)/,
           /^\/status-preview(\/|$)/,
           /^\/linkscope(\/|$)/,

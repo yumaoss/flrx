@@ -273,7 +273,15 @@ export default function IndexPage() {
 
       if (checkResponse.code !== 0) {
         if (maybeReloadForCfAccess(checkResponse.msg)) return;
-        toast.error(t("检查验证码状态失败，请重试") + checkResponse.msg);
+        const prefix = t("检查验证码状态失败，请重试");
+        const sep =
+          prefix.endsWith(" ") || prefix.endsWith("：") || prefix.endsWith(":")
+            ? ""
+            : "：";
+
+        toast.error(
+          checkResponse.msg ? `${prefix}${sep}${checkResponse.msg}` : prefix,
+        );
         setLoading(false);
 
         return;
