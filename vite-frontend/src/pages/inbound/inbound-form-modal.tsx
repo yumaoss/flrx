@@ -24,13 +24,11 @@ import {
   applyPreset,
   isAutoName,
   parseExtraHeaders,
-  passwordProtocols,
   presetsFor,
   protocolCap,
   sniOptionalProtocols,
+  subscriptionCredentialProtocols,
   toPayload,
-  usernameProtocols,
-  uuidProtocols,
   visionAllowed,
   vlessEncAllowed,
   vlessEncHalfOn,
@@ -639,9 +637,40 @@ export function InboundFormModal({
     if (
       form.securityType === "tls" &&
       !form.sni.trim() &&
-      !sniOptionalProtocols.includes(form.protocol)
+      !(
+        sniOptionalProtocols.includes(form.protocol) && certMode === "self"
+      )
     ) {
-      return "TLS 需要填写域名 (SNI)";
+      return sniOptionalProtocols.includes(form.protocol)
+        ? "TLS 需要填写域名 (SNI)：仅自签证书可留空（默认 www.bing.com），文件/ACME 证书需填证书对应域名"
+        : "TLS 需要填写域名 (SNI)";
+    }
+    if (form.listen.trim() && !isIpAddress(form.listen)) {
+      return "监听地址不是合法 IP（填 :: / 0.0.0.0 / 127.0.0.1 等，不要带端口或域名）";
+    }
+    if (form.securityType === "shadowtls") {
+      const version = form.shadowTlsVersion.trim() || "3";
+
+      if (form.shadowTlsStrictMode && version !== "3")
+        return "ShadowTLS strictMode（strict_mode）仅 v3 支持，请改选 v3 或关闭";
+      if (
+        form.shadowTlsWildcardSni.trim() &&
+        form.shadowTlsWildcardSni.trim() !== "off" &&
+        version !== "3"
+      )
+        return "ShadowTLS wildcardSni（wildcard_sni）仅 v3 支持，请改选 v3 或改为 off";
+      const handshakeFor = form.shadowTlsHandshakeForServerName.trim();
+
+      if (handshakeFor) {
+        try {
+          const parsed: unknown = JSON.parse(handshakeFor);
+
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+            return 'ShadowTLS handshakeForServerName 必须是 JSON 对象，如 {"example.com":{"server":"cdn.example.com","server_port":443}}';
+        } catch {
+          return 'ShadowTLS handshakeForServerName 不是合法 JSON，格式如 {"example.com":{"server":"cdn.example.com","server_port":443}}';
+        }
+      }
     }
     if (form.securityType === "tls" && form.sni.trim()) {
       const sni = form.sni.trim();
@@ -1693,14 +1722,12 @@ export function InboundFormModal({
                       </Select>
                     </div>
 
-                    {uuidProtocols.includes(form.protocol) && (
-                      <Input
-                        label="UUID"
-                        placeholder="留空自动生成"
-                        value={form.uuid}
-                        variant="bordered"
-                        onChange={(e) => set("uuid", e.target.value)}
-                      />
+                    {subscriptionCredentialProtocols.includes(
+                      form.protocol,
+                    ) && (
+                      <p className="text-xs text-default-500">
+                        登录凭据（UUID / 密码 / 用户名）本地入站不生效，实际凭据见订阅：每个订阅有独立凭据，管理员客户端用其专属凭据，此处无需填写。
+                      </p>
                     )}
                     {(form.securityType === "tls" ||
                       form.securityType === "reality") &&
@@ -1921,15 +1948,6 @@ export function InboundFormModal({
                             </SelectItem>
                           ))}
                       </Select>
-                    )}
-                    {usernameProtocols.includes(form.protocol) && (
-                      <Input
-                        label="用户名"
-                        placeholder="留空自动生成"
-                        value={form.username}
-                        variant="bordered"
-                        onChange={(e) => set("username", e.target.value)}
-                      />
                     )}
                     {(ssUsersAllowed ||
                       (form.protocol === "shadowsocks" &&
@@ -2187,7 +2205,8 @@ export function InboundFormModal({
                         {tcpFastOpenSwitch}
                       </div>
                     )}
-                    {passwordProtocols.includes(form.protocol) &&
+                    {(form.protocol === "shadowsocks" ||
+                      form.protocol === "snell") &&
                       (!ssUsersOn || ss2022) && (
                         <Input
                           description={
@@ -3104,7 +3123,8 @@ export function InboundFormModal({
                       </div>
                     )}
                     {(form.transportType === "ws" ||
-                      form.transportType === "xhttp") && (
+                      form.transportType === "xhttp" ||
+                      form.transportType === "httpupgrade") && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <Input
                           label="路径"
@@ -3395,6 +3415,74 @@ export function InboundFormModal({
                           variant="bordered"
                           onChange={(e) =>
                             set("shadowTlsFingerprint", e.target.value)
+                          }
+                        />
+                        <div className="flex items-start gap-2">
+                          <Switch
+                            isSelected={form.shadowTlsStrictMode}
+                            size="sm"
+                            onValueChange={(v) =>
+                              set("shadowTlsStrictMode", v)
+                            }
+                          >
+                            strictMode 严格模式（仅 v3）
+                          </Switch>
+                        </div>
+                        <Select
+                          description="通配 SNI 处理（wildcard_sni，仅 v3、需 sing-box ≥ 1.12）：off 拒绝未匹配 SNI，authed 仅已认证放行，all 全部放行"
+                          label="wildcardSni（可选）"
+                          selectedKeys={[
+                            form.shadowTlsWildcardSni || "default",
+                          ]}
+                          onSelectionChange={(keys) => {
+                            const v = String(
+                              Array.from(keys)[0] ?? "default",
+                            );
+
+                            set(
+                              "shadowTlsWildcardSni",
+                              v === "default" ? "" : v,
+                            );
+                          }}
+                        >
+                          <SelectItem key="default" textValue="默认（off）">
+                            默认（off）
+                          </SelectItem>
+                          {form.shadowTlsWildcardSni &&
+                            !["off", "authed", "all"].includes(
+                              form.shadowTlsWildcardSni,
+                            ) && (
+                              <SelectItem
+                                key={form.shadowTlsWildcardSni}
+                                textValue={`当前值 ${form.shadowTlsWildcardSni}（不受支持，请改选）`}
+                              >
+                                {`当前值 ${form.shadowTlsWildcardSni}（不受支持，请改选）`}
+                              </SelectItem>
+                            )}
+                          <SelectItem key="off" textValue="off">
+                            off
+                          </SelectItem>
+                          <SelectItem key="authed" textValue="authed">
+                            authed
+                          </SelectItem>
+                          <SelectItem key="all" textValue="all">
+                            all
+                          </SelectItem>
+                        </Select>
+                        <Textarea
+                          description='按 SNI 分发握手目标（handshake_for_server_name，v2/v3），JSON 对象；留空全部 SNI 都用上方握手域名'
+                          label="handshakeForServerName（可选）"
+                          minRows={2}
+                          placeholder={
+                            '{"example.com":{"server":"cdn.example.com","server_port":443}}'
+                          }
+                          value={form.shadowTlsHandshakeForServerName}
+                          variant="bordered"
+                          onChange={(e) =>
+                            set(
+                              "shadowTlsHandshakeForServerName",
+                              e.target.value,
+                            )
                           }
                         />
                       </div>

@@ -24,6 +24,16 @@
   - 主机防火墙限流改为命名 limit 对象共享桶：同一规则的 IPv4/IPv6、TCP/UDP、input 与 Docker strict 镜像共用一个令牌桶，不再按行倍增有效速率；超限新连接直接 drop（不再落到后续规则可能被重新放行）
   - 能力探针报权限不足：`nft -v` 可用但无 CAP_NET_ADMIN 读不了表时探针明示 `nft_permission_ok=false` 并给出原因
   - 后台免确认同步门控：agent 无已确认状态（重装/状态丢失）时暂停 drop 策略的免确认后台同步并明示，需在防火墙页手动应用并确认一次；旧 agent 不上报该字段时保持原行为
+- 入站协议参数审计修复（保存/渲染/预检同口径拒绝，不再静默忽略或降级）：
+  - 本地 Shadowsocks 入站带 SIP003 `plugin`/`pluginRaw`/`obfs`/`pluginOpts`（非 ShadowTLS，或 ShadowTLS 形态但 `security` 不是 `shadowtls`）时保存、渲染、预检一律拒绝并说明原因，与链式目标同口径；此前本地渲染静默忽略插件层以裸 SS 下发，而订阅下发插件形态，两边对不上。存量此类行需清空插件字段或改 `security=shadowtls`（sing-box）后才能保存/同步
+  - `security=tls` 且 `certMode` 为空、无 `certFile`/`keyFile` 时保存/预检拒绝（此前渲染出无证书的 TLS 入站）；空 `certMode` 带成对证书的存量行视为 file 模式，保存/同步时自动规范化为 `certMode=file`，编辑表单同样按 file 打开，不再把证书对丢掉
+  - Hysteria2/TUIC/AnyTLS 自签证书 SNI 留空时，表单保存显式存入承诺的默认 `www.bing.com`（此前占位文案承诺默认、后端却必填拒绝）；file/ACME 模式仍须填证书对应域名，前端先行拦截并说明
+  - 表单死凭据：VLESS/VMess/TUIC 的 UUID 与 Trojan/Hysteria2/TUIC/AnyTLS/Socks/HTTP 的用户名/密码在本地入站不生效（实际凭据来自订阅），表单隐藏输入并标注「本地入站不生效，实际凭据见订阅」，后端也不再为这些协议生成死凭据存入 settings；存量/导入已存的值原样保留不改写。Shadowsocks serverPSK 与 Snell PSK 为真实共享凭据，不受影响
+  - `acceptProxyProtocol` 在非 Xray 内核保存/预检拒绝（此前只在 Xray 渲染生效、其他内核存了不生效）；存量非 Xray 行需关闭该选项或改用 Xray
+  - 高级配置（advanced extra）顶层字段按内核×协议白名单校验，保存/渲染/预检同口径拒绝白名单外字段（此前未知字段只打日志、预检仅提示或报启动失败，保存却能过）；ShadowTLS 包装层字段（`strict_mode`/`wildcard_sni`/`handshake_for_server_name`/`version`/`handshake`）填在高级配置里会明确拒绝并指向 `security` 建模字段，因为高级配置只合并进内层 Shadowsocks、落不到包装层。存量带白名单外字段的行需删除该字段后才能保存/同步
+  - 目录新增 HTTPUpgrade 传输（VLESS/VMess，Xray 与 sing-box，TLS/无加密）：渲染、链式客户端、订阅/分享全链已支持，此前目录缺失选不到；Trojan HTTPUpgrade 与 VMess/Trojan XHTTP、http/quic 传输因订阅无法表达仍明确不支持，导入/存量行保存时错误会点名具体 transport
+  - ShadowTLS 建模 `strict_mode`/`wildcard_sni`/`handshake_for_server_name` 进 `security`（`shadowTlsStrictMode`/`shadowTlsWildcardSni`/`shadowTlsHandshakeForServerName`，表单可填，snake_case 等别名可读并规范化）：`strict_mode`/`wildcard_sni` 仅 v3，`wildcard_sni` 另需 sing-box ≥ 1.12（预检与渲染同口径拦截），`handshake_for_server_name` 支持 v2/v3 按 SNI 分发握手目标，渲染落到 ShadowTLS 包装层
+  - 顺带：监听地址保存期校验（域名/host:port 当场拒绝，不再等内核启动失败）；直接 SNI 验形（scheme/端口/路径/通配符/下划线等拒绝）；删除目录里不存在的 Snell + ShadowTLS 死预设并在 Snell 预设说明无 ShadowTLS 包装
 
 ## v4.3.28 (2026-12-28)
 

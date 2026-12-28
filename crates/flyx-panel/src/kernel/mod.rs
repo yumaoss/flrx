@@ -69,6 +69,10 @@ pub fn catalog() -> Vec<KernelInfo> {
                             r#type: "ws".into(),
                             securities: vec!["tls".into(), "none".into()],
                         },
+                        TransportCap {
+                            r#type: "httpupgrade".into(),
+                            securities: vec!["tls".into(), "none".into()],
+                        },
                     ],
                 },
                 ProtocolCap {
@@ -84,6 +88,10 @@ pub fn catalog() -> Vec<KernelInfo> {
                         },
                         TransportCap {
                             r#type: "grpc".into(),
+                            securities: vec!["tls".into(), "none".into()],
+                        },
+                        TransportCap {
+                            r#type: "httpupgrade".into(),
                             securities: vec!["tls".into(), "none".into()],
                         },
                     ],
@@ -185,6 +193,10 @@ pub fn catalog() -> Vec<KernelInfo> {
                             r#type: "grpc".into(),
                             securities: vec!["tls".into(), "none".into()],
                         },
+                        TransportCap {
+                            r#type: "httpupgrade".into(),
+                            securities: vec!["tls".into(), "none".into()],
+                        },
                     ],
                 },
                 ProtocolCap {
@@ -200,6 +212,10 @@ pub fn catalog() -> Vec<KernelInfo> {
                         },
                         TransportCap {
                             r#type: "grpc".into(),
+                            securities: vec!["tls".into(), "none".into()],
+                        },
+                        TransportCap {
+                            r#type: "httpupgrade".into(),
                             securities: vec!["tls".into(), "none".into()],
                         },
                     ],
