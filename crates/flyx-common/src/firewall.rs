@@ -205,6 +205,18 @@ pub struct FirewallHostProbe {
     #[serde(default)]
     pub other_nft_tables: Vec<String>,
     pub can_takeover_external: bool,
+    /// Whether the agent can actually read/modify nftables (CAP_NET_ADMIN).
+    /// `nft -v` succeeding only proves the binary exists; a probe that
+    /// cannot list tables must say so instead of reporting a clean host.
+    /// Defaults to true when an older agent does not send the field.
+    #[serde(default = "default_true")]
+    pub nft_permission_ok: bool,
+    /// Whether the agent holds a persisted confirmed plan (enabled or
+    /// disabled). `None` = older agent that does not report it. The panel
+    /// uses `Some(false)` to refuse confirmation-free background syncs to
+    /// an agent whose state was lost (reinstall / wiped data dir).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_confirmed_state: Option<bool>,
     #[serde(default)]
     pub last_error: String,
     /// Current effective host firewall config held by the agent (pending candidate
@@ -711,40 +723,37 @@ fn format_addr_set(addrs: &[String]) -> String {
     }
 }
 
+/// Name of the shared named limit object for rule `idx`. Every line a
+/// rate-limited rule renders (IPv4/IPv6, TCP/UDP, input chain and the
+/// strict-Docker forward mirror) references this one object, so all of
+/// them draw from a single token bucket instead of each inline `limit`
+/// statement silently multiplying the effective rate.
+fn rate_limit_object_name(rule_idx: usize) -> String {
+    format!("rl_fw_{rule_idx}")
+}
+
 fn render_rate_limit_action(
     prefix: &str,
     action: &str,
-    rl: Option<&FirewallRateLimit>,
-    chain_policy: &str,
+    limit_name: Option<&str>,
     comment_suffix: &str,
 ) -> Vec<String> {
-    let Some(rl) = rl else {
+    let Some(name) = limit_name else {
         return vec![format!("    {prefix}{action}{comment_suffix}\n")];
     };
-    let burst_part = if rl.burst > 0 {
-        format!(" burst {} packets", rl.burst)
-    } else {
-        String::new()
-    };
-    if chain_policy == "accept" {
-        // In default-accept mode, dropping packets over the rate limit enforces the cap.
-        vec![
-            format!(
-                "    {prefix}ct state new limit rate over {}/{}{burst_part} drop{comment_suffix}\n",
-                rl.count, rl.unit
-            ),
-            format!("    {prefix}accept{comment_suffix}\n"),
-        ]
-    } else {
-        // In default-drop mode, canonical accept-under-limit falls through to policy drop.
-        vec![format!(
-            "    {prefix}ct state new limit rate {}/{}{burst_part} accept{comment_suffix}\n",
-            rl.count, rl.unit
-        )]
-    }
+    // Named limit objects match when the shared bucket is over rate:
+    // drop over-rate new flows, accept under-rate ones. (The previous
+    // inline form let over-rate packets fall through to later rules in
+    // drop-policy chains, which could re-accept them past the cap.)
+    vec![
+        format!(
+            "    {prefix}ct state new limit name \"{name}\" drop{comment_suffix}\n"
+        ),
+        format!("    {prefix}ct state new accept{comment_suffix}\n"),
+    ]
 }
 
-fn render_input_rule_lines(rule: &FirewallRule, input_policy: &str) -> Result<Vec<String>> {
+fn render_input_rule_lines(rule: &FirewallRule, rule_idx: usize) -> Result<Vec<String>> {
     if !rule.enabled {
         return Ok(Vec::new());
     }
@@ -783,8 +792,10 @@ fn render_input_rule_lines(rule: &FirewallRule, input_policy: &str) -> Result<Ve
             out.extend(render_rate_limit_action(
                 ap,
                 &rule.action,
-                rule.rate_limit.as_ref(),
-                input_policy,
+                rule.rate_limit
+                    .as_ref()
+                    .map(|_| rate_limit_object_name(rule_idx))
+                    .as_deref(),
                 &comment_suffix,
             ));
         }
@@ -805,8 +816,10 @@ fn render_input_rule_lines(rule: &FirewallRule, input_policy: &str) -> Result<Ve
             out.extend(render_rate_limit_action(
                 &prefix,
                 &rule.action,
-                rule.rate_limit.as_ref(),
-                input_policy,
+                rule.rate_limit
+                    .as_ref()
+                    .map(|_| rate_limit_object_name(rule_idx))
+                    .as_deref(),
                 &comment_suffix,
             ));
         }
@@ -819,7 +832,7 @@ fn render_input_rule_lines(rule: &FirewallRule, input_policy: &str) -> Result<Ve
 /// `ct status dnat meta l4proto <proto> ct original proto-dst <port>`.
 fn render_strict_docker_rule_lines(
     rule: &FirewallRule,
-    forward_policy: &str,
+    rule_idx: usize,
 ) -> Result<Vec<String>> {
     if !rule.enabled || rule.protocol == "any" {
         return Ok(Vec::new());
@@ -861,8 +874,10 @@ fn render_strict_docker_rule_lines(
                 out.extend(render_rate_limit_action(
                     &prefix,
                     &rule.action,
-                    rule.rate_limit.as_ref(),
-                    forward_policy,
+                    rule.rate_limit
+                        .as_ref()
+                        .map(|_| rate_limit_object_name(rule_idx))
+                        .as_deref(),
                     "",
                 ));
             }
@@ -883,6 +898,27 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     out.push_str("add table inet flyx_fw\n");
     out.push_str("flush table inet flyx_fw\n");
     out.push_str("table inet flyx_fw {\n");
+    // Shared named limit objects, one per rate-limited rule (see
+    // rate_limit_object_name). Declared even if the rule currently
+    // renders no lines (unresolved sources): an unused limit object is
+    // valid nftables and keeps the script shape stable.
+    for (idx, rule) in cfg.rules.iter().enumerate() {
+        if rule.enabled {
+            if let Some(rl) = &rule.rate_limit {
+                let burst_part = if rl.burst > 0 {
+                    format!(" burst {} packets", rl.burst)
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "  limit {} {{ rate over {}/{}{burst_part} }}\n",
+                    rate_limit_object_name(idx),
+                    rl.count,
+                    rl.unit
+                ));
+            }
+        }
+    }
 
     // 1. Optional prerouting chain for local port redirects
     let enabled_lfs: Vec<&FirewallLocalForward> =
@@ -975,8 +1011,8 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         out.push_str(&format!("    iifname \"{trimmed}\" accept\n"));
     }
     // User custom rules in exact configured order
-    for rule in &cfg.rules {
-        for line in render_input_rule_lines(rule, &cfg.input_policy)? {
+    for (idx, rule) in cfg.rules.iter().enumerate() {
+        for line in render_input_rule_lines(rule, idx)? {
             out.push_str(&line);
         }
     }
@@ -1053,8 +1089,8 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             // published `-p` ports only pass when matched by explicit user rules below.
             out.push_str("    iifname \"docker0\" accept\n");
             out.push_str("    iifname \"br-*\" accept\n");
-            for rule in &cfg.rules {
-                for line in render_strict_docker_rule_lines(rule, &cfg.forward_policy)? {
+            for (idx, rule) in cfg.rules.iter().enumerate() {
+                for line in render_strict_docker_rule_lines(rule, idx)? {
                     out.push_str(&line);
                 }
             }
@@ -1165,7 +1201,16 @@ mod tests {
         assert!(script.contains("tcp dport 8443 ct mark set 0x464c5957 redirect to :443"));
         assert!(script.contains("ct mark 0x464c5957 ct status dnat accept"));
         assert!(script.contains("ct mark 0x464c5958 ct status dnat ct state new accept"));
-        assert!(script.contains("tcp dport 52021 ct state new limit rate 10/minute burst 5 packets accept"));
+        // Rate limit is a shared named object: one bucket for every line
+        // the rule renders (input + strict-Docker mirror), not per-line.
+        assert!(script.contains("limit rl_fw_0 { rate over 10/minute burst 5 packets }"));
+        assert!(script.contains(
+            "tcp dport 52021 ct state new limit name \"rl_fw_0\" drop"
+        ));
+        assert!(script.contains("tcp dport 52021 ct state new accept"));
+        assert!(!script.contains("limit rate"));
+        // input line + both strict-Docker mirrors share the one object.
+        assert_eq!(script.matches("limit name \"rl_fw_0\"").count(), 3);
         assert!(script.contains("ip saddr 10.1.0.5 tcp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip6 saddr 2001:db8::/64 udp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept"));
@@ -1288,7 +1333,7 @@ mod tests {
             resolved_sources: vec![],
             rate_limit: None,
         };
-        let lines = render_input_rule_lines(&rule, "drop").unwrap();
+        let lines = render_input_rule_lines(&rule, 0).unwrap();
         assert!(lines.is_empty(), "must fail closed instead of opening to any");
     }
 

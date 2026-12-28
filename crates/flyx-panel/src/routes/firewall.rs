@@ -7,7 +7,7 @@ use axum::{extract::State, Extension, Json};
 use chrono::Utc;
 use flyx_common::crypto::sha256_hex;
 use flyx_common::firewall::{
-    config_allows_any_ssh_port, parse_port_expr, render_firewall_script, validate_firewall_config,
+    config_allows_any_ssh_port, render_firewall_script, validate_firewall_config,
     FirewallApplyResult, FirewallConfig, FirewallHostProbe, FirewallManagedPort, FirewallPlan,
     DEFAULT_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
 };
@@ -258,7 +258,9 @@ fn inbound_protocol_transport_kind(protocol: &str, transport_json: &str, setting
                     return "udp";
                 }
             }
-            "both"
+            // Render defaults Mieru to TCP when transport is unset;
+            // auto-allow must not open UDP the kernel does not listen on.
+            "tcp"
         }
         "naive" => {
             if let Ok(v) = serde_json::from_str::<Value>(settings_json) {
@@ -293,28 +295,138 @@ fn inbound_protocol_transport_kind(protocol: &str, transport_json: &str, setting
     }
 }
 
-fn json_u16(val: &Value, key: &str) -> u16 {
-    match val.get(key) {
-        Some(Value::Number(n)) => n.as_u64().and_then(|x| u16::try_from(x).ok()).unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<u16>().unwrap_or(0),
-        _ => 0,
+/// Hop range bounds shared with render (`parse_port_hopping`):
+/// `1024 <= from < to <= 65535`, span at most 16384.
+fn valid_hop_range(from: u32, to: u32) -> Option<(u16, u16)> {
+    if from < 1024 || to > 65535 || from >= to || to - from > 16_384 {
+        None
+    } else {
+        Some((from as u16, to as u16))
     }
 }
 
-fn extract_hop_range(transport_json: &str, extra_json: &str) -> Option<(u16, u16)> {
-    for raw in [transport_json, extra_json] {
-        if let Ok(v) = serde_json::from_str::<Value>(raw) {
-            let from = json_u16(&v, "hopFrom");
-            let to = json_u16(&v, "hopTo");
-            if from > 0 && to > from {
-                return Some((from, to));
+fn parse_hop_range_str(raw: &str) -> Option<(u16, u16)> {
+    let raw = raw.trim();
+    let mut parts = raw.split(['-', ':']);
+    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let from: u32 = a.trim().parse().ok()?;
+    let to: u32 = b.trim().parse().ok()?;
+    valid_hop_range(from, to)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HopSpelling {
+    Absent,
+    Valid(u16, u16),
+    Invalid,
+}
+
+fn hop_spelling_from_settings(settings: &Value, keys: &[&str]) -> HopSpelling {
+    for key in keys {
+        match settings.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(raw)) => {
+                if raw.trim().is_empty() {
+                    return HopSpelling::Absent;
+                }
+                // Hysteria2 `ports`/`mport` may list several ranges in
+                // client configs; render only supports a single range.
+                let ranges: Vec<&str> =
+                    raw.split(',').map(str::trim).filter(|r| !r.is_empty()).collect();
+                if ranges.len() != 1 {
+                    return HopSpelling::Invalid;
+                }
+                return match parse_hop_range_str(ranges[0]) {
+                    Some((from, to)) => HopSpelling::Valid(from, to),
+                    None => HopSpelling::Invalid,
+                };
             }
+            Some(_) => return HopSpelling::Invalid,
         }
     }
-    None
+    HopSpelling::Absent
 }
 
-fn extract_mieru_port_range(settings_json: &str) -> Option<String> {
+fn hop_spelling_from_advanced(transport_json: &str, extra_json: &str) -> HopSpelling {
+    for raw in [transport_json, extra_json] {
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let raw_num = |key: &str| -> Option<Option<u32>> {
+            // None = key absent/null, Some(None) = present but invalid,
+            // Some(Some(n)) = numeric value.
+            match v.get(key) {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => Some(
+                    n.as_u64()
+                        .and_then(|x| u32::try_from(x).ok())
+                        .filter(|x| *x <= 65535),
+                ),
+                Some(Value::String(text)) => Some(text.trim().parse::<u32>().ok()),
+                Some(_) => Some(None),
+            }
+        };
+        match (raw_num("hopFrom"), raw_num("hopTo")) {
+            (None, None) => continue,
+            (Some(Some(from)), Some(Some(to))) => {
+                if from == 0 && to == 0 {
+                    // Explicit zeros in transport win over extra in
+                    // render; do not fall through to the extra spelling.
+                    return HopSpelling::Absent;
+                }
+                return match valid_hop_range(from, to) {
+                    Some((f, t)) => HopSpelling::Valid(f, t),
+                    None => HopSpelling::Invalid,
+                };
+            }
+            _ => return HopSpelling::Invalid,
+        }
+    }
+    HopSpelling::Absent
+}
+
+/// Port-hopping range to auto-allow, using the same spellings and
+/// bounds as render: settings `portHopping` (any protocol),
+/// Hysteria2 `ports`/`mport`, and advanced `hopFrom`/`hopTo`.
+/// Conflicting or invalid spellings fail closed (no range auto-allow;
+/// render will error on sync) instead of opening the union.
+fn extract_hop_range(
+    transport_json: &str,
+    extra_json: &str,
+    settings_json: &str,
+    protocol: &str,
+) -> Option<(u16, u16)> {
+    let settings = serde_json::from_str::<Value>(settings_json).unwrap_or(Value::Null);
+    let mut spellings = vec![hop_spelling_from_settings(
+        &settings,
+        &["portHopping", "port-hopping", "port_hopping"],
+    )];
+    if protocol.eq_ignore_ascii_case("hysteria2") {
+        spellings.push(hop_spelling_from_settings(&settings, &["ports", "mport"]));
+    }
+    spellings.push(hop_spelling_from_advanced(transport_json, extra_json));
+    let mut found: Option<(u16, u16)> = None;
+    for spelling in spellings {
+        match spelling {
+            HopSpelling::Absent => {}
+            HopSpelling::Invalid => return None,
+            HopSpelling::Valid(from, to) => match found {
+                None => found = Some((from, to)),
+                Some(existing) if existing == (from, to) => {}
+                Some(_) => return None,
+            },
+        }
+    }
+    found
+}
+
+/// Mieru `portRange` to auto-allow, validated with render's bounds
+/// (`mieru_port_range`): single range, `1 <= from < to <= 65535`,
+/// span at most 16384, and the range must contain the inbound port.
+/// Invalid ranges are not auto-allowed.
+fn extract_mieru_port_range(settings_json: &str, main_port: i64) -> Option<String> {
     let v = serde_json::from_str::<Value>(settings_json).ok()?;
     let raw = v
         .get("portRange")
@@ -324,11 +436,34 @@ fn extract_mieru_port_range(settings_json: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    if parse_port_expr(raw).is_ok() {
-        Some(raw.to_string())
-    } else {
-        None
+    let mut parts = raw.split(['-', ':']);
+    let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let from: u32 = a.trim().parse().ok()?;
+    let to: u32 = b.trim().parse().ok()?;
+    if from < 1 || to > 65535 || from >= to || to - from > 16_384 {
+        return None;
     }
+    if main_port < i64::from(from) || main_port > i64::from(to) {
+        return None;
+    }
+    Some(format!("{from}-{to}"))
+}
+
+/// Whether an inbound/mux listen address is loopback-only. Such ports
+/// must not be auto-allowed in the host firewall: opening them would
+/// expose a service the operator deliberately bound to loopback
+/// (e.g. behind the SNI mux or a local reverse proxy).
+fn listen_is_loopback(listen: &str) -> bool {
+    let clean = listen.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    clean
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 fn inbound_uses_acme_http(security_json: &str) -> bool {
@@ -353,8 +488,12 @@ fn inbound_uses_acme_http(security_json: &str) -> bool {
     acme_dns.is_empty()
 }
 
-/// Collect all FLYX-managed ports on a node (enabled inbounds, Hysteria2 hop ranges,
-/// Mieru port ranges, SNI port-mux, and ACME HTTP-01 port 80 when needed).
+/// Collect all FLYX-managed ports on a node (enabled inbounds on
+/// enabled kernels with non-loopback listen, hop ranges, Mieru port
+/// ranges, SNI port-mux, and ACME HTTP-01 port 80 when needed).
+/// Inbounds whose kernel is disabled or that only listen on loopback
+/// are not auto-allowed: nothing public is listening there, and
+/// opening the port would only widen the host surface.
 pub fn collect_managed_ports_for_node(
     conn: &Connection,
     node_id: i64,
@@ -364,10 +503,11 @@ pub fn collect_managed_ports_for_node(
 
     {
         let mut stmt = conn.prepare(
-            "SELECT name, protocol, port, mux_port, COALESCE(transport, ''), COALESCE(security, ''), COALESCE(settings, ''), COALESCE(extra, '')
-             FROM node_inbound
-             WHERE node_id = ?1 AND enabled = 1 AND external = 0
-             ORDER BY port ASC, id ASC",
+            "SELECT ni.name, ni.protocol, ni.port, ni.mux_port, COALESCE(ni.transport, ''), COALESCE(ni.security, ''), COALESCE(ni.settings, ''), COALESCE(ni.extra, ''), COALESCE(ni.listen, '::')
+             FROM node_inbound ni
+             JOIN node_kernel k ON k.id = ni.kernel_id AND k.enabled = 1
+             WHERE ni.node_id = ?1 AND ni.enabled = 1 AND ni.external = 0
+             ORDER BY ni.port ASC, ni.id ASC",
         )?;
         let rows = stmt.query_map(params![node_id], |r| {
             Ok((
@@ -379,20 +519,23 @@ pub fn collect_managed_ports_for_node(
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })?;
         for row in rows {
-            let (name, proto, port, mux_port, transport, security, settings, extra) = row?;
+            let (name, proto, port, mux_port, transport, security, settings, extra, listen) =
+                row?;
             let kind = inbound_protocol_transport_kind(&proto, &transport, &settings);
-            if mux_port == 0 && (1..=65535).contains(&port) {
+            let loopback_only = listen_is_loopback(&listen);
+            if !loopback_only && mux_port == 0 && (1..=65535).contains(&port) {
                 ports.push(FirewallManagedPort {
                     protocol: kind.to_string(),
                     port: port.to_string(),
                     source: format!("入站:{name}"),
                 });
             }
-            if proto.eq_ignore_ascii_case("mieru") {
-                if let Some(pr) = extract_mieru_port_range(&settings) {
+            if !loopback_only && proto.eq_ignore_ascii_case("mieru") {
+                if let Some(pr) = extract_mieru_port_range(&settings, port) {
                     ports.push(FirewallManagedPort {
                         protocol: kind.to_string(),
                         port: pr,
@@ -400,12 +543,16 @@ pub fn collect_managed_ports_for_node(
                     });
                 }
             }
-            if let Some((from, to)) = extract_hop_range(&transport, &extra) {
-                ports.push(FirewallManagedPort {
-                    protocol: "udp".to_string(),
-                    port: format!("{from}-{to}"),
-                    source: format!("端口跳跃:{name}"),
-                });
+            if !loopback_only {
+                if let Some((from, to)) =
+                    extract_hop_range(&transport, &extra, &settings, &proto)
+                {
+                    ports.push(FirewallManagedPort {
+                        protocol: "udp".to_string(),
+                        port: format!("{from}-{to}"),
+                        source: format!("端口跳跃:{name}"),
+                    });
+                }
             }
             if inbound_uses_acme_http(&security) {
                 needs_acme_http = true;
@@ -413,16 +560,16 @@ pub fn collect_managed_ports_for_node(
         }
     }
 
-    // SNI 443 port-mux
-    let mux_port: Option<i64> = conn
+    // SNI 443 port-mux (only when it listens beyond loopback)
+    let mux_row: Option<(i64, String)> = conn
         .query_row(
-            "SELECT port FROM node_port_mux WHERE node_id = ?1 AND enabled = 1",
+            "SELECT port, COALESCE(listen, '::') FROM node_port_mux WHERE node_id = ?1 AND enabled = 1",
             params![node_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some(mp) = mux_port {
-        if (1..=65535).contains(&mp) {
+    if let Some((mp, mux_listen)) = mux_row {
+        if (1..=65535).contains(&mp) && !listen_is_loopback(&mux_listen) {
             ports.push(FirewallManagedPort {
                 protocol: "tcp".to_string(),
                 port: mp.to_string(),
@@ -480,6 +627,51 @@ fn build_plan_from_config(
     Ok((plan, managed_ports, has_active_forwards, source_nodes))
 }
 
+/// Config equality ignoring panel-resolved sources: the agent's live
+/// config carries `resolved_sources`, the panel's stored candidate
+/// does not, but they are the same user configuration.
+fn firewall_configs_match(a: &FirewallConfig, b: &FirewallConfig) -> bool {
+    fn normalized(cfg: &FirewallConfig) -> FirewallConfig {
+        let mut out = cfg.clone();
+        for rule in &mut out.rules {
+            rule.resolved_sources.clear();
+        }
+        for lf in &mut out.local_forwards {
+            lf.resolved_sources.clear();
+        }
+        out
+    }
+    normalized(a) == normalized(b)
+}
+
+/// Why a confirmation-free background sync must not proceed, if any.
+/// A confirmed drop-policy config pushed to an agent whose confirmed
+/// state was lost (reinstall / wiped data dir / fresh machine reusing
+/// the node) would apply with no dead-man rollback: if it locks out
+/// SSH or the panel, nothing reverts it. Such nodes must go through
+/// the interactive apply+confirm flow once. Older agents that do not
+/// report `has_confirmed_state` keep the previous behavior.
+fn background_sync_block_reason(
+    cfg: &FirewallConfig,
+    probe: Option<&FirewallHostProbe>,
+    probe_error: Option<&str>,
+) -> Option<String> {
+    if !cfg.enabled || cfg.input_policy != "drop" {
+        return None;
+    }
+    match probe {
+        None => Some(format!(
+            "无法确认 agent 防火墙状态（{}），已暂停免确认后台同步，请在防火墙页检查后手动应用",
+            probe_error.unwrap_or("状态查询失败")
+        )),
+        Some(p) if p.has_confirmed_state == Some(false) => Some(
+            "agent 无已确认防火墙状态（可能重装或状态丢失），已暂停免确认后台同步；请在防火墙页手动应用并确认一次"
+                .to_string(),
+        ),
+        Some(_) => None,
+    }
+}
+
 /// Sync a node's already-confirmed host firewall (no confirmation prompt) when
 /// managed inbound ports, forwards, or referenced node IPs change, or on reconnect.
 pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> Result<()> {
@@ -508,6 +700,39 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
     let Some(plan) = plan_opt else {
         return Ok(());
     };
+    if plan.config.enabled && plan.config.input_policy == "drop" {
+        let (probe, probe_error) = match state
+            .ws
+            .send_command(node_id, "FirewallStatus", json!({}), Duration::from_secs(15))
+            .await
+        {
+            Ok(resp) if resp.success => (
+                resp.data
+                    .and_then(|d| serde_json::from_value::<FirewallHostProbe>(d).ok()),
+                None,
+            ),
+            Ok(resp) => (None, Some(resp.message)),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        if probe.as_ref().is_some_and(|p| p.pending_confirm) {
+            // Interactive change in flight; never trample it.
+            return Ok(());
+        }
+        if let Some(reason) =
+            background_sync_block_reason(&plan.config, probe.as_ref(), probe_error.as_deref())
+        {
+            if let Ok(conn) = state.db.get() {
+                let _ = conn.execute(
+                    "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
+                    params![
+                        reason.chars().take(512).collect::<String>(),
+                        node_id
+                    ],
+                );
+            }
+            return Err(anyhow!(reason));
+        }
+    }
     let script = render_firewall_script(&plan)?;
     let hash = sha256_hex(script.as_bytes());
     let payload = serde_json::to_value(&plan)?;
@@ -955,7 +1180,19 @@ pub async fn node_firewall_apply(
                             .data
                             .and_then(|d| serde_json::from_value::<FirewallHostProbe>(d).ok())
                         {
-                            if probe.pending_confirm && probe.confirm_token.is_some() {
+                            // Only recover the token if the agent's pending
+                            // candidate is the config we just dispatched;
+                            // a stale pending change from an earlier apply
+                            // must not be confirmed under this config.
+                            if probe.pending_confirm
+                                && probe.confirm_token.is_some()
+                                && probe
+                                    .active_config
+                                    .as_ref()
+                                    .is_some_and(|active| {
+                                        firewall_configs_match(active, &cfg)
+                                    })
+                            {
                                 let now_ms = Utc::now().timestamp_millis();
                                 let rollback_in = probe.rollback_at_ms.map(|at| {
                                     ((at - now_ms).max(0) as u64).div_ceil(1000)
@@ -1154,12 +1391,32 @@ pub async fn node_firewall_confirm(
             .optional()
             .ok()
             .flatten();
-        let effective_cfg: Option<FirewallConfig> = pending_raw
+        let pending_cfg: Option<FirewallConfig> = pending_raw
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|s| serde_json::from_str::<FirewallConfig>(s).ok())
-            .or(agent_confirmed_cfg);
+            .and_then(|s| serde_json::from_str::<FirewallConfig>(s).ok());
+        // The agent must have confirmed the candidate the panel has
+        // pending. A mismatch (e.g. a confirm retry reconciled against
+        // a different, newer change already confirmed on the agent)
+        // must not be recorded as this candidate being confirmed:
+        // clear the stale pending state and report the divergence.
+        if let (Some(pending), Some(agent_cfg)) = (&pending_cfg, &agent_confirmed_cfg) {
+            if !firewall_configs_match(pending, agent_cfg) {
+                let _ = conn.execute(
+                    "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, last_error = ?1, updated_time = ?2 WHERE node_id = ?3",
+                    params![
+                        "agent 已确认的防火墙配置与面板待确认候选不一致，已清除待确认状态，请刷新防火墙页核对当前规则",
+                        now,
+                        node_id
+                    ],
+                );
+                return err_msg(
+                    "agent 已确认的防火墙配置与待确认候选不一致，已清除待确认状态，请刷新防火墙页核对当前规则",
+                );
+            }
+        }
+        let effective_cfg: Option<FirewallConfig> = pending_cfg.or(agent_confirmed_cfg);
         if let Some(confirmed_cfg) = effective_cfg {
             let confirmed_json =
                 serde_json::to_string(&confirmed_cfg).unwrap_or_else(|_| "{}".into());
@@ -1347,6 +1604,12 @@ mod tests {
         )
         .unwrap();
         conn.execute(
+            "INSERT INTO node_kernel (id, node_id, kernel_type, enabled, created_time, updated_time)
+             VALUES (1, 2, 'singbox', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, port, mux_port, transport, security, settings, extra, enabled, created_time, updated_time)
              VALUES (1, 2, 'AnyTLS', 'anytls', 443, 0, '{}', '{\"certMode\":\"acme\"}', '{}', '{}', 1, ?1, ?1)",
             params![now],
@@ -1403,7 +1666,8 @@ mod tests {
         assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":"udp"}"#, r#"{"transport":"TCP"}"#), "udp");
         assert_eq!(inbound_protocol_transport_kind("mieru", "{}", r#"{"transport":"TCP"}"#), "tcp");
         assert_eq!(inbound_protocol_transport_kind("mieru", "{}", r#"{"transport":"UDP"}"#), "udp");
-        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", "{}"), "both");
+        // Unset Mieru transport renders as TCP; auto-allow matches.
+        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", "{}"), "tcp");
 
         // naive opens UDP alongside TCP only when settings.quic is enabled
         assert_eq!(inbound_protocol_transport_kind("naive", "{}", "{}"), "tcp");
@@ -1411,5 +1675,159 @@ mod tests {
         assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":true}"#), "both");
         assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"true"}"#), "both");
         assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"1"}"#), "both");
+    }
+
+    #[test]
+    fn managed_ports_skip_disabled_kernel_and_loopback() {
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, port, created_time)
+             VALUES (2, '落地1', 's2', '9.9.9.9', '1-65535', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO node_kernel (id, node_id, kernel_type, enabled, created_time, updated_time)
+             VALUES (1, 2, 'singbox', 1, ?1, ?1), (2, 2, 'xray', 0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        // Enabled kernel, public listen, portHopping spelling.
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, mux_port, transport, security, settings, extra, enabled, created_time, updated_time)
+             VALUES (1, 2, 'Hy2', 'hysteria2', '::', 8443, 0, '{}', '{}', '{\"portHopping\":\"20000-25000\"}', '{}', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        // Disabled kernel: not auto-allowed.
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, mux_port, transport, security, settings, extra, enabled, created_time, updated_time)
+             VALUES (2, 2, 'Off', 'vless', '::', 9443, 0, '{}', '{}', '{}', '{}', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        // Loopback-only listen: not auto-allowed.
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, mux_port, transport, security, settings, extra, enabled, created_time, updated_time)
+             VALUES (1, 2, 'Local', 'vless', '127.0.0.1', 10443, 0, '{}', '{}', '{}', '{}', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        // Conflicting hop spellings: range fails closed, main port stays.
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, mux_port, transport, security, settings, extra, enabled, created_time, updated_time)
+             VALUES (1, 2, 'Conflict', 'hysteria2', '::', 11443, 0, '{\"hopFrom\":30000,\"hopTo\":31000}', '{}', '{\"ports\":\"20000-25000\"}', '{}', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        // Mieru range too wide / not containing main port: not allowed.
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, mux_port, transport, security, settings, extra, enabled, created_time, updated_time)
+             VALUES (1, 2, 'Mieru', 'mieru', '::', 12443, 0, '{\"type\":\"tcp\"}', '{}', '{\"portRange\":\"10000-40000\"}', '{}', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        let (managed, _) = collect_managed_ports_for_node(&conn, 2).unwrap();
+        let ports: Vec<&str> = managed.iter().map(|p| p.port.as_str()).collect();
+        assert!(ports.contains(&"8443"), "{ports:?}");
+        assert!(ports.contains(&"20000-25000"), "{ports:?}");
+        assert!(!ports.contains(&"9443"), "disabled kernel: {ports:?}");
+        assert!(!ports.contains(&"10443"), "loopback listen: {ports:?}");
+        assert!(ports.contains(&"11443"), "{ports:?}");
+        assert!(!ports.contains(&"30000-31000"), "conflict hop: {ports:?}");
+        assert!(!ports.contains(&"10000-40000"), "wide mieru range: {ports:?}");
+    }
+
+    #[test]
+    fn hop_spellings_and_bounds_match_render() {
+        // portHopping / ports / mport / hopFrom-hopTo all recognized.
+        assert_eq!(
+            extract_hop_range("{}", "{}", r#"{"portHopping":"20000-25000"}"#, "hysteria2"),
+            Some((20000, 25000))
+        );
+        assert_eq!(
+            extract_hop_range("{}", "{}", r#"{"mport":"20000-25000"}"#, "hysteria2"),
+            Some((20000, 25000))
+        );
+        assert_eq!(
+            extract_hop_range(r#"{"hopFrom":20000,"hopTo":25000}"#, "{}", "{}", "hysteria2"),
+            Some((20000, 25000))
+        );
+        // Identical spellings agree; conflicting/invalid fail closed.
+        assert_eq!(
+            extract_hop_range(
+                r#"{"hopFrom":20000,"hopTo":25000}"#,
+                "{}",
+                r#"{"portHopping":"20000-25000"}"#,
+                "hysteria2"
+            ),
+            Some((20000, 25000))
+        );
+        assert_eq!(
+            extract_hop_range("{}", "{}", r#"{"portHopping":"80-25000"}"#, "hysteria2"),
+            None,
+            "hop below 1024 rejected like render"
+        );
+        assert_eq!(
+            extract_hop_range("{}", "{}", r#"{"portHopping":"20000-40000"}"#, "hysteria2"),
+            None,
+            "span over 16384 rejected like render"
+        );
+        assert_eq!(
+            extract_mieru_port_range(r#"{"portRange":"10000-20000"}"#, 15000),
+            Some("10000-20000".to_string())
+        );
+        assert_eq!(
+            extract_mieru_port_range(r#"{"portRange":"10000-20000"}"#, 8443),
+            None,
+            "range must contain main port"
+        );
+        assert!(listen_is_loopback("127.0.0.1"));
+        assert!(listen_is_loopback("[::1]"));
+        assert!(!listen_is_loopback("::"));
+        assert!(!listen_is_loopback("0.0.0.0"));
+    }
+
+    #[test]
+    fn confirm_match_and_background_sync_gate() {
+        let mut candidate = FirewallConfig {
+            enabled: true,
+            rules: vec![FirewallRule {
+                id: "ssh".into(),
+                enabled: true,
+                action: "accept".into(),
+                protocol: "tcp".into(),
+                port: "52021".into(),
+                source_node_ids: vec![1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut agent_cfg = candidate.clone();
+        agent_cfg.rules[0].resolved_sources = vec!["1.2.3.4".into()];
+        assert!(firewall_configs_match(&candidate, &agent_cfg));
+        agent_cfg.rules[0].port = "22".into();
+        assert!(!firewall_configs_match(&candidate, &agent_cfg));
+
+        candidate.input_policy = "drop".into();
+        let mut probe = FirewallHostProbe {
+            has_confirmed_state: Some(false),
+            ..Default::default()
+        };
+        assert!(background_sync_block_reason(&candidate, Some(&probe), None).is_some());
+        probe.has_confirmed_state = Some(true);
+        assert!(background_sync_block_reason(&candidate, Some(&probe), None).is_none());
+        // Older agent (field absent): previous behavior preserved.
+        probe.has_confirmed_state = None;
+        assert!(background_sync_block_reason(&candidate, Some(&probe), None).is_none());
+        // Probe failure with drop policy: fail closed.
+        assert!(background_sync_block_reason(&candidate, None, Some("offline")).is_some());
+        // Accept policy: no lockout risk, sync proceeds.
+        candidate.input_policy = "accept".into();
+        probe.has_confirmed_state = Some(false);
+        assert!(background_sync_block_reason(&candidate, Some(&probe), None).is_none());
     }
 }

@@ -12411,22 +12411,38 @@ pub fn build_kernel_apply_request(
         }
 
         if ib.protocol == "mieru" {
-            if let Ok(Some((from, to))) = mieru_port_range(&ib.settings) {
-                if from <= to && (to - from) <= 128 {
-                    for p in from..=to {
-                        ports.push(KernelPort {
-                            inbound_id: ib.id,
-                            port: p,
-                            network: network.clone(),
-                            allow: allow.clone(),
-                            hop_from: 0,
-                            hop_to: 0,
-                            limit_up_mbps: ib.rate_up_mbps,
-                            limit_down_mbps: ib.rate_down_mbps,
-                        });
+            // mita listens on the whole portRange: emit ONE interval
+            // KernelPort (`tcp@from-to`) so the agent renders a single
+            // interval guard/limit/counter rule covering every port.
+            // Expanding per port capped protection at 128 ports and
+            // silently left wider ranges bypassable off the main port.
+            // An invalid range is a sync error, never a silent
+            // main-port-only fallback. Older agents reject the `@`
+            // network form in validation (fail-closed; upgrade agent).
+            match mieru_port_range(&ib.settings) {
+                Ok(Some((from, to))) => {
+                    // The range is mita's listen range around the
+                    // inbound port itself, not the SNI mux backend port.
+                    if !(i64::from(from) <= ib.port && ib.port <= i64::from(to)) {
+                        return Err(anyhow!(
+                            "入站 {} Mieru portRange {from}-{to} 必须包含入站端口 {}，请调整端口或范围",
+                            ib.id, ib.port
+                        ));
                     }
+                    ports.push(KernelPort {
+                        inbound_id: ib.id,
+                        port: ib.port as u16,
+                        network: format!("{network}@{from}-{to}"),
+                        allow,
+                        hop_from: 0,
+                        hop_to: 0,
+                        limit_up_mbps: ib.rate_up_mbps,
+                        limit_down_mbps: ib.rate_down_mbps,
+                    });
                     continue;
                 }
+                Ok(None) => {}
+                Err(e) => return Err(anyhow!("入站 {} {e}", ib.id)),
             }
         }
 

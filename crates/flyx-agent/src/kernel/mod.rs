@@ -10,7 +10,10 @@ use flyx_common::protocol::{
     KernelStatus, MuxConfig, MuxState, ProcessSpec, UserCounter, UserOnlineIp,
     STATS_PORT_RANGE_END, STATS_PORT_RANGE_START,
 };
-use nft_kernel::{ports_require_protection, validate_kernel_ports, EgressGuard, KernelNftManager};
+use nft_kernel::{
+    kernel_port_covers, ports_require_protection, validate_kernel_ports, EgressGuard,
+    KernelNftManager,
+};
 use serde::{Deserialize, Serialize};
 use sni_mux::SniMuxManager;
 use std::collections::{HashMap, VecDeque};
@@ -1375,10 +1378,14 @@ impl KernelManager {
     /// Fail-closed: if this kernel is being enabled with ports that need
     /// protection (allow-list / rate limit / port hopping), a sync failure
     /// is returned as an error and the caller must not start the kernel.
-    /// Without a protection requirement for this kernel the failure is
-    /// degraded to a warning: counters may be missing, and rules for other
-    /// kernels stay as previously applied because `nft -f` is atomic and
-    /// validation failures never touch the existing table.
+    /// The same applies in the removing direction: when the previously
+    /// applied table carries protection (this kernel stopping, an
+    /// allow-list/limit/hop being removed, another kernel's protection
+    /// in the aggregate table), a failed sync must be reported, never
+    /// degraded to success while the old table may still be enforcing
+    /// stale rules. Only a sync where neither the old nor the new table
+    /// carries protection degrades to a warning (counters may be
+    /// missing; `nft -f` is atomic so other rules stay as applied).
     async fn update_kernel_nft(
         &self,
         ktype: &str,
@@ -1388,6 +1395,16 @@ impl KernelManager {
     ) -> Result<()> {
         let this_requires_protection = enabled && ports_require_protection(&ports);
         let _sync_guard = self.nft_sync_mu.lock().await;
+        // Protection present in the table before this sync (aggregate
+        // desired state plus the manager's persisted applied flag, which
+        // also covers a retry after a failed removal mutated the maps).
+        let old_aggregate_protection = {
+            let ports_map = self.ports_by_kernel.lock().await;
+            let stats_map = self.stats_ports_by_kernel.lock().await;
+            ports_map.values().any(|v| ports_require_protection(v))
+                || !stats_map.is_empty()
+        };
+        let old_applied_protection = self.nft.applied_protection().await;
         let mut ports_map = self.ports_by_kernel.lock().await;
         if enabled {
             ports_map.insert(ktype.to_string(), ports);
@@ -1427,9 +1444,18 @@ impl KernelManager {
         };
         match self.nft.sync_with_egress(&all_ports, &egress).await {
             Ok(()) => Ok(()),
-            Err(err) if this_requires_protection || this_egress_guarded => {
+            Err(err)
+                if this_requires_protection
+                    || this_egress_guarded
+                    || old_aggregate_protection
+                    || old_applied_protection =>
+            {
                 Err(err).with_context(|| {
-                    format!("内核 {ktype} 需要 nftables 防护（白名单/限速/端口跳跃/出口 SSRF 守卫）但同步失败，拒绝无防护启动")
+                    if this_requires_protection || this_egress_guarded {
+                        format!("内核 {ktype} 需要 nftables 防护（白名单/限速/端口跳跃/出口 SSRF 守卫）但同步失败，拒绝无防护启动")
+                    } else {
+                        format!("内核 {ktype} 的 nftables 同步失败且旧表含防护规则（停内核/撤防护方向），旧规则可能仍在生效，拒绝报告成功")
+                    }
                 })
             }
             Err(err) => {
@@ -1460,13 +1486,17 @@ impl KernelManager {
             .await
     }
 
-    pub async fn clear_nft(&self) {
+    /// Delete the kernel nft table. Failure is reported (and desired
+    /// state kept) so callers such as agent uninstall can abort instead
+    /// of leaving guard/hop rules behind with no agent to remove them.
+    pub async fn clear_nft(&self) -> Result<()> {
         let _sync_guard = self.nft_sync_mu.lock().await;
+        self.nft.remove().await.with_context(|| {
+            "删除内核 nftables 表失败，防护/跳跃规则可能仍在生效".to_string()
+        })?;
         self.ports_by_kernel.lock().await.clear();
         self.stats_ports_by_kernel.lock().await.clear();
-        if let Err(err) = self.nft.remove().await {
-            warn!(%err, "failed to clear kernel nftables table");
-        }
+        Ok(())
     }
 
     pub async fn apply(&self, mut req: KernelApplyRequest) -> Result<KernelState> {
@@ -2236,7 +2266,7 @@ impl KernelManager {
         let ports_map = self.ports_by_kernel.lock().await;
         ports_map
             .values()
-            .any(|list| list.iter().any(|p| p.port == port))
+            .any(|list| list.iter().any(|p| kernel_port_covers(p, port)))
     }
 
     pub async fn supervise_tick(&self) {

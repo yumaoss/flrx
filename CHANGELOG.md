@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- 防火墙审计 P1+P2 修复（宿主防火墙 `flyx_fw`、内核 nft 防护、转发 nft）：
+  - 确认重试不再误判：agent 已确认配置必须与面板待确认候选一致（忽略 resolved sources）才算确认成功，不一致时报错并清除待确认状态；应用响应丢失后的令牌恢复同样核对候选
+  - 待确认候选在 agent 重启后不再残留生效：启动时无已确认启用计划则删除残留 `flyx_fw` 表；确认前核查候选表仍在（被外部清除则重新应用，失败不确认）
+  - 内核 nft 同步失败在停内核/撤防护方向不再降级为成功：旧表含防护（白名单/限速/跳跃/出口守卫/stats 守卫）或本次移除防护时失败必须上报；卸载时任一 nft/防火墙表清理失败中止卸载并报错，`FirewallManager::clear` 先删表成功才清状态
+  - Mieru 大 `portRange` 不再绕过白名单/限速：面板下发单条区间 `KernelPort`（`tcp@起始-结束`），agent 以一条区间规则覆盖全范围（白名单/限速/计数/出口环回例外）；范围非法或不含入站端口时同步明说报错，旧 agent 拒绝区间形式 fail-closed（需升级 agent）；Mieru 多端口限速改为 per-inbound 共享命名 limit 对象
+  - Docker/UFW 等外部 forward 链 policy drop 不再只打日志：写入同步警告面（collect error / 面板 nft_error）；`ip_forward`/IPv6 forwarding 开启失败同样上报
+  - 超时自动回滚失败自动重试且不先清除待确认状态；接管外部防火墙后重新应用 `flyx_fw` 失败报失败（不再报接管成功）
+  - 托管端口自动放行收紧：仅启用内核 + 非回环 listen 的入站/mux 才放行；跳跃范围认 `portHopping`/`ports`/`mport`/`hopFrom`/`hopTo` 全部拼写且与渲染同口径校验（冲突/非法 fail-closed 不放行范围），Mieru 范围同口径校验上限与含主端口；Mieru 未设 transport 时按渲染口径只放行 TCP
+  - 新增 drop 规则时清理匹配的存量 conntrack 连接（已建立连接不再绕过新 drop），清理不完全时在防火墙状态明示
+  - 外部 flush 自愈对账：宿主防火墙探针、转发计数采集、内核计数采集发现表缺失/被 flush 空时自动恢复已确认/期望规则；探针 `confirmed` 必须表实际生效，内核 nft 签名跳过前核查表存在且非空
+  - 节点删除（单删/批量）后回收引用该节点的防火墙同步，其 IP 不再被放行
+  - 主机防火墙限流改为命名 limit 对象共享桶：同一规则的 IPv4/IPv6、TCP/UDP、input 与 Docker strict 镜像共用一个令牌桶，不再按行倍增有效速率；超限新连接直接 drop（不再落到后续规则可能被重新放行）
+  - 能力探针报权限不足：`nft -v` 可用但无 CAP_NET_ADMIN 读不了表时探针明示 `nft_permission_ok=false` 并给出原因
+  - 后台免确认同步门控：agent 无已确认状态（重装/状态丢失）时暂停 drop 策略的免确认后台同步并明示，需在防火墙页手动应用并确认一次；旧 agent 不上报该字段时保持原行为
+
 ## v4.3.28 (2026-12-28)
 
 - 修复 ACME 域名解析到错误 IP 时静默失败：面板新建/编辑/启用 `certMode=acme` 入站时做保存时 DNS 预检（3 秒超时、只查 DNS 不连接），域名无 A/AAAA、解析失败，或任一地址族解析结果与节点登记 IP（`server_ip`/`server_ip_v4`/`server_ip_v6`/`extra_ips`，含 CIDR）不匹配时保存照常但明确警告并列出解析结果与节点 IP（中转入口/CDN/NAT 等特殊拓扑可忽略）；agent 证书缺失上报宽限由 10 分钟缩到 2 分钟，文案提示检查解析是否指向本机；概览页「需要处理」新增 running 但带 lastError 的内核（如 ACME 未签发），不再报了看不见

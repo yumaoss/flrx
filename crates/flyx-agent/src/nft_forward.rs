@@ -202,6 +202,11 @@ struct ForwardState {
     last_applied_rules: Vec<NftForwardRule>,
     plan_version: u64,
     last_error: String,
+    /// Non-FLYX forward-hook policy-drop warning (Docker/UFW), kept
+    /// separate so apply-time warning joins cannot overwrite it; merged
+    /// into the collect error surface on every report.
+    forward_drop_warning: String,
+    last_heal_attempt: Option<std::time::Instant>,
     nft_checked: bool,
     nft_available: bool,
     last_counter_persist: Option<std::time::Instant>,
@@ -346,24 +351,21 @@ impl NftForwardManager {
             Ok(_) => {
                 guard.nft_checked = true;
                 guard.nft_available = true;
-                guard.last_error.clear();
                 drop(guard);
+                // A non-FLYX forward chain with policy drop (Docker/UFW)
+                // can silently eat DNAT forwarded traffic. That must ride
+                // the sync warning surface (collect error / panel
+                // nft_error), not just the agent log.
                 if let Ok(chains) = self.executor.run(None, &["list", "chains"]).await {
-                    let mut in_flyx_table = false;
-                    for line in chains.lines() {
-                        let t = line.trim();
-                        if t.starts_with("table ") {
-                            in_flyx_table = t.contains(" flyx");
-                        } else if !in_flyx_table
-                            && t.contains("hook forward")
-                            && t.contains("policy drop")
-                        {
-                            warn!(
-                                chain = %t,
-                                "detected non-flyx nftables forward hook with policy drop (e.g. Docker/UFW); forwarded traffic may be dropped unless permitted"
-                            );
-                        }
+                    let warning = forward_drop_warning(&chains);
+                    if let Some(w) = &warning {
+                        warn!("{w}");
                     }
+                    let mut guard = self.mu.lock().await;
+                    guard.forward_drop_warning = warning.unwrap_or_default();
+                    guard.last_error = guard.forward_drop_warning.clone();
+                } else {
+                    self.mu.lock().await.last_error.clear();
                 }
                 Ok(())
             }
@@ -382,6 +384,15 @@ impl NftForwardManager {
     }
 
     async fn apply_plan_inner(&self, plan: NftForwardPlan, prune_quota: bool) -> Result<()> {
+        self.apply_plan_inner_versioned(plan, prune_quota, None).await
+    }
+
+    async fn apply_plan_inner_versioned(
+        &self,
+        plan: NftForwardPlan,
+        prune_quota: bool,
+        expected_version: Option<u64>,
+    ) -> Result<()> {
         // Semantic validation + rule cap before any work (M14/M18).
         validate_forward_plan(&plan)?;
         self.probe().await?;
@@ -390,7 +401,7 @@ impl NftForwardManager {
         // concurrency and a total deadline, so set_blocked/clear are
         // never stuck behind a slow plan (M18).
         let prev_targets = self.mu.lock().await.last_applied_targets.clone();
-        let (resolved, warnings, new_prev) =
+        let (resolved, mut warnings, new_prev) =
             resolve_plan_hosts(&plan, &prev_targets, self.allow_private_targets_enabled()).await?;
         for w in &warnings {
             warn!("{w}");
@@ -406,10 +417,26 @@ impl NftForwardManager {
                         .unwrap_or(false)
                 })
             });
-            ensure_ip_forwarding(has_ipv6);
+            warnings.extend(ensure_ip_forwarding(has_ipv6));
+        }
+        {
+            let guard = self.mu.lock().await;
+            if !guard.forward_drop_warning.is_empty()
+                && !warnings.contains(&guard.forward_drop_warning)
+            {
+                warnings.push(guard.forward_drop_warning.clone());
+            }
         }
 
         let _apply_guard = self.apply_mu.lock().await;
+        if let Some(expected) = expected_version {
+            // Self-heal must not resurrect a plan that was cleared or
+            // replaced while DNS resolution was in flight.
+            let guard = self.mu.lock().await;
+            if guard.plan_version != expected {
+                return Ok(());
+            }
+        }
         self.apply_resolved(plan, resolved, prune_quota, warnings, new_prev)
             .await
     }
@@ -591,7 +618,86 @@ impl NftForwardManager {
         persist_result
     }
 
+    async fn heal_external_flush_if_needed(&self) {
+        let (plan, quota_nonempty, plan_version) = {
+            let guard = self.mu.lock().await;
+            if guard
+                .last_heal_attempt
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
+            {
+                return;
+            }
+            (
+                guard.desired_plan.clone(),
+                !guard.quota_blocked_ports.is_empty(),
+                guard.plan_version,
+            )
+        };
+        let has_active = plan
+            .as_ref()
+            .is_some_and(|p| p.rules.iter().any(|r| !r.paused));
+        if !has_active && !quota_nonempty {
+            return;
+        }
+        let mut needs_heal = false;
+        if has_active {
+            match self.executor.run(None, &["list", "table", "inet", "flyx"]).await {
+                Ok(out) if out.contains("chain prerouting") => {}
+                _ => needs_heal = true,
+            }
+        }
+        if quota_nonempty {
+            match self
+                .executor
+                .run(None, &["list", "table", "inet", "flyx_quota"])
+                .await
+            {
+                Ok(out) if out.contains("blocked_ports") => {}
+                _ => needs_heal = true,
+            }
+        }
+        if !needs_heal {
+            return;
+        }
+        {
+            let mut guard = self.mu.lock().await;
+            // Re-check throttle under lock so concurrent collects heal once.
+            if guard
+                .last_heal_attempt
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
+            {
+                return;
+            }
+            guard.last_heal_attempt = Some(std::time::Instant::now());
+        }
+        warn!("flyx nft table missing/empty while a plan is desired; re-applying (external flush self-heal)");
+        let result = match plan {
+            Some(plan) => {
+                self.apply_plan_inner_versioned(plan, true, Some(plan_version))
+                    .await
+            }
+            None => {
+                self.apply_plan_inner_versioned(
+                    NftForwardPlan::default(),
+                    false,
+                    Some(plan_version),
+                )
+                .await
+            }
+        };
+        if let Err(err) = result {
+            warn!(%err, "failed to self-heal nft forward table after external flush");
+            self.mu.lock().await.last_error =
+                format!("检测到转发 nft 表缺失/为空且自动恢复失败: {err}");
+        }
+    }
+
     pub async fn collect_counters(&self) -> NftForwardCollectResponse {
+        // External flush self-heal on the telemetry cadence: if the
+        // desired plan's table (or the quota table) vanished or was
+        // flushed empty, re-apply instead of reporting settled counters
+        // while forwarding is silently down.
+        self.heal_external_flush_if_needed().await;
         let _counter_guard = self.counter_mu.lock().await;
         {
             let guard = self.mu.lock().await;
@@ -634,7 +740,7 @@ impl NftForwardManager {
         // monotonic advances are throttled to COUNTER_PERSIST_INTERVAL
         // to cut disk fsync churn by 6x while still persisting immediately
         // on startup, rollbacks/settles, and prunes.
-        let mut error = guard.last_error.clone();
+        let mut error = merge_error(&guard.last_error, &guard.forward_drop_warning);
         let due_for_persist = must_persist_now
             || guard
                 .last_counter_persist
@@ -667,7 +773,7 @@ impl NftForwardManager {
         // Also re-probes 主备 (fifo) multi-target health, so a dead
         // primary fails over (and a recovered primary fails back)
         // within one refresh tick.
-        let (resolved, warnings, new_prev) =
+        let (resolved, mut warnings, new_prev) =
             match resolve_plan_hosts(&plan, &prev_targets, self.allow_private_targets_enabled()).await {
                 Ok(v) => v,
                 Err(err) => {
@@ -724,7 +830,7 @@ impl NftForwardManager {
                         .unwrap_or(false)
                 })
             });
-            ensure_ip_forwarding(has_ipv6);
+            warnings.extend(ensure_ip_forwarding(has_ipv6));
         }
         // Generation stays stable across DNS refreshes; counter offsets
         // settled in apply_resolved keep samples monotonic, so flipping
@@ -784,6 +890,39 @@ impl NftForwardManager {
                 .await?;
         }
         Ok(())
+    }
+}
+
+/// Warning for non-FLYX forward-hook chains with policy drop, parsed
+/// from `nft list chains` output. `None` when no such chain exists.
+fn forward_drop_warning(chains_output: &str) -> Option<String> {
+    let mut in_flyx_table = false;
+    let mut drop_chains: Vec<String> = Vec::new();
+    for line in chains_output.lines() {
+        let t = line.trim();
+        if t.starts_with("table ") {
+            in_flyx_table = t.contains(" flyx");
+        } else if !in_flyx_table && t.contains("hook forward") && t.contains("policy drop") {
+            drop_chains.push(t.chars().take(120).collect());
+        }
+    }
+    if drop_chains.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "检测到非 FLYX nftables forward 链 policy drop（{}），Docker/UFW 等外部防火墙可能丢弃转发流量，请放行或由 FLYX 接管",
+            drop_chains.join("; ")
+        ))
+    }
+}
+
+fn merge_error(base: &str, extra: &str) -> String {
+    if base.is_empty() {
+        extra.to_string()
+    } else if extra.is_empty() || base.contains(extra) {
+        base.to_string()
+    } else {
+        format!("{base}; {extra}")
     }
 }
 
@@ -1582,26 +1721,81 @@ async fn resolve_target_ip(
     }
 }
 
-fn ensure_ip_forwarding(enable_v6: bool) {
-    if let Err(e) = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n") {
-        warn!(%e, "failed to enable ipv4 ip_forward");
+/// Set a sysctl to `want` unless it already holds that value. Returns
+/// a warning when the value could not be established (write denied and
+/// current value differs) instead of silently leaving forwarding off.
+fn ensure_sysctl(path: &Path, want: &str, label: &str) -> Option<String> {
+    let current = std::fs::read_to_string(path)
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    if current == want {
+        return None;
+    }
+    match std::fs::write(path, format!("{want}\n")) {
+        Ok(()) => {
+            let after = std::fs::read_to_string(path)
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default();
+            if after == want {
+                None
+            } else {
+                Some(format!(
+                    "{label} 写入后仍为 {after:?}（期望 {want}），转发可能不通"
+                ))
+            }
+        }
+        Err(e) => Some(format!(
+            "无法开启 {label}（当前 {current:?}，期望 {want}）: {e}，转发可能不通"
+        )),
+    }
+}
+
+/// Enable kernel IP forwarding for DNAT transit traffic. Failures are
+/// returned as warnings for the sync surface: applying nft rules while
+/// `ip_forward=0` otherwise reports success for forwards that cannot
+/// pass traffic.
+fn ensure_ip_forwarding(enable_v6: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(w) = ensure_sysctl(
+        Path::new("/proc/sys/net/ipv4/ip_forward"),
+        "1",
+        "IPv4 ip_forward",
+    ) {
+        warn!("{w}");
+        warnings.push(w);
     }
     if enable_v6 {
         // Preserve SLAAC/RA connectivity when IPv6 forwarding is turned on.
+        let mut ra_failures = 0usize;
         if let Ok(entries) = std::fs::read_dir("/proc/sys/net/ipv6/conf") {
             for entry in entries.flatten() {
                 let ra_path = entry.path().join("accept_ra");
                 if let Ok(cur) = std::fs::read_to_string(&ra_path) {
-                    if cur.trim() == "1" {
-                        let _ = std::fs::write(&ra_path, b"2\n");
+                    if cur.trim() == "1"
+                        && std::fs::write(&ra_path, b"2\n").is_err()
+                    {
+                        ra_failures += 1;
                     }
                 }
             }
         }
-        if let Err(e) = std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", b"1\n") {
-            warn!(%e, "failed to enable ipv6 forwarding");
+        if ra_failures > 0 {
+            let w = format!(
+                "{ra_failures} 个网卡 accept_ra 未能设为 2，开启 IPv6 转发后 SLAAC 默认路由可能丢失"
+            );
+            warn!("{w}");
+            warnings.push(w);
+        }
+        if let Some(w) = ensure_sysctl(
+            Path::new("/proc/sys/net/ipv6/conf/all/forwarding"),
+            "1",
+            "IPv6 forwarding",
+        ) {
+            warn!("{w}");
+            warnings.push(w);
         }
     }
+    warnings
 }
 
 fn friendly_nft_error(raw: &str) -> String {
@@ -1631,6 +1825,7 @@ mod tests {
         blocked_ports: StdMutex<Vec<u16>>,
         counter_bytes: StdMutex<u64>,
         table_applied: StdMutex<bool>,
+        chains_output: StdMutex<String>,
     }
 
     impl MockExecutor {
@@ -1641,6 +1836,7 @@ mod tests {
                 blocked_ports: StdMutex::new(Vec::new()),
                 counter_bytes: StdMutex::new(512),
                 table_applied: StdMutex::new(false),
+                chains_output: StdMutex::new(String::new()),
             }
         }
     }
@@ -1658,17 +1854,26 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((args_vec.clone(), stdin_opt.clone()));
+                if args_vec == ["list", "chains"] {
+                    return Ok(self.chains_output.lock().unwrap().clone());
+                }
                 if args_vec == ["list", "table", "inet", "flyx_quota"] {
                     if !*self.quota_exists.lock().unwrap() {
                         bail!("Error: No such file or directory");
                     }
-                    return Ok(String::new());
+                    return Ok(
+                        "table inet flyx_quota { set blocked_ports { type inet_service; } }"
+                            .into(),
+                    );
                 }
                 if args_vec == ["list", "table", "inet", "flyx"] {
                     if !*self.table_applied.lock().unwrap() {
                         bail!("Error: No such file or directory");
                     }
-                    return Ok(String::new());
+                    return Ok(
+                        "table inet flyx { chain prerouting { type nat hook prerouting priority dstnat; policy accept; } }"
+                            .into(),
+                    );
                 }
                 if args_vec.starts_with(&["delete".into(), "table".into()]) {
                     if args_vec.last().map(|s| s.as_str()) == Some("flyx") {
@@ -2293,4 +2498,66 @@ mod tests {
         assert_eq!(samples[0].bytes, 150);
     }
 
+
+    #[tokio::test]
+    async fn forward_drop_chain_warning_reaches_collect_error() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-fw-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        *mock.chains_output.lock().unwrap() =
+            "table ip filter {\n chain FORWARD { type filter hook forward priority filter; policy drop; }\n}\ntable inet flyx {\n chain forward { type filter hook forward priority filter; policy accept; }\n}\n"
+                .into();
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.probe().await.unwrap();
+        let resp = mgr.collect_counters().await;
+        assert!(
+            resp.error.contains("policy drop"),
+            "warning must surface, got: {}",
+            resp.error
+        );
+        // Clean chains clear the warning.
+        *mock.chains_output.lock().unwrap() = String::new();
+        mgr.probe().await.unwrap();
+        let resp = mgr.collect_counters().await;
+        assert!(!resp.error.contains("policy drop"), "{}", resp.error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn collect_heals_externally_flushed_table() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-heal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false)]))
+            .await
+            .unwrap();
+        assert!(*mock.table_applied.lock().unwrap());
+        // External flush: table gone while plan is still desired.
+        *mock.table_applied.lock().unwrap() = false;
+        let _ = mgr.collect_counters().await;
+        assert!(
+            *mock.table_applied.lock().unwrap(),
+            "collect must re-apply the desired plan after external flush"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_sysctl_reports_unwritable_value() {
+        let dir = std::env::temp_dir().join(format!("flyx-sysctl-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ip_forward");
+        std::fs::write(&path, "0\n").unwrap();
+        assert!(ensure_sysctl(&path, "1", "test").is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "1");
+        // Already correct: no warning even though nothing to write.
+        assert!(ensure_sysctl(&path, "1", "test").is_none());
+        // Unwritable/missing path with wrong value: explicit warning.
+        let missing = dir.join("nope").join("ip_forward");
+        assert!(ensure_sysctl(&missing, "1", "test").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
