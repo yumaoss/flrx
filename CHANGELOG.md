@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## v4.3.28 (2026-12-28)
 
 - 修复 ACME 域名解析到错误 IP 时静默失败：面板新建/编辑/启用 `certMode=acme` 入站时做保存时 DNS 预检（3 秒超时、只查 DNS 不连接），域名无 A/AAAA、解析失败，或任一地址族解析结果与节点登记 IP（`server_ip`/`server_ip_v4`/`server_ip_v6`/`extra_ips`，含 CIDR）不匹配时保存照常但明确警告并列出解析结果与节点 IP（中转入口/CDN/NAT 等特殊拓扑可忽略）；agent 证书缺失上报宽限由 10 分钟缩到 2 分钟，文案提示检查解析是否指向本机；概览页「需要处理」新增 running 但带 lastError 的内核（如 ACME 未签发），不再报了看不见
+- 修复 Cloudflare Zero Trust 只保护 `/login` 时登出后重新登录被拒：退出登录改为整页跳转 `/login`（此前 SPA 路由不发真实 GET `/login`，CF 桥接 Cookie 过期后无法续签，要先报错再靠登录页自动刷新兜底）；顶栏/个人页/修改密码三处登出入口统一走同一函数，会话过期跳转原本即整页跳转，无 CF 场景不受影响
 
 ## v4.3.13 (2026-12-27)
 
