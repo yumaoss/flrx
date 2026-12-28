@@ -7835,13 +7835,15 @@ fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec
     // inbound accepts. `listen_interface` is not one of them
     // (that is an outbound dial field; the inbound spelling is
     // `bind_interface`). WireGuard renders as an endpoint
-    // (>= 1.11), which carries no ListenOptions at all, so the
-    // shared listen keys do not apply to it.
+    // (>= 1.11), which carries no ListenOptions; it carries
+    // DialerOptions + UDP NAT fields instead (its allowed list
+    // below), so the shared listen keys do not apply to it
+    // as listen keys.
     const SINGBOX_LISTEN_KEYS: &[&str] = &[
         "bind_interface", "routing_mark", "reuse_addr",
         "netns", "tcp_fast_open", "tcp_multi_path", "udp_fragment",
         "udp_timeout", "disable_tcp_keep_alive", "tcp_keep_alive",
-        "tcp_keep_alive_interval",
+        "tcp_keep_alive_interval", "tcp_keep_alive_count",
     ];
     // The Hysteria2/TUIC lists below additionally carry the
     // QUIC fields (option.QUICOptions).
@@ -7885,13 +7887,26 @@ fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec
         ("singbox", "shadowsocks") => &["network", "multiplex"],
         ("singbox", "socks") => &["domain_resolver"],
         ("singbox", "http") => &["tls", "domain_resolver", "set_system_proxy"],
-        // WireGuard endpoint fields only: `local_address` is
-        // the legacy (< 1.11) inbound spelling and
+        // WireGuard endpoint fields: its own fields plus the
+        // official DialerOptions / UDP NAT fields the endpoint
+        // object carries. `local_address` is the legacy
+        // (< 1.11) inbound spelling and
         // auto_route/strict_route/stack/endpoint_independent_nat
         // are TUN/outbound fields, none of which the endpoint
-        // object carries.
+        // object carries. `detour` is a DialerOptions field
+        // too but stays protected (panel-managed routing), so
+        // it is deliberately absent here.
         ("singbox", "wireguard") => &[
             "address", "mtu", "system", "name", "workers",
+            "bind_interface", "routing_mark", "reuse_addr",
+            "netns", "connect_timeout", "tcp_fast_open",
+            "tcp_multi_path", "disable_tcp_keep_alive",
+            "tcp_keep_alive", "tcp_keep_alive_interval",
+            "tcp_keep_alive_count", "udp_fragment",
+            "domain_resolver", "inet4_bind_address",
+            "inet6_bind_address", "bind_address_no_port",
+            "udp_timeout", "udp_mapping", "udp_filtering",
+            "udp_nat_max",
         ],
         // Unknown kernel/protocol: the combo whitelist rejects
         // the row itself; do not pile extra complaints on it.
@@ -11352,8 +11367,25 @@ fn kernel_version_issues(
                 ));
             }
         };
+        if ib.protocol == "hysteria2" || ib.protocol == "tuic" {
+            // QUICOptions fields landed in 1.14; an older
+            // binary strict-decode-refuses them.
+            for path in [
+                "initial_packet_size",
+                "disable_path_mtu_discovery",
+                "idle_timeout",
+                "keep_alive_period",
+                "stream_receive_window",
+                "connection_receive_window",
+                "max_concurrent_streams",
+            ] {
+                gate(path, 14, &mut issues);
+            }
+        }
         if ib.protocol == "hysteria2" {
             gate("bbr_profile", 14, &mut issues);
+            gate("obfs.min_packet_size", 14, &mut issues);
+            gate("obfs.max_packet_size", 14, &mut issues);
             // Gecko via extra obfs (the settings form is gated
             // above): same 1.14 floor.
             if extra
@@ -11370,16 +11402,27 @@ fn kernel_version_issues(
             }
         }
         gate("tls.handshake_timeout", 14, &mut issues);
+        // client_certificate_sha256 is absent from the 1.13
+        // and 1.14 TLS field lists (only the public-key form
+        // landed in 1.13); it appears in the current
+        // (1.15) docs, so its floor is 1.15, not 1.13/1.14.
+        gate("tls.client_certificate_sha256", 15, &mut issues);
         for path in [
             "tls.client_certificate",
             "tls.client_certificate_path",
-            "tls.client_certificate_sha256",
             "tls.client_certificate_public_key_sha256",
             "tls.curve_preferences",
             "tls.kernel_tx",
             "tls.kernel_rx",
+            "tls.client_authentication",
+            "disable_tcp_keep_alive",
+            "tcp_keep_alive",
+            "tcp_keep_alive_count",
         ] {
             gate(path, 13, &mut issues);
+        }
+        for path in ["reuse_addr", "netns", "domain_resolver"] {
+            gate(path, 12, &mut issues);
         }
         if ib.protocol != "wireguard" {
             gate("bind_interface", 12, &mut issues);
@@ -12184,7 +12227,12 @@ fn extra_nested_issues_parts(
             ("multiplex", &["enabled", "padding", "brutal"]),
             ("multiplex.brutal", &["enabled", "up_mbps", "down_mbps"]),
             ("obfs", &["type", "password", "min_packet_size", "max_packet_size"]),
-            ("domain_resolver", &["server", "server_port", "strategy", "detour", "client_subnet", "disable_cache", "disable_expire", "rewrite_ttl"]),
+            // option.DomainResolverOptions (route DNS rule
+            // action form): server/timeout/strategy/
+            // disable_cache/disable_optimistic_cache/
+            // rewrite_ttl/client_subnet. server_port/detour/
+            // disable_expire are not resolver fields.
+            ("domain_resolver", &["server", "timeout", "strategy", "disable_cache", "disable_optimistic_cache", "rewrite_ttl", "client_subnet"]),
         ]
     } else if kernel_type == "xray" {
         &[
@@ -12510,7 +12558,8 @@ fn extra_nested_issues_parts(
         ("tls.acme.disable_tls_alpn_challenge", "bool"),
         ("transport.permit_without_stream", "bool"),
         ("domain_resolver.disable_cache", "bool"),
-        ("domain_resolver.disable_expire", "bool"),
+        ("domain_resolver.disable_optimistic_cache", "bool"),
+        ("bind_address_no_port", "bool"),
         ("settings.ivCheck", "bool"),
         ("settings.udp", "bool"), ("settings.allowTransparent", "bool"),
         ("streamSettings.sockopt.tcpMptcp", "bool"),
@@ -12578,9 +12627,14 @@ fn extra_nested_issues_parts(
         ("transport.ping_timeout", "string"),
         ("obfs.password", "string"),
         ("domain_resolver.server", "string"),
+        ("domain_resolver.timeout", "string"),
         ("domain_resolver.strategy", "string"),
-        ("domain_resolver.detour", "string"),
         ("domain_resolver.client_subnet", "string"),
+        ("connect_timeout", "string"),
+        ("inet4_bind_address", "string"),
+        ("inet6_bind_address", "string"),
+        ("udp_mapping", "string"),
+        ("udp_filtering", "string"),
         ("settings.network", "string"), ("settings.ip", "string"),
         ("settings.detour.to", "string"),
         ("allocate.strategy", "string"),
@@ -12668,8 +12722,9 @@ fn extra_nested_issues_parts(
         ("multiplex.brutal.down_mbps", "uint"),
         ("obfs.min_packet_size", "uint"),
         ("obfs.max_packet_size", "uint"),
-        ("domain_resolver.server_port", "uint"),
         ("domain_resolver.rewrite_ttl", "uint"),
+        ("tcp_keep_alive_count", "uint"),
+        ("udp_nat_max", "uint"),
         ("settings.userLevel", "uint"),
         ("settings.mtu", "uint"), ("settings.workers", "uint"),
         ("allocate.refresh", "uint"), ("allocate.concurrency", "uint"),
@@ -27378,12 +27433,11 @@ mod tests {
             ("wireguard", json!({ "stack": "system" })),
             ("wireguard", json!({ "endpoint_independent_nat": true })),
             ("wireguard", json!({ "local_address": ["10.0.0.1/32"] })),
-            // Shared listen keys do not apply to the WG endpoint.
-            ("wireguard", json!({ "bind_interface": "eth0" })),
-            ("wireguard", json!({ "routing_mark": 7 })),
-            ("wireguard", json!({ "tcp_fast_open": true })),
-            ("wireguard", json!({ "udp_timeout": "5m" })),
-            ("wireguard", json!({ "disable_tcp_keep_alive": true })),
+            // Round 9: shared listen keys that are also
+            // DialerOptions fields are allowed on the WG
+            // endpoint (see singbox_extra_official_fields_round9);
+            // detour stays protected there.
+            ("wireguard", json!({ "detour": "x" })),
         ] {
             let e = check(proto, extra.clone()).unwrap_err();
             assert!(e.contains("高级配置"), "{proto} {extra}: {e}");
@@ -27564,6 +27618,222 @@ mod tests {
             // Empty/latest is the current release line: passes.
             assert!(gated(proto, extra, "").is_empty(), "{proto}");
         }
+    }
+
+    #[test]
+    fn singbox_extra_official_fields_round9() {
+        let check = |proto: &str, extra: Value| {
+            let (transport, security, settings) = match proto {
+                "hysteria2" | "tuic" => (
+                    json!({ "type": "quic" }),
+                    json!({ "type": "tls", "certMode": "self",
+                            "sni": "h.example.com" }),
+                    json!({ "password": "pw" }),
+                ),
+                "trojan" => (
+                    json!({ "type": "tcp" }),
+                    json!({ "type": "tls", "certMode": "self",
+                            "sni": "h.example.com" }),
+                    json!({ "password": "pw" }),
+                ),
+                "wireguard" => (
+                    json!({ "type": "udp" }),
+                    json!({ "type": "none" }),
+                    json!({ "privateKey":
+                        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" }),
+                ),
+                _ => (
+                    json!({ "type": "tcp" }),
+                    json!({ "type": "none" }),
+                    json!({}),
+                ),
+            };
+            validate_inbound_combo_pub(
+                "singbox", proto, &transport, &security, &settings, &extra,
+            )
+        };
+        // P2-1a: listen tcp_keep_alive_count (uint) on plain
+        // inbounds.
+        assert!(check("vless", json!({ "tcp_keep_alive_count": 9 })).is_ok());
+        assert!(check("vless", json!({ "tcp_keep_alive_count": 0 })).is_ok());
+        for bad in [json!(-1), json!("9"), json!(1.5), json!(true)] {
+            assert!(check("vless", json!({ "tcp_keep_alive_count": bad }))
+                .is_err(), "{bad}");
+        }
+        // P2-1b: WG endpoint DialerOptions / UDP NAT fields
+        // pass with official types; detour stays protected.
+        assert!(check("wireguard", json!({
+            "bind_interface": "eth0", "routing_mark": "0x7",
+            "reuse_addr": true, "netns": "ns1",
+            "connect_timeout": "5s", "tcp_fast_open": true,
+            "tcp_multi_path": true, "disable_tcp_keep_alive": false,
+            "tcp_keep_alive": "5m", "tcp_keep_alive_interval": "75s",
+            "tcp_keep_alive_count": 9, "udp_fragment": true,
+            "domain_resolver": "local",
+            "inet4_bind_address": "192.0.2.1",
+            "inet6_bind_address": "2001:db8::1",
+            "bind_address_no_port": true, "udp_timeout": "5m",
+            "udp_mapping": "endpoint_independent",
+            "udp_filtering": "endpoint_independent",
+            "udp_nat_max": 1024
+        })).is_ok());
+        for (key, bad) in [
+            ("bind_interface", json!(1)),
+            ("routing_mark", json!(-1)),
+            ("reuse_addr", json!("yes")),
+            ("netns", json!(1)),
+            ("connect_timeout", json!(5)),
+            ("tcp_fast_open", json!("yes")),
+            ("tcp_multi_path", json!(1)),
+            ("disable_tcp_keep_alive", json!(1)),
+            ("tcp_keep_alive", json!(300)),
+            ("tcp_keep_alive_interval", json!(75)),
+            ("tcp_keep_alive_count", json!(-1)),
+            ("udp_fragment", json!("yes")),
+            ("domain_resolver", json!(1)),
+            ("inet4_bind_address", json!(1)),
+            ("inet6_bind_address", json!([])),
+            ("bind_address_no_port", json!("yes")),
+            ("udp_timeout", json!(5)),
+            ("udp_mapping", json!(1)),
+            ("udp_filtering", json!(true)),
+            ("udp_nat_max", json!(-1)),
+        ] {
+            assert!(check("wireguard", json!({ key: bad })).is_err(),
+                    "wireguard {key}");
+        }
+        let e = check("wireguard", json!({ "detour": "x" })).unwrap_err();
+        assert!(e.contains("detour"), "{e}");
+        // P2-1c: domain_resolver official nested form only.
+        let resolver = json!({
+            "server": "local", "timeout": "5s",
+            "strategy": "prefer_ipv4", "disable_cache": true,
+            "disable_optimistic_cache": true, "rewrite_ttl": 60,
+            "client_subnet": "192.0.2.0/24"
+        });
+        for proto in ["socks", "http", "wireguard"] {
+            assert!(check(proto, json!({
+                "domain_resolver": resolver.clone()
+            })).is_ok(), "{proto}");
+            for removed in [
+                json!({ "server": "local", "server_port": 53 }),
+                json!({ "server": "local", "detour": "x" }),
+                json!({ "server": "local", "disable_expire": true }),
+            ] {
+                assert!(check(proto, json!({
+                    "domain_resolver": removed
+                })).is_err(), "{proto} {removed}");
+            }
+            for (key, bad) in [
+                ("timeout", json!(5)),
+                ("disable_optimistic_cache", json!("yes")),
+                ("disable_cache", json!(1)),
+                ("rewrite_ttl", json!(-1)),
+                ("client_subnet", json!(1)),
+                ("server", json!(1)),
+                ("strategy", json!(1)),
+            ] {
+                assert!(check(proto, json!({
+                    "domain_resolver": { key: bad }
+                })).is_err(), "{proto} domain_resolver.{key}");
+            }
+        }
+        // P2-2: version floors sync-block on old kernels
+        // (kernel_version_issues is the precheck/render口径).
+        let gated = |proto: &str, extra: Value, version: &str| {
+            let mut ib = sample_inbound(1, proto);
+            ib.extra = extra;
+            kernel_version_issues("singbox", version, &ib)
+        };
+        let mut cases: Vec<(&str, Value, &str, &str)> = vec![
+            ("vless", json!({ "reuse_addr": true }), "1.11.0", "1.12.0"),
+            ("vless", json!({ "netns": "ns1" }), "1.11.0", "1.12.0"),
+            ("socks", json!({ "domain_resolver": "local" }),
+             "1.11.0", "1.12.0"),
+            ("wireguard", json!({ "reuse_addr": true }),
+             "1.11.0", "1.12.0"),
+            ("wireguard", json!({ "domain_resolver": "local" }),
+             "1.11.0", "1.12.0"),
+            ("vless", json!({ "disable_tcp_keep_alive": true }),
+             "1.12.0", "1.13.0"),
+            ("vless", json!({ "tcp_keep_alive": "5m" }),
+             "1.12.0", "1.13.0"),
+            ("vless", json!({ "tcp_keep_alive_count": 9 }),
+             "1.12.0", "1.13.0"),
+            ("wireguard", json!({ "tcp_keep_alive_count": 9 }),
+             "1.12.0", "1.13.0"),
+            ("trojan", json!({ "tls": {
+                "client_authentication": "require-and-verify" } }),
+             "1.12.0", "1.13.0"),
+            ("hysteria2", json!({ "obfs": { "min_packet_size": 64 } }),
+             "1.13.0", "1.14.0"),
+            ("hysteria2", json!({ "obfs": { "max_packet_size": 1280 } }),
+             "1.13.0", "1.14.0"),
+            // Verified absent from 1.13/1.14 TLS lists; the
+            // whole-certificate pin landed in 1.15.
+            ("trojan", json!({ "tls": {
+                "client_certificate_sha256": ["AAAA"] } }),
+             "1.14.0", "1.15.0"),
+        ];
+        for proto in ["hysteria2", "tuic"] {
+            for extra in [
+                json!({ "initial_packet_size": 1200 }),
+                json!({ "disable_path_mtu_discovery": true }),
+                json!({ "idle_timeout": "30s" }),
+                json!({ "keep_alive_period": "10s" }),
+                json!({ "stream_receive_window": 8388608 }),
+                json!({ "connection_receive_window": 20971520 }),
+                json!({ "max_concurrent_streams": 100 }),
+            ] {
+                cases.push((proto, extra, "1.13.0", "1.14.0"));
+            }
+        }
+        for (proto, extra, old, new) in cases {
+            let issues = gated(proto, extra.clone(), old);
+            assert!(issues.iter().any(|m| m.contains("需要 sing-box")),
+                    "{proto} {extra} @{old}: {issues:?}");
+            assert!(gated(proto, extra.clone(), new).is_empty(),
+                    "{proto} {extra} @{new}");
+            assert!(gated(proto, extra, "").is_empty(), "{proto}");
+        }
+        // P2-3: stock surface — the same tables drive the
+        // precheck, so a legacy row carrying a removed
+        // domain_resolver key sync-blocks there, while a WG
+        // row carrying DialerOptions fields does not.
+        let mut ib = sample_inbound(1, "socks");
+        ib.extra = json!({ "domain_resolver": {
+            "server": "local", "server_port": 53,
+            "detour": "x", "disable_expire": true } });
+        let stock = precheck_stock_issues("singbox", &ib);
+        for key in ["server_port", "detour", "disable_expire"] {
+            assert!(stock.iter().any(|(m, c)| *c == "sync-block"
+                    && m.contains(key)),
+                    "{key}: {stock:?}");
+        }
+        let mut ib = sample_inbound(1, "wireguard");
+        ib.settings = json!({ "privateKey":
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "peerPrivateKey":
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" });
+        ib.transport = json!({ "type": "udp" });
+        ib.security = json!({ "type": "none" });
+        ib.extra = json!({
+            "bind_interface": "eth0", "tcp_keep_alive_count": 9,
+            "domain_resolver": { "server": "local", "timeout": "5s" },
+            "udp_mapping": "endpoint_independent", "udp_nat_max": 1024
+        });
+        let stock = precheck_stock_issues("singbox", &ib);
+        assert!(!stock.iter().any(|(m, _)| m.contains("bind_interface")
+                || m.contains("tcp_keep_alive_count")
+                || m.contains("domain_resolver")
+                || m.contains("udp_mapping")
+                || m.contains("udp_nat_max")),
+                "{stock:?}");
+        // Mistyped stock WG dialer field sync-blocks too.
+        ib.extra = json!({ "udp_nat_max": "1024" });
+        let stock = precheck_stock_issues("singbox", &ib);
+        assert!(stock.iter().any(|(m, c)| *c == "sync-block"
+                && m.contains("udp_nat_max")), "{stock:?}");
     }
 
     #[test]
