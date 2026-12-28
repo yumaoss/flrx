@@ -317,6 +317,9 @@ fn unresolved_reference_warnings(
     cfg: &FirewallConfig,
     node_ips: &HashMap<i64, Vec<String>>,
 ) -> Vec<String> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut check = |label: &str, action: &str, ids: &[i64]| {
         for nid in ids {
@@ -344,6 +347,87 @@ fn unresolved_reference_warnings(
         }
     }
     out
+}
+
+/// All source-resolution warnings for a plan: fully-empty sources
+/// (agent-visible, `unresolved_source_warnings` on the resolved
+/// config) plus the partial case only the panel can see — a
+/// referenced node with no IPs beside literal/other-node sources
+/// that keep the rule rendering. Preview, apply, confirm and
+/// background sync all surface this same set; previously only
+/// preview did, so a partial drop fail-open was silent on the
+/// paths that actually change the table.
+fn combined_source_warnings(
+    resolved_cfg: &FirewallConfig,
+    cfg: &FirewallConfig,
+    node_ips: &HashMap<i64, Vec<String>>,
+) -> Vec<String> {
+    let mut out = unresolved_source_warnings(resolved_cfg);
+    for w in unresolved_reference_warnings(cfg, node_ips) {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// Merge an agent-reported warning string with panel-computed
+/// warnings, dropping panel entries the agent already reported
+/// verbatim (the fully-empty source warnings are computed on
+/// both sides from the same resolved config).
+fn merge_warning_text(agent_warning: Option<String>, panel_warnings: &[String]) -> String {
+    let agent = agent_warning.unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    if !agent.trim().is_empty() {
+        parts.push(agent.clone());
+    }
+    for w in panel_warnings {
+        if !agent.contains(w.as_str()) && !parts.contains(w) {
+            parts.push(w.clone());
+        }
+    }
+    parts.join("；")
+}
+
+/// Notices in a stored `last_error` that a later background sync
+/// (or the confirm that precedes it) must not silently clear:
+/// the referenced-source-changed note left on a pending
+/// candidate, and the agent-config-adoption note. Both tell the
+/// operator something changed under them; the sync that follows
+/// fulfils the promise but must not erase the evidence before
+/// anyone has seen it. Manual apply still replaces `last_error`
+/// wholesale (the operator is looking at the page then).
+fn preserved_last_error_notices(existing: &str) -> Vec<String> {
+    existing
+        .split('；')
+        .map(str::trim)
+        .filter(|seg| {
+            seg.contains("已变更，确认后将自动按最新 IP 重新同步")
+                || seg.contains("已采纳 agent 已确认的防火墙配置")
+                || seg.contains("已采纳 agent 配置为面板已确认配置")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// `warning` with any preserved notices from the previous
+/// `last_error` merged in (deduplicated), for background-sync /
+/// confirm write-backs.
+fn merge_preserved_notices(warning: String, existing_last_error: &str) -> String {
+    let preserved = preserved_last_error_notices(existing_last_error);
+    if preserved.is_empty() {
+        return warning;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for seg in preserved {
+        if !warning.contains(&seg) && !parts.contains(&seg) {
+            parts.push(seg);
+        }
+    }
+    if !warning.trim().is_empty() {
+        parts.push(warning);
+    }
+    parts.join("；")
 }
 
 /// Managed-port protocol kind, aligned with render's
@@ -703,7 +787,15 @@ pub fn collect_managed_ports_for_node(
                 });
                 }
             }
-            if public_listen && proto.eq_ignore_ascii_case("mieru") {
+            // `mierus` is the same protocol under its share-link
+            // alias (normalized in inbound_protocol_transport_kind
+            // and inbound_listen_is_public); its portRange must
+            // be auto-allowed exactly like `mieru`'s, or the
+            // range ports stay dropped by a drop policy.
+            if public_listen
+                && (proto.eq_ignore_ascii_case("mieru")
+                    || proto.eq_ignore_ascii_case("mierus"))
+            {
                 if let (Some(kind), Some(pr)) =
                     (kind, extract_mieru_port_range(&settings, port))
                 {
@@ -781,9 +873,19 @@ fn build_plan_from_config(
     require_confirm: bool,
     confirm_timeout_secs: u64,
     allow_ssh_lockout: bool,
-) -> Result<(FirewallPlan, Vec<FirewallManagedPort>, bool, Vec<Value>)> {
+) -> Result<(
+    FirewallPlan,
+    Vec<FirewallManagedPort>,
+    bool,
+    Vec<Value>,
+    Vec<String>,
+)> {
     let (node_ips, source_nodes) = load_all_node_ips(conn)?;
     let resolved_cfg = resolve_config_sources(cfg, &node_ips);
+    // Source-resolution warnings (incl. the partial-reference
+    // case) computed once, at plan build, so preview / apply /
+    // confirm / background sync all surface the identical set.
+    let source_warnings = combined_source_warnings(&resolved_cfg, cfg, &node_ips);
     let (managed_ports, has_active_forwards) = collect_managed_ports_for_node(conn, node_id)?;
     let plan = FirewallPlan {
         generation: format!("fw{}", Utc::now().timestamp_millis()),
@@ -795,7 +897,13 @@ fn build_plan_from_config(
             .clamp(MIN_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS),
         allow_ssh_lockout,
     };
-    Ok((plan, managed_ports, has_active_forwards, source_nodes))
+    Ok((
+        plan,
+        managed_ports,
+        has_active_forwards,
+        source_nodes,
+        source_warnings,
+    ))
 }
 
 /// Config equality ignoring panel-resolved sources: the agent's live
@@ -908,13 +1016,13 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
     }
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
-    let (mut plan, panel_cfg) = {
+    let (mut plan, panel_cfg, mut source_warnings) = {
         let conn = state.db.get()?;
         let row = load_firewall_row(&conn, node_id)?;
         if !row.enabled || !row.confirmed || row.pending_config.is_some() {
             return Ok(());
         }
-        let (plan, _, _, _) = build_plan_from_config(
+        let (plan, _, _, _, source_warnings) = build_plan_from_config(
             &conn,
             node_id,
             &row.config,
@@ -923,7 +1031,7 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
             // Background sync never carries the SSH-lockout waiver.
             false,
         )?;
-        (plan, row.config)
+        (plan, row.config, source_warnings)
     };
     if plan.config.enabled {
         let (probe, probe_error) = match state
@@ -966,15 +1074,18 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
                                     node_id
                                 ],
                             );
-                            if let Ok((adopted_plan, _, _, _)) = build_plan_from_config(
-                                &conn,
-                                node_id,
-                                &adopted,
-                                false,
-                                DEFAULT_CONFIRM_TIMEOUT_SECS,
-                                false,
-                            ) {
+                            if let Ok((adopted_plan, _, _, _, adopted_warnings)) =
+                                build_plan_from_config(
+                                    &conn,
+                                    node_id,
+                                    &adopted,
+                                    false,
+                                    DEFAULT_CONFIRM_TIMEOUT_SECS,
+                                    false,
+                                )
+                            {
                                 plan = adopted_plan;
+                                source_warnings = adopted_warnings;
                             }
                         }
                     }
@@ -985,9 +1096,16 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
             background_sync_block_reason(&plan.config, probe.as_ref(), probe_error.as_deref())
         {
             if let Ok(conn) = state.db.get() {
+                let existing = load_firewall_row(&conn, node_id)
+                    .map(|r| r.last_error)
+                    .unwrap_or_default();
+                let stored = merge_preserved_notices(
+                    merge_warning_text(Some(reason.clone()), &source_warnings),
+                    &existing,
+                );
                 let _ = conn.execute(
                     "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
-                    params![reason.chars().take(512).collect::<String>(), node_id],
+                    params![stored.chars().take(512).collect::<String>(), node_id],
                 );
             }
             return Err(anyhow!(reason));
@@ -1002,24 +1120,24 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
         .await
     {
         Ok(resp) if resp.success => {
-            // Surface apply warnings (unresolved sources, conntrack
-            // tightening) in last_error instead of clearing it;
-            // older agents omit the field, so compute unresolved
-            // warnings panel-side as a fallback.
-            let warning = resp
+            // Surface apply warnings in last_error instead of
+            // clearing it: the agent's (fully-empty sources,
+            // conntrack tightening; older agents omit the field)
+            // merged with the panel's source warnings, which
+            // also cover the partial-reference case the agent
+            // cannot see. A preserved notice (referenced source
+            // changed / agent config adopted) is merged in, not
+            // cleared by this successful sync.
+            let agent_warning = resp
                 .data
                 .and_then(|d| serde_json::from_value::<FirewallApplyResult>(d).ok())
-                .and_then(|r| r.warning)
-                .or_else(|| {
-                    let w = unresolved_source_warnings(&plan.config);
-                    if w.is_empty() {
-                        None
-                    } else {
-                        Some(w.join("；"))
-                    }
-                })
-                .unwrap_or_default();
+                .and_then(|r| r.warning);
+            let warning = merge_warning_text(agent_warning, &source_warnings);
             if let Ok(conn) = state.db.get() {
+                let existing = load_firewall_row(&conn, node_id)
+                    .map(|r| r.last_error)
+                    .unwrap_or_default();
+                let warning = merge_preserved_notices(warning, &existing);
                 let _ = conn.execute(
                     "UPDATE node_firewall SET last_applied_hash = ?1, last_error = ?2, updated_time = ?3 WHERE node_id = ?4",
                     params![
@@ -1034,9 +1152,16 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
         }
         Ok(resp) => {
             if let Ok(conn) = state.db.get() {
+                let existing = load_firewall_row(&conn, node_id)
+                    .map(|r| r.last_error)
+                    .unwrap_or_default();
+                let stored = merge_preserved_notices(
+                    merge_warning_text(Some(resp.message.clone()), &source_warnings),
+                    &existing,
+                );
                 let _ = conn.execute(
                     "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
-                    params![resp.message.chars().take(512).collect::<String>(), node_id],
+                    params![stored.chars().take(512).collect::<String>(), node_id],
                 );
             }
             Err(anyhow!(resp.message))
@@ -1150,17 +1275,18 @@ pub async fn node_firewall_get(
             Err(e) => return err_code(-2, format!("读取防火墙配置失败: {e}")),
         };
         let effective_cfg = row.pending_config.as_ref().unwrap_or(&row.config);
-        let (plan, managed_ports, has_active_forwards, source_nodes) = match build_plan_from_config(
-            &conn,
-            node_id,
-            effective_cfg,
-            false,
-            DEFAULT_CONFIRM_TIMEOUT_SECS,
-            true,
-        ) {
-            Ok(v) => v,
-            Err(e) => return err_code(-2, format!("构建防火墙计划失败: {e}")),
-        };
+        let (plan, managed_ports, has_active_forwards, source_nodes, _) =
+            match build_plan_from_config(
+                &conn,
+                node_id,
+                effective_cfg,
+                false,
+                DEFAULT_CONFIRM_TIMEOUT_SECS,
+                true,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_code(-2, format!("构建防火墙计划失败: {e}")),
+            };
         let preview = render_firewall_script(&plan).unwrap_or_default();
         (row, managed_ports, has_active_forwards, source_nodes, preview)
     };
@@ -1233,7 +1359,7 @@ pub async fn node_firewall_get(
                                 DEFAULT_CONFIRM_TIMEOUT_SECS,
                                 true,
                             )
-                            .and_then(|(plan, _, _, _)| {
+                            .and_then(|(plan, _, _, _, _)| {
                                 render_firewall_script(&plan).map_err(anyhow::Error::msg)
                             })
                             .map(|s| (sha256_hex(s.as_bytes()), s))
@@ -1329,7 +1455,7 @@ pub async fn node_firewall_preview(
         })
         .unwrap_or_default();
 
-    let (plan, managed_ports, has_active_forwards, source_nodes) = {
+    let (plan, managed_ports, has_active_forwards, _source_nodes, source_warnings) = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -1353,27 +1479,9 @@ pub async fn node_firewall_preview(
         Err(e) => return err_msg(e.to_string()),
     };
     let ssh_covered = config_allows_any_ssh_port(&plan.config, &ssh_ports);
-    let mut warnings = unresolved_source_warnings(&plan.config);
-    {
-        let node_ips: HashMap<i64, Vec<String>> = source_nodes
-            .iter()
-            .filter_map(|n| {
-                let id = n.get("id")?.as_i64()?;
-                let ips = n
-                    .get("ips")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
-                Some((id, ips))
-            })
-            .collect();
-        for w in unresolved_reference_warnings(&cfg, &node_ips) {
-            if !warnings.contains(&w) {
-                warnings.push(w);
-            }
-        }
-    }
+    // Same combined set apply/confirm/background sync surface,
+    // including the partial-reference case.
+    let mut warnings = source_warnings;
     if cfg.input_policy == "drop" && !ssh_ports.is_empty() && !ssh_covered {
         warnings.push(format!(
             "入站 drop 策略未放行 SSH 端口 {ssh_ports:?}，应用后可能锁定 SSH"
@@ -1428,14 +1536,14 @@ pub async fn node_firewall_apply(
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
 
-    let (plan, script) = {
+    let (plan, script, source_warnings) = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
         if !node_exists(&conn, node_id) {
             return err_msg("服务器不存在");
         }
-        let (plan, _, _, _) = match build_plan_from_config(
+        let (plan, _, _, _, source_warnings) = match build_plan_from_config(
             &conn,
             node_id,
             &cfg,
@@ -1450,7 +1558,7 @@ pub async fn node_firewall_apply(
             Ok(s) => s,
             Err(e) => return err_msg(e.to_string()),
         };
-        (plan, script)
+        (plan, script, source_warnings)
     };
 
     let payload = match serde_json::to_value(&plan) {
@@ -1574,22 +1682,20 @@ pub async fn node_firewall_apply(
 
     let now = Utc::now().timestamp_millis();
     let hash = sha256_hex(script.as_bytes());
-    // Apply warnings (unresolved sources incl. drop fail-open,
-    // conntrack tightening) stay visible in last_error; older
-    // agents omit the field, so fall back to panel-computed
-    // unresolved warnings from the dispatched plan.
-    let apply_warning = apply_res
-        .warning
-        .clone()
-        .or_else(|| {
-            let w = unresolved_source_warnings(&plan.config);
-            if w.is_empty() {
-                None
-            } else {
-                Some(w.join("；"))
-            }
-        })
-        .unwrap_or_default()
+    // Apply warnings stay visible in last_error and in the
+    // response: the agent's (fully-empty sources incl. drop
+    // fail-open, conntrack tightening; older agents omit the
+    // field) merged with the panel's source warnings, which
+    // also cover the partial-reference case (a referenced node
+    // with no IPs beside literal sources) the agent cannot see.
+    let apply_warning_full = merge_warning_text(apply_res.warning.clone(), &source_warnings);
+    let response_warnings: Vec<String> = apply_warning_full
+        .split('；')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let apply_warning = apply_warning_full
         .chars()
         .take(512)
         .collect::<String>();
@@ -1651,7 +1757,7 @@ pub async fn node_firewall_apply(
     ok(json!({
         "apply": apply_res,
         "script": script,
-        "warnings": unresolved_source_warnings(&plan.config),
+        "warnings": response_warnings,
     }))
 }
 
@@ -1759,6 +1865,7 @@ pub async fn node_firewall_confirm(
 
     let now = Utc::now().timestamp_millis();
     let mut adopted_agent_outer = false;
+    let mut confirm_warnings_outer: Vec<String> = Vec::new();
     if let Ok(conn) = state.db.get() {
         // Read pending_config_json directly without applying panel wall-clock
         // expiry: the agent already validated the token and confirmed the plan,
@@ -1800,13 +1907,22 @@ pub async fn node_firewall_confirm(
         if let Some(confirmed_cfg) = effective_cfg {
             let confirmed_json =
                 serde_json::to_string(&confirmed_cfg).unwrap_or_else(|_| "{}".into());
+            // A referenced-source-changed notice left on the
+            // pending candidate must survive the confirm (and
+            // the background re-sync it spawns) instead of being
+            // cleared before anyone saw it.
+            let existing_last_error = load_firewall_row(&conn, node_id)
+                .map(|r| r.last_error)
+                .unwrap_or_default();
             let (hash, confirm_warning) =
                 match build_plan_from_config(&conn, node_id, &confirmed_cfg, false, 60, false) {
-                    Ok((plan, _, _, _)) => {
+                    Ok((plan, _, _, _, source_warnings)) => {
                         let hash = flyx_common::firewall::render_firewall_script(&plan)
                             .map(|script| sha256_hex(script.as_bytes()))
                             .unwrap_or_default();
-                        let mut notes = unresolved_source_warnings(&plan.config);
+                        // Includes the partial-reference case,
+                        // not just fully-empty sources.
+                        let mut notes = source_warnings;
                         if adopted_agent {
                             notes.insert(
                                 0,
@@ -1814,9 +1930,16 @@ pub async fn node_firewall_confirm(
                                     .to_string(),
                             );
                         }
-                        (hash, notes.join("；"))
+                        confirm_warnings_outer = notes.clone();
+                        (
+                            hash,
+                            merge_preserved_notices(notes.join("；"), &existing_last_error),
+                        )
                     }
-                    Err(_) => (String::new(), String::new()),
+                    Err(_) => (
+                        String::new(),
+                        merge_preserved_notices(String::new(), &existing_last_error),
+                    ),
                 };
             let _ = conn.execute(
                 "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time)
@@ -1840,16 +1963,24 @@ pub async fn node_firewall_confirm(
                 ],
             );
         } else {
+            let existing_last_error = load_firewall_row(&conn, node_id)
+                .map(|r| r.last_error)
+                .unwrap_or_default();
+            let preserved = merge_preserved_notices(String::new(), &existing_last_error);
             let _ = conn.execute(
                 "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time)
-                 VALUES (?1, 1, 1, '{}', '', 0, '', '', ?2)
+                 VALUES (?1, 1, 1, '{}', '', 0, '', ?3, ?2)
                  ON CONFLICT(node_id) DO UPDATE SET
                     confirmed = 1,
                     pending_config_json = '',
                     pending_expires_at = 0,
-                    last_error = '',
+                    last_error = excluded.last_error,
                     updated_time = excluded.updated_time",
-                params![node_id, now],
+                params![
+                    node_id,
+                    now,
+                    preserved.chars().take(512).collect::<String>()
+                ],
             );
         }
         record_audit(
@@ -1867,7 +1998,11 @@ pub async fn node_firewall_confirm(
     // pending window (referencing re-sync only notes pending
     // rows), and the confirmed table should pick them up now.
     spawn_sync_node_firewall_if_confirmed(state.clone(), node_id);
-    ok(json!({ "confirmed": true, "adoptedAgentConfig": adopted_agent_outer }))
+    ok(json!({
+        "confirmed": true,
+        "adoptedAgentConfig": adopted_agent_outer,
+        "warnings": confirm_warnings_outer,
+    }))
 }
 
 pub async fn node_firewall_rollback(
@@ -2035,7 +2170,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let (plan, managed, _, _) =
+        let (plan, managed, _, _, _) =
             build_plan_from_config(&conn, 2, &cfg, true, 60, false).unwrap();
         assert_eq!(
             plan.config.rules[0].resolved_sources,
@@ -2144,6 +2279,14 @@ mod tests {
         )
         .unwrap();
 
+        // `mierus` alias: portRange auto-allowed like `mieru`.
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, mux_port, transport, security, settings, extra, enabled, created_time, updated_time)
+             VALUES (1, 2, 'Mierus', 'mierus', '::', 13443, 0, '{\"type\":\"tcp\"}', '{}', '{\"portRange\":\"13000-14000\"}', '{}', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+
         let (managed, _) = collect_managed_ports_for_node(&conn, 2).unwrap();
         let ports: Vec<&str> = managed.iter().map(|p| p.port.as_str()).collect();
         assert!(ports.contains(&"8443"), "{ports:?}");
@@ -2153,6 +2296,12 @@ mod tests {
         assert!(ports.contains(&"11443"), "{ports:?}");
         assert!(!ports.contains(&"30000-31000"), "conflict hop: {ports:?}");
         assert!(!ports.contains(&"10000-40000"), "wide mieru range: {ports:?}");
+        assert!(
+            managed
+                .iter()
+                .any(|p| p.protocol == "tcp" && p.port == "13000-14000"),
+            "mierus portRange must be auto-allowed: {managed:?}"
+        );
     }
 
     #[test]
@@ -2337,5 +2486,77 @@ mod tests {
         probe.has_confirmed_state = Some(false);
         probe.active_config = None;
         assert!(background_sync_block_reason(&candidate, Some(&probe), None).is_some());
+    }
+
+    #[test]
+    fn partial_reference_warnings_and_notice_merge() {
+        use flyx_common::firewall::FirewallLocalForward;
+        // Literal sources keep both rules rendering while the
+        // referenced nodes resolve to nothing: the fully-empty
+        // check stays silent, the partial check must not.
+        let cfg = FirewallConfig {
+            enabled: true,
+            rules: vec![FirewallRule {
+                id: "r1".into(),
+                name: "封禁入口".into(),
+                enabled: true,
+                action: "drop".into(),
+                protocol: "tcp".into(),
+                port: "443".into(),
+                sources: vec!["203.0.113.1".into()],
+                source_node_ids: vec![99, 99],
+                resolved_sources: vec!["203.0.113.1".into()],
+                ..Default::default()
+            }],
+            local_forwards: vec![FirewallLocalForward {
+                id: "lf1".into(),
+                name: "本机转发".into(),
+                enabled: true,
+                in_port: 18080,
+                to_port: 8080,
+                sources: vec!["198.51.100.1".into()],
+                source_node_ids: vec![98],
+                resolved_sources: vec!["198.51.100.1".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let node_ips: HashMap<i64, Vec<String>> =
+            HashMap::from([(98, Vec::new())]);
+        assert!(unresolved_source_warnings(&cfg).is_empty());
+        let warnings = combined_source_warnings(&cfg, &cfg, &node_ips);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("99") && warnings[0].contains("fail-open"), "{warnings:?}");
+        assert!(warnings[1].contains("98"), "{warnings:?}");
+        // Disabled config: no source warnings at all.
+        let mut disabled = cfg.clone();
+        disabled.enabled = false;
+        assert!(combined_source_warnings(&disabled, &disabled, &node_ips).is_empty());
+        // Agent warning merge dedupes verbatim panel entries.
+        let merged = merge_warning_text(Some(warnings[0].clone()), &warnings);
+        assert_eq!(merged.matches("fail-open").count(), 1, "{merged}");
+        assert!(merged.contains("98"), "{merged}");
+
+        // Background-sync success must not clear the
+        // referenced-source-changed notice: it merges.
+        let notice =
+            "待确认防火墙配置引用的来源节点 7 已变更，确认后将自动按最新 IP 重新同步";
+        let existing = format!("旧错误；{notice}");
+        let stored = merge_preserved_notices(warnings.join("；"), &existing);
+        assert!(stored.contains(notice), "{stored}");
+        assert!(stored.contains("fail-open"), "{stored}");
+        assert!(!stored.contains("旧错误"), "{stored}");
+        // No duplicate when the warning already carries it, and
+        // a plain previous error is still cleared on success.
+        let stored = merge_preserved_notices(notice.to_string(), &existing);
+        assert_eq!(stored.matches("已变更").count(), 1, "{stored}");
+        assert_eq!(
+            merge_preserved_notices(String::new(), "旧错误"),
+            String::new()
+        );
+        // Adoption notices are preserved the same way.
+        let adopted =
+            "已采纳 agent 已确认的防火墙配置（与面板原配置不一致，未后台推回旧配置）";
+        assert!(merge_preserved_notices(String::new(), adopted).contains(adopted));
     }
 }

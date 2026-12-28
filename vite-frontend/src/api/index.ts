@@ -243,6 +243,9 @@ export const updateNode = (data: NodeMutationPayload) =>
 export type NodeUninstallOutcome = "done" | "pending" | "unsupported";
 export interface NodeDeleteResult {
   uninstall?: NodeUninstallOutcome;
+  /** Agent tune restore was partial during uninstall. */
+  tunePartial?: boolean;
+  nftClearError?: string | null;
   warnings?: string[];
 }
 export interface NodeBatchDeleteResult {
@@ -251,6 +254,10 @@ export interface NodeBatchDeleteResult {
   uninstalled: number;
   pending: number;
   unsupported: number;
+  /** Nodes whose agent tune restore was partial. */
+  tunePartial?: number;
+  clearFailed?: number;
+  clearErrors?: string[];
   warnings?: string[];
 }
 /** `uninstall` also removes the agent and what it installed on the server. */
@@ -1176,7 +1183,7 @@ export const applyNodeFirewall = (
     { timeout: 45 * 1000 },
   );
 export const confirmNodeFirewall = (nodeId: number, token: string) =>
-  Network.post<{ confirmed: boolean }>(
+  Network.post<{ confirmed: boolean; warnings?: string[] }>(
     "/node/firewall/confirm",
     {
       nodeId,

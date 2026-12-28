@@ -8,6 +8,12 @@
   - 高级配置（advanced extra）已知字段类型/深层闭环：sing-box Hysteria2 `up_mbps` 字符串、`tls.alpn` 非字符串数组、`transport.headers` 非字符串（或字符串数组）值、`tls.acme.external_account` 未知键/类型错误、Xray `settings.userLevel`/`streamSettings.sockopt.mark` 字符串等已知字段类型错误保存/渲染拒绝、预检 sync-block；补 `tls.acme.external_account`、KCP/QUIC/DS/finalmask/TCP header/echSockopt/happyEyeballs 等父级子表，未知子键不再漏检
   - Xray 高级配置大小写变体阻断：适用子块内已知字段的大小写变体（如 `wsSettings.Path`、`grpcSettings.ServiceName`、`realitySettings.Dest`/`ServerNames`/`ShortIds`）保存/渲染拒绝并指明标准键名（Go JSON 解码大小写不敏感，变体会被内核实际应用而与精确键检查分叉），不再只是预检提示；真正未知键仍为提示
   - 别名表统一来源防漂移：SNI `server-name`/`tls-host` 与 `server-names`/`server_names`、ShadowTLS `shadowTlsPass`/`shadow-tls-pass`/`shadowTlsSni`/`handshakeHost`（含 `shadow-tls-sni`/`handshake-host`）渲染与订阅共用同一别名表，TUIC `quicCongestionControl`（含 `congestionController`）订阅认全；前端表单与后端编辑合并表同步补齐，存量以这些拼写存储的行不再渲染为空/被重新生成凭据/订阅回落默认值
+- 防火墙 + 调优第三轮复查修复（5 项 P2）：
+  - **来源部分解析为空不再静默**：规则/本机转发引用了无可用 IP 的来源节点、但字面来源/其他引用节点使规则仍渲染时（drop 为部分 fail-open），预览、应用、确认、后台同步统一告警（此前仅预览）；应用/确认响应带 `warnings` 并在防火墙弹窗明示，后台同步写入 `last_error`。后台同步成功（及确认）不再清掉「引用来源节点已变更，确认后自动重同步」与采纳 agent 配置的提示，而是与新警告合并保留到下一次手动应用
+  - **周期对账覆盖全部 nft 表**：agent 每 60 秒对账从仅宿主防火墙扩展到转发（`flyx`）、配额（`flyx_quota`）与内核（`flyx_kernel`）表，面板断连也执行——外部 flush 后自动恢复期望规则、无期望计划的残留表自动删除，不再等面板重连采集计数才自愈
+  - **`mierus` 别名托管放行**：协议别名 `mierus` 入站的 `portRange` 与 `mieru` 同口径自动放行（此前只认 `mieru`，drop 策略下范围端口被误拦）
+  - **面板卸载透传调优 partial**：节点单删/批量删除带卸载时，agent 调优恢复为部分恢复（`partial`）会在响应 `warnings`（批量另带 `tunePartial` 计数、单删带 `tunePartial` 标志）中明示并在删除提示中展示，不再只报卸载成功；清理失败同样进入 `warnings` 明示
+  - **调优/回滚参数解析失败报错**：agent 的 `TuneApply` 与 `FirewallRollback` 载荷格式错误时返回参数错误，不再降级为默认请求（空 profile 调优冒充成功 / 无令牌回滚待确认变更）
 - 入站/链式审计修复（P2 四项，保存/渲染/预检同口径拒绝，不再静默不生效）：
   - `acceptProxyProtocol` 在 Xray WireGuard 入站保存、渲染、预检一律拒绝（Xray WireGuard 无 streamSettings，该选项此前存了不生效）；表单开关按内核×协议禁用，切换内核/协议/模板时自动关闭并提示。存量 xray+wireguard 带该选项的行需关闭后才能保存/同步
   - 高级配置（advanced extra）嵌套层闭环：sing-box 嵌套未知/类型错误字段、与当前 transport 不符的 transport 字段、`security=none` 入站的 extra `tls` 块（如 HTTP 入站）保存/渲染拒绝（严格解码本会拒绝整个配置），预检改为 sync-block；Xray 拒绝 `settings`/`streamSettings` 父级未知键（含已知键用错协议）与不适用于当前 transport/security 的 streamSettings 子块（如 TCP 入站的 `wsSettings`、`security=none` 的 `tlsSettings`），已知字段类型错误同样拒绝；适用子块内更深层的未知键仍为预检提示不阻断，嵌套表已有合法专家字段不受影响。`udp=false` 也不能再经 extra `settings.network`/`settings.udp` 重开。存量带上述字段的行需删除后才能保存/同步

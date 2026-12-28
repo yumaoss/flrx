@@ -2283,6 +2283,14 @@ impl KernelManager {
         }
     }
 
+    /// Periodic kernel-nft reconciliation (external-flush heal /
+    /// residual delete) on the agent's own cadence, so it runs
+    /// even while the panel is disconnected — not only when the
+    /// panel collects kernel counters.
+    pub async fn reconcile_kernel_nft_periodic(&self) {
+        self.nft.reconcile_periodic().await;
+    }
+
     pub async fn stop_all(&self) {
         self.mux.stop().await;
         let entries: Vec<Arc<Mutex<SupervisedKernel>>> = {
