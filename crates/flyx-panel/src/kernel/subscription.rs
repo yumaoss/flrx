@@ -3506,17 +3506,7 @@ fn render_clash_yaml_ctx(
                 if value_bool(&n.settings, &["quic"]).unwrap_or(false) {
                     p.insert("quic".into(), json!(true));
                 }
-                if let Some(cc) = value_str(
-                    &n.settings,
-                    &[
-                        "congestionControl",
-                        "congestion-control",
-                        "congestionController",
-                        "congestion-controller",
-                        "quicCongestionControl",
-                        "quic_congestion_control",
-                    ],
-                ) {
+                if let Some(cc) = value_str(&n.settings, TUIC_CONGESTION_KEYS) {
                     p.insert("congestion-controller".into(), json!(cc));
                 }
                 if value_bool(
@@ -5020,10 +5010,7 @@ fn render_singbox_json_ctx(
                         }
                     }
                 }
-                if let Some(cc) = value_str(
-                    &n.settings,
-                    &["congestionControl", "congestion-control", "quicCongestionControl"],
-                ) {
+                if let Some(cc) = value_str(&n.settings, TUIC_CONGESTION_KEYS) {
                     let cc = match cc.trim().to_ascii_lowercase().as_str() {
                         "bbr" => Some("bbr"),
                         "bbr2" => Some("bbr2"),

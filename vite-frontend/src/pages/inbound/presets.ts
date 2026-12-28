@@ -1291,8 +1291,8 @@ export const SETTINGS_FIELDS = {
     "max_packet_size",
   ],
   quic: ["quic"],
-  // Backend CONGESTION_KEYS order (mihomo congestion-controller,
-  // sing-box quic_congestion_control included).
+  // Backend TUIC_CONGESTION_KEYS order (share.rs, the one
+  // congestion table every layer reads).
   congestionControl: [
     "congestionControl",
     "congestion_control",
@@ -1300,6 +1300,7 @@ export const SETTINGS_FIELDS = {
     "congestion",
     "congestion-controller",
     "congestion_controller",
+    "congestionController",
     "quicCongestionControl",
     "quic_congestion_control",
     "quic-congestion-control",
@@ -1417,16 +1418,39 @@ export const SECURITY_FIELDS = {
   type: ["type"],
   // serverNames (Reality) supplies the SNI when no direct
   // sni/serverName is stored; it is also its own canonical key.
-  sni: ["sni", "serverName", "servername", "tlsHost", "serverNames"],
-  serverNames: ["serverNames"],
+  // Backend SNI_SCALAR_KEYS / SERVER_NAMES_KEYS order
+  // (share.rs): server-name/tls-host and the server-names /
+  // server_names list spellings load and clear with the rest.
+  sni: [
+    "sni",
+    "serverName",
+    "servername",
+    "server-name",
+    "tlsHost",
+    "tls-host",
+    "serverNames",
+  ],
+  serverNames: ["serverNames", "server-names", "server_names"],
   alpn: ["alpn"],
   fingerprint: ["fingerprint", "fp", "clientFingerprint", "client-fingerprint"],
+  // Backend CERT_FINGERPRINT_KEYS (share.rs), all 12
+  // whole-certificate pin spellings in load order: a pin
+  // stored as e.g. cert_fingerprint / tls-cert-sha256 /
+  // certificate_sha256 loads into the form and clears with
+  // it instead of resurrecting after an edit.
   certFingerprint: [
     "certFingerprint",
     "cert-fingerprint",
+    "cert_fingerprint",
     "certificateFingerprint",
+    "certificate-fingerprint",
+    "server-cert-fingerprint",
+    "serverCertFingerprint",
+    "tls-cert-sha256",
     "pinSHA256",
+    "pin-sha256",
     "pcs",
+    "certificate_sha256",
   ],
   certMode: ["certMode", "cert-mode"],
   certFile: ["certFile", "certPath"],
@@ -1436,11 +1460,14 @@ export const SECURITY_FIELDS = {
   realityShortIds: ["realityShortIds", "shortIds", "realityShortId", "shortId"],
   realityMinClientVer: ["realityMinClientVer", "minClientVer"],
   realityXver: ["realityXver", "xver"],
+  // Backend SHADOWTLS_PASSWORD_KEYS (share.rs) order.
   shadowTlsPassword: [
     "shadowTlsPassword",
-    "password",
     "shadow-tls-password",
     "shadow_tls_password",
+    "shadowTlsPass",
+    "shadow-tls-pass",
+    "password",
   ],
   shadowTlsVersion: [
     "shadowTlsVersion",
@@ -1448,10 +1475,15 @@ export const SECURITY_FIELDS = {
     "shadow_tls_version",
     "version",
   ],
+  // Backend SHADOWTLS_HOST_KEYS (share.rs) order.
   shadowTlsHandshakeHost: [
     "shadowTlsHandshakeHost",
     "shadow-tls-handshake-host",
     "shadow_tls_handshake_host",
+    "shadowTlsSni",
+    "shadow-tls-sni",
+    "handshakeHost",
+    "handshake-host",
   ],
   shadowTlsHandshakePort: [
     "shadowTlsHandshakePort",
@@ -3374,18 +3406,30 @@ export function toPayload(form: InboundForm): InboundMutationPayload {
           // Reality always carries the list; another security
           // only when the stock row explicitly stored one (a
           // TLS row's list must not clear on edit).
-          const stored = form.preservedSecurity?.serverNames;
-          const storedList: string[] = (
-            Array.isArray(stored)
-              ? stored.map((x) =>
-                  typeof x === "string" || typeof x === "number"
-                    ? String(x).trim()
-                    : "",
-                )
-              : typeof stored === "string"
-                ? stored.split(",").map((x) => x.trim())
-                : []
-          ).filter(Boolean);
+          // Every serverNames spelling contributes its list
+          // (serverNames / server-names / server_names, the
+          // backend union): reading only the canonical key
+          // dropped the rest of an alias-stored list on edit.
+          const preservedSec = form.preservedSecurity ?? {};
+          const storedList: string[] = [
+            ...new Set(
+              SECURITY_FIELDS.serverNames.flatMap((key) => {
+                const stored = preservedSec[key];
+
+                return (
+                  Array.isArray(stored)
+                    ? stored.map((x) =>
+                        typeof x === "string" || typeof x === "number"
+                          ? String(x).trim()
+                          : "",
+                      )
+                    : typeof stored === "string"
+                      ? stored.split(",").map((x) => x.trim())
+                      : []
+                ).filter(Boolean);
+              }),
+            ),
+          ];
           const hasStored =
             storedList.length > 0 &&
             preservedSecurityHasAny(SECURITY_FIELDS.serverNames);

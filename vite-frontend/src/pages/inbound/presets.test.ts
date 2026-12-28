@@ -643,6 +643,27 @@ test("backend MODELED mirror: no backend-only keys, FE-only gap is exact", () =>
     SECURITY: [],
     TRANSPORT: [],
   };
+  // The one deliberate backend-only group: SPKI pin spellings
+  // (share.rs CERT_PUBLIC_KEY_FINGERPRINT_KEYS). The form has
+  // no SPKI field, so the backend modeled table strips the
+  // spellings from the stored copy and merged_security
+  // re-inserts the stored pin normalized to
+  // certPublicKeyFingerprint when the payload does not carry
+  // the group — preserved, never silently lost, and an
+  // explicit payload clear removes every spelling.
+  const expectedBeOnly: Record<string, string[]> = {
+    SETTINGS: [],
+    SECURITY: [
+      "cert-public-key-fingerprint",
+      "certPublicKeyFingerprint",
+      "cert_public_key_fingerprint",
+      "certificate-public-key-sha256",
+      "certificatePublicKeyFingerprint",
+      "certificate_public_key_sha256",
+      "tls-pubkey-sha256",
+    ],
+    TRANSPORT: [],
+  };
   const frontend: Record<string, string[]> = {
     SETTINGS: [...SETTINGS_PAYLOAD_KEYS, ...SETTINGS_ALIAS_KEYS],
     SECURITY: [...SECURITY_PAYLOAD_KEYS, ...SECURITY_ALIAS_KEYS],
@@ -656,8 +677,8 @@ test("backend MODELED mirror: no backend-only keys, FE-only gap is exact", () =>
 
     assert.equal(be.size, backend.length, `${section} backend duplicates`);
     assert.deepEqual(
-      backend.filter((k) => !fe.has(k)),
-      [],
+      backend.filter((k) => !fe.has(k)).sort(),
+      expectedBeOnly[section],
       `${section}: backend strips keys the form does not model`,
     );
     assert.deepEqual(
@@ -984,6 +1005,108 @@ test("mlkem / packetEncoding / certFingerprint stock values survive any protocol
   assert.equal(aliased.certFingerprint, "BB");
   assert.equal(toPayload(aliased).security.certFingerprint, "BB");
   assert.ok(!("pinSHA256" in toPayload(aliased).security));
+});
+
+test("pin/SNI/ShadowTLS alias spellings load, round-trip and clear", () => {
+  // All 12 whole-certificate pin spellings (backend
+  // CERT_FINGERPRINT_KEYS) load into the form, save back as
+  // the canonical key only, and clear without residue.
+  const pinKeys = [
+    "certFingerprint",
+    "cert-fingerprint",
+    "cert_fingerprint",
+    "certificateFingerprint",
+    "certificate-fingerprint",
+    "server-cert-fingerprint",
+    "serverCertFingerprint",
+    "tls-cert-sha256",
+    "pinSHA256",
+    "pin-sha256",
+    "pcs",
+    "certificate_sha256",
+  ];
+
+  assert.deepEqual([...SECURITY_FIELDS.certFingerprint], pinKeys);
+  for (const key of pinKeys) {
+    const form = formFromItem(
+      item({
+        security: { type: "tls", sni: "a.example.com", [key]: "CC" },
+      }),
+    );
+
+    assert.equal(form.certFingerprint, "CC", key);
+    const payload = toPayload(form);
+
+    assert.equal(payload.security.certFingerprint, "CC", key);
+    for (const k of pinKeys.slice(1))
+      assert.ok(!(k in payload.security), `${key} -> ${k} residue`);
+    const cleared = toPayload({ ...form, certFingerprint: "" });
+
+    for (const k of pinKeys)
+      assert.ok(!(k in cleared.security), `${key} clear -> ${k}`);
+  }
+  // SNI scalar aliases and serverNames list aliases.
+  for (const key of ["server-name", "tls-host"]) {
+    const form = formFromItem(
+      item({ security: { type: "tls", [key]: "cdn.example.com" } }),
+    );
+
+    assert.equal(form.sni, "cdn.example.com", key);
+    assert.equal(toPayload(form).security.sni, "cdn.example.com", key);
+    assert.ok(!(key in toPayload(form).security), key);
+  }
+  for (const key of ["server-names", "server_names"]) {
+    const form = formFromItem(
+      item({
+        security: {
+          type: "reality",
+          [key]: ["a.example.com", "b.example.com"],
+        },
+      }),
+    );
+
+    assert.equal(form.sni, "a.example.com", key);
+    assert.deepEqual(toPayload(form).security.serverNames, [
+      "a.example.com",
+      "b.example.com",
+    ], key);
+    assert.ok(!(key in toPayload(form).security), key);
+  }
+  // ShadowTLS password / handshake-host aliases.
+  for (const key of ["shadowTlsPass", "shadow-tls-pass"]) {
+    const form = formFromItem(
+      item({
+        protocol: "shadowsocks",
+        settings: { method: "aes-128-gcm", password: "pw" },
+        security: { type: "shadowtls", [key]: "st-pw" },
+      }),
+    );
+
+    assert.equal(form.shadowTlsPassword, "st-pw", key);
+    assert.equal(toPayload(form).security.shadowTlsPassword, "st-pw", key);
+    assert.ok(!(key in toPayload(form).security), key);
+  }
+  for (const key of ["shadowTlsSni", "shadow-tls-sni", "handshakeHost", "handshake-host"]) {
+    const form = formFromItem(
+      item({
+        protocol: "shadowsocks",
+        settings: { method: "aes-128-gcm", password: "pw" },
+        security: {
+          type: "shadowtls",
+          shadowTlsPassword: "st-pw",
+          [key]: "hs.example.com",
+        },
+      }),
+    );
+
+    assert.equal(form.shadowTlsHandshakeHost, "hs.example.com", key);
+    assert.equal(
+      toPayload(form).security.shadowTlsHandshakeHost,
+      "hs.example.com",
+      key,
+    );
+    assert.ok(!(key in toPayload(form).security), key);
+  }
 });
 
 test("gecko aliases: object inner spellings, case, no-password stock", () => {

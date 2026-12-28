@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- 入站/链式审计第三轮复查修复（P2 五项）：
+  - 证书 pin 别名编辑面补全：前端表单认全整证书 pin 的 12 种拼写，后端编辑合并的 modeled 表补全整证书 + SPKI 全部别名，编辑时别名归一到 canonical 键（等值多拼写折叠、冲突保留待校验报错、清除不残留任何拼写）；SPKI 无表单字段，编辑未提交时保留存量并归一，显式清除才删除。此前以 `cert_fingerprint`/`tls-cert-sha256` 等拼写存储的 pin 表单看不见、清不掉，改 canonical 后还会与残留别名冲突
+  - 包装层 `enabled`/`enable` 冲突（ECH/restls/jls/trojan ss-opts）链式与订阅同口径显式拒绝/跳过：此前订阅按 `enabled` 优先、链式任一 `false` 即当禁用，`enabled:true`+`enable:false` 的节点订阅带包装层、链式却静默剥层直连；导入时冲突双键保留待检，不再折叠成一侧
+  - 高级配置（advanced extra）已知字段类型/深层闭环：sing-box Hysteria2 `up_mbps` 字符串、`tls.alpn` 非字符串数组、`transport.headers` 非字符串（或字符串数组）值、`tls.acme.external_account` 未知键/类型错误、Xray `settings.userLevel`/`streamSettings.sockopt.mark` 字符串等已知字段类型错误保存/渲染拒绝、预检 sync-block；补 `tls.acme.external_account`、KCP/QUIC/DS/finalmask/TCP header/echSockopt/happyEyeballs 等父级子表，未知子键不再漏检
+  - Xray 高级配置大小写变体阻断：适用子块内已知字段的大小写变体（如 `wsSettings.Path`、`grpcSettings.ServiceName`、`realitySettings.Dest`/`ServerNames`/`ShortIds`）保存/渲染拒绝并指明标准键名（Go JSON 解码大小写不敏感，变体会被内核实际应用而与精确键检查分叉），不再只是预检提示；真正未知键仍为提示
+  - 别名表统一来源防漂移：SNI `server-name`/`tls-host` 与 `server-names`/`server_names`、ShadowTLS `shadowTlsPass`/`shadow-tls-pass`/`shadowTlsSni`/`handshakeHost`（含 `shadow-tls-sni`/`handshake-host`）渲染与订阅共用同一别名表，TUIC `quicCongestionControl`（含 `congestionController`）订阅认全；前端表单与后端编辑合并表同步补齐，存量以这些拼写存储的行不再渲染为空/被重新生成凭据/订阅回落默认值
 - 入站/链式审计修复（P2 四项，保存/渲染/预检同口径拒绝，不再静默不生效）：
   - `acceptProxyProtocol` 在 Xray WireGuard 入站保存、渲染、预检一律拒绝（Xray WireGuard 无 streamSettings，该选项此前存了不生效）；表单开关按内核×协议禁用，切换内核/协议/模板时自动关闭并提示。存量 xray+wireguard 带该选项的行需关闭后才能保存/同步
   - 高级配置（advanced extra）嵌套层闭环：sing-box 嵌套未知/类型错误字段、与当前 transport 不符的 transport 字段、`security=none` 入站的 extra `tls` 块（如 HTTP 入站）保存/渲染拒绝（严格解码本会拒绝整个配置），预检改为 sync-block；Xray 拒绝 `settings`/`streamSettings` 父级未知键（含已知键用错协议）与不适用于当前 transport/security 的 streamSettings 子块（如 TCP 入站的 `wsSettings`、`security=none` 的 `tlsSettings`），已知字段类型错误同样拒绝；适用子块内更深层的未知键仍为预检提示不阻断，嵌套表已有合法专家字段不受影响。`udp=false` 也不能再经 extra `settings.network`/`settings.udp` 重开。存量带上述字段的行需删除后才能保存/同步
