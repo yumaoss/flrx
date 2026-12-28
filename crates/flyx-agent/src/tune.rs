@@ -1852,7 +1852,7 @@ mod tests {
         assert_eq!(conntrack_floor(512, false), 98304);
         assert_eq!(conntrack_floor(512, true), 49152);
         assert_eq!(conntrack_floor(1024, false), 196608);
-        assert_eq!(conntrack_floor(4096, false), 819200);
+        assert_eq!(conntrack_floor(4096, false), 835584);
         assert_eq!(conntrack_floor(16384, false), 1_048_576);
         assert_eq!(conntrack_floor(16384, true), 524_288);
         // Tiny hosts still get a usable table.

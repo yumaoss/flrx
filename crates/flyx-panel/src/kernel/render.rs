@@ -10187,7 +10187,7 @@ fn validate_inbound_combo_parts(
     };
     let Some(transport_cap) = proto_cap.transports.iter().find(|t| t.r#type == net) else {
         return Err(format!(
-            "{ctx}协议 {proto} 在内核 {kernel_type} 下不支持该 transport={net}（支持: {}）",
+            "{ctx}协议 {proto} 在内核 {kernel_type} 下不支持该 transport（支持: {}）",
             proto_cap
                 .transports
                 .iter()
@@ -10198,7 +10198,7 @@ fn validate_inbound_combo_parts(
     };
     if !transport_cap.securities.iter().any(|x| x == &sec) {
         return Err(format!(
-            "{ctx}协议 {proto} + transport={net} 在内核 {kernel_type} 下不支持该 security={sec}（支持: {}）",
+            "{ctx}协议 {proto} 在内核 {kernel_type} 下不支持该 security（支持: {}）",
             transport_cap.securities.join("/")
         ));
     }
@@ -17416,6 +17416,11 @@ mod tests {
             ib.outbound_id = 2;
             let mut t = sample_target(2, proto, 2);
             t.security = json!({ "type": "tls", "certMode": "self", "sni": "t.example.com" });
+            if proto == "naive" {
+                t.security = json!({ "type": "tls", "certMode": "file",
+                    "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem",
+                    "sni": "t.example.com" });
+            }
             let chain = ChainCtx::from_targets(vec![t], admin_cred());
             let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &chain).unwrap();
             let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
@@ -18714,7 +18719,7 @@ mod tests {
         let check = |settings: Value, sec: &str| {
             validate_inbound_combo_pub(
                 "singbox", "vmess", &json!({ "type": "tcp" }),
-                &json!({ "type": sec, "sni": "a.example.com" }),
+                &json!({ "type": sec, "certMode": "self", "sni": "a.example.com" }),
                 &settings, &json!({}),
             )
         };
@@ -18874,7 +18879,9 @@ mod tests {
             "extraHeaders": { "X-Test": "1" }, "insecureConcurrency": 2
         });
         t.security = json!({
-            "type": "tls", "certMode": "self", "sni": "n.example.com",
+            "type": "tls", "certMode": "file",
+            "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem",
+            "sni": "n.example.com",
             "alpn": ["h2"], "insecure": false, "fingerprint": "firefox"
         });
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
@@ -19386,7 +19393,7 @@ mod tests {
     #[test]
     fn p2_eight_naive_mieru_dead_credentials() {
         let mut settings = json!({});
-        let mut security = json!({ "type": "tls", "certMode": "self", "sni": "naive.example.com" });
+        let mut security = json!({ "type": "tls", "certMode": "file", "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem", "sni": "naive.example.com" });
         // Naive/mieru use subscription/admin credentials only:
         // no dead settings.password is generated.
         let _ = ensure_inbound_credentials(
@@ -19409,7 +19416,7 @@ mod tests {
         );
 
         let mut naive = sample_inbound(1, "naive");
-        naive.security = json!({ "type": "tls", "certMode": "self", "sni": "naive.example.com" });
+        naive.security = json!({ "type": "tls", "certMode": "file", "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem", "sni": "naive.example.com" });
         naive.settings = json!({ "username": "dead-user", "password": "dead-pw" });
         assert!(validate_inbound_combo("singbox", &naive).is_ok());
         let (files, _, _) = render_singbox(&[&naive], &clients, &empty_chain()).unwrap();
@@ -19512,12 +19519,12 @@ mod tests {
                 validate_inbound_combo(kernel, &ib).is_err(),
                 "{protocol} tls without sni"
             );
-            ib.security = json!({ "type": "tls", "certMode": "self", "sni": "  " });
+            ib.security = json!({ "type": "tls", "certMode": "file", "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem", "sni": "  " });
             assert!(
                 validate_inbound_combo(kernel, &ib).is_err(),
                 "{protocol} blank sni"
             );
-            ib.security = json!({ "type": "tls", "certMode": "self", "sni": "s.example.com" });
+            ib.security = json!({ "type": "tls", "certMode": "file", "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem", "sni": "s.example.com" });
             assert!(
                 validate_inbound_combo(kernel, &ib).is_ok(),
                 "{protocol} tls with sni"
@@ -19833,7 +19840,9 @@ mod tests {
             let mut ib = sample_inbound(5, protocol);
             ib.settings = settings;
             ib.security = json!({
-                "type": "tls", "certMode": "self", "sni": "q.example.com", "fingerprint": "chrome"
+                "type": "tls", "certMode": "file",
+                "certFile": "/etc/ssl/cert.pem", "keyFile": "/etc/ssl/key.pem",
+                "sni": "q.example.com", "fingerprint": "chrome"
             });
             assert!(
                 validate_inbound_combo("singbox", &ib).is_err(),
@@ -23252,7 +23261,7 @@ mod tests {
             ib.settings = settings;
             ib.security = json!({ "type": "none" });
             let e = validate_inbound_combo("singbox", &ib).unwrap_err();
-            assert!(e.contains("plugin"), "{e}");
+            assert!(e.to_string().contains("plugin"), "{e}");
             assert!(
                 combo_collect_issues("singbox", &ib)
                     .iter()
@@ -23269,7 +23278,7 @@ mod tests {
                               "plugin": "shadow-tls;host=www.example.com;version=3" });
         ib.security = json!({ "type": "none" });
         let e = validate_inbound_combo("singbox", &ib).unwrap_err();
-        assert!(e.contains("security=shadowtls"), "{e}");
+        assert!(e.to_string().contains("security 不是 shadowtls"), "{e}");
         ib.settings = json!({ "method": "aes-256-gcm", "password": "pw",
                               "plugin-opts": { "host": "www.example.com" } });
         assert!(validate_inbound_combo("singbox", &ib).is_err());
@@ -23294,7 +23303,7 @@ mod tests {
         // Empty certMode, no cert/key: rejected everywhere.
         ib.security = json!({ "type": "tls", "sni": "t.example.com" });
         let e = validate_inbound_combo("xray", &ib).unwrap_err();
-        assert!(e.contains("certMode"), "{e}");
+        assert!(e.to_string().contains("certMode"), "{e}");
         assert!(
             combo_collect_issues("xray", &ib)
                 .iter()
@@ -23330,7 +23339,7 @@ mod tests {
         ib.accept_proxy_protocol = true;
         assert!(validate_inbound_combo("xray", &ib).is_ok());
         let e = validate_inbound_combo("singbox", &ib).unwrap_err();
-        assert!(e.contains("acceptProxyProtocol"), "{e}");
+        assert!(e.to_string().contains("acceptProxyProtocol"), "{e}");
         assert!(precheck_stock_issues("singbox", &ib)
             .iter()
             .any(|(r, c)| r.contains("acceptProxyProtocol") && *c == "sync-block"));
@@ -23352,13 +23361,15 @@ mod tests {
                 "hysteria2" => json!({ "password": "pw" }),
                 _ => json!({}),
             };
+            let transport = if proto == "hysteria2" {
+                json!({ "type": "quic" })
+            } else if proto == "wireguard" {
+                json!({ "type": "udp" })
+            } else {
+                json!({ "type": "tcp" })
+            };
             validate_inbound_combo_pub(
-                kernel,
-                proto,
-                &json!({ "type": "tcp" }),
-                &security,
-                &settings,
-                &extra,
+                kernel, proto, &transport, &security, &settings, &extra,
             )
         };
         let none = json!({ "type": "none" });
@@ -23366,12 +23377,12 @@ mod tests {
         assert!(check("xray", "vless", none.clone(),
                       json!({ "sniffing": { "enabled": true } })).is_ok());
         assert!(check("singbox", "vless", none.clone(),
-                      json!({ "transport": { "type": "ws" },
+                      json!({ "transport": { "path": "/ws" },
                               "tcp_fast_open": true })).is_ok());
         assert!(check("singbox", "hysteria2",
                       json!({ "type": "tls", "certMode": "self",
                               "sni": "h.example.com" }),
-                      json!({ "obfs": { "type": "salamander" } })).is_ok());
+                      json!({ "obfs": { "type": "salamander", "password": "obfs-pw" } })).is_ok());
         // Wrong kernel / wrong protocol / unknown: rejected.
         for (kernel, proto, extra) in [
             ("singbox", "vless", json!({ "streamSettings": {} })),
@@ -23457,7 +23468,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                e.contains(&format!("transport={net}")),
+                e.contains("不支持该 transport"),
                 "{kernel} {proto} {net}: {e}"
             );
         }
