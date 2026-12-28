@@ -19,6 +19,7 @@ import {
   SECURITY_LABELS,
   TRANSPORT_LABELS,
   type InboundForm,
+  acceptProxyProtocolAllowed,
   isSS2022Method,
   ssSubscriptionUsersAllowed,
   applyPreset,
@@ -296,7 +297,9 @@ export function InboundFormModal({
       // Xray-only features must not ride along to another kernel and
       // then vanish silently at save time.
       vlessEnc: kernelType === "xray" && form.vlessEnc,
-      acceptProxyProtocol: kernelType === "xray" && form.acceptProxyProtocol,
+      acceptProxyProtocol:
+        acceptProxyProtocolAllowed({ kernelType, protocol: form.protocol }) &&
+        form.acceptProxyProtocol,
       certMode:
         info?.certModes && !info.certModes.includes(form.certMode)
           ? (info.certModes[0] ?? "self")
@@ -307,7 +310,11 @@ export function InboundFormModal({
       notices.push("VLESS Encryption 仅 Xray 支持，已关闭");
     }
     if (form.acceptProxyProtocol && !next.acceptProxyProtocol) {
-      notices.push("PROXY protocol 仅 Xray 支持，已关闭");
+      notices.push(
+        form.protocol === "wireguard"
+          ? "PROXY protocol 不支持 WireGuard 入站，已关闭"
+          : "PROXY protocol 仅 Xray 支持，已关闭",
+      );
     }
     if (form.certMode !== next.certMode) {
       notices.push(
@@ -400,6 +407,10 @@ export function InboundFormModal({
     if (next.flowVision && !visionAllowed(next)) {
       notices.push("XTLS Vision 仅支持 TCP + TLS/Reality，已关闭 flow");
     }
+    if (next.acceptProxyProtocol && !acceptProxyProtocolAllowed(next)) {
+      next = { ...next, acceptProxyProtocol: false };
+      notices.push("PROXY protocol 不支持当前内核与协议组合，已关闭");
+    }
     next = {
       ...next,
       ssSubscriptionUsers: ssUsers,
@@ -413,6 +424,15 @@ export function InboundFormModal({
   };
 
   const changeProtocol = (protocol: string) => {
+    if (
+      form.acceptProxyProtocol &&
+      !acceptProxyProtocolAllowed({ kernelType: form.kernelType, protocol })
+    ) {
+      toast("PROXY protocol 不支持 WireGuard 入站，已关闭", {
+        icon: "⚠️",
+        duration: 8000,
+      });
+    }
     const cap = protocolCap(caps, form.kernelType, protocol);
     const transport = cap?.transports.some((t) => t.type === form.transportType)
       ? form.transportType
@@ -472,6 +492,11 @@ export function InboundFormModal({
             : "",
         flowVision: protocol === "vless" ? prev.flowVision : false,
         flow: protocol === "vless" ? prev.flow : "",
+        acceptProxyProtocol:
+          acceptProxyProtocolAllowed({
+            kernelType: prev.kernelType,
+            protocol,
+          }) && prev.acceptProxyProtocol,
         sni: nextSni(prev.securityType, prev.sni, security),
         name:
           prev.name.trim() && isAutoName(prev.name)
@@ -600,6 +625,11 @@ export function InboundFormModal({
       if (!securities.includes(form.securityType)) {
         return `${kernelInfo.name} 的 ${PROTOCOL_LABELS[form.protocol] ?? form.protocol} + ${TRANSPORT_LABELS[form.transportType] ?? form.transportType} 不支持 ${SECURITY_LABELS[form.securityType] ?? form.securityType}，请重新选择`;
       }
+    }
+    if (form.acceptProxyProtocol && !acceptProxyProtocolAllowed(form)) {
+      return form.protocol === "wireguard"
+        ? "PROXY protocol 不支持 WireGuard 入站（Xray WireGuard 无 streamSettings），请关闭该选项"
+        : "PROXY protocol 仅 Xray 内核支持，请关闭该选项或改用 Xray 内核";
     }
     if (
       form.protocol === "shadowsocks" &&
@@ -3598,7 +3628,7 @@ export function InboundFormModal({
                         <div className="flex items-start gap-2">
                           <Switch
                             isDisabled={
-                              form.kernelType !== "xray" &&
+                              !acceptProxyProtocolAllowed(form) &&
                               !form.acceptProxyProtocol
                             }
                             isSelected={form.acceptProxyProtocol}
@@ -3610,9 +3640,11 @@ export function InboundFormModal({
                               获取真实客户端 IP（PROXY protocol）
                             </p>
                             <p className="text-xs text-default-500">
-                              {form.kernelType === "xray"
+                              {acceptProxyProtocolAllowed(form)
                                 ? "中转转发会附带客户端地址，节点的内核日志可见真实 IP。开启后直连将无法使用，自动变为仅中转"
-                                : "目前只有 Xray 内核支持"}
+                                : form.protocol === "wireguard"
+                                  ? "WireGuard 入站不支持 PROXY protocol（无 streamSettings）"
+                                  : "目前只有 Xray 内核支持"}
                             </p>
                           </div>
                         </div>

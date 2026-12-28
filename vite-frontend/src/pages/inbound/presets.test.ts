@@ -14,6 +14,7 @@ import {
   TRANSPORT_ALIAS_KEYS,
   TRANSPORT_FIELDS,
   TRANSPORT_PAYLOAD_KEYS,
+  acceptProxyProtocolAllowed,
   emptyForm,
   formFromItem,
   toPayload,
@@ -1721,4 +1722,21 @@ test("empty certMode with cert pair loads as file; shadowtls wrapper round-trips
   assert.equal(payload.security.strict_mode, undefined);
   assert.equal(payload.security.wildcard_sni, undefined);
   assert.equal(payload.security.handshake_for_server_name, undefined);
+});
+
+test("acceptProxyProtocol only on xray non-wireguard", () => {
+  // Xray WireGuard has no streamSettings: the switch must not
+  // offer PROXY protocol there (backend rejects the combo).
+  assert.equal(
+    acceptProxyProtocolAllowed({ kernelType: "xray", protocol: "vless" }),
+    true,
+  );
+  assert.equal(
+    acceptProxyProtocolAllowed({ kernelType: "xray", protocol: "wireguard" }),
+    false,
+  );
+  assert.equal(
+    acceptProxyProtocolAllowed({ kernelType: "singbox", protocol: "vless" }),
+    false,
+  );
 });

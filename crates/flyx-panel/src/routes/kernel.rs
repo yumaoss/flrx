@@ -1,6 +1,7 @@
 use crate::kernel::{capabilities_json, generate_ss2022_password};
 use crate::kernel::render::{
-    check_port_overlap, ensure_client_credential_result, ensure_inbound_credentials,
+    accept_proxy_protocol_issue, check_port_overlap, ensure_client_credential_result,
+    ensure_inbound_credentials,
     inbound_port_occupancy, normalize_extra, parse_listen_ip, precheck_enabled_inbounds,
     rotate_client_credential, sanitize_kernel_last_error, sync_all_kernels,
     sync_node_kernel, sync_node_port_mux, validate_advanced_extra,
@@ -2180,13 +2181,19 @@ fn validate_listen_field(req: &Value) -> Result<(), String> {
 }
 
 /// acceptProxyProtocol renders only into Xray streamSettings
-/// sockopt; storing it on another kernel would silently do
-/// nothing. Reject at save (render/precheck mirror this).
-fn validate_accept_proxy_protocol(req: &Value, kernel_type: &str) -> Result<(), String> {
-    if bool_field(req, &["acceptProxyProtocol"], false) && kernel_type != "xray" {
-        return Err(format!(
-            "acceptProxyProtocol（PROXY protocol 接受）仅支持 Xray 内核，当前内核 {kernel_type} 不会生效，请关闭该选项或改用 Xray 内核"
-        ));
+/// sockopt; storing it on another kernel — or on Xray
+/// WireGuard, which has no streamSettings — would silently do
+/// nothing. Reject at save (render/precheck mirror this with
+/// the same wording via `accept_proxy_protocol_issue`).
+fn validate_accept_proxy_protocol(
+    req: &Value,
+    kernel_type: &str,
+    protocol: &str,
+) -> Result<(), String> {
+    if bool_field(req, &["acceptProxyProtocol"], false) {
+        if let Some(issue) = accept_proxy_protocol_issue(kernel_type, protocol) {
+            return Err(issue);
+        }
     }
     Ok(())
 }
@@ -2343,7 +2350,7 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     };
     {
         let ktype = resolve_kernel_type(&conn, kernel_id, &kernel_type);
-        if let Err(e) = validate_accept_proxy_protocol(&req, &ktype) {
+        if let Err(e) = validate_accept_proxy_protocol(&req, &ktype, &protocol) {
             return err_msg(e);
         }
         if let Err(e) = validate_listen_field(&req) {
@@ -2699,7 +2706,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
         {
             return err_msg(e);
         }
-        if let Err(e) = validate_accept_proxy_protocol(&req, &ktype) {
+        if let Err(e) = validate_accept_proxy_protocol(&req, &ktype, &protocol) {
             return err_msg(e);
         }
         if let Err(e) = validate_listen_field(&req) {
