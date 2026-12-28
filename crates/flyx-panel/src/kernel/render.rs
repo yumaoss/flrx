@@ -7737,6 +7737,9 @@ const EXTRA_PROTECTED_PATHS: &[&str] = &[
     "streamSettings.network", "streamSettings.security",
     "streamSettings.sockopt.acceptProxyProtocol",
     "streamSettings.realitySettings.privateKey",
+    "streamSettings.realitySettings.dest",
+    "streamSettings.realitySettings.serverNames",
+    "streamSettings.realitySettings.shortIds",
     "streamSettings.tlsSettings.certificates",
     "streamSettings.tlsSettings.serverName",
     "streamSettings.tlsSettings.allowInsecure",
@@ -7745,9 +7748,22 @@ const EXTRA_PROTECTED_PATHS: &[&str] = &[
     "masquerade", "padding_scheme",
     "tls.enabled", "tls.certificate", "tls.key", "tls.server_name",
     "tls.certificate_path", "tls.key_path", "tls.acme", "tls.certificate_provider",
-    "tls.reality.private_key",
+    "tls.reality.private_key", "tls.reality.enabled",
+    "tls.reality.short_id", "obfs.password",
     "tls.reality.handshake", "tls.insecure",
 ];
+
+/// Canonical spelling of the protected path `path` hits
+/// (case-insensitive prefix match), for error messages that
+/// name the managed field even when extra used a case variant
+/// (`realitySettings.Dest` -> `realitySettings.dest`).
+fn extra_protected_canonical(path: &str) -> Option<&'static str> {
+    let path = path.to_ascii_lowercase();
+    EXTRA_PROTECTED_PATHS.iter().copied().find(|p| {
+        let p = p.to_ascii_lowercase();
+        path == p || path.starts_with(&format!("{p}."))
+    })
+}
 
 fn extra_path_protected(path: &str) -> bool {
     // Case-insensitive: both kernels decode JSON with Go's
@@ -8179,9 +8195,13 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
         issues.push("高级配置过大（上限 64KB）".into());
     }
     fn walk(value: &Value, path: &str, depth: usize, issues: &mut Vec<String>) {
-        if depth > 8 {
+        // 12, not 8: legitimate finalmask shapes nest that deep
+        // (header-custom clients[n][m].packet, xdns resolvers'
+        // tlsConfig lists); the 64KB size cap above bounds the
+        // walk either way.
+        if depth > 12 {
             issues.push(format!(
-                "高级配置嵌套过深（{path} 超过 8 层）"
+                "高级配置嵌套过深（{path} 超过 12 层）"
             ));
             return;
         }
@@ -8196,8 +8216,12 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
                     continue;
                 }
                 if extra_path_protected(&child) {
+                    let canon = extra_protected_canonical(&child)
+                        .filter(|p| *p != child.as_str())
+                        .map(|p| format!("，面板管理字段为 {p}"))
+                        .unwrap_or_default();
                     issues.push(format!(
-                        "高级配置不能覆盖关键字段 {child}（标签/监听/端口/协议/凭据由面板管理）"
+                        "高级配置不能覆盖关键字段 {child}（标签/监听/端口/协议/凭据由面板管理{canon}）"
                     ));
                     continue;
                 }
@@ -8359,8 +8383,12 @@ fn deep_merge_extra(
                 // (old rows); anything else is a conflict to surface.
                 Some(existing) if existing == value => continue,
                 _ => {
+                    let canon = extra_protected_canonical(&child)
+                        .filter(|p| *p != child.as_str())
+                        .map(|p| format!("，面板管理字段为 {p}"))
+                        .unwrap_or_default();
                     return Err(anyhow!(
-                        "入站 {ib_id} 高级配置不能覆盖关键字段 {child}（标签/监听/端口/协议/凭据由面板管理），请删除该字段"
+                        "入站 {ib_id} 高级配置不能覆盖关键字段 {child}（标签/监听/端口/协议/凭据由面板管理{canon}），请删除该字段"
                     ))
                 }
             }
@@ -11220,6 +11248,309 @@ fn kernel_version_issues(
 /// sync-blocks via the combo check, so they are skipped here.
 /// An empty-object / null inapplicable sub-block is a harmless
 /// placeholder and is not reported.
+
+/// Whether a JSON value fits one known-field type kind from
+/// the extra tables. Numeric kinds are integer-exact: Go's
+/// decoder refuses a float (`1.5`, and `100.0` alike) for an
+/// integer field, and unsigned fields refuse negatives.
+/// `number-or-string` is an Xray Int32Range / bandwidth value
+/// (unsigned integer or a `"min-max"` / unit string);
+/// `range-signed` additionally allows a negative integer
+/// (scStreamUpServerSecs `-1` disables); `int` is a signed
+/// integer (xmux hKeepAlivePeriod, negative disables).
+fn extra_value_type_ok(value: &Value, kind: &str) -> bool {
+    let uint = |v: &Value| v.as_u64().is_some();
+    let int = |v: &Value| v.as_i64().is_some() || v.as_u64().is_some();
+    let string_array = |v: &Value| {
+        v.as_array()
+            .is_some_and(|items| items.iter().all(|i| i.is_string()))
+    };
+    match kind {
+        "bool" => value.is_boolean(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "uint" => uint(value),
+        "int" => int(value),
+        "string-array" => string_array(value),
+        "string-list" => value.is_string() || string_array(value),
+        "number-or-string" => uint(value) || value.is_string(),
+        "range-signed" => int(value) || value.is_string(),
+        "bool-or-number" => value.is_boolean() || uint(value),
+        "uint32-array" => value.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .all(|i| i.as_u64().is_some_and(|n| n <= u64::from(u32::MAX)))
+        }),
+        "uint-array" => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|i| uint(i))),
+        "range-array" => value.as_array().is_some_and(|items| {
+            items.iter().all(|i| uint(i) || i.is_string())
+        }),
+        "array-or-string" => value.is_array() || value.is_string(),
+        _ => true,
+    }
+}
+
+fn extra_type_label(kind: &str) -> &'static str {
+    match kind {
+        "bool" => "布尔值",
+        "string" => "字符串",
+        "array" => "数组",
+        "object" => "JSON 对象",
+        "uint" => "非负整数",
+        "int" => "整数",
+        "string-array" => "字符串数组",
+        "string-list" => "字符串或字符串数组",
+        "number-or-string" => "非负整数或字符串",
+        "range-signed" => "整数或字符串",
+        "bool-or-number" => "布尔值或非负整数",
+        "uint32-array" => "非负整数数组（[]uint32）",
+        "uint-array" => "非负整数数组",
+        "range-array" => "非负整数或字符串组成的数组",
+        "array-or-string" => "数组或字符串",
+        _ => "数字",
+    }
+}
+
+/// Check one object's fields against a known-field table
+/// (finalmask mask `settings` and their nested objects):
+/// mistyped known fields and case variants of known fields
+/// block (Go JSON matching is case-insensitive, so a variant
+/// forks from the canonical key), truly unknown keys stay
+/// notices. Null values read as unset, as elsewhere.
+fn extra_object_field_issues(
+    path: &str,
+    map: &serde_json::Map<String, Value>,
+    fields: &[(&str, &str)],
+    issues: &mut Vec<(String, bool)>,
+) {
+    for (key, child_value) in map {
+        if child_value.is_null() {
+            continue;
+        }
+        let child = format!("{path}.{key}");
+        match fields.iter().find(|(name, _)| *name == key.as_str()) {
+            Some((_, want)) => {
+                if !extra_value_type_ok(child_value, want) {
+                    issues.push((
+                        format!(
+                            "高级配置 {child} 类型不合法（应为 {}，当前类型为 {}），内核会拒绝该配置",
+                            extra_type_label(want),
+                            value_type_name(child_value)
+                        ),
+                        true,
+                    ));
+                }
+            }
+            None => {
+                if let Some((canon, _)) = fields
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                {
+                    issues.push((
+                        format!(
+                            "高级配置键名 {child} 大小写不规范（内核 JSON 解码大小写不敏感，会与标准字段分叉），请使用标准键名 {path}.{canon} 或删除该字段"
+                        ),
+                        true,
+                    ));
+                } else {
+                    issues.push((
+                        format!(
+                            "高级配置含未知嵌套字段 {child}，Xray 多半会忽略它（不会生效），请删除或修正拼写"
+                        ),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+
+/// Deep-check one finalmask element's `settings` object
+/// against its mask type's known fields (Project X FinalMask
+/// docs). A mistyped known field (`fragment.packets: 1`,
+/// `fragment.lengths: "100-200"` instead of an array) or a
+/// case variant (`Packets`) refuses/forks at the kernel, so
+/// both block; unknown keys stay notices and an unknown mask
+/// type is left alone (a newer kernel may know it).
+fn finalmask_settings_issues(
+    path: &str,
+    mask_type: &str,
+    settings: &serde_json::Map<String, Value>,
+    issues: &mut Vec<(String, bool)>,
+) {
+    // header-custom packet entries (TCP clients/servers/errors
+    // are arrays of arrays of these, UDP client/server flat).
+    const HEADER_PACKET: &[(&str, &str)] = &[
+        ("delay", "uint"), ("rand", "uint"),
+        ("randRange", "number-or-string"), ("type", "string"),
+        ("packet", "array-or-string"),
+    ];
+    let fields: &[(&str, &str)] = match mask_type {
+        "fragment" => &[
+            ("packets", "string"), ("lengths", "range-array"),
+            ("delays", "range-array"), ("maxSplit", "number-or-string"),
+        ],
+        "header-custom" => &[
+            ("clients", "array"), ("servers", "array"),
+            ("errors", "array"), ("client", "array"),
+            ("server", "array"),
+        ],
+        "proxy-protocol" => &[("version", "uint")],
+        "sudoku" => &[
+            ("password", "string"), ("ascii", "string"),
+            ("customTable", "string"),
+            ("customTables", "string-array"),
+            ("paddingMin", "uint"), ("paddingMax", "uint"),
+        ],
+        "filter" => &[
+            ("allowedSourceIPs", "string-array"),
+            ("blockedSourceIPs", "string-array"),
+        ],
+        "mkcp-legacy" | "mkcp-original" => {
+            &[("header", "string"), ("value", "string")]
+        }
+        "noise" => &[
+            ("reset", "number-or-string"), ("noise", "array"),
+        ],
+        "salamander" | "gecko" => &[
+            ("password", "string"),
+            ("packetSize", "number-or-string"),
+        ],
+        "xdns" => &[
+            ("domains", "array"), ("resolvers", "array"),
+            ("extraPoll", "uint"),
+        ],
+        "xicmp" => &[("dgram", "bool"), ("ips", "string-array")],
+        "realm" => &[
+            ("url", "string"), ("stunServers", "string-array"),
+            ("tlsConfig", "object"), ("ipMode", "string"),
+            ("portMapping", "object"),
+        ],
+        "udphop" => &[
+            ("mode", "string"), ("interval", "number-or-string"),
+            ("remoteIPs", "string-array"),
+            ("remotePorts", "string"),
+        ],
+        _ => return,
+    };
+    extra_object_field_issues(path, settings, fields, issues);
+    // Nested entry objects one level down.
+    let nested: &[(&str, bool, &[(&str, &str)])] = match mask_type {
+        // (key, array-of-arrays, entry fields)
+        "header-custom" => &[
+            ("clients", true, HEADER_PACKET),
+            ("servers", true, HEADER_PACKET),
+            ("errors", true, HEADER_PACKET),
+            ("client", false, HEADER_PACKET),
+            ("server", false, HEADER_PACKET),
+        ],
+        "noise" => &[(
+            "noise",
+            false,
+            &[
+                ("rand", "number-or-string"),
+                ("randRange", "number-or-string"),
+                ("type", "string"),
+                ("packet", "array-or-string"),
+                ("delay", "number-or-string"),
+            ][..],
+        )],
+        "xdns" => &[
+            (
+                "domains",
+                false,
+                &[
+                    ("names", "string-array"),
+                    ("lenLimit", "uint"),
+                    ("labelLimit", "uint"),
+                    ("types", "uint-array"),
+                    ("edns0", "uint"),
+                    ("alphabet", "string"),
+                ][..],
+            ),
+            (
+                "resolvers",
+                false,
+                &[
+                    ("addrs", "string-array"),
+                    ("worker", "uint"),
+                    ("tlsConfig", "object"),
+                    ("quicConfig", "object"),
+                ][..],
+            ),
+        ],
+        _ => &[],
+    };
+    for (key, two_dimensional, entry_fields) in nested {
+        let Some(items) = settings.get(*key).and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for (i, item) in items.iter().enumerate() {
+            let groups: Vec<(String, &Value)> = if *two_dimensional {
+                match item.as_array() {
+                    Some(inner) => inner
+                        .iter()
+                        .enumerate()
+                        .map(|(j, entry)| {
+                            (format!("{path}.{key}[{i}][{j}]"), entry)
+                        })
+                        .collect(),
+                    None => {
+                        issues.push((
+                            format!(
+                                "高级配置 {path}.{key}[{i}] 必须是 JSON 数组（当前类型为 {}），内核会拒绝该配置，请删除或修正",
+                                value_type_name(item)
+                            ),
+                            true,
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                vec![(format!("{path}.{key}[{i}]"), item)]
+            };
+            for (entry_path, entry) in groups {
+                match entry.as_object() {
+                    Some(entry_map) => extra_object_field_issues(
+                        &entry_path,
+                        entry_map,
+                        entry_fields,
+                        issues,
+                    ),
+                    None => issues.push((
+                        format!(
+                            "高级配置 {entry_path} 必须是 JSON 对象（当前类型为 {}），内核会拒绝该配置，请删除或修正",
+                            value_type_name(entry)
+                        ),
+                        true,
+                    )),
+                }
+            }
+        }
+    }
+    if mask_type == "realm" {
+        if let Some(port_mapping) =
+            settings.get("portMapping").and_then(|v| v.as_object())
+        {
+            extra_object_field_issues(
+                &format!("{path}.portMapping"),
+                port_mapping,
+                &[
+                    ("enabled", "bool"),
+                    ("timeout", "uint"),
+                    ("lifetime", "uint"),
+                ],
+                issues,
+            );
+        }
+    }
+}
+
 fn extra_nested_issues_parts(
     kernel_type: &str,
     protocol: &str,
@@ -11240,7 +11571,7 @@ fn extra_nested_issues_parts(
     // so only the expert-channel remainder is listed, plus
     // fallbacks/address/network forms other checks validate).
     let xray_settings_keys: &[&str] = match proto.as_str() {
-        "vless" => &["fallbacks", "testpre", "testseed", "userLevel"],
+        "vless" => &["fallbacks", "testseed", "userLevel"],
         "vmess" => &["detour", "userLevel"],
         "trojan" => &["fallbacks", "userLevel"],
         "shadowsocks" => &["network", "ivCheck", "userLevel"],
@@ -11275,7 +11606,19 @@ fn extra_nested_issues_parts(
             ("streamSettings.realitySettings", &["show", "dest", "xver", "serverNames", "privateKey", "shortIds", "minClientVer", "maxClientVer", "maxTimeDiff", "spiderX", "mldsa65Seed"]),
             ("streamSettings.wsSettings", &["path", "host", "headers", "maxEarlyData", "acceptProxyProtocol", "heartbeatPeriod"]),
             ("streamSettings.grpcSettings", &["serviceName", "multiMode", "authority", "idle_timeout", "health_check_timeout", "permit_without_stream", "initial_windows_size", "user_agent"]),
-            ("streamSettings.xhttpSettings", &["path", "host", "mode", "headers", "xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader", "xPaddingPlacement", "xPaddingMethod", "uplinkHTTPMethod", "sessionPlacement", "sessionKey", "seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize", "noGRPCHeader", "scMaxEachPostBytes", "scMinPostsIntervalMs", "scMaxBufferedPosts", "scStreamUpServerSecs", "serverMaxHeaderBytes", "extra"]),
+            ("streamSettings.xhttpSettings", &["path", "host", "mode", "headers", "xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader", "xPaddingPlacement", "xPaddingMethod", "uplinkHTTPMethod", "sessionPlacement", "sessionKey", "seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize", "noGRPCHeader", "noSSEHeader", "scMaxEachPostBytes", "scMinPostsIntervalMs", "scMaxBufferedPosts", "scStreamUpServerSecs", "serverMaxHeaderBytes", "xmux", "downloadSettings", "extra"]),
+            // `extra` is a nested SplitHTTPConfig (every option
+            // other than host/path/mode, which the struct also
+            // carries); xmux/downloadSettings nest one level
+            // more. Case variants block via the table loop.
+            ("streamSettings.xhttpSettings.extra", &["host", "path", "mode", "headers", "xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader", "xPaddingPlacement", "xPaddingMethod", "uplinkHTTPMethod", "sessionPlacement", "sessionKey", "seqPlacement", "seqKey", "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize", "noGRPCHeader", "noSSEHeader", "scMaxEachPostBytes", "scMinPostsIntervalMs", "scMaxBufferedPosts", "scStreamUpServerSecs", "serverMaxHeaderBytes", "xmux", "downloadSettings"]),
+            ("streamSettings.xhttpSettings.xmux", &["maxConcurrency", "maxConnections", "cMaxReuseTimes", "hMaxRequestTimes", "hMaxReusableSecs", "hKeepAlivePeriod"]),
+            ("streamSettings.xhttpSettings.extra.xmux", &["maxConcurrency", "maxConnections", "cMaxReuseTimes", "hMaxRequestTimes", "hMaxReusableSecs", "hKeepAlivePeriod"]),
+            // downloadSettings is a downstream StreamConfig plus
+            // address/port; check its parent table and scalar
+            // types instead of letting a mistyped block through.
+            ("streamSettings.xhttpSettings.downloadSettings", &["address", "port", "network", "security", "tlsSettings", "realitySettings", "wsSettings", "grpcSettings", "xhttpSettings", "httpupgradeSettings", "tcpSettings", "kcpSettings", "quicSettings", "sockopt", "dsSettings", "finalmask"]),
+            ("streamSettings.xhttpSettings.extra.downloadSettings", &["address", "port", "network", "security", "tlsSettings", "realitySettings", "wsSettings", "grpcSettings", "xhttpSettings", "httpupgradeSettings", "tcpSettings", "kcpSettings", "quicSettings", "sockopt", "dsSettings", "finalmask"]),
             ("streamSettings.httpupgradeSettings", &["path", "host", "headers", "acceptProxyProtocol"]),
             ("streamSettings.tcpSettings", &["header", "acceptProxyProtocol"]),
             ("streamSettings.tcpSettings.header", &["type", "request", "response"]),
@@ -11286,7 +11629,9 @@ fn extra_nested_issues_parts(
             ("streamSettings.quicSettings", &["security", "key", "header"]),
             ("streamSettings.quicSettings.header", &["type", "domain"]),
             ("streamSettings.dsSettings", &["path"]),
-            ("streamSettings.finalmask", &["tcp", "udp"]),
+            ("streamSettings.finalmask", &["tcp", "udp", "quicParams"]),
+            ("streamSettings.finalmask.quicParams", &["congestion", "bbrProfile", "debug", "brutalUp", "brutalDown", "udpHop", "initStreamReceiveWindow", "maxStreamReceiveWindow", "initConnectionReceiveWindow", "maxConnectionReceiveWindow", "maxIdleTimeout", "keepAlivePeriod", "disablePathMTUDiscovery", "maxIncomingStreams"]),
+            ("streamSettings.finalmask.quicParams.udpHop", &["ports", "interval"]),
             ("streamSettings.tlsSettings.echSockopt", &["mark", "tcpFastOpen", "tproxy", "tcpMptcp", "penetrate", "acceptProxyProtocol", "trustedXForwardedFor", "domainStrategy", "dialerProxy", "tcpKeepAliveInterval", "tcpKeepAliveIdle", "tcpUserTimeout", "tcpWindowClamp", "tcpCongestion", "interface", "V6Only", "tcpMaxSeg", "tcpNoDelay", "customSockopt", "happyEyeballs", "addressPortStrategy"]),
             ("streamSettings.tlsSettings.echSockopt.happyEyeballs", &["prioritizeIPv6", "tryDelayMs", "interleave", "maxConcurrentTry"]),
             ("streamSettings.sockopt.happyEyeballs", &["prioritizeIPv6", "tryDelayMs", "interleave", "maxConcurrentTry"]),
@@ -11527,9 +11872,17 @@ fn extra_nested_issues_parts(
     // `string-array` is a plain []string. Xray range fields
     // accept a number or a "min-max" string (`number-or-string`:
     // xPaddingBytes, scMaxEachPostBytes, scMinPostsIntervalMs,
-    // scStreamUpServerSecs) and sockopt tcpFastOpen a bool or
+    // uplinkChunkSize) and sockopt tcpFastOpen a bool or
     // a number (`bool-or-number`); anything else there is a
-    // decoder refusal, not an expert form.
+    // decoder refusal, not an expert form. Every known numeric
+    // field is an integer in both kernels and (bar the signed
+    // exceptions below) unsigned: a float (`up_mbps: 1.5`) or a
+    // negative (`routing_mark: -1`) is a decoder refusal /
+    // invalid value, not an expert form, so `uint` rejects
+    // both; no legitimate float field exists in the table.
+    // Signed exceptions: scStreamUpServerSecs (`-1` disables,
+    // `range-signed`) and xmux hKeepAlivePeriod (negative
+    // disables, `int`).
     let type_checks: &[(&str, &str)] = &[
         ("tls.enabled", "bool"), ("tls.insecure", "bool"),
         ("tls.utls.enabled", "bool"), ("tls.reality.enabled", "bool"),
@@ -11555,7 +11908,7 @@ fn extra_nested_issues_parts(
         ("transport.permit_without_stream", "bool"),
         ("domain_resolver.disable_cache", "bool"),
         ("domain_resolver.disable_expire", "bool"),
-        ("settings.testpre", "bool"), ("settings.ivCheck", "bool"),
+        ("settings.ivCheck", "bool"),
         ("settings.udp", "bool"), ("settings.allowTransparent", "bool"),
         ("streamSettings.sockopt.tcpMptcp", "bool"),
         ("streamSettings.sockopt.penetrate", "bool"),
@@ -11563,6 +11916,8 @@ fn extra_nested_issues_parts(
         ("streamSettings.sockopt.tcpNoDelay", "bool"),
         ("streamSettings.grpcSettings.permit_without_stream", "bool"),
         ("streamSettings.xhttpSettings.noGRPCHeader", "bool"),
+        ("streamSettings.xhttpSettings.noSSEHeader", "bool"),
+        ("streamSettings.xhttpSettings.xPaddingObfsMode", "bool"),
         ("streamSettings.tlsSettings.enableSessionResumption", "bool"),
         ("streamSettings.tlsSettings.disableSystemRoot", "bool"),
         ("streamSettings.kcpSettings.congestion", "bool"),
@@ -11604,6 +11959,9 @@ fn extra_nested_issues_parts(
         ("tls.acme.dns01_challenge.access_key_secret", "string"),
         ("tls.acme.dns01_challenge.zone_token", "string"),
         ("tls.acme.dns01_challenge.override_domain", "string"),
+        ("tls.acme.dns01_challenge.ttl", "string"),
+        ("tls.acme.dns01_challenge.propagation_delay", "string"),
+        ("tls.acme.dns01_challenge.propagation_timeout", "string"),
         ("tls.acme.external_account.key_id", "string"),
         ("tls.acme.external_account.mac_key", "string"),
         ("tls.ech.config_path", "string"),
@@ -11680,63 +12038,63 @@ fn extra_nested_issues_parts(
         ("streamSettings.kcpSettings.header.domain", "string"),
         ("streamSettings.quicSettings.header.type", "string"),
         ("streamSettings.quicSettings.header.domain", "string"),
-        ("up_mbps", "number"), ("down_mbps", "number"),
-        ("routing_mark", "number"), ("mtu", "number"),
-        ("tls.reality.handshake.server_port", "number"),
-        ("tls.acme.alternative_http_port", "number"),
-        ("tls.acme.alternative_tls_port", "number"),
-        ("transport.max_early_data", "number"),
-        ("multiplex.max_connections", "number"),
-        ("multiplex.min_streams", "number"),
-        ("multiplex.max_streams", "number"),
-        ("multiplex.brutal.up_mbps", "number"),
-        ("multiplex.brutal.down_mbps", "number"),
-        ("obfs.min_packet_size", "number"),
-        ("obfs.max_packet_size", "number"),
-        ("udp_over_tcp.version", "number"),
-        ("domain_resolver.server_port", "number"),
-        ("domain_resolver.rewrite_ttl", "number"),
-        ("settings.userLevel", "number"),
-        ("settings.mtu", "number"), ("settings.workers", "number"),
-        ("allocate.refresh", "number"), ("allocate.concurrency", "number"),
-        ("streamSettings.realitySettings.xver", "number"),
-        ("streamSettings.realitySettings.maxTimeDiff", "number"),
-        ("streamSettings.wsSettings.maxEarlyData", "number"),
-        ("streamSettings.wsSettings.heartbeatPeriod", "number"),
-        ("streamSettings.grpcSettings.idle_timeout", "number"),
-        ("streamSettings.grpcSettings.health_check_timeout", "number"),
-        ("streamSettings.grpcSettings.initial_windows_size", "number"),
-        ("streamSettings.xhttpSettings.uplinkChunkSize", "number"),
-        ("streamSettings.xhttpSettings.scMaxBufferedPosts", "number"),
-        ("streamSettings.xhttpSettings.serverMaxHeaderBytes", "number"),
-        ("streamSettings.kcpSettings.mtu", "number"),
-        ("streamSettings.kcpSettings.tti", "number"),
-        ("streamSettings.kcpSettings.uplinkCapacity", "number"),
-        ("streamSettings.kcpSettings.downlinkCapacity", "number"),
-        ("streamSettings.kcpSettings.readBufferSize", "number"),
-        ("streamSettings.kcpSettings.writeBufferSize", "number"),
-        ("streamSettings.sockopt.mark", "number"),
-        ("streamSettings.sockopt.tcpKeepAliveInterval", "number"),
-        ("streamSettings.sockopt.tcpKeepAliveIdle", "number"),
-        ("streamSettings.sockopt.tcpUserTimeout", "number"),
-        ("streamSettings.sockopt.tcpWindowClamp", "number"),
-        ("streamSettings.sockopt.tcpMaxSeg", "number"),
-        ("streamSettings.tlsSettings.echSockopt.mark", "number"),
-        ("streamSettings.tlsSettings.echSockopt.tcpKeepAliveInterval", "number"),
-        ("streamSettings.tlsSettings.echSockopt.tcpKeepAliveIdle", "number"),
-        ("streamSettings.tlsSettings.echSockopt.tcpUserTimeout", "number"),
-        ("streamSettings.tlsSettings.echSockopt.tcpWindowClamp", "number"),
-        ("streamSettings.tlsSettings.echSockopt.tcpMaxSeg", "number"),
-        ("streamSettings.sockopt.happyEyeballs.tryDelayMs", "number"),
-        ("streamSettings.sockopt.happyEyeballs.interleave", "number"),
-        ("streamSettings.sockopt.happyEyeballs.maxConcurrentTry", "number"),
-        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.tryDelayMs", "number"),
-        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.interleave", "number"),
-        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.maxConcurrentTry", "number"),
+        ("up_mbps", "uint"), ("down_mbps", "uint"),
+        ("routing_mark", "uint"), ("mtu", "uint"),
+        ("tls.reality.handshake.server_port", "uint"),
+        ("tls.acme.alternative_http_port", "uint"),
+        ("tls.acme.alternative_tls_port", "uint"),
+        ("transport.max_early_data", "uint"),
+        ("multiplex.max_connections", "uint"),
+        ("multiplex.min_streams", "uint"),
+        ("multiplex.max_streams", "uint"),
+        ("multiplex.brutal.up_mbps", "uint"),
+        ("multiplex.brutal.down_mbps", "uint"),
+        ("obfs.min_packet_size", "uint"),
+        ("obfs.max_packet_size", "uint"),
+        ("udp_over_tcp.version", "uint"),
+        ("domain_resolver.server_port", "uint"),
+        ("domain_resolver.rewrite_ttl", "uint"),
+        ("settings.userLevel", "uint"),
+        ("settings.mtu", "uint"), ("settings.workers", "uint"),
+        ("allocate.refresh", "uint"), ("allocate.concurrency", "uint"),
+        ("streamSettings.realitySettings.xver", "uint"),
+        ("streamSettings.realitySettings.maxTimeDiff", "uint"),
+        ("streamSettings.wsSettings.maxEarlyData", "uint"),
+        ("streamSettings.wsSettings.heartbeatPeriod", "uint"),
+        ("streamSettings.grpcSettings.idle_timeout", "uint"),
+        ("streamSettings.grpcSettings.health_check_timeout", "uint"),
+        ("streamSettings.grpcSettings.initial_windows_size", "uint"),
+        ("streamSettings.xhttpSettings.uplinkChunkSize", "number-or-string"),
+        ("streamSettings.xhttpSettings.scMaxBufferedPosts", "uint"),
+        ("streamSettings.xhttpSettings.serverMaxHeaderBytes", "uint"),
+        ("streamSettings.kcpSettings.mtu", "uint"),
+        ("streamSettings.kcpSettings.tti", "uint"),
+        ("streamSettings.kcpSettings.uplinkCapacity", "uint"),
+        ("streamSettings.kcpSettings.downlinkCapacity", "uint"),
+        ("streamSettings.kcpSettings.readBufferSize", "uint"),
+        ("streamSettings.kcpSettings.writeBufferSize", "uint"),
+        ("streamSettings.sockopt.mark", "uint"),
+        ("streamSettings.sockopt.tcpKeepAliveInterval", "uint"),
+        ("streamSettings.sockopt.tcpKeepAliveIdle", "uint"),
+        ("streamSettings.sockopt.tcpUserTimeout", "uint"),
+        ("streamSettings.sockopt.tcpWindowClamp", "uint"),
+        ("streamSettings.sockopt.tcpMaxSeg", "uint"),
+        ("streamSettings.tlsSettings.echSockopt.mark", "uint"),
+        ("streamSettings.tlsSettings.echSockopt.tcpKeepAliveInterval", "uint"),
+        ("streamSettings.tlsSettings.echSockopt.tcpKeepAliveIdle", "uint"),
+        ("streamSettings.tlsSettings.echSockopt.tcpUserTimeout", "uint"),
+        ("streamSettings.tlsSettings.echSockopt.tcpWindowClamp", "uint"),
+        ("streamSettings.tlsSettings.echSockopt.tcpMaxSeg", "uint"),
+        ("streamSettings.sockopt.happyEyeballs.tryDelayMs", "uint"),
+        ("streamSettings.sockopt.happyEyeballs.interleave", "uint"),
+        ("streamSettings.sockopt.happyEyeballs.maxConcurrentTry", "uint"),
+        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.tryDelayMs", "uint"),
+        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.interleave", "uint"),
+        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.maxConcurrentTry", "uint"),
         ("streamSettings.xhttpSettings.xPaddingBytes", "number-or-string"),
         ("streamSettings.xhttpSettings.scMaxEachPostBytes", "number-or-string"),
         ("streamSettings.xhttpSettings.scMinPostsIntervalMs", "number-or-string"),
-        ("streamSettings.xhttpSettings.scStreamUpServerSecs", "number-or-string"),
+        ("streamSettings.xhttpSettings.scStreamUpServerSecs", "range-signed"),
         ("tls.alpn", "string-array"),
         ("sniffing.destOverride", "string-array"),
         ("sniffing.domainsExcluded", "string-array"),
@@ -11755,8 +12113,9 @@ fn extra_nested_issues_parts(
         ("tls.acme.dns01_challenge.resolvers", "string-list"),
         ("tls.ech.config", "string-list"),
         ("address", "string-list"), ("local_address", "string-list"),
-        // sing-box http transport host is Listable[string]
-        // (httpupgrade takes the plain string form).
+        // sing-box http transport host is Listable[string];
+        // httpupgrade host is a plain string (the loop below
+        // narrows this entry by transport).
         ("transport.host", "string-list"),
         ("streamSettings.tcpSettings.header.request.path", "string-list"),
         ("transport.headers", "object"),
@@ -11777,11 +12136,109 @@ fn extra_nested_issues_parts(
         ("streamSettings.tlsSettings.echSockopt.happyEyeballs", "object"),
         ("streamSettings.finalmask", "object"),
         ("settings.fallbacks", "array"),
+        ("settings.testseed", "uint32-array"),
         ("streamSettings.tlsSettings.certificates", "array"),
         ("streamSettings.sockopt.customSockopt", "array"),
         ("streamSettings.tlsSettings.echSockopt.customSockopt", "array"),
         ("streamSettings.finalmask.tcp", "array"),
         ("streamSettings.finalmask.udp", "array"),
+        // xhttpSettings.extra (nested SplitHTTPConfig) mirrors
+        // the flat field types; xmux ranges are number-or-string
+        // except hKeepAlivePeriod (signed int, negative
+        // disables); downloadSettings scalars likewise.
+        ("streamSettings.xhttpSettings.extra.host", "string"),
+        ("streamSettings.xhttpSettings.extra.path", "string"),
+        ("streamSettings.xhttpSettings.extra.mode", "string"),
+        ("streamSettings.xhttpSettings.extra.headers", "object"),
+        ("streamSettings.xhttpSettings.extra.xPaddingBytes", "number-or-string"),
+        ("streamSettings.xhttpSettings.extra.xPaddingObfsMode", "bool"),
+        ("streamSettings.xhttpSettings.extra.xPaddingKey", "string"),
+        ("streamSettings.xhttpSettings.extra.xPaddingHeader", "string"),
+        ("streamSettings.xhttpSettings.extra.xPaddingPlacement", "string"),
+        ("streamSettings.xhttpSettings.extra.xPaddingMethod", "string"),
+        ("streamSettings.xhttpSettings.extra.uplinkHTTPMethod", "string"),
+        ("streamSettings.xhttpSettings.extra.sessionPlacement", "string"),
+        ("streamSettings.xhttpSettings.extra.sessionKey", "string"),
+        ("streamSettings.xhttpSettings.extra.seqPlacement", "string"),
+        ("streamSettings.xhttpSettings.extra.seqKey", "string"),
+        ("streamSettings.xhttpSettings.extra.uplinkDataPlacement", "string"),
+        ("streamSettings.xhttpSettings.extra.uplinkDataKey", "string"),
+        ("streamSettings.xhttpSettings.extra.uplinkChunkSize", "number-or-string"),
+        ("streamSettings.xhttpSettings.extra.noGRPCHeader", "bool"),
+        ("streamSettings.xhttpSettings.extra.noSSEHeader", "bool"),
+        ("streamSettings.xhttpSettings.extra.scMaxEachPostBytes", "number-or-string"),
+        ("streamSettings.xhttpSettings.extra.scMinPostsIntervalMs", "number-or-string"),
+        ("streamSettings.xhttpSettings.extra.scMaxBufferedPosts", "uint"),
+        ("streamSettings.xhttpSettings.extra.scStreamUpServerSecs", "range-signed"),
+        ("streamSettings.xhttpSettings.extra.serverMaxHeaderBytes", "uint"),
+        ("streamSettings.xhttpSettings.extra.xmux", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings", "object"),
+        ("streamSettings.xhttpSettings.xmux", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings", "object"),
+        ("streamSettings.xhttpSettings.xmux.maxConcurrency", "number-or-string"),
+        ("streamSettings.xhttpSettings.xmux.maxConnections", "number-or-string"),
+        ("streamSettings.xhttpSettings.xmux.cMaxReuseTimes", "number-or-string"),
+        ("streamSettings.xhttpSettings.xmux.hMaxRequestTimes", "number-or-string"),
+        ("streamSettings.xhttpSettings.xmux.hMaxReusableSecs", "number-or-string"),
+        ("streamSettings.xhttpSettings.xmux.hKeepAlivePeriod", "int"),
+        ("streamSettings.xhttpSettings.extra.xmux.maxConcurrency", "number-or-string"),
+        ("streamSettings.xhttpSettings.extra.xmux.maxConnections", "number-or-string"),
+        ("streamSettings.xhttpSettings.extra.xmux.cMaxReuseTimes", "number-or-string"),
+        ("streamSettings.xhttpSettings.extra.xmux.hMaxRequestTimes", "number-or-string"),
+        ("streamSettings.xhttpSettings.extra.xmux.hMaxReusableSecs", "number-or-string"),
+        ("streamSettings.xhttpSettings.extra.xmux.hKeepAlivePeriod", "int"),
+        ("streamSettings.xhttpSettings.downloadSettings.address", "string"),
+        ("streamSettings.xhttpSettings.downloadSettings.port", "uint"),
+        ("streamSettings.xhttpSettings.downloadSettings.network", "string"),
+        ("streamSettings.xhttpSettings.downloadSettings.security", "string"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.address", "string"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.port", "uint"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.network", "string"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.security", "string"),
+        // finalmask.quicParams (+ udpHop): brutal rates are
+        // bandwidth values (number or unit string), udpHop
+        // interval an Int32Range, the rest unsigned integers.
+        ("streamSettings.finalmask.quicParams", "object"),
+        ("streamSettings.finalmask.quicParams.congestion", "string"),
+        ("streamSettings.finalmask.quicParams.bbrProfile", "string"),
+        ("streamSettings.finalmask.quicParams.debug", "bool"),
+        ("streamSettings.finalmask.quicParams.brutalUp", "number-or-string"),
+        ("streamSettings.finalmask.quicParams.brutalDown", "number-or-string"),
+        ("streamSettings.finalmask.quicParams.udpHop", "object"),
+        ("streamSettings.finalmask.quicParams.udpHop.ports", "string"),
+        ("streamSettings.finalmask.quicParams.udpHop.interval", "number-or-string"),
+        ("streamSettings.finalmask.quicParams.initStreamReceiveWindow", "uint"),
+        ("streamSettings.finalmask.quicParams.maxStreamReceiveWindow", "uint"),
+        ("streamSettings.finalmask.quicParams.initConnectionReceiveWindow", "uint"),
+        ("streamSettings.finalmask.quicParams.maxConnectionReceiveWindow", "uint"),
+        ("streamSettings.finalmask.quicParams.maxIdleTimeout", "uint"),
+        ("streamSettings.finalmask.quicParams.keepAlivePeriod", "uint"),
+        ("streamSettings.finalmask.quicParams.disablePathMTUDiscovery", "bool"),
+        ("streamSettings.finalmask.quicParams.maxIncomingStreams", "uint"),
+        ("streamSettings.xhttpSettings.downloadSettings.tlsSettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.realitySettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.wsSettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.grpcSettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.xhttpSettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.httpupgradeSettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.tcpSettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.kcpSettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.quicSettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.sockopt", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.dsSettings", "object"),
+        ("streamSettings.xhttpSettings.downloadSettings.finalmask", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.tlsSettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.realitySettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.wsSettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.grpcSettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.xhttpSettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.httpupgradeSettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.tcpSettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.kcpSettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.quicSettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.sockopt", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.dsSettings", "object"),
+        ("streamSettings.xhttpSettings.extra.downloadSettings.finalmask", "object"),
     ];
     for (path, want) in type_checks {
         let Some(value) = lookup(path) else { continue };
@@ -11790,37 +12247,18 @@ fn extra_nested_issues_parts(
         {
             continue;
         }
-        let string_array = |v: &Value| {
-            v.as_array()
-                .is_some_and(|items| items.iter().all(|i| i.is_string()))
+        // sing-box httpupgrade host is a plain string; only the
+        // http transport takes the Listable[string] form.
+        let want = if *path == "transport.host" && net == "httpupgrade" {
+            "string"
+        } else {
+            want
         };
-        let ok = match *want {
-            "bool" => value.is_boolean(),
-            "string" => value.is_string(),
-            "array" => value.is_array(),
-            "number" => value.is_number(),
-            "string-array" => string_array(value),
-            "string-list" => value.is_string() || string_array(value),
-            "object" => value.is_object(),
-            "number-or-string" => value.is_number() || value.is_string(),
-            "bool-or-number" => value.is_boolean() || value.is_number(),
-            _ => true,
-        };
-        if !ok {
+        if !extra_value_type_ok(value, want) {
             issues.push((
                 format!(
                     "高级配置 {path} 类型不合法（应为 {}，当前类型为 {}），内核会拒绝该配置",
-                    match *want {
-                        "bool" => "布尔值",
-                        "string" => "字符串",
-                        "array" => "数组",
-                        "string-array" => "字符串数组",
-                        "string-list" => "字符串或字符串数组",
-                        "object" => "JSON 对象",
-                        "number-or-string" => "数字或字符串",
-                        "bool-or-number" => "布尔值或数字",
-                        _ => "数字",
-                    },
+                    extra_type_label(want),
                     value_type_name(value)
                 ),
                 true,
@@ -11839,6 +12277,7 @@ fn extra_nested_issues_parts(
         ("streamSettings.wsSettings.headers", false),
         ("streamSettings.httpupgradeSettings.headers", false),
         ("streamSettings.xhttpSettings.headers", false),
+        ("streamSettings.xhttpSettings.extra.headers", false),
         ("streamSettings.tcpSettings.header.request.headers", true),
         ("streamSettings.tcpSettings.header.response.headers", true),
         ("extra_headers", false),
@@ -11869,7 +12308,8 @@ fn extra_nested_issues_parts(
         }
     }
     // Array-of-object expert channels: finalmask masks
-    // (`{type, settings}`) and customSockopt entries
+    // (`{type, settings}`, settings deep-checked per mask
+    // type below) and customSockopt entries
     // (`{system, network, type, level, opt, value}`, every
     // field a string). A scalar element or a mistyped known
     // field refuses the whole config at the kernel decoder;
@@ -11972,6 +12412,20 @@ fn extra_nested_issues_parts(
                             ));
                         }
                     }
+                }
+            }
+            // finalmask settings content, per mask type.
+            if path.starts_with("streamSettings.finalmask.") {
+                if let (Some(mask_type), Some(settings)) = (
+                    map.get("type").and_then(|v| v.as_str()),
+                    map.get("settings").and_then(|v| v.as_object()),
+                ) {
+                    finalmask_settings_issues(
+                        &format!("{path}[{i}].settings"),
+                        mask_type,
+                        settings,
+                        &mut issues,
+                    );
                 }
             }
         }
@@ -24587,19 +25041,20 @@ mod tests {
         let tcp = json!({ "type": "tcp" });
         let none = json!({ "type": "none" });
         let tls = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
-        // sing-box transport.host: string or string array only.
+        // sing-box transport.host: httpupgrade takes a plain
+        // string only (an array refuses at the kernel); the
+        // http transport's Listable[string] form is round 5.
         let hu = json!({ "type": "httpupgrade", "path": "/up" });
-        for host in [json!(123), json!([1]), json!({ "a": 1 }), json!(true)] {
+        for host in [json!(123), json!([1]), json!({ "a": 1 }), json!(true),
+                     json!(["a.example.com", "b.example.com"])] {
             let e = check("singbox", "vless", hu.clone(), tls.clone(),
                           json!({ "transport": { "host": host } }))
             .unwrap_err();
             assert!(e.contains("transport.host"), "{e}");
         }
-        for host in [json!("a.example.com"), json!(["a.example.com", "b.example.com"])] {
-            assert!(check("singbox", "vless", hu.clone(), tls.clone(),
-                          json!({ "transport": { "host": host } }))
-            .is_ok());
-        }
+        assert!(check("singbox", "vless", hu.clone(), tls.clone(),
+                      json!({ "transport": { "host": "a.example.com" } }))
+        .is_ok());
         // Xray tlsSettings.verifyPeerCertByName must be a string.
         let e = check("xray", "vless", tcp.clone(), tls.clone(),
                       json!({ "streamSettings": { "tlsSettings": { "verifyPeerCertByName": 123 } } }))
@@ -24828,6 +25283,440 @@ mod tests {
     }
 
     #[test]
+    fn extra_deep_type_checks_round5() {
+        let check = |kernel: &str,
+                     proto: &str,
+                     transport: Value,
+                     security: Value,
+                     extra: Value| {
+            validate_inbound_combo_pub(
+                kernel, proto, &transport, &security, &json!({}), &extra,
+            )
+        };
+        let tcp = json!({ "type": "tcp" });
+        let none = json!({ "type": "none" });
+        let tls = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
+        let reality_xray = json!({ "type": "reality", "sni": "a.example.com",
+            "realityDest": "a.example.com:443",
+            "realityPrivateKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "realityShortIds": ["abcd"] });
+        // P2-1: sing-box http host stays Listable[string],
+        // httpupgrade host is string-only (parts level for
+        // http, which the inbound catalog does not offer).
+        for (net, host, blocking) in [
+            ("http", json!(["a.example.com", "b.example.com"]), false),
+            ("http", json!("a.example.com"), false),
+            ("http", json!([1]), true),
+            ("httpupgrade", json!(["a.example.com"]), true),
+            ("httpupgrade", json!("a.example.com"), false),
+        ] {
+            let issues = extra_nested_issues_parts(
+                "singbox", "vless", net, "tls",
+                &json!({ "transport": { "host": host } }),
+            );
+            assert_eq!(
+                issues.iter().any(|(r, b)| *b && r.contains("transport.host")),
+                blocking,
+                "{net} {host}: {issues:#?}"
+            );
+        }
+        // P2-1: VLESS settings.testseed is []uint32;
+        // settings.testpre is not an inbound field at all.
+        assert!(check("xray", "vless", tcp.clone(), none.clone(),
+                      json!({ "settings": { "testseed": [1, 2, 3, 4294967295u64] } }))
+        .is_ok());
+        for bad in [json!("x"), json!(123), json!([1.5]), json!([-1]),
+                    json!(["1"]), json!([4294967296u64]), json!([true])] {
+            let e = check("xray", "vless", tcp.clone(), none.clone(),
+                          json!({ "settings": { "testseed": bad } }))
+            .unwrap_err();
+            assert!(e.contains("settings.testseed"), "{e}");
+        }
+        for bad in [json!(true), json!(false)] {
+            let e = check("xray", "vless", tcp.clone(), none.clone(),
+                          json!({ "settings": { "testpre": bad } }))
+            .unwrap_err();
+            assert!(e.contains("settings.testpre"), "{e}");
+        }
+        // P2-2: xhttpSettings.extra per SplitHTTPConfig, incl.
+        // xmux and downloadSettings; noSSEHeader is a bool
+        // flat and nested.
+        let xh = json!({ "type": "xhttp", "path": "/xh" });
+        let xextra = |v: Value| {
+            json!({ "streamSettings": { "xhttpSettings": { "extra": v } } })
+        };
+        assert!(check("xray", "vless", xh.clone(), none.clone(), xextra(json!({
+            "headers": { "X-Test": "y" },
+            "xPaddingBytes": "100-1000", "xPaddingObfsMode": true,
+            "xPaddingKey": "_dc", "noGRPCHeader": false,
+            "noSSEHeader": true, "scMaxEachPostBytes": 1000000,
+            "scMinPostsIntervalMs": "30-50", "scMaxBufferedPosts": 30,
+            "scStreamUpServerSecs": -1, "serverMaxHeaderBytes": 0,
+            "uplinkChunkSize": "3000-4000",
+            "xmux": { "maxConcurrency": "16-32", "maxConnections": 0,
+                      "cMaxReuseTimes": 0, "hMaxRequestTimes": "600-900",
+                      "hMaxReusableSecs": "1800-3000",
+                      "hKeepAlivePeriod": -1 },
+            "downloadSettings": { "address": "cdn.example.com",
+                "port": 443, "network": "xhttp", "security": "tls",
+                "tlsSettings": {}, "xhttpSettings": { "path": "/xh" },
+                "sockopt": {} }
+        })))
+        .is_ok());
+        for (bad, needle) in [
+            (json!({ "headers": { "X-Test": 1 } }), "extra.headers"),
+            (json!({ "xPaddingBytes": true }), "extra.xPaddingBytes"),
+            (json!({ "xPaddingObfsMode": "x" }), "extra.xPaddingObfsMode"),
+            (json!({ "xPaddingKey": 1 }), "extra.xPaddingKey"),
+            (json!({ "noGRPCHeader": "x" }), "extra.noGRPCHeader"),
+            (json!({ "noSSEHeader": "x" }), "extra.noSSEHeader"),
+            (json!({ "scMaxEachPostBytes": [] }), "extra.scMaxEachPostBytes"),
+            (json!({ "scMaxBufferedPosts": "30" }), "extra.scMaxBufferedPosts"),
+            (json!({ "scMaxBufferedPosts": 1.5 }), "extra.scMaxBufferedPosts"),
+            (json!({ "scMaxBufferedPosts": -1 }), "extra.scMaxBufferedPosts"),
+            (json!({ "scStreamUpServerSecs": 1.5 }), "extra.scStreamUpServerSecs"),
+            (json!({ "serverMaxHeaderBytes": -1 }), "extra.serverMaxHeaderBytes"),
+            (json!({ "uplinkChunkSize": true }), "extra.uplinkChunkSize"),
+            (json!({ "xmux": [] }), "extra.xmux"),
+            (json!({ "xmux": { "maxConcurrency": true } }), "xmux.maxConcurrency"),
+            (json!({ "xmux": { "maxConnections": 1.5 } }), "xmux.maxConnections"),
+            (json!({ "xmux": { "cMaxReuseTimes": -1 } }), "xmux.cMaxReuseTimes"),
+            (json!({ "xmux": { "hMaxRequestTimes": {} } }), "xmux.hMaxRequestTimes"),
+            (json!({ "xmux": { "hMaxReusableSecs": [] } }), "xmux.hMaxReusableSecs"),
+            (json!({ "xmux": { "hKeepAlivePeriod": "0" } }), "xmux.hKeepAlivePeriod"),
+            (json!({ "xmux": { "hKeepAlivePeriod": 1.5 } }), "xmux.hKeepAlivePeriod"),
+            (json!({ "xmux": { "MaxConcurrency": 1 } }), "xmux.maxConcurrency"),
+            (json!({ "Xmux": {} }), "extra.xmux"),
+            (json!({ "NoSSEHeader": true }), "extra.noSSEHeader"),
+            (json!({ "downloadSettings": [] }), "extra.downloadSettings"),
+            (json!({ "downloadSettings": { "address": 1 } }), "downloadSettings.address"),
+            (json!({ "downloadSettings": { "port": "443" } }), "downloadSettings.port"),
+            (json!({ "downloadSettings": { "port": -1 } }), "downloadSettings.port"),
+            (json!({ "downloadSettings": { "port": 443.5 } }), "downloadSettings.port"),
+            (json!({ "downloadSettings": { "network": 1 } }), "downloadSettings.network"),
+            (json!({ "downloadSettings": { "security": 1 } }), "downloadSettings.security"),
+            (json!({ "downloadSettings": { "Address": "x" } }), "downloadSettings.address"),
+            (json!({ "downloadSettings": { "tlsSettings": [] } }), "downloadSettings.tlsSettings"),
+        ] {
+            let e = check("xray", "vless", xh.clone(), none.clone(),
+                          xextra(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        // Truly unknown extra keys stay precheck notices.
+        let issues = extra_nested_issues_parts(
+            "xray", "vless", "xhttp", "none",
+            &xextra(json!({ "bogus": 1, "xmux": { "bogus": 1 } })),
+        );
+        assert!(
+            issues.iter().all(|(_, b)| !b)
+                && issues.iter().any(|(r, _)| r.contains("extra.bogus")),
+            "{issues:#?}"
+        );
+        // Flat noSSEHeader / xmux / downloadSettings / range
+        // uplinkChunkSize follow the same table.
+        assert!(check("xray", "vless", xh.clone(), none.clone(),
+                      json!({ "streamSettings": { "xhttpSettings": {
+                          "noSSEHeader": true, "uplinkChunkSize": "3000-4000",
+                          "xmux": { "maxConcurrency": 1 },
+                          "downloadSettings": { "address": "a.example.com",
+                                                "port": 443 } } } }))
+        .is_ok());
+        for (bad, needle) in [
+            (json!({ "noSSEHeader": "x" }), "xhttpSettings.noSSEHeader"),
+            (json!({ "xmux": { "maxConcurrency": true } }), "xmux.maxConcurrency"),
+            (json!({ "downloadSettings": { "port": "443" } }), "downloadSettings.port"),
+        ] {
+            let e = check("xray", "vless", xh.clone(), none.clone(),
+                          json!({ "streamSettings": { "xhttpSettings": bad } }))
+            .unwrap_err();
+            assert!(e.contains(needle), "{e}");
+        }
+        // P2-2: finalmask.quicParams (+ udpHop) sub-table.
+        let fm = |v: Value| json!({ "streamSettings": { "finalmask": v } });
+        assert!(check("xray", "vless", tcp.clone(), none.clone(), fm(json!({
+            "quicParams": { "congestion": "force-brutal",
+                "bbrProfile": "standard", "debug": false,
+                "brutalUp": "60 mbps", "brutalDown": 0,
+                "udpHop": { "ports": "20000-50000", "interval": "5-10" },
+                "initStreamReceiveWindow": 8388608,
+                "maxStreamReceiveWindow": 8388608,
+                "initConnectionReceiveWindow": 20971520,
+                "maxConnectionReceiveWindow": 20971520,
+                "maxIdleTimeout": 30, "keepAlivePeriod": 0,
+                "disablePathMTUDiscovery": false,
+                "maxIncomingStreams": 1024 }
+        })))
+        .is_ok());
+        for (bad, needle) in [
+            (json!({ "quicParams": [] }), "finalmask.quicParams"),
+            (json!({ "QuicParams": {} }), "finalmask.quicParams"),
+            (json!({ "quicParams": { "congestion": 1 } }), "quicParams.congestion"),
+            (json!({ "quicParams": { "bbrProfile": 1 } }), "quicParams.bbrProfile"),
+            (json!({ "quicParams": { "debug": "x" } }), "quicParams.debug"),
+            (json!({ "quicParams": { "brutalUp": true } }), "quicParams.brutalUp"),
+            (json!({ "quicParams": { "brutalDown": -1 } }), "quicParams.brutalDown"),
+            (json!({ "quicParams": { "brutalDown": 1.5 } }), "quicParams.brutalDown"),
+            (json!({ "quicParams": { "udpHop": "x" } }), "quicParams.udpHop"),
+            (json!({ "quicParams": { "UdpHop": {} } }), "quicParams.udpHop"),
+            (json!({ "quicParams": { "udpHop": { "ports": 1234 } } }), "udpHop.ports"),
+            (json!({ "quicParams": { "udpHop": { "Ports": "1-2" } } }), "udpHop.ports"),
+            (json!({ "quicParams": { "udpHop": { "interval": true } } }), "udpHop.interval"),
+            (json!({ "quicParams": { "udpHop": { "interval": -5 } } }), "udpHop.interval"),
+            (json!({ "quicParams": { "initStreamReceiveWindow": 1.5 } }), "initStreamReceiveWindow"),
+            (json!({ "quicParams": { "maxStreamReceiveWindow": -1 } }), "maxStreamReceiveWindow"),
+            (json!({ "quicParams": { "initConnectionReceiveWindow": "x" } }), "initConnectionReceiveWindow"),
+            (json!({ "quicParams": { "maxConnectionReceiveWindow": -1 } }), "maxConnectionReceiveWindow"),
+            (json!({ "quicParams": { "maxIdleTimeout": "30" } }), "maxIdleTimeout"),
+            (json!({ "quicParams": { "keepAlivePeriod": -1 } }), "keepAlivePeriod"),
+            (json!({ "quicParams": { "disablePathMTUDiscovery": "x" } }), "disablePathMTUDiscovery"),
+            (json!({ "quicParams": { "maxIncomingStreams": 1.5 } }), "maxIncomingStreams"),
+        ] {
+            let e = check("xray", "vless", tcp.clone(), none.clone(),
+                          fm(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        let issues = extra_nested_issues_parts(
+            "xray", "vless", "tcp", "none",
+            &fm(json!({ "quicParams": { "bogus": 1 } })),
+        );
+        assert!(
+            issues.iter().any(|(r, b)| !b && r.contains("quicParams.bogus")),
+            "{issues:#?}"
+        );
+        // P2-2: finalmask element settings per mask type.
+        assert!(check("xray", "vless", tcp.clone(), none.clone(), fm(json!({
+            "tcp": [
+                { "type": "fragment", "settings": {
+                    "packets": "tlshello", "lengths": ["3-5", 6],
+                    "delays": ["10-20"], "maxSplit": "3-6" } },
+                { "type": "header-custom", "settings": {
+                    "clients": [[{ "delay": 0, "rand": 0,
+                        "randRange": "0-255", "type": "str",
+                        "packet": "x" }]] } },
+                { "type": "proxy-protocol", "settings": { "version": 2 } },
+                { "type": "sudoku", "settings": { "password": "p",
+                    "customTables": [""], "paddingMin": 0,
+                    "paddingMax": 0 } },
+                { "type": "filter", "settings": {
+                    "allowedSourceIPs": ["10.0.0.0/8"] } },
+            ],
+            "udp": [
+                { "type": "noise", "settings": { "reset": "30-60",
+                    "noise": [{ "rand": "1-8192", "type": "str",
+                                "packet": "x", "delay": "10-20" }] } },
+                { "type": "salamander", "settings": {
+                    "password": "p", "packetSize": "512-1200" } },
+                { "type": "mkcp-legacy", "settings": {
+                    "header": "dns", "value": "a.example.com" } },
+                { "type": "xdns", "settings": {
+                    "domains": [{ "names": ["t.example.com"],
+                        "lenLimit": 255, "types": [1, 16] }],
+                    "resolvers": [{ "addrs": ["udp://8.8.8.8:53"],
+                                    "worker": 32 }],
+                    "extraPoll": 0 } },
+                { "type": "xicmp", "settings": { "dgram": false,
+                    "ips": [] } },
+                { "type": "realm", "settings": {
+                    "url": "realm://public@h/id",
+                    "stunServers": ["stun.example.com:3478"],
+                    "portMapping": { "enabled": false,
+                                     "timeout": 10 } } },
+                { "type": "udphop", "settings": {
+                    "mode": "intervallocal", "interval": "5-10",
+                    "remotePorts": "20000-50000" } },
+                { "type": "header-custom", "settings": {
+                    "client": [{ "rand": 0, "packet": [] }] } },
+            ]
+        })))
+        .is_ok());
+        for (bad, needle) in [
+            (json!({ "tcp": [{ "type": "fragment",
+                "settings": { "packets": 1 } }] }), "settings.packets"),
+            (json!({ "tcp": [{ "type": "fragment",
+                "settings": { "Packets": "tlshello" } }] }), "settings.packets"),
+            (json!({ "tcp": [{ "type": "fragment",
+                "settings": { "lengths": "100-200" } }] }), "settings.lengths"),
+            (json!({ "tcp": [{ "type": "fragment",
+                "settings": { "lengths": [true] } }] }), "settings.lengths"),
+            (json!({ "tcp": [{ "type": "fragment",
+                "settings": { "lengths": [-1] } }] }), "settings.lengths"),
+            (json!({ "tcp": [{ "type": "fragment",
+                "settings": { "delays": [1.5] } }] }), "settings.delays"),
+            (json!({ "tcp": [{ "type": "fragment",
+                "settings": { "maxSplit": true } }] }), "settings.maxSplit"),
+            (json!({ "tcp": [{ "type": "header-custom",
+                "settings": { "clients": [{ "delay": 0 }] } }] }),
+             "settings.clients[0]"),
+            (json!({ "tcp": [{ "type": "header-custom",
+                "settings": { "clients": [[{ "delay": "0" }]] } }] }),
+             "clients[0][0].delay"),
+            (json!({ "tcp": [{ "type": "header-custom",
+                "settings": { "clients": [[{ "Rand": 0 }]] } }] }),
+             "clients[0][0].rand"),
+            (json!({ "udp": [{ "type": "header-custom",
+                "settings": { "client": [{ "packet": 1 }] } }] }),
+             "client[0].packet"),
+            (json!({ "tcp": [{ "type": "proxy-protocol",
+                "settings": { "version": "2" } }] }), "settings.version"),
+            (json!({ "tcp": [{ "type": "sudoku",
+                "settings": { "paddingMin": -1 } }] }), "settings.paddingMin"),
+            (json!({ "tcp": [{ "type": "sudoku",
+                "settings": { "customTables": "" } }] }), "settings.customTables"),
+            (json!({ "tcp": [{ "type": "filter",
+                "settings": { "allowedSourceIPs": "10.0.0.0/8" } }] }),
+             "settings.allowedSourceIPs"),
+            (json!({ "udp": [{ "type": "noise",
+                "settings": { "reset": true } }] }), "settings.reset"),
+            (json!({ "udp": [{ "type": "noise",
+                "settings": { "noise": [{ "rand": true }] } }] }),
+             "noise[0].rand"),
+            (json!({ "udp": [{ "type": "salamander",
+                "settings": { "password": 1 } }] }), "settings.password"),
+            (json!({ "udp": [{ "type": "salamander",
+                "settings": { "packetSize": [] } }] }), "settings.packetSize"),
+            (json!({ "udp": [{ "type": "mkcp-legacy",
+                "settings": { "header": 1 } }] }), "settings.header"),
+            (json!({ "udp": [{ "type": "xdns",
+                "settings": { "domains": [{ "types": ["16"] }] } }] }),
+             "domains[0].types"),
+            (json!({ "udp": [{ "type": "xdns",
+                "settings": { "extraPoll": 1.5 } }] }), "settings.extraPoll"),
+            (json!({ "udp": [{ "type": "xicmp",
+                "settings": { "dgram": "x" } }] }), "settings.dgram"),
+            (json!({ "udp": [{ "type": "realm",
+                "settings": { "portMapping": { "timeout": "10" } } }] }),
+             "portMapping.timeout"),
+            (json!({ "udp": [{ "type": "udphop",
+                "settings": { "interval": true } }] }), "settings.interval"),
+            (json!({ "udp": [{ "type": "udphop",
+                "settings": { "remotePorts": 1234 } }] }),
+             "settings.remotePorts"),
+        ] {
+            let e = check("xray", "vless", tcp.clone(), none.clone(),
+                          fm(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        // Unknown mask-settings keys / unknown mask types stay
+        // notices (a newer kernel may know them).
+        let issues = extra_nested_issues_parts(
+            "xray", "vless", "tcp", "none",
+            &fm(json!({ "tcp": [
+                { "type": "fragment", "settings": { "bogus": 1 } },
+                { "type": "future-mask", "settings": { "bogus": 1 } },
+            ] })),
+        );
+        assert!(issues.iter().all(|(_, b)| !b), "{issues:#?}");
+        // P2-3: known integer fields refuse floats and (where
+        // unsigned) negatives, across the whole table.
+        let hy2 = |extra: Value| {
+            check("singbox", "hysteria2", json!({ "type": "quic" }),
+                  tls.clone(), extra)
+        };
+        for bad in [json!(1.5), json!(-1), json!(100.0)] {
+            let e = hy2(json!({ "up_mbps": bad })).unwrap_err();
+            assert!(e.contains("up_mbps"), "{e}");
+        }
+        assert!(hy2(json!({ "up_mbps": 100, "routing_mark": 7 })).is_ok());
+        for (extra, needle) in [
+            (json!({ "routing_mark": -1 }), "routing_mark"),
+            (json!({ "routing_mark": 1.5 }), "routing_mark"),
+            (json!({ "down_mbps": -1 }), "down_mbps"),
+            (json!({ "obfs": { "min_packet_size": 1.5 } }), "min_packet_size"),
+        ] {
+            let e = hy2(extra).unwrap_err();
+            assert!(e.contains(needle), "{e}");
+        }
+        for (extra, needle) in [
+            (json!({ "settings": { "userLevel": -1 } }), "userLevel"),
+            (json!({ "settings": { "userLevel": 1.5 } }), "userLevel"),
+            (json!({ "allocate": { "refresh": -1 } }), "allocate.refresh"),
+            (json!({ "allocate": { "concurrency": 1.5 } }), "allocate.concurrency"),
+            (json!({ "streamSettings": { "sockopt": { "mark": -1 } } }), "sockopt.mark"),
+            (json!({ "streamSettings": { "sockopt": { "tcpFastOpen": -1 } } }), "tcpFastOpen"),
+            (json!({ "streamSettings": { "sockopt": { "tcpFastOpen": 1.5 } } }), "tcpFastOpen"),
+            (json!({ "streamSettings": { "wsSettings": { "maxEarlyData": -1 } } }), "maxEarlyData"),
+            (json!({ "streamSettings": { "wsSettings": { "maxEarlyData": 1.5 } } }), "maxEarlyData"),
+        ] {
+            let transport = if extra.to_string().contains("wsSettings") {
+                json!({ "type": "ws", "path": "/ws" })
+            } else {
+                tcp.clone()
+            };
+            let e = check("xray", "vless", transport, none.clone(), extra)
+            .unwrap_err();
+            assert!(e.contains(needle), "{e}");
+        }
+        assert!(check("xray", "vless", tcp.clone(), none.clone(),
+                      json!({ "streamSettings": { "sockopt": {
+                          "tcpFastOpen": 256, "mark": 7 } } }))
+        .is_ok());
+        for bad in [json!(-1), json!(1.5)] {
+            let e = check("xray", "vless", xh.clone(), none.clone(),
+                          json!({ "streamSettings": { "xhttpSettings":
+                              { "xPaddingBytes": bad } } }))
+            .unwrap_err();
+            assert!(e.contains("xPaddingBytes"), "{e}");
+        }
+        // Signed exception: scStreamUpServerSecs -1 disables.
+        assert!(check("xray", "vless", xh.clone(), none.clone(),
+                      json!({ "streamSettings": { "xhttpSettings":
+                          { "scStreamUpServerSecs": -1 } } }))
+        .is_ok());
+        // P2-4: panel-managed identity/credential fields are
+        // protected from extra override.
+        let e = hy2(json!({ "obfs": { "password": "x" } })).unwrap_err();
+        assert!(e.contains("obfs.password"), "{e}");
+        assert!(hy2(json!({ "obfs": { "type": "salamander",
+                                      "min_packet_size": 0 } })).is_ok());
+        for (extra, needle) in [
+            (json!({ "tls": { "reality": { "short_id": "abcd" } } }),
+             "tls.reality.short_id"),
+            (json!({ "tls": { "reality": { "short_id": ["abcd"] } } }),
+             "tls.reality.short_id"),
+            (json!({ "tls": { "reality": { "enabled": true } } }),
+             "tls.reality.enabled"),
+            (json!({ "tls": { "reality": { "enabled": false } } }),
+             "tls.reality.enabled"),
+            (json!({ "tls": { "reality": { "Short_Id": "abcd" } } }),
+             "tls.reality.short_id"),
+        ] {
+            let e = check("singbox", "vless", tcp.clone(),
+                          reality_xray.clone(), extra)
+            .unwrap_err();
+            assert!(e.contains(needle), "{e}");
+        }
+        for (extra, needle) in [
+            (json!({ "streamSettings": { "realitySettings":
+                { "shortIds": ["ef01"] } } }), "realitySettings.shortIds"),
+            (json!({ "streamSettings": { "realitySettings":
+                { "dest": "b.example.com:443" } } }), "realitySettings.dest"),
+            (json!({ "streamSettings": { "realitySettings":
+                { "serverNames": ["b.example.com"] } } }),
+             "realitySettings.serverNames"),
+            (json!({ "streamSettings": { "realitySettings":
+                { "Dest": "b.example.com:443" } } }), "realitySettings.dest"),
+            (json!({ "streamSettings": { "realitySettings":
+                { "ServerNames": ["b.example.com"] } } }),
+             "realitySettings.serverNames"),
+            (json!({ "streamSettings": { "realitySettings":
+                { "ShortIds": ["ef01"] } } }), "realitySettings.shortIds"),
+        ] {
+            let e = check("xray", "vless", tcp.clone(),
+                          reality_xray.clone(), extra)
+            .unwrap_err();
+            assert!(e.contains(needle), "{e}");
+        }
+        // Non-protected realitySettings expert fields still pass.
+        assert!(check("xray", "vless", tcp.clone(), reality_xray.clone(),
+                      json!({ "streamSettings": { "realitySettings": {
+                          "show": false, "xver": 0, "maxTimeDiff": 60000 } } }))
+        .is_ok());
+    }
+
+    #[test]
     fn sni_shadowtls_congestion_alias_tables_unified() {
         // SNI scalar aliases share.rs reads render here too.
         assert_eq!(
@@ -24935,10 +25824,12 @@ mod tests {
                      "tcp_fast_open": true }),
         )
         .is_ok());
+        // obfs.password is protected (round 5); the rest of
+        // the obfs block is a whitelisted expert channel.
         assert!(check("singbox", "hysteria2",
                       json!({ "type": "tls", "certMode": "self",
                               "sni": "h.example.com" }),
-                      json!({ "obfs": { "type": "salamander", "password": "obfs-pw" } })).is_ok());
+                      json!({ "obfs": { "type": "salamander" } })).is_ok());
         // Wrong kernel / wrong protocol / unknown: rejected.
         for (kernel, proto, extra) in [
             ("singbox", "vless", json!({ "streamSettings": {} })),
