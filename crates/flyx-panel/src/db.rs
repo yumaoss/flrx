@@ -862,6 +862,22 @@ CREATE TABLE IF NOT EXISTS login_lockout (
     last_failure_ms INTEGER NOT NULL DEFAULT 0
 );
 
+-- Pending agent uninstalls for deleted nodes (see
+-- pending_uninstall.rs): the node secret, master-key encrypted,
+-- so a reconnecting agent can be authenticated and told to
+-- uninstall itself instead of getting 403 forever.
+CREATE TABLE IF NOT EXISTS pending_agent_uninstall (
+    node_id INTEGER PRIMARY KEY,
+    key_id TEXT NOT NULL,
+    secret_enc TEXT NOT NULL,
+    created_time INTEGER NOT NULL,
+    last_attempt_time INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT ''
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_agent_uninstall_key_id
+    ON pending_agent_uninstall(key_id);
+
 CREATE TABLE IF NOT EXISTS ws_handshake_replay (
     node_id INTEGER NOT NULL,
     ts_ms INTEGER NOT NULL,

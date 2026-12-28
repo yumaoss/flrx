@@ -1,4 +1,4 @@
-use crate::db::DbPool;
+use crate::db::{record_audit, DbPool};
 use crate::routes::helpers::extract_client_ip;
 use crate::state::StatusLiveStore;
 use anyhow::{anyhow, bail, Result};
@@ -228,6 +228,27 @@ impl WsHub {
 
     pub async fn is_node_online(&self, node_id: i64) -> bool {
         self.nodes.read().await.contains_key(&node_id)
+    }
+
+    /// Test-only: register a session whose receiver the caller
+    /// controls (dropping it makes `send_command` fail at the
+    /// transport layer, like a dead socket).
+    #[cfg(test)]
+    pub(crate) async fn insert_test_session(
+        &self,
+        node_id: i64,
+        secret: &str,
+    ) -> mpsc::Receiver<Message> {
+        let (tx, rx) = mpsc::channel::<Message>(4);
+        self.nodes.write().await.insert(
+            node_id,
+            NodeSession {
+                node_id,
+                crypto: AesCrypto::new_ws_v2(secret).expect("test secret"),
+                tx,
+            },
+        );
+        rx
     }
 
     pub async fn online_node_ids(&self) -> Vec<i64> {
@@ -682,21 +703,60 @@ pub async fn ws_handler(
                 found_fallback
             }
         };
-        let Some((node_id, secret)) = matched else {
+        if let Some((node_id, secret)) = matched {
+            if !state
+                .ws
+                .check_and_record_v2_handshake(node_id, ts_ms, &mac_lower)
+                .await
+            {
+                warn!(node_id, "rejecting replayed v2 websocket handshake");
+                return (StatusCode::FORBIDDEN, "forbidden").into_response();
+            }
+            return ws
+                .max_message_size(4 << 20)
+                .max_frame_size(1 << 20)
+                .on_upgrade(move |socket| handle_node_ws(socket, state, node_id, secret));
+        }
+        // No live node matches: the agent may belong to a deleted
+        // node whose uninstall is still pending. Authenticate it
+        // against the tombstone and run a dedicated session that
+        // only dispatches UninstallAgent — never the normal node
+        // session (no online hooks, telemetry, or config sync for
+        // a node the panel has forgotten).
+        let tombstone = state.db.get().ok().and_then(|conn| {
+            crate::pending_uninstall::lookup_by_key_id(
+                &conn,
+                &state.master_key,
+                &state.jwt_secret,
+                &key_id_lower,
+            )
+        });
+        let Some(tombstone) = tombstone.filter(|t| {
+            constant_time_eq(ws_auth_key_id(&t.secret).as_bytes(), key_id_lower.as_bytes())
+                && verify_ws_auth_mac(&t.secret, ts_ms, &challenge, &mac_lower)
+        }) else {
             return (StatusCode::FORBIDDEN, "forbidden").into_response();
         };
         if !state
             .ws
-            .check_and_record_v2_handshake(node_id, ts_ms, &mac_lower)
+            .check_and_record_v2_handshake(tombstone.node_id, ts_ms, &mac_lower)
             .await
         {
-            warn!(node_id, "rejecting replayed v2 websocket handshake");
+            warn!(
+                node_id = tombstone.node_id,
+                "rejecting replayed v2 websocket handshake (pending uninstall)"
+            );
             return (StatusCode::FORBIDDEN, "forbidden").into_response();
         }
+        let node_id = tombstone.node_id;
+        let secret = tombstone.secret;
+        let last_attempt_time = tombstone.last_attempt_time;
         return ws
             .max_message_size(4 << 20)
             .max_frame_size(1 << 20)
-            .on_upgrade(move |socket| handle_node_ws(socket, state, node_id, secret));
+            .on_upgrade(move |socket| {
+                handle_pending_uninstall_ws(socket, state, node_id, secret, last_attempt_time)
+            });
     }
 
     if q.conn_type == "0" {
@@ -870,6 +930,157 @@ async fn handle_admin_ws(socket: WebSocket, state: crate::state::AppState, token
 
     state.ws.admins.write().await.remove(&session_id);
     write_task.abort();
+}
+
+/// Minimum spacing between pending-uninstall attempts for one
+/// tombstone. A persistently failing uninstall (e.g. tune
+/// restore error) must not be retried on the agent's ~2s
+/// reconnect cadence; the connection is held (draining
+/// telemetry) until the spacing elapses, then the command is
+/// dispatched on that same connection.
+const PENDING_UNINSTALL_MIN_INTERVAL_MS: i64 = 30_000;
+const PENDING_UNINSTALL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn handle_pending_uninstall_ws(
+    socket: WebSocket,
+    state: crate::state::AppState,
+    node_id: i64,
+    secret: String,
+    last_attempt_time: i64,
+) {
+    let Ok(crypto) = AesCrypto::new_ws_v2(&secret) else {
+        return;
+    };
+    let (mut sender, mut receiver) = socket.split();
+    info!(node_id, "agent reconnected with a pending uninstall");
+
+    let wait_ms =
+        last_attempt_time + PENDING_UNINSTALL_MIN_INTERVAL_MS - Utc::now().timestamp_millis();
+    if wait_ms > 0 {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match timeout(remaining, receiver.next()).await {
+                Err(_) => break,
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+
+    if let Ok(conn) = state.db.get() {
+        crate::pending_uninstall::mark_attempt(&conn, node_id);
+    }
+    let fail = |state: &crate::state::AppState, error: &str| {
+        warn!(node_id, error, "pending agent uninstall not completed; will retry on next reconnect");
+        if let Ok(conn) = state.db.get() {
+            crate::pending_uninstall::note_failure(&conn, node_id, error);
+        }
+    };
+
+    let req_id = Uuid::new_v4().to_string();
+    let cmd = WsCommand {
+        r#type: "UninstallAgent".to_string(),
+        data: serde_json::json!({}),
+        request_id: Some(req_id.clone()),
+    };
+    let payload = (|| -> Result<String> {
+        let raw = serde_json::to_vec(&cmd)?;
+        let timestamp = Utc::now().timestamp_millis();
+        let enc = crypto.encrypt_with_aad(&raw, &ws_aad(WS_DIR_PANEL_TO_AGENT, timestamp))?;
+        Ok(serde_json::to_string(&EncryptedMessage {
+            encrypted: true,
+            data: enc,
+            timestamp,
+        })?)
+    })();
+    let payload = match payload {
+        Ok(p) => p,
+        Err(e) => {
+            fail(&state, &format!("构造卸载指令失败: {e}"));
+            return;
+        }
+    };
+    if sender.send(Message::Text(payload.into())).await.is_err() {
+        fail(&state, "下发卸载指令失败（连接已断开）");
+        return;
+    }
+
+    let mut replay_guard = ReplayGuard::new(64);
+    let deadline = Instant::now() + PENDING_UNINSTALL_RESPONSE_TIMEOUT;
+    let outcome: Result<CommandResponse, String> = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break Err("等待 agent 卸载响应超时".to_string());
+        }
+        let msg = match timeout(remaining, receiver.next()).await {
+            Err(_) => break Err("等待 agent 卸载响应超时".to_string()),
+            Ok(Some(Ok(m))) => m,
+            Ok(_) => break Err("agent 在卸载响应前断开连接".to_string()),
+        };
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let Ok(enc) = serde_json::from_str::<EncryptedMessage>(&text) else {
+            continue;
+        };
+        if !enc.encrypted {
+            continue;
+        }
+        let aad = ws_aad(WS_DIR_AGENT_TO_PANEL, enc.timestamp);
+        let Ok((plain, nonce)) = crypto.decrypt_with_aad(&enc.data, &aad) else {
+            continue;
+        };
+        if replay_guard.check_and_record(enc.timestamp, nonce).is_err() {
+            continue;
+        }
+        if !state.ws.check_and_record_message_nonce(node_id, &nonce).await {
+            continue;
+        }
+        // Telemetry / SystemInfo frames are ignored; only the
+        // uninstall response (matched by request id) settles it.
+        let Ok(resp) = serde_json::from_slice::<CommandResponse>(&plain) else {
+            continue;
+        };
+        if resp.request_id.as_deref() == Some(req_id.as_str()) {
+            break Ok(resp);
+        }
+    };
+
+    match outcome {
+        Ok(resp) if resp.success => {
+            let tune_partial = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("partial"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if tune_partial {
+                warn!(
+                    node_id,
+                    "pending agent uninstall done, but tune restore was partial; check sysctl values on that host"
+                );
+            }
+            if let Ok(conn) = state.db.get() {
+                crate::pending_uninstall::clear(&conn, node_id);
+                record_audit(
+                    &conn,
+                    0,
+                    "system",
+                    "node.pending_uninstall_done",
+                    "",
+                    &format!("node_id={node_id} tune_partial={tune_partial}"),
+                );
+            }
+            info!(node_id, "pending agent uninstall completed");
+        }
+        Ok(resp) => fail(&state, &resp.message),
+        Err(e) => fail(&state, &e),
+    }
+    let _ = sender.send(Message::Close(None)).await;
 }
 
 async fn handle_node_ws(

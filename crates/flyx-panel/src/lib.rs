@@ -14,6 +14,7 @@ pub mod middleware;
 pub mod nft_sync;
 pub mod notify;
 pub mod notify_events;
+pub mod pending_uninstall;
 pub mod routes;
 pub mod self_upgrade;
 pub mod state;

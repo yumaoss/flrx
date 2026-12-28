@@ -975,7 +975,7 @@ export default function NodePage({
           toast.success("已删除，服务器上的 agent 正在卸载");
         } else if (res.data?.uninstall === "pending") {
           toast.success(
-            "已删除。服务器当前离线，agent 会在下次连接面板时自动卸载",
+            "已删除。agent 尚未卸载，已安排在它下次连接面板时自动卸载",
             { duration: 6000 },
           );
         } else {
@@ -1560,7 +1560,7 @@ export default function NodePage({
 
         if (r?.uninstalled) parts.push(`${r.uninstalled} 个正在卸载 agent`);
         if (r?.pending)
-          parts.push(`${r.pending} 个离线，将在下次连接面板时卸载`);
+          parts.push(`${r.pending} 个待卸载，将在下次连接面板时自动卸载`);
         toast.success(parts.join("，"), { duration: 6000 });
         if (r?.failed) toast.error(`${r.failed} 个服务器删除失败`);
         showDeleteWarnings(r?.warnings);
