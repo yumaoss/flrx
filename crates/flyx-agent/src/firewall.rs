@@ -1,11 +1,15 @@
 use crate::config::write_file_atomic;
-use crate::nft_forward::{NftCommandExecutor, SystemNftExecutor};
+use crate::nft_forward::{
+    chain_rule_counts, listing_matches_expected_script, NftCommandExecutor,
+    SystemNftExecutor,
+};
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use flyx_common::crypto::constant_time_eq;
 use flyx_common::firewall::{
     config_allows_any_ssh_port, parse_cidr_or_ip, parse_port_expr, render_firewall_script,
-    validate_firewall_plan, FirewallApplyResult, FirewallHostProbe, FirewallPlan,
+    unresolved_source_warnings, validate_firewall_plan,
+    FirewallApplyResult, FirewallConfig, FirewallHostProbe, FirewallPlan,
     MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
 };
 use rand::RngCore;
@@ -262,11 +266,15 @@ impl FirewallManager {
                     probe_error = e;
                 }
             }
-        } else if nft_available && nft_permission_ok && table_active {
+        }
+        if nft_available && nft_permission_ok {
             // Residual table with no confirmed enabled plan and no
             // pending change (e.g. candidate from before a restart
-            // that startup cleanup could not delete): remove it so
-            // unconfirmed rules do not keep enforcing.
+            // that startup cleanup could not delete, possibly only
+            // a forward-drop chain surviving): remove it so
+            // unconfirmed rules do not keep enforcing. The delete
+            // helper itself re-checks confirmed/pending/presence,
+            // so a confirmed/pending table is never touched here.
             if self.delete_residual_table_if_unconfirmed().await {
                 table_active = false;
             }
@@ -335,17 +343,34 @@ impl FirewallManager {
         }
     }
 
-    /// Whether `table inet flyx_fw` exists *and* still carries its input
-    /// chain (an externally flushed table exists but enforces nothing).
+    /// Whether `table inet flyx_fw` exists *and* still carries the
+    /// full chain set with its rules. An externally flushed table
+    /// exists but enforces nothing; a surviving input chain beside a
+    /// flushed forward chain (or rules deleted one by one) is just
+    /// as unprotected. When a plan is known, live chain rule counts
+    /// must cover the rendered script's; otherwise input+forward
+    /// must both exist with rules.
     async fn flyx_fw_table_healthy(&self) -> bool {
-        match self
+        let plan = {
+            let rt = self.runtime.lock().await;
+            match &rt.pending {
+                Some(p) => Some(p.candidate_plan.clone()),
+                None => rt.confirmed_plan.clone(),
+            }
+        };
+        self.flyx_fw_table_healthy_for(plan.as_ref()).await
+    }
+
+    async fn flyx_fw_table_healthy_for(&self, plan: Option<&FirewallPlan>) -> bool {
+        let out = match self
             .executor
             .run(None, &["list", "table", "inet", "flyx_fw"])
             .await
         {
-            Ok(out) => out.contains("chain input"),
-            Err(_) => false,
-        }
+            Ok(out) => out,
+            Err(_) => return false,
+        };
+        flyx_fw_listing_healthy(&out, plan)
     }
 
     /// Re-apply the confirmed enabled plan when its table is missing or
@@ -380,7 +405,14 @@ impl FirewallManager {
                 warn!("flyx_fw table was missing/empty; re-applied confirmed plan (external flush self-heal)");
                 let warning = self.cleanup_new_drop_flows(None, &plan).await;
                 if let Some(w) = warning {
-                    self.runtime.lock().await.last_error = w;
+                    // Merge, never overwrite an unrelated error
+                    // (e.g. a failed clear) with the heal warning.
+                    let mut rt = self.runtime.lock().await;
+                    if rt.last_error.is_empty() {
+                        rt.last_error = w;
+                    } else if !rt.last_error.contains(&w) {
+                        rt.last_error = format!("{}；{w}", rt.last_error);
+                    }
                 }
                 (true, None)
             }
@@ -409,8 +441,24 @@ impl FirewallManager {
                 return false;
             }
         }
-        if !self.flyx_fw_table_healthy().await {
-            return false;
+        // Presence, not health: a residual table whose input chain
+        // was flushed but whose forward chain still policy-drops
+        // blackholes forwarded traffic just the same and must go.
+        match self.executor.run(None, &["list", "tables"]).await {
+            Ok(out) => {
+                let (present, _) = parse_nft_tables(&out);
+                if !present {
+                    return false;
+                }
+            }
+            Err(e) => {
+                if nft_permission_denied(&e.to_string()) {
+                    self.runtime.lock().await.last_error = format!(
+                        "无 nftables 权限（需要 CAP_NET_ADMIN），无法检查/清理残留防火墙表: {e}"
+                    );
+                }
+                return false;
+            }
         }
         match self
             .executor
@@ -430,22 +478,90 @@ impl FirewallManager {
         }
     }
 
+    /// Periodic reconciliation on the agent background cadence
+    /// (not only when the panel probes): a confirmed table flushed
+    /// externally is re-applied, and a residual table with no
+    /// confirmed/pending justification is deleted, even while the
+    /// panel is disconnected.
+    pub async fn reconcile_periodic(&self) {
+        // Cheap presence/permission gate first so hosts without
+        // nftables or without the table stay quiet.
+        match self.executor.run(None, &["list", "tables"]).await {
+            Ok(_) => {}
+            Err(e) => {
+                if nft_permission_denied(&e.to_string()) {
+                    let (has_confirmed, has_pending) = {
+                        let rt = self.runtime.lock().await;
+                        (
+                            rt.confirmed_plan
+                                .as_ref()
+                                .is_some_and(|p| p.config.enabled),
+                            rt.pending.is_some(),
+                        )
+                    };
+                    if has_confirmed || has_pending {
+                        self.runtime.lock().await.last_error = format!(
+                            "无 nftables 权限（需要 CAP_NET_ADMIN），宿主防火墙无法读取/应用: {e}"
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        if self.flyx_fw_table_healthy().await {
+            self.delete_residual_table_if_unconfirmed().await;
+            return;
+        }
+        let (healed, heal_error) = self.heal_confirmed_table().await;
+        if !healed {
+            if heal_error.is_none() {
+                // No confirmed plan to heal (or a change is pending):
+                // a present-but-unhealthy residual still goes.
+                self.delete_residual_table_if_unconfirmed().await;
+            }
+        }
+    }
+
     pub async fn apply_plan(&self, plan: FirewallPlan) -> Result<FirewallApplyResult> {
         validate_firewall_plan(&plan)?;
         let _guard = self.apply_mu.lock().await;
 
-        if plan.config.enabled && plan.config.input_policy == "drop" && !plan.allow_ssh_lockout {
+        // The SSH lockout guard may only be waived by an explicit
+        // interactive apply that carries the dead-man confirm
+        // window. A background (require_confirm=false) sync must
+        // never inherit a stored allow_ssh_lockout=true: if the SSH
+        // accept rule's sources resolved to nothing, the background
+        // sync pauses with an explicit reason instead of applying a
+        // drop policy that locks SSH out with no rollback.
+        let ssh_waiver = plan.allow_ssh_lockout && plan.require_confirm;
+        if plan.config.enabled && plan.config.input_policy == "drop" && !ssh_waiver {
             let ssh_ports = tokio::task::spawn_blocking(detect_ssh_ports)
                 .await
                 .unwrap_or_else(|_| vec![22]);
             if !config_allows_any_ssh_port(&plan.config, &ssh_ports) {
                 let list: Vec<String> = ssh_ports.iter().map(|p| p.to_string()).collect();
+                let unresolved = unresolved_source_warnings(&plan.config);
                 bail!(
-                    "安全拦截：当前防火墙规则未放行检测到的 SSH 端口（{}），为防止锁死已拒绝应用；请先添加 SSH 放行规则",
-                    list.join(", ")
+                    "安全拦截：当前防火墙规则未放行检测到的 SSH 端口（{}），为防止锁死已拒绝应用{}；请先添加 SSH 放行规则或修复引用节点 IP",
+                    list.join(", "),
+                    if unresolved.is_empty() {
+                        String::new()
+                    } else {
+                        format!("（{}）", unresolved.join("；"))
+                    }
                 );
             }
         }
+
+        // Unresolved-source warnings ride the apply result and the
+        // probe last_error surface in every direction (accept =
+        // not allowing, drop = fail-open), never silently.
+        let source_warnings = unresolved_source_warnings(&plan.config);
+        let source_warning = if source_warnings.is_empty() {
+            None
+        } else {
+            Some(source_warnings.join("；"))
+        };
 
         let script = render_firewall_script(&plan)?;
 
@@ -489,6 +605,7 @@ impl FirewallManager {
                 confirm_token: None,
                 rollback_at_ms: None,
                 rollback_in_secs: None,
+                warning: None,
             });
         }
 
@@ -499,6 +616,29 @@ impl FirewallManager {
                 if rt.pending.is_some() {
                     bail!("当前存在待确认的防火墙变更，请先确认保留或回滚后再同步");
                 }
+                // Confirmation-free sync is only for re-applying the
+                // SAME user configuration that was already confirmed
+                // interactively (managed ports / resolved IPs may
+                // move). An agent with no confirmed enabled plan
+                // (reinstall, wiped state, fresh machine reusing the
+                // node) or a different confirmed configuration must
+                // go through apply+confirm once — otherwise a drop
+                // policy lands with no dead-man rollback, or a stale
+                // panel copy silently overwrites the live config.
+                match &rt.confirmed_plan {
+                    Some(confirmed) if confirmed.config.enabled => {
+                        if !firewall_configs_match(&confirmed.config, &plan.config) {
+                            bail!(
+                                "免确认后台同步的防火墙配置与 agent 已确认配置不一致，已暂停同步；请在防火墙页核对后手动应用并确认"
+                            );
+                        }
+                    }
+                    _ => {
+                        bail!(
+                            "agent 无已确认启用的防火墙状态，已暂停免确认后台同步；请在防火墙页手动应用并确认一次"
+                        );
+                    }
+                }
             }
             self.executor
                 .run(Some(&script), &["-f", "-"])
@@ -507,9 +647,10 @@ impl FirewallManager {
             let cleanup_warning = self
                 .cleanup_new_drop_flows(old_effective.as_ref(), &plan)
                 .await;
+            let warning = join_warnings_opt(&[source_warning.clone(), cleanup_warning]);
             let mut rt = self.runtime.lock().await;
             rt.confirmed_plan = Some(plan);
-            rt.last_error = cleanup_warning.unwrap_or_default();
+            rt.last_error = warning.clone().unwrap_or_default();
             let snapshot = PersistedFirewallState {
                 confirmed_plan: rt.confirmed_plan.clone(),
             };
@@ -521,6 +662,7 @@ impl FirewallManager {
                 confirm_token: None,
                 rollback_at_ms: None,
                 rollback_in_secs: None,
+                warning,
             });
         }
 
@@ -567,7 +709,8 @@ impl FirewallManager {
             rollback_at_ms,
             abort_handle: handle.abort_handle(),
         });
-        rt.last_error = cleanup_warning.unwrap_or_default();
+        let warning = join_warnings_opt(&[source_warning, cleanup_warning]);
+        rt.last_error = warning.clone().unwrap_or_default();
 
         Ok(FirewallApplyResult {
             applied: true,
@@ -575,6 +718,7 @@ impl FirewallManager {
             confirm_token: Some(token),
             rollback_at_ms: Some(rollback_at_ms),
             rollback_in_secs: Some(timeout_secs),
+            warning,
         })
     }
 
@@ -619,11 +763,23 @@ impl FirewallManager {
         if let Some(pending) = rt.pending.take() {
             pending.abort_handle.abort();
             rt.confirmed_plan = Some(pending.candidate_plan);
-            // Keep a conntrack-cleanup warning from apply time visible;
-            // confirming does not retroactively kill those flows.
-            if let Some(w) = cleanup_warning {
+            // Keep conntrack-cleanup / unresolved-source warnings
+            // visible; confirming does not retroactively kill those
+            // flows or resolve those sources.
+            let source_warnings = unresolved_source_warnings(&confirmed_cfg);
+            let warning = join_warnings_opt(&[
+                if source_warnings.is_empty() {
+                    None
+                } else {
+                    Some(source_warnings.join("；"))
+                },
+                cleanup_warning,
+            ]);
+            if let Some(w) = warning {
                 rt.last_error = w;
-            } else if !rt.last_error.contains("存量连接") {
+            } else if !rt.last_error.contains("存量连接")
+                && !rt.last_error.contains("解析为空")
+            {
                 rt.last_error.clear();
             }
         }
@@ -760,19 +916,19 @@ impl FirewallManager {
             }
         };
 
-        // Ensure flyx_fw is actually active in kernel before touching external firewall.
-        let tables_out = self
-            .executor
-            .run(None, &["list", "tables"])
-            .await
-            .unwrap_or_default();
-        let (table_active, _) = parse_nft_tables(&tables_out);
-        if !table_active {
+        // Ensure flyx_fw is actually healthy in kernel (full chain
+        // set + rules + policies, not merely a table name) before
+        // touching the external firewall; re-apply and re-verify
+        // first, aborting the takeover if it cannot be made live.
+        if !self.flyx_fw_table_healthy_for(Some(&confirmed_plan)).await {
             let script = render_firewall_script(&confirmed_plan)?;
             self.executor
                 .run(Some(&script), &["-f", "-"])
                 .await
                 .map_err(|e| anyhow!("重新激活 flyx_fw 失败，已中止接管: {e}"))?;
+            if !self.flyx_fw_table_healthy_for(Some(&confirmed_plan)).await {
+                bail!("flyx_fw 表重新应用后仍不完整（chain/规则/策略与已确认配置不一致），已中止接管，外部防火墙未改动");
+            }
         }
 
         const TAKEOVER_SCRIPT: &str = r#"set -eu
@@ -798,7 +954,7 @@ esac
 "#;
 
         let target_arg = target_norm.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        let script_result = tokio::task::spawn_blocking(move || -> Result<()> {
             let is_root = unsafe { libc::geteuid() } == 0;
             if is_root {
                 let status = std::process::Command::new("/bin/sh")
@@ -820,18 +976,49 @@ esac
             }
         })
         .await
-        .map_err(|e| anyhow!("外部防火墙接管任务异常: {e}"))??;
+        .map_err(|e| anyhow!("外部防火墙接管任务异常: {e}"))
+        .and_then(|r| r);
 
-        // Re-apply flyx_fw right after external firewall shutdown in case
-        // ufw/firewalld teardown touched netfilter hooks. If this fails the
-        // host may be left with neither firewall: report failure, never a
+        // Re-apply flyx_fw right after the external firewall
+        // shutdown attempt in case ufw/firewalld teardown touched
+        // netfilter hooks — including when the takeover script
+        // itself failed partway. If this fails the host may be
+        // left with neither firewall: report failure, never a
         // clean takeover success.
         let script = render_firewall_script(&confirmed_plan)?;
         if let Err(e) = self.executor.run(Some(&script), &["-f", "-"]).await {
             warn!(%e, "re-applying flyx_fw after external firewall takeover failed");
             let msg = format!(
-                "外部防火墙已停用，但重新应用 flyx_fw 失败，主机当前可能无防火墙防护: {e}"
+                "外部防火墙接管后重新应用 flyx_fw 失败，主机当前可能无防火墙防护: {e}{}",
+                match &script_result {
+                    Ok(()) => String::new(),
+                    Err(se) => format!("；接管脚本亦失败: {se}"),
+                }
             );
+            self.runtime.lock().await.last_error = msg.clone();
+            bail!("{msg}");
+        }
+        if let Err(e) = script_result {
+            let msg = format!(
+                "外部防火墙接管脚本失败（flyx_fw 已重新应用并保持生效）: {e}"
+            );
+            self.runtime.lock().await.last_error = msg.clone();
+            bail!("{msg}");
+        }
+        // Verify the external firewall actually stopped; a script
+        // exit-0 with ufw/firewalld still active (unit masked,
+        // chains reloaded by another manager) is not a takeover.
+        if let Some(still) = self.external_firewall_still_active(&target_norm).await {
+            let msg = format!(
+                "接管后校验发现 {target_norm} 仍在运行（{still}），接管未完成；flyx_fw 已重新应用保持生效，请手动停用 {target_norm} 后重试"
+            );
+            self.runtime.lock().await.last_error = msg.clone();
+            bail!("{msg}");
+        }
+        if !self.flyx_fw_table_healthy_for(Some(&confirmed_plan)).await {
+            let msg =
+                "接管后 flyx_fw 表不完整（chain/规则/策略与已确认配置不一致），接管未完成，请检查 nftables 状态"
+                    .to_string();
             self.runtime.lock().await.last_error = msg.clone();
             bail!("{msg}");
         }
@@ -846,6 +1033,41 @@ esac
         Ok(self.probe_host().await)
     }
 
+    /// Post-takeover verification: `Some(reason)` when the target
+    /// external firewall is still active by unit state or by its
+    /// nft chains/table surviving.
+    async fn external_firewall_still_active(&self, target: &str) -> Option<String> {
+        let tables_out = self
+            .executor
+            .run(None, &["list", "tables"])
+            .await
+            .unwrap_or_default();
+        let (_, others) = parse_nft_tables(&tables_out);
+        let mut has_ufw_chain = false;
+        if target == "ufw" {
+            for (fam, tbl) in [("ip", "filter"), ("inet", "filter")] {
+                if others.iter().any(|t| t == &format!("{fam} {tbl}")) {
+                    let out = self
+                        .executor
+                        .run(None, &["list", "table", fam, tbl])
+                        .await
+                        .unwrap_or_default();
+                    if out.contains("ufw-before-input") {
+                        has_ufw_chain = true;
+                    }
+                }
+            }
+        }
+        let target_owned = target.to_string();
+        let unit_active = tokio::task::spawn_blocking(move || {
+            systemd_unit_active(&target_owned)
+                || (target_owned == "ufw" && detect_ufw_active(false))
+        })
+        .await
+        .unwrap_or(false);
+        external_still_active_reason(target, &others, has_ufw_chain, unit_active)
+    }
+
     /// Delete conntrack entries matching drop rules that are new in
     /// `new_plan` relative to `old_plan`. The input/forward chains accept
     /// established flows before user rules, so without this a freshly
@@ -858,8 +1080,13 @@ esac
         new_plan: &FirewallPlan,
     ) -> Option<String> {
         let (calls, partial) = conntrack_delete_calls(old_plan, new_plan);
+        let tightening = tightening_warnings(old_plan, new_plan);
         if calls.is_empty() && !partial {
-            return None;
+            return if tightening.is_empty() {
+                None
+            } else {
+                Some(tightening.join("；"))
+            };
         }
         let mut problems: Vec<String> = Vec::new();
         if partial {
@@ -918,14 +1145,22 @@ esac
                 }
             }
         }
-        if problems.is_empty() {
+        let cleanup_problem = if problems.is_empty() {
             None
         } else {
             Some(format!(
-                "新增 drop 规则的存量连接清理未完全完成（{}），已建立连接可能持续到超时",
+                "新增 drop/移除放行的存量连接清理未完全完成（{}），已建立连接可能持续到超时",
                 problems.join("; ")
             ))
-        }
+        };
+        join_warnings_opt(&[
+            cleanup_problem,
+            if tightening.is_empty() {
+                None
+            } else {
+                Some(tightening.join("；"))
+            },
+        ])
     }
 
     /// Remove the host firewall entirely. The kernel table is deleted
@@ -964,6 +1199,101 @@ esac
     }
 }
 
+fn join_warnings_opt(parts: &[Option<String>]) -> Option<String> {
+    let joined: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| p.as_deref())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.join("；").chars().take(1024).collect())
+    }
+}
+
+fn external_still_active_reason(
+    target: &str,
+    other_tables: &[String],
+    has_ufw_chain: bool,
+    unit_active: bool,
+) -> Option<String> {
+    match target {
+        "ufw" => {
+            if has_ufw_chain {
+                Some("ufw nft chain 仍存在".to_string())
+            } else if unit_active {
+                Some("ufw 服务/配置仍启用".to_string())
+            } else {
+                None
+            }
+        }
+        "firewalld" => {
+            if other_tables.iter().any(|t| t == "inet firewalld") {
+                Some("inet firewalld 表仍存在".to_string())
+            } else if unit_active {
+                Some("firewalld 服务仍在运行".to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Pure core of the flyx_fw health check (see
+/// `flyx_fw_table_healthy_for`).
+fn flyx_fw_listing_healthy(listing: &str, plan: Option<&FirewallPlan>) -> bool {
+    if let Some(plan) = plan.filter(|p| p.config.enabled) {
+        if let Ok(script) = render_firewall_script(plan) {
+            // Policies are part of health: a forward chain flipped
+            // to accept (or input to accept) beside intact rules is
+            // not the confirmed protection.
+            let counts = chain_rule_counts(listing);
+            let policy_ok = |chain: &str, policy: &str| {
+                let mut in_chain = false;
+                for line in listing.lines() {
+                    let t = line.trim();
+                    if t.starts_with("chain ") {
+                        in_chain = t
+                            .strip_prefix("chain ")
+                            .and_then(|r| r.split_whitespace().next())
+                            == Some(chain);
+                    } else if in_chain && t.starts_with("type ") {
+                        return t.contains(&format!("policy {policy}"));
+                    }
+                }
+                false
+            };
+            return counts.contains_key("input")
+                && counts.contains_key("forward")
+                && policy_ok("input", &plan.config.input_policy)
+                && policy_ok("forward", &plan.config.forward_policy)
+                && listing_matches_expected_script(listing, &script);
+        }
+    }
+    let counts = chain_rule_counts(listing);
+    counts.get("input").is_some_and(|n| *n > 0)
+        && counts.get("forward").is_some_and(|n| *n > 0)
+}
+
+/// Config equality ignoring panel-resolved sources (managed ports
+/// and resolved IPs legitimately change between background syncs;
+/// the user configuration must not).
+fn firewall_configs_match(a: &FirewallConfig, b: &FirewallConfig) -> bool {
+    fn normalized(cfg: &FirewallConfig) -> FirewallConfig {
+        let mut out = cfg.clone();
+        for rule in &mut out.rules {
+            rule.resolved_sources.clear();
+        }
+        for lf in &mut out.local_forwards {
+            lf.resolved_sources.clear();
+        }
+        out
+    }
+    normalized(a) == normalized(b)
+}
+
 /// Whether an nft error message indicates missing CAP_NET_ADMIN rather
 /// than a missing table/binary.
 pub fn nft_permission_denied(msg: &str) -> bool {
@@ -985,12 +1315,16 @@ struct DropMatcher {
 }
 
 fn drop_matchers(plan: Option<&FirewallPlan>) -> BTreeSet<DropMatcher> {
+    rule_matchers(plan, "drop")
+}
+
+fn rule_matchers(plan: Option<&FirewallPlan>, action: &str) -> BTreeSet<DropMatcher> {
     let mut out = BTreeSet::new();
     let Some(plan) = plan.filter(|p| p.config.enabled) else {
         return out;
     };
     for rule in &plan.config.rules {
-        if !rule.enabled || rule.action != "drop" {
+        if !rule.enabled || rule.action != action {
             continue;
         }
         let srcs: &[String] = if !rule.resolved_sources.is_empty() {
@@ -1056,6 +1390,159 @@ fn drop_matchers(plan: Option<&FirewallPlan>) -> BTreeSet<DropMatcher> {
     out
 }
 
+/// Flows the plan explicitly lets in: accept rules, auto-allowed
+/// managed ports, and local-forward entry ports. Removing any of
+/// these under a drop policy (or a new drop rule) must clean the
+/// established flows, exactly like adding a drop rule — the
+/// established-accept at the top of the chain otherwise keeps them
+/// alive until timeout.
+fn accept_matchers(plan: Option<&FirewallPlan>) -> BTreeSet<DropMatcher> {
+    let mut out = rule_matchers(plan, "accept");
+    let Some(plan) = plan.filter(|p| p.config.enabled) else {
+        return out;
+    };
+    if plan.config.auto_allow_inbounds {
+        for mp in &plan.managed_ports {
+            let protos: &[&str] = match mp.protocol.as_str() {
+                "tcp" => &["tcp"],
+                "udp" => &["udp"],
+                "both" => &["tcp", "udp"],
+                _ => continue,
+            };
+            if let Ok(ranges) = parse_port_expr(&mp.port) {
+                for proto in protos {
+                    for r in &ranges {
+                        out.insert(DropMatcher {
+                            proto: (*proto).to_string(),
+                            port_from: r.start,
+                            port_to: r.end,
+                            source: String::new(),
+                            source_is_v6: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for lf in &plan.config.local_forwards {
+        if !lf.enabled {
+            continue;
+        }
+        let srcs: &[String] = if !lf.resolved_sources.is_empty() {
+            &lf.resolved_sources
+        } else {
+            &lf.sources
+        };
+        if (!lf.source_node_ids.is_empty() || !lf.sources.is_empty()) && srcs.is_empty() {
+            continue;
+        }
+        let mut sources: Vec<(String, bool)> = Vec::new();
+        if srcs.is_empty() {
+            sources.push((String::new(), false));
+        } else {
+            for raw in srcs {
+                if let Ok((canon, is_v6)) = parse_cidr_or_ip(raw) {
+                    sources.push((canon, is_v6));
+                }
+            }
+        }
+        let protos: &[&str] = match lf.protocol.as_str() {
+            "tcp" => &["tcp"],
+            "udp" => &["udp"],
+            "both" => &["tcp", "udp"],
+            _ => continue,
+        };
+        for proto in protos {
+            for (source, is_v6) in &sources {
+                out.insert(DropMatcher {
+                    proto: (*proto).to_string(),
+                    port_from: lf.in_port,
+                    port_to: lf.in_port,
+                    source: source.clone(),
+                    source_is_v6: *is_v6,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Tightenings whose established flows cannot be enumerated for
+/// targeted conntrack cleanup (a policy flip covers every port;
+/// deleting all conntrack would also kill the panel/agent/kernel
+/// outbound flows). These are explicit warnings instead of silent
+/// bypass-until-timeout.
+fn tightening_warnings(old_plan: Option<&FirewallPlan>, new_plan: &FirewallPlan) -> Vec<String> {
+    let mut out = Vec::new();
+    if !new_plan.config.enabled {
+        return out;
+    }
+    let old = old_plan.filter(|p| p.config.enabled);
+    match old {
+        None => {
+            if new_plan.config.input_policy == "drop"
+                || new_plan.config.forward_policy == "drop"
+            {
+                out.push(
+                    "防火墙默认 drop 策略已生效，但此前已建立的存量连接不受新策略影响、可能持续到超时（如需立即断开请手动清理 conntrack）"
+                        .to_string(),
+                );
+            }
+        }
+        Some(old) => {
+            if old.config.input_policy == "accept" && new_plan.config.input_policy == "drop" {
+                out.push(
+                    "入站默认策略已由 accept 收紧为 drop：此前已建立的存量连接不受新策略影响、可能持续到超时（如需立即断开请手动清理 conntrack）"
+                        .to_string(),
+                );
+            }
+            if old.config.forward_policy == "accept"
+                && new_plan.config.forward_policy == "drop"
+            {
+                out.push(
+                    "转发默认策略已由 accept 收紧为 drop：此前已建立的转发存量连接不受新策略影响、可能持续到超时"
+                        .to_string(),
+                );
+            }
+            let docker_rank = |m: &str| match m {
+                "standard" => 0,
+                "strict" => 1,
+                _ => 2,
+            };
+            if docker_rank(&new_plan.config.docker_mode)
+                > docker_rank(&old.config.docker_mode)
+            {
+                out.push(format!(
+                    "Docker 防火墙模式已由 {} 收紧为 {}：此前已建立的容器发布端口/桥接存量连接可能持续到超时",
+                    old.config.docker_mode, new_plan.config.docker_mode
+                ));
+            }
+            if old.config.auto_allow_forwards && !new_plan.config.auto_allow_forwards {
+                out.push(
+                    "已关闭转发自动放行：此前已建立的转发存量连接可能持续到超时".to_string(),
+                );
+            }
+            let removed_ifaces: Vec<&String> = old
+                .config
+                .custom_interfaces
+                .iter()
+                .filter(|i| !new_plan.config.custom_interfaces.contains(i))
+                .collect();
+            if !removed_ifaces.is_empty() {
+                out.push(format!(
+                    "已移除信任网卡 {}：经该网卡已建立的存量连接可能持续到超时",
+                    removed_ifaces
+                        .iter()
+                        .map(|i| i.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Upper bound on conntrack invocations per apply; wider drop ranges
 /// are partially cleaned and reported instead of stalling the apply.
 const MAX_CONNTRACK_DELETE_CALLS: usize = 256;
@@ -1068,9 +1555,20 @@ fn conntrack_delete_calls(
 ) -> (Vec<Vec<String>>, bool) {
     let old = drop_matchers(old_plan);
     let new = drop_matchers(Some(new_plan));
+    let mut targets: BTreeSet<DropMatcher> = new.difference(&old).cloned().collect();
+    // Removed accept/managed/local-forward entries: clean their
+    // established flows when the new plan would drop them (drop
+    // input policy, or any drop rule now covering the surface).
+    if new_plan.config.enabled
+        && (new_plan.config.input_policy == "drop" || !new.is_empty())
+    {
+        let old_accept = accept_matchers(old_plan);
+        let new_accept = accept_matchers(Some(new_plan));
+        targets.extend(old_accept.difference(&new_accept).cloned());
+    }
     let mut calls: Vec<Vec<String>> = Vec::new();
     let mut truncated = false;
-    for m in new.difference(&old) {
+    for m in &targets {
         let families: &[&str] = if m.source.is_empty() {
             &["ipv4", "ipv6"]
         } else if m.source_is_v6 {
@@ -1389,6 +1887,12 @@ mod tests {
         }
     }
 
+    async fn apply_and_confirm(mgr: &FirewallManager, plan: FirewallPlan) {
+        let res = mgr.apply_plan(plan).await.unwrap();
+        let token = res.confirm_token.unwrap();
+        mgr.confirm(&token).await.unwrap();
+    }
+
     #[test]
     fn parses_sshd_config_and_nft_tables() {
         let conf = r#"
@@ -1494,7 +1998,7 @@ Match User backup
         let dir = temp_dir("clear");
         let fake = Arc::new(FakeNft::new());
         let mgr = FirewallManager::with_executor(&dir, fake.clone());
-        mgr.apply_plan(enabled_plan(52021, false)).await.unwrap();
+        apply_and_confirm(&mgr, enabled_plan(52021, true)).await;
         assert!(dir.join("firewall-state.json").exists());
 
         *fake.fail_next.lock().unwrap() = Some("nft: Operation not permitted".into());
@@ -1535,7 +2039,7 @@ Match User backup
         let dir = temp_dir("probe");
         let fake = Arc::new(FakeNft::new());
         let mgr = FirewallManager::with_executor(&dir, fake.clone());
-        mgr.apply_plan(enabled_plan(52021, false)).await.unwrap();
+        apply_and_confirm(&mgr, enabled_plan(52021, true)).await;
 
         // Externally flushed: table gone from listing. Probe re-applies
         // the confirmed plan and reports confirmed only once live again.
@@ -1601,5 +2105,143 @@ Match User backup
         assert!(calls.is_empty());
         assert!(nft_permission_denied("Error: Operation not permitted"));
         assert!(!nft_permission_denied("No such file or directory"));
+    }
+
+    #[tokio::test]
+    async fn background_sync_requires_same_confirmed_config() {
+        let dir = temp_dir("bg-gate");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        // No confirmed state: confirmation-free enable refused even
+        // with allow_ssh_lockout set.
+        assert!(mgr.apply_plan(enabled_plan(52021, false)).await.is_err());
+        // Allow both common SSH ports so the (unwaivable in
+        // background) SSH guard passes on any test host.
+        let mut confirmed = enabled_plan(52021, true);
+        confirmed.config.rules.push(FirewallRule {
+            id: "ssh22".into(),
+            enabled: true,
+            action: "accept".into(),
+            protocol: "tcp".into(),
+            port: "22".into(),
+            ..Default::default()
+        });
+        apply_and_confirm(&mgr, confirmed.clone()).await;
+        // Same config background sync proceeds (managed/resolved may move).
+        let mut same = confirmed.clone();
+        same.require_confirm = false;
+        same.managed_ports = vec![flyx_common::firewall::FirewallManagedPort {
+            protocol: "tcp".into(),
+            port: "443".into(),
+            source: "inbound:x".into(),
+        }];
+        mgr.apply_plan(same).await.unwrap();
+        // Different config background sync refused.
+        let mut different = confirmed.clone();
+        different.require_confirm = false;
+        different.config.rules[0].port = "2222".into();
+        assert!(mgr.apply_plan(different).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unresolved_drop_warns_and_ssh_guard_not_waived_in_background() {
+        let dir = temp_dir("unresolved");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        let mut plan = enabled_plan(52021, true);
+        plan.config.rules.push(FirewallRule {
+            id: "block-node".into(),
+            name: "封禁节点".into(),
+            enabled: true,
+            action: "drop".into(),
+            protocol: "tcp".into(),
+            port: "8443".into(),
+            source_node_ids: vec![99],
+            ..Default::default()
+        });
+        let res = mgr.apply_plan(plan).await.unwrap();
+        assert!(
+            res.warning.as_deref().is_some_and(|w| w.contains("fail-open")),
+            "{:?}",
+            res.warning
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn healthy_listing_requires_chains_rules_and_policies() {
+        let plan = enabled_plan(52021, true);
+        let script = render_firewall_script(&plan).unwrap();
+        assert!(flyx_fw_listing_healthy(&script, Some(&plan)));
+        // Forward chain flushed.
+        let flushed = script.replacen(
+            "chain forward {",
+            "chain forward {\n  }\n  chain forward_flushed {",
+            1,
+        );
+        assert!(!flyx_fw_listing_healthy(&flushed, Some(&plan)));
+        // Policy flipped.
+        let flipped = script.replacen("policy drop;", "policy accept;", 1);
+        assert!(!flyx_fw_listing_healthy(&flipped, Some(&plan)));
+        assert!(external_still_active_reason("ufw", &[], true, false).is_some());
+        assert!(external_still_active_reason("ufw", &[], false, false).is_none());
+        assert!(external_still_active_reason(
+            "firewalld",
+            &["inet firewalld".into()],
+            false,
+            false
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn conntrack_cleans_removed_accept_and_warns_policy_tightening() {
+        let mut old = enabled_plan(52021, false);
+        old.config.input_policy = "accept".into();
+        old.managed_ports = vec![flyx_common::firewall::FirewallManagedPort {
+            protocol: "tcp".into(),
+            port: "443".into(),
+            source: "inbound:x".into(),
+        }];
+        let mut new = enabled_plan(52021, false);
+        // Managed 443 removed + policy accept->drop.
+        let (calls, _) = conntrack_delete_calls(Some(&old), &new);
+        assert!(
+            calls.iter().any(|c| c.contains(&"443".to_string())),
+            "{calls:?}"
+        );
+        let warnings = tightening_warnings(Some(&old), &new);
+        assert!(
+            warnings.iter().any(|w| w.contains("accept 收紧为 drop")),
+            "{warnings:?}"
+        );
+        // Docker standard->strict warns too.
+        old.config.docker_mode = "standard".into();
+        new.config.docker_mode = "strict".into();
+        new.config.input_policy = "accept".into();
+        let warnings = tightening_warnings(Some(&old), &new);
+        assert!(warnings.iter().any(|w| w.contains("Docker")), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn residual_forward_drop_table_deleted_by_reconcile() {
+        let dir = temp_dir("residual-fwd");
+        let fake = Arc::new(FakeNft::new());
+        // Only a forward-drop chain survives; input chain gone.
+        *fake.table_listing.lock().unwrap() =
+            "table inet flyx_fw {\n chain forward {\n  type filter hook forward priority filter + 5; policy drop;\n }\n}\n"
+                .into();
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        mgr.reconcile_periodic().await;
+        assert!(
+            fake.scripts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, input)| input.contains("delete table inet flyx_fw")),
+            "residual forward-drop table must be deleted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

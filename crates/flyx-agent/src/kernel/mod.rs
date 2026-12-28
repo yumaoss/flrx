@@ -1256,104 +1256,117 @@ impl KernelManager {
     }
 
     pub async fn restore_on_startup(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.base_dir) else {
-            return;
-        };
-        for ent in entries.flatten() {
-            let kdir = ent.path();
-            if !kdir.is_dir() {
-                continue;
-            }
-            let Some(ktype) = kdir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-            else {
-                continue;
-            };
-            if !SUPPORTED_KERNELS.contains(&ktype.as_str()) {
-                continue;
-            }
-            let Some(meta) = read_meta(&kdir) else {
-                continue;
-            };
-            if !meta.enabled {
-                continue;
-            }
-            if !kernel_has_work(&ktype, meta.processes.is_empty(), meta.args.is_empty()) {
-                warn!(kernel = %ktype, "persisted kernel has no inbounds/processes, leaving stopped");
-                continue;
-            }
-            let bin_name = if meta.bin_name.is_empty() {
-                default_bin_name(&ktype).to_string()
-            } else {
-                if !is_safe_rel_path(&meta.bin_name) {
-                    warn!(kernel = %ktype, bin = %meta.bin_name, "skipping persisted kernel with unsafe bin_name");
+        let mut any_kernel_registered = false;
+        let entries = std::fs::read_dir(&self.base_dir);
+        if let Ok(entries) = entries {
+            for ent in entries.flatten() {
+                let kdir = ent.path();
+                if !kdir.is_dir() {
                     continue;
                 }
-                meta.bin_name.clone()
-            };
-            if validate_kernel_args(&ktype, &meta.args).is_err()
-                || validate_process_specs(&ktype, &meta.processes, &[]).is_err()
-            {
-                warn!(kernel = %ktype, "skipping persisted kernel with invalid args/processes");
-                continue;
+                let Some(ktype) = kdir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                else {
+                    continue;
+                };
+                if !SUPPORTED_KERNELS.contains(&ktype.as_str()) {
+                    continue;
+                }
+                let Some(meta) = read_meta(&kdir) else {
+                    continue;
+                };
+                if !meta.enabled {
+                    continue;
+                }
+                if !kernel_has_work(&ktype, meta.processes.is_empty(), meta.args.is_empty()) {
+                    warn!(kernel = %ktype, "persisted kernel has no inbounds/processes, leaving stopped");
+                    continue;
+                }
+                let bin_name = if meta.bin_name.is_empty() {
+                    default_bin_name(&ktype).to_string()
+                } else {
+                    if !is_safe_rel_path(&meta.bin_name) {
+                        warn!(kernel = %ktype, bin = %meta.bin_name, "skipping persisted kernel with unsafe bin_name");
+                        continue;
+                    }
+                    meta.bin_name.clone()
+                };
+                if validate_kernel_args(&ktype, &meta.args).is_err()
+                    || validate_process_specs(&ktype, &meta.processes, &[]).is_err()
+                {
+                    warn!(kernel = %ktype, "skipping persisted kernel with invalid args/processes");
+                    continue;
+                }
+                let bin_path = kdir.join(&bin_name);
+                if !bin_path.exists() {
+                    continue;
+                }
+                // Fail-closed: sync nft protection before starting; on failure
+                // register the kernel in an error state but do not start it.
+                // supervise_tick retries the sync before any restart attempt.
+                let nft_result = self
+                    .update_kernel_nft(&ktype, true, meta.ports.clone(), meta.stats_port)
+                    .await;
+                let entry = {
+                    let mut map = self.kernels.write().await;
+                    map.entry(ktype.clone())
+                        .or_insert_with(|| {
+                            Arc::new(Mutex::new(SupervisedKernel {
+                                kernel_type: ktype.clone(),
+                                version: meta.installed_version.clone(),
+                                config_hash: meta.config_hash.clone(),
+                                enabled: true,
+                                running: false,
+                                pid: 0,
+                                error: String::new(),
+                                restarts: 0,
+                                started_at: 0,
+                                consecutive_failures: 0,
+                                next_restart_at: None,
+                                logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
+                                children: Vec::new(),
+                                args: meta.args.clone(),
+                                processes: meta.processes.clone(),
+                                bin_path: bin_path.clone(),
+                                dir: kdir.clone(),
+                                stats_port: meta.stats_port,
+                                stats_users: meta.stats_users.clone(),
+                                stats_error: String::new(),
+                                acme_first_seen: HashMap::new(),
+                                acme_unknown_warned: HashMap::new(),
+                            }))
+                        })
+                        .clone()
+                };
+                let mut guard = entry.lock().await;
+                if let Err(err) = nft_result {
+                    warn!(kernel = %ktype, %err, "nft protection sync failed, not restoring kernel (fail-closed)");
+                    stop_children(&mut guard.children).await;
+                    guard.running = false;
+                    guard.pid = 0;
+                    guard.error = err.to_string();
+                } else if let Err(err) = start_kernel_processes(&mut guard).await {
+                    warn!(kernel = %ktype, %err, "failed to restore persisted kernel");
+                    guard.running = false;
+                    guard.pid = 0;
+                    guard.error = err.to_string();
+                } else {
+                    info!(kernel = %ktype, pid = guard.pid, "restored persisted kernel");
+                }
+                any_kernel_registered = true;
             }
-            let bin_path = kdir.join(&bin_name);
-            if !bin_path.exists() {
-                continue;
-            }
-            // Fail-closed: sync nft protection before starting; on failure
-            // register the kernel in an error state but do not start it.
-            // supervise_tick retries the sync before any restart attempt.
-            let nft_result = self
-                .update_kernel_nft(&ktype, true, meta.ports.clone(), meta.stats_port)
-                .await;
-            let entry = {
-                let mut map = self.kernels.write().await;
-                map.entry(ktype.clone())
-                    .or_insert_with(|| {
-                        Arc::new(Mutex::new(SupervisedKernel {
-                            kernel_type: ktype.clone(),
-                            version: meta.installed_version.clone(),
-                            config_hash: meta.config_hash.clone(),
-                            enabled: true,
-                            running: false,
-                            pid: 0,
-                            error: String::new(),
-                            restarts: 0,
-                            started_at: 0,
-                            consecutive_failures: 0,
-                            next_restart_at: None,
-                            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
-                            children: Vec::new(),
-                            args: meta.args.clone(),
-                            processes: meta.processes.clone(),
-                            bin_path: bin_path.clone(),
-                            dir: kdir.clone(),
-                            stats_port: meta.stats_port,
-                            stats_users: meta.stats_users.clone(),
-                            stats_error: String::new(),
-                            acme_first_seen: HashMap::new(),
-                            acme_unknown_warned: HashMap::new(),
-                        }))
-                    })
-                    .clone()
-            };
-            let mut guard = entry.lock().await;
-            if let Err(err) = nft_result {
-                warn!(kernel = %ktype, %err, "nft protection sync failed, not restoring kernel (fail-closed)");
-                stop_children(&mut guard.children).await;
-                guard.running = false;
-                guard.pid = 0;
-                guard.error = err.to_string();
-            } else if let Err(err) = start_kernel_processes(&mut guard).await {
-                warn!(kernel = %ktype, %err, "failed to restore persisted kernel");
-                guard.running = false;
-                guard.pid = 0;
-                guard.error = err.to_string();
-            } else {
-                info!(kernel = %ktype, pid = guard.pid, "restored persisted kernel");
+        }
+        if !any_kernel_registered {
+            // No enabled kernel will run: aggregate-reconcile the
+            // kernel nft table so residual guard/hop rules from a
+            // previous life do not keep enforcing (and cannot be
+            // resurrected by read_counters self-heal — a successful
+            // clear empties the applied script; a failed clear
+            // keeps it with last_error set, protection retained).
+            if let Err(err) = self.clear_nft().await {
+                warn!(%err, "failed to clear residual flyx_kernel table on startup");
             }
         }
 
@@ -1897,6 +1910,14 @@ impl KernelManager {
         } else {
             guard.running = false;
             guard.pid = 0;
+            // Disabling direction: a failed nft sync means the old
+            // guard/hop rules may still be enforcing for a kernel
+            // that is now stopped. Report it instead of a clean
+            // disable (children are already stopped either way).
+            if let Err(err) = nft_result {
+                guard.error = err.to_string();
+                return Err(err);
+            }
         }
         let logs_snap = guard.logs.lock().await.iter().cloned().collect();
         Ok(guard.to_state(false, logs_snap))
@@ -1952,7 +1973,13 @@ impl KernelManager {
                         &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
                     );
                 }
-                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), 0).await;
+                // Withdrawing protection: failure must surface, not
+                // report a clean stop while guard/hop rules may
+                // still enforce for the stopped kernel.
+                if let Err(err) = self.update_kernel_nft(&ktype, false, Vec::new(), 0).await {
+                    guard.error = err.to_string();
+                    return Err(err);
+                }
             }
             "start" => {
                 stop_children(&mut guard.children).await;
@@ -2005,10 +2032,23 @@ impl KernelManager {
                 guard.pid = 0;
                 guard.enabled = false;
                 let dir = guard.dir.clone();
+                // Withdraw nft protection BEFORE deleting the
+                // kernel directory/entry: on failure keep both so
+                // the removal can be retried and the stale rules
+                // are not stranded with no record of them.
+                if let Err(err) = self.update_kernel_nft(&ktype, false, Vec::new(), 0).await {
+                    guard.error = err.to_string();
+                    return Err(err);
+                }
                 drop(guard);
                 self.kernels.write().await.remove(&ktype);
-                let _ = self.update_kernel_nft(&ktype, false, Vec::new(), 0).await;
-                let _ = tokio::fs::remove_dir_all(dir).await;
+                if let Err(err) = tokio::fs::remove_dir_all(&dir).await {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(err).with_context(|| {
+                            format!("内核 {ktype} 已停止且 nft 防护已撤除，但删除目录 {} 失败", dir.display())
+                        });
+                    }
+                }
                 return Ok(KernelState {
                     r#type: ktype,
                     ..Default::default()

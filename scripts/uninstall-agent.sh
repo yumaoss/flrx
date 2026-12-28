@@ -19,11 +19,15 @@ TUNE_SNAPSHOT="/var/lib/flyx-agent/tune-snapshot.conf"
 # --purge) left tuned values live until reboot and, in keep-data
 # mode, reapplied them at every boot after uninstall. Both modes
 # now write back the first-apply snapshot per key; without a
-# snapshot they write kernel-default estimates and say so. Keys
-# come from the persisted conf when present, else from the
-# snapshot (conf manually emptied). Only whitelisted managed keys
+# snapshot they write kernel-default estimates and say so. The
+# key set is the union of the persisted conf and the full
+# snapshot (profile-switch/cutover/skipped keys and keys manually
+# removed from the conf may still hold tuned runtime values).
+# Only whitelisted managed keys
 # are ever written, whatever the files contain.
 TUNE_RESTORE_FAILURES=0
+TUNE_GUARD_SKIPPED=0
+NFT_DELETE_FAILURES=0
 
 tune_is_managed_key() {
   case "$1" in
@@ -108,11 +112,8 @@ tune_parse_kv() {
 restore_tuned_sysctls() {
   _conf_kv="$(tune_parse_kv "$TUNE_CONF")"
   _snap_kv="$(tune_parse_kv "$TUNE_SNAPSHOT")"
-  if [ -n "$_conf_kv" ]; then
-    _keys="$(printf '%s\n' "$_conf_kv" | cut -d= -f1)"
-  elif [ -n "$_snap_kv" ]; then
-    _keys="$(printf '%s\n' "$_snap_kv" | cut -d= -f1)"
-  else
+  _keys="$(printf '%s\n%s\n' "$_conf_kv" "$_snap_kv" | cut -d= -f1 | sed '/^$/d' | sort -u)"
+  if [ -z "$_keys" ]; then
     echo "未发现 FLYX 调优配置与快照，无需恢复 sysctl 运行时参数。"
     return 0
   fi
@@ -147,6 +148,7 @@ net.ipv6.conf.all.accept_ra|net.ipv6.conf.default.accept_ra)
         if [ "$_docker" -eq 1 ] && [ "$_value" = "0" ] \
            && [ "$(cat "$_path" 2>/dev/null || true)" = "1" ]; then
           echo "保留 $_key=1（检测到 Docker，未写回 0；如确认无需转发请自行关闭）。"
+          TUNE_GUARD_SKIPPED=$((TUNE_GUARD_SKIPPED + 1))
           continue
         fi
         ;;
@@ -171,16 +173,44 @@ restore_tuned_sysctls
 # Both modes drop the persisted tune: keeping it would reapply
 # FLYX sysctls at every boot after the agent is gone.
 rm -f "$TUNE_CONF"
+# Snapshot deletion timing: only after a restore that wrote every
+# key back. Failures / Docker guard skips keep the snapshot so a
+# later retry (or reinstall) still knows the originals; a clean
+# restore deletes it even in keep-data mode, so an ancient
+# snapshot cannot revert manual sysctl changes after a reinstall.
+if [ "$TUNE_RESTORE_FAILURES" -eq 0 ] && [ "$TUNE_GUARD_SKIPPED" -eq 0 ]; then
+  rm -f "$TUNE_SNAPSHOT"
+fi
 
 systemctl stop flyx-agent 2>/dev/null || true
 systemctl disable flyx-agent 2>/dev/null || true
 rm -f /etc/systemd/system/flyx-agent.service
 systemctl daemon-reload
 
+# Delete every FLYX nft table, flyx_fw (host firewall, possibly
+# policy drop) included. A present table that cannot be deleted
+# is a failure (nonzero exit): silently leaving drop/DNAT/guard
+# rules enforcing with no agent left is the worst outcome. An
+# absent table is a no-op.
 if command -v nft >/dev/null 2>&1; then
-  nft delete table inet flyx 2>/dev/null || true
-  nft delete table inet flyx_quota 2>/dev/null || true
-  nft delete table inet flyx_kernel 2>/dev/null || true
+  for _table in flyx flyx_quota flyx_kernel flyx_fw; do
+    if _tables="$(nft list tables 2>/dev/null)"; then
+      if printf '%s\n' "$_tables" | grep -qx "table inet $_table"; then
+        if nft delete table inet "$_table" 2>/dev/null; then
+          echo "已删除 nft 表 inet $_table。"
+        else
+          echo "删除 nft 表 inet $_table 失败：其规则可能仍在生效，请手动执行 nft delete table inet $_table" >&2
+          NFT_DELETE_FAILURES=$((NFT_DELETE_FAILURES + 1))
+        fi
+      fi
+    else
+      echo "无法列出 nft 表（权限不足？），不能确认 inet $_table 是否存在/已删除" >&2
+      NFT_DELETE_FAILURES=$((NFT_DELETE_FAILURES + 1))
+    fi
+  done
+else
+  echo "警告：未找到 nft 命令，无法删除/确认 FLYX nft 表（flyx/flyx_quota/flyx_kernel/flyx_fw）是否残留" >&2
+  NFT_DELETE_FAILURES=$((NFT_DELETE_FAILURES + 1))
 fi
 
 rm -f /usr/local/bin/flyx-agent
@@ -208,10 +238,20 @@ else
   # Keep the flyx-agent/flyx-kernel accounts: retained data files are
   # owned by them, and deleting the accounts would orphan the files and
   # risk uid reuse by an unrelated service.
-  echo "flyx-agent 已卸载（已保留 /etc/flyx-agent、/var/lib/flyx-agent（含调优快照 $TUNE_SNAPSHOT，重装后恢复仍按首次调优前原值）与 flyx-agent/flyx-kernel 用户；调优持久化配置 $TUNE_CONF 已删除、运行时已恢复；如需一并删除数据请追加 --purge）。"
+  echo "flyx-agent 已卸载（已保留 /etc/flyx-agent、/var/lib/flyx-agent 与 flyx-agent/flyx-kernel 用户；调优持久化配置 $TUNE_CONF 已删除、运行时已恢复，调优快照在恢复完整时已删除、未完整时保留于 $TUNE_SNAPSHOT 供重试；如需一并删除数据请追加 --purge）。"
 fi
 
+_exit=0
 if [ "$TUNE_RESTORE_FAILURES" -ne 0 ]; then
   echo "警告：有 $TUNE_RESTORE_FAILURES 个 sysctl 参数未能恢复（见上），其运行时值仍为调优值，重启后因持久化配置已删除将回到系统默认/其他 sysctl 文件的值。" >&2
-  exit 1
+  _exit=1
 fi
+if [ "$TUNE_GUARD_SKIPPED" -ne 0 ]; then
+  echo "警告：有 $TUNE_GUARD_SKIPPED 个转发键因 Docker 保护未写回 0（见上），调优快照已保留。" >&2
+  _exit=1
+fi
+if [ "$NFT_DELETE_FAILURES" -ne 0 ]; then
+  echo "警告：FLYX nft 表未能全部确认删除（见上），残留规则可能仍在生效。" >&2
+  _exit=1
+fi
+exit $_exit
