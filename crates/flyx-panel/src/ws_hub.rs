@@ -51,8 +51,13 @@ struct AdminSession {
 }
 
 pub type OnNodeOnlineFn = Arc<dyn Fn(i64) + Send + Sync>;
-pub type OnTelemetryFn =
-    Arc<dyn Fn(i64, Option<NftForwardCollectResponse>, Option<KernelStatus>) + Send + Sync>;
+/// Telemetry hook: `(node_id, session_secret, nft_counters,
+/// kernel_status)`. The secret the session authenticated with
+/// travels with the report so ingest can verify the session
+/// identity is still current before recording anything.
+pub type OnTelemetryFn = Arc<
+    dyn Fn(i64, String, Option<NftForwardCollectResponse>, Option<KernelStatus>) + Send + Sync,
+>;
 
 type PendingCommandMap = Arc<Mutex<HashMap<String, (i64, oneshot::Sender<CommandResponse>)>>>;
 
@@ -1266,7 +1271,8 @@ async fn handle_node_ws(
         }
         match msg {
             Message::Text(text) => {
-                process_node_message(&state, node_id, &crypto, &replay_guard, &text).await;
+                process_node_message(&state, node_id, &secret, &crypto, &replay_guard, &text)
+                    .await;
             }
             Message::Close(_) => break,
             _ => {}
@@ -1318,6 +1324,7 @@ async fn handle_node_ws(
 async fn process_node_message(
     state: &crate::state::AppState,
     node_id: i64,
+    session_secret: &str,
     crypto: &AesCrypto,
     replay_guard: &Mutex<ReplayGuard>,
     raw: &str,
@@ -1421,10 +1428,11 @@ async fn process_node_message(
             // baselines cannot be processed out of order. The token
             // bucket above bounds how many such tasks can queue.
             let lock = state.ws.telemetry_lock(node_id).await;
+            let session_secret = session_secret.to_string();
             tokio::spawn(async move {
                 let _guard = lock.lock().await;
                 let _ = tokio::task::spawn_blocking(move || {
-                    hook(node_id, nft_counters, kernel_status);
+                    hook(node_id, session_secret, nft_counters, kernel_status);
                 })
                 .await;
             });
