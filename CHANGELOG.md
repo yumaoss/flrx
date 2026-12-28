@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 高级配置（advanced extra）已知字段类型/深层检查第四轮补全（P2 一项，保存/渲染拒绝、预检 sync-block，合法专家形态不误伤）：sing-box `transport.host` 非字符串/字符串数组、Xray `tlsSettings.verifyPeerCertByName` 非字符串拒绝；`echSockopt` 按 sockopt 全字段类型检查并补 `happyEyeballs` 子表（含大小写变体阻断，`interleave` 为数字计数、`tcpFastOpen` 布尔或数字均合法，plain sockopt 同口径修正）；补 TCP header `request`/`response` 子表（version/method/status/reason 字符串、request.path 与 headers 值为字符串或字符串数组）与 KCP/QUIC `header.type`/`domain` 字符串检查；XHTTP 范围字段 `xPaddingBytes`/`scMaxEachPostBytes`/`scMinPostsIntervalMs`/`scStreamUpServerSecs` 非数字/字符串拒绝；数组元素对象深检：`finalmask.tcp`/`udp` 元素须为 `{type, settings}` 对象、`sockopt`/`echSockopt.customSockopt` 元素字段（system/network/type/level/opt/value）须为字符串，元素内大小写变体（如 `Type`/`Level`）阻断、真正未知键仍为预检提示；sing-box `tls.certificate_provider` 列为 protected，字符串形态不得覆盖面板渲染的 ACME provider tag、非字符串形态同样拒绝。存量带上述字段的行需删除或修正后才能保存/同步
 - 入站/链式审计第三轮复查修复（P2 五项）：
   - 证书 pin 别名编辑面补全：前端表单认全整证书 pin 的 12 种拼写，后端编辑合并的 modeled 表补全整证书 + SPKI 全部别名，编辑时别名归一到 canonical 键（等值多拼写折叠、冲突保留待校验报错、清除不残留任何拼写）；SPKI 无表单字段，编辑未提交时保留存量并归一，显式清除才删除。此前以 `cert_fingerprint`/`tls-cert-sha256` 等拼写存储的 pin 表单看不见、清不掉，改 canonical 后还会与残留别名冲突
   - 包装层 `enabled`/`enable` 冲突（ECH/restls/jls/trojan ss-opts）链式与订阅同口径显式拒绝/跳过：此前订阅按 `enabled` 优先、链式任一 `false` 即当禁用，`enabled:true`+`enable:false` 的节点订阅带包装层、链式却静默剥层直连；导入时冲突双键保留待检，不再折叠成一侧

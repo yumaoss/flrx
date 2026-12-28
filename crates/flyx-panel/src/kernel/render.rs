@@ -7744,7 +7744,8 @@ const EXTRA_PROTECTED_PATHS: &[&str] = &[
     "password", "method", "private_key", "peers", "transport.type",
     "masquerade", "padding_scheme",
     "tls.enabled", "tls.certificate", "tls.key", "tls.server_name",
-    "tls.certificate_path", "tls.key_path", "tls.acme", "tls.reality.private_key",
+    "tls.certificate_path", "tls.key_path", "tls.acme", "tls.certificate_provider",
+    "tls.reality.private_key",
     "tls.reality.handshake", "tls.insecure",
 ];
 
@@ -11278,14 +11279,19 @@ fn extra_nested_issues_parts(
             ("streamSettings.httpupgradeSettings", &["path", "host", "headers", "acceptProxyProtocol"]),
             ("streamSettings.tcpSettings", &["header", "acceptProxyProtocol"]),
             ("streamSettings.tcpSettings.header", &["type", "request", "response"]),
+            ("streamSettings.tcpSettings.header.request", &["version", "method", "path", "headers"]),
+            ("streamSettings.tcpSettings.header.response", &["version", "status", "reason", "headers"]),
             ("streamSettings.kcpSettings", &["mtu", "tti", "uplinkCapacity", "downlinkCapacity", "congestion", "readBufferSize", "writeBufferSize", "header", "seed"]),
+            ("streamSettings.kcpSettings.header", &["type", "domain"]),
             ("streamSettings.quicSettings", &["security", "key", "header"]),
+            ("streamSettings.quicSettings.header", &["type", "domain"]),
             ("streamSettings.dsSettings", &["path"]),
             ("streamSettings.finalmask", &["tcp", "udp"]),
-            ("streamSettings.tlsSettings.echSockopt", &["mark", "tcpFastOpen", "tproxy", "tcpMptcp", "penetrate", "acceptProxyProtocol", "domainStrategy", "dialerProxy", "tcpKeepAliveInterval", "tcpKeepAliveIdle", "tcpUserTimeout", "tcpWindowClamp", "tcpCongestion", "interface", "V6Only", "tcpMaxSeg", "tcpNoDelay", "customSockopt", "happyEyeballs", "addressPortStrategy"]),
+            ("streamSettings.tlsSettings.echSockopt", &["mark", "tcpFastOpen", "tproxy", "tcpMptcp", "penetrate", "acceptProxyProtocol", "trustedXForwardedFor", "domainStrategy", "dialerProxy", "tcpKeepAliveInterval", "tcpKeepAliveIdle", "tcpUserTimeout", "tcpWindowClamp", "tcpCongestion", "interface", "V6Only", "tcpMaxSeg", "tcpNoDelay", "customSockopt", "happyEyeballs", "addressPortStrategy"]),
+            ("streamSettings.tlsSettings.echSockopt.happyEyeballs", &["prioritizeIPv6", "tryDelayMs", "interleave", "maxConcurrentTry"]),
             ("streamSettings.sockopt.happyEyeballs", &["prioritizeIPv6", "tryDelayMs", "interleave", "maxConcurrentTry"]),
             ("settings.detour", &["to"]),
-            ("streamSettings.sockopt", &["mark", "tcpFastOpen", "tproxy", "tcpMptcp", "penetrate", "acceptProxyProtocol", "domainStrategy", "dialerProxy", "tcpKeepAliveInterval", "tcpKeepAliveIdle", "tcpUserTimeout", "tcpWindowClamp", "tcpCongestion", "interface", "V6Only", "tcpMaxSeg", "tcpNoDelay", "customSockopt", "happyEyeballs", "addressPortStrategy"]),
+            ("streamSettings.sockopt", &["mark", "tcpFastOpen", "tproxy", "tcpMptcp", "penetrate", "acceptProxyProtocol", "trustedXForwardedFor", "domainStrategy", "dialerProxy", "tcpKeepAliveInterval", "tcpKeepAliveIdle", "tcpUserTimeout", "tcpWindowClamp", "tcpCongestion", "interface", "V6Only", "tcpMaxSeg", "tcpNoDelay", "customSockopt", "happyEyeballs", "addressPortStrategy"]),
             ("sniffing", &["enabled", "destOverride", "metadataOnly", "routeOnly", "domainsExcluded", "ipsExcluded", "fakeDns"]),
             ("allocate", &["strategy", "refresh", "concurrency"]),
         ]
@@ -11517,11 +11523,13 @@ fn extra_nested_issues_parts(
     // startup surprises. The table covers the known fields of
     // the parent tables above plus the sing-box top-level
     // scalar fields; `string-list` is sing-box Listable[string]
-    // (one string or a string array), `string-array` is a
-    // plain []string. Xray range fields that accept a number
-    // or a "min-max" string (xPaddingBytes, scMaxEachPostBytes,
-    // scMinPostsIntervalMs, scStreamUpServerSecs) are absent:
-    // either shape is legitimate there.
+    // / Xray StringList (one string or a string array),
+    // `string-array` is a plain []string. Xray range fields
+    // accept a number or a "min-max" string (`number-or-string`:
+    // xPaddingBytes, scMaxEachPostBytes, scMinPostsIntervalMs,
+    // scStreamUpServerSecs) and sockopt tcpFastOpen a bool or
+    // a number (`bool-or-number`); anything else there is a
+    // decoder refusal, not an expert form.
     let type_checks: &[(&str, &str)] = &[
         ("tls.enabled", "bool"), ("tls.insecure", "bool"),
         ("tls.utls.enabled", "bool"), ("tls.reality.enabled", "bool"),
@@ -11531,7 +11539,6 @@ fn extra_nested_issues_parts(
         ("sniffing.metadataOnly", "bool"), ("sniffing.fakeDns", "bool"),
         ("streamSettings.realitySettings.show", "bool"),
         ("streamSettings.grpcSettings.multiMode", "bool"),
-        ("streamSettings.sockopt.tcpFastOpen", "bool"),
         ("streamSettings.wsSettings.acceptProxyProtocol", "bool"),
         ("streamSettings.httpupgradeSettings.acceptProxyProtocol", "bool"),
         ("streamSettings.tcpSettings.acceptProxyProtocol", "bool"),
@@ -11554,14 +11561,21 @@ fn extra_nested_issues_parts(
         ("streamSettings.sockopt.penetrate", "bool"),
         ("streamSettings.sockopt.V6Only", "bool"),
         ("streamSettings.sockopt.tcpNoDelay", "bool"),
-        ("streamSettings.tlsSettings.echSockopt.tcpFastOpen", "bool"),
         ("streamSettings.grpcSettings.permit_without_stream", "bool"),
         ("streamSettings.xhttpSettings.noGRPCHeader", "bool"),
         ("streamSettings.tlsSettings.enableSessionResumption", "bool"),
         ("streamSettings.tlsSettings.disableSystemRoot", "bool"),
         ("streamSettings.kcpSettings.congestion", "bool"),
         ("streamSettings.sockopt.happyEyeballs.prioritizeIPv6", "bool"),
-        ("streamSettings.sockopt.happyEyeballs.interleave", "bool"),
+        // echSockopt mirrors the full sockopt field set.
+        ("streamSettings.tlsSettings.echSockopt.tcpMptcp", "bool"),
+        ("streamSettings.tlsSettings.echSockopt.penetrate", "bool"),
+        ("streamSettings.tlsSettings.echSockopt.acceptProxyProtocol", "bool"),
+        ("streamSettings.tlsSettings.echSockopt.V6Only", "bool"),
+        ("streamSettings.tlsSettings.echSockopt.tcpNoDelay", "bool"),
+        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.prioritizeIPv6", "bool"),
+        ("streamSettings.sockopt.tcpFastOpen", "bool-or-number"),
+        ("streamSettings.tlsSettings.echSockopt.tcpFastOpen", "bool-or-number"),
         ("tls.server_name", "string"), ("transport.type", "string"),
         ("transport.path", "string"), ("transport.service_name", "string"),
         ("multiplex.protocol", "string"), ("obfs.type", "string"),
@@ -11606,6 +11620,7 @@ fn extra_nested_issues_parts(
         ("settings.network", "string"), ("settings.ip", "string"),
         ("settings.detour.to", "string"),
         ("allocate.strategy", "string"),
+        ("streamSettings.tlsSettings.verifyPeerCertByName", "string"),
         ("streamSettings.tlsSettings.fingerprint", "string"),
         ("streamSettings.tlsSettings.echConfigList", "string"),
         ("streamSettings.tlsSettings.echForceQuery", "string"),
@@ -11649,7 +11664,22 @@ fn extra_nested_issues_parts(
         ("streamSettings.sockopt.tcpCongestion", "string"),
         ("streamSettings.sockopt.interface", "string"),
         ("streamSettings.sockopt.addressPortStrategy", "string"),
+        ("streamSettings.tlsSettings.echSockopt.tproxy", "string"),
+        ("streamSettings.tlsSettings.echSockopt.domainStrategy", "string"),
+        ("streamSettings.tlsSettings.echSockopt.dialerProxy", "string"),
+        ("streamSettings.tlsSettings.echSockopt.tcpCongestion", "string"),
+        ("streamSettings.tlsSettings.echSockopt.interface", "string"),
+        ("streamSettings.tlsSettings.echSockopt.addressPortStrategy", "string"),
         ("streamSettings.tcpSettings.header.type", "string"),
+        ("streamSettings.tcpSettings.header.request.version", "string"),
+        ("streamSettings.tcpSettings.header.request.method", "string"),
+        ("streamSettings.tcpSettings.header.response.version", "string"),
+        ("streamSettings.tcpSettings.header.response.status", "string"),
+        ("streamSettings.tcpSettings.header.response.reason", "string"),
+        ("streamSettings.kcpSettings.header.type", "string"),
+        ("streamSettings.kcpSettings.header.domain", "string"),
+        ("streamSettings.quicSettings.header.type", "string"),
+        ("streamSettings.quicSettings.header.domain", "string"),
         ("up_mbps", "number"), ("down_mbps", "number"),
         ("routing_mark", "number"), ("mtu", "number"),
         ("tls.reality.handshake.server_port", "number"),
@@ -11692,8 +11722,21 @@ fn extra_nested_issues_parts(
         ("streamSettings.sockopt.tcpWindowClamp", "number"),
         ("streamSettings.sockopt.tcpMaxSeg", "number"),
         ("streamSettings.tlsSettings.echSockopt.mark", "number"),
+        ("streamSettings.tlsSettings.echSockopt.tcpKeepAliveInterval", "number"),
+        ("streamSettings.tlsSettings.echSockopt.tcpKeepAliveIdle", "number"),
+        ("streamSettings.tlsSettings.echSockopt.tcpUserTimeout", "number"),
+        ("streamSettings.tlsSettings.echSockopt.tcpWindowClamp", "number"),
+        ("streamSettings.tlsSettings.echSockopt.tcpMaxSeg", "number"),
         ("streamSettings.sockopt.happyEyeballs.tryDelayMs", "number"),
+        ("streamSettings.sockopt.happyEyeballs.interleave", "number"),
         ("streamSettings.sockopt.happyEyeballs.maxConcurrentTry", "number"),
+        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.tryDelayMs", "number"),
+        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.interleave", "number"),
+        ("streamSettings.tlsSettings.echSockopt.happyEyeballs.maxConcurrentTry", "number"),
+        ("streamSettings.xhttpSettings.xPaddingBytes", "number-or-string"),
+        ("streamSettings.xhttpSettings.scMaxEachPostBytes", "number-or-string"),
+        ("streamSettings.xhttpSettings.scMinPostsIntervalMs", "number-or-string"),
+        ("streamSettings.xhttpSettings.scStreamUpServerSecs", "number-or-string"),
         ("tls.alpn", "string-array"),
         ("sniffing.destOverride", "string-array"),
         ("sniffing.domainsExcluded", "string-array"),
@@ -11702,6 +11745,8 @@ fn extra_nested_issues_parts(
         ("streamSettings.realitySettings.serverNames", "string-array"),
         ("streamSettings.realitySettings.shortIds", "string-array"),
         ("settings.address", "string-array"),
+        ("streamSettings.sockopt.trustedXForwardedFor", "string-array"),
+        ("streamSettings.tlsSettings.echSockopt.trustedXForwardedFor", "string-array"),
         ("tls.cipher_suites", "string-list"),
         ("tls.curve_preferences", "string-list"),
         ("tls.client_certificate", "string-list"),
@@ -11710,21 +11755,31 @@ fn extra_nested_issues_parts(
         ("tls.acme.dns01_challenge.resolvers", "string-list"),
         ("tls.ech.config", "string-list"),
         ("address", "string-list"), ("local_address", "string-list"),
+        // sing-box http transport host is Listable[string]
+        // (httpupgrade takes the plain string form).
+        ("transport.host", "string-list"),
+        ("streamSettings.tcpSettings.header.request.path", "string-list"),
         ("transport.headers", "object"),
         ("streamSettings.wsSettings.headers", "object"),
         ("streamSettings.httpupgradeSettings.headers", "object"),
         ("streamSettings.xhttpSettings.headers", "object"),
         ("streamSettings.xhttpSettings.extra", "object"),
         ("streamSettings.tcpSettings.header", "object"),
+        ("streamSettings.tcpSettings.header.request", "object"),
+        ("streamSettings.tcpSettings.header.response", "object"),
+        ("streamSettings.tcpSettings.header.request.headers", "object"),
+        ("streamSettings.tcpSettings.header.response.headers", "object"),
         ("streamSettings.kcpSettings.header", "object"),
         ("streamSettings.quicSettings.header", "object"),
         ("settings.detour", "object"),
         ("streamSettings.sockopt.happyEyeballs", "object"),
         ("streamSettings.tlsSettings.echSockopt", "object"),
+        ("streamSettings.tlsSettings.echSockopt.happyEyeballs", "object"),
         ("streamSettings.finalmask", "object"),
         ("settings.fallbacks", "array"),
         ("streamSettings.tlsSettings.certificates", "array"),
         ("streamSettings.sockopt.customSockopt", "array"),
+        ("streamSettings.tlsSettings.echSockopt.customSockopt", "array"),
         ("streamSettings.finalmask.tcp", "array"),
         ("streamSettings.finalmask.udp", "array"),
     ];
@@ -11747,6 +11802,8 @@ fn extra_nested_issues_parts(
             "string-array" => string_array(value),
             "string-list" => value.is_string() || string_array(value),
             "object" => value.is_object(),
+            "number-or-string" => value.is_number() || value.is_string(),
+            "bool-or-number" => value.is_boolean() || value.is_number(),
             _ => true,
         };
         if !ok {
@@ -11760,6 +11817,8 @@ fn extra_nested_issues_parts(
                         "string-array" => "字符串数组",
                         "string-list" => "字符串或字符串数组",
                         "object" => "JSON 对象",
+                        "number-or-string" => "数字或字符串",
+                        "bool-or-number" => "布尔值或数字",
                         _ => "数字",
                     },
                     value_type_name(value)
@@ -11769,15 +11828,19 @@ fn extra_nested_issues_parts(
         }
     }
     // Header map values must be strings (sing-box transport
-    // headers also accept a string list per name, its
-    // Listable[string] shape; Xray header maps are
-    // map[string]string only). A numeric/object value reaches
-    // the kernel decoder verbatim and refuses the config.
+    // headers and the Xray TCP header request/response maps
+    // also accept a string list per name, their
+    // Listable[string] / map[string]*StringList shapes; the
+    // other Xray header maps are map[string]string only). A
+    // numeric/object value reaches the kernel decoder
+    // verbatim and refuses the config.
     for (path, list_ok) in [
         ("transport.headers", true),
         ("streamSettings.wsSettings.headers", false),
         ("streamSettings.httpupgradeSettings.headers", false),
         ("streamSettings.xhttpSettings.headers", false),
+        ("streamSettings.tcpSettings.header.request.headers", true),
+        ("streamSettings.tcpSettings.header.response.headers", true),
         ("extra_headers", false),
     ] {
         let Some(map) = lookup(path).and_then(|v| v.as_object()) else {
@@ -11802,6 +11865,114 @@ fn extra_nested_issues_parts(
                     ),
                     true,
                 ));
+            }
+        }
+    }
+    // Array-of-object expert channels: finalmask masks
+    // (`{type, settings}`) and customSockopt entries
+    // (`{system, network, type, level, opt, value}`, every
+    // field a string). A scalar element or a mistyped known
+    // field refuses the whole config at the kernel decoder;
+    // a case variant (`Type`, `Level`) forks the same way as
+    // in the parent tables above, so it blocks, while a
+    // truly unknown element key stays a notice (Xray ignores
+    // it). Null field values read as unset, as elsewhere.
+    for (path, fields) in [
+        (
+            "streamSettings.finalmask.tcp",
+            &[("type", "string"), ("settings", "object")][..],
+        ),
+        (
+            "streamSettings.finalmask.udp",
+            &[("type", "string"), ("settings", "object")][..],
+        ),
+        (
+            "streamSettings.sockopt.customSockopt",
+            &[
+                ("system", "string"),
+                ("network", "string"),
+                ("type", "string"),
+                ("level", "string"),
+                ("opt", "string"),
+                ("value", "string"),
+            ][..],
+        ),
+        (
+            "streamSettings.tlsSettings.echSockopt.customSockopt",
+            &[
+                ("system", "string"),
+                ("network", "string"),
+                ("type", "string"),
+                ("level", "string"),
+                ("opt", "string"),
+                ("value", "string"),
+            ][..],
+        ),
+    ] {
+        let Some(items) = lookup(path).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for (i, item) in items.iter().enumerate() {
+            let Some(map) = item.as_object() else {
+                issues.push((
+                    format!(
+                        "高级配置 {path}[{i}] 必须是 JSON 对象（当前类型为 {}），内核会拒绝该配置，请删除或修正",
+                        value_type_name(item)
+                    ),
+                    true,
+                ));
+                continue;
+            };
+            for (key, child_value) in map {
+                let child = format!("{path}[{i}].{key}");
+                match fields.iter().find(|(name, _)| *name == key.as_str()) {
+                    Some((_, want)) => {
+                        if child_value.is_null() {
+                            continue;
+                        }
+                        let ok = match *want {
+                            "object" => child_value.is_object(),
+                            _ => child_value.is_string(),
+                        };
+                        if !ok {
+                            issues.push((
+                                format!(
+                                    "高级配置 {child} 类型不合法（应为 {}，当前类型为 {}），内核会拒绝该配置",
+                                    if *want == "object" {
+                                        "JSON 对象"
+                                    } else {
+                                        "字符串"
+                                    },
+                                    value_type_name(child_value)
+                                ),
+                                true,
+                            ));
+                        }
+                    }
+                    None => {
+                        if child_value.is_null() {
+                            continue;
+                        }
+                        if let Some((canon, _)) = fields
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                        {
+                            issues.push((
+                                format!(
+                                    "高级配置键名 {child} 大小写不规范（内核 JSON 解码大小写不敏感，会与标准字段分叉），请使用标准键名 {path}[{i}].{canon} 或删除该字段"
+                                ),
+                                true,
+                            ));
+                        } else {
+                            issues.push((
+                                format!(
+                                    "高级配置含未知嵌套字段 {child}，Xray 多半会忽略它（不会生效），请删除或修正拼写"
+                                ),
+                                false,
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -24400,6 +24571,260 @@ mod tests {
         assert!(precheck_stock_issues("xray", &ib)
             .iter()
             .any(|(r, c)| r.contains("wsSettings.Path") && *c == "sync-block"));
+    }
+
+    #[test]
+    fn extra_deep_type_checks_round4() {
+        let check = |kernel: &str,
+                     proto: &str,
+                     transport: Value,
+                     security: Value,
+                     extra: Value| {
+            validate_inbound_combo_pub(
+                kernel, proto, &transport, &security, &json!({}), &extra,
+            )
+        };
+        let tcp = json!({ "type": "tcp" });
+        let none = json!({ "type": "none" });
+        let tls = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
+        // sing-box transport.host: string or string array only.
+        let hu = json!({ "type": "httpupgrade", "path": "/up" });
+        for host in [json!(123), json!([1]), json!({ "a": 1 }), json!(true)] {
+            let e = check("singbox", "vless", hu.clone(), tls.clone(),
+                          json!({ "transport": { "host": host } }))
+            .unwrap_err();
+            assert!(e.contains("transport.host"), "{e}");
+        }
+        for host in [json!("a.example.com"), json!(["a.example.com", "b.example.com"])] {
+            assert!(check("singbox", "vless", hu.clone(), tls.clone(),
+                          json!({ "transport": { "host": host } }))
+            .is_ok());
+        }
+        // Xray tlsSettings.verifyPeerCertByName must be a string.
+        let e = check("xray", "vless", tcp.clone(), tls.clone(),
+                      json!({ "streamSettings": { "tlsSettings": { "verifyPeerCertByName": 123 } } }))
+        .unwrap_err();
+        assert!(e.contains("verifyPeerCertByName"), "{e}");
+        assert!(check("xray", "vless", tcp.clone(), tls.clone(),
+                      json!({ "streamSettings": { "tlsSettings": { "verifyPeerCertByName": "a.example.com" } } }))
+        .is_ok());
+        // echSockopt: every sockopt field type-checked, plus
+        // its happyEyeballs sub-table (incl. case variants).
+        let ech = |v: Value| {
+            json!({ "streamSettings": { "tlsSettings": { "echSockopt": v } } })
+        };
+        for (bad, needle) in [
+            (json!({ "mark": "7" }), "echSockopt.mark"),
+            (json!({ "tcpFastOpen": "yes" }), "echSockopt.tcpFastOpen"),
+            (json!({ "tproxy": 1 }), "echSockopt.tproxy"),
+            (json!({ "tcpMptcp": "true" }), "echSockopt.tcpMptcp"),
+            (json!({ "penetrate": 1 }), "echSockopt.penetrate"),
+            (json!({ "acceptProxyProtocol": "x" }), "echSockopt.acceptProxyProtocol"),
+            (json!({ "trustedXForwardedFor": "X-Forwarded-For" }), "echSockopt.trustedXForwardedFor"),
+            (json!({ "domainStrategy": 1 }), "echSockopt.domainStrategy"),
+            (json!({ "dialerProxy": 1 }), "echSockopt.dialerProxy"),
+            (json!({ "tcpKeepAliveInterval": "45" }), "echSockopt.tcpKeepAliveInterval"),
+            (json!({ "tcpKeepAliveIdle": "45" }), "echSockopt.tcpKeepAliveIdle"),
+            (json!({ "tcpUserTimeout": "1" }), "echSockopt.tcpUserTimeout"),
+            (json!({ "tcpWindowClamp": "1" }), "echSockopt.tcpWindowClamp"),
+            (json!({ "tcpCongestion": 1 }), "echSockopt.tcpCongestion"),
+            (json!({ "interface": 1 }), "echSockopt.interface"),
+            (json!({ "V6Only": "x" }), "echSockopt.V6Only"),
+            (json!({ "tcpMaxSeg": "1440" }), "echSockopt.tcpMaxSeg"),
+            (json!({ "tcpNoDelay": "x" }), "echSockopt.tcpNoDelay"),
+            (json!({ "customSockopt": {} }), "echSockopt.customSockopt"),
+            (json!({ "happyEyeballs": [] }), "echSockopt.happyEyeballs"),
+            (json!({ "addressPortStrategy": 1 }), "echSockopt.addressPortStrategy"),
+            (json!({ "Mark": 7 }), "echSockopt.mark"),
+            (json!({ "happyEyeballs": { "prioritizeIPv6": "x" } }), "happyEyeballs.prioritizeIPv6"),
+            (json!({ "happyEyeballs": { "tryDelayMs": "250" } }), "happyEyeballs.tryDelayMs"),
+            (json!({ "happyEyeballs": { "interleave": true } }), "happyEyeballs.interleave"),
+            (json!({ "happyEyeballs": { "maxConcurrentTry": "4" } }), "happyEyeballs.maxConcurrentTry"),
+            (json!({ "happyEyeballs": { "TryDelayMs": 250 } }), "happyEyeballs.tryDelayMs"),
+        ] {
+            let e = check("xray", "vless", tcp.clone(), tls.clone(), ech(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        // Legitimate full echSockopt (tcpFastOpen number form,
+        // interleave as a count) passes.
+        assert!(check("xray", "vless", tcp.clone(), tls.clone(), ech(json!({
+            "mark": 7, "tcpFastOpen": 256, "tproxy": "off", "tcpMptcp": true,
+            "penetrate": false, "acceptProxyProtocol": false,
+            "trustedXForwardedFor": ["X-Forwarded-For"],
+            "domainStrategy": "UseIP", "dialerProxy": "out-1",
+            "tcpKeepAliveInterval": 45, "tcpKeepAliveIdle": 300,
+            "tcpUserTimeout": 10000, "tcpWindowClamp": 600,
+            "tcpCongestion": "bbr", "interface": "wg0", "V6Only": false,
+            "tcpMaxSeg": 1440, "tcpNoDelay": true,
+            "customSockopt": [{ "system": "linux", "network": "tcp",
+                                "type": "str", "level": "6", "opt": "13",
+                                "value": "bbr" }],
+            "happyEyeballs": { "prioritizeIPv6": true, "tryDelayMs": 250,
+                               "interleave": 2, "maxConcurrentTry": 4 },
+            "addressPortStrategy": "none"
+        })))
+        .is_ok());
+        // Same legit shapes on plain sockopt (interleave count,
+        // tcpFastOpen number) are not false-rejected either.
+        assert!(check("xray", "vless", tcp.clone(), none.clone(),
+                      json!({ "streamSettings": { "sockopt": {
+                          "tcpFastOpen": 256,
+                          "trustedXForwardedFor": ["X-Forwarded-For"],
+                          "happyEyeballs": { "interleave": 1, "tryDelayMs": 250 }
+                      } } }))
+        .is_ok());
+        // TCP header request/response sub-tables.
+        let hdr = |v: Value| {
+            json!({ "streamSettings": { "tcpSettings": { "header": v } } })
+        };
+        assert!(check("xray", "vless", tcp.clone(), none.clone(), hdr(json!({
+            "type": "http",
+            "request": { "version": "1.1", "method": "GET", "path": ["/"],
+                         "headers": { "Host": ["a.example.com"],
+                                      "User-Agent": "curl" } },
+            "response": { "version": "1.1", "status": "200", "reason": "OK",
+                          "headers": { "Content-Type": ["text/html"] } }
+        })))
+        .is_ok());
+        for (bad, needle) in [
+            (json!({ "request": "x" }), "header.request"),
+            (json!({ "response": [] }), "header.response"),
+            (json!({ "request": { "version": 1.1 } }), "request.version"),
+            (json!({ "request": { "method": 1 } }), "request.method"),
+            (json!({ "request": { "path": [1] } }), "request.path"),
+            (json!({ "request": { "path": 1 } }), "request.path"),
+            (json!({ "request": { "headers": [] } }), "request.headers"),
+            (json!({ "request": { "headers": { "Host": 1 } } }), "request.headers"),
+            (json!({ "response": { "version": 1 } }), "response.version"),
+            (json!({ "response": { "status": 200 } }), "response.status"),
+            (json!({ "response": { "reason": 1 } }), "response.reason"),
+            (json!({ "response": { "headers": { "Content-Type": [1] } } }), "response.headers"),
+            (json!({ "request": { "Method": "GET" } }), "request.method"),
+            (json!({ "response": { "Status": "200" } }), "response.status"),
+        ] {
+            let e = check("xray", "vless", tcp.clone(), none.clone(), hdr(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        // kcp/quic header.type (parts level: neither transport
+        // is in the inbound catalog, but the type table must
+        // still refuse a mistyped/case-variant header).
+        for (net, sub) in [("kcp", "kcpSettings"), ("quic", "quicSettings")] {
+            for (header, needle) in [
+                (json!({ "type": 1 }), "header.type"),
+                (json!({ "Type": "srtp" }), "header.type"),
+                (json!({ "domain": 1 }), "header.domain"),
+            ] {
+                let issues = extra_nested_issues_parts(
+                    "xray", "vless", net, "none",
+                    &json!({ "streamSettings": { sub: { "header": header } } }),
+                );
+                assert!(
+                    issues.iter().any(|(r, b)| *b && r.contains(needle)),
+                    "{net} {header}: {issues:#?}"
+                );
+            }
+            let issues = extra_nested_issues_parts(
+                "xray", "vless", net, "none",
+                &json!({ "streamSettings": { sub: { "header": {
+                    "type": "wechat-video", "domain": "a.example.com" } } } }),
+            );
+            assert!(issues.iter().all(|(_, b)| !b), "{net}: {issues:#?}");
+        }
+        // XHTTP range fields: number or "min-max" string only.
+        let xh = json!({ "type": "xhttp", "path": "/xh" });
+        for field in ["xPaddingBytes", "scMaxEachPostBytes",
+                      "scMinPostsIntervalMs", "scStreamUpServerSecs"] {
+            for bad in [json!(true), json!([1]), json!({ "a": 1 })] {
+                let e = check("xray", "vless", xh.clone(), none.clone(),
+                              json!({ "streamSettings": { "xhttpSettings": { field: bad } } }))
+                .unwrap_err();
+                assert!(e.contains(field), "{field}: {e}");
+            }
+            for good in [json!(100), json!("100-200")] {
+                assert!(check("xray", "vless", xh.clone(), none.clone(),
+                              json!({ "streamSettings": { "xhttpSettings": { field: good } } }))
+                .is_ok(), "{field}");
+            }
+        }
+        // finalmask element objects (tcp and udp alike).
+        let fm = |v: Value| json!({ "streamSettings": { "finalmask": v } });
+        assert!(check("xray", "vless", tcp.clone(), none.clone(), fm(json!({
+            "tcp": [{ "type": "fragment",
+                      "settings": { "packets": "tlshello",
+                                    "lengths": ["100-200"] } }],
+            "udp": [{ "type": "noise", "settings": {} }]
+        })))
+        .is_ok());
+        for (bad, needle) in [
+            (json!({ "tcp": ["fragment"] }), "finalmask.tcp[0]"),
+            (json!({ "tcp": [{ "type": 1 }] }), "finalmask.tcp[0].type"),
+            (json!({ "tcp": [{ "Type": "fragment" }] }), "finalmask.tcp[0].type"),
+            (json!({ "tcp": [{ "type": "fragment", "settings": "x" }] }), "finalmask.tcp[0].settings"),
+            (json!({ "udp": [1] }), "finalmask.udp[0]"),
+            (json!({ "udp": [{ "type": 1 }] }), "finalmask.udp[0].type"),
+        ] {
+            let e = check("xray", "vless", tcp.clone(), none.clone(), fm(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        // customSockopt element objects on sockopt and
+        // echSockopt: every field a string, case variants block.
+        let cs = |v: Value| {
+            json!({ "streamSettings": { "sockopt": { "customSockopt": v } } })
+        };
+        assert!(check("xray", "vless", tcp.clone(), none.clone(), cs(json!([
+            { "system": "linux", "network": "tcp", "type": "int",
+              "level": "6", "opt": "1", "value": "1" }
+        ])))
+        .is_ok());
+        for (bad, needle) in [
+            (json!(["x"]), "customSockopt[0]"),
+            (json!([{ "level": 6 }]), "customSockopt[0].level"),
+            (json!([{ "Level": "6" }]), "customSockopt[0].level"),
+            (json!([{ "opt": 13 }]), "customSockopt[0].opt"),
+            (json!([{ "value": 1 }]), "customSockopt[0].value"),
+            (json!([{ "type": 1 }]), "customSockopt[0].type"),
+            (json!([{ "system": 1 }]), "customSockopt[0].system"),
+            (json!([{ "network": 1 }]), "customSockopt[0].network"),
+        ] {
+            let e = check("xray", "vless", tcp.clone(), none.clone(), cs(bad.clone()))
+            .unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
+        }
+        let e = check("xray", "vless", tcp.clone(), tls.clone(),
+                      ech(json!({ "customSockopt": [{ "level": 6 }] })))
+        .unwrap_err();
+        assert!(e.contains("echSockopt.customSockopt[0].level"), "{e}");
+        let e = check("xray", "vless", tcp.clone(), tls.clone(),
+                      ech(json!({ "customSockopt": [{ "Level": "6" }] })))
+        .unwrap_err();
+        assert!(e.contains("echSockopt.customSockopt[0].level"), "{e}");
+        // Truly unknown element keys stay precheck notices.
+        let issues = extra_nested_issues_parts(
+            "xray", "vless", "tcp", "none",
+            &json!({ "streamSettings": { "finalmask": {
+                "tcp": [{ "type": "fragment", "bogus": 1 }] } } }),
+        );
+        assert!(
+            issues.iter().any(|(r, b)| !b && r.contains("finalmask.tcp[0].bogus")),
+            "{issues:#?}"
+        );
+        // sing-box tls.certificate_provider is protected: the
+        // string form would override the panel-rendered ACME
+        // provider tag, any other form replaces the provider.
+        for bad in [json!("acme-in-999"), json!(123),
+                    json!({ "type": "acme", "domain": ["a.example.com"] })] {
+            let e = check("singbox", "vless", tcp.clone(), tls.clone(),
+                          json!({ "tls": { "certificate_provider": bad } }))
+            .unwrap_err();
+            assert!(e.contains("tls.certificate_provider"), "{e}");
+        }
+        let e = check("singbox", "vless", tcp.clone(), tls.clone(),
+                      json!({ "tls": { "Certificate_Provider": "acme-in-999" } }))
+        .unwrap_err();
+        assert!(e.contains("Certificate_Provider"), "{e}");
     }
 
     #[test]
