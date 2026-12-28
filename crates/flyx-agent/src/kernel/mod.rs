@@ -2113,7 +2113,7 @@ impl KernelManager {
                     || guard.error.starts_with("ACME 证书尚未签发")
                 {
                     guard.error = format!(
-                        "ACME 证书尚未签发（{}）：请检查域名解析/80 端口或 DNS 凭据，详见内核日志",
+                        "ACME 证书尚未签发（{}）：可能仍在签发中；若持续不消，请检查域名解析是否指向本机、80 端口是否可达或 DNS 凭据是否正确，详见内核日志",
                         missing.join(", ")
                     );
                 }
@@ -4066,7 +4066,13 @@ async fn rename_and_sync_dir(tmp: &Path, dest: &Path) -> Result<()> {
 
 /// Grace period after an ACME domain is first seen configured
 /// before a missing cert is reported as an issuance failure.
-const ACME_ISSUE_GRACE_MS: i64 = 600_000;
+/// Two minutes: normal issuance lands well inside that, and a
+/// domain resolved to the wrong IP must surface while the
+/// operator is still looking at the panel — the old 10-minute
+/// grace read as "agent reported nothing". Slow DNS-01
+/// propagation may trip it briefly; the error clears itself
+/// once the cert appears.
+const ACME_ISSUE_GRACE_MS: i64 = 120_000;
 
 /// ACME domains configured in a rendered sing-box config
 /// (`inbounds[].tls.acme.domain`, string or array).
@@ -5261,6 +5267,17 @@ mod tests {
         assert_eq!(acme_entry_target(true, false, None, 1000, 1001), (1000, 1001, 0o700));
         assert_eq!(acme_entry_target(false, true, None, 1000, 1001), (1000, 1001, 0o600));
 
+        // The filesystem half chowns the private key to the
+        // kernel gid (61101): unprivileged test runs (not root,
+        // not in that group) get EPERM by design, which made the
+        // whole suite red on the build machine. Skip that half
+        // with a note; root runs still exercise it for real.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!(
+                "acme_tree_normalized_recursively: skipping filesystem half (non-root, chown to kernel gid would EPERM)"
+            );
+            return;
+        }
         let dir = std::env::temp_dir().join(format!(
             "flyx-acme-tree-test-{}",
             std::process::id()
@@ -6023,6 +6040,9 @@ mod tests {
 
     #[test]
     fn acme_report_grace_from_first_seen() {
+        // 2 minutes, pinned: a wrong-IP domain must surface
+        // promptly, not after the old 10-minute silence.
+        assert_eq!(ACME_ISSUE_GRACE_MS, 120_000);
         let t0 = 1_000_000_000i64;
         // Within grace: never report, even readable Missing.
         assert!(!acme_should_report(AcmeCertState::Missing, t0, t0));

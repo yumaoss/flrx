@@ -1071,7 +1071,7 @@ export function InboundFormModal({
         return;
       }
       if (res.msg && res.msg !== "操作成功") {
-        toast(res.msg, { icon: "⚠️", duration: 6000 });
+        toast(res.msg, { icon: "⚠️", duration: 10000 });
       } else {
         toast.success(isEdit ? "已保存并下发" : "已创建并下发");
       }

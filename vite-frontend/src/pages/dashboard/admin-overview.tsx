@@ -459,6 +459,17 @@ export function AdminOverview() {
         name: `${k.nodeName} · ${k.kernelType}`,
         detail: k.lastError || t("查看内核日志"),
       });
+    } else if (k.status === "running" && k.lastError?.trim()) {
+      // Running but degraded (e.g. ACME cert not issued because
+      // the domain resolves elsewhere): the agent reports it in
+      // lastError while the kernel stays up, and hiding it here
+      // made the failure invisible until clients failed.
+      issues.push({
+        kind: "kernel",
+        level: "warning",
+        name: `${k.nodeName} · ${k.kernelType}`,
+        detail: k.lastError,
+      });
     }
   }
   for (const i of inbounds) {

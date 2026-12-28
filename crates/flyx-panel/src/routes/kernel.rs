@@ -27,7 +27,7 @@ use axum::{extract::{Extension, State}, Json};
 
 type InboundUpdateRow = (
     i64, i64, String, String, String, i64, String, i32, String, i64, String, String, String,
-    String, i64, String,
+    String, i64, String, i64,
 );
 type PortMuxDetailRow = (i32, String, i64, String, String, i32, String, String, String, String, i64);
 type PortMuxListRow = (i64, i32, String, i64, String, String, i32, String, String, String, String, i64);
@@ -1401,6 +1401,294 @@ fn preserve_and_validate_acme(
     }
 }
 
+
+/// Domain to DNS-check for an ACME inbound, or `None` when the
+/// save-time precheck does not apply: non-ACME cert mode, empty/IP
+/// SNI (rejected by `preserve_and_validate_acme` already), or a
+/// wildcard SNI — a wildcard cert is issued over DNS-01 and the
+/// base domain's A/AAAA says nothing about the subdomains clients
+/// dial, so checking it would only produce noise.
+fn acme_dns_check_domain(security: &Value) -> Option<String> {
+    // Same aliases the render layer honors (`cert-mode`, SNI_KEYS,
+    // `serverNames` list): an aliased ACME shape must not slip
+    // past the precheck while still rendering an ACME config.
+    let cert_mode = {
+        let direct = security_str(security, "certMode");
+        if !direct.is_empty() {
+            direct
+        } else {
+            security_str(security, "cert-mode")
+        }
+    };
+    if cert_mode.to_ascii_lowercase() != "acme" {
+        return None;
+    }
+    let sni_owned;
+    let sni = {
+        let mut found = "";
+        for key in ["sni", "serverName", "servername", "tlsHost"] {
+            let value = security_str(security, key);
+            if !value.is_empty() {
+                found = value;
+                break;
+            }
+        }
+        if !found.is_empty() {
+            found
+        } else {
+            sni_owned = match security.get("serverNames") {
+                Some(Value::Array(list)) => list
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .find(|v| !v.is_empty())
+                    .unwrap_or("")
+                    .to_string(),
+                Some(Value::String(text)) => text
+                    .split(',')
+                    .map(str::trim)
+                    .find(|v| !v.is_empty())
+                    .unwrap_or("")
+                    .to_string(),
+                _ => String::new(),
+            };
+            &sni_owned
+        }
+    };
+    let domain = sni.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty()
+        || domain.starts_with("*.")
+        || domain.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    Some(domain)
+}
+
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+/// One declared node address: a plain IP or a CIDR range
+/// (`extra_ips` is free-form admin text and may carry CIDRs).
+#[derive(Debug, Clone, Copy)]
+struct DeclaredAddr {
+    ip: std::net::IpAddr,
+    prefix: Option<u32>,
+}
+
+impl DeclaredAddr {
+    fn contains(&self, candidate: std::net::IpAddr) -> bool {
+        let candidate = normalize_ip(candidate);
+        match (self.ip, candidate) {
+            (std::net::IpAddr::V4(net), std::net::IpAddr::V4(ip)) => {
+                let prefix = self.prefix.unwrap_or(32);
+                if prefix > 32 {
+                    return false;
+                }
+                let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+                (u32::from(net) & mask) == (u32::from(ip) & mask)
+            }
+            (std::net::IpAddr::V6(net), std::net::IpAddr::V6(ip)) => {
+                let prefix = self.prefix.unwrap_or(128);
+                if prefix > 128 {
+                    return false;
+                }
+                let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+                (u128::from(net) & mask) == (u128::from(ip) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Parse the node's declared address fields (`server_ip`,
+/// `server_ip_v4`, `server_ip_v6`, `extra_ips`): tokens split on
+/// commas/semicolons/whitespace, brackets tolerated, plain IPs and
+/// CIDRs kept, anything else (hostnames, junk) ignored.
+fn parse_declared_addrs(fields: &[String]) -> Vec<DeclaredAddr> {
+    let mut out: Vec<DeclaredAddr> = Vec::new();
+    for field in fields {
+        for tok in field.split([',', ';', '\n', ' ', '\t']) {
+            let tok = tok.trim().trim_start_matches('[').trim_end_matches(']');
+            if tok.is_empty() {
+                continue;
+            }
+            let parsed = match tok.split_once('/') {
+                Some((net, prefix)) => match (
+                    net.trim().parse::<std::net::IpAddr>(),
+                    prefix.trim().parse::<u32>(),
+                ) {
+                    (Ok(ip), Ok(prefix)) => Some(DeclaredAddr {
+                        ip: normalize_ip(ip),
+                        prefix: Some(prefix),
+                    }),
+                    _ => None,
+                },
+                None => tok.parse::<std::net::IpAddr>().ok().map(|ip| DeclaredAddr {
+                    ip: normalize_ip(ip),
+                    prefix: None,
+                }),
+            };
+            if let Some(addr) = parsed {
+                if !out.iter().any(|a| a.ip == addr.ip && a.prefix == addr.prefix) {
+                    out.push(addr);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fmt_ip_list(ips: &[std::net::IpAddr]) -> String {
+    if ips.is_empty() {
+        return "无".into();
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for ip in ips {
+        let text = normalize_ip(*ip).to_string();
+        if !seen.contains(&text) {
+            seen.push(text);
+        }
+    }
+    seen.join(", ")
+}
+
+/// Pure save-time ACME DNS verdict. Returns a warning when the
+/// domain does not resolve, or when either address family that
+/// exists in DNS has no answer belonging to the node — Let's
+/// Encrypt prefers IPv6 for HTTP-01, so a correct A with a wrong
+/// AAAA (or a node with no IPv6 at all) still fails issuance and
+/// client connects. Never a hard error: relay-entry / CDN / NAT
+/// topologies legitimately point the SNI elsewhere, so the save
+/// proceeds and the operator decides.
+fn acme_dns_warning(
+    domain: &str,
+    resolved: &[std::net::IpAddr],
+    declared_fields: &[String],
+    resolution_error: Option<&str>,
+) -> Option<String> {
+    let declared = parse_declared_addrs(declared_fields);
+    let node_text = if declared.is_empty() {
+        "未登记（服务器设置里没有可识别的 IP）".to_string()
+    } else {
+        declared
+            .iter()
+            .map(|a| match a.prefix {
+                Some(prefix) => format!("{}/{prefix}", a.ip),
+                None => a.ip.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let suffix = "请检查域名解析是否指向本节点；中转入口/CDN/NAT 等特殊拓扑下解析不指向落地节点属正常，可忽略本提示";
+    if let Some(err) = resolution_error {
+        return Some(format!(
+            "域名 {domain} 解析失败（{err}），ACME 签发与客户端连接可能失败。节点 IP：{node_text}。{suffix}"
+        ));
+    }
+    if resolved.is_empty() {
+        return Some(format!(
+            "域名 {domain} 没有 A/AAAA 记录，ACME 签发与客户端连接将失败。节点 IP：{node_text}。{suffix}"
+        ));
+    }
+    let mut problems: Vec<String> = Vec::new();
+    for (family, is_v4) in [("A", true), ("AAAA", false)] {
+        let answers: Vec<std::net::IpAddr> = resolved
+            .iter()
+            .copied()
+            .map(normalize_ip)
+            .filter(|ip| ip.is_ipv4() == is_v4)
+            .collect();
+        if answers.is_empty() {
+            continue;
+        }
+        let matched = answers
+            .iter()
+            .any(|ip| declared.iter().any(|d| d.contains(*ip)));
+        if !matched {
+            problems.push(format!(
+                "{family} 记录 {} 与节点 IP 不匹配",
+                fmt_ip_list(&answers)
+            ));
+        }
+    }
+    if problems.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "域名 {domain} 的{}。解析结果：{}；节点 IP：{node_text}。ACME 签发（尤其 HTTP-01）与客户端连接可能失败，{suffix}",
+        problems.join("；"),
+        fmt_ip_list(resolved),
+    ))
+}
+
+/// Save-time ACME DNS precheck: resolve the SNI (DNS only, never
+/// connects to the target) with a hard timeout so a dead resolver
+/// cannot stall the save, and compare against the node's declared
+/// IPs. `None` when the precheck does not apply or DNS lines up.
+async fn acme_dns_precheck_warning(
+    state: &AppState,
+    node_id: i64,
+    kernel_id: i64,
+    security: &Value,
+) -> Option<String> {
+    if kernel_id <= 0 || node_id <= 0 {
+        return None;
+    }
+    let domain = acme_dns_check_domain(security)?;
+    let declared_fields: Vec<String> = {
+        let conn = state.db.get().ok()?;
+        conn.query_row(
+            "SELECT COALESCE(server_ip, ''), COALESCE(server_ip_v4, ''), COALESCE(server_ip_v6, ''), COALESCE(extra_ips, '') FROM node WHERE id = ?1",
+            params![node_id],
+            |r| {
+                Ok(vec![
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ])
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    };
+    // lookup_host runs getaddrinfo on the blocking pool; bound it
+    // so saving an inbound never waits on a broken resolver.
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((domain.as_str(), 443u16)),
+    )
+    .await;
+    match resolved {
+        Ok(Ok(addrs)) => {
+            let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
+            acme_dns_warning(&domain, &ips, &declared_fields, None)
+        }
+        Ok(Err(e)) => acme_dns_warning(
+            &domain,
+            &[],
+            &declared_fields,
+            Some(&format!("DNS 查询出错: {e}")),
+        ),
+        Err(_) => acme_dns_warning(
+            &domain,
+            &[],
+            &declared_fields,
+            Some("DNS 查询超时（3 秒）"),
+        ),
+    }
+}
+
 /// Kernel type for validation: payload first, then the kernel row.
 fn resolve_kernel_type(
     conn: &rusqlite::Connection,
@@ -1630,6 +1918,37 @@ fn ok_with_warning(mut data: Value, warning: Option<String>) -> ApiResult {
 
 fn ok_saved(id: i64, sync_error: Option<String>) -> ApiResult {
     ok_with_sync_error(json!({ "id": id }), sync_error)
+}
+
+/// Saved-inbound response carrying both delivery failure and the
+/// ACME DNS precheck warning: neither may swallow the other, and
+/// the form toasts the non-default `msg` either way.
+fn ok_saved_with_dns_warning(
+    id: i64,
+    sync_error: Option<String>,
+    dns_warning: Option<String>,
+) -> ApiResult {
+    match (sync_error, dns_warning) {
+        (None, None) => ok(json!({ "id": id })),
+        (Some(e), None) => ok_with_sync_error(json!({ "id": id }), Some(e)),
+        (None, Some(w)) => Json(flyx_common::api::ApiResponse {
+            code: 0,
+            msg: format!("已保存。ACME DNS 预检警告：{w}"),
+            ts: Utc::now().timestamp_millis(),
+            data: Some(json!({ "id": id, "warning": w })),
+        }),
+        (Some(e), Some(w)) => {
+            let msg = format!(
+                "已保存，但下发到节点失败（节点仍运行旧配置）: {e}；ACME DNS 预检警告：{w}"
+            );
+            Json(flyx_common::api::ApiResponse {
+                code: 0,
+                msg,
+                ts: Utc::now().timestamp_millis(),
+                data: Some(json!({ "id": id, "syncError": e, "warning": w })),
+            })
+        }
+    }
 }
 
 /// Code-0 response whose payload is saved but whose kernel
@@ -2012,6 +2331,17 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
             return err_msg(e);
         }
     }
+    // ACME DNS precheck (warning only, never blocks the save):
+    // drop the DB connection before the bounded DNS lookup.
+    drop(conn);
+    let dns_warning = if bool_field(&req, &["enabled"], true) {
+        acme_dns_precheck_warning(&state, node_id, kernel_id, &security_val).await
+    } else {
+        None
+    };
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
     let outbound_id = i64_field(&req, &["outboundId"], 0);
     let split_rules = req
         .get("splitRules")
@@ -2067,7 +2397,7 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
 
     let sync_error = sync_kernel_reporting(&state, kernel_id, node_id).await;
     let ref_errors = sync_chain_referencers(&state, id).await;
-    ok_saved(id, merge_sync_errors(sync_error, ref_errors))
+    ok_saved_with_dns_warning(id, merge_sync_errors(sync_error, ref_errors), dns_warning)
 }
 
 /// Transport on update: unmodeled stored keys preserved only when
@@ -2193,14 +2523,14 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     };
     let row: Option<InboundUpdateRow> = conn
         .query_row(
-            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host, transport, mux_port, tags FROM node_inbound WHERE id = ?1",
+            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host, transport, mux_port, tags, enabled FROM node_inbound WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host, cur_transport_s, cur_mux_port, cur_tags)) = row else {
+    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host, cur_transport_s, cur_mux_port, cur_tags, cur_enabled)) = row else {
         return err_msg("入站不存在");
     };
     if let Err(e) = validate_update_protocol(&req, &protocol) {
@@ -2305,6 +2635,13 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             Err(e) => return err_msg(e),
         }
     };
+    // Absent `enabled` keeps the stored state: a partial edit
+    // must not silently re-enable a disabled inbound.
+    let effective_enabled = if req.get("enabled").is_some() {
+        bool_field(&req, &["enabled"], true)
+    } else {
+        cur_enabled != 0
+    };
     {
         let ktype = resolve_kernel_type(
             &conn,
@@ -2337,11 +2674,23 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             &transport_val,
             &settings,
             &extra_val,
-            bool_field(&req, &["enabled"], true),
+            effective_enabled,
         ) {
             return err_msg(e);
         }
     }
+
+    // ACME DNS precheck (warning only): drop the DB connection
+    // before the bounded DNS lookup, then re-acquire for the UPDATE.
+    drop(conn);
+    let dns_warning = if effective_enabled {
+        acme_dns_precheck_warning(&state, node_id, kernel_id, &security_val).await
+    } else {
+        None
+    };
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
 
     let update_res = conn.execute(
         "UPDATE node_inbound SET name = ?1, port = ?2, listen = ?3, transport = ?4, security = ?5, settings = ?6, share_host = ?7, share_port = ?8, remark = ?9, relay_only = ?10, accept_proxy_protocol = ?11, relay_whitelist = ?12, whitelist_extra = ?13, enabled = ?14, rate_up_mbps = ?15, rate_down_mbps = ?16, tags = ?17, outbound_id = ?18, split_rules = ?19, default_block = ?20, outbound_ip_strategy = ?21, updated_time = ?22, extra = ?23, share_address_mode = ?24 WHERE id = ?25",
@@ -2362,7 +2711,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
             if bool_field(&req, &["acceptProxyProtocol"], false) { 1 } else { 0 },
             if bool_field(&req, &["relayWhitelist"], false) { 1 } else { 0 },
             str_field(&req, &["whitelistExtra"]),
-            if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
+            if effective_enabled { 1 } else { 0 },
             i64_field(&req, &["rateUpMbps"], 0),
             i64_field(&req, &["rateDownMbps"], 0),
             resolve_update_tags(&req, &cur_tags),
@@ -2385,7 +2734,7 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
 
     let sync_error = sync_kernel_reporting(&state, kernel_id, node_id).await;
     let ref_errors = sync_chain_referencers(&state, id).await;
-    ok_saved(id, merge_sync_errors(sync_error, ref_errors))
+    ok_saved_with_dns_warning(id, merge_sync_errors(sync_error, ref_errors), dns_warning)
 }
 
 /// Re-sync kernels whose inbounds chain to `target_id` (default
@@ -2595,14 +2944,18 @@ pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
-    let row: Option<(i64, i64)> = conn
-        .query_row("SELECT kernel_id, node_id FROM node_inbound WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+    let row: Option<(i64, i64, String)> = conn
+        .query_row(
+            "SELECT kernel_id, node_id, security FROM node_inbound WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()
         .ok()
         .flatten();
-    if row.is_none() {
+    let Some((kid, nid, security_s)) = row else {
         return err_msg("入站不存在");
-    }
+    };
     match conn.execute(
         "UPDATE node_inbound SET enabled = ?1 WHERE id = ?2",
         params![if enabled { 1 } else { 0 }, id],
@@ -2612,16 +2965,22 @@ pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value
         Err(e) => return err_code(-2, format!("更新入站状态失败: {e}")),
     }
     drop(conn);
+    // Enabling an ACME inbound re-runs the DNS precheck: the
+    // domain may have been re-pointed while it was disabled.
+    let dns_warning = if enabled {
+        let security: Value = serde_json::from_str(&security_s).unwrap_or_else(|_| json!({}));
+        acme_dns_precheck_warning(&state, nid, kid, &security).await
+    } else {
+        None
+    };
     // Saved but not delivered (offline / apply failure) must
     // not read as success: the node keeps the old enabled state.
     let mut sync_errors: Vec<String> = Vec::new();
-    if let Some((kid, nid)) = row {
-        if let Some(e) = sync_kernel_reporting(&state, kid, nid).await {
-            sync_errors.push(e);
-        }
+    if let Some(e) = sync_kernel_reporting(&state, kid, nid).await {
+        sync_errors.push(e);
     }
     sync_errors.extend(sync_chain_referencers(&state, id).await);
-    ok_saved(id, merge_sync_errors(None, sync_errors))
+    ok_saved_with_dns_warning(id, merge_sync_errors(None, sync_errors), dns_warning)
 }
 
 pub async fn inbound_batch_toggle(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -2630,6 +2989,7 @@ pub async fn inbound_batch_toggle(State(state): State<AppState>, Json(req): Json
     let mut success_count = 0usize;
     let mut failures: Vec<Value> = Vec::new();
     let mut sync_errors: Vec<Value> = Vec::new();
+    let mut dns_warnings: Vec<Value> = Vec::new();
     for id in ids {
         let resp =
             inbound_toggle(State(state.clone()), Json(json!({"id": id, "enabled": enabled}))).await;
@@ -2644,17 +3004,42 @@ pub async fn inbound_batch_toggle(State(state): State<AppState>, Json(req): Json
             {
                 sync_errors.push(json!({ "id": id, "message": e }));
             }
+            if let Some(w) = resp
+                .0
+                .data
+                .as_ref()
+                .and_then(|d| d.get("warning"))
+                .and_then(|v| v.as_str())
+            {
+                dns_warnings.push(json!({ "id": id, "message": w }));
+            }
         } else {
             failures.push(json!({ "id": id, "message": resp.0.msg }));
         }
     }
-    let warning = if sync_errors.is_empty() {
+    let mut warning_parts: Vec<String> = Vec::new();
+    if !sync_errors.is_empty() {
+        warning_parts.push(format!(
+            "{} 个入站下发到节点失败（节点仍运行旧配置）",
+            sync_errors.len()
+        ));
+    }
+    if !dns_warnings.is_empty() {
+        // Carry the first warning verbatim (it names the domain
+        // and both IP sets); the rest ride in `dnsWarnings`.
+        let first = dns_warnings[0]
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        warning_parts.push(format!(
+            "{} 个入站 ACME DNS 预检警告：{first}",
+            dns_warnings.len()
+        ));
+    }
+    let warning = if warning_parts.is_empty() {
         None
     } else {
-        Some(format!(
-            "已保存，但 {} 个入站下发到节点失败（节点仍运行旧配置）",
-            sync_errors.len()
-        ))
+        Some(format!("已保存，但{}", warning_parts.join("；")))
     };
     ok_with_warning(
         json!({
@@ -2662,6 +3047,7 @@ pub async fn inbound_batch_toggle(State(state): State<AppState>, Json(req): Json
             "failCount": failures.len(),
             "failures": failures,
             "syncErrors": sync_errors,
+            "dnsWarnings": dns_warnings,
         }),
         warning,
     )
@@ -5320,6 +5706,130 @@ mod tests {
         });
         preserve_and_validate_acme(&mut sec, None, "singbox").unwrap();
         assert!(sec.get("acmeDnsKey").is_none());
+    }
+
+    #[test]
+    fn acme_dns_warning_family_matrix() {
+        let ip = |t: &str| t.parse::<std::net::IpAddr>().unwrap();
+        let declared = vec![
+            "203.0.113.7".to_string(),
+            "".to_string(),
+            "2001:db8::7".to_string(),
+            "".to_string(),
+        ];
+        // Both families line up: silent.
+        assert!(acme_dns_warning(
+            "node.example.com",
+            &[ip("203.0.113.7"), ip("2001:db8::7")],
+            &declared,
+            None,
+        )
+        .is_none());
+        // A right, AAAA wrong: LE prefers IPv6, must warn.
+        let w = acme_dns_warning(
+            "node.example.com",
+            &[ip("203.0.113.7"), ip("2001:db8::99")],
+            &declared,
+            None,
+        )
+        .unwrap();
+        assert!(w.contains("AAAA") && w.contains("2001:db8::99"), "{w}");
+        assert!(w.contains("203.0.113.7"), "{w}");
+        // AAAA right, A wrong: warn on A.
+        let w = acme_dns_warning(
+            "node.example.com",
+            &[ip("198.51.100.9"), ip("2001:db8::7")],
+            &declared,
+            None,
+        )
+        .unwrap();
+        assert!(w.contains("A 记录") && w.contains("198.51.100.9"), "{w}");
+        // Fully disjoint (the wrong-IP incident shape).
+        let w = acme_dns_warning(
+            "node.example.com",
+            &[ip("198.51.100.9")],
+            &declared,
+            None,
+        )
+        .unwrap();
+        assert!(w.contains("node.example.com") && w.contains("特殊拓扑"), "{w}");
+        // No records / resolution failure: warn, never silent.
+        assert!(acme_dns_warning("node.example.com", &[], &declared, None)
+            .unwrap()
+            .contains("没有 A/AAAA"));
+        assert!(acme_dns_warning(
+            "node.example.com",
+            &[],
+            &declared,
+            Some("DNS 查询超时（3 秒）"),
+        )
+        .unwrap()
+        .contains("解析失败"));
+        // Node has only IPv4 but the domain publishes AAAA:
+        // HTTP-01 validation may land on the v6 answer.
+        let v4_only = vec!["203.0.113.7".to_string()];
+        assert!(acme_dns_warning(
+            "node.example.com",
+            &[ip("203.0.113.7"), ip("2001:db8::7")],
+            &v4_only,
+            None,
+        )
+        .unwrap()
+        .contains("AAAA"));
+        // extra_ips hit (comma list + CIDR) counts as the node.
+        let with_extra = vec![
+            "203.0.113.7".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "198.51.100.9, 2001:db8:1::/48".to_string(),
+        ];
+        assert!(acme_dns_warning(
+            "node.example.com",
+            &[ip("198.51.100.9"), ip("2001:db8:1::5")],
+            &with_extra,
+            None,
+        )
+        .is_none());
+        // No declared node IP at all: say so instead of guessing.
+        let w = acme_dns_warning(
+            "node.example.com",
+            &[ip("203.0.113.7")],
+            &["node.example.org".to_string()],
+            None,
+        )
+        .unwrap();
+        assert!(w.contains("未登记"), "{w}");
+    }
+
+    #[test]
+    fn acme_dns_check_domain_scope() {
+        // Wildcard / non-ACME / IP SNI skip the precheck.
+        assert!(acme_dns_check_domain(&json!({
+            "certMode": "acme", "sni": "*.example.com",
+        }))
+        .is_none());
+        assert!(acme_dns_check_domain(&json!({
+            "certMode": "self", "sni": "node.example.com",
+        }))
+        .is_none());
+        assert!(acme_dns_check_domain(&json!({
+            "certMode": "acme", "sni": "203.0.113.7",
+        }))
+        .is_none());
+        // Trailing dot + case normalize; serverName fallback.
+        assert_eq!(
+            acme_dns_check_domain(&json!({
+                "certMode": "ACME", "serverName": "Node.Example.COM.",
+            })),
+            Some("node.example.com".to_string())
+        );
+        // Render aliases resolve to the same checked domain.
+        assert_eq!(
+            acme_dns_check_domain(&json!({
+                "cert-mode": "acme", "serverNames": ["a.example.com"],
+            })),
+            Some("a.example.com".to_string())
+        );
     }
 
     #[test]

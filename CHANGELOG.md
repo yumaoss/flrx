@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 修复 ACME 域名解析到错误 IP 时静默失败：面板新建/编辑/启用 `certMode=acme` 入站时做保存时 DNS 预检（3 秒超时、只查 DNS 不连接），域名无 A/AAAA、解析失败，或任一地址族解析结果与节点登记 IP（`server_ip`/`server_ip_v4`/`server_ip_v6`/`extra_ips`，含 CIDR）不匹配时保存照常但明确警告并列出解析结果与节点 IP（中转入口/CDN/NAT 等特殊拓扑可忽略）；agent 证书缺失上报宽限由 10 分钟缩到 2 分钟，文案提示检查解析是否指向本机；概览页「需要处理」新增 running 但带 lastError 的内核（如 ACME 未签发），不再报了看不见
+
 ## v4.3.13 (2026-12-27)
 
 - 修复 `flyx_fw` 防火墙转发链 **MSS 反向放大导致多跳中转断流**的严重缺陷：原先 `tcp option maxseg size set 1420` 会把客户端/隧道已协商好的更小 MSS（如 PPPoE / Clash TUN / IX 内网的 1228–1388）强行抬高到 1420，引发 PMTUD 黑洞和大包卡死；现修正为仅向下钳制 `tcp flags syn / syn,rst tcp option maxseg size > N tcp option maxseg size set N`（已通过真实 `nft -c` 校验）
