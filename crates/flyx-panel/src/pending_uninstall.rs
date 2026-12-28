@@ -17,7 +17,13 @@
 //! retries. A delete that does not ask for uninstall — or whose
 //! uninstall already succeeded — clears any stale tombstone for
 //! that node id in the same transaction, so a kept agent is
-//! never uninstalled by an earlier, superseded decision.
+//! never uninstalled by an earlier, superseded decision. The
+//! same applies when a live node takes over the secret again
+//! (backup-import upsert), stops matching it (secret rotation),
+//! or stops being agent-managed (switch to external): those
+//! paths clear the tombstone by the old key id in their own
+//! transaction, and the dedicated session rechecks tombstone
+//! and live-node state immediately before dispatching.
 
 use crate::master_key::MasterKey;
 use chrono::Utc;
@@ -102,6 +108,78 @@ pub fn clear_in_tx(
         params![node_id, key_id],
     )?;
     Ok(())
+}
+
+/// Drop any tombstone for exactly `key_id` inside the caller's
+/// transaction, without touching tombstones recorded for other
+/// secrets under the same node id. Used when a live node takes
+/// over (or stops matching) that secret — backup-import upsert,
+/// secret rotation, switch to external — so the superseded
+/// pending uninstall cannot later fire on an agent the operator
+/// kept. An empty key id clears nothing.
+pub fn clear_by_key_id_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    key_id: &str,
+) -> rusqlite::Result<()> {
+    if key_id.is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM pending_agent_uninstall WHERE key_id = ?1",
+        params![key_id],
+    )?;
+    Ok(())
+}
+
+/// Recheck immediately before dispatching `UninstallAgent` on the
+/// dedicated session: the tombstone must still exist and no live
+/// node row may match the secret. Between authentication and
+/// dispatch the operator may have resurrected the node (backup
+/// import), rotated its secret, or switched it to external —
+/// each clears the tombstone, and a matching live row (external
+/// included: re-registering the same secret as an external entry
+/// is also a decision to keep that machine) means the uninstall
+/// decision was superseded. Any DB error fails closed (`false`):
+/// not uninstalling is recoverable on the next reconnect,
+/// uninstalling a kept agent is not.
+pub fn still_pending_without_live_node(conn: &Connection, node_id: i64, key_id: &str) -> bool {
+    if key_id.is_empty() {
+        return false;
+    }
+    let tombstone_exists: bool = match conn.query_row(
+        "SELECT COUNT(*) FROM pending_agent_uninstall WHERE node_id = ?1 AND key_id = ?2",
+        params![node_id, key_id],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            warn!(node_id, "pending-uninstall recheck failed: {e}");
+            return false;
+        }
+    };
+    if !tombstone_exists {
+        return false;
+    }
+    // Indexed rows match on the stored key id; legacy rows with an
+    // empty key id match only when their secret hashes to it.
+    let candidates: Vec<(String, String)> = match conn
+        .prepare("SELECT COALESCE(key_id, ''), secret FROM node WHERE key_id = ?1 OR COALESCE(key_id, '') = ''")
+        .and_then(|mut stmt| {
+            stmt.query_map(params![key_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(node_id, "pending-uninstall live-node recheck failed: {e}");
+            return false;
+        }
+    };
+    !candidates.iter().any(|(stored_key_id, secret)| {
+        stored_key_id == key_id
+            || (!secret.is_empty() && ws_auth_key_id(secret) == key_id)
+    })
 }
 
 pub struct Tombstone {
@@ -233,5 +311,43 @@ mod tests {
         clear_in_tx(&tx, 5, None).unwrap();
         tx.commit().unwrap();
         assert!(lookup_by_key_id(&conn, &master(), &jwt, &prepared.key_id).is_none());
+    }
+
+    #[test]
+    fn clear_by_key_id_and_dispatch_recheck() {
+        let (pool, _jwt) = init_memory_pool("test-jwt-secret").unwrap();
+        let mut conn = pool.get().unwrap();
+        let secret = "secret-recheck-0123456789";
+        let prepared = prepare(&master(), 7, secret, "offline").unwrap();
+        let other = prepare(&master(), 8, "secret-other-0123456789", "offline").unwrap();
+        let tx = conn.transaction().unwrap();
+        record_in_tx(&tx, 7, &prepared).unwrap();
+        record_in_tx(&tx, 8, &other).unwrap();
+        tx.commit().unwrap();
+
+        // Tombstone present, no live node: dispatch may proceed.
+        assert!(still_pending_without_live_node(&conn, 7, &prepared.key_id));
+        // Wrong node id for the key: not this tombstone.
+        assert!(!still_pending_without_live_node(&conn, 8, &prepared.key_id));
+
+        // A live node row matching the secret (legacy empty key_id,
+        // external mode included) supersedes the uninstall.
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, created_time, forward_mode)
+             VALUES (9, 'n', ?1, '192.0.2.1', 0, 'external')",
+            params![secret],
+        )
+        .unwrap();
+        assert!(!still_pending_without_live_node(&conn, 7, &prepared.key_id));
+        conn.execute("DELETE FROM node WHERE id = 9", []).unwrap();
+        assert!(still_pending_without_live_node(&conn, 7, &prepared.key_id));
+
+        // Clearing by key id drops only that tombstone.
+        let tx = conn.transaction().unwrap();
+        clear_by_key_id_in_tx(&tx, &prepared.key_id).unwrap();
+        clear_by_key_id_in_tx(&tx, "").unwrap();
+        tx.commit().unwrap();
+        assert!(!still_pending_without_live_node(&conn, 7, &prepared.key_id));
+        assert!(still_pending_without_live_node(&conn, 8, &other.key_id));
     }
 }

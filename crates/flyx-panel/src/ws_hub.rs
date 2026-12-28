@@ -971,6 +971,29 @@ async fn handle_pending_uninstall_ws(
         }
     }
 
+    // Recheck right before dispatch: during the spacing wait the
+    // operator may have resurrected the node (backup import),
+    // rotated its secret, or switched it to external — each
+    // clears the tombstone — or a live node may match the secret
+    // again. Dispatching anyway would uninstall a kept agent.
+    // A DB failure also aborts (fail closed); the tombstone, if
+    // still present, retries on the next reconnect.
+    let key_id = ws_auth_key_id(&secret);
+    let still_pending = state
+        .db
+        .get()
+        .map(|conn| {
+            crate::pending_uninstall::still_pending_without_live_node(&conn, node_id, &key_id)
+        })
+        .unwrap_or(false);
+    if !still_pending {
+        info!(
+            node_id,
+            "pending uninstall superseded or unverifiable; not dispatching UninstallAgent"
+        );
+        return;
+    }
+
     if let Ok(conn) = state.db.get() {
         crate::pending_uninstall::mark_attempt(&conn, node_id);
     }

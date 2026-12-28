@@ -425,13 +425,13 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             Ok(t) => t,
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        let old_row: Option<(String, String, String, String, String, String, i64, String, i64, bool)> = tx
+        let old_row: Option<(String, String, String, String, String, String, i64, String, i64, bool, String)> = tx
             .query_row(
                 "SELECT server_ip, COALESCE(server_ip_v4, ''), COALESCE(server_ip_v6, ''),
                         COALESCE(interface_name, ''), COALESCE(tcp_listen_addr, ''),
                         COALESCE(udp_listen_addr, ''), COALESCE(traffic_reset_day, 0),
                         COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0),
-                        COALESCE(allow_private_targets, 0)
+                        COALESCE(allow_private_targets, 0), COALESCE(secret, '')
                  FROM node WHERE id = ?1",
                 params![id],
                 |r| {
@@ -446,6 +446,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                         r.get(7)?,
                         r.get(8)?,
                         r.get::<_, i64>(9)? != 0,
+                        r.get(10)?,
                     ))
                 },
             )
@@ -463,6 +464,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             old_forward_mode,
             old_probe_port,
             old_allow_private,
+            old_secret,
         )) = old_row
         else {
             return err_msg("服务器不存在");
@@ -545,7 +547,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
-        let _ = tx.execute(
+        let main_update = tx.execute(
             "UPDATE node SET name = ?1, remark = ?2, expiry_time = ?3, renewal_cycle = ?4, server_ip = ?5, server_ip_v4 = ?6, server_ip_v6 = ?7, extra_ips = ?8, port = ?9, interface_name = ?10, updated_time = ?11, forward_mode = ?12, probe_port = ?13
              WHERE id = ?14",
             params![
@@ -698,6 +700,24 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             }
         }
 
+        if new_is_external {
+            // An external entry has no managed agent: the live-node
+            // auth match disappears, so a latent pending-uninstall
+            // tombstone for this secret would fire on the kept
+            // agent's next reconnect. Clear it by the old key id in
+            // this same transaction; if either write fails, roll
+            // back instead of committing a half-switch.
+            if main_update.is_err() {
+                return err_code(-2, "切换外部入口失败，未更新");
+            }
+            if !old_secret.trim().is_empty() {
+                let old_key_id = flyx_common::crypto::ws_auth_key_id(&old_secret);
+                if crate::pending_uninstall::clear_by_key_id_in_tx(&tx, &old_key_id).is_err() {
+                    return err_code(-2, "切换外部入口失败：清除待卸载记录失败，未更新");
+                }
+            }
+        }
+
         if tx.commit().is_err() {
             return err_code(-2, "提交服务器更新失败");
         }
@@ -819,6 +839,14 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
     let info = node_delete_info(&state, id);
     let is_external = info.as_ref().map(|(ext, _)| *ext).unwrap_or(false);
     let uninstall = !is_external && bool_field(&req, &["uninstall"], false);
+    if info.is_none() && !uninstall {
+        // No row to delete: reporting success here used to clear
+        // any pending-uninstall tombstone for this id as a side
+        // effect, silently cancelling a promised uninstall.
+        // Only a delete of an existing row without uninstall may
+        // clear that residue.
+        return err_msg("服务器不存在");
+    }
     // "done" only when the agent actually accepted the uninstall;
     // a delete that never asked for one reports "none".
     let mut outcome = "none";
@@ -956,6 +984,14 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
 
     for id in ids {
         let info = node_delete_info(&state, id);
+        if info.is_none() && !uninstall {
+            // Same rule as single delete: a missing row is a
+            // failure, and its pending-uninstall tombstone (if
+            // any) must not be silently cancelled.
+            failed += 1;
+            warnings.push(format!("节点 {id}: 服务器不存在，未删除"));
+            continue;
+        }
         // External nodes have no agent: never count them pending.
         let uninstall_this =
             uninstall && !info.as_ref().map(|(ext, _)| *ext).unwrap_or(false);
@@ -1257,37 +1293,57 @@ pub async fn node_rotate_secret(
     let secret = random_token_hex(16);
     let key_id = flyx_common::crypto::ws_auth_key_id(&secret);
     let now = Utc::now().timestamp_millis();
-    let changed = {
-        let Ok(conn) = state.db.get() else {
+    {
+        let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        let is_external: bool = conn
-            .query_row(
-                "SELECT COALESCE(forward_mode, 'agent') = 'external' FROM node WHERE id = ?1",
-                params![id],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .unwrap_or(0)
-            != 0;
-        if is_external {
-            return err_msg("外部入口（无 Agent）无需轮换密钥");
-        }
+        // Rotation and clearing any latent pending-uninstall
+        // tombstone for the old secret commit together: after
+        // rotation the old agent no longer matches a live node,
+        // so a surviving tombstone would uninstall it on its
+        // next reconnect even though rotation only meant to
+        // re-key it.
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(e) => return err_code(-2, format!("轮换节点 secret 失败，未轮换: {e}")),
+        };
         // A DB failure is not "server does not exist": reporting
         // it as such hid a failed rotation behind a not-found,
         // and the caller could believe the old secret was gone.
-        match conn.execute(
+        let old_row: Option<(bool, String)> = match tx
+            .query_row(
+                "SELECT COALESCE(forward_mode, 'agent') = 'external', COALESCE(secret, '') FROM node WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, String>(1)?)),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(e) => return err_code(-2, format!("轮换节点 secret 失败，未轮换: {e}")),
+        };
+        let Some((is_external, old_secret)) = old_row else {
+            return err_msg("服务器不存在，未轮换");
+        };
+        if is_external {
+            return err_msg("外部入口（无 Agent）无需轮换密钥");
+        }
+        if let Err(e) = tx.execute(
             "UPDATE node SET secret = ?1, key_id = ?2, status = 0, updated_time = ?3 WHERE id = ?4",
             params![secret, key_id, now, id],
         ) {
-            Ok(changed) => changed,
-            Err(e) => return err_code(-2, format!("轮换节点 secret 失败，未轮换: {e}")),
+            return err_code(-2, format!("轮换节点 secret 失败，未轮换: {e}"));
         }
-    };
-    if changed == 0 {
-        return err_msg("服务器不存在，未轮换");
+        if !old_secret.trim().is_empty() {
+            let old_key_id = flyx_common::crypto::ws_auth_key_id(&old_secret);
+            if let Err(e) =
+                crate::pending_uninstall::clear_by_key_id_in_tx(&tx, &old_key_id)
+            {
+                return err_code(-2, format!("轮换节点 secret 失败，未轮换: {e}"));
+            }
+        }
+        if let Err(e) = tx.commit() {
+            return err_code(-2, format!("轮换节点 secret 失败，未轮换: {e}"));
+        }
     }
     state.ws.evict_node(id).await;
     info!(node_id = id, "node secret rotated; existing node session was evicted");
@@ -3525,6 +3581,89 @@ mod upgrade_tests {
         // External node has no agent: not counted pending.
         assert_eq!(data["pending"], 1);
         assert_eq!(tombstone_count(&state), 1);
+    }
+
+    fn seed_tombstone(state: &AppState, id: i64, secret: &str) {
+        let mut conn = state.db.get().unwrap();
+        let prepared =
+            crate::pending_uninstall::prepare(&state.master_key, id, secret, "offline").unwrap();
+        let tx = conn.transaction().unwrap();
+        crate::pending_uninstall::record_in_tx(&tx, id, &prepared).unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_missing_node_without_uninstall_keeps_tombstone() {
+        let state = delete_test_state();
+        // Pending uninstall for a node row that is already gone.
+        seed_tombstone(&state, 99, "secret-missing-99");
+        // Single delete without uninstall: error, tombstone intact
+        // (previously reported success and silently cancelled it).
+        let resp = node_delete(
+            State(state.clone()),
+            Json(json!({ "id": 99, "uninstall": false })),
+        )
+        .await;
+        assert_ne!(resp.0.code, 0);
+        assert_eq!(tombstone_count(&state), 1);
+        // Batch delete likewise counts it failed, not deleted.
+        let resp = node_batch_delete(
+            State(state.clone()),
+            Json(json!({ "ids": [99], "uninstall": false })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let data = resp.0.data.unwrap();
+        assert_eq!(data["deleted"], 0);
+        assert_eq!(data["failed"], 1);
+        assert_eq!(tombstone_count(&state), 1);
+    }
+
+    #[tokio::test]
+    async fn rotate_secret_clears_latent_tombstone() {
+        let state = delete_test_state();
+        insert_delete_test_node(&state, 5, "secret-rotate-5", false);
+        seed_tombstone(&state, 5, "secret-rotate-5");
+        let resp = node_rotate_secret(
+            State(state.clone()),
+            Extension(AuthUser {
+                user_id: 1,
+                username: "admin".into(),
+                role_id: 0,
+            }),
+            Json(json!({ "id": 5 })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        // Old secret no longer matches a live node, but its
+        // tombstone is gone: the kept agent is not uninstalled.
+        assert_eq!(tombstone_count(&state), 0);
+    }
+
+    #[tokio::test]
+    async fn switch_to_external_clears_latent_tombstone() {
+        let state = delete_test_state();
+        insert_delete_test_node(&state, 6, "secret-external-6", false);
+        seed_tombstone(&state, 6, "secret-external-6");
+        let resp = node_update(
+            State(state.clone()),
+            Json(json!({
+                "id": 6,
+                "name": "n",
+                "serverIp": "192.0.2.1",
+                "forwardMode": "external",
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        assert_eq!(tombstone_count(&state), 0);
+        let mode: String = state
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT forward_mode FROM node WHERE id = 6", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "external");
     }
 
     #[tokio::test]
