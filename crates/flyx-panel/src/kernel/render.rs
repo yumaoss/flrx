@@ -7843,7 +7843,7 @@ fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec
         "bind_interface", "routing_mark", "reuse_addr",
         "netns", "tcp_fast_open", "tcp_multi_path", "udp_fragment",
         "udp_timeout", "disable_tcp_keep_alive", "tcp_keep_alive",
-        "tcp_keep_alive_interval", "tcp_keep_alive_count",
+        "tcp_keep_alive_interval",
     ];
     // The Hysteria2/TUIC lists below additionally carry the
     // QUIC fields (option.QUICOptions).
@@ -7896,9 +7896,9 @@ fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec
         // object carries. `detour` is a DialerOptions field
         // too but stays protected (panel-managed routing), so
         // it is deliberately absent here. Likewise
-        // `tcp_keep_alive_count` is a ListenOptions field only
-        // (no DialerOptions counterpart), so the endpoint
-        // object refuses it.
+        // `tcp_keep_alive_count` exists in neither
+        // ListenOptions nor DialerOptions (round 12), so
+        // every inbound refuses it.
         ("singbox", "wireguard") => &[
             "address", "mtu", "system", "name", "workers",
             "bind_interface", "routing_mark", "reuse_addr",
@@ -11444,10 +11444,10 @@ fn kernel_version_issues(
             // it, like bind_interface/routing_mark above, so
             // WG only carries the 1.11 endpoint floor below.
             gate("reuse_addr", 12, &mut issues);
-            // ListenOptions tcp_keep_alive_count landed in
-            // 1.13; the endpoint object has no such field
-            // (whitelist-rejected there), so no WG gate.
-            gate("tcp_keep_alive_count", 13, &mut issues);
+            // Listen-side tcp_keep_alive_interval landed in
+            // 1.11 (round 12); the dial-side field (WireGuard
+            // endpoint) has the later 1.13 floor below.
+            gate("tcp_keep_alive_interval", 11, &mut issues);
         } else {
             // Endpoint-form fields: a pre-1.11 kernel renders
             // the legacy inbound, whose strict decoding refuses
@@ -11481,8 +11481,8 @@ fn kernel_version_issues(
             }
             // Dial-side floors: bind_address_no_port and
             // tcp_keep_alive_interval landed in 1.13 (the
-            // listen-side interval predates that, so its gate
-            // is WG-only); the UDP NAT fields landed in 1.14.
+            // listen-side interval landed earlier, in 1.11,
+            // gated above); the UDP NAT fields landed in 1.14.
             gate("bind_address_no_port", 13, &mut issues);
             gate("tcp_keep_alive_interval", 13, &mut issues);
             for path in ["udp_mapping", "udp_filtering", "udp_nat_max"] {
@@ -12785,7 +12785,6 @@ fn extra_nested_issues_parts(
         ("obfs.min_packet_size", "uint"),
         ("obfs.max_packet_size", "uint"),
         ("domain_resolver.rewrite_ttl", "uint"),
-        ("tcp_keep_alive_count", "uint"),
         ("udp_nat_max", "uint"),
         ("settings.userLevel", "uint"),
         ("settings.mtu", "uint"), ("settings.workers", "uint"),
@@ -27719,13 +27718,15 @@ mod tests {
                 "singbox", proto, &transport, &security, &settings, &extra,
             )
         };
-        // P2-1a: listen tcp_keep_alive_count (uint) on plain
-        // inbounds.
-        assert!(check("vless", json!({ "tcp_keep_alive_count": 9 })).is_ok());
-        assert!(check("vless", json!({ "tcp_keep_alive_count": 0 })).is_ok());
-        for bad in [json!(-1), json!("9"), json!(1.5), json!(true)] {
-            assert!(check("vless", json!({ "tcp_keep_alive_count": bad }))
-                .is_err(), "{bad}");
+        // tcp_keep_alive_count exists in neither ListenOptions
+        // nor DialerOptions (round 12): plain inbounds refuse
+        // it at save whatever the value's type.
+        for bad in [json!(9), json!(0), json!(-1), json!("9"),
+                    json!(1.5), json!(true)] {
+            let e = check("vless",
+                          json!({ "tcp_keep_alive_count": bad }))
+                .unwrap_err();
+            assert!(e.contains("tcp_keep_alive_count"), "{bad}: {e}");
         }
         // P2-1b: WG endpoint DialerOptions / UDP NAT fields
         // pass with official types; detour stays protected.
@@ -27755,9 +27756,8 @@ mod tests {
             "network_type": "wifi",
             "fallback_network_type": ["cellular", "other"]
         })).is_ok());
-        // tcp_keep_alive_count is ListenOptions only; the WG
-        // endpoint (DialerOptions) refuses even a well-typed
-        // value.
+        // tcp_keep_alive_count is in neither options struct;
+        // the WG endpoint refuses it too.
         let e = check("wireguard", json!({ "tcp_keep_alive_count": 9 }))
             .unwrap_err();
         assert!(e.contains("tcp_keep_alive_count"), "{e}");
@@ -27855,8 +27855,8 @@ mod tests {
              "1.12.0", "1.13.0"),
             ("vless", json!({ "tcp_keep_alive": "5m" }),
              "1.12.0", "1.13.0"),
-            ("vless", json!({ "tcp_keep_alive_count": 9 }),
-             "1.12.0", "1.13.0"),
+            ("vless", json!({ "tcp_keep_alive_interval": "75s" }),
+             "1.10.0", "1.11.0"),
             ("trojan", json!({ "tls": {
                 "client_authentication": "require-and-verify" } }),
              "1.12.0", "1.13.0"),
@@ -27908,11 +27908,22 @@ mod tests {
         // plain inbounds need 1.12 (case above).
         assert!(gated("wireguard", json!({ "reuse_addr": true }),
                       "1.11.0").is_empty());
-        // The tcp_keep_alive_interval 1.13 floor is dial-side
-        // only; the listen-side field is not gated there.
+        // The tcp_keep_alive_interval floors differ by side:
+        // listen 1.11 (case above: 1.10 blocked, 1.11 passes),
+        // dial (WG) 1.13 — so plain inbounds pass at 1.12
+        // while WG is still gated there (case above).
         assert!(gated("vless",
                       json!({ "tcp_keep_alive_interval": "75s" }),
                       "1.12.0").is_empty());
+        let issues = gated("vless",
+                           json!({ "tcp_keep_alive_interval": "75s" }),
+                           "1.10.0");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].contains("tcp_keep_alive_interval")
+                && issues[0].contains(">= 1.11"), "{issues:?}");
+        assert!(gated("vless",
+                      json!({ "tcp_keep_alive_interval": "75s" }),
+                      "1.11.0").is_empty());
         // P2-3: stock surface — the same tables drive the
         // precheck, so a legacy row carrying a removed
         // domain_resolver key sync-blocks there, while a WG
@@ -27953,12 +27964,25 @@ mod tests {
                 || m.contains("udp_mapping")
                 || m.contains("udp_nat_max")),
                 "{stock:?}");
-        // Listen-only tcp_keep_alive_count on a stock WG row
-        // sync-blocks (endpoint strict decoding refuses it).
+        // tcp_keep_alive_count (in neither options struct) on
+        // a stock WG row sync-blocks (strict decoding refuses
+        // it), and likewise on a stock plain row.
         ib.extra = json!({ "tcp_keep_alive_count": 9 });
         let stock = precheck_stock_issues("singbox", &ib);
         assert!(stock.iter().any(|(m, c)| *c == "sync-block"
                 && m.contains("tcp_keep_alive_count")), "{stock:?}");
+        let mut ib = sample_inbound(1, "vless");
+        ib.extra = json!({ "tcp_keep_alive_count": 9 });
+        let stock = precheck_stock_issues("singbox", &ib);
+        assert!(stock.iter().any(|(m, c)| *c == "sync-block"
+                && m.contains("tcp_keep_alive_count")), "{stock:?}");
+        let mut ib = sample_inbound(1, "wireguard");
+        ib.settings = json!({ "privateKey":
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "peerPrivateKey":
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" });
+        ib.transport = json!({ "type": "udp" });
+        ib.security = json!({ "type": "none" });
         // Mistyped stock WG dialer field sync-blocks too.
         ib.extra = json!({ "udp_nat_max": "1024" });
         let stock = precheck_stock_issues("singbox", &ib);
