@@ -738,6 +738,11 @@ export function applyPreset(
     flowVision: Boolean(preset.vision),
     flow: preset.vision ? "xtls-rprx-vision" : "",
     vlessEnc: Boolean(preset.vlessEnc),
+    acceptProxyProtocol:
+      acceptProxyProtocolAllowed({
+        kernelType: form.kernelType,
+        protocol: preset.protocol,
+      }) && form.acceptProxyProtocol,
     sni,
     certMode:
       preset.certMode ?? (form.certMode === "acme" ? "self" : form.certMode),
@@ -2840,6 +2845,18 @@ export function vlessEncHalfOn(v: string): boolean {
 /** VLESS Encryption is an Xray feature. */
 export function vlessEncAllowed(form: InboundForm): boolean {
   return form.protocol === "vless" && form.kernelType === "xray";
+}
+
+/**
+ * PROXY protocol acceptance renders into Xray streamSettings
+ * sockopt only; Xray WireGuard has no streamSettings, so the
+ * switch must not offer it there (the backend rejects
+ * xray+wireguard+acceptProxyProtocol at save/render/precheck).
+ */
+export function acceptProxyProtocolAllowed(
+  form: Pick<InboundForm, "kernelType" | "protocol">,
+): boolean {
+  return form.kernelType === "xray" && form.protocol !== "wireguard";
 }
 
 /**

@@ -2,6 +2,8 @@ use crate::db::{get_config_value, set_config_value};
 use crate::kernel::share::{
     anytls_idle_session_opt, derive_ss2022_user_psk, mieru_handshake_mode, mieru_multiplexing,
     settings_port_hopping, snell_mode, ss_subscription_users_enabled, valid_mlkem_string,
+    CERT_FINGERPRINT_KEYS, CERT_PUBLIC_KEY_FINGERPRINT_KEYS, ECH_KEYS, JLS_KEYS, RESTLS_KEYS,
+    TROJAN_SS_KEYS,
 };
 use crate::kernel::subscription::{collect_subscription_nodes, TEMPLATE_CATEGORIES};
 use crate::kernel::{
@@ -178,30 +180,13 @@ fn shadowtls_version_alias(security: &Value) -> Option<Result<i64, ()>> {
     }
     seen.map(Ok)
 }
-/// Whole-certificate SHA-256 pin spellings (share.rs
-/// `CERT_FINGERPRINT_KEYS` reads the same set).
-pub(crate) const CERT_FINGERPRINT_KEYS: &[&str] = &[
-    "certFingerprint",
-    "cert-fingerprint",
-    "certificateFingerprint",
-    "pinSHA256",
-    "pcs",
-    "certificate_sha256",
-];
-
-/// SPKI (public-key) SHA-256 pin spellings — a different hash
-/// from the whole-certificate pin above; the two must never
-/// substitute for each other (share.rs
-/// `CERT_PUBLIC_KEY_FINGERPRINT_KEYS`).
-pub(crate) const CERT_PUBLIC_KEY_FINGERPRINT_KEYS: &[&str] = &[
-    "certPublicKeyFingerprint",
-    "cert-public-key-fingerprint",
-    "cert_public_key_fingerprint",
-    "certificatePublicKeyFingerprint",
-    "certificate-public-key-sha256",
-    "tls-pubkey-sha256",
-    "certificate_public_key_sha256",
-];
+// Whole-certificate / SPKI pin spellings are imported from
+// share.rs (`CERT_FINGERPRINT_KEYS` /
+// `CERT_PUBLIC_KEY_FINGERPRINT_KEYS`) so chain rendering and
+// save-time validation read exactly the alias set subscription
+// rendering reads — a narrower local table silently dropped
+// pins stored as e.g. `cert_fingerprint` / `pin-sha256` on the
+// chain hop while subscriptions honoured them.
 
 /// Integral float (`600.0` from a YAML/JSON importer) as i64;
 /// a fractional or non-finite number is not an integer.
@@ -5880,20 +5865,25 @@ fn validate_chain_target<'a>(
         ));
     }
     // Wrapper layers a plain client outbound cannot express:
-    // restls/jls (security.restls/jls), ECH (security.ech*) and
-    // the trojan-go SS layer (settings.ssOpts). Subscription
-    // rendering skips/formats-around these; a chain hop that
-    // silently dropped the wrapper would dial the bare protocol
-    // into a wrapped port (or leak the inner SNI for ECH).
+    // restls/jls, ECH and the trojan-go SS layer, under every
+    // alias share.rs reads (RESTLS_KEYS / JLS_KEYS / ECH_KEYS /
+    // TROJAN_SS_KEYS, imported so the sets cannot drift — an
+    // `ech_opts` / `restlsOpts` / `ss_opts` spelling previously
+    // slipped past here while subscriptions honoured it).
+    // Subscription rendering skips/formats-around these; a chain
+    // hop that silently dropped the wrapper would dial the bare
+    // protocol into a wrapped port (or leak the inner SNI for
+    // ECH). An empty object still counts: share.rs treats
+    // `ech: {}` as enabled ECH and `restls: {}` / `ss_opts: {}`
+    // as a malformed wrapper that must skip, never strip; only
+    // an explicit enabled/enable=false is a clean disable.
     let wrapper_present = |obj: &Value, keys: &[&str]| -> bool {
         keys.iter().any(|k| match obj.get(*k) {
             None | Some(Value::Null) => false,
             Some(Value::Object(map)) => {
-                !map.is_empty()
-                    && setting_bool(&Value::Object(map.clone()), "enabled")
-                        .ok()
-                        .flatten()
-                        != Some(false)
+                let probe = Value::Object(map.clone());
+                setting_bool(&probe, "enabled").ok().flatten() != Some(false)
+                    && setting_bool(&probe, "enable").ok().flatten() != Some(false)
             }
             Some(Value::String(t)) => !t.trim().is_empty(),
             Some(Value::Bool(b)) => *b,
@@ -5901,9 +5891,9 @@ fn validate_chain_target<'a>(
         })
     };
     for (keys, label) in [
-        (&["restls"][..], "restls"),
-        (&["jls"][..], "jls"),
-        (&["ech", "echOpts", "ech-opts"][..], "ECH"),
+        (RESTLS_KEYS, "restls"),
+        (JLS_KEYS, "jls"),
+        (ECH_KEYS, "ECH"),
     ] {
         if wrapper_present(&t.security, keys) {
             return Err(anyhow!(
@@ -5912,7 +5902,7 @@ fn validate_chain_target<'a>(
             ));
         }
     }
-    if proto == "trojan" && wrapper_present(&t.settings, &["ssOpts", "ss-opts"]) {
+    if proto == "trojan" && wrapper_present(&t.settings, TROJAN_SS_KEYS) {
         return Err(anyhow!(
             "入站 {src_id} 链式代理目标入站 {target_id}（{}）启用了 trojan ss-opts（SS 层），链式出站无法表达该层，拒绝静默丢弃后直连；请改选无 ss-opts 的目标",
             t.name
@@ -9317,9 +9307,28 @@ pub fn validate_inbound_settings(
             "settings.fallback/fallbackForAlpn 仅支持 sing-box Trojan/AnyTLS 入站，当前 {kernel_type}/{proto} 请删除"
         ));
     }
-    // udp=false must not be re-opened through advanced extra.
+    // udp=false must not be re-opened through advanced extra:
+    // sing-box top-level `network`, Xray SS `settings.network`
+    // and Xray socks `settings.udp` all merge over the rendered
+    // UDP gate.
     if !setting_bool_or(settings, "udp", true) {
-        if let Some(network) = extra_obj_for_fb.get("network") {
+        let extra_settings = extra_obj_for_fb.get("settings");
+        if extra_settings
+            .and_then(|v| v.get("udp"))
+            .is_some_and(|v| v.as_bool() == Some(true))
+        {
+            return Err(
+                "udp=false 与高级配置 settings.udp=true 冲突，请删除高级配置 settings.udp 或开启 udp"
+                    .into(),
+            );
+        }
+        for network in [
+            extra_obj_for_fb.get("network"),
+            extra_settings.and_then(|v| v.get("network")),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let text = match network {
                 Value::String(t) => t.clone(),
                 Value::Array(items) => items
@@ -9334,7 +9343,7 @@ pub fn validate_inbound_settings(
                 .any(|n| n.trim().eq_ignore_ascii_case("udp"))
             {
                 return Err(
-                    "udp=false 与高级配置 network 含 udp 冲突，请删除高级配置 network 或开启 udp"
+                    "udp=false 与高级配置 network/settings.network 含 udp 冲突，请删除高级配置 network 或开启 udp"
                         .into(),
                 );
             }
@@ -10210,6 +10219,20 @@ fn validate_inbound_combo_parts(
     // authority/multi_mode field).
     validate_transport_fields(&kernel_type, &net, transport)
         .map_err(|e| format!("{ctx}{e}"))?;
+    // Nested advanced-extra closure: sing-box unknown/mistyped
+    // nested fields (strict decoding refuses the whole config),
+    // Xray settings/streamSettings parent unknowns and
+    // inapplicable streamSettings sub-blocks, and a sing-box
+    // tls block on security=none are save/render errors, not
+    // precheck-only notices (extra_nested_issues_parts).
+    if let Some((issue, _)) = extra_nested_issues_parts(
+        &kernel_type, &proto, &net, &sec, extra,
+    )
+    .into_iter()
+    .find(|(_, blocking)| *blocking)
+    {
+        return Err(format!("{ctx}{issue}"));
+    }
     if matches!(proto.as_str(), "hysteria2" | "tuic" | "wireguard") && mux_port > 0 {
         return Err(format!(
             "{ctx}{} 是 UDP 协议，不支持 TCP SNI mux，请取消 mux 端口",
@@ -10570,18 +10593,39 @@ fn validate_inbound_combo_parts(
     Ok(())
 }
 
+/// Why acceptProxyProtocol cannot take effect on this
+/// kernel x protocol, if it cannot: it renders only into Xray
+/// streamSettings sockopt, and Xray WireGuard has no
+/// streamSettings at all (its own UDP transport), so the flag
+/// would be stored and silently do nothing there too while the
+/// operator expects PROXY headers to be consumed. Save
+/// (routes), render and the stock precheck share this wording.
+pub(crate) fn accept_proxy_protocol_issue(
+    kernel_type: &str,
+    protocol: &str,
+) -> Option<String> {
+    let kernel_norm = kernel_type.trim().to_ascii_lowercase();
+    let proto = protocol.trim().to_ascii_lowercase();
+    if kernel_norm != "xray" {
+        Some(format!(
+            "acceptProxyProtocol（PROXY protocol 接受）仅支持 Xray 内核，当前内核 {kernel_norm} 不会生效，请关闭该选项或改用 Xray 内核"
+        ))
+    } else if proto == "wireguard" {
+        Some(
+            "acceptProxyProtocol（PROXY protocol 接受）不支持 WireGuard 入站（Xray WireGuard 无 streamSettings，该选项不会生效），请关闭该选项"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
 /// Render-time combo check for a stored inbound row.
 pub fn validate_inbound_combo(kernel_type: &str, ib: &InboundRow) -> Result<()> {
-    // acceptProxyProtocol renders only into Xray streamSettings
-    // sockopt; on any other kernel the flag would be stored and
-    // silently do nothing while the operator expects PROXY
-    // headers to be consumed.
-    let kernel_norm = kernel_type.trim().to_ascii_lowercase();
-    if ib.accept_proxy_protocol && kernel_norm != "xray" {
-        return Err(anyhow!(
-            "入站 {} acceptProxyProtocol（PROXY protocol 接受）仅支持 Xray 内核，当前内核 {kernel_norm} 不会生效，请关闭该选项或改用 Xray 内核",
-            ib.id
-        ));
+    if ib.accept_proxy_protocol {
+        if let Some(issue) = accept_proxy_protocol_issue(kernel_type, &ib.protocol) {
+            return Err(anyhow!("入站 {} {issue}", ib.id));
+        }
     }
     validate_inbound_combo_parts(
         kernel_type,
@@ -10694,6 +10738,16 @@ fn combo_collect_issues(kernel_type: &str, ib: &InboundRow) -> Vec<String> {
     }
     if let Err(e) = validate_transport_fields(&kernel_type, &net, transport) {
         push(&mut issues, format!("{ctx}{e}"));
+    }
+    // Every blocking nested-extra issue in one pass (the
+    // authoritative check above stops at the first); wording
+    // matches precheck_stock_issues so the precheck dedupes.
+    for (issue, blocking) in
+        extra_nested_issues_parts(&kernel_type, &proto, &net, &sec, extra)
+    {
+        if blocking {
+            push(&mut issues, format!("{ctx}{issue}"));
+        }
     }
     if proto == "hysteria2" && ib.mux_port > 0 {
         push(
@@ -11127,48 +11181,86 @@ fn kernel_version_issues(
 
 /// Nested advanced-extra keys/types the top-level check cannot
 /// see: `tls.bogus`, `transport.bogus`, `multiplex.bogus`,
-/// `streamSettings.wsSettings.bogus`, a string where a bool
-/// belongs, ... sing-box strict decoding refuses the whole
-/// config for unknown nested fields (start-failure); Xray
-/// ignores them (the operator's intent silently does nothing
-/// — notice). Known-key tables are generous (kernel fields
-/// the panel does not model are legitimate extra), and
-/// protected paths are already sync-blocks via the combo
-/// check, so they are skipped here.
-fn extra_nested_issues(
+/// `settings.bogus`, `streamSettings.wsSettings` on a TCP
+/// inbound, a string where a bool belongs, ... Returns
+/// `(message, blocking)` pairs with no inbound prefix.
+///
+/// Blocking (save/render reject, precheck sync-block):
+/// - sing-box: every unknown/mistyped nested field — strict
+///   decoding refuses the whole config for it, so it can never
+///   be a working expert channel; plus a `tls` block on a
+///   security=none inbound (the panel renders/shares it as
+///   plaintext while the merged block changes the sing-box
+///   inbound), a `tls.reality` block on security=tls, and
+///   transport fields for a different transport than the
+///   inbound's (strict decoding refuses those too).
+/// - Xray: unknown keys at the `settings` / `streamSettings`
+///   parent level (per-protocol settings table below),
+///   streamSettings sub-blocks that do not apply to this
+///   transport/security (a TCP inbound's `wsSettings`, a
+///   security=none inbound's `tlsSettings`, ...), and mistyped
+///   known fields (the kernel decoder refuses those).
+///
+/// Non-blocking (precheck notice only): deeper Xray unknown
+/// keys inside an applicable sub-block (`wsSettings.bogus`) —
+/// Xray ignores them and the known-key tables cannot prove a
+/// newer kernel field is not legitimate there. Known-key
+/// tables are generous (kernel fields the panel does not model
+/// are legitimate extra), and protected paths are already
+/// sync-blocks via the combo check, so they are skipped here.
+/// An empty-object / null inapplicable sub-block is a harmless
+/// placeholder and is not reported.
+fn extra_nested_issues_parts(
     kernel_type: &str,
-    ib: &InboundRow,
-) -> Vec<(String, &'static str)> {
-    let category: &'static str = if kernel_type == "singbox" {
-        "start-failure"
-    } else {
-        "notice"
-    };
-    let extra_obj = normalize_extra(&ib.extra);
+    protocol: &str,
+    net: &str,
+    sec: &str,
+    extra: &Value,
+) -> Vec<(String, bool)> {
+    let kernel_type = kernel_type.trim().to_ascii_lowercase();
+    let proto = protocol.trim().to_ascii_lowercase();
+    let net = normalize_net(net);
+    let sec = sec.trim().to_ascii_lowercase();
+    let extra_obj = normalize_extra(extra);
     let Some(obj) = extra_obj.as_object() else {
         return Vec::new();
+    };
+    // Xray inbound `settings` fields per protocol (protected
+    // identity/credential keys are skipped by the caller loop,
+    // so only the expert-channel remainder is listed, plus
+    // fallbacks/address/network forms other checks validate).
+    let xray_settings_keys: &[&str] = match proto.as_str() {
+        "vless" => &["fallbacks", "testpre", "testseed", "userLevel"],
+        "vmess" => &["detour", "userLevel"],
+        "trojan" => &["fallbacks", "userLevel"],
+        "shadowsocks" => &["network", "ivCheck", "userLevel"],
+        "socks" => &["udp", "ip", "userLevel"],
+        "http" => &["allowTransparent", "userLevel"],
+        "wireguard" => &["address", "mtu", "workers"],
+        _ => &[],
     };
     // (parent path, known child keys)
     let tables: &[(&str, &[&str])] = if kernel_type == "singbox" {
         &[
-            ("tls", &["enabled", "server_name", "alpn", "insecure", "certificate_path", "key_path", "certificate", "key", "utls", "reality", "acme", "ech", "min_version", "max_version", "cipher_suites", "curve_preferences", "client_authentication", "client_certificate", "client_certificate_path", "kernel_tx", "kernel_rx", "handshake_timeout"]),
+            ("tls", &["enabled", "server_name", "alpn", "insecure", "certificate_path", "key_path", "certificate", "key", "certificate_provider", "utls", "reality", "acme", "ech", "min_version", "max_version", "cipher_suites", "curve_preferences", "client_authentication", "client_certificate", "client_certificate_path", "kernel_tx", "kernel_rx", "handshake_timeout"]),
             ("tls.utls", &["enabled", "fingerprint"]),
             ("tls.reality", &["enabled", "handshake", "private_key", "short_id", "max_time_difference"]),
             ("tls.reality.handshake", &["server", "server_port"]),
             ("tls.acme", &["domain", "email", "data_directory", "default_server_name", "disable_http_challenge", "disable_tls_alpn_challenge", "alternative_http_port", "alternative_tls_port", "external_account", "dns01_challenge"]),
             ("tls.acme.dns01_challenge", &["provider", "api_token", "access_key_id", "access_key_secret", "zone_token", "ttl", "propagation_delay", "propagation_timeout", "resolvers", "override_domain"]),
             ("tls.ech", &["enabled", "config", "config_path", "query_server_name"]),
-            ("transport", &["type", "path", "host", "headers", "max_early_data", "early_data_header_name", "service_name", "method", "idle_timeout", "ping_timeout"]),
+            ("transport", &["type", "path", "host", "headers", "max_early_data", "early_data_header_name", "service_name", "method", "idle_timeout", "ping_timeout", "permit_without_stream"]),
             ("multiplex", &["enabled", "protocol", "padding", "brutal", "max_connections", "min_streams", "max_streams"]),
             ("multiplex.brutal", &["enabled", "up_mbps", "down_mbps"]),
             ("obfs", &["type", "password", "min_packet_size", "max_packet_size"]),
             ("udp_over_tcp", &["enabled", "version"]),
             ("domain_resolver", &["server", "server_port", "strategy", "detour", "client_subnet", "disable_cache", "disable_expire", "rewrite_ttl"]),
         ]
-    } else {
+    } else if kernel_type == "xray" {
         &[
-            ("streamSettings", &["network", "security", "tlsSettings", "realitySettings", "wsSettings", "grpcSettings", "xhttpSettings", "httpupgradeSettings", "tcpSettings", "kcpSettings", "quicSettings", "sockopt", "dsSettings"]),
-            ("streamSettings.tlsSettings", &["serverName", "alpn", "certificates", "allowInsecure", "fingerprint", "echConfigList", "echForceQuery", "echSockopt", "pinnedPeerCertSha256", "verifyPeerCertByName", "enableSessionResumption", "disableSystemRoot", "masterKeyLog", "rejectUnknownSni"]),
+            ("settings", xray_settings_keys),
+            ("streamSettings", &["network", "security", "tlsSettings", "realitySettings", "wsSettings", "grpcSettings", "xhttpSettings", "httpupgradeSettings", "tcpSettings", "kcpSettings", "quicSettings", "sockopt", "dsSettings", "finalmask"]),
+            ("streamSettings.tlsSettings", &["serverName", "alpn", "certificates", "allowInsecure", "fingerprint", "echConfigList", "echForceQuery", "echSockopt", "pinnedPeerCertSha256", "verifyPeerCertByName", "enableSessionResumption", "disableSystemRoot", "masterKeyLog", "rejectUnknownSni", "minVersion", "maxVersion", "cipherSuites"]),
             ("streamSettings.realitySettings", &["show", "dest", "xver", "serverNames", "privateKey", "shortIds", "minClientVer", "maxClientVer", "maxTimeDiff", "spiderX", "mldsa65Seed"]),
             ("streamSettings.wsSettings", &["path", "host", "headers", "maxEarlyData", "acceptProxyProtocol", "heartbeatPeriod"]),
             ("streamSettings.grpcSettings", &["serviceName", "multiMode", "authority", "idle_timeout", "health_check_timeout", "permit_without_stream", "initial_windows_size", "user_agent"]),
@@ -11179,6 +11271,8 @@ fn extra_nested_issues(
             ("sniffing", &["enabled", "destOverride", "metadataOnly", "routeOnly", "domainsExcluded", "ipsExcluded", "fakeDns"]),
             ("allocate", &["strategy", "refresh", "concurrency"]),
         ]
+    } else {
+        return Vec::new();
     };
     let lookup = |path: &str| -> Option<&Value> {
         let mut cur = &extra_obj;
@@ -11187,29 +11281,182 @@ fn extra_nested_issues(
         }
         Some(cur)
     };
-    let mut issues: Vec<(String, &'static str)> = Vec::new();
+    let mut issues: Vec<(String, bool)> = Vec::new();
     for (parent, known) in tables {
-        let Some(map) = lookup(parent).and_then(|v| v.as_object()) else {
+        let Some(value) = lookup(parent) else {
             continue;
         };
-        for key in map.keys() {
+        if value.is_null() {
+            continue;
+        }
+        let Some(map) = value.as_object() else {
+            // A scalar/array where the kernel expects an object
+            // replaces the rendered block on merge and the
+            // kernel decoder refuses the whole config.
+            if !extra_path_protected(parent) {
+                issues.push((
+                    format!(
+                        "高级配置 {parent} 必须是 JSON 对象（当前类型为 {}），内核会拒绝该配置，请删除或修正",
+                        value_type_name(value)
+                    ),
+                    true,
+                ));
+            }
+            continue;
+        };
+        for (key, child_value) in map {
             let child = format!("{parent}.{key}");
             if extra_path_protected(&child) {
                 continue;
             }
             if !known.contains(&key.as_str()) {
+                // Xray ignores a null unknown field; sing-box
+                // strict decoding refuses it either way.
+                if kernel_type == "xray" && child_value.is_null() {
+                    continue;
+                }
+                let blocking = kernel_type == "singbox"
+                    || matches!(*parent, "settings" | "streamSettings");
                 issues.push((
                     format!(
-                        "入站 {} 高级配置含未知嵌套字段 {child}，{}，请删除或修正拼写",
-                        ib.id,
+                        "高级配置含未知嵌套字段 {child}，{}，请删除或修正拼写",
                         if kernel_type == "singbox" {
                             "sing-box 严格解码会拒绝整个配置"
                         } else {
                             "Xray 多半会忽略它（不会生效）"
                         }
                     ),
-                    category,
+                    blocking,
                 ));
+            }
+        }
+    }
+    // Inapplicable sub-blocks: known fields, wrong inbound.
+    let nonempty_block = |value: Option<&Value>| -> bool {
+        match value {
+            None | Some(Value::Null) => false,
+            Some(Value::Object(map)) => !map.is_empty(),
+            Some(_) => true,
+        }
+    };
+    if kernel_type == "xray" {
+        for (sub, applies) in [
+            ("wsSettings", net == "ws"),
+            ("grpcSettings", net == "grpc"),
+            ("xhttpSettings", net == "xhttp"),
+            ("httpupgradeSettings", net == "httpupgrade"),
+            ("tcpSettings", net == "tcp" || net.is_empty()),
+            ("kcpSettings", net == "kcp"),
+            ("quicSettings", net == "quic"),
+            ("dsSettings", net == "ds"),
+            ("tlsSettings", sec == "tls"),
+            ("realitySettings", sec == "reality"),
+        ] {
+            if !applies
+                && nonempty_block(
+                    extra_obj
+                        .get("streamSettings")
+                        .and_then(|s| s.get(sub)),
+                )
+            {
+                issues.push((
+                    format!(
+                        "高级配置 streamSettings.{sub} 不适用于当前入站（transport={} security={}），Xray 会忽略该子块（不会生效），请删除该字段",
+                        if net.is_empty() { "tcp" } else { &net },
+                        if sec.is_empty() { "none" } else { &sec },
+                    ),
+                    true,
+                ));
+            }
+        }
+    }
+    if kernel_type == "singbox" {
+        // A tls block on a security=none inbound: the panel
+        // renders and shares the inbound as plaintext, so the
+        // merged block either does nothing or silently turns
+        // the sing-box inbound into a TLS one clients were not
+        // told about. (tls.enabled itself is a protected path;
+        // this catches the rest of the block, e.g. http +
+        // security=none + extra tls.alpn.)
+        if matches!(proto.as_str(), "vless" | "vmess" | "trojan" | "http")
+            && matches!(sec.as_str(), "none" | "")
+            && nonempty_block(extra_obj.get("tls"))
+        {
+            issues.push((
+                "高级配置 tls 块不适用于 security=none 入站（面板按无 TLS 渲染与分享，该块不会按预期生效），请删除高级配置 tls 或改 security=tls"
+                    .to_string(),
+                true,
+            ));
+        }
+        // tls.reality on a plain-TLS inbound (an explicit
+        // enabled=false placeholder is a clean disable).
+        if sec == "tls" {
+            if let Some(reality) =
+                extra_obj.get("tls").and_then(|t| t.get("reality"))
+            {
+                let disabled_only = reality.as_object().is_some_and(|map| {
+                    map.len() == 1
+                        && setting_bool(reality, "enabled").ok().flatten()
+                            == Some(false)
+                });
+                if nonempty_block(Some(reality)) && !disabled_only {
+                    issues.push((
+                        "高级配置 tls.reality 不适用于 security=tls 入站，请删除该字段或改 security=reality"
+                            .to_string(),
+                        true,
+                    ));
+                }
+            }
+        }
+        // Transport fields for a different transport than the
+        // inbound's: sing-box decodes the transport object as
+        // the declared type and strict decoding refuses the
+        // foreign fields. Keys outside the union table are
+        // already reported above; this names the union keys
+        // that belong to another transport.
+        if matches!(proto.as_str(), "vless" | "vmess" | "trojan") {
+            if let Some(transport) =
+                extra_obj.get("transport").and_then(|t| t.as_object())
+            {
+                let allowed: &[&str] = match net.as_str() {
+                    "ws" => &[
+                        "type", "path", "headers", "max_early_data",
+                        "early_data_header_name",
+                    ],
+                    "grpc" => &[
+                        "type", "service_name", "idle_timeout",
+                        "ping_timeout", "permit_without_stream",
+                    ],
+                    "httpupgrade" => &["type", "path", "host", "headers"],
+                    "http" => &[
+                        "type", "host", "path", "method", "headers",
+                        "idle_timeout", "ping_timeout",
+                    ],
+                    _ => &["type"],
+                };
+                for key in transport.keys() {
+                    let child = format!("transport.{key}");
+                    if extra_path_protected(&child)
+                        || allowed.contains(&key.as_str())
+                    {
+                        continue;
+                    }
+                    // Unknown union keys already reported above.
+                    let union_known = tables
+                        .iter()
+                        .find(|(parent, _)| *parent == "transport")
+                        .is_some_and(|(_, known)| known.contains(&key.as_str()));
+                    if !union_known {
+                        continue;
+                    }
+                    issues.push((
+                        format!(
+                            "高级配置 {child} 不适用于 transport={} 入站，sing-box 严格解码会拒绝整个配置，请删除该字段",
+                            if net.is_empty() { "tcp" } else { &net },
+                        ),
+                        true,
+                    ));
+                }
             }
         }
     }
@@ -11224,6 +11471,10 @@ fn extra_nested_issues(
         ("streamSettings.realitySettings.show", "bool"),
         ("streamSettings.grpcSettings.multiMode", "bool"),
         ("streamSettings.sockopt.tcpFastOpen", "bool"),
+        ("streamSettings.wsSettings.acceptProxyProtocol", "bool"),
+        ("streamSettings.httpupgradeSettings.acceptProxyProtocol", "bool"),
+        ("streamSettings.tcpSettings.acceptProxyProtocol", "bool"),
+        ("streamSettings.tlsSettings.rejectUnknownSni", "bool"),
         ("tls.server_name", "string"), ("transport.type", "string"),
         ("transport.path", "string"), ("transport.service_name", "string"),
         ("multiplex.protocol", "string"), ("obfs.type", "string"),
@@ -11250,8 +11501,7 @@ fn extra_nested_issues(
         if !ok {
             issues.push((
                 format!(
-                    "入站 {} 高级配置 {path} 类型不合法（应为 {}，当前类型为 {}），内核可能拒绝该配置",
-                    ib.id,
+                    "高级配置 {path} 类型不合法（应为 {}，当前类型为 {}），内核会拒绝该配置",
                     match *want {
                         "bool" => "布尔值",
                         "string" => "字符串",
@@ -11260,7 +11510,7 @@ fn extra_nested_issues(
                     },
                     value_type_name(value)
                 ),
-                category,
+                true,
             ));
         }
     }
@@ -11270,16 +11520,46 @@ fn extra_nested_issues(
             if !v.is_string() {
                 issues.push((
                     format!(
-                        "入站 {} 高级配置 extra_headers.{k} 必须是字符串（当前类型为 {}）",
-                        ib.id,
+                        "高级配置 extra_headers.{k} 必须是字符串（当前类型为 {}）",
                         value_type_name(v)
                     ),
-                    category,
+                    true,
                 ));
             }
         }
     }
     issues
+}
+
+/// Precheck form of `extra_nested_issues_parts`: blocking
+/// issues are sync-blocks (save/render reject them with the
+/// identical wording), the rest stay notices.
+fn extra_nested_issues(
+    kernel_type: &str,
+    ib: &InboundRow,
+) -> Vec<(String, &'static str)> {
+    let proto = ib.protocol.trim().to_ascii_lowercase();
+    let net = ib
+        .transport
+        .get("type")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| default_transport(&proto));
+    let sec = ib
+        .security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or("none");
+    extra_nested_issues_parts(kernel_type, &proto, net, sec, &ib.extra)
+        .into_iter()
+        .map(|(reason, blocking)| {
+            (
+                format!("入站 {} {reason}", ib.id),
+                if blocking { "sync-block" } else { "notice" },
+            )
+        })
+        .collect()
 }
 
 fn precheck_stock_issues(kernel_type: &str, ib: &InboundRow) -> Vec<(String, &'static str)> {
@@ -11408,14 +11688,10 @@ fn precheck_stock_issues(kernel_type: &str, ib: &InboundRow) -> Vec<(String, &'s
             push(heal_notice("ShadowTLS 密码"), "notice");
         }
     }
-    if ib.accept_proxy_protocol && kernel_type != "xray" {
-        push(
-            format!(
-                "入站 {} acceptProxyProtocol（PROXY protocol 接受）仅支持 Xray 内核，当前内核 {kernel_type} 不会生效，请关闭该选项或改用 Xray 内核",
-                ib.id
-            ),
-            "sync-block",
-        );
+    if ib.accept_proxy_protocol {
+        if let Some(issue) = accept_proxy_protocol_issue(kernel_type, &proto) {
+            push(format!("入站 {} {issue}", ib.id), "sync-block");
+        }
     }
     // Whitelist entries render rejects (malformed / /0). Each
     // bad entry is indexed so identical errors on several
@@ -22879,6 +23155,45 @@ mod tests {
                 json!({ "ssOpts": { "enabled": true, "method": "aes-128-gcm", "password": "x" } }),
                 "ss-opts",
             ),
+            // Alias spellings share.rs reads must not slip past
+            // the chain check (ech_opts / restlsOpts / jls-opts /
+            // ss_opts), and an empty wrapper object is still a
+            // wrapper (share.rs: ech {} is enabled, restls {} is
+            // malformed — both skip, never strip).
+            (
+                "vless",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
+                        "ech_opts": { "enabled": true, "config": "abc" } }),
+                json!({}),
+                "ECH",
+            ),
+            (
+                "vless",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
+                        "ech": {} }),
+                json!({}),
+                "ECH",
+            ),
+            (
+                "trojan",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
+                        "restlsOpts": { "password": "x" } }),
+                json!({}),
+                "restls",
+            ),
+            (
+                "trojan",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
+                        "jls_opts": { "username": "u", "password": "x" } }),
+                json!({}),
+                "jls",
+            ),
+            (
+                "trojan",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" }),
+                json!({ "ss_opts": { "enabled": true, "method": "aes-128-gcm", "password": "x" } }),
+                "ss-opts",
+            ),
             (
                 "hysteria2",
                 json!({ "type": "reality", "sni": "a.example.com" }),
@@ -22905,6 +23220,29 @@ mod tests {
             let e = expect_err(validate_chain_target(&chain, 1, "singbox", 2));
             assert!(e.contains(needle), "{proto}: {e}");
         }
+        // Explicitly disabled wrappers (enabled/enable=false,
+        // any alias) are a clean disable and chain fine.
+        for security in [
+            json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
+                    "ech_opts": { "enabled": false } }),
+            json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
+                    "restls-opts": { "enable": false, "password": "x" } }),
+        ] {
+            let mut t = sample_target(2, "trojan", 1);
+            t.security = security;
+            let chain = ChainCtx::from_targets(vec![t], admin_cred());
+            assert!(
+                validate_chain_target(&chain, 1, "singbox", 2).is_ok(),
+                "{}",
+                chain.targets[&2].security
+            );
+        }
+        let mut t = sample_target(2, "trojan", 1);
+        t.security =
+            json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
+        t.settings = json!({ "ss_opts": { "enabled": false } });
+        let chain = ChainCtx::from_targets(vec![t], admin_cred());
+        assert!(validate_chain_target(&chain, 1, "singbox", 2).is_ok());
         // Chained Hysteria2 outbound must NOT emit inbound-only ignore_client_bandwidth.
         let mut t = sample_target(2, "hysteria2", 1);
         t.security = json!({ "type": "tls", "sni": "a.example.com", "certMode": "self" });
@@ -23027,8 +23365,8 @@ mod tests {
         assert!(has("第 1 条白名单", "sync-block"), "{issues:#?}");
         assert!(has("第 2 条白名单", "sync-block"), "{issues:#?}");
         assert!(has("第 3 条白名单", "sync-block"), "{issues:#?}");
-        assert!(has("tls.bogus", "start-failure"), "{issues:#?}");
-        assert!(has("multiplex.padding 类型不合法", "start-failure"), "{issues:#?}");
+        assert!(has("tls.bogus", "sync-block"), "{issues:#?}");
+        assert!(has("multiplex.padding 类型不合法", "sync-block"), "{issues:#?}");
         // Empty settings UUID is a dead field, not a heal event.
         assert!(!issues.iter().any(|(r, _)| r.contains("UUID为空")), "{issues:#?}");
 
@@ -23346,6 +23684,243 @@ mod tests {
         assert!(!precheck_stock_issues("xray", &ib)
             .iter()
             .any(|(r, _)| r.contains("acceptProxyProtocol")));
+        // Xray WireGuard has no streamSettings: the flag would
+        // silently do nothing there too — save/render/precheck
+        // all reject it, flag off passes.
+        let mut wg = sample_inbound(2, "wireguard");
+        wg.settings = json!({
+            "privateKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        });
+        wg.accept_proxy_protocol = true;
+        let e = validate_inbound_combo("xray", &wg).unwrap_err();
+        assert!(e.to_string().contains("WireGuard"), "{e}");
+        assert!(precheck_stock_issues("xray", &wg)
+            .iter()
+            .any(|(r, c)| r.contains("acceptProxyProtocol") && *c == "sync-block"));
+        assert!(accept_proxy_protocol_issue("xray", "wireguard").is_some());
+        assert!(accept_proxy_protocol_issue("xray", "vless").is_none());
+        wg.accept_proxy_protocol = false;
+        assert!(validate_inbound_combo("xray", &wg).is_ok());
+    }
+
+    #[test]
+    fn cert_fingerprint_aliases_shared_with_share() {
+        // Every whole-certificate pin spelling share.rs reads
+        // (12) is validated and chain-pinned under the same
+        // table: a pin stored as cert_fingerprint / pin-sha256
+        // must not be honoured by subscriptions yet dropped by
+        // the chain hop or waved through save validation.
+        assert_eq!(CERT_FINGERPRINT_KEYS.len(), 12);
+        let pin = "ab".repeat(32);
+        for key in CERT_FINGERPRINT_KEYS {
+            let mut security = json!({ "type": "tls", "sni": "a.example.com" });
+            security[*key] = json!(pin);
+            assert!(
+                validate_cert_fingerprint_fields(&security).is_ok(),
+                "{key}"
+            );
+            let mut t = sample_target(2, "trojan", 1);
+            t.security = security;
+            let (whole, _) = chain_cert_pins(1, &t).unwrap();
+            assert_eq!(whole.as_deref(), Some(pin.as_str()), "{key}");
+            // Garbage under any alias errors instead of riding
+            // along unread.
+            let mut bad = json!({});
+            bad[*key] = json!("not-a-pin");
+            assert!(validate_cert_fingerprint_fields(&bad).is_err(), "{key}");
+            let mut t = sample_target(2, "trojan", 1);
+            t.security = bad;
+            assert!(chain_cert_pins(1, &t).is_err(), "{key}");
+        }
+        // Two aliases naming different pins conflict.
+        assert!(validate_cert_fingerprint_fields(&json!({
+            "cert_fingerprint": pin, "pin-sha256": "cd".repeat(32)
+        }))
+        .is_err());
+        let mut t = sample_target(2, "trojan", 1);
+        t.security = json!({
+            "serverCertFingerprint": pin,
+            "tls-cert-sha256": "cd".repeat(32)
+        });
+        assert!(chain_cert_pins(1, &t).is_err());
+    }
+
+    #[test]
+    fn extra_nested_unknown_rejected_at_save_and_render() {
+        let check = |kernel: &str,
+                     proto: &str,
+                     transport: Value,
+                     security: Value,
+                     settings: Value,
+                     extra: Value| {
+            validate_inbound_combo_pub(
+                kernel, proto, &transport, &security, &settings, &extra,
+            )
+        };
+        let tcp = json!({ "type": "tcp" });
+        let none = json!({ "type": "none" });
+        let tls = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
+        // sing-box nested unknown / mistyped: strict decoding
+        // would refuse the whole config, so save rejects it.
+        for extra in [
+            json!({ "tls": { "bogus": 1 } }),
+            json!({ "tls": { "utls": { "bogus": 1 } } }),
+            json!({ "multiplex": { "padding": "yes" } }),
+            json!({ "transport": { "bogus": 1 } }),
+        ] {
+            let e = check(
+                "singbox", "vless", json!({ "type": "ws", "path": "/ws" }),
+                tls.clone(), json!({}), extra.clone(),
+            )
+            .unwrap_err();
+            assert!(e.contains("高级配置"), "{extra}: {e}");
+        }
+        // sing-box transport fields for another transport, and a
+        // transport block on a TCP inbound.
+        let e = check(
+            "singbox", "vless", json!({ "type": "ws", "path": "/ws" }),
+            tls.clone(), json!({}),
+            json!({ "transport": { "service_name": "svc" } }),
+        )
+        .unwrap_err();
+        assert!(e.contains("transport.service_name"), "{e}");
+        let e = check(
+            "singbox", "vless", tcp.clone(), tls.clone(), json!({}),
+            json!({ "transport": { "path": "/ws" } }),
+        )
+        .unwrap_err();
+        assert!(e.contains("transport.path"), "{e}");
+        // sing-box http + security=none + extra tls block (and
+        // the same shape on vless): rejected; empty tls and
+        // security=tls with known tls keys pass.
+        for proto in ["http", "vless"] {
+            let e = check(
+                "singbox", proto, tcp.clone(), none.clone(), json!({}),
+                json!({ "tls": { "alpn": ["h2"] } }),
+            )
+            .unwrap_err();
+            assert!(e.contains("tls 块"), "{proto}: {e}");
+            assert!(check(
+                "singbox", proto, tcp.clone(), none.clone(), json!({}),
+                json!({ "tls": {} }),
+            )
+            .is_ok(), "{proto} empty tls");
+        }
+        // (sing-box http catalog security is none-only, so the
+        // known-tls-keys pass case runs on vless+tls.)
+        let r = check(
+            "singbox", "vless", tcp.clone(), tls.clone(), json!({}),
+            json!({ "tls": { "alpn": ["h2"], "min_version": "1.2" } }),
+        );
+        assert!(r.is_ok(), "{r:?}");
+        // Known sing-box nested expert keys pass.
+        assert!(check(
+            "singbox", "vless", json!({ "type": "ws", "path": "/ws" }),
+            tls.clone(), json!({}),
+            json!({
+                "transport": { "max_early_data": 2048 },
+                "tls": { "min_version": "1.2", "ech": { "enabled": true } },
+                "multiplex": { "enabled": true, "protocol": "smux",
+                               "brutal": { "enabled": true, "up_mbps": 100 } }
+            }),
+        )
+        .is_ok());
+        // Xray settings parent unknown (incl. a known key on the
+        // wrong protocol) and streamSettings parent unknown.
+        for (proto, settings, extra, needle) in [
+            ("vless", json!({}), json!({ "settings": { "bogus": 1 } }), "未知嵌套字段"),
+            // fallbacks is a known settings key only on
+            // vless/trojan; on vmess the fallback gate rejects it.
+            ("vmess", json!({}), json!({ "settings": { "fallbacks": [{ "dest": 8080 }] } }), "fallbacks"),
+            ("vless", json!({}), json!({ "streamSettings": { "bogus": 1 } }), "未知嵌套字段"),
+            ("shadowsocks",
+             json!({ "method": "aes-256-gcm", "password": "pw" }),
+             json!({ "settings": { "address": ["10.0.0.1/32"] } }), "未知嵌套字段"),
+        ] {
+            let e = check("xray", proto, tcp.clone(), none.clone(), settings, extra.clone())
+                .unwrap_err();
+            assert!(e.contains(needle), "{proto} {extra}: {e}");
+        }
+        // Xray inapplicable streamSettings sub-blocks.
+        for (transport, security, extra, needle) in [
+            (tcp.clone(), none.clone(),
+             json!({ "streamSettings": { "wsSettings": { "path": "/ws" } } }),
+             "wsSettings"),
+            (json!({ "type": "ws", "path": "/ws" }), none.clone(),
+             json!({ "streamSettings": { "grpcSettings": { "serviceName": "s" } } }),
+             "grpcSettings"),
+            (tcp.clone(), none.clone(),
+             json!({ "streamSettings": { "tlsSettings": { "alpn": ["h2"] } } }),
+             "tlsSettings"),
+            (tcp.clone(), tls.clone(),
+             json!({ "streamSettings": { "realitySettings": { "dest": "a.example.com:443" } } }),
+             "realitySettings"),
+        ] {
+            let e = check("xray", "vless", transport, security, json!({}), extra)
+                .unwrap_err();
+            assert!(e.contains(needle), "{e}");
+        }
+        // Applicable sub-blocks / known settings keys / empty
+        // placeholder sub-blocks pass (expert channel intact).
+        assert!(check(
+            "xray", "vless", json!({ "type": "ws", "path": "/ws" }),
+            tls.clone(), json!({}),
+            json!({
+                "streamSettings": {
+                    "wsSettings": { "heartbeatPeriod": 30 },
+                    "tlsSettings": { "rejectUnknownSni": true },
+                    "grpcSettings": {},
+                    "sockopt": { "tcpFastOpen": true }
+                },
+                "sniffing": { "enabled": true, "destOverride": ["tls"] }
+            }),
+        )
+        .is_ok());
+        assert!(check(
+            "xray", "vless", tcp.clone(), tls.clone(), json!({}),
+            json!({ "settings": { "fallbacks": [{ "dest": "127.0.0.1:8080" }] } }),
+        )
+        .is_ok());
+        // Deeper Xray unknown inside an applicable sub-block
+        // stays a precheck notice, not a save block.
+        assert!(check(
+            "xray", "vless", json!({ "type": "ws", "path": "/ws" }),
+            none.clone(), json!({}),
+            json!({ "streamSettings": { "wsSettings": { "bogus": 1 } } }),
+        )
+        .is_ok());
+        let mut ib = sample_inbound(3, "vless");
+        ib.transport = json!({ "type": "ws", "path": "/ws" });
+        ib.extra = json!({ "streamSettings": { "wsSettings": { "bogus": 1 } } });
+        assert!(precheck_stock_issues("xray", &ib)
+            .iter()
+            .any(|(r, c)| r.contains("wsSettings.bogus") && *c == "notice"));
+        // Render-side combo (stored row) rejects the same way,
+        // and the collecting precheck names every blocking one.
+        let mut ib = sample_inbound(4, "http");
+        ib.extra = json!({ "tls": { "alpn": ["h2"], "bogus": 1 } });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        let issues = combo_collect_issues("singbox", &ib);
+        assert!(
+            issues.iter().any(|r| r.contains("tls 块"))
+                && issues.iter().any(|r| r.contains("tls.bogus")),
+            "{issues:#?}"
+        );
+        // udp=false cannot be re-opened via extra settings.
+        let e = check(
+            "xray", "shadowsocks", tcp.clone(), none.clone(),
+            json!({ "method": "aes-256-gcm", "password": "pw", "udp": false }),
+            json!({ "settings": { "network": "tcp,udp" } }),
+        )
+        .unwrap_err();
+        assert!(e.contains("udp=false"), "{e}");
+        let e = check(
+            "xray", "socks", tcp.clone(), none.clone(),
+            json!({ "udp": false }),
+            json!({ "settings": { "udp": true } }),
+        )
+        .unwrap_err();
+        assert!(e.contains("udp=false"), "{e}");
     }
 
     #[test]
@@ -23376,9 +23951,15 @@ mod tests {
         // Whitelisted shapes pass.
         assert!(check("xray", "vless", none.clone(),
                       json!({ "sniffing": { "enabled": true } })).is_ok());
-        assert!(check("singbox", "vless", none.clone(),
-                      json!({ "transport": { "path": "/ws" },
-                              "tcp_fast_open": true })).is_ok());
+        // transport extra on a WS inbound (on TCP it is an
+        // inapplicable transport block, rejected as nested).
+        assert!(validate_inbound_combo_pub(
+            "singbox", "vless", &json!({ "type": "ws", "path": "/ws" }),
+            &none, &json!({}),
+            &json!({ "transport": { "max_early_data": 2048 },
+                     "tcp_fast_open": true }),
+        )
+        .is_ok());
         assert!(check("singbox", "hysteria2",
                       json!({ "type": "tls", "certMode": "self",
                               "sni": "h.example.com" }),

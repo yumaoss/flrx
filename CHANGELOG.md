@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 入站/链式审计修复（P2 四项，保存/渲染/预检同口径拒绝，不再静默不生效）：
+  - `acceptProxyProtocol` 在 Xray WireGuard 入站保存、渲染、预检一律拒绝（Xray WireGuard 无 streamSettings，该选项此前存了不生效）；表单开关按内核×协议禁用，切换内核/协议/模板时自动关闭并提示。存量 xray+wireguard 带该选项的行需关闭后才能保存/同步
+  - 高级配置（advanced extra）嵌套层闭环：sing-box 嵌套未知/类型错误字段、与当前 transport 不符的 transport 字段、`security=none` 入站的 extra `tls` 块（如 HTTP 入站）保存/渲染拒绝（严格解码本会拒绝整个配置），预检改为 sync-block；Xray 拒绝 `settings`/`streamSettings` 父级未知键（含已知键用错协议）与不适用于当前 transport/security 的 streamSettings 子块（如 TCP 入站的 `wsSettings`、`security=none` 的 `tlsSettings`），已知字段类型错误同样拒绝；适用子块内更深层的未知键仍为预检提示不阻断，嵌套表已有合法专家字段不受影响。`udp=false` 也不能再经 extra `settings.network`/`settings.udp` 重开。存量带上述字段的行需删除后才能保存/同步
+  - 链式整证书 pin 别名表与订阅统一为同一来源（12 种拼写，含 `cert_fingerprint`/`certificate-fingerprint`/`server-cert-fingerprint`/`serverCertFingerprint`/`tls-cert-sha256`/`pin-sha256`）：此前链式与保存校验只认 6 种，以其他拼写存储的 pin 订阅生效、链式却静默丢弃；现在别名冲突/坏 pin 在保存与链式都显式报错
+  - 链式目标包装层别名补齐与订阅同口径：`ech_opts`、restls/jls 的 `*Opts`/`*-opts`/`*_opts`、trojan `ss_opts` 此前链式漏检会静默丢弃包装层直连，现一律拒绝；空包装对象（如 `ech: {}`）同样拒绝，显式 `enabled/enable=false` 仍可链式
 - 系统调优审计修复（P1+P2）：
   - **恢复原配置不再假恢复**：首次应用前把全部受管 sysctl 原值快照到 Agent 数据目录 `tune-snapshot.conf`，恢复时逐键写回快照；无快照的旧调优写入内核默认推定值并明说（不冒充原值）；任一键写回失败即报错且保留持久化配置与快照以便重试（此前只清空配置文件、吞掉 `sysctl --system` 错误并无条件报成功，运行时调优值其实还在）
   - **状态逐键核对**：调优状态改为持久化配置期望值与运行时逐键比对得出已应用/部分生效/已偏离，`supported` 由 `/proc/sys/net` 实际可写探测 + BBR 可用性得出；警告扫描全部 sysctl.d 目录与 `/etc/sysctl.conf`，逐文件列出会被覆盖或重启后反覆盖 FLYX 的受管键
