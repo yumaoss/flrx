@@ -7895,16 +7895,21 @@ fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec
         // are TUN/outbound fields, none of which the endpoint
         // object carries. `detour` is a DialerOptions field
         // too but stays protected (panel-managed routing), so
-        // it is deliberately absent here.
+        // it is deliberately absent here. Likewise
+        // `tcp_keep_alive_count` is a ListenOptions field only
+        // (no DialerOptions counterpart), so the endpoint
+        // object refuses it.
         ("singbox", "wireguard") => &[
             "address", "mtu", "system", "name", "workers",
             "bind_interface", "routing_mark", "reuse_addr",
             "netns", "connect_timeout", "tcp_fast_open",
             "tcp_multi_path", "disable_tcp_keep_alive",
             "tcp_keep_alive", "tcp_keep_alive_interval",
-            "tcp_keep_alive_count", "udp_fragment",
+            "udp_fragment",
             "domain_resolver", "inet4_bind_address",
             "inet6_bind_address", "bind_address_no_port",
+            "network_strategy", "network_type",
+            "fallback_network_type", "fallback_delay",
             "udp_timeout", "udp_mapping", "udp_filtering",
             "udp_nat_max",
         ],
@@ -11417,22 +11422,46 @@ fn kernel_version_issues(
             "tls.client_authentication",
             "disable_tcp_keep_alive",
             "tcp_keep_alive",
-            "tcp_keep_alive_count",
         ] {
             gate(path, 13, &mut issues);
         }
-        for path in ["reuse_addr", "netns", "domain_resolver"] {
+        for path in ["netns", "domain_resolver"] {
             gate(path, 12, &mut issues);
+        }
+        // domain_resolver nested fields with a later floor
+        // than the resolver itself (1.12): timeout and
+        // disable_optimistic_cache landed in 1.14. Only the
+        // protocols that may carry domain_resolver at all.
+        if matches!(ib.protocol.as_str(), "socks" | "http" | "wireguard") {
+            gate("domain_resolver.timeout", 14, &mut issues);
+            gate("domain_resolver.disable_optimistic_cache", 14, &mut issues);
         }
         if ib.protocol != "wireguard" {
             gate("bind_interface", 12, &mut issues);
             gate("routing_mark", 12, &mut issues);
+            // Listen-side reuse_addr landed in 1.12; the
+            // dial-side field (WireGuard endpoint) predates
+            // it, like bind_interface/routing_mark above.
+            gate("reuse_addr", 12, &mut issues);
+            // ListenOptions tcp_keep_alive_count landed in
+            // 1.13; the endpoint object has no such field
+            // (whitelist-rejected there), so no WG gate.
+            gate("tcp_keep_alive_count", 13, &mut issues);
         } else {
             // Endpoint-form fields: a pre-1.11 kernel renders
             // the legacy inbound, whose strict decoding refuses
             // them.
             for path in ["address", "system", "name", "workers"] {
                 gate(path, 11, &mut issues);
+            }
+            // Dial-side floors: bind_address_no_port and
+            // tcp_keep_alive_interval landed in 1.13 (the
+            // listen-side interval predates that, so its gate
+            // is WG-only); the UDP NAT fields landed in 1.14.
+            gate("bind_address_no_port", 13, &mut issues);
+            gate("tcp_keep_alive_interval", 13, &mut issues);
+            for path in ["udp_mapping", "udp_filtering", "udp_nat_max"] {
+                gate(path, 14, &mut issues);
             }
         }
     }
@@ -12635,6 +12664,8 @@ fn extra_nested_issues_parts(
         ("inet6_bind_address", "string"),
         ("udp_mapping", "string"),
         ("udp_filtering", "string"),
+        ("network_strategy", "string"),
+        ("fallback_delay", "string"),
         ("settings.network", "string"), ("settings.ip", "string"),
         ("settings.detour.to", "string"),
         ("allocate.strategy", "string"),
@@ -12790,6 +12821,11 @@ fn extra_nested_issues_parts(
         ("tls.acme.domain", "string-list"),
         ("tls.acme.dns01_challenge.resolvers", "string-list"),
         ("address", "string-list"),
+        // DialerOptions network_type / fallback_network_type
+        // are Listable[InterfaceType]: a bare string or a
+        // string array.
+        ("network_type", "string-list"),
+        ("fallback_network_type", "string-list"),
         // sing-box http transport host is Listable[string];
         // httpupgrade host is a plain string (the loop below
         // narrows this entry by transport).
@@ -27668,15 +27704,32 @@ mod tests {
             "connect_timeout": "5s", "tcp_fast_open": true,
             "tcp_multi_path": true, "disable_tcp_keep_alive": false,
             "tcp_keep_alive": "5m", "tcp_keep_alive_interval": "75s",
-            "tcp_keep_alive_count": 9, "udp_fragment": true,
+            "udp_fragment": true,
             "domain_resolver": "local",
             "inet4_bind_address": "192.0.2.1",
             "inet6_bind_address": "2001:db8::1",
-            "bind_address_no_port": true, "udp_timeout": "5m",
+            "bind_address_no_port": true,
+            "network_strategy": "fallback",
+            "network_type": ["wifi", "ethernet"],
+            "fallback_network_type": "cellular",
+            "fallback_delay": "300ms", "udp_timeout": "5m",
             "udp_mapping": "endpoint_independent",
             "udp_filtering": "endpoint_independent",
             "udp_nat_max": 1024
         })).is_ok());
+        // network_type / fallback_network_type are
+        // Listable[InterfaceType]: bare string and array both
+        // pass (the bundle above uses one of each).
+        assert!(check("wireguard", json!({
+            "network_type": "wifi",
+            "fallback_network_type": ["cellular", "other"]
+        })).is_ok());
+        // tcp_keep_alive_count is ListenOptions only; the WG
+        // endpoint (DialerOptions) refuses even a well-typed
+        // value.
+        let e = check("wireguard", json!({ "tcp_keep_alive_count": 9 }))
+            .unwrap_err();
+        assert!(e.contains("tcp_keep_alive_count"), "{e}");
         for (key, bad) in [
             ("bind_interface", json!(1)),
             ("routing_mark", json!(-1)),
@@ -27688,7 +27741,12 @@ mod tests {
             ("disable_tcp_keep_alive", json!(1)),
             ("tcp_keep_alive", json!(300)),
             ("tcp_keep_alive_interval", json!(75)),
-            ("tcp_keep_alive_count", json!(-1)),
+            ("network_strategy", json!(1)),
+            ("network_type", json!(1)),
+            ("network_type", json!([1])),
+            ("fallback_network_type", json!(true)),
+            ("fallback_network_type", json!([1])),
+            ("fallback_delay", json!(300)),
             ("udp_fragment", json!("yes")),
             ("domain_resolver", json!(1)),
             ("inet4_bind_address", json!(1)),
@@ -27750,17 +27808,23 @@ mod tests {
             ("vless", json!({ "netns": "ns1" }), "1.11.0", "1.12.0"),
             ("socks", json!({ "domain_resolver": "local" }),
              "1.11.0", "1.12.0"),
-            ("wireguard", json!({ "reuse_addr": true }),
-             "1.11.0", "1.12.0"),
             ("wireguard", json!({ "domain_resolver": "local" }),
              "1.11.0", "1.12.0"),
+            ("wireguard", json!({ "bind_address_no_port": true }),
+             "1.12.0", "1.13.0"),
+            ("wireguard", json!({ "tcp_keep_alive_interval": "75s" }),
+             "1.12.0", "1.13.0"),
+            ("wireguard", json!({ "udp_mapping": "endpoint_independent" }),
+             "1.13.0", "1.14.0"),
+            ("wireguard", json!({ "udp_filtering": "endpoint_independent" }),
+             "1.13.0", "1.14.0"),
+            ("wireguard", json!({ "udp_nat_max": 1024 }),
+             "1.13.0", "1.14.0"),
             ("vless", json!({ "disable_tcp_keep_alive": true }),
              "1.12.0", "1.13.0"),
             ("vless", json!({ "tcp_keep_alive": "5m" }),
              "1.12.0", "1.13.0"),
             ("vless", json!({ "tcp_keep_alive_count": 9 }),
-             "1.12.0", "1.13.0"),
-            ("wireguard", json!({ "tcp_keep_alive_count": 9 }),
              "1.12.0", "1.13.0"),
             ("trojan", json!({ "tls": {
                 "client_authentication": "require-and-verify" } }),
@@ -27788,6 +27852,17 @@ mod tests {
                 cases.push((proto, extra, "1.13.0", "1.14.0"));
             }
         }
+        for proto in ["socks", "http", "wireguard"] {
+            for extra in [
+                json!({ "domain_resolver": {
+                    "server": "local", "timeout": "5s" } }),
+                json!({ "domain_resolver": {
+                    "server": "local",
+                    "disable_optimistic_cache": true } }),
+            ] {
+                cases.push((proto, extra, "1.13.0", "1.14.0"));
+            }
+        }
         for (proto, extra, old, new) in cases {
             let issues = gated(proto, extra.clone(), old);
             assert!(issues.iter().any(|m| m.contains("需要 sing-box")),
@@ -27796,6 +27871,16 @@ mod tests {
                     "{proto} {extra} @{new}");
             assert!(gated(proto, extra, "").is_empty(), "{proto}");
         }
+        // Dial-side reuse_addr predates the 1.12 listen-side
+        // floor (like bind_interface/routing_mark): WG is
+        // exempt, plain inbounds are not (case above).
+        assert!(gated("wireguard", json!({ "reuse_addr": true }),
+                      "1.11.0").is_empty());
+        // The tcp_keep_alive_interval 1.13 floor is dial-side
+        // only; the listen-side field is not gated there.
+        assert!(gated("vless",
+                      json!({ "tcp_keep_alive_interval": "75s" }),
+                      "1.12.0").is_empty());
         // P2-3: stock surface — the same tables drive the
         // precheck, so a legacy row carrying a removed
         // domain_resolver key sync-blocks there, while a WG
@@ -27818,17 +27903,30 @@ mod tests {
         ib.transport = json!({ "type": "udp" });
         ib.security = json!({ "type": "none" });
         ib.extra = json!({
-            "bind_interface": "eth0", "tcp_keep_alive_count": 9,
+            "bind_interface": "eth0",
+            "network_strategy": "fallback",
+            "network_type": ["wifi"],
+            "fallback_network_type": "cellular",
+            "fallback_delay": "300ms",
             "domain_resolver": { "server": "local", "timeout": "5s" },
             "udp_mapping": "endpoint_independent", "udp_nat_max": 1024
         });
         let stock = precheck_stock_issues("singbox", &ib);
         assert!(!stock.iter().any(|(m, _)| m.contains("bind_interface")
-                || m.contains("tcp_keep_alive_count")
+                || m.contains("network_strategy")
+                || m.contains("network_type")
+                || m.contains("fallback_network_type")
+                || m.contains("fallback_delay")
                 || m.contains("domain_resolver")
                 || m.contains("udp_mapping")
                 || m.contains("udp_nat_max")),
                 "{stock:?}");
+        // Listen-only tcp_keep_alive_count on a stock WG row
+        // sync-blocks (endpoint strict decoding refuses it).
+        ib.extra = json!({ "tcp_keep_alive_count": 9 });
+        let stock = precheck_stock_issues("singbox", &ib);
+        assert!(stock.iter().any(|(m, c)| *c == "sync-block"
+                && m.contains("tcp_keep_alive_count")), "{stock:?}");
         // Mistyped stock WG dialer field sync-blocks too.
         ib.extra = json!({ "udp_nat_max": "1024" });
         let stock = precheck_stock_issues("singbox", &ib);
