@@ -251,6 +251,27 @@ impl WsHub {
         rx
     }
 
+    /// Test-only: complete the oldest pending command for
+    /// `node_id` with `resp`, as if the agent answered it.
+    /// Returns false when no command is pending yet (callers
+    /// poll while the command task runs).
+    #[cfg(test)]
+    pub(crate) async fn complete_test_command(
+        &self,
+        node_id: i64,
+        resp: CommandResponse,
+    ) -> bool {
+        let mut pending = self.pending.lock().await;
+        let req_id = pending
+            .iter()
+            .find(|(_, (nid, _))| *nid == node_id)
+            .map(|(id, _)| id.clone());
+        match req_id.and_then(|id| pending.remove(&id)) {
+            Some((_, tx)) => tx.send(resp).is_ok(),
+            None => false,
+        }
+    }
+
     pub async fn online_node_ids(&self) -> Vec<i64> {
         self.nodes.read().await.keys().copied().collect()
     }

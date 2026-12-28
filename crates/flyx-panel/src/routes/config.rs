@@ -2993,12 +2993,18 @@ pub async fn backup_import(
                     // secret supersedes its tombstone too: no live
                     // row matches the old secret, so clearing by
                     // key_id alone would leave the tombstone armed
-                    // under the resurrected id. Clear first, in this
-                    // same import transaction: if the clear fails,
-                    // skip the node instead of importing it over a
-                    // live tombstone; if the upsert then fails, the
-                    // agent is kept (fail-safe) and the import error
-                    // is reported below.
+                    // under the resurrected id. The upsert and the
+                    // tombstone clear run under a per-node savepoint
+                    // in this same import transaction, clear only
+                    // after the upsert succeeds: an upsert failure
+                    // (e.g. the imported secret collides with a
+                    // different live node) rolls this node back and
+                    // leaves the tombstone armed — the node was not
+                    // resurrected, so the pending uninstall is still
+                    // owed — and a clear failure likewise rolls the
+                    // upsert back instead of importing the node over
+                    // a live tombstone. Other nodes in the import
+                    // are unaffected either way.
                     let replaced_rows: Vec<(i64, String, String)> = match tx
                         .prepare(
                             "SELECT id, secret, COALESCE(forward_mode, 'agent')
@@ -3050,38 +3056,13 @@ pub async fn backup_import(
                     }
                     clear_keys.sort();
                     clear_keys.dedup();
-                    let mut tombstone_clear_failed = false;
-                    if id > 0 {
-                        if let Err(e) =
-                            crate::pending_uninstall::clear_in_tx(&tx, id, None)
-                        {
-                            record_import_error(
-                                &mut import_errors,
-                                &mut import_error_total,
-                                "nodes",
-                                &format!("清除待卸载记录失败，未导入该节点: {e}"),
-                            );
-                            tombstone_clear_failed = true;
-                        }
-                    }
-                    for clear_key in &clear_keys {
-                        if tombstone_clear_failed {
-                            break;
-                        }
-                        if let Err(e) =
-                            crate::pending_uninstall::clear_by_key_id_in_tx(&tx, clear_key)
-                        {
-                            record_import_error(
-                                &mut import_errors,
-                                &mut import_error_total,
-                                "nodes",
-                                &format!("清除待卸载记录失败，未导入该节点: {e}"),
-                            );
-                            tombstone_clear_failed = true;
-                            break;
-                        }
-                    }
-                    if tombstone_clear_failed {
+                    if let Err(e) = tx.execute_batch("SAVEPOINT flyx_import_node") {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "nodes",
+                            &format!("开启节点导入 savepoint 失败，未导入该节点: {e}"),
+                        );
                         continue;
                     }
 
@@ -3147,19 +3128,54 @@ pub async fn backup_import(
                             ],
                         )
                     };
-                    match res {
-                        Ok(_) => {
-                            nodes_imported += 1;
-                            if let Some(evict_id) = evict_candidate {
-                                nodes_to_evict.insert(evict_id);
+                    // Clear the superseded tombstone(s) only now
+                    // that the upsert landed; any failure in either
+                    // step rolls back to the savepoint, undoing
+                    // this node alone (tombstone included).
+                    let node_result = res.and_then(|_| {
+                        if id > 0 {
+                            crate::pending_uninstall::clear_in_tx(&tx, id, None)?;
+                        }
+                        for clear_key in &clear_keys {
+                            crate::pending_uninstall::clear_by_key_id_in_tx(&tx, clear_key)?;
+                        }
+                        Ok(())
+                    });
+                    match node_result {
+                        Ok(()) => {
+                            match tx.execute_batch("RELEASE flyx_import_node") {
+                                Ok(()) => {
+                                    nodes_imported += 1;
+                                    if let Some(evict_id) = evict_candidate {
+                                        nodes_to_evict.insert(evict_id);
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.execute_batch(
+                                        "ROLLBACK TO flyx_import_node; RELEASE flyx_import_node",
+                                    );
+                                    record_import_error(
+                                        &mut import_errors,
+                                        &mut import_error_total,
+                                        "nodes",
+                                        &format!(
+                                            "提交节点导入 savepoint 失败，未导入该节点: {e}"
+                                        ),
+                                    );
+                                }
                             }
                         }
-                        Err(e) => record_import_error(
-                            &mut import_errors,
-                            &mut import_error_total,
-                            "nodes",
-                            &e.to_string(),
-                        ),
+                        Err(e) => {
+                            let _ = tx.execute_batch(
+                                "ROLLBACK TO flyx_import_node; RELEASE flyx_import_node",
+                            );
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "nodes",
+                                &e.to_string(),
+                            );
+                        }
                     }
                 }
             }
@@ -4844,6 +4860,71 @@ mod tests {
             .query_row("SELECT secret FROM node WHERE id = 13", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stored, reused_secret);
+
+        // Import whose secret collides with a *different* live
+        // node: the upsert fails on the unique secret, so the
+        // deleted node's tombstone must stay armed (the node was
+        // not resurrected; its pending uninstall is still owed)
+        // instead of the clear committing with the rest of the
+        // import. A good node in the same batch still imports:
+        // the rollback is per-node (savepoint).
+        let tombstoned_secret = "qW9eR7tY5uI3oP1aS8dF6gH4jK2lZ0xC";
+        let live_secret = "zX2cV4bN6mQ8wE1rT3yU5iO7pA9sD0fG";
+        let good_secret = "hJ3kL5zX7cV9bN1mQ4wE6rT8yU0iO2pA";
+        seed(14, tombstoned_secret);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (15, 'n15', ?1, '192.0.2.15', 0)",
+                params![live_secret],
+            )
+            .unwrap();
+        assert_eq!(tombstones(), 1);
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "nodes": [
+                    { "id": 14, "name": "n14", "secret": live_secret, "serverIp": "192.0.2.14" },
+                    { "id": 16, "name": "n16", "secret": good_secret, "serverIp": "192.0.2.16" },
+                ],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let data = resp.0.data.unwrap();
+        assert_eq!(data["nodesImported"], 1, "{data}");
+        assert!(
+            !data["importErrors"].as_array().unwrap().is_empty(),
+            "{data}"
+        );
+        assert_eq!(tombstones(), 1);
+        let node14: i64 = state
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM node WHERE id = 14", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(node14, 0);
+        let live_name: String = state
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT name FROM node WHERE id = 15", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(live_name, "n15");
+        let node16: i64 = state
+            .db
+            .get()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM node WHERE id = 16", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(node16, 1);
     }
 
     #[tokio::test]
