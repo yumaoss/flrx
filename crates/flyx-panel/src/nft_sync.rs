@@ -135,6 +135,57 @@ fn record_build_warnings(node_id: i64, warnings: &[String]) {
     }
 }
 
+/// Last panel-side sync failure per node (plan build, serialization,
+/// transport, agent-returned failure, binding persistence). Kept in
+/// memory like the build warnings and merged into nft_error at
+/// ingest time: telemetry from the still-running old plan must not
+/// clear a sync failure it knows nothing about. Only a successful
+/// sync (agent-confirmed and persisted) clears it.
+fn sync_errors_by_node() -> &'static StdMutex<HashMap<i64, String>> {
+    static MAP: OnceLock<StdMutex<HashMap<i64, String>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn record_sync_error(node_id: i64, error: &str) {
+    if let Ok(mut map) = sync_errors_by_node().lock() {
+        if error.is_empty() {
+            map.remove(&node_id);
+        } else {
+            map.insert(node_id, error.to_string());
+        }
+    }
+}
+
+fn clear_sync_error(node_id: i64) {
+    if let Ok(mut map) = sync_errors_by_node().lock() {
+        map.remove(&node_id);
+    }
+}
+
+/// nft_error as ingest should store it: the retained panel-side
+/// sync failure and build warnings merged with the agent's collect
+/// error, deduplicated, so no source overwrites another.
+fn merged_nft_error(node_id: i64, agent_error: &str) -> String {
+    let sync_error = sync_errors_by_node()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&node_id).cloned())
+        .unwrap_or_default();
+    let build_warning = build_warnings_by_node()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&node_id).cloned())
+        .unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    for part in [sync_error, build_warning, agent_error.to_string()] {
+        let part = part.trim().to_string();
+        if !part.is_empty() && !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    sanitize_kernel_last_error(&parts.join("; "))
+}
+
 fn record_dispatched_generation(node_id: i64, generation: &str) {
     if let Ok(mut map) = dispatched_generations().lock() {
         map.insert(node_id, generation_base(generation).to_string());
@@ -370,6 +421,10 @@ pub fn build_node_nft_plan(
 /// short-circuit it.
 fn record_nft_sync_failure(state: &AppState, node_id: i64, err_msg: &str) {
     let stored_err = sanitize_kernel_last_error(err_msg);
+    // Retain panel-side even if the DB write below fails: the next
+    // telemetry ingest merges it back into nft_error instead of
+    // clearing it with the old plan's clean collect.
+    record_sync_error(node_id, &stored_err);
     let now = Utc::now().timestamp_millis();
     let recorded = (|| -> Result<()> {
         let mut conn = state.db.get()?;
@@ -516,9 +571,16 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
                 Ok(())
             })();
             if let Err(err) = persisted {
+                // Agent applied but panel state did not persist:
+                // still a sync failure, retained like the others
+                // until a sync fully succeeds.
+                record_nft_sync_failure(state, node_id, &err.to_string());
                 schedule_nft_resync(state, node_id);
                 return Err(err);
             }
+            // Only a fully successful sync clears the retained
+            // panel-side failure; telemetry ingest never does.
+            clear_sync_error(node_id);
             Ok(())
         }
         Ok(r) => {
@@ -660,8 +722,10 @@ pub fn ingest_nft_counters(state: &AppState, node_id: i64, resp: &NftForwardColl
     let now = Utc::now().timestamp_millis();
 
     if !resp.available {
-        // Error string is agent-controlled: cap what lands in the DB (M15).
-        let err = sanitize_kernel_last_error(&resp.error);
+        // Error string is agent-controlled: cap what lands in the DB
+        // (M15). Merged with the retained panel-side sync failure /
+        // build warnings so neither source overwrites the other.
+        let err = merged_nft_error(node_id, &resp.error);
         if let Err(e) = conn.execute(
             "UPDATE node SET nft_error = ?1 WHERE id = ?2",
             params![err, node_id],
@@ -681,19 +745,11 @@ pub fn ingest_nft_counters(state: &AppState, node_id: i64, resp: &NftForwardColl
     // resp.error carries agent-side partial failures (dropped rules,
     // prev-IP fallback, non-local bind/egress, counter capture
     // failure) even when samples are available; surface it instead
-    // of clearing nft_error over the top of it.
-    let build_warning = build_warnings_by_node()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&node_id).cloned())
-        .unwrap_or_default();
-    let agent_error = sanitize_kernel_last_error(
-        &[build_warning, resp.error.clone()]
-            .into_iter()
-            .filter(|e| !e.is_empty())
-            .collect::<Vec<_>>()
-            .join("; "),
-    );
+    // of clearing nft_error over the top of it. A clean collect
+    // from the still-running old plan likewise must not clear a
+    // retained panel-side sync failure (plan build / transport /
+    // apply): only a successful sync clears that.
+    let agent_error = merged_nft_error(node_id, &resp.error);
     if let Err(e) = conn.execute(
         "UPDATE node SET nft_error = ?1 WHERE id = ?2",
         params![agent_error, node_id],
@@ -1270,6 +1326,7 @@ mod tests {
         assert!(nft_error_of(&state, node_id).contains("离线"));
         assert_eq!(resync_attempts(node_id), 1);
         clear_nft_resync_attempts(node_id);
+        clear_sync_error(node_id);
     }
 
     #[tokio::test]
@@ -1288,6 +1345,71 @@ mod tests {
         assert!(!nft_error_of(&state, node_id).is_empty());
         assert_eq!(resync_attempts(node_id), 1);
         clear_nft_resync_attempts(node_id);
+        clear_sync_error(node_id);
+    }
+
+    #[tokio::test]
+    async fn plan_build_failure_survives_telemetry_ingest() {
+        let node_id = 990_203;
+        clear_nft_resync_attempts(node_id);
+        clear_sync_error(node_id);
+        let state = sync_test_state(node_id);
+        // Break plan building only; the node row stays writable and
+        // the agent's old plan keeps reporting clean telemetry.
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute("DROP TABLE forward_port", [])
+            .unwrap();
+        assert!(sync_node_nft_forwards(&state, node_id).await.is_err());
+        let sync_error = nft_error_of(&state, node_id);
+        assert!(!sync_error.is_empty());
+
+        // Clean collect from the still-running old plan must not
+        // clear the panel-side sync failure.
+        ingest_nft_counters(
+            &state,
+            node_id,
+            &NftForwardCollectResponse {
+                available: true,
+                error: String::new(),
+                samples: Vec::new(),
+            },
+        );
+        assert_eq!(nft_error_of(&state, node_id), sync_error);
+
+        // Agent-side partial failure merges with, not overwrites,
+        // the retained sync failure.
+        ingest_nft_counters(
+            &state,
+            node_id,
+            &NftForwardCollectResponse {
+                available: true,
+                error: "agent partial failure".to_string(),
+                samples: Vec::new(),
+            },
+        );
+        let merged = nft_error_of(&state, node_id);
+        assert!(merged.contains(&sync_error), "{merged}");
+        assert!(merged.contains("agent partial failure"), "{merged}");
+
+        // Unavailable collect merges the same way.
+        ingest_nft_counters(
+            &state,
+            node_id,
+            &NftForwardCollectResponse {
+                available: false,
+                error: "nft unavailable".to_string(),
+                samples: Vec::new(),
+            },
+        );
+        let merged = nft_error_of(&state, node_id);
+        assert!(merged.contains(&sync_error), "{merged}");
+        assert!(merged.contains("nft unavailable"), "{merged}");
+
+        clear_nft_resync_attempts(node_id);
+        clear_sync_error(node_id);
     }
 
     #[test]
