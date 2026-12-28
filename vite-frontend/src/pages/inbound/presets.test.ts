@@ -1622,3 +1622,103 @@ test("per-protocol stock rows round-trip their key fields", () => {
       assert.deepEqual(payload.security[k], v, `${protocol}.security.${k}`);
   }
 });
+
+test("self-signed Hy2/TUIC/AnyTLS blank SNI stores www.bing.com", async () => {
+  const { PRESETS } = await import("./presets.ts");
+
+  for (const protocol of ["hysteria2", "tuic", "anytls"]) {
+    const form = {
+      ...emptyForm(null),
+      protocol,
+      securityType: "tls",
+      certMode: "self",
+      sni: "",
+    };
+    const payload = toPayload(form);
+
+    assert.equal(payload.security.sni, "www.bing.com", protocol);
+    // TLS rows carry the scalar sni only (serverNames is the
+    // Reality list, preserved on TLS rows only when stored).
+    assert.equal(payload.security.serverNames, undefined, protocol);
+  }
+  // File/ACME modes never invent a domain.
+  for (const certMode of ["file", "acme"]) {
+    const payload = toPayload({
+      ...emptyForm(null),
+      protocol: "hysteria2",
+      securityType: "tls",
+      certMode,
+      sni: "",
+    });
+
+    assert.equal(payload.security.sni, undefined, certMode);
+  }
+  // A filled SNI is stored as-is.
+  const payload = toPayload({
+    ...emptyForm(null),
+    protocol: "tuic",
+    securityType: "tls",
+    certMode: "self",
+    sni: "cdn.example.com",
+  });
+
+  assert.equal(payload.security.sni, "cdn.example.com");
+  // The dead snell-shadowtls preset is gone (no catalog combo).
+  assert.ok(!PRESETS.some((p) => p.key === "snell-shadowtls"));
+  assert.ok(
+    !PRESETS.some(
+      (p) => p.protocol === "snell" && p.security === "shadowtls",
+    ),
+  );
+});
+
+test("empty certMode with cert pair loads as file; shadowtls wrapper round-trips", () => {
+  const form = formFromItem(
+    item({
+      protocol: "trojan",
+      security: {
+        type: "tls",
+        sni: "t.example.com",
+        certFile: "/etc/ssl/cert.pem",
+        keyFile: "/etc/ssl/key.pem",
+      },
+    }),
+  );
+
+  assert.equal(form.certMode, "file");
+  assert.equal(toPayload(form).security.certMode, "file");
+
+  const st = formFromItem(
+    item({
+      protocol: "shadowsocks",
+      kernelType: "singbox",
+      settings: { method: "aes-256-gcm", password: "pw" },
+      security: {
+        type: "shadowtls",
+        shadowTlsPassword: "st-pw",
+        strict_mode: true,
+        wildcard_sni: "authed",
+        handshake_for_server_name: {
+          "cdn.example.com": {
+            server: "origin.example.com",
+            server_port: 8443,
+          },
+        },
+      },
+    }),
+  );
+
+  assert.equal(st.shadowTlsStrictMode, true);
+  assert.equal(st.shadowTlsWildcardSni, "authed");
+  const payload = toPayload(st);
+
+  assert.equal(payload.security.shadowTlsStrictMode, true);
+  assert.equal(payload.security.shadowTlsWildcardSni, "authed");
+  assert.deepEqual(payload.security.shadowTlsHandshakeForServerName, {
+    "cdn.example.com": { server: "origin.example.com", server_port: 8443 },
+  });
+  // Aliases do not ride along next to the canonical keys.
+  assert.equal(payload.security.strict_mode, undefined);
+  assert.equal(payload.security.wildcard_sni, undefined);
+  assert.equal(payload.security.handshake_for_server_name, undefined);
+});

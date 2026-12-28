@@ -1,7 +1,7 @@
 use crate::kernel::{capabilities_json, generate_ss2022_password};
 use crate::kernel::render::{
     check_port_overlap, ensure_client_credential_result, ensure_inbound_credentials,
-    inbound_port_occupancy, normalize_extra, precheck_enabled_inbounds,
+    inbound_port_occupancy, normalize_extra, parse_listen_ip, precheck_enabled_inbounds,
     rotate_client_credential, sanitize_kernel_last_error, sync_all_kernels,
     sync_node_kernel, sync_node_port_mux, validate_advanced_extra,
     validate_inbound_combo_pub, wg_fields, WG_ADDRESS_KEYS,
@@ -1810,7 +1810,9 @@ const MODELED_SECURITY_KEYS: &[&str] = &[
     "certFile", "keyFile", "realityDest", "realityPrivateKey",
     "realityShortIds", "realityMinClientVer", "realityXver",
     "shadowTlsPassword", "shadowTlsVersion", "shadowTlsHandshakeHost",
-    "shadowTlsHandshakePort", "shadowTlsFingerprint", "acmeEmail",
+    "shadowTlsHandshakePort", "shadowTlsFingerprint",
+    "shadowTlsStrictMode", "shadowTlsWildcardSni",
+    "shadowTlsHandshakeForServerName", "acmeEmail",
     "acmeDns", "acmeDnsKey", "acmeDnsSecret", "serverName", "pinSHA256",
     "shortIds",
     // Stored aliases of the modeled security fields above.
@@ -1826,6 +1828,12 @@ const MODELED_SECURITY_KEYS: &[&str] = &[
     "shadow_tls_password", "shadow-tls-password", "tlsHost", "version",
     "shadow_tls_handshake_host", "shadow_tls_handshake_port",
     "shadow_tls_fingerprint",
+    "shadow-tls-strict-mode", "shadow_tls_strict_mode", "strictMode",
+    "strict_mode", "shadow-tls-wildcard-sni", "shadow_tls_wildcard_sni",
+    "wildcardSni", "wildcard_sni",
+    "shadow-tls-handshake-for-server-name",
+    "shadow_tls_handshake_for_server_name", "handshakeForServerName",
+    "handshake_for_server_name",
     // Skip-verify flag aliases (form models `insecure`).
     "insecure", "allowInsecure", "allow-insecure", "skipCertVerify",
     "skip-cert-verify",
@@ -2156,6 +2164,33 @@ fn is_external_node(state: &AppState, node_id: i64) -> bool {
         != 0
 }
 
+/// Save-time listen validation: the column lands verbatim in
+/// the kernel config, so a hostname / host:port / garbage value
+/// is a kernel start failure the save can name instead (the
+/// stock precheck already reports it for stored rows). Empty
+/// means the panel default `::`.
+fn validate_listen_field(req: &Value) -> Result<(), String> {
+    let listen = str_field(req, &["listen"]);
+    if listen.is_empty() {
+        return Ok(());
+    }
+    parse_listen_ip(&listen)
+        .map(|_| ())
+        .map_err(|e| format!("listen {e}"))
+}
+
+/// acceptProxyProtocol renders only into Xray streamSettings
+/// sockopt; storing it on another kernel would silently do
+/// nothing. Reject at save (render/precheck mirror this).
+fn validate_accept_proxy_protocol(req: &Value, kernel_type: &str) -> Result<(), String> {
+    if bool_field(req, &["acceptProxyProtocol"], false) && kernel_type != "xray" {
+        return Err(format!(
+            "acceptProxyProtocol（PROXY protocol 接受）仅支持 Xray 内核，当前内核 {kernel_type} 不会生效，请关闭该选项或改用 Xray 内核"
+        ));
+    }
+    Ok(())
+}
+
 pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let mut kernel_id = i64_field(&req, &["kernelId"], 0);
     let mut node_id = i64_field(&req, &["nodeId"], 0);
@@ -2308,6 +2343,12 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     };
     {
         let ktype = resolve_kernel_type(&conn, kernel_id, &kernel_type);
+        if let Err(e) = validate_accept_proxy_protocol(&req, &ktype) {
+            return err_msg(e);
+        }
+        if let Err(e) = validate_listen_field(&req) {
+            return err_msg(e);
+        }
         let extra_val: Value = serde_json::from_str(&extra).unwrap_or_else(|_| json!({}));
         let transport_val: Value = serde_json::from_str(&transport).unwrap_or_else(|_| json!({}));
         if let Err(e) = validate_inbound_combo_pub(
@@ -2656,6 +2697,12 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
         if let Err(e) =
             preserve_and_validate_acme(&mut security_val, Some(&cur_security), &ktype)
         {
+            return err_msg(e);
+        }
+        if let Err(e) = validate_accept_proxy_protocol(&req, &ktype) {
+            return err_msg(e);
+        }
+        if let Err(e) = validate_listen_field(&req) {
             return err_msg(e);
         }
         if let Err(e) = validate_inbound_combo_pub(

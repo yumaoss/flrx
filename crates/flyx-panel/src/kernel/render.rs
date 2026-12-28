@@ -2425,7 +2425,7 @@ fn mieru_listen_ip(settings: &Value) -> Result<Option<String>, String> {
 /// unspecified addresses (`::` / `0.0.0.0`) mean all interfaces
 /// (`Ok(None)`); hostnames and host:port forms are explicit
 /// errors, never passed into a generated server config.
-fn parse_listen_ip(raw: &str) -> Result<Option<String>, String> {
+pub(crate) fn parse_listen_ip(raw: &str) -> Result<Option<String>, String> {
     let t = raw.trim();
     if t.is_empty() {
         return Ok(None);
@@ -3959,33 +3959,19 @@ pub(crate) fn ensure_inbound_credentials(
     }
 
     let proto = protocol.trim().to_ascii_lowercase();
-    if matches!(proto.as_str(), "vless" | "vmess" | "tuic") {
-        // A present-but-non-string uuid survives ensure so
-        // validation rejects it; minting over it would silently
-        // re-key the inbound.
-        let malformed = settings
-            .get("uuid")
-            .is_some_and(|v| !v.is_null() && !v.is_string());
-        let missing = !malformed
-            && settings
-                .get("uuid")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true);
-        if missing {
-            settings["uuid"] = json!(Uuid::new_v4().to_string());
-            changed = true;
-        }
-    }
-    // Naive/Mieru are NOT in this list: their rendered users are
-    // always the subscription/admin credentials (clients_for),
-    // never settings.username/password, so generating a stored
-    // password for them would mint a dead credential that looks
-    // like the login password but authenticates nobody.
-    if matches!(
-        proto.as_str(),
-        "tuic" | "trojan" | "hysteria2" | "anytls" | "snell"
-    ) {
+    // vless/vmess/tuic UUID and trojan/hysteria2/tuic/anytls/
+    // socks/http username/password in settings are dead fields
+    // on a local inbound: the rendered users are always the
+    // per-subscription/admin credentials (clients_for), never
+    // the settings credential. Minting one here only created a
+    // stored secret that looks like the login credential but
+    // authenticates nobody, so ensure no longer generates
+    // them. A stored value (stock row / import shape) is left
+    // untouched — clearing it is the operator's edit, not a
+    // silent rewrite.
+    // Only Snell (shared PSK) and Shadowsocks (server PSK,
+    // below) render their settings password on a local inbound.
+    if proto == "snell" {
         let malformed = settings
             .get("password")
             .is_some_and(|v| !v.is_null() && !v.is_string());
@@ -4171,6 +4157,19 @@ pub(crate) fn ensure_inbound_credentials(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    // Legacy TLS row with a cert/key pair but no certMode: that
+    // shape is file mode; store it explicitly so every layer
+    // (form, share, render) reads the same mode. Empty certMode
+    // without the pair is rejected by validate_inbound_combo,
+    // never defaulted to self-signed here.
+    if sec_type == "tls"
+        && sec_str(security, &["certMode", "cert-mode"]).trim().is_empty()
+        && !sec_str(security, &["certFile", "certPath"]).trim().is_empty()
+        && !sec_str(security, &["keyFile", "keyPath"]).trim().is_empty()
+    {
+        security["certMode"] = json!("file");
+        changed = true;
+    }
     if sec_type == "reality" {
         // A present-but-malformed privateKey/shortIds (non-string,
         // non-array, non-string items) must survive ensure untouched
@@ -4279,6 +4278,34 @@ pub(crate) fn ensure_inbound_credentials(
             // Conflicting/non-string aliases: leave untouched
             // for validation to reject, never re-key silently.
             Err(_) => {}
+        }
+        // Heal wrapper-option aliases to the canonical
+        // shadowTls* spellings, same as the password above.
+        // Malformed/conflicting aliases stay untouched for
+        // validation to reject.
+        if let Ok(wrapper) = shadowtls_wrapper_options(security) {
+            if let Some(strict) = wrapper.strict {
+                if security.get("shadowTlsStrictMode").and_then(|v| v.as_bool())
+                    != Some(strict)
+                {
+                    security["shadowTlsStrictMode"] = json!(strict);
+                    changed = true;
+                }
+            }
+            if let Some(wildcard) = &wrapper.wildcard {
+                if security.get("shadowTlsWildcardSni").and_then(|v| v.as_str())
+                    != Some(wildcard.as_str())
+                {
+                    security["shadowTlsWildcardSni"] = json!(wildcard);
+                    changed = true;
+                }
+            }
+            if let Some(map) = &wrapper.handshake_for {
+                if security.get("shadowTlsHandshakeForServerName") != Some(map) {
+                    security["shadowTlsHandshakeForServerName"] = map.clone();
+                    changed = true;
+                }
+            }
         }
     } else if sec_type == "tls"
         && sec_str(security, &["certMode", "cert-mode"]).eq_ignore_ascii_case("self")
@@ -6085,11 +6112,11 @@ fn chain_tls_insecure(t: &ChainTarget) -> bool {
         })
 }
 
-/// SIP003 plugin name carried by an SS target's settings, if any:
+/// SIP003 plugin name carried by an SS settings object, if any:
 /// `plugin` / `pluginRaw` (string, possibly `name;opts...`) or the
 /// `obfs` alias (string mode or `{type: ...}` object). Returns the
 /// normalized plugin name; an empty/whitespace value is no plugin.
-fn ss_target_plugin(t: &ChainTarget) -> Option<String> {
+fn ss_settings_plugin_name(settings: &Value) -> Option<String> {
     let name_of = |raw: &str| -> Option<String> {
         let name = raw
             .trim()
@@ -6101,13 +6128,13 @@ fn ss_target_plugin(t: &ChainTarget) -> Option<String> {
         (!name.is_empty()).then_some(name)
     };
     for key in ["plugin", "pluginRaw"] {
-        if let Some(raw) = t.settings.get(key).and_then(|v| v.as_str()) {
+        if let Some(raw) = settings.get(key).and_then(|v| v.as_str()) {
             if let Some(name) = name_of(raw) {
                 return Some(name);
             }
         }
     }
-    match t.settings.get("obfs") {
+    match settings.get("obfs") {
         Some(Value::String(raw)) => name_of(raw),
         Some(Value::Object(obj)) => obj
             .get("type")
@@ -6116,6 +6143,95 @@ fn ss_target_plugin(t: &ChainTarget) -> Option<String> {
         Some(Value::Bool(true)) => Some("obfs".to_string()),
         _ => None,
     }
+}
+
+fn ss_target_plugin(t: &ChainTarget) -> Option<String> {
+    ss_settings_plugin_name(&t.settings)
+}
+
+/// Local Shadowsocks inbound plugin gate, same口径 as the chain
+/// target check (`validate_chain_target`): neither kernel's SS
+/// inbound renderer expresses a SIP003 plugin layer, so a stored
+/// plugin/pluginRaw/obfs/pluginOpts would be silently ignored by
+/// the server while subscription rendering hands clients the
+/// plugin form — the hop then speaks plain SS to a plugin port
+/// (or vice versa). The one expressible form is ShadowTLS, and
+/// only when it is also the configured security (the sing-box
+/// wrapper detour). Returns the rejection reason, if any.
+fn ss_local_plugin_issue(settings: &Value, sec: &str) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    for key in ["plugin", "pluginRaw"] {
+        match settings.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(raw)) => {
+                let name = raw
+                    .trim()
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            Some(_) => {
+                return Some(format!("settings.{key} 必须是字符串（SIP003 插件名）"));
+            }
+        }
+    }
+    match settings.get("obfs") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::String(raw)) => {
+            let name = raw.trim().to_ascii_lowercase();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Some(Value::Bool(true)) => {
+            if !names.contains(&"obfs".to_string()) {
+                names.push("obfs".to_string());
+            }
+        }
+        // An obfs object on a non-Hysteria2 row is already
+        // rejected by validate_inbound_settings; other shapes
+        // are named here instead of riding along silently.
+        Some(Value::Object(_)) => {}
+        Some(_) => {
+            return Some(
+                "settings.obfs 必须是字符串（simple-obfs 模式）或布尔值".to_string(),
+            );
+        }
+    }
+    let mut opts_present = false;
+    for key in ["pluginOpts", "plugin-opts"] {
+        match settings.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(map)) => {
+                if !map.is_empty() {
+                    opts_present = true;
+                }
+            }
+            Some(_) => {
+                return Some(format!("settings.{key} 必须是对象（插件参数）"));
+            }
+        }
+    }
+    if let Some(name) = names
+        .iter()
+        .find(|n| !matches!(n.as_str(), "shadowtls" | "shadow-tls"))
+    {
+        return Some(format!(
+            "Shadowsocks 启用了 plugin/obfs（{name}），本地入站渲染无法表达该插件层，拒绝静默忽略后以裸 SS 下发；请清空 plugin/pluginRaw/obfs/pluginOpts，或将 ShadowTLS 配置为 security=shadowtls（sing-box 内核）"
+        ));
+    }
+    if (!names.is_empty() || opts_present) && sec != "shadowtls" {
+        return Some(
+            "Shadowsocks 的 plugin/pluginOpts 为 ShadowTLS 形态，但 security 不是 shadowtls，本地入站不会渲染 ShadowTLS 包装层而订阅会下发插件形态；请将 security 改为 shadowtls（sing-box 内核）或清空 plugin/pluginRaw/pluginOpts"
+                .to_string(),
+        );
+    }
+    None
 }
 
 fn target_sni_or_host(src_id: i64, t: &ChainTarget, host: &str) -> Result<String> {
@@ -7330,29 +7446,94 @@ fn extra_path_protected(path: &str) -> bool {
     })
 }
 
-/// Top-level keys an advanced config may carry: the union of the
-/// Xray and sing-box inbound objects the panel renders. Anything
-/// else is almost certainly a typo or a field for the wrong kernel;
-/// it is warned about (save + render) rather than rejected, because
-/// imported rows legitimately carry kernel fields this panel does
-/// not model yet, and kernels ignore/reject them on their own.
-const EXTRA_KNOWN_TOP_KEYS: &[&str] = &[
-    // Xray inbound
-    "tag", "listen", "port", "protocol", "settings", "streamSettings", "sniffing",
-    "allocate",
-    // sing-box inbound (listen/tag shared above)
-    "type", "listen_port", "listen_interface", "bind_interface", "routing_mark",
-    "reuse_addr", "netns", "tcp_fast_open", "tcp_multi_path", "udp_fragment",
-    "udp_timeout", "detour", "users", "transport", "tls", "multiplex", "network",
-    "method", "password", "private_key", "peers", "masquerade", "padding_scheme",
-    "obfs", "up_mbps", "down_mbps", "congestion_control", "auth_timeout",
-    "zero_rtt_handshake", "heartbeat", "mtu", "address", "auto_route",
-    "strict_route", "endpoint_independent_nat", "stack", "handshake", "version",
-    "strict_mode", "wildcard_sni", "domain_resolver", "fallback", "fallback_delay",
-    "fallback_for_alpn", "quic_congestion_control", "insecure_concurrency",
-    "extra_headers", "udp_over_tcp", "quic", "ignore_client_bandwidth",
-    "zero_rtt_handshake", "udp_relay_mode", "address", "listen_port",
-];
+/// Top-level advanced-extra keys allowed per kernel x protocol:
+/// the fields that protocol's rendered inbound object can
+/// actually carry (listen options shared by every sing-box
+/// inbound, plus the protocol's own fields). Anything else —
+/// a field for the other kernel, another protocol's field, or
+/// an unknown key — would merge into the kernel object and be
+/// silently ignored (Xray) or refuse the whole config under
+/// sing-box strict decoding, while the operator believes it
+/// took effect. Save, render and the stock precheck all reject
+/// it with this one table (protected identity/credential paths
+/// and panel-internal keys are handled by their own checks and
+/// skipped here). ShadowTLS wrapper fields are deliberately
+/// absent from the Shadowsocks list: extra merges into the
+/// inner SS object, never the panel-managed wrapper, so they
+/// belong in `security` (shadowTlsStrictMode /
+/// shadowTlsWildcardSni / shadowTlsHandshakeForServerName).
+fn extra_top_key_issues(kernel_type: &str, protocol: &str, extra: &Value) -> Vec<String> {
+    let kernel_type = kernel_type.trim().to_ascii_lowercase();
+    let proto = protocol.trim().to_ascii_lowercase();
+    let extra_obj = normalize_extra(extra);
+    let Some(obj) = extra_obj.as_object() else {
+        return Vec::new();
+    };
+    // sing-box listen options every inbound accepts.
+    const SINGBOX_LISTEN_KEYS: &[&str] = &[
+        "listen_interface", "bind_interface", "routing_mark", "reuse_addr",
+        "netns", "tcp_fast_open", "tcp_multi_path", "udp_fragment",
+        "udp_timeout",
+    ];
+    let allowed: &[&str] = match (kernel_type.as_str(), proto.as_str()) {
+        // Xray WireGuard has no streamSettings (its own UDP
+        // transport); every other Xray inbound carries one.
+        ("xray", "wireguard") => &["settings", "sniffing", "allocate"],
+        ("xray", _) => &["settings", "streamSettings", "sniffing", "allocate"],
+        ("singbox", "vless" | "vmess") => &["transport", "tls", "multiplex"],
+        ("singbox", "trojan") => &[
+            "transport", "tls", "multiplex", "fallback", "fallback_for_alpn",
+            "fallback_delay",
+        ],
+        ("singbox", "anytls") => &["tls"],
+        ("singbox", "hysteria2") => &[
+            "obfs", "up_mbps", "down_mbps", "ignore_client_bandwidth",
+            "bbr_profile", "tls",
+        ],
+        ("singbox", "tuic") => &[
+            "congestion_control", "auth_timeout", "zero_rtt_handshake",
+            "heartbeat", "tls",
+        ],
+        ("singbox", "naive") => &["network", "quic", "quic_congestion_control", "tls"],
+        ("singbox", "shadowsocks") => &["network", "multiplex", "udp_over_tcp"],
+        ("singbox", "socks") => &[],
+        ("singbox", "http") => &["tls"],
+        ("singbox", "wireguard") => &[
+            "address", "local_address", "mtu", "auto_route", "strict_route",
+            "stack", "endpoint_independent_nat",
+        ],
+        // Unknown kernel/protocol: the combo whitelist rejects
+        // the row itself; do not pile extra complaints on it.
+        _ => return Vec::new(),
+    };
+    let mut issues = Vec::new();
+    for key in obj.keys() {
+        if extra_internal_key(key) || extra_path_protected(key) {
+            continue;
+        }
+        if allowed.contains(&key.as_str())
+            || (kernel_type == "singbox" && SINGBOX_LISTEN_KEYS.contains(&key.as_str()))
+        {
+            continue;
+        }
+        if proto == "shadowsocks"
+            && matches!(
+                key.as_str(),
+                "version" | "handshake" | "handshake_for_server_name"
+                    | "strict_mode" | "wildcard_sni"
+            )
+        {
+            issues.push(format!(
+                "高级配置 {key} 是 ShadowTLS 包装层字段，高级配置只合并进内层 Shadowsocks 入站、不会落到包装层；请改填 security 的 shadowTlsStrictMode/shadowTlsWildcardSni/shadowTlsHandshakeForServerName（版本/握手用 shadowTlsVersion/shadowTlsHandshakeHost），并删除高级配置 {key}"
+            ));
+        } else {
+            issues.push(format!(
+                "高级配置 {key} 不适用于 {kernel_type} {proto} 入站（顶层字段白名单外，内核会忽略它或拒绝整个配置），请删除该字段"
+            ));
+        }
+    }
+    issues
+}
 
 /// Validate one Xray `settings.fallbacks` array (from extra or from
 /// native settings). Structure per Xray FallbackObject; `dest` may
@@ -7780,18 +7961,10 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
             }
         }
     }
-    // Unknown top-level keys: warn, don't reject (see
-    // EXTRA_KNOWN_TOP_KEYS). Protected paths above still reject.
-    // The precheck names them per kernel (sing-box strict
-    // decode vs Xray ignore); here they only warn.
-    for key in obj.keys() {
-        if !extra_internal_key(key) && !EXTRA_KNOWN_TOP_KEYS.contains(&key.as_str()) {
-            tracing::warn!(
-                key = %key,
-                "advanced extra has unknown top-level key; it will be merged as-is and the kernel may ignore or reject it"
-            );
-        }
-    }
+    // Unknown / protocol-inapplicable top-level keys are
+    // rejected by extra_top_key_issues, which knows the
+    // kernel x protocol; this context-free check only covers
+    // shape and protected paths.
     // settings.fallbacks is no longer protected, but it is
     // structure/dest validated wherever it appears; the
     // kernel/protocol gate lives in validate_inbound_settings,
@@ -8862,6 +9035,11 @@ pub fn validate_inbound_settings(
                 ));
             }
             validate_advanced_extra(&extra_obj)?;
+            if let Some(issue) =
+                extra_top_key_issues(kernel_type, &proto, &extra_obj).into_iter().next()
+            {
+                return Err(issue);
+            }
         }
     }
     Ok(())
@@ -9546,6 +9724,9 @@ pub fn validate_inbound_settings_collect(
         for e in validate_advanced_extra_collect(&extra_obj) {
             push(&mut issues, e);
         }
+        for e in extra_top_key_issues(kernel_type, &proto, &extra_obj) {
+            push(&mut issues, e);
+        }
     }
     issues
 }
@@ -9685,7 +9866,7 @@ fn validate_inbound_combo_parts(
     };
     let Some(transport_cap) = proto_cap.transports.iter().find(|t| t.r#type == net) else {
         return Err(format!(
-            "{ctx}协议 {proto} 在内核 {kernel_type} 下不支持该 transport（支持: {}）",
+            "{ctx}协议 {proto} 在内核 {kernel_type} 下不支持该 transport={net}（支持: {}）",
             proto_cap
                 .transports
                 .iter()
@@ -9696,7 +9877,7 @@ fn validate_inbound_combo_parts(
     };
     if !transport_cap.securities.iter().any(|x| x == &sec) {
         return Err(format!(
-            "{ctx}协议 {proto} + transport={net} 在内核 {kernel_type} 下不支持该 security（支持: {}）",
+            "{ctx}协议 {proto} + transport={net} 在内核 {kernel_type} 下不支持该 security={sec}（支持: {}）",
             transport_cap.securities.join("/")
         ));
     }
@@ -9715,6 +9896,9 @@ fn validate_inbound_combo_parts(
         ));
     }
     if proto == "shadowsocks" {
+        if let Some(issue) = ss_local_plugin_issue(settings, &sec) {
+            return Err(format!("{ctx}{issue}"));
+        }
         // Missing/empty method resolves to the panel-wide default
         // (ensure stores it on save); a present method must be on
         // the whitelist after alias normalization — `none` and
@@ -9820,6 +10004,16 @@ fn validate_inbound_combo_parts(
             return Err(format!(
                 "{ctx}certFile 与 keyFile 必须成对填写（当前只填了{}）",
                 if cert_file.is_empty() { "keyFile" } else { "certFile" }
+            ));
+        } else if cert_file.is_empty() {
+            // security=tls with no certMode and no cert/key pair
+            // renders a TLS listener with no certificate at all
+            // (kernel start failure / empty tls block). An empty
+            // certMode is only the legacy spelling of file mode
+            // when the pair is present (ensure normalizes it to
+            // certMode=file on save/sync).
+            return Err(format!(
+                "{ctx}security=tls 未设置 certMode 且未填写 certFile/keyFile，入站将没有证书可用；请选择 certMode=self/file/acme（file 需成对填写 certFile 与 keyFile）"
             ));
         }
         validate_sni_fields(security, ctx)?;
@@ -10057,6 +10251,17 @@ fn validate_inbound_combo_parts(
 
 /// Render-time combo check for a stored inbound row.
 pub fn validate_inbound_combo(kernel_type: &str, ib: &InboundRow) -> Result<()> {
+    // acceptProxyProtocol renders only into Xray streamSettings
+    // sockopt; on any other kernel the flag would be stored and
+    // silently do nothing while the operator expects PROXY
+    // headers to be consumed.
+    let kernel_norm = kernel_type.trim().to_ascii_lowercase();
+    if ib.accept_proxy_protocol && kernel_norm != "xray" {
+        return Err(anyhow!(
+            "入站 {} acceptProxyProtocol（PROXY protocol 接受）仅支持 Xray 内核，当前内核 {kernel_norm} 不会生效，请关闭该选项或改用 Xray 内核",
+            ib.id
+        ));
+    }
     validate_inbound_combo_parts(
         kernel_type,
         &ib.protocol,
@@ -10182,6 +10387,9 @@ fn combo_collect_issues(kernel_type: &str, ib: &InboundRow) -> Vec<String> {
         );
     }
     if proto == "shadowsocks" {
+        if let Some(issue) = ss_local_plugin_issue(settings, &sec) {
+            push(&mut issues, format!("{ctx}{issue}"));
+        }
         match settings.get("method") {
             None | Some(Value::Null) => {}
             Some(Value::String(raw)) => {
@@ -10279,6 +10487,10 @@ fn combo_collect_issues(kernel_type: &str, ib: &InboundRow) -> Vec<String> {
             push(&mut issues, format!(
                 "{ctx}certFile 与 keyFile 必须成对填写（当前只填了{}）",
                 if cert_file.is_empty() { "keyFile" } else { "certFile" }
+            ));
+        } else if cert_file.is_empty() {
+            push(&mut issues, format!(
+                "{ctx}security=tls 未设置 certMode 且未填写 certFile/keyFile，入站将没有证书可用；请选择 certMode=self/file/acme（file 需成对填写 certFile 与 keyFile）"
             ));
         }
         for key in ["certFile", "certPath", "keyFile", "keyPath"] {
@@ -10527,6 +10739,27 @@ fn kernel_version_issues(
         if ib.protocol == "anytls" && !singbox_version_at_least(kernel_version, 1, 12) {
             issues.push(format!(
                 "入站 {} AnyTLS 入站需要 sing-box >= 1.12，节点内核版本为 {}，请升级内核或删除该入站",
+                ib.id, kernel_version
+            ));
+        }
+        // ShadowTLS wildcard_sni landed in sing-box 1.12;
+        // older binaries strict-decode-reject the wrapper.
+        let sec_type = ib
+            .security
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if sec_type == "shadowtls"
+            && shadowtls_wrapper_options(&ib.security)
+                .ok()
+                .and_then(|w| w.wildcard)
+                .is_some_and(|w| w != "off")
+            && !singbox_version_at_least(kernel_version, 1, 12)
+        {
+            issues.push(format!(
+                "入站 {} ShadowTLS wildcard_sni 需要 sing-box >= 1.12，节点内核版本为 {}，请升级内核或将 shadowTlsWildcardSni 改为 off",
                 ib.id, kernel_version
             ));
         }
@@ -10825,16 +11058,11 @@ fn precheck_stock_issues(kernel_type: &str, ib: &InboundRow) -> Vec<(String, &'s
                 ib.id
             )
         };
-        if matches!(proto.as_str(), "vless" | "vmess" | "tuic")
-            && empty_str(&ib.settings, &["uuid"])
-        {
-            push(heal_notice("UUID"), "notice");
-        }
-        if matches!(proto.as_str(), "tuic" | "trojan" | "hysteria2" | "anytls")
-            && empty_str(&ib.settings, &["password"])
-        {
-            push(heal_notice("密码"), "notice");
-        }
+        // vless/vmess/tuic UUID and trojan/hysteria2/tuic/
+        // anytls settings passwords are dead fields on a local
+        // inbound (subscription credentials render instead);
+        // ensure no longer mints them, so an empty one is not
+        // a heal event and is not reported.
         if proto == "wireguard"
             && (empty_str(&ib.settings, &["privateKey", "private-key"])
                 || empty_str(&ib.settings, &["peerPrivateKey", "peer-private-key"]))
@@ -10858,6 +11086,15 @@ fn precheck_stock_issues(kernel_type: &str, ib: &InboundRow) -> Vec<(String, &'s
         {
             push(heal_notice("ShadowTLS 密码"), "notice");
         }
+    }
+    if ib.accept_proxy_protocol && kernel_type != "xray" {
+        push(
+            format!(
+                "入站 {} acceptProxyProtocol（PROXY protocol 接受）仅支持 Xray 内核，当前内核 {kernel_type} 不会生效，请关闭该选项或改用 Xray 内核",
+                ib.id
+            ),
+            "sync-block",
+        );
     }
     // Whitelist entries render rejects (malformed / /0). Each
     // bad entry is indexed so identical errors on several
@@ -11166,123 +11403,17 @@ fn precheck_stock_issues(kernel_type: &str, ib: &InboundRow) -> Vec<(String, &'s
             }
         }
     }
-    // Advanced-extra keys the merge would carry into the
-    // kernel object but this kernel/protocol cannot take.
-    // Protected paths and malformed extra are already
-    // sync-blocks via the combo check; what remained was
-    // unknown keys and keys for the other kernel, which
-    // validate_advanced_extra only warns about in a log line
-    // nobody reads: sing-box's strict decoder refuses the
-    // whole config for them (start failure), Xray ignores
-    // unknown fields (the operator's intent silently does
-    // nothing — notice). Snell/Mieru extra is already a
-    // sync-block in the combo check.
+    // Advanced-extra top-level keys outside the kernel x
+    // protocol whitelist: save/render reject them
+    // (extra_top_key_issues via validate_inbound_settings),
+    // so the precheck names them as sync-blocks with the
+    // identical wording instead of the old notice/start-
+    // failure split that let a stored row look merely
+    // advisory while every save/sync refused it.
     if matches!(kernel_type, "xray" | "singbox") {
-        const XRAY_ONLY_EXTRA_KEYS: &[&str] =
-            &["settings", "streamSettings", "sniffing", "allocate"];
-        const SINGBOX_ONLY_EXTRA_KEYS: &[&str] = &[
-            "listen_interface", "bind_interface", "routing_mark", "reuse_addr",
-            "netns", "tcp_fast_open", "tcp_multi_path", "udp_fragment",
-            "udp_timeout", "transport", "tls", "multiplex", "network", "obfs",
-            "up_mbps", "down_mbps", "congestion_control", "auth_timeout",
-            "zero_rtt_handshake", "heartbeat", "mtu", "address", "auto_route",
-            "strict_route", "endpoint_independent_nat", "stack", "handshake",
-            "version", "strict_mode", "wildcard_sni", "domain_resolver",
-            "fallback", "fallback_delay", "fallback_for_alpn",
-            "quic_congestion_control", "insecure_concurrency", "extra_headers",
-            "udp_over_tcp", "quic", "ignore_client_bandwidth", "udp_relay_mode",
-            "local_address",
-        ];
         let extra_obj = normalize_extra(&ib.extra);
-        if let Some(obj) = extra_obj.as_object() {
-            for key in obj.keys() {
-                if extra_internal_key(key) || extra_path_protected(key) {
-                    continue;
-                }
-                // A case variant of a known key (`Transport`,
-                // `TLS`) still matches the kernel struct field
-                // under Go's case-insensitive JSON matching,
-                // so it is not an unknown-field start failure
-                // — but it merges alongside the panel's own
-                // spelling and which one wins is decoder
-                // order, so name it as a notice.
-                if !EXTRA_KNOWN_TOP_KEYS.contains(&key.as_str())
-                    && key != "local_address"
-                    && EXTRA_KNOWN_TOP_KEYS
-                        .iter()
-                        .chain(["local_address"].iter())
-                        .any(|known| known.eq_ignore_ascii_case(key))
-                {
-                    push(
-                        format!(
-                            "入站 {} 高级配置字段 {key} 是已知字段的大小写变体，与面板渲染的同名字段并存时谁生效取决于内核解码顺序，请改用标准拼写",
-                            ib.id
-                        ),
-                        "notice",
-                    );
-                    continue;
-                }
-                if kernel_type == "singbox" {
-                    // Protocol-inapplicable sing-box fields are
-                    // unknown fields to that inbound's strict
-                    // decoder, same as a bogus key.
-                    let inapplicable = match key.as_str() {
-                        "transport" => {
-                            !matches!(proto.as_str(), "vless" | "vmess" | "trojan")
-                        }
-                        "tls" => !matches!(
-                            proto.as_str(),
-                            "vless" | "vmess" | "trojan" | "anytls" | "hysteria2"
-                                | "tuic" | "naive" | "http"
-                        ),
-                        "address" | "local_address" => proto != "wireguard",
-                        _ => false,
-                    };
-                    if inapplicable {
-                        push(
-                            format!(
-                                "入站 {} 高级配置 {key} 不适用于 sing-box {proto} 入站（该入站无 {key} 字段），sing-box 严格解码会拒绝整个配置，请删除该字段",
-                                ib.id
-                            ),
-                            "start-failure",
-                        );
-                    } else if XRAY_ONLY_EXTRA_KEYS.contains(&key.as_str()) {
-                        push(
-                            format!(
-                                "入站 {} 高级配置 {key} 是 Xray 字段，sing-box 无此字段，严格解码会拒绝整个配置，请删除或改用 sing-box 对应字段",
-                                ib.id
-                            ),
-                            "start-failure",
-                        );
-                    } else if !EXTRA_KNOWN_TOP_KEYS.contains(&key.as_str())
-                        && key != "local_address"
-                    {
-                        push(
-                            format!(
-                                "入站 {} 高级配置含未知字段 {key}，sing-box 严格解码会拒绝整个配置，请删除或修正拼写",
-                                ib.id
-                            ),
-                            "start-failure",
-                        );
-                    }
-                } else if SINGBOX_ONLY_EXTRA_KEYS.contains(&key.as_str()) {
-                    push(
-                        format!(
-                            "入站 {} 高级配置 {key} 是 sing-box 字段，Xray 入站无此字段将被忽略（不会生效），请确认不是填错内核",
-                            ib.id
-                        ),
-                        "notice",
-                    );
-                } else if !EXTRA_KNOWN_TOP_KEYS.contains(&key.as_str()) {
-                    push(
-                        format!(
-                            "入站 {} 高级配置含未知字段 {key}，Xray 多半会忽略它（不会生效），请确认不是拼写错误",
-                            ib.id
-                        ),
-                        "notice",
-                    );
-                }
-            }
+        for issue in extra_top_key_issues(kernel_type, &proto, &extra_obj) {
+            push(format!("入站 {} {issue}", ib.id), "sync-block");
         }
         for issue in extra_nested_issues(kernel_type, ib) {
             push(issue.0, issue.1);
@@ -12838,12 +12969,38 @@ fn validate_reality_fields(security: &Value, ctx: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Bare hostname / IP shape for an SNI or handshake host:
+/// labels of alphanumerics and hyphens, or an IP literal.
+/// Schemes, ports, paths, userinfo, underscores and wildcards
+/// are not an SNI a client can send or a certificate can
+/// cover, however the value was stored.
+fn valid_host_shape(raw: &str) -> bool {
+    let host = raw.trim().trim_end_matches('.');
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if host.contains(':') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+    })
+}
+
 /// Validate the SNI surface: every direct alias must be a
-/// string and they must name the same host (case/trailing-dot
-/// insensitive) — first-wins here vs share.rs order is exactly
-/// how render and subscription end up dialing different SNIs.
-/// `serverNames` entries must be bare hostnames/IPs (no
-/// scheme/port/path), in array or comma-string form.
+/// string, a bare hostname/IP shape, and they must name the
+/// same host (case/trailing-dot insensitive) — first-wins here
+/// vs share.rs order is exactly how render and subscription
+/// end up dialing different SNIs. `serverNames` entries must
+/// be bare hostnames/IPs (no scheme/port/path), in array or
+/// comma-string form.
 fn validate_sni_fields(security: &Value, ctx: &str) -> Result<(), String> {
     let mut seen: Option<String> = None;
     for key in SNI_KEYS {
@@ -12853,6 +13010,12 @@ fn validate_sni_fields(security: &Value, ctx: &str) -> Result<(), String> {
                 let host = t.trim().trim_end_matches('.').to_ascii_lowercase();
                 if host.is_empty() {
                     continue;
+                }
+                if !valid_host_shape(&host) {
+                    return Err(format!(
+                        "{ctx}security.{key} 不是合法 SNI（应为裸域名/IP，不能含 scheme、端口、路径或通配符）: {}",
+                        t.trim()
+                    ));
                 }
                 match &seen {
                     None => seen = Some(host),
@@ -12952,6 +13115,206 @@ pub(crate) const SHADOWTLS_HANDSHAKE_PORT_KEYS: &[&str] = &[
     "shadow-tls-handshake-port",
     "shadow_tls_handshake_port",
 ];
+/// ShadowTLS wrapper options modeled in `security` (the sing-box
+/// shadowtls inbound fields that used to be reachable only as
+/// advanced-extra keys, where they merged into the inner
+/// Shadowsocks object and never reached the wrapper):
+/// `strict_mode` (v3), `wildcard_sni` (v3, sing-box >= 1.12)
+/// and `handshake_for_server_name` (v2/v3 per-SNI handshake
+/// targets). Canonical stored spellings are the shadowTls*
+/// forms; the sing-box snake_case and camelCase spellings are
+/// read as aliases and must agree.
+pub(crate) const SHADOWTLS_STRICT_KEYS: &[&str] = &[
+    "shadowTlsStrictMode",
+    "shadow-tls-strict-mode",
+    "shadow_tls_strict_mode",
+    "strictMode",
+    "strict_mode",
+];
+pub(crate) const SHADOWTLS_WILDCARD_KEYS: &[&str] = &[
+    "shadowTlsWildcardSni",
+    "shadow-tls-wildcard-sni",
+    "shadow_tls_wildcard_sni",
+    "wildcardSni",
+    "wildcard_sni",
+];
+pub(crate) const SHADOWTLS_HANDSHAKE_FOR_KEYS: &[&str] = &[
+    "shadowTlsHandshakeForServerName",
+    "shadow-tls-handshake-for-server-name",
+    "shadow_tls_handshake_for_server_name",
+    "handshakeForServerName",
+    "handshake_for_server_name",
+];
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ShadowTlsWrapperOptions {
+    pub strict: Option<bool>,
+    pub wildcard: Option<String>,
+    /// Canonical `{sni: {server, server_port}}` map.
+    pub handshake_for: Option<Value>,
+}
+
+/// Parse the ShadowTLS wrapper options from `security` under
+/// every alias. Shapes are validated here (enum, host shape,
+/// port range, entry keys); version/kernel gating lives in
+/// validate_shadowtls_fields / kernel_version_issues / render.
+pub(crate) fn shadowtls_wrapper_options(
+    security: &Value,
+) -> Result<ShadowTlsWrapperOptions, String> {
+    let strict = setting_bool_alias(
+        security,
+        SHADOWTLS_STRICT_KEYS,
+        "security.shadowTlsStrictMode",
+    )?;
+    let wildcard = aliased_string(
+        security,
+        SHADOWTLS_WILDCARD_KEYS,
+        "security.shadowTlsWildcardSni",
+        |v| v.to_ascii_lowercase(),
+    )?;
+    if let Some(w) = &wildcard {
+        if !matches!(w.as_str(), "off" | "authed" | "all") {
+            return Err(
+                "shadowTlsWildcardSni 无效（支持 off/authed/all，留空默认 off）"
+                    .to_string(),
+            );
+        }
+    }
+    let mut handshake_for: Option<Value> = None;
+    for key in SHADOWTLS_HANDSHAKE_FOR_KEYS {
+        let Some(raw) = security.get(key) else { continue };
+        if raw.is_null() {
+            continue;
+        }
+        let Some(map) = raw.as_object() else {
+            return Err(format!(
+                "security.{key} 必须是对象（SNI 到 {{server, server_port}} 的映射）"
+            ));
+        };
+        if map.is_empty() {
+            continue;
+        }
+        if map.len() > 32 {
+            return Err(format!("security.{key} 条目过多（上限 32）"));
+        }
+        let mut out = serde_json::Map::new();
+        for (sni, entry) in map {
+            let sni_norm = sni.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !valid_host_shape(&sni_norm) {
+                return Err(format!(
+                    "security.{key} 的 SNI 键无效（应为裸域名/IP）: {sni}"
+                ));
+            }
+            let (server, port) = match entry {
+                Value::String(text) => {
+                    let text = text.trim();
+                    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+                        match rest.split_once("]:") {
+                            Some((h, p)) => (
+                                h.to_string(),
+                                p.trim().parse::<i64>().map_err(|_| {
+                                    format!(
+                                        "security.{key}[{sni}] 端口无效（应为 host:port）"
+                                    )
+                                })?,
+                            ),
+                            None => (text.trim_matches(['[', ']']).to_string(), 443),
+                        }
+                    } else if let Some((h, p)) = text.rsplit_once(':') {
+                        if !h.contains(':') {
+                            match p.trim().parse::<i64>() {
+                                Ok(port) => (h.trim().to_string(), port),
+                                Err(_) => (text.to_string(), 443),
+                            }
+                        } else {
+                            (text.to_string(), 443)
+                        }
+                    } else {
+                        (text.to_string(), 443)
+                    };
+                    (host, port)
+                }
+                Value::Object(obj) => {
+                    for k in obj.keys() {
+                        if !matches!(
+                            k.as_str(),
+                            "server" | "host" | "server_port" | "serverPort" | "port"
+                        ) {
+                            return Err(format!(
+                                "security.{key}[{sni}] 含未知字段 {k}（支持 server/server_port）"
+                            ));
+                        }
+                    }
+                    let server = ["server", "host"]
+                        .iter()
+                        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| {
+                            format!("security.{key}[{sni}] 缺少 server")
+                        })?;
+                    let port = ["server_port", "serverPort", "port"]
+                        .iter()
+                        .find_map(|k| obj.get(*k))
+                        .map(|v| {
+                            v.as_i64()
+                                .or_else(|| {
+                                    v.as_str().and_then(|t| t.trim().parse().ok())
+                                })
+                                .ok_or_else(|| {
+                                    format!(
+                                        "security.{key}[{sni}].server_port 必须是整数"
+                                    )
+                                })
+                        })
+                        .transpose()?
+                        .unwrap_or(443);
+                    (server, port)
+                }
+                _ => {
+                    return Err(format!(
+                        "security.{key}[{sni}] 必须是对象（{{server, server_port}}）或 host:port 字符串"
+                    ));
+                }
+            };
+            if !valid_host_shape(&server) {
+                return Err(format!(
+                    "security.{key}[{sni}].server 不是合法主机名/IP: {server}"
+                ));
+            }
+            if !(1..=65535).contains(&port) {
+                return Err(format!(
+                    "security.{key}[{sni}].server_port 必须是 1-65535"
+                ));
+            }
+            let canonical = json!({ "server": server, "server_port": port });
+            if let Some(prev) = out.get(&sni_norm) {
+                if *prev != canonical {
+                    return Err(format!(
+                        "security.{key} 的 SNI {sni_norm} 重复且取值冲突"
+                    ));
+                }
+            }
+            out.insert(sni_norm, canonical);
+        }
+        let canonical = Value::Object(out);
+        match &handshake_for {
+            None => handshake_for = Some(canonical),
+            Some(prev) if *prev != canonical => {
+                return Err(format!(
+                    "security.shadowTlsHandshakeForServerName 的别名字段取值冲突（{}），请只保留一处",
+                    SHADOWTLS_HANDSHAKE_FOR_KEYS.join("/")
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(ShadowTlsWrapperOptions {
+        strict,
+        wildcard,
+        handshake_for,
+    })
+}
 
 /// ShadowTLS password from any alias: aliases must agree
 /// exactly and be strings — first-wins silently re-keyed the
@@ -12984,6 +13347,21 @@ fn validate_shadowtls_fields(security: &Value, sec: &str, ctx: &str) -> Result<(
         "shadowTlsHandshakePort",
         "shadow-tls-handshake-port",
         "shadow_tls_handshake_port",
+        "shadowTlsStrictMode",
+        "shadow-tls-strict-mode",
+        "shadow_tls_strict_mode",
+        "strictMode",
+        "strict_mode",
+        "shadowTlsWildcardSni",
+        "shadow-tls-wildcard-sni",
+        "shadow_tls_wildcard_sni",
+        "wildcardSni",
+        "wildcard_sni",
+        "shadowTlsHandshakeForServerName",
+        "shadow-tls-handshake-for-server-name",
+        "shadow_tls_handshake_for_server_name",
+        "handshakeForServerName",
+        "handshake_for_server_name",
     ]
     .iter()
     .any(|k| security.get(k).is_some_and(|v| !v.is_null()));
@@ -13007,6 +13385,7 @@ fn validate_shadowtls_fields(security: &Value, sec: &str, ctx: &str) -> Result<(
         // Residue on another security: still shape-check the
         // dedicated aliases so garbage cannot ride along.
         shadowtls_password(security).map_err(|e| format!("{ctx}{e}"))?;
+        shadowtls_wrapper_options(security).map_err(|e| format!("{ctx}{e}"))?;
     }
     if shadowtls_version_applies(sec, security) {
         if let Some(version) = shadowtls_version_alias(security) {
@@ -13044,6 +13423,36 @@ fn validate_shadowtls_fields(security: &Value, sec: &str, ctx: &str) -> Result<(
     {
         if !(1..=65535).contains(&port) {
             return Err(format!("{ctx}shadowTlsHandshakePort 必须是 1-65535"));
+        }
+    }
+    // Wrapper options: strict_mode / wildcard_sni are v3-only
+    // in sing-box (writing them on a v2 wrapper is an unknown
+    // field under strict decoding); handshake_for_server_name
+    // is v2/v3. Inert values (strict=false, wildcard=off) may
+    // ride along on any version and render as absent.
+    let wrapper =
+        shadowtls_wrapper_options(security).map_err(|e| format!("{ctx}{e}"))?;
+    if sec == "shadowtls" {
+        let version = shadowtls_params(security).0;
+        if wrapper.strict == Some(true) && version != 3 {
+            return Err(format!(
+                "{ctx}shadowTlsStrictMode（strict_mode）仅 ShadowTLS v3 支持，当前版本 v{version}，请改用 v3 或关闭 strictMode"
+            ));
+        }
+        if wrapper
+            .wildcard
+            .as_deref()
+            .is_some_and(|w| w != "off")
+            && version != 3
+        {
+            return Err(format!(
+                "{ctx}shadowTlsWildcardSni（wildcard_sni）仅 ShadowTLS v3 支持，当前版本 v{version}，请改用 v3 或将 wildcardSni 改为 off"
+            ));
+        }
+        if wrapper.handshake_for.is_some() && version < 2 {
+            return Err(format!(
+                "{ctx}shadowTlsHandshakeForServerName 仅 ShadowTLS v2/v3 支持，当前版本 v{version}"
+            ));
         }
     }
     Ok(())
@@ -14612,6 +15021,28 @@ fn render_singbox(
                 // inbound, not the inner non-listening shadowsocks detour.
                 if let Some(tfo) = obj.remove("tcp_fast_open") {
                     shadow["tcp_fast_open"] = tfo;
+                }
+                // Modeled wrapper options from security (never
+                // from advanced extra, which merges into the
+                // inner SS object above).
+                let wrapper = shadowtls_wrapper_options(&ib.security)
+                    .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
+                if wrapper.strict == Some(true) {
+                    shadow["strict_mode"] = json!(true);
+                }
+                if let Some(wildcard) =
+                    wrapper.wildcard.as_deref().filter(|w| *w != "off")
+                {
+                    if !singbox_version_at_least(kernel_version, 1, 12) {
+                        return Err(anyhow!(
+                            "入站 {} ShadowTLS wildcard_sni 需要 sing-box >= 1.12，节点内核版本为 {}，请升级内核或将 shadowTlsWildcardSni 改为 off",
+                            ib.id, kernel_version
+                        ));
+                    }
+                    shadow["wildcard_sni"] = json!(wildcard);
+                }
+                if let Some(map) = wrapper.handshake_for {
+                    shadow["handshake_for_server_name"] = map;
                 }
                 match st_version {
                     2 => {
@@ -16339,7 +16770,7 @@ mod tests {
         let mut ib = sample_inbound(1, "trojan");
         ib.security = json!({ "type": "none" });
         assert!(validate_inbound_combo("xray", &ib).is_err());
-        ib.security = json!({ "type": "tls", "sni": "t.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "t.example.com" });
         assert!(validate_inbound_combo("xray", &ib).is_ok());
         // TLS without SNI is an explicit error now.
         ib.security = json!({ "type": "tls" });
@@ -16367,7 +16798,9 @@ mod tests {
         let mut settings = json!({});
         let mut security = json!({ "type": "reality", "sni": "www.microsoft.com" });
         assert!(ensure_inbound_credentials("vless", &mut settings, &mut security, None));
-        assert!(!settings["uuid"].as_str().unwrap_or("").is_empty());
+        // Settings UUID is a dead field on a local inbound
+        // (subscription credentials render); ensure mints none.
+        assert!(settings.get("uuid").is_none(), "{settings}");
         let sk = security["realityPrivateKey"].as_str().unwrap().to_string();
         let pk = security["realityPublicKey"].as_str().unwrap().to_string();
         assert_eq!(sk.len(), 43);
@@ -16387,12 +16820,14 @@ mod tests {
         assert_eq!(incoming_sec["realityPublicKey"], pk);
         assert_eq!(incoming_sec["realityShortIds"], existing_sec["realityShortIds"]);
 
-        // TUIC gets both uuid and password
-        let mut tuic_settings = json!({});
+        // TUIC uuid/password are likewise subscription-side:
+        // ensure generates neither, and a stored dead value is
+        // left untouched rather than rewritten.
+        let mut tuic_settings = json!({ "uuid": "stock-uuid", "password": "stock-pw" });
         let mut tuic_sec = json!({ "type": "tls" });
-        assert!(ensure_inbound_credentials("tuic", &mut tuic_settings, &mut tuic_sec, None));
-        assert!(!tuic_settings["uuid"].as_str().unwrap_or("").is_empty());
-        assert!(!tuic_settings["password"].as_str().unwrap_or("").is_empty());
+        assert!(!ensure_inbound_credentials("tuic", &mut tuic_settings, &mut tuic_sec, None));
+        assert_eq!(tuic_settings["uuid"], "stock-uuid");
+        assert_eq!(tuic_settings["password"], "stock-pw");
     }
 
     fn admin_cred() -> ClientCred {
@@ -16535,7 +16970,7 @@ mod tests {
         t3.share_host = "203.0.113.9".into();
         t3.share_port = 8443;
         t3.transport = json!({ "type": "ws", "path": "/tj", "host": "cdn.example.com" });
-        t3.security = json!({ "type": "tls", "sni": "jp.example.com" });
+        t3.security = json!({ "type": "tls", "certMode": "self", "sni": "jp.example.com" });
         let chain = ChainCtx::from_targets(vec![t2, t3], admin_cred());
 
         let (files, _, _) = render_xray(&[&ib], &HashMap::new(), &chain).unwrap();
@@ -16588,7 +17023,7 @@ mod tests {
         t2.server_ip = "198.51.100.9".into();
         t2.port = 36712;
         t2.settings = json!({ "obfsPassword": "obfs-pw" });
-        t2.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        t2.security = json!({ "type": "tls", "certMode": "self", "sni": "hy.example.com" });
         // Same-node SS2022+ShadowTLS behind the SNI mux: dialed on the
         // loopback mux port, detouring through a shadowtls outbound.
         let mut t3 = sample_target(3, "shadowsocks", 1);
@@ -16643,7 +17078,7 @@ mod tests {
             let mut ib = sample_inbound(1, "vless");
             ib.outbound_id = 2;
             let mut t = sample_target(2, proto, 2);
-            t.security = json!({ "type": "tls", "sni": "t.example.com" });
+            t.security = json!({ "type": "tls", "certMode": "self", "sni": "t.example.com" });
             let chain = ChainCtx::from_targets(vec![t], admin_cred());
             let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &chain).unwrap();
             let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
@@ -16672,13 +17107,13 @@ mod tests {
         // Unset: omitted so sing-box uses its official built-in default (like 233boy),
         // and ensure_inbound_credentials does not inject a random paddingScheme.
         let mut s = json!({ "password": "p1" });
-        let mut sec = json!({ "type": "tls", "sni": "a.example.com" });
+        let mut sec = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         ensure_inbound_credentials("anytls", &mut s, &mut sec, None);
         assert!(s.get("paddingScheme").is_none(), "should not auto-inject paddingScheme: {s}");
 
         let mut ib = sample_inbound(1, "anytls");
         ib.settings = json!({ "password": "p1" });
-        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         let (files, _, _) = render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         let inbound = &cfg["inbounds"][0];
@@ -16759,7 +17194,7 @@ mod tests {
         let e = expect_err(render_singbox(&[&ib], &HashMap::new(), &chain));
         assert!(e.contains("不支持作为"), "{e}");
         let mut th = sample_target(2, "hysteria2", 1);
-        th.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        th.security = json!({ "type": "tls", "certMode": "self", "sni": "hy.example.com" });
         let chain = ChainCtx::from_targets(vec![th], admin_cred());
         let e = expect_err(render_xray(&[&ib], &HashMap::new(), &chain));
         assert!(e.contains("不支持作为"), "{e}");
@@ -16884,7 +17319,7 @@ mod tests {
             "portHopping": "20000-30000"
         });
         ib.transport = json!({ "type": "quic" });
-        ib.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "cdn.example.com" });
         ib.extra = json!({ "up_mbps": 100, "down_mbps": 200 });
         assert!(validate_inbound_combo("singbox", &ib).is_ok());
         let clients: HashMap<i64, Vec<ClientCred>> = HashMap::new();
@@ -17047,7 +17482,7 @@ mod tests {
         // trojan/anytls keep {name, password}.
         for (proto, field) in [("naive", "username"), ("trojan", "name"), ("anytls", "name")] {
             let mut ib = sample_inbound(9, proto);
-            ib.security = json!({ "type": "tls", "sni": "n.example.com" });
+            ib.security = json!({ "type": "tls", "certMode": "self", "sni": "n.example.com" });
             let mut clients = HashMap::new();
             clients.insert(9, vec![ClientCred {
                 subscription_id: 42,
@@ -17311,11 +17746,11 @@ mod tests {
         let ss = json!({ "method": "aes-256-gcm", "password": "shared" });
         // Transport x security whitelist per kernel (catalog()).
         assert!(check("xray", "vless", json!({"type":"ws"}), json!({"type":"reality"}), json!({})).is_err());
-        assert!(check("xray", "vless", json!({"type":"ws"}), json!({"type":"tls","sni":"a.example.com"}), json!({})).is_ok());
+        assert!(check("xray", "vless", json!({"type":"ws"}), json!({"type":"tls","certMode":"self","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("xray", "vless", json!({"type":"xhttp"}), json!({"type":"reality","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("xray", "vless", json!({"type":"grpc"}), json!({"type":"reality","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("singbox", "vless", json!({"type":"grpc"}), json!({"type":"reality"}), json!({})).is_err());
-        assert!(check("singbox", "vless", json!({"type":"grpc"}), json!({"type":"tls","sni":"a.example.com"}), json!({})).is_ok());
+        assert!(check("singbox", "vless", json!({"type":"grpc"}), json!({"type":"tls","certMode":"self","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("xray", "trojan", json!({"type":"tcp"}), json!({"type":"none"}), json!({})).is_err());
         assert!(check("xray", "trojan", json!({"type":"ws"}), json!({"type":"reality"}), json!({})).is_err());
         assert!(check("xray", "trojan", json!({"type":"grpc"}), json!({"type":"reality","sni":"a.example.com"}), json!({})).is_ok());
@@ -17339,9 +17774,9 @@ mod tests {
         assert!(check("xray", "vless", json!({"type":42}), json!({}), json!({})).is_err());
         assert!(check("xray", "vless", json!({}), json!({"type":"tls","certMode":"banana"}), json!({})).is_err());
         // Missing transport defaults by protocol: quic / udp / tcp.
-        assert!(check("singbox", "hysteria2", json!({}), json!({"type":"tls","sni":"a.example.com"}), json!({})).is_ok());
+        assert!(check("singbox", "hysteria2", json!({}), json!({"type":"tls","certMode":"self","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("singbox", "hysteria2", json!({"type":"tcp"}), json!({"type":"tls"}), json!({})).is_err());
-        assert!(check("singbox", "tuic", json!({}), json!({"type":"tls","sni":"a.example.com"}), json!({})).is_ok());
+        assert!(check("singbox", "tuic", json!({}), json!({"type":"tls","certMode":"self","sni":"a.example.com"}), json!({})).is_ok());
         assert!(check("xray", "wireguard", json!({}), json!({}), json!({})).is_ok());
         assert!(check("xray", "wireguard", json!({"type":"tcp"}), json!({}), json!({})).is_err());
         assert!(check("mieru", "mieru", json!({"type":"udp"}), json!({}), json!({})).is_ok());
@@ -17394,7 +17829,7 @@ mod tests {
         let mut ib = sample_inbound(1, "vless");
         ib.settings = json!({ "flow": "xtls-rprx-vision" });
         ib.transport = json!({ "type": "ws", "path": "/ws" });
-        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         let (files, _, _) = render_xray(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
         assert!(cfg["inbounds"][0]["settings"]["users"][0].get("flow").is_none());
@@ -17421,7 +17856,7 @@ mod tests {
         let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
         assert!(ob["settings"].get("flow").is_none());
         t.transport = json!({ "type": "ws", "path": "/ws" });
-        t.security = json!({ "type": "tls", "sni": "a.example.com" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
         assert!(obs[0].get("flow").is_none());
     }
@@ -17432,7 +17867,7 @@ mod tests {
         for key in ["decryption", "encryption"] {
             let settings = json!({ key: mlkem });
             let e = validate_inbound_combo_pub(
-                "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
+                "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","certMode":"self","sni":"a.example.com"}),
                 &settings, &json!({}),
             ).unwrap_err();
             assert!(e.contains("仅支持 Xray"), "{key}: {e}");
@@ -17440,7 +17875,7 @@ mod tests {
             // encryption-only would run plaintext while
             // subscriptions hand out the client string.
             let r = validate_inbound_combo_pub(
-                "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
+                "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","certMode":"self","sni":"a.example.com"}),
                 &settings, &json!({}),
             );
             if key == "decryption" {
@@ -17451,15 +17886,15 @@ mod tests {
         }
         // Placeholder / non-VLESS carriers are explicit errors too.
         assert!(validate_inbound_combo_pub(
-            "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
+            "xray", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","certMode":"self","sni":"a.example.com"}),
             &json!({ "encryption": "auto" }), &json!({}),
         ).is_err());
         assert!(validate_inbound_combo_pub(
-            "xray", "trojan", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
+            "xray", "trojan", &json!({"type":"tcp"}), &json!({"type":"tls","certMode":"self","sni":"a.example.com"}),
             &json!({ "decryption": mlkem }), &json!({}),
         ).is_err());
         assert!(validate_inbound_combo_pub(
-            "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","sni":"a.example.com"}),
+            "singbox", "vless", &json!({"type":"tcp"}), &json!({"type":"tls","certMode":"self","sni":"a.example.com"}),
             &json!({ "decryption": "none", "encryption": "" }), &json!({}),
         ).is_ok());
     }
@@ -17630,7 +18065,7 @@ mod tests {
                 });
             }
             if proto == "trojan" {
-                t.security = json!({ "type": "tls", "sni": "t.example.com" });
+                t.security = json!({ "type": "tls", "certMode": "self", "sni": "t.example.com" });
             }
             let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
             let settings = &ob["settings"];
@@ -17657,7 +18092,7 @@ mod tests {
     fn p2_fallbacks_extra_open_but_validated() {
         let mut ib = sample_inbound(1, "vless");
         ib.transport = json!({ "type": "tcp" });
-        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         // Loopback/LAN dests are the legitimate fallback use.
         ib.extra = json!({ "settings": { "fallbacks": [
             { "dest": "127.0.0.1:8080", "xver": 1 },
@@ -17702,8 +18137,10 @@ mod tests {
         );
         ib.extra = json!({ "settings": { "fallbacks": [{ "dest": "127.0.0.1:9090" }] } });
         assert!(render_xray(&[&ib], &HashMap::new(), &empty_chain()).is_err());
-        // Unknown top-level extra keys warn but do not reject;
-        // protected paths still reject.
+        // Unknown top-level extra keys pass this layer (the
+        // kernel x protocol whitelist in
+        // validate_inbound_settings rejects them); protected
+        // paths reject here.
         assert!(validate_advanced_extra(&json!({ "bogusTopKey": 1 })).is_ok());
         assert!(validate_advanced_extra(&json!({ "port": 1 })).is_err());
     }
@@ -17835,7 +18272,7 @@ mod tests {
         // TLS gains utls; unset defaults to chrome.
         let mut t = sample_target(2, "vless", 1);
         t.security = json!({
-            "type": "tls", "sni": "a.example.com", "fingerprint": "firefox",
+            "type": "tls", "certMode": "self", "sni": "a.example.com", "fingerprint": "firefox",
         });
         t.settings = json!({ "packetEncoding": "packetaddr" });
         let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
@@ -17844,7 +18281,7 @@ mod tests {
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
         assert_eq!(obs[0]["tls"]["utls"]["fingerprint"], "firefox");
         assert_eq!(obs[0]["packet_encoding"], "packetaddr");
-        t.security = json!({ "type": "tls", "sni": "a.example.com" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         t.settings = json!({ "udp": false });
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
         assert_eq!(obs[0]["tls"]["utls"]["fingerprint"], "chrome");
@@ -17853,7 +18290,7 @@ mod tests {
         assert_eq!(ob["settings"]["packetEncoding"], "none");
         // Invalid fingerprint / packetEncoding are explicit errors.
         t.security = json!({
-            "type": "tls", "sni": "a.example.com", "fingerprint": "netscape",
+            "type": "tls", "certMode": "self", "sni": "a.example.com", "fingerprint": "netscape",
         });
         assert!(xray_chain_outbound(&chain, 1, 1, &t).is_err());
         assert!(validate_inbound_combo_pub(
@@ -17958,7 +18395,7 @@ mod tests {
         // Inbound renders stored alterId on both kernels.
         let mut ib = sample_inbound(1, "vmess");
         ib.settings = json!({ "alterId": 64, "cipher": "chacha20-poly1305" });
-        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         let clients = HashMap::from([(1, vec![admin_cred()])]);
         let (files, _, _) = render_singbox(&[&ib], &clients, &empty_chain()).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
@@ -17973,7 +18410,7 @@ mod tests {
         t.settings = json!({
             "alterId": 64, "cipher": "aes-128-gcm", "packetEncoding": "packetaddr"
         });
-        t.security = json!({ "type": "tls", "sni": "a.example.com" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
         assert_eq!(ob["settings"]["alterId"], 64);
         assert_eq!(ob["settings"]["security"], "aes-128-gcm");
@@ -18020,7 +18457,7 @@ mod tests {
         src.outbound_id = 2;
         let mut anytls = sample_target(2, "anytls", 2);
         anytls.settings = json!({ "password": "pw", "udp": false });
-        anytls.security = json!({ "type": "tls", "sni": "a.example.com" });
+        anytls.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         let chain = ChainCtx::from_targets(vec![anytls], admin_cred());
         let (files, _, _) = render_singbox(&[&src], &HashMap::new(), &chain).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
@@ -18036,7 +18473,7 @@ mod tests {
         assert!(reject_at < chain_at, "{cfg}");
         let mut trojan = sample_target(2, "trojan", 2);
         trojan.settings = json!({ "password": "pw", "udp": false });
-        trojan.security = json!({ "type": "tls", "sni": "a.example.com" });
+        trojan.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         let chain = ChainCtx::from_targets(vec![trojan], admin_cred());
         let (files, _, _) = render_xray(&[&src], &HashMap::new(), &chain).unwrap();
         let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
@@ -18100,7 +18537,7 @@ mod tests {
             "extraHeaders": { "X-Test": "1" }, "insecureConcurrency": 2
         });
         t.security = json!({
-            "type": "tls", "sni": "n.example.com",
+            "type": "tls", "certMode": "self", "sni": "n.example.com",
             "alpn": ["h2"], "insecure": false, "fingerprint": "firefox"
         });
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
@@ -18155,7 +18592,7 @@ mod tests {
         let chain = empty_chain();
         let mut t = sample_target(2, "hysteria2", 2);
         t.settings = ib.settings.clone();
-        t.security = json!({ "type": "tls", "sni": "h.example.com", "alpn": ["h2"] });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "h.example.com", "alpn": ["h2"] });
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
         assert_eq!(obs[0]["obfs"]["type"], "gecko");
         assert_eq!(obs[0]["up_mbps"], 100);
@@ -18181,7 +18618,7 @@ mod tests {
         }
         // ALPN residual rejects for QUIC protocols.
         ib.settings = json!({ "password": "pw" });
-        ib.security = json!({ "type": "tls", "sni": "h.example.com", "alpn": ["h2", "http/1.1"] });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "h.example.com", "alpn": ["h2", "http/1.1"] });
         assert!(validate_inbound_combo("singbox", &ib).is_err());
         ib.security["alpn"] = json!(["h3"]);
         assert!(validate_inbound_combo("singbox", &ib).is_ok());
@@ -18189,7 +18626,7 @@ mod tests {
         // TUIC enums/UUID/congestion/relay mode.
         let mut tuic = sample_inbound(3, "tuic");
         tuic.transport = json!({ "type": "quic" });
-        tuic.security = json!({ "type": "tls", "sni": "t.example.com" });
+        tuic.security = json!({ "type": "tls", "certMode": "self", "sni": "t.example.com" });
         tuic.settings = json!({
             "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw",
             "congestionControl": "cubic", "udpRelayMode": "quic",
@@ -18223,7 +18660,7 @@ mod tests {
         let mut ib = sample_inbound(1, "trojan");
         ib.settings = json!({ "fallbacks": [{ "dest": "127.0.0.1:8080" }] });
         ib.transport = json!({ "type": "ws", "path": "/tj" });
-        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         assert!(validate_inbound_combo("xray", &ib).is_err());
         ib.transport = json!({ "type": "grpc" });
         assert!(validate_inbound_combo("xray", &ib).is_err());
@@ -18234,7 +18671,7 @@ mod tests {
             "realityShortIds": ["ab"]
         });
         assert!(validate_inbound_combo("xray", &ib).is_err());
-        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         assert!(validate_inbound_combo("xray", &ib).is_ok());
 
         // sing-box trojan native fallback + per-ALPN (anytls does not
@@ -18242,7 +18679,7 @@ mod tests {
         {
             let mut anytls_fb = sample_inbound(3, "anytls");
             anytls_fb.transport = json!({ "type": "tcp" });
-            anytls_fb.security = json!({ "type": "tls", "sni": "a.example.com" });
+            anytls_fb.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
             anytls_fb.settings = json!({
                 "password": "pw",
                 "fallback": { "server": "127.0.0.1", "server_port": 8080 },
@@ -18252,7 +18689,7 @@ mod tests {
         for proto in ["trojan"] {
             let mut sb = sample_inbound(2, proto);
             sb.transport = json!({ "type": "tcp" });
-            sb.security = json!({ "type": "tls", "sni": "a.example.com" });
+            sb.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
             sb.settings = json!({
                 "password": "pw",
                 "fallback": { "server": "127.0.0.1", "server_port": 8080 },
@@ -18307,7 +18744,7 @@ mod tests {
         // WS trojan fallback rejects on sing-box too.
         let mut sb = sample_inbound(3, "trojan");
         sb.transport = json!({ "type": "ws", "path": "/tj" });
-        sb.security = json!({ "type": "tls", "sni": "a.example.com" });
+        sb.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         sb.settings = json!({
             "password": "pw",
             "fallback": { "server": "127.0.0.1", "server_port": 8080 }
@@ -18612,7 +19049,7 @@ mod tests {
     #[test]
     fn p2_eight_naive_mieru_dead_credentials() {
         let mut settings = json!({});
-        let mut security = json!({ "type": "tls", "sni": "naive.example.com" });
+        let mut security = json!({ "type": "tls", "certMode": "self", "sni": "naive.example.com" });
         // Naive/mieru use subscription/admin credentials only:
         // no dead settings.password is generated.
         let _ = ensure_inbound_credentials(
@@ -18635,7 +19072,7 @@ mod tests {
         );
 
         let mut naive = sample_inbound(1, "naive");
-        naive.security = json!({ "type": "tls", "sni": "naive.example.com" });
+        naive.security = json!({ "type": "tls", "certMode": "self", "sni": "naive.example.com" });
         naive.settings = json!({ "username": "dead-user", "password": "dead-pw" });
         assert!(validate_inbound_combo("singbox", &naive).is_ok());
         let (files, _, _) = render_singbox(&[&naive], &clients, &empty_chain()).unwrap();
@@ -18738,12 +19175,12 @@ mod tests {
                 validate_inbound_combo(kernel, &ib).is_err(),
                 "{protocol} tls without sni"
             );
-            ib.security = json!({ "type": "tls", "sni": "  " });
+            ib.security = json!({ "type": "tls", "certMode": "self", "sni": "  " });
             assert!(
                 validate_inbound_combo(kernel, &ib).is_err(),
                 "{protocol} blank sni"
             );
-            ib.security = json!({ "type": "tls", "sni": "s.example.com" });
+            ib.security = json!({ "type": "tls", "certMode": "self", "sni": "s.example.com" });
             assert!(
                 validate_inbound_combo(kernel, &ib).is_ok(),
                 "{protocol} tls with sni"
@@ -18852,7 +19289,7 @@ mod tests {
             "type": "ws", "path": "/ws", "host": "cdn.example.com",
             "headers": { "X-Test": "yes" }, "maxEarlyData": 2048
         });
-        t.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "cdn.example.com" });
         let out = xray_chain_outbound(&empty_chain(), 1, 1, &t).unwrap();
         let ws = &out["streamSettings"]["wsSettings"];
         assert_eq!(ws["headers"]["X-Test"], "yes");
@@ -18883,7 +19320,7 @@ mod tests {
 
         let mut t = sample_target(3, "vless", 2);
         t.transport = ib.transport.clone();
-        t.security = json!({ "type": "tls", "sni": "grpc.example.com" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "grpc.example.com" });
         let out = xray_chain_outbound(&empty_chain(), 1, 1, &t).unwrap();
         let grpc = &out["streamSettings"]["grpcSettings"];
         assert_eq!(grpc["authority"], "grpc.example.com");
@@ -18913,7 +19350,7 @@ mod tests {
     fn p2_eight_vmess_flags() {
         let mut ib = sample_inbound(1, "vmess");
         ib.transport = json!({ "type": "ws", "path": "/vm" });
-        ib.security = json!({ "type": "tls", "sni": "vm.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "vm.example.com" });
         ib.settings = json!({
             "uuid": "11111111-1111-1111-1111-111111111111",
             "globalPadding": true, "authenticatedLength": true
@@ -18953,7 +19390,7 @@ mod tests {
 
         let mut t = sample_target(3, "vmess", 2);
         t.transport = json!({ "type": "ws", "path": "/vm" });
-        t.security = json!({ "type": "tls", "sni": "vm.example.com" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "vm.example.com" });
         t.settings = json!({ "globalPadding": true, "authenticatedLength": true });
         let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
         assert_eq!(obs[0]["global_padding"], true);
@@ -18968,7 +19405,7 @@ mod tests {
     #[test]
     fn p2_eight_hy2_tuic_and_fingerprint() {
         let mut hy2 = sample_inbound(1, "hysteria2");
-        hy2.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        hy2.security = json!({ "type": "tls", "certMode": "self", "sni": "hy.example.com" });
         hy2.settings = json!({
             "password": "pw", "up": "1 Gbps", "down": "100 Mbps",
             "ignoreClientBandwidth": true, "bbrProfile": "aggressive",
@@ -18985,7 +19422,7 @@ mod tests {
         assert!(inbound.get("hop_interval").is_none());
 
         let mut t = sample_target(2, "hysteria2", 2);
-        t.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "hy.example.com" });
         t.settings = hy2.settings.clone();
         let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
         assert_eq!(obs[0]["server_ports"], json!(["20000:20010"]));
@@ -19007,7 +19444,7 @@ mod tests {
         assert!(validate_inbound_combo("singbox", &hy2).is_ok());
 
         let mut tuic = sample_inbound(3, "tuic");
-        tuic.security = json!({ "type": "tls", "sni": "tuic.example.com" });
+        tuic.security = json!({ "type": "tls", "certMode": "self", "sni": "tuic.example.com" });
         tuic.settings = json!({
             "uuid": "11111111-1111-1111-1111-111111111111", "password": "pw",
             "authTimeout": 5, "heartbeat": 10,
@@ -19024,7 +19461,7 @@ mod tests {
         assert!(inbound.get("udp_over_stream").is_none());
 
         let mut t = sample_target(4, "tuic", 2);
-        t.security = json!({ "type": "tls", "sni": "tuic.example.com" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "tuic.example.com" });
         t.settings = tuic.settings.clone();
         let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
         assert_eq!(obs[0]["congestion_control"], "bbr");
@@ -19059,7 +19496,7 @@ mod tests {
             let mut ib = sample_inbound(5, protocol);
             ib.settings = settings;
             ib.security = json!({
-                "type": "tls", "sni": "q.example.com", "fingerprint": "chrome"
+                "type": "tls", "certMode": "self", "sni": "q.example.com", "fingerprint": "chrome"
             });
             assert!(
                 validate_inbound_combo("singbox", &ib).is_err(),
@@ -19073,7 +19510,7 @@ mod tests {
         }
         let mut t = sample_target(6, "hysteria2", 2);
         t.security = json!({
-            "type": "tls", "sni": "hy.example.com", "fingerprint": "chrome"
+            "type": "tls", "certMode": "self", "sni": "hy.example.com", "fingerprint": "chrome"
         });
         t.settings = json!({ "password": "pw" });
         let obs = singbox_chain_outbounds(&empty_chain(), 1, 1, &t).unwrap();
@@ -19634,7 +20071,7 @@ mod tests {
         ] {
             let r = validate_inbound_combo_pub(
                 kernel, "vless", &json!({"type":"tcp"}),
-                &json!({"type":"tls","sni":"a.example.com"}), &settings, &json!({}),
+                &json!({"type":"tls","certMode":"self","sni":"a.example.com"}), &settings, &json!({}),
             );
             assert_eq!(r.is_ok(), ok, "{kernel} {settings}: {r:?}");
         }
@@ -19753,12 +20190,12 @@ mod tests {
         // native marker without a transport field.
         let mut tj = sample_target(3, "trojan", 1);
         tj.transport = json!({ "type": "ws", "path": "/tj" });
-        tj.security = json!({ "type": "tls", "sni": "tj.example.com" });
+        tj.security = json!({ "type": "tls", "certMode": "self", "sni": "tj.example.com" });
         let obs = singbox_chain_outbounds(&chain, 1, 1, &tj).unwrap();
         assert_eq!(obs[0]["transport"]["type"], "ws");
         let mut hy2 = sample_target(3, "hysteria2", 1);
         hy2.transport = json!({ "type": "quic" });
-        hy2.security = json!({ "type": "tls", "sni": "hy.example.com" });
+        hy2.security = json!({ "type": "tls", "certMode": "self", "sni": "hy.example.com" });
         let obs = singbox_chain_outbounds(&chain, 1, 1, &hy2).unwrap();
         assert!(obs[0].get("transport").is_none(), "{}", obs[0]);
     }
@@ -19797,7 +20234,13 @@ mod tests {
 
     #[test]
     fn ensure_naive_mieru_no_dead_password() {
-        for proto in ["naive", "mieru"] {
+        // Every protocol whose rendered users are the
+        // subscription/admin credentials: no dead settings
+        // uuid/username/password is minted.
+        for proto in [
+            "naive", "mieru", "vless", "vmess", "tuic", "trojan",
+            "hysteria2", "anytls", "socks", "http",
+        ] {
             let mut settings = json!({});
             let mut security = json!({});
             ensure_inbound_credentials(proto, &mut settings, &mut security, None);
@@ -19806,17 +20249,24 @@ mod tests {
                 "{proto} must not mint a dead settings.password: {settings}"
             );
             assert!(settings.get("username").is_none(), "{settings}");
+            assert!(settings.get("uuid").is_none(), "{settings}");
         }
-        // Password protocols still get one.
-        let mut settings = json!({});
-        let mut security = json!({});
-        assert!(ensure_inbound_credentials(
-            "trojan",
-            &mut settings,
-            &mut security,
-            None
-        ));
-        assert!(settings["password"].as_str().is_some_and(|p| !p.is_empty()));
+        // Snell PSK and Shadowsocks serverPSK are real shared
+        // credentials and still generate.
+        for proto in ["snell", "shadowsocks"] {
+            let mut settings = json!({});
+            let mut security = json!({});
+            assert!(ensure_inbound_credentials(
+                proto,
+                &mut settings,
+                &mut security,
+                None
+            ));
+            assert!(
+                settings["password"].as_str().is_some_and(|p| !p.is_empty()),
+                "{proto}: {settings}"
+            );
+        }
     }
 
     #[test]
@@ -19901,17 +20351,17 @@ mod tests {
         // silently defaulted to chrome; fp=none disables uTLS.
         let chain = empty_chain();
         let mut t = sample_target(2, "vless", 1);
-        t.security = json!({ "type": "tls", "sni": "a.example.com", "fp": "firefox" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com", "fp": "firefox" });
         let ob = xray_chain_outbound(&chain, 1, 1, &t).unwrap();
         assert_eq!(ob["streamSettings"]["tlsSettings"]["fingerprint"], "firefox");
-        t.security = json!({ "type": "tls", "sni": "a.example.com", "client-fingerprint": "none" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com", "client-fingerprint": "none" });
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
         assert!(obs[0]["tls"].get("utls").is_none(), "{}", obs[0]);
         // Invalid / non-string / conflicting aliases error.
         for sec in [
-            json!({ "type": "tls", "sni": "a.example.com", "fp": "netscape" }),
-            json!({ "type": "tls", "sni": "a.example.com", "clientFingerprint": 7 }),
-            json!({ "type": "tls", "sni": "a.example.com",
+            json!({ "type": "tls", "certMode": "self", "sni": "a.example.com", "fp": "netscape" }),
+            json!({ "type": "tls", "certMode": "self", "sni": "a.example.com", "clientFingerprint": 7 }),
+            json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
                     "fingerprint": "chrome", "fp": "firefox" }),
         ] {
             t.security = sec;
@@ -19937,15 +20387,15 @@ mod tests {
                 &json!({}),
             )
         };
-        assert!(combo("tuic", json!({ "type": "tls", "sni": "a.example.com", "fp": "chrome" })).is_err());
-        assert!(combo("tuic", json!({ "type": "tls", "sni": "a.example.com", "fp": "none" })).is_ok());
+        assert!(combo("tuic", json!({ "type": "tls", "certMode": "self", "sni": "a.example.com", "fp": "chrome" })).is_err());
+        assert!(combo("tuic", json!({ "type": "tls", "certMode": "self", "sni": "a.example.com", "fp": "none" })).is_ok());
         assert!(validate_inbound_combo_pub(
             "singbox", "shadowsocks", &json!({ "type": "tcp" }),
             &json!({ "type": "shadowtls", "shadowTlsPassword": "pw",
                      "shadow-tls-fingerprint": "netscape" }),
             &json!({ "method": "aes-256-gcm", "password": "pw" }), &json!({}),
         ).is_err());
-        assert!(combo("tuic", json!({ "type": "tls", "sni": "a.example.com", "pcs": "ab:cd" })).is_err());
+        assert!(combo("tuic", json!({ "type": "tls", "certMode": "self", "sni": "a.example.com", "pcs": "ab:cd" })).is_err());
 
         // Gecko: explicit none disables (legacy password/object
         // may linger), sizes under none still error, non-object
@@ -20428,7 +20878,7 @@ mod tests {
         assert!(validate_inbound_settings("singbox", "hysteria2", &hy2, &json!({})).is_ok());
         let mut t = sample_target(2, "hysteria2", 1);
         t.settings = hy2;
-        t.security = json!({ "type": "tls", "sni": "cdn.example.com" });
+        t.security = json!({ "type": "tls", "certMode": "self", "sni": "cdn.example.com" });
         let chain = ChainCtx::from_targets(vec![t.clone()], admin_cred());
         let obs = singbox_chain_outbounds(&chain, 1, 1, &t).unwrap();
         assert_eq!(obs[0]["up_mbps"], 30);
@@ -20627,7 +21077,7 @@ mod tests {
         let vless = r#"{"uuid":"11111111-1111-1111-1111-111111111111"}"#;
         // 1 -> 2: external SS+TLS, inexpressible on sing-box.
         add(1, 1, 1, "vless", 30001, r#"{"type":"none"}"#, vless, 2, 1, 0, "");
-        add(2, 0, 0, "shadowsocks", 30002, r#"{"type":"tls","sni":"a.example.com"}"#,
+        add(2, 0, 0, "shadowsocks", 30002, r#"{"type":"tls","certMode":"self","sni":"a.example.com"}"#,
             r#"{"method":"aes-256-gcm","password":"pw"}"#, 0, 1, 1, "203.0.113.8");
         // 3 -> 4: disabled direct target (notice).
         add(3, 1, 1, "vless", 30003, r#"{"type":"none"}"#, vless, 4, 1, 0, "");
@@ -20642,7 +21092,7 @@ mod tests {
             "node.example.invalid");
         // 9 -> 10: external trojan without password (sync-block).
         add(9, 1, 1, "vless", 30009, r#"{"type":"none"}"#, vless, 10, 1, 0, "");
-        add(10, 0, 0, "trojan", 30010, r#"{"type":"tls","sni":"a.example.com"}"#,
+        add(10, 0, 0, "trojan", 30010, r#"{"type":"tls","certMode":"self","sni":"a.example.com"}"#,
             r#"{"password":""}"#, 0, 1, 1, "203.0.113.9");
         // 11 -> 12: local SS with empty password self-heals at
         // sync; the dry run must not flag the source.
@@ -21139,46 +21589,42 @@ mod tests {
         let r = reasons("xray", &wg);
         assert!(r.iter().any(|x| x.contains("settings.address")), "{r:?}");
 
-        // Extra unknown / wrong-kernel keys: sing-box strict
-        // decoder = start failure, Xray ignores = notice.
+        // Extra keys outside the kernel x protocol whitelist
+        // are sync-blocks on both kernels, matching save/render
+        // rejection (no more notice/start-failure split).
         let mut vl = sample_inbound(2, "vless");
         vl.extra = json!({ "bogusTopKey": 1 });
-        let r = reasons("singbox", &vl);
-        assert!(
-            r.iter().any(|x| x.starts_with("start-failure:")
-                && x.contains("bogusTopKey")),
-            "{r:?}"
-        );
-        let r = reasons("xray", &vl);
-        assert!(
-            r.iter().any(|x| x.starts_with("notice:")
-                && x.contains("bogusTopKey")),
-            "{r:?}"
-        );
+        for kernel in ["singbox", "xray"] {
+            let r = reasons(kernel, &vl);
+            assert!(
+                r.iter().any(|x| x.starts_with("sync-block:")
+                    && x.contains("bogusTopKey")),
+                "{kernel}: {r:?}"
+            );
+        }
         vl.extra = json!({ "streamSettings": { "sockopt": {} } });
         let r = reasons("singbox", &vl);
         assert!(
-            r.iter().any(|x| x.starts_with("start-failure:")
+            r.iter().any(|x| x.starts_with("sync-block:")
                 && x.contains("streamSettings")),
             "{r:?}"
         );
-        // Only the empty-UUID self-heal notice remains.
+        // Whitelisted on Xray: no sync-block/start-failure.
         assert!(reasons("xray", &vl)
             .iter()
             .all(|x| x.starts_with("notice:")));
-        // Case variant of a known key: notice, not a
-        // strict-decoder start failure.
+        // Case variant of a known key is outside the whitelist.
         vl.extra = json!({ "Transport": { "type": "ws" } });
         let r = reasons("singbox", &vl);
         assert!(
-            r.iter().any(|x| x.starts_with("notice:")
+            r.iter().any(|x| x.starts_with("sync-block:")
                 && x.contains("Transport")),
             "{r:?}"
         );
         vl.extra = json!({ "transport": { "type": "ws" } });
         let r = reasons("xray", &vl);
         assert!(
-            r.iter().any(|x| x.starts_with("notice:")
+            r.iter().any(|x| x.starts_with("sync-block:")
                 && x.contains("transport")),
             "{r:?}"
         );
@@ -21187,7 +21633,7 @@ mod tests {
         ss.extra = json!({ "tls": { "enabled": true } });
         let r = reasons("singbox", &ss);
         assert!(
-            r.iter().any(|x| x.starts_with("start-failure:")
+            r.iter().any(|x| x.starts_with("sync-block:")
                 && x.contains("tls")),
             "{r:?}"
         );
@@ -21195,7 +21641,7 @@ mod tests {
         hy.extra = json!({ "transport": { "type": "ws" } });
         let r = reasons("singbox", &hy);
         assert!(
-            r.iter().any(|x| x.starts_with("start-failure:")
+            r.iter().any(|x| x.starts_with("sync-block:")
                 && x.contains("transport")),
             "{r:?}"
         );
@@ -21642,7 +22088,8 @@ mod tests {
                      "supportX25519MLKEM768": "false", "udp": "true" })),
             ("xray", "vmess",
              json!({ "type": "WS", "path": "/ws" }),
-             json!({ "type": "TLS", "servername": "cdn.example.com", "alpn": "h2" }),
+             json!({ "type": "TLS", "cert-mode": "self",
+                     "servername": "cdn.example.com", "alpn": "h2" }),
              json!({ "uuid": uuid, "aid": "0", "cipher": "AES-128-GCM",
                      "global_padding": "true", "packet_encoding": "off" })),
             ("xray", "trojan",
@@ -21657,7 +22104,7 @@ mod tests {
              json!({ "method": "AES-128-GCM", "password": "pw", "udp": "false" })),
             ("singbox", "hysteria2",
              json!({ "type": "quic" }),
-             json!({ "type": "tls", "sni": "cdn.example.com" }),
+             json!({ "type": "tls", "certMode": "self", "sni": "cdn.example.com" }),
              json!({ "password": "pw", "geckoPassword": "op",
                      "gecko_min_packet_size": "600",
                      "obfs-max-packet-size": 1100,
@@ -21666,19 +22113,19 @@ mod tests {
                      "ignore_client_bandwidth": "false" })),
             ("singbox", "tuic",
              json!({ "type": "quic" }),
-             json!({ "type": "tls", "sni": "cdn.example.com" }),
+             json!({ "type": "tls", "certMode": "self", "sni": "cdn.example.com" }),
              json!({ "uuid": uuid, "password": "pw",
                      "congestion-controller": "CUBIC",
                      "udp_relay_mode": "QUIC", "heartbeat-interval": "1m",
                      "zero_rtt": "true", "disable-sni": "false" })),
             ("singbox", "anytls",
              json!({ "type": "tcp" }),
-             json!({ "type": "tls", "sni": "cdn.example.com" }),
+             json!({ "type": "tls", "certMode": "self", "sni": "cdn.example.com" }),
              json!({ "password": "pw", "idle_session_timeout": "2m",
                      "min-idle-session": "2" })),
             ("singbox", "naive",
              json!({ "type": "tcp" }),
-             json!({ "type": "tls", "sni": "cdn.example.com",
+             json!({ "type": "tls", "certMode": "self", "sni": "cdn.example.com",
                      "certMode": "file",
                      "certFile": "/etc/ssl/cert.pem",
                      "keyFile": "/etc/ssl/key.pem" }),
@@ -22061,28 +22508,28 @@ mod tests {
         for (proto, security, settings, needle) in [
             (
                 "trojan",
-                json!({ "type": "tls", "sni": "a.example.com",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
                         "restls": { "password": "x" } }),
                 json!({}),
                 "restls",
             ),
             (
                 "trojan",
-                json!({ "type": "tls", "sni": "a.example.com",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
                         "jls": { "username": "u", "password": "x" } }),
                 json!({}),
                 "jls",
             ),
             (
                 "vless",
-                json!({ "type": "tls", "sni": "a.example.com",
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com",
                         "ech": { "enabled": true, "config": "abc" } }),
                 json!({}),
                 "ECH",
             ),
             (
                 "trojan",
-                json!({ "type": "tls", "sni": "a.example.com" }),
+                json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" }),
                 json!({ "ssOpts": { "enabled": true, "method": "aes-128-gcm", "password": "x" } }),
                 "ss-opts",
             ),
@@ -22213,7 +22660,7 @@ mod tests {
         // mux negative: no port issue. eff_port invalid:
         // sync-block. Snell behind mux: hostname listen ignored.
         // Negative rate + hostname listen + whitelist index +
-        // extra nested unknown + empty-credential heal notice.
+        // extra nested unknown (empty dead UUID is not reported).
         let mut ib = sample_inbound(1, "vless");
         ib.port = 10001;
         ib.mux_port = -5;
@@ -22236,7 +22683,8 @@ mod tests {
         assert!(has("第 3 条白名单", "sync-block"), "{issues:#?}");
         assert!(has("tls.bogus", "start-failure"), "{issues:#?}");
         assert!(has("multiplex.padding 类型不合法", "start-failure"), "{issues:#?}");
-        assert!(has("UUID为空", "notice"), "{issues:#?}");
+        // Empty settings UUID is a dead field, not a heal event.
+        assert!(!issues.iter().any(|(r, _)| r.contains("UUID为空")), "{issues:#?}");
 
         let mut snell = sample_inbound(2, "snell");
         snell.port = 10002;
@@ -22276,7 +22724,7 @@ mod tests {
         let combo = |settings: Value| {
             validate_inbound_combo_pub(
                 "xray", "vless", &json!({"type":"tcp"}),
-                &json!({"type":"tls","sni":"a.example.com"}), &settings, &json!({}),
+                &json!({"type":"tls","certMode":"self","sni":"a.example.com"}), &settings, &json!({}),
             )
         };
         assert!(combo(json!({ "encryption": mlkem })).unwrap_err().contains("encryption"));
@@ -22284,7 +22732,7 @@ mod tests {
         assert!(combo(json!({ "encryption": mlkem, "decryption": mlkem })).is_ok());
         let mut ib = sample_inbound(9, "vless");
         ib.settings = json!({ "encryption": mlkem });
-        ib.security = json!({ "type": "tls", "sni": "a.example.com" });
+        ib.security = json!({ "type": "tls", "certMode": "self", "sni": "a.example.com" });
         let issues = combo_collect_issues("xray", &ib);
         assert!(
             issues.iter().any(|r| r.contains("只配置了客户端 encryption")),
@@ -22445,5 +22893,373 @@ mod tests {
         let always = &rules[0];
         assert_eq!(always["outboundTag"], "block");
         assert_eq!(always["inboundTag"], json!(["in-3"]));
+    }
+
+    #[test]
+    fn ss_local_plugin_rejected_not_silently_dropped() {
+        let mut ib = sample_inbound(1, "shadowsocks");
+        // Non-ShadowTLS plugin spellings: save/render/precheck
+        // all refuse instead of serving bare SS.
+        for settings in [
+            json!({ "method": "aes-256-gcm", "password": "pw",
+                    "plugin": "obfs-local;obfs=http;obfs-host=cdn.example.com" }),
+            json!({ "method": "aes-256-gcm", "password": "pw",
+                    "pluginRaw": "v2ray-plugin;mode=websocket" }),
+            json!({ "method": "aes-256-gcm", "password": "pw",
+                    "obfs": "simple-obfs" }),
+            json!({ "method": "aes-256-gcm", "password": "pw",
+                    "obfs": true }),
+            json!({ "method": "aes-256-gcm", "password": "pw",
+                    "plugin": 42 }),
+        ] {
+            ib.settings = settings;
+            ib.security = json!({ "type": "none" });
+            let e = validate_inbound_combo("singbox", &ib).unwrap_err();
+            assert!(e.contains("plugin"), "{e}");
+            assert!(
+                combo_collect_issues("singbox", &ib)
+                    .iter()
+                    .any(|r| r.contains("plugin")),
+                "{}",
+                ib.settings
+            );
+            assert!(validate_inbound_combo("xray", &ib).is_err());
+        }
+        // ShadowTLS plugin shape without the wrapper security:
+        // subscriptions would hand out the plugin form while the
+        // local inbound renders bare SS.
+        ib.settings = json!({ "method": "aes-256-gcm", "password": "pw",
+                              "plugin": "shadow-tls;host=www.example.com;version=3" });
+        ib.security = json!({ "type": "none" });
+        let e = validate_inbound_combo("singbox", &ib).unwrap_err();
+        assert!(e.contains("security=shadowtls"), "{e}");
+        ib.settings = json!({ "method": "aes-256-gcm", "password": "pw",
+                              "plugin-opts": { "host": "www.example.com" } });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        // The same shape with security=shadowtls is the modeled
+        // wrapper (redundant plugin spelling tolerated).
+        ib.settings = json!({ "method": "aes-256-gcm", "password": "pw",
+                              "plugin": "shadow-tls;host=www.example.com;version=3" });
+        ib.security = json!({ "type": "shadowtls",
+                              "shadowTlsPassword": "st-pw",
+                              "shadowTlsHandshakeHost": "www.example.com" });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        // Plain SS unchanged.
+        ib.settings = json!({ "method": "aes-256-gcm", "password": "pw" });
+        ib.security = json!({ "type": "none" });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+    }
+
+    #[test]
+    fn tls_empty_cert_mode_needs_cert_pair() {
+        let mut ib = sample_inbound(1, "trojan");
+        ib.settings = json!({ "password": "pw" });
+        // Empty certMode, no cert/key: rejected everywhere.
+        ib.security = json!({ "type": "tls", "sni": "t.example.com" });
+        let e = validate_inbound_combo("xray", &ib).unwrap_err();
+        assert!(e.contains("certMode"), "{e}");
+        assert!(
+            combo_collect_issues("xray", &ib)
+                .iter()
+                .any(|r| r.contains("未设置 certMode")),
+        );
+        ib.security = json!({ "type": "tls", "sni": "t.example.com",
+                              "certMode": "" });
+        assert!(validate_inbound_combo("singbox", &ib).is_err());
+        // Empty certMode with the pair is legacy file mode:
+        // allowed, and ensure stores it explicitly.
+        ib.security = json!({ "type": "tls", "sni": "t.example.com",
+                              "certFile": "/etc/ssl/cert.pem",
+                              "keyFile": "/etc/ssl/key.pem" });
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+        let mut settings = ib.settings.clone();
+        let mut security = ib.security.clone();
+        assert!(ensure_inbound_credentials(
+            "trojan",
+            &mut settings,
+            &mut security,
+            None
+        ));
+        assert_eq!(security["certMode"], "file");
+        // Explicit modes unchanged.
+        ib.security = json!({ "type": "tls", "sni": "t.example.com",
+                              "certMode": "self" });
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+    }
+
+    #[test]
+    fn accept_proxy_protocol_xray_only() {
+        let mut ib = sample_inbound(1, "vless");
+        ib.accept_proxy_protocol = true;
+        assert!(validate_inbound_combo("xray", &ib).is_ok());
+        let e = validate_inbound_combo("singbox", &ib).unwrap_err();
+        assert!(e.contains("acceptProxyProtocol"), "{e}");
+        assert!(precheck_stock_issues("singbox", &ib)
+            .iter()
+            .any(|(r, c)| r.contains("acceptProxyProtocol") && *c == "sync-block"));
+        assert!(!precheck_stock_issues("xray", &ib)
+            .iter()
+            .any(|(r, _)| r.contains("acceptProxyProtocol")));
+    }
+
+    #[test]
+    fn extra_top_key_whitelist_per_kernel_protocol() {
+        let check = |kernel: &str, proto: &str, security: Value, extra: Value| {
+            let settings = match proto {
+                "shadowsocks" => {
+                    json!({ "method": "aes-256-gcm", "password": "pw" })
+                }
+                "wireguard" => json!({
+                    "privateKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+                }),
+                "hysteria2" => json!({ "password": "pw" }),
+                _ => json!({}),
+            };
+            validate_inbound_combo_pub(
+                kernel,
+                proto,
+                &json!({ "type": "tcp" }),
+                &security,
+                &settings,
+                &extra,
+            )
+        };
+        let none = json!({ "type": "none" });
+        // Whitelisted shapes pass.
+        assert!(check("xray", "vless", none.clone(),
+                      json!({ "sniffing": { "enabled": true } })).is_ok());
+        assert!(check("singbox", "vless", none.clone(),
+                      json!({ "transport": { "type": "ws" },
+                              "tcp_fast_open": true })).is_ok());
+        assert!(check("singbox", "hysteria2",
+                      json!({ "type": "tls", "certMode": "self",
+                              "sni": "h.example.com" }),
+                      json!({ "obfs": { "type": "salamander" } })).is_ok());
+        // Wrong kernel / wrong protocol / unknown: rejected.
+        for (kernel, proto, extra) in [
+            ("singbox", "vless", json!({ "streamSettings": {} })),
+            ("xray", "vless", json!({ "transport": { "type": "ws" } })),
+            ("singbox", "shadowsocks", json!({ "tls": { "enabled": true } })),
+            ("singbox", "vless", json!({ "bogusTopKey": 1 })),
+            ("xray", "wireguard", json!({ "streamSettings": {} })),
+            ("singbox", "vless", json!({ "detour": "x" })),
+            ("singbox", "vless", json!({ "domain_resolver": "x" })),
+        ] {
+            let e = check(kernel, proto, none.clone(), extra.clone())
+                .unwrap_err();
+            assert!(e.contains("高级配置"), "{kernel} {proto} {extra}: {e}");
+        }
+        // ShadowTLS wrapper fields in extra would merge into the
+        // inner SS object; the error points at security instead.
+        let shadow = json!({ "type": "shadowtls",
+                             "shadowTlsPassword": "st-pw",
+                             "shadowTlsHandshakeHost": "www.example.com" });
+        for key in ["strict_mode", "wildcard_sni",
+                    "handshake_for_server_name", "version", "handshake"] {
+            let e = check("singbox", "shadowsocks", shadow.clone(),
+                          json!({ key: true })).unwrap_err();
+            assert!(e.contains("shadowTlsStrictMode"), "{key}: {e}");
+        }
+    }
+
+    #[test]
+    fn httpupgrade_catalog_and_combo() {
+        // Catalog: vless/vmess on both kernels, tls/none only.
+        for kernel in catalog() {
+            for proto in &kernel.protocols {
+                let has = proto
+                    .transports
+                    .iter()
+                    .any(|t| t.r#type == "httpupgrade");
+                let want = matches!(kernel.r#type.as_str(), "xray" | "singbox")
+                    && matches!(proto.protocol.as_str(), "vless" | "vmess");
+                assert_eq!(has, want, "{} {}", kernel.r#type, proto.protocol);
+                if has {
+                    let cap = proto
+                        .transports
+                        .iter()
+                        .find(|t| t.r#type == "httpupgrade")
+                        .unwrap();
+                    assert_eq!(cap.securities, ["tls", "none"]);
+                }
+            }
+        }
+        let tls = json!({ "type": "tls", "certMode": "self",
+                          "sni": "a.example.com" });
+        for kernel in ["xray", "singbox"] {
+            for proto in ["vless", "vmess"] {
+                assert!(validate_inbound_combo_pub(
+                    kernel,
+                    proto,
+                    &json!({ "type": "httpupgrade", "path": "/up" }),
+                    &tls,
+                    &json!({}),
+                    &json!({}),
+                )
+                .is_ok(), "{kernel} {proto}");
+            }
+        }
+        // Trojan httpupgrade and VMess/Trojan XHTTP stay
+        // explicitly unsupported (subscriptions cannot express
+        // them), and the error names the transport.
+        for (kernel, proto, net) in [
+            ("xray", "trojan", "httpupgrade"),
+            ("singbox", "trojan", "httpupgrade"),
+            ("xray", "vmess", "xhttp"),
+            ("singbox", "trojan", "xhttp"),
+            ("singbox", "vless", "http"),
+            ("xray", "vless", "quic"),
+        ] {
+            let e = validate_inbound_combo_pub(
+                kernel,
+                proto,
+                &json!({ "type": net }),
+                &tls,
+                &json!({ "password": "pw" }),
+                &json!({}),
+            )
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("transport={net}")),
+                "{kernel} {proto} {net}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadowtls_wrapper_options_modeled() {
+        let mut ib = sample_inbound(1, "shadowsocks");
+        ib.settings = json!({ "method": "aes-256-gcm", "password": "pw" });
+        ib.security = json!({
+            "type": "shadowtls",
+            "shadowTlsPassword": "st-pw",
+            "shadowTlsHandshakeHost": "www.example.com",
+            "shadowTlsStrictMode": true,
+            "shadowTlsWildcardSni": "authed",
+            "shadowTlsHandshakeForServerName": {
+                "cdn.example.com": { "server": "origin.example.com",
+                                     "server_port": 8443 },
+                "plain.example.com": "origin2.example.com:9443"
+            }
+        });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+        let (files, _, _) =
+            render_singbox(&[&ib], &HashMap::new(), &empty_chain()).unwrap();
+        let cfg: Value = serde_json::from_str(&files[0].content).unwrap();
+        let wrapper = &cfg["inbounds"][0];
+        assert_eq!(wrapper["type"], "shadowtls");
+        assert_eq!(wrapper["strict_mode"], true);
+        assert_eq!(wrapper["wildcard_sni"], "authed");
+        assert_eq!(
+            wrapper["handshake_for_server_name"]["cdn.example.com"],
+            json!({ "server": "origin.example.com", "server_port": 8443 })
+        );
+        assert_eq!(
+            wrapper["handshake_for_server_name"]["plain.example.com"],
+            json!({ "server": "origin2.example.com", "server_port": 9443 })
+        );
+        // The inner SS object carries none of the wrapper fields.
+        let inner = &cfg["inbounds"][1];
+        assert_eq!(inner["type"], "shadowsocks");
+        assert!(inner.get("strict_mode").is_none());
+        assert!(inner.get("wildcard_sni").is_none());
+        assert!(inner.get("handshake_for_server_name").is_none());
+
+        // snake_case aliases parse and heal to canonical keys.
+        let mut settings = ib.settings.clone();
+        let mut security = json!({
+            "type": "shadowtls", "shadowTlsPassword": "st-pw",
+            "strict_mode": true, "wildcard_sni": "ALL",
+            "handshake_for_server_name": { "a.example.com": "b.example.com" }
+        });
+        assert!(ensure_inbound_credentials(
+            "shadowsocks",
+            &mut settings,
+            &mut security,
+            None
+        ));
+        assert_eq!(security["shadowTlsStrictMode"], true);
+        assert_eq!(security["shadowTlsWildcardSni"], "all");
+        assert_eq!(
+            security["shadowTlsHandshakeForServerName"]["a.example.com"],
+            json!({ "server": "b.example.com", "server_port": 443 })
+        );
+
+        // Version gates: strict/wildcard are v3-only.
+        for extra_sec in [
+            json!({ "shadowTlsVersion": 2, "shadowTlsStrictMode": true }),
+            json!({ "shadowTlsVersion": 2, "shadowTlsWildcardSni": "all" }),
+            json!({ "shadowTlsWildcardSni": "sometimes" }),
+            json!({ "shadowTlsHandshakeForServerName":
+                    { "a.example.com": { "server_port": 443 } } }),
+            json!({ "shadowTlsHandshakeForServerName":
+                    { "https://a.example.com": "b.example.com" } }),
+            json!({ "shadowTlsHandshakeForServerName":
+                    { "a.example.com": { "server": "b.example.com",
+                                         "bogus": 1 } } }),
+        ] {
+            let mut sec = json!({ "type": "shadowtls",
+                                  "shadowTlsPassword": "st-pw",
+                                  "shadowTlsHandshakeHost": "www.example.com" });
+            for (k, v) in extra_sec.as_object().unwrap() {
+                sec[k] = v.clone();
+            }
+            ib.security = sec;
+            assert!(
+                validate_inbound_combo("singbox", &ib).is_err(),
+                "{}",
+                ib.security
+            );
+        }
+        // Inert values ride along on v2.
+        ib.security = json!({ "type": "shadowtls", "shadowTlsVersion": 2,
+                              "shadowTlsPassword": "st-pw",
+                              "shadowTlsHandshakeHost": "www.example.com",
+                              "shadowTlsStrictMode": false,
+                              "shadowTlsWildcardSni": "off" });
+        assert!(validate_inbound_combo("singbox", &ib).is_ok());
+
+        // wildcard_sni needs sing-box >= 1.12: precheck + render.
+        ib.security = json!({ "type": "shadowtls",
+                              "shadowTlsPassword": "st-pw",
+                              "shadowTlsHandshakeHost": "www.example.com",
+                              "shadowTlsWildcardSni": "authed" });
+        assert!(kernel_version_issues("singbox", "1.11.0", &ib)
+            .iter()
+            .any(|r| r.contains("wildcard_sni")));
+        assert!(kernel_version_issues("singbox", "1.12.0", &ib).is_empty());
+        assert!(super::render_singbox(
+            &[&ib],
+            &HashMap::new(),
+            &empty_chain(),
+            0,
+            "1.11.0",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn direct_sni_shape_validated() {
+        let check = |sni: &str| {
+            validate_inbound_combo_pub(
+                "xray",
+                "trojan",
+                &json!({ "type": "tcp" }),
+                &json!({ "type": "tls", "certMode": "self", "sni": sni }),
+                &json!({ "password": "pw" }),
+                &json!({}),
+            )
+        };
+        for good in ["a.example.com", "example.com.", "localhost",
+                     "203.0.113.7", "2001:db8::1"] {
+            assert!(check(good).is_ok(), "{good}");
+        }
+        for bad in ["https://a.example.com", "a.example.com:443",
+                    "a.example.com/path", "*.example.com",
+                    "a_b.example.com", "-a.example.com",
+                    "a..example.com", "user@a.example.com"] {
+            let e = check(bad).unwrap_err();
+            assert!(e.contains("SNI"), "{bad}: {e}");
+        }
     }
 }
