@@ -19,6 +19,15 @@ import { nodeTune, type NodeTuneAction, type NodeTuneStatus } from "@/api";
 
 const mb = (bytes: number) => `${Math.round((bytes / 1048576) * 10) / 10} MiB`;
 
+// Apply/restore outcome detail the panel forwards from the agent:
+// skipped keys, snapshot vs kernel-default restore sources,
+// forwarding keys deliberately left untouched.
+type TuneStatusExtra = NodeTuneStatus & {
+  notes?: string[];
+  partial?: boolean;
+  hasSnapshot?: boolean;
+};
+
 export function NodeTuneModal({
   node,
   onClose,
@@ -26,7 +35,7 @@ export function NodeTuneModal({
   node: { id: number; name: string } | null;
   onClose: () => void;
 }) {
-  const [status, setStatus] = useState<NodeTuneStatus | null>(null);
+  const [status, setStatus] = useState<TuneStatusExtra | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<NodeTuneAction | "">("");
   const [detail, setDetail] = useState<string | null>(null);
@@ -173,14 +182,23 @@ export function NodeTuneModal({
       setStatus(res.data);
       setShowDeep(continueToDeep);
       setAllowTraffic(false);
+      const partial = Boolean(
+        (res.data as TuneStatusExtra).partial,
+      );
       if (action === "relay" || action === "exit") {
-        toast.success(
-          action === "relay"
-            ? "已应用「中转 / 兼落地」调优并持久化"
-            : "已应用「纯落地」调优并持久化",
-        );
+        const label =
+          action === "relay" ? "中转 / 兼落地" : "纯落地";
+        if (partial) {
+          toast(`已应用「${label}」调优，但有参数未生效，明细见下方提示`);
+        } else {
+          toast.success(`已应用「${label}」调优并持久化`);
+        }
       } else if (action === "restore" || action === "restoreAuto") {
-        toast.success("已清空 FLYX 调优配置并重载 sysctl");
+        if (partial) {
+          toast("恢复完成，但有参数未写回或用了推定值，明细见下方提示");
+        } else {
+          toast.success("已按首次调优前快照逐键恢复原配置");
+        }
       }
     } catch {
       if (generation.current === current)
@@ -227,7 +245,7 @@ export function NodeTuneModal({
               <p className="text-xs text-default-500">
                 {isLegacyAgent
                   ? "自动实测带宽，结合内存计算参数，无需填写带宽和延迟。首次会安装所需的测速依赖。测速流量发往公共对端，千兆线路基础测速约消耗 4 GB。"
-                  : "纯本地写入按内存分档的 BBR、TCP 与 conntrack sysctl 参数（零测速流量，不降级宿主机更高的缓冲区/表上限）。建议新机先清空 /etc/sysctl.conf 中的第三方优化项，避免重启后覆盖 99-flyx-tune.conf。"}
+                  : "纯本地写入按内存（容器取 cgroup 上限）分档的 BBR、TCP 与 conntrack sysctl 参数（零测速流量，不降级宿主机更高的缓冲区/表上限）。这些参数是整机全局生效：影响本机所有进程，以及共享宿主机网络命名空间的容器。首次应用前会把全部受管参数原值快照到 Agent 数据目录；本机其他 sysctl 文件若设置了相同参数，下方会逐文件列出。"}
               </p>
               {status.warnings && status.warnings.length > 0 && (
                 <div
@@ -239,6 +257,16 @@ export function NodeTuneModal({
                   ))}
                 </div>
               )}
+              {status.notes && status.notes.length > 0 && (
+                <div
+                  className="space-y-1 rounded-xl border border-divider bg-default-50 p-3 text-xs text-default-600"
+                  role="status"
+                >
+                  {status.notes.map((n) => (
+                    <p key={n}>• {n}</p>
+                  ))}
+                </div>
+              )}
               {!isLegacyAgent && (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {(
@@ -246,12 +274,12 @@ export function NodeTuneModal({
                       {
                         id: "relay" as const,
                         title: "中转 / 兼落地（推荐）",
-                        desc: "开启 ip_forward=1，提升 conntrack 容量并加速回收短状态；同时完整保留直连/低延迟 TCP 优化（兼容本机 anytls / SS2022 与 Docker）。",
+                        desc: "开启并持久化 IPv4/IPv6 转发（accept_ra=2 保 SLAAC 默认路由），提升 conntrack 容量并加速回收短状态；同时完整保留直连/低延迟 TCP 优化（兼容本机 anytls / SS2022 与 Docker）。",
                       },
                       {
                         id: "exit" as const,
                         title: "纯落地",
-                        desc: "保持 ip_forward=0 收敛暴露面，保留全部 BBR、TCP 与 conntrack 防断流下限（≥7200s、be_liberal=1）。若运行 Docker 或有转发规则请选择「中转 / 兼落地」。",
+                        desc: "不写 ip_forward、保持现值（转发开关归 Docker / 转发规则共同所有，强行关闭会中断它们），保留全部 BBR、TCP 与 conntrack 防断流下限（≥7200s、be_liberal=1）。当前 ip_forward 若为 1，应用后仍为 1。",
                       },
                     ] as const
                   ).map((opt) => {
@@ -272,11 +300,16 @@ export function NodeTuneModal({
                           <span className="text-sm font-medium text-foreground">
                             {opt.title}
                           </span>
-                          {status.profile === opt.id && (
-                            <Chip color="success" size="sm" variant="flat">
-                              当前已应用
-                            </Chip>
-                          )}
+                          {status.profile === opt.id &&
+                            (status.groups[0]?.applied ? (
+                              <Chip color="success" size="sm" variant="flat">
+                                当前已应用
+                              </Chip>
+                            ) : (
+                              <Chip color="warning" size="sm" variant="flat">
+                                当前配置未完全生效
+                              </Chip>
+                            ))}
                         </div>
                         <p className="mt-1 text-xs leading-relaxed text-default-500">
                           {opt.desc}
@@ -286,14 +319,16 @@ export function NodeTuneModal({
                   })}
                   {status.hasRelayRules && selectedProfile === "exit" && (
                     <p className="text-xs text-warning-700 dark:text-warning-300 sm:col-span-2">
-                      检测到此节点当前关联了转发/隧道规则，关闭 ip_forward 会导致转发中断，建议切换回「中转 / 兼落地」。
+                      检测到此节点当前关联了转发/隧道规则：「纯落地」不会关闭 ip_forward，转发不受影响，但也不会为转发做 conntrack 短状态回收优化，建议使用「中转 / 兼落地」。
                     </p>
                   )}
                 </div>
               )}
               {!status.automatic && !showDeep && (
                 <p className="rounded-xl bg-warning/10 p-3 text-sm text-warning-800 dark:text-warning-200">
-                  这台服务器的 Agent 不支持自动调优，请先升级 Agent。
+                  {isLegacyAgent
+                    ? "这台服务器的 Agent 不支持自动调优，请先升级 Agent。"
+                    : "当前环境 /proc/sys/net 不可写（容器只读挂载或缺少 CAP_NET_ADMIN），调优参数无法应用；请在宿主机运行 Agent 或授予网络管理能力。"}
                 </p>
               )}
               {status.job && (
@@ -459,7 +494,7 @@ export function NodeTuneModal({
               <p className="text-xs text-default-500">
                 {isLegacyAgent
                   ? "参数应用后立即生效并保存；恢复原配置会撤销 FLYX 的调优和整形。"
-                  : "参数应用后立即生效并写入 /etc/sysctl.d/99-flyx-tune.conf；恢复原配置会清空该文件并重载 sysctl。"}
+                  : "参数应用后立即生效并写入 /etc/sysctl.d/99-flyx-tune.conf（不可写的参数会跳过并逐项列出，不会假装全部生效）。恢复原配置按首次调优前快照逐键写回原值；无快照的旧调优只能写入内核默认推定值并会明说；任一键写回失败都会报错且保留配置以便重试。"}
               </p>
               {status.groups.map((group) => (
                 <details
@@ -477,28 +512,22 @@ export function NodeTuneModal({
                     {group.name}
                     <Chip
                       color={
-                        isLegacyAgent
-                          ? group.applied
-                            ? "success"
-                            : "default"
-                          : status.warnings && status.warnings.length > 0
+                        group.applied
+                          ? "success"
+                          : status.hasBackup
                             ? "warning"
-                            : status.hasBackup
-                              ? "success"
-                              : "default"
+                            : "default"
                       }
                       size="sm"
                       variant="flat"
                     >
-                      {isLegacyAgent
-                        ? group.applied
+                      {group.applied
+                        ? isLegacyAgent
                           ? "已满足"
-                          : "查看参数"
-                        : status.warnings && status.warnings.length > 0
-                          ? "待优化"
-                          : status.hasBackup
-                            ? "已应用"
-                            : "未应用"}
+                          : "已应用"
+                        : status.hasBackup
+                          ? "部分生效 / 已偏离"
+                          : "未应用"}
                     </Chip>
                   </summary>
                   <p className="mt-2 text-xs text-default-500">{group.desc}</p>
@@ -507,10 +536,10 @@ export function NodeTuneModal({
                       <div key={setting.key} className="break-all">
                         {setting.key}:{" "}
                         {setting.supported ? setting.current : "不支持"}
-                        {detection &&
-                          setting.supported &&
+                        {setting.supported &&
                           !setting.ok &&
-                          ` → ${setting.target}`}
+                          setting.target !== setting.current &&
+                          ` → 目标 ${setting.target}`}
                       </div>
                     ))}
                   </div>

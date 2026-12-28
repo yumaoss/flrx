@@ -1,11 +1,14 @@
 use flyx_common::protocol::TuneApplyRequest;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use tokio::time::{timeout, Duration};
+use std::path::{Path, PathBuf};
 
 const SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-flyx-tune.conf";
+const SNAPSHOT_FILE_NAME: &str = "tune-snapshot.conf";
+const CONNTRACK_HASHSIZE_PATH: &str = "/sys/module/nf_conntrack/parameters/hashsize";
 
+/// Keys a panel-supplied custom tune may set (typed validation below).
 const ALLOWED_TUNE_KEYS: &[&str] = &[
     "net.core.default_qdisc",
     "net.ipv4.tcp_congestion_control",
@@ -35,11 +38,48 @@ const ALLOWED_TUNE_KEYS: &[&str] = &[
     "net.ipv4.tcp_notsent_lowat",
 ];
 
+/// Every key FLYX tune may write, including the accept_ra pair the
+/// agent adds itself when IPv6 forwarding is enabled. Snapshot,
+/// restore, cutover and override scans cover this full set; custom
+/// requests stay limited to ALLOWED_TUNE_KEYS.
+const MANAGED_TUNE_KEYS: &[&str] = &[
+    "net.core.default_qdisc",
+    "net.ipv4.tcp_congestion_control",
+    "net.ipv4.ip_forward",
+    "net.ipv6.conf.all.forwarding",
+    "net.ipv6.conf.all.accept_ra",
+    "net.ipv6.conf.default.accept_ra",
+    "net.core.rmem_max",
+    "net.core.wmem_max",
+    "net.ipv4.tcp_rmem",
+    "net.ipv4.tcp_wmem",
+    "net.core.somaxconn",
+    "net.ipv4.tcp_fastopen",
+    "net.netfilter.nf_conntrack_max",
+    "net.netfilter.nf_conntrack_tcp_be_liberal",
+    "net.netfilter.nf_conntrack_tcp_timeout_established",
+    "net.netfilter.nf_conntrack_tcp_timeout_time_wait",
+    "net.netfilter.nf_conntrack_tcp_timeout_fin_wait",
+    "net.netfilter.nf_conntrack_tcp_timeout_close_wait",
+    "net.ipv4.tcp_tw_reuse",
+    "net.ipv4.tcp_fin_timeout",
+    "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
+    "net.ipv4.tcp_max_syn_backlog",
+    "net.core.netdev_max_backlog",
+    "net.ipv4.tcp_mtu_probing",
+    "net.ipv4.tcp_slow_start_after_idle",
+    "net.ipv4.tcp_notsent_lowat",
+];
+
 const INSPECT_KEYS: &[&str] = &[
     "net.core.default_qdisc",
     "net.ipv4.tcp_congestion_control",
     "net.ipv4.ip_forward",
     "net.ipv6.conf.all.forwarding",
+    "net.ipv6.conf.all.accept_ra",
+    "net.ipv6.conf.default.accept_ra",
     "net.core.rmem_max",
     "net.core.wmem_max",
     "net.ipv4.tcp_rmem",
@@ -64,6 +104,34 @@ const INSPECT_KEYS: &[&str] = &[
     "net.netfilter.nf_conntrack_tcp_timeout_close_wait",
 ];
 
+/// Forwarding switches have more than one owner: Docker sets
+/// ip_forward=1 itself, and nft_forward.rs `ensure_ip_forwarding`
+/// writes ip_forward=1 (and IPv6 forwarding when a v6 forward
+/// exists) at runtime whenever forwards are synced — that side is
+/// another surface and is not changed here. Tune therefore never
+/// turns forwarding OFF implicitly: the exit profile does not write
+/// these keys at all, profile cutover does not restore them, and
+/// restore/uninstall skip writing 0 over a live 1 when Docker is
+/// present (reported, never silent).
+const FORWARDING_KEYS: &[&str] = &[
+    "net.ipv4.ip_forward",
+    "net.ipv6.conf.all.forwarding",
+    "net.ipv6.conf.all.accept_ra",
+    "net.ipv6.conf.default.accept_ra",
+];
+
+/// Ceiling knobs built with at_least_u64: a higher host value is
+/// preserved, never downgraded.
+const CEILING_KEYS: &[&str] = &[
+    "net.core.rmem_max",
+    "net.core.wmem_max",
+    "net.core.somaxconn",
+    "net.ipv4.tcp_max_syn_backlog",
+    "net.core.netdev_max_backlog",
+    "net.netfilter.nf_conntrack_max",
+    "net.netfilter.nf_conntrack_tcp_timeout_established",
+];
+
 fn normalize_tune_profile(profile: &str) -> &'static str {
     if profile.trim() == "exit" {
         "exit"
@@ -72,33 +140,395 @@ fn normalize_tune_profile(profile: &str) -> &'static str {
     }
 }
 
-fn read_saved_profile() -> String {
-    let Ok(text) = fs::read_to_string(SYSCTL_CONF_PATH) else {
-        return String::new();
-    };
-    let Some(first_line) = text.lines().next() else {
-        return String::new();
-    };
-    if first_line.contains("profile=exit") {
-        "exit".into()
-    } else if first_line.contains("profile=relay") {
-        "relay".into()
+fn proc_sys_path(key: &str) -> String {
+    format!("/proc/sys/{}", key.replace('.', "/"))
+}
+
+fn read_proc_sys(key: &str) -> Option<String> {
+    let v = fs::read_to_string(proc_sys_path(key)).ok()?;
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        None
     } else {
-        String::new()
+        Some(trimmed.to_string())
     }
 }
 
-fn sysctl_conf_has_managed_key(text: &str) -> bool {
-    text.lines().any(|line| {
+/// Writability precheck: opening a sysctl O_WRONLY without writing
+/// already reflects the net-namespace permission check
+/// (net_ctl_permissions grants write mode only with CAP_NET_ADMIN
+/// in the owning user namespace) and read-only /proc mounts in
+/// containers (EROFS), so a successful open means the write below
+/// is expected to land; a failed open is reported as a skip with
+/// the reason instead of a half-applied tune.
+fn key_writable(key: &str) -> Result<(), String> {
+    let path = proc_sys_path(key);
+    if !Path::new(&path).exists() {
+        return Err("内核无此键".to_string());
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn docker_present() -> bool {
+    Path::new("/var/run/docker.sock").exists()
+        || Path::new("/run/docker.sock").exists()
+        || Path::new("/sys/class/net/docker0").exists()
+}
+
+/// Runtime vs persisted comparison: whitespace-insensitive, and
+/// numeric tokens compare by value (kernel may echo a triple with
+/// different spacing than the conf wrote).
+fn values_equal(a: &str, b: &str) -> bool {
+    let ta: Vec<&str> = a.split_whitespace().collect();
+    let tb: Vec<&str> = b.split_whitespace().collect();
+    if ta.len() != tb.len() {
+        return false;
+    }
+    ta.iter().zip(tb.iter()).all(|(x, y)| {
+        x == y
+            || matches!(
+                (x.parse::<u64>(), y.parse::<u64>()),
+                (Ok(nx), Ok(ny)) if nx == ny
+            )
+    })
+}
+
+/// Parse a sysctl conf file into key -> value (last assignment
+/// wins, matching sysctl --system). Handles `#`/`;` comments, the
+/// systemd-sysctl `-` ignore-error prefix and `/`-separated keys.
+fn parse_sysctl_conf(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            return false;
+            continue;
         }
-        let Some((key, _)) = trimmed.split_once('=') else {
-            return false;
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
         };
-        ALLOWED_TUNE_KEYS.contains(&key.trim())
-    })
+        let key = key.trim().trim_start_matches('-').trim().replace('/', ".");
+        let value = value.trim();
+        if !key.is_empty() && !value.is_empty() {
+            map.insert(key, value.to_string());
+        }
+    }
+    map
+}
+
+fn read_tune_conf() -> (String, BTreeMap<String, String>, bool) {
+    let Ok(text) = fs::read_to_string(SYSCTL_CONF_PATH) else {
+        return (String::new(), BTreeMap::new(), false);
+    };
+    let profile = match text.lines().next() {
+        Some(first) if first.contains("profile=exit") => "exit".to_string(),
+        Some(first) if first.contains("profile=relay") => "relay".to_string(),
+        _ => String::new(),
+    };
+    let nonempty = !text.trim().is_empty();
+    (profile, parse_sysctl_conf(&text), nonempty)
+}
+
+/// Kernel-default values used only when no pre-tune snapshot exists
+/// (legacy installs tuned before snapshots, or a lost snapshot).
+/// These are the documented upstream defaults; a distro kernel may
+/// differ, and every caller reports them as 推定 (estimated), never
+/// as the machine's original values. Keep in sync with the table
+/// in scripts/uninstall-agent.sh. `nf_conntrack_max` has no fixed
+/// default: the kernel derives it as hashsize*4 at module load, so
+/// it is only estimated when hashsize is readable.
+fn kernel_default_value(key: &str, conntrack_hashsize: Option<u64>) -> Option<String> {
+    let v = match key {
+        "net.core.default_qdisc" => "fq_codel",
+        "net.ipv4.tcp_congestion_control" => "cubic",
+        "net.ipv4.ip_forward" | "net.ipv6.conf.all.forwarding" => "0",
+        "net.ipv6.conf.all.accept_ra" | "net.ipv6.conf.default.accept_ra" => "1",
+        "net.core.rmem_max" | "net.core.wmem_max" => "212992",
+        "net.ipv4.tcp_rmem" => "4096 131072 6291456",
+        "net.ipv4.tcp_wmem" => "4096 16384 4194304",
+        "net.core.somaxconn" => "4096",
+        "net.core.netdev_max_backlog" => "1000",
+        "net.ipv4.tcp_max_syn_backlog" => "512",
+        "net.ipv4.tcp_fastopen" => "1",
+        "net.ipv4.tcp_slow_start_after_idle" => "1",
+        "net.ipv4.tcp_mtu_probing" => "0",
+        "net.ipv4.tcp_notsent_lowat" => "4294967295",
+        "net.ipv4.tcp_tw_reuse" => "2",
+        "net.ipv4.tcp_fin_timeout" => "60",
+        "net.ipv4.tcp_keepalive_time" => "7200",
+        "net.ipv4.tcp_keepalive_intvl" => "75",
+        "net.ipv4.tcp_keepalive_probes" => "9",
+        "net.netfilter.nf_conntrack_max" => {
+            return conntrack_hashsize.map(|h| (h.saturating_mul(4)).to_string());
+        }
+        "net.netfilter.nf_conntrack_tcp_be_liberal" => "0",
+        "net.netfilter.nf_conntrack_tcp_timeout_established" => "432000",
+        "net.netfilter.nf_conntrack_tcp_timeout_time_wait" => "120",
+        "net.netfilter.nf_conntrack_tcp_timeout_fin_wait" => "120",
+        "net.netfilter.nf_conntrack_tcp_timeout_close_wait" => "60",
+        _ => return None,
+    };
+    Some(v.to_string())
+}
+
+fn read_conntrack_hashsize() -> Option<u64> {
+    fs::read_to_string(CONNTRACK_HASHSIZE_PATH)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
+// ---------------------------------------------------------------------
+// Pre-tune snapshot
+// ---------------------------------------------------------------------
+
+/// Original values of every managed key, captured before the first
+/// apply and persisted in the agent data directory so restore can
+/// write back what the machine actually had — including values the
+/// user set in their own sysctl.d files, which tune overwrites at
+/// runtime. Plain `key=value` lines so uninstall-agent.sh can
+/// replay it without a JSON parser.
+#[derive(Debug, Default, PartialEq)]
+struct TuneSnapshot {
+    values: BTreeMap<String, String>,
+    /// Managed keys the kernel did not expose at capture time.
+    absent: Vec<String>,
+    /// A tune conf already existed when snapshots were introduced:
+    /// current runtime values are already tuned, so capturing them
+    /// as "original" would make restore a fake. The marker records
+    /// that no original exists; restore falls back to kernel
+    /// defaults and says so.
+    legacy_no_original: bool,
+}
+
+fn serialize_snapshot(snap: &TuneSnapshot) -> String {
+    let mut out = String::from("# flyx tune snapshot v1\n");
+    if snap.legacy_no_original {
+        out.push_str("# legacy_no_original=1\n");
+    }
+    if !snap.absent.is_empty() {
+        out.push_str(&format!("# absent: {}\n", snap.absent.join(" ")));
+    }
+    for (k, v) in &snap.values {
+        out.push_str(&format!("{k}={v}\n"));
+    }
+    out
+}
+
+fn parse_snapshot(text: &str) -> Result<TuneSnapshot, String> {
+    let mut snap = TuneSnapshot::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(comment) = trimmed.strip_prefix('#') {
+            let comment = comment.trim();
+            if comment == "legacy_no_original=1" {
+                snap.legacy_no_original = true;
+            } else if let Some(rest) = comment.strip_prefix("absent:") {
+                snap.absent = rest.split_whitespace().map(str::to_string).collect();
+            }
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            return Err(format!("快照行无法解析: {trimmed:?}"));
+        };
+        let key = key.trim();
+        if !MANAGED_TUNE_KEYS.contains(&key) {
+            return Err(format!("快照含未知键: {key}"));
+        }
+        snap.values.insert(key.to_string(), value.trim().to_string());
+    }
+    Ok(snap)
+}
+
+/// Agent data directory, mirroring config.rs resolution as far as
+/// tune can see it: FLYX_DATA_DIR, then `data_dir` in the canonical
+/// config file, then the default. A `--data-dir` CLI flag is not
+/// visible here; the canonical unit passes only --config, and the
+/// install scripts write data_dir into that file.
+fn agent_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("FLYX_DATA_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir.trim());
+        }
+    }
+    if let Ok(text) = fs::read_to_string("/etc/flyx-agent/config.json") {
+        if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(dir) = cfg.get("data_dir").and_then(|v| v.as_str()) {
+                if !dir.trim().is_empty() {
+                    return PathBuf::from(dir.trim());
+                }
+            }
+        }
+    }
+    PathBuf::from("/var/lib/flyx-agent")
+}
+
+fn snapshot_path() -> PathBuf {
+    agent_data_dir().join(SNAPSHOT_FILE_NAME)
+}
+
+enum SnapshotState {
+    Missing,
+    Present(TuneSnapshot),
+    Corrupt(String),
+}
+
+fn load_snapshot() -> SnapshotState {
+    match fs::read_to_string(snapshot_path()) {
+        Ok(text) => match parse_snapshot(&text) {
+            Ok(snap) => SnapshotState::Present(snap),
+            Err(e) => SnapshotState::Corrupt(e),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SnapshotState::Missing,
+        Err(e) => SnapshotState::Corrupt(format!("读取快照失败: {e}")),
+    }
+}
+
+fn write_snapshot(snap: &TuneSnapshot) -> Result<(), String> {
+    let dir = agent_data_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录 {} 失败: {e}", dir.display()))?;
+    let path = dir.join(SNAPSHOT_FILE_NAME);
+    // The data dir is fully writable under the unit (unlike the
+    // sysctl.d parent), so tmp+rename atomicity is available here.
+    let tmp = dir.join(format!(".{SNAPSHOT_FILE_NAME}.tmp"));
+    fs::write(&tmp, serialize_snapshot(snap))
+        .map_err(|e| format!("写入调优快照失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("保存调优快照失败: {e}"))
+}
+
+fn capture_snapshot() -> TuneSnapshot {
+    let mut snap = TuneSnapshot::default();
+    for key in MANAGED_TUNE_KEYS {
+        match read_proc_sys(key) {
+            Some(v) => {
+                snap.values.insert((*key).to_string(), v);
+            }
+            None => snap.absent.push((*key).to_string()),
+        }
+    }
+    snap
+}
+
+// ---------------------------------------------------------------------
+// Override scan: user sysctl files tune interacts with
+// ---------------------------------------------------------------------
+
+struct OverrideFile {
+    path: String,
+    /// True when this file is applied after 99-flyx-tune.conf at
+    /// boot (basename sorts later, or /etc/sysctl.conf via the
+    /// 99-sysctl.conf symlink), so it wins over FLYX after reboot.
+    wins_over_flyx: bool,
+    keys: Vec<String>,
+}
+
+/// Pure core of the scan: given (path, wins_over_flyx, text) for
+/// candidate files, list those setting managed keys.
+fn scan_override_files(files: &[(String, bool, String)]) -> Vec<OverrideFile> {
+    let mut out = Vec::new();
+    for (path, wins, text) in files {
+        let conf = parse_sysctl_conf(text);
+        let keys: Vec<String> = conf
+            .keys()
+            .filter(|k| MANAGED_TUNE_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        if !keys.is_empty() {
+            out.push(OverrideFile {
+                path: path.clone(),
+                wins_over_flyx: *wins,
+                keys,
+            });
+        }
+    }
+    out
+}
+
+fn collect_override_files() -> Vec<OverrideFile> {
+    let mut candidates: Vec<(String, bool, String)> = Vec::new();
+    if let Ok(text) = fs::read_to_string("/etc/sysctl.conf") {
+        // On Debian/Ubuntu /etc/sysctl.d/99-sysctl.conf symlinks
+        // here and loads after 99-flyx-tune.conf.
+        candidates.push(("/etc/sysctl.conf".to_string(), true, text));
+    }
+    // sysctl --system precedence: /etc > /run > /usr/local/lib >
+    // /usr/lib > /lib; a basename seen in a higher-precedence dir
+    // masks the same basename below it.
+    let mut seen_basenames: Vec<String> = Vec::new();
+    for dir in [
+        "/etc/sysctl.d",
+        "/run/sysctl.d",
+        "/usr/local/lib/sysctl.d",
+        "/usr/lib/sysctl.d",
+        "/lib/sysctl.d",
+    ] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".conf"))
+            .collect();
+        names.sort();
+        for name in names {
+            if seen_basenames.contains(&name) {
+                continue;
+            }
+            seen_basenames.push(name.clone());
+            if dir == "/etc/sysctl.d" && name == "99-flyx-tune.conf" {
+                continue;
+            }
+            let path = format!("{dir}/{name}");
+            if let Ok(text) = fs::read_to_string(&path) {
+                let wins = name.as_str() > "99-flyx-tune.conf";
+                candidates.push((path, wins, text));
+            }
+        }
+    }
+    scan_override_files(&candidates)
+}
+
+fn override_warnings(files: &[OverrideFile]) -> Vec<String> {
+    files
+        .iter()
+        .map(|f| {
+            let shown: Vec<&str> = f.keys.iter().take(6).map(String::as_str).collect();
+            let extra = if f.keys.len() > 6 {
+                format!(" 等 {} 个键", f.keys.len())
+            } else {
+                String::new()
+            };
+            if f.wins_over_flyx {
+                format!(
+                    "{} 设置了受管参数（{}{}），其重启加载顺序在 99-flyx-tune.conf 之后，重启后会覆盖 FLYX 调优值；建议清理该文件中的这些项",
+                    f.path,
+                    shown.join(", "),
+                    extra
+                )
+            } else {
+                format!(
+                    "{} 设置了受管参数（{}{}），应用调优会覆盖其运行时值（原值先写入首次快照，恢复时写回；该文件本身不改动）",
+                    f.path,
+                    shown.join(", "),
+                    extra
+                )
+            }
+        })
+        .collect()
 }
 
 fn detect_tune_warnings(values: &HashMap<&str, String>) -> Vec<String> {
@@ -122,80 +552,345 @@ fn detect_tune_warnings(values: &HashMap<&str, String>) -> Vec<String> {
                 .to_string(),
         );
     }
-    if let Ok(text) = fs::read_to_string("/etc/sysctl.conf") {
-        if sysctl_conf_has_managed_key(&text) {
-            warnings.push(
-                "检测到 /etc/sysctl.conf 中存在自定义网络参数；在 Debian/Ubuntu 上 99-sysctl.conf 重启加载顺序晚于 99-flyx-tune.conf，建议清空或清理 /etc/sysctl.conf 中的第三方优化项以免重启后被覆盖"
-                    .to_string(),
-            );
-        }
-    }
     warnings
 }
 
+// ---------------------------------------------------------------------
+// Status: persisted expectation vs live runtime, per key
+// ---------------------------------------------------------------------
+
+struct SettingStatus {
+    key: String,
+    current: String,
+    target: String,
+    supported: bool,
+    writable: bool,
+    in_conf: bool,
+    ok: bool,
+}
+
+/// Pure comparison core: ok means the key is persisted in the tune
+/// conf AND the live runtime value equals the persisted one. A key
+/// absent from the conf is never "ok" — nothing was applied for it.
+fn compare_settings(
+    conf: &BTreeMap<String, String>,
+    runtime: &HashMap<String, String>,
+    writable: &HashMap<String, bool>,
+) -> Vec<SettingStatus> {
+    let mut keys: Vec<String> = INSPECT_KEYS.iter().map(|k| (*k).to_string()).collect();
+    for k in conf.keys() {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    keys.sort();
+    keys.into_iter()
+        .map(|key| {
+            let current = runtime.get(&key).cloned().unwrap_or_default();
+            let in_conf = conf.contains_key(&key);
+            let target = conf.get(&key).cloned().unwrap_or_else(|| current.clone());
+            let ok = in_conf
+                && runtime
+                    .get(&key)
+                    .is_some_and(|cur| values_equal(cur, &target));
+            SettingStatus {
+                supported: runtime.contains_key(&key),
+                writable: writable.get(&key).copied().unwrap_or(false),
+                key,
+                current,
+                target,
+                in_conf,
+                ok,
+            }
+        })
+        .collect()
+}
+
 pub fn get_tune_status() -> serde_json::Value {
-    let mut values = HashMap::new();
+    build_tune_status(Vec::new(), false)
+}
+
+fn build_tune_status(notes: Vec<String>, partial: bool) -> serde_json::Value {
+    let mut runtime: HashMap<String, String> = HashMap::new();
+    let mut inspect_values: HashMap<&str, String> = HashMap::new();
     for key in INSPECT_KEYS {
-        let path = format!("/proc/sys/{}", key.replace('.', "/"));
-        if let Ok(v) = fs::read_to_string(&path) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                values.insert(*key, trimmed.to_string());
+        if let Some(v) = read_proc_sys(key) {
+            runtime.insert((*key).to_string(), v.clone());
+            inspect_values.insert(key, v);
+        }
+    }
+    let (profile, conf, conf_nonempty) = read_tune_conf();
+    for key in conf.keys() {
+        if !runtime.contains_key(key) {
+            if let Some(v) = read_proc_sys(key) {
+                runtime.insert(key.clone(), v);
             }
         }
     }
+    let mut writable: HashMap<String, bool> = HashMap::new();
+    for key in INSPECT_KEYS {
+        writable.insert((*key).to_string(), key_writable(key).is_ok());
+    }
+    for key in conf.keys() {
+        writable
+            .entry(key.clone())
+            .or_insert_with(|| key_writable(key).is_ok());
+    }
+    // Tune is supported when /proc/sys/net is actually writable
+    // (host netns + CAP_NET_ADMIN), not merely readable: in a
+    // container with a read-only /proc/sys every apply would skip.
+    let net_writable = writable
+        .get("net.ipv4.ip_forward")
+        .copied()
+        .unwrap_or(false)
+        || writable
+            .get("net.ipv4.tcp_congestion_control")
+            .copied()
+            .unwrap_or(false);
     let avail_cc = fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
         .unwrap_or_default()
         .trim()
         .to_string();
-    let warnings = detect_tune_warnings(&values);
-    let profile = read_saved_profile();
+    let bbr_available = avail_cc.split_whitespace().any(|a| a == "bbr");
+
+    let settings = compare_settings(&conf, &runtime, &writable);
+    let drift: Vec<String> = settings
+        .iter()
+        .filter(|s| s.in_conf && !s.ok)
+        .map(|s| {
+            format!(
+                "{}（运行时 {} ≠ 持久化 {}）",
+                s.key,
+                if s.current.is_empty() { "无此键" } else { &s.current },
+                s.target
+            )
+        })
+        .collect();
+    let applied = conf_nonempty && !conf.is_empty() && drift.is_empty();
+
+    let (has_snapshot, snapshot_legacy, snapshot_corrupt) = match load_snapshot() {
+        SnapshotState::Present(s) => (true, s.legacy_no_original, None),
+        SnapshotState::Missing => (false, false, None),
+        SnapshotState::Corrupt(e) => (false, false, Some(e)),
+    };
+
+    let mut warnings = detect_tune_warnings(&inspect_values);
+    warnings.extend(override_warnings(&collect_override_files()));
+    if !net_writable {
+        warnings.push(
+            "当前环境 /proc/sys/net 不可写（容器只读挂载或缺少 CAP_NET_ADMIN），调优参数无法应用；请在宿主机上运行 agent 或授予网络管理能力"
+                .to_string(),
+        );
+    }
+    if !bbr_available {
+        warnings.push(
+            "当前内核未提供 BBR 拥塞控制（tcp_available_congestion_control 无 bbr），应用调优时该键将被跳过并保留现值"
+                .to_string(),
+        );
+    }
+    if !drift.is_empty() {
+        warnings.push(format!(
+            "以下参数运行时值与持久化配置不一致（可能被其他工具改动，或重启后未被加载）：{}",
+            drift.join("；")
+        ));
+    }
+    if conf_nonempty && !has_snapshot && snapshot_corrupt.is_none() {
+        warnings.push(
+            "存在已持久化的调优配置但没有首次调优前快照（旧版本调优或快照丢失），恢复原配置时只能写入内核默认推定值，未必是本机原值"
+                .to_string(),
+        );
+    }
+    if snapshot_legacy {
+        warnings.push(
+            "调优快照标记为无原始值（快照功能上线前已应用调优），恢复原配置时将写入内核默认推定值，未必是本机原值"
+                .to_string(),
+        );
+    }
+    if let Some(e) = &snapshot_corrupt {
+        warnings.push(format!(
+            "调优快照损坏（{e}），恢复时将改用内核默认推定值；快照文件位于数据目录 {SNAPSHOT_FILE_NAME}"
+        ));
+    }
+    if has_snapshot && !conf_nonempty {
+        warnings.push(
+            "存在首次调优前快照但持久化配置为空（配置可能被手动清空），恢复原配置将按快照逐键写回运行时值"
+                .to_string(),
+        );
+    }
+    if docker_present() && conf.get("net.ipv4.ip_forward").is_some_and(|v| v == "0") {
+        warnings.push(
+            "检测到 Docker，但持久化配置含 ip_forward=0（旧版纯落地档写入），重启后可能中断 Docker 转发；重新应用调优即可移除该键（新版纯落地档不再写 ip_forward）"
+                .to_string(),
+        );
+    }
+    if let (Some(max), Some(hashsize)) = (
+        runtime
+            .get("net.netfilter.nf_conntrack_max")
+            .and_then(|v| v.parse::<u64>().ok()),
+        read_conntrack_hashsize(),
+    ) {
+        if max > hashsize.saturating_mul(16) {
+            warnings.push(format!(
+                "nf_conntrack_max={max} 远超哈希表桶数 hashsize={hashsize} 的 16 倍，连接追踪查找链过长；hashsize 需 root/CAP_SYS_ADMIN 才能调大（/sys/module/nf_conntrack/parameters/hashsize），agent 无法代写"
+            ));
+        }
+    }
 
     json!({
-        "supported": true,
+        "supported": net_writable,
+        "bbrAvailable": bbr_available,
         "availableCongestionControls": avail_cc.split_whitespace().collect::<Vec<_>>(),
-        "sysctl": values,
+        "sysctl": runtime,
+        "settings": settings.iter().map(|s| json!({
+            "key": s.key,
+            "current": s.current,
+            "target": s.target,
+            "supported": s.supported,
+            "writable": s.writable,
+            "inConf": s.in_conf,
+            "ok": s.ok,
+        })).collect::<Vec<_>>(),
+        "applied": applied,
         "profile": profile,
         "warnings": warnings,
+        "notes": notes,
+        "partial": partial,
+        "hasSnapshot": has_snapshot,
+        "snapshotLegacy": snapshot_legacy,
+        "dockerPresent": docker_present(),
         // The install scripts pre-create the (empty) tune file so
         // the unit's single-file ReadWritePaths works, and restore
         // truncates instead of deleting — existence alone does not
         // mean a tune is persisted.
-        "confExists": std::fs::metadata(SYSCTL_CONF_PATH).is_ok_and(|m| m.len() > 0),
+        "confExists": conf_nonempty,
     })
 }
 
+// ---------------------------------------------------------------------
+// Memory sizing (host RAM capped by cgroup limits)
+// ---------------------------------------------------------------------
+
+fn parse_cgroup_memory_limit(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed == "max" || trimmed.is_empty() {
+        return None;
+    }
+    // cgroup v1 reports a near-u64 sentinel for "unlimited".
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0 && *n < (1u64 << 60))
+}
+
+fn effective_mem_mb(total_mb: u64, cgroup_limits_bytes: &[u64]) -> u64 {
+    let mut mem = total_mb.max(1);
+    for limit in cgroup_limits_bytes {
+        mem = mem.min((limit / (1024 * 1024)).max(1));
+    }
+    mem
+}
+
 fn detect_total_mem_mb() -> u64 {
+    let mut total_mb = 2048u64;
     if let Ok(text) = fs::read_to_string("/proc/meminfo") {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
                 if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                    return (kb / 1024).max(1);
+                    total_mb = (kb / 1024).max(1);
                 }
             }
         }
     }
-    2048
+    // In a memory-capped container MemTotal is the host's RAM;
+    // sizing buffers/conntrack from it overcommits the cgroup.
+    // Walk our cgroup (v2 memory.max, v1 memory.limit_in_bytes)
+    // and every ancestor, taking the smallest finite limit.
+    let mut limits: Vec<u64> = Vec::new();
+    if let Ok(cgroup) = fs::read_to_string("/proc/self/cgroup") {
+        for line in cgroup.lines() {
+            let mut parts = line.splitn(3, ':');
+            let (_id, controllers, path) = (parts.next(), parts.next(), parts.next());
+            let (Some(controllers), Some(path)) = (controllers, path) else {
+                continue;
+            };
+            let (base, file) = if controllers.is_empty() {
+                ("/sys/fs/cgroup", "memory.max")
+            } else if controllers.split(',').any(|c| c == "memory") {
+                ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
+            } else {
+                continue;
+            };
+            let mut dir = PathBuf::from(base).join(path.trim_start_matches('/'));
+            loop {
+                if let Ok(text) = fs::read_to_string(dir.join(file)) {
+                    if let Some(limit) = parse_cgroup_memory_limit(&text) {
+                        limits.push(limit);
+                    }
+                }
+                if dir == Path::new(base) || !dir.pop() {
+                    break;
+                }
+            }
+        }
+    }
+    effective_mem_mb(total_mb, &limits)
 }
 
-fn read_proc_sys(key: &str) -> Option<String> {
-    let path = format!("/proc/sys/{}", key.replace('.', "/"));
-    let v = fs::read_to_string(&path).ok()?;
-    let trimmed = v.trim();
-    if trimmed.is_empty() {
-        None
+/// nf_conntrack_max floor tied to RAM: a conntrack entry costs
+/// roughly 320 bytes, and the table should stay within ~1/16 of
+/// RAM when full, i.e. one entry per 5120 bytes of RAM. The old
+/// fixed floors (262144 on a ≤1 GiB relay) could pin ~84 MiB —
+/// a sixth of a 512 MiB VPS — in conntrack alone.
+fn conntrack_floor(mem_mb: u64, is_exit: bool) -> u64 {
+    let raw = mem_mb.saturating_mul(1024 * 1024) / 5120;
+    let relay = (raw / 16384 * 16384).clamp(32768, 1_048_576);
+    if is_exit {
+        (relay / 2).clamp(16384, 524_288)
     } else {
-        Some(trimmed.to_string())
+        relay
     }
 }
 
-fn at_least_u64(existing: &HashMap<String, String>, key: &str, floor: u64, cap: u64) -> String {
+fn at_least_u64(existing: &HashMap<String, String>, key: &str, floor: u64, _cap: u64) -> String {
+    // A host value above the old cap is the host's deliberate
+    // setting: keep it instead of silently resetting to the floor.
+    // The cap only ever bounded what we would newly introduce, and
+    // every floor passed here is already within it.
     let cur = existing
         .get(key)
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let chosen = if cur > floor && cur <= cap { cur } else { floor };
-    chosen.to_string()
+    cur.max(floor).to_string()
+}
+
+/// Existing values used for ceiling preservation. When the runtime
+/// value of a ceiling key exactly matches our own persisted conf,
+/// it is our previous tune talking, not a host setting: fall back
+/// to the snapshot original (or drop it) so re-applying can lower
+/// a floor that a newer version reduced. Presence of non-ceiling
+/// keys is untouched — it decides optional-key inclusion.
+fn effective_existing(
+    runtime: &HashMap<String, String>,
+    conf: &BTreeMap<String, String>,
+    snapshot: Option<&TuneSnapshot>,
+) -> HashMap<String, String> {
+    let mut existing = runtime.clone();
+    for key in CEILING_KEYS {
+        let (Some(cur), Some(persisted)) = (runtime.get(*key), conf.get(*key)) else {
+            continue;
+        };
+        if values_equal(cur, persisted) {
+            match snapshot.and_then(|s| s.values.get(*key)) {
+                Some(original) => {
+                    existing.insert((*key).to_string(), original.clone());
+                }
+                None => {
+                    existing.remove(*key);
+                }
+            }
+        }
+    }
+    existing
 }
 
 /// Build the default BBR + TCP + conntrack sysctl profile scaled to host RAM.
@@ -210,24 +905,12 @@ fn default_tune_params_for_mem(
     existing: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     let is_exit = profile.trim() == "exit";
-    let (buf_max, rmem_def, conntrack_floor): (u64, u64, u64) = if mem_mb <= 1024 {
-        (
-            16 * 1024 * 1024,
-            87380,
-            if is_exit { 131_072 } else { 262_144 },
-        )
+    let (buf_max, rmem_def): (u64, u64) = if mem_mb <= 1024 {
+        (16 * 1024 * 1024, 87380)
     } else if mem_mb <= 4096 {
-        (
-            32 * 1024 * 1024,
-            87380,
-            if is_exit { 262_144 } else { 524_288 },
-        )
+        (32 * 1024 * 1024, 87380)
     } else {
-        (
-            64 * 1024 * 1024,
-            131_072,
-            if is_exit { 524_288 } else { 1_048_576 },
-        )
+        (64 * 1024 * 1024, 131_072)
     };
     let rmem_max = at_least_u64(existing, "net.core.rmem_max", buf_max, 1 << 30);
     let wmem_max = at_least_u64(existing, "net.core.wmem_max", buf_max, 1 << 30);
@@ -235,10 +918,19 @@ fn default_tune_params_for_mem(
     let mut params = HashMap::new();
     params.insert("net.core.default_qdisc".into(), "fq".into());
     params.insert("net.ipv4.tcp_congestion_control".into(), "bbr".into());
-    params.insert(
-        "net.ipv4.ip_forward".into(),
-        if is_exit { "0" } else { "1" }.into(),
-    );
+    if !is_exit {
+        // Relay owns forwarding and persists both families. The
+        // exit profile deliberately writes neither forwarding key:
+        // ip_forward has other owners (Docker, nft_forward's
+        // runtime ensure_ip_forwarding), and forcing 0 broke them
+        // while buying little exposure reduction on a host whose
+        // proxy inbounds listen anyway. Apply reports the live
+        // value it left untouched.
+        params.insert("net.ipv4.ip_forward".into(), "1".into());
+        if existing.contains_key("net.ipv6.conf.all.forwarding") {
+            params.insert("net.ipv6.conf.all.forwarding".into(), "1".into());
+        }
+    }
     params.insert("net.core.rmem_max".into(), rmem_max.clone());
     params.insert("net.core.wmem_max".into(), wmem_max.clone());
     params.insert(
@@ -279,7 +971,7 @@ fn default_tune_params_for_mem(
             at_least_u64(
                 existing,
                 "net.netfilter.nf_conntrack_max",
-                conntrack_floor,
+                conntrack_floor(mem_mb, is_exit),
                 67_108_864,
             ),
         ),
@@ -307,6 +999,23 @@ fn default_tune_params_for_mem(
     params
 }
 
+/// Roll already-written keys back to their pre-apply runtime
+/// values. Returns per-key rollback failures (empty = clean).
+fn rollback_writes(written: &[(String, Option<String>)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (key, previous) in written.iter().rev() {
+        match previous {
+            Some(value) => {
+                if let Err(e) = fs::write(proc_sys_path(key), format!("{value}\n")) {
+                    failures.push(format!("{key} 回滚失败: {e}"));
+                }
+            }
+            None => failures.push(format!("{key} 应用前无此键，无法回滚")),
+        }
+    }
+    failures
+}
+
 pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, String> {
     if !matches!(
         req.profile.trim(),
@@ -315,18 +1024,27 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
         return Err(format!("未知 tune profile: {}", req.profile.trim()));
     }
     let normalized_profile = normalize_tune_profile(&req.profile);
+    let (_old_profile, old_conf, old_conf_nonempty) = read_tune_conf();
+    let snapshot_state = load_snapshot();
+    let snapshot_ref = match &snapshot_state {
+        SnapshotState::Present(s) => Some(s),
+        _ => None,
+    };
+
+    let mut runtime: HashMap<String, String> = HashMap::new();
+    for key in MANAGED_TUNE_KEYS {
+        if let Some(val) = read_proc_sys(key) {
+            runtime.insert((*key).to_string(), val);
+        }
+    }
+
     let mut params: HashMap<String, String> = HashMap::new();
     if matches!(
         req.profile.trim(),
         "" | "bbr" | "default" | "auto" | "deep" | "relay" | "exit"
     ) || req.sysctl.is_empty()
     {
-        let mut existing = HashMap::new();
-        for key in ALLOWED_TUNE_KEYS {
-            if let Some(val) = read_proc_sys(key) {
-                existing.insert((*key).to_string(), val);
-            }
-        }
+        let existing = effective_existing(&runtime, &old_conf, snapshot_ref);
         params.extend(default_tune_params_for_mem(
             detect_total_mem_mb(),
             normalized_profile,
@@ -344,29 +1062,38 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
         params.insert(key.to_string(), v.trim().to_string());
     }
 
+    let mut notes: Vec<String> = Vec::new();
+    let is_exit = normalized_profile == "exit" && req.profile.trim() == "exit";
+    if is_exit && !params.contains_key("net.ipv4.ip_forward") {
+        let current = runtime
+            .get("net.ipv4.ip_forward")
+            .map(String::as_str)
+            .unwrap_or("未知");
+        if current == "1" || docker_present() {
+            notes.push(format!(
+                "纯落地档不再写 ip_forward：当前 ip_forward={current} 将保持不变{}；如确认本机无需任何转发（Docker / nft 转发 / 隧道），请自行执行 sysctl -w net.ipv4.ip_forward=0 并持久化",
+                if docker_present() { "（检测到 Docker，关闭会中断其转发）" } else { "" }
+            ));
+        } else {
+            notes.push(format!(
+                "纯落地档不再写 ip_forward：当前 ip_forward={current}，保持现值"
+            ));
+        }
+    }
+    if params.get("net.ipv4.ip_forward").is_some_and(|v| v == "0") && docker_present() {
+        notes.push(
+            "警告：本次参数含 ip_forward=0 且检测到 Docker，应用后 Docker 转发将被中断".to_string(),
+        );
+    }
+
+    // IPv6 forwarding needs accept_ra=2 persisted alongside it so
+    // SLAAC VPSes keep their default route across reboots; the
+    // runtime accept_ra writes happen in the write phase, before
+    // the forwarding key itself.
     let enable_v6_fwd = params
         .get("net.ipv6.conf.all.forwarding")
         .is_some_and(|v| v.trim() != "0");
     if enable_v6_fwd {
-        for ra_path in [
-            "/proc/sys/net/ipv6/conf/all/accept_ra",
-            "/proc/sys/net/ipv6/conf/default/accept_ra",
-        ] {
-            let _ = fs::write(ra_path, b"2\n");
-        }
-        // Also set accept_ra=2 on every already-up non-loopback interface so
-        // enabling IPv6 forwarding does not immediately drop SLAAC default routes.
-        if let Ok(entries) = fs::read_dir("/proc/sys/net/ipv6/conf") {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if matches!(name.to_str(), Some("all" | "default" | "lo")) {
-                    continue;
-                }
-                let _ = fs::write(entry.path().join("accept_ra"), b"2\n");
-            }
-        }
-        // Persist accept_ra=2 alongside IPv6 forwarding so SLAAC IPv6 VPSes
-        // do not lose their default IPv6 route across reboots.
         params
             .entry("net.ipv6.conf.all.accept_ra".into())
             .or_insert_with(|| "2".into());
@@ -375,58 +1102,457 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
             .or_insert_with(|| "2".into());
     }
 
-    let mut content = format!("# Generated by flyx-agent (profile={normalized_profile})\n");
-    let mut keys: Vec<_> = params.keys().cloned().collect();
-    keys.sort();
-    let mut applied_any = false;
-    let mut write_errs = Vec::new();
-    for k in &keys {
-        if let Some(v) = params.get(k) {
-            content.push_str(&format!("{k} = {v}\n"));
-            let sys_path = format!("/proc/sys/{}", k.replace('.', "/"));
-            match fs::write(&sys_path, format!("{v}\n").as_bytes()) {
-                Ok(()) => applied_any = true,
-                Err(e) => write_errs.push(format!("{k}: {e}")),
+    // Precheck every key's writability up front: in a container
+    // half the keys may be read-only, and the honest outcome is
+    // "these applied, these were skipped and why" — not a success
+    // response over a silently partial tune, and not persisting
+    // keys the kernel refused.
+    let mut writable_params: BTreeMap<String, String> = BTreeMap::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut param_keys: Vec<String> = params.keys().cloned().collect();
+    param_keys.sort();
+    for key in &param_keys {
+        match key_writable(key) {
+            Ok(()) => {
+                writable_params.insert(key.clone(), params[key].clone());
+            }
+            Err(reason) => skipped.push(format!("{key}（{reason}）")),
+        }
+    }
+    // BBR absent from the available list would fail the write with
+    // EINVAL; skip it up front with the reason instead.
+    if writable_params
+        .get("net.ipv4.tcp_congestion_control")
+        .is_some_and(|v| v == "bbr")
+    {
+        let avail = fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+            .unwrap_or_default();
+        if !avail.is_empty() && !avail.split_whitespace().any(|a| a == "bbr") {
+            writable_params.remove("net.ipv4.tcp_congestion_control");
+            skipped.push(
+                "net.ipv4.tcp_congestion_control（内核未提供 bbr，保留现值）".to_string(),
+            );
+        }
+    }
+    if writable_params.is_empty() {
+        return Err(format!(
+            "所有调优参数均不可写，未做任何改动：{}",
+            skipped.join("；")
+        ));
+    }
+    // accept_ra only makes sense if forwarding itself will land.
+    if enable_v6_fwd && !writable_params.contains_key("net.ipv6.conf.all.forwarding") {
+        writable_params.remove("net.ipv6.conf.all.accept_ra");
+        writable_params.remove("net.ipv6.conf.default.accept_ra");
+        notes.push("IPv6 转发键不可写，accept_ra 未随之改动".to_string());
+    }
+
+    // Snapshot originals before the first write. Without a
+    // snapshot there is no honest restore, so failing to persist
+    // one aborts the apply before anything changes.
+    match &snapshot_state {
+        SnapshotState::Present(_) => {}
+        SnapshotState::Corrupt(e) => {
+            return Err(format!(
+                "调优快照损坏（{e}），为避免无法恢复原配置已中止应用；请检查数据目录 {SNAPSHOT_FILE_NAME}"
+            ));
+        }
+        SnapshotState::Missing => {
+            let snap = if old_conf_nonempty {
+                notes.push(
+                    "检测到旧版本已持久化的调优配置且无首次快照：当前运行时值已是调优后状态，不会冒充原值保存；日后恢复将写入内核默认推定值"
+                        .to_string(),
+                );
+                TuneSnapshot {
+                    legacy_no_original: true,
+                    ..Default::default()
+                }
+            } else {
+                let snap = capture_snapshot();
+                notes.push(format!(
+                    "已保存首次调优前快照（{} 个受管键原值），恢复原配置将逐键写回",
+                    snap.values.len()
+                ));
+                snap
+            };
+            write_snapshot(&snap)?;
+        }
+    }
+    let snapshot = match load_snapshot() {
+        SnapshotState::Present(s) => Some(s),
+        _ => None,
+    };
+
+    // Cutover: keys the old conf persisted that this profile no
+    // longer sets (e.g. relay-only conntrack timeouts after
+    // switching to exit) are written back to their snapshot or
+    // kernel-default value instead of lingering tuned forever.
+    // Forwarding keys are exempt (see FORWARDING_KEYS).
+    let hashsize = read_conntrack_hashsize();
+    let mut cutover_writes: Vec<(String, String)> = Vec::new();
+    let mut forwarding_kept: Vec<String> = Vec::new();
+    for key in old_conf.keys() {
+        if writable_params.contains_key(key) {
+            continue;
+        }
+        if FORWARDING_KEYS.contains(&key.as_str()) {
+            if let Some(cur) = runtime.get(key) {
+                forwarding_kept.push(format!("{key}={cur}"));
+            }
+            continue;
+        }
+        if params.contains_key(key) {
+            // Wanted but unwritable: already in the skip list.
+            notes.push(format!(
+                "旧配置中的 {key} 当前不可写，运行时保持现值、持久化已移除"
+            ));
+            continue;
+        }
+        let target = snapshot
+            .as_ref()
+            .and_then(|s| s.values.get(key).cloned())
+            .or_else(|| kernel_default_value(key, hashsize));
+        match target {
+            Some(value) => match key_writable(key) {
+                Ok(()) => cutover_writes.push((key.clone(), value)),
+                Err(reason) => notes.push(format!(
+                    "切档独有键 {key} 不可写（{reason}），运行时保持调优值、持久化已移除"
+                )),
+            },
+            None => notes.push(format!(
+                "切档独有键 {key} 无快照且无法推定内核默认，运行时保持现值、持久化已移除"
+            )),
+        }
+    }
+    if !forwarding_kept.is_empty() {
+        notes.push(format!(
+            "转发相关键保持现值不自动恢复（Docker / nft 转发共同所有）：{}",
+            forwarding_kept.join(", ")
+        ));
+    }
+
+    // Write phase. accept_ra first so enabling IPv6 forwarding
+    // does not drop SLAAC default routes, then the rest sorted.
+    let mut write_order: Vec<String> = Vec::new();
+    for key in [
+        "net.ipv6.conf.all.accept_ra",
+        "net.ipv6.conf.default.accept_ra",
+        "net.ipv6.conf.all.forwarding",
+    ] {
+        if writable_params.contains_key(key) {
+            write_order.push(key.to_string());
+        }
+    }
+    for key in writable_params.keys() {
+        if !write_order.contains(key) {
+            write_order.push(key.clone());
+        }
+    }
+
+    let mut written: Vec<(String, Option<String>)> = Vec::new();
+    let mut applied_params: BTreeMap<String, String> = BTreeMap::new();
+    let mut algorithm_skipped: Vec<String> = Vec::new();
+    let mut fatal: Option<String> = None;
+    for key in &write_order {
+        let value = &writable_params[key];
+        if key == "net.ipv6.conf.all.forwarding" && value.trim() != "0" {
+            // Also set accept_ra=2 on every already-up non-loopback
+            // interface so enabling forwarding does not immediately
+            // drop SLAAC routes; best effort, failures noted.
+            if let Ok(entries) = fs::read_dir("/proc/sys/net/ipv6/conf") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if matches!(name.to_str(), Some("all" | "default" | "lo")) {
+                        continue;
+                    }
+                    if let Err(e) = fs::write(entry.path().join("accept_ra"), b"2\n") {
+                        notes.push(format!(
+                            "接口 {} accept_ra=2 写入失败: {e}",
+                            name.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+        match fs::write(proc_sys_path(key), format!("{value}\n")) {
+            Ok(()) => {
+                written.push((key.clone(), runtime.get(key).cloned()));
+                applied_params.insert(key.clone(), value.clone());
+            }
+            Err(e)
+                if matches!(
+                    key.as_str(),
+                    "net.core.default_qdisc" | "net.ipv4.tcp_congestion_control"
+                ) =>
+            {
+                // Algorithm keys can pass the open precheck yet be
+                // rejected (module not loaded / not built). Skip
+                // with the reason and keep them out of the conf;
+                // the rest of the tune is still valid.
+                algorithm_skipped.push(format!("{key}={value}（{e}，保留现值）"));
+            }
+            Err(e) => {
+                fatal = Some(format!("{key}: {e}"));
+                break;
             }
         }
     }
-    if !write_errs.is_empty() {
-        // Do not persist a conf the kernel rejected: it would fail
-        // `sysctl -p` now and at every boot, and partial application
-        // must be reported, not hidden behind a success response.
+    if fatal.is_none() {
+        for (key, value) in &cutover_writes {
+            match fs::write(proc_sys_path(key), format!("{value}\n")) {
+                Ok(()) => written.push((key.clone(), runtime.get(key).cloned())),
+                Err(e) => {
+                    fatal = Some(format!("切档恢复 {key}: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(err) = fatal {
+        let rollback_failures = rollback_writes(&written);
         return Err(format!(
-            "写入 sysctl 内核参数失败（未持久化{}）: {}",
-            if applied_any { "，部分参数已生效" } else { "" },
-            write_errs.join("; ")
+            "写入 sysctl 内核参数失败，已回滚本次已写 {} 个键、未持久化：{err}{}",
+            written.len(),
+            if rollback_failures.is_empty() {
+                String::new()
+            } else {
+                format!("；回滚亦有失败：{}", rollback_failures.join("；"))
+            }
         ));
     }
-    write_tune_conf_in_place(std::path::Path::new(SYSCTL_CONF_PATH), content.as_bytes())
-        .map_err(|e| format!("写入 {SYSCTL_CONF_PATH} 失败: {e}"))?;
-
-    let mut sysctl_cmd = crate::privs::helper_tokio("sysctl", crate::privs::MASK_NET_ADMIN)
-        .map_err(|e| format!("执行 sysctl -p 失败: {e}"))?;
-    match timeout(
-        Duration::from_secs(15),
-        sysctl_cmd
-            .args(["-p", SYSCTL_CONF_PATH])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) if out.status.success() => {}
-        Ok(Ok(out)) => {
-            let err_str = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err_str.is_empty() {
-                format!("sysctl -p 退出状态 {}", out.status)
-            } else {
-                format!("sysctl -p 失败: {err_str}")
-            });
-        }
-        Ok(Err(e)) => return Err(format!("执行 sysctl -p 失败: {e}")),
-        Err(_) => return Err("执行 sysctl -p 超时".to_string()),
+    if !algorithm_skipped.is_empty() {
+        skipped.extend(algorithm_skipped);
     }
-    Ok(get_tune_status())
+    if applied_params.is_empty() {
+        return Err(format!(
+            "没有参数成功写入，未持久化：{}",
+            skipped.join("；")
+        ));
+    }
+
+    // Persist exactly what landed. No `sysctl -p` afterwards: the
+    // runtime values were written directly above, so re-applying
+    // the file is redundant, and its failure previously turned a
+    // successful apply into a reported failure (or vice versa).
+    let mut content = format!("# Generated by flyx-agent (profile={normalized_profile})\n");
+    for (k, v) in &applied_params {
+        content.push_str(&format!("{k} = {v}\n"));
+    }
+    if let Err(e) = write_tune_conf_in_place(Path::new(SYSCTL_CONF_PATH), content.as_bytes()) {
+        let rollback_failures = rollback_writes(&written);
+        return Err(format!(
+            "写入 {SYSCTL_CONF_PATH} 失败，已回滚运行时改动：{e}{}",
+            if rollback_failures.is_empty() {
+                String::new()
+            } else {
+                format!("；回滚亦有失败：{}", rollback_failures.join("；"))
+            }
+        ));
+    }
+
+    // Conntrack hash buckets: raising nf_conntrack_max without
+    // hashsize lengthens lookup chains. hashsize is a module
+    // parameter (root/CAP_SYS_ADMIN, not persisted by sysctl.d),
+    // so try to raise it when writable and say so either way when
+    // the ratio is bad.
+    if let Some(max) = applied_params
+        .get("net.netfilter.nf_conntrack_max")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if let Some(current_hashsize) = read_conntrack_hashsize() {
+            let desired = (max / 4).clamp(16384, 262_144);
+            if current_hashsize < desired {
+                match fs::write(CONNTRACK_HASHSIZE_PATH, format!("{desired}\n")) {
+                    Ok(()) => notes.push(format!(
+                        "nf_conntrack hashsize 已由 {current_hashsize} 提升到 {desired}（运行时生效，重启后回内核默认，状态页会再提示）"
+                    )),
+                    Err(e) => {
+                        if max > current_hashsize.saturating_mul(16) {
+                            notes.push(format!(
+                                "nf_conntrack hashsize={current_hashsize} 相对 max={max} 偏小且无法代写（{e}，需 root/CAP_SYS_ADMIN），查找链会偏长"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let partial = !skipped.is_empty();
+    if partial {
+        notes.push(format!(
+            "以下参数未生效（未写入持久化配置）：{}",
+            skipped.join("；")
+        ));
+    }
+    Ok(build_tune_status(notes, partial))
+}
+
+/// One planned restore write: where the target value came from is
+/// part of the report, because a kernel-default estimate must
+/// never be presented as the machine's original value.
+#[derive(Debug, PartialEq)]
+enum RestoreSource {
+    Snapshot,
+    KernelDefault,
+    NoDefault,
+}
+
+fn plan_restore(
+    keys: &[String],
+    snapshot: Option<&TuneSnapshot>,
+    conntrack_hashsize: Option<u64>,
+) -> Vec<(String, Option<String>, RestoreSource)> {
+    keys.iter()
+        .map(|key| {
+            if let Some(value) = snapshot.and_then(|s| s.values.get(key)) {
+                (key.clone(), Some(value.clone()), RestoreSource::Snapshot)
+            } else if let Some(value) = kernel_default_value(key, conntrack_hashsize) {
+                (key.clone(), Some(value), RestoreSource::KernelDefault)
+            } else {
+                (key.clone(), None, RestoreSource::NoDefault)
+            }
+        })
+        .collect()
+}
+
+pub async fn restore_tune() -> Result<serde_json::Value, String> {
+    let (_profile, conf, conf_nonempty) = read_tune_conf();
+    let (snapshot, snapshot_corrupt) = match load_snapshot() {
+        SnapshotState::Present(s) => (Some(s), None),
+        SnapshotState::Missing => (None, None),
+        SnapshotState::Corrupt(e) => (None, Some(e)),
+    };
+
+    // Restore exactly the keys FLYX persisted; if the conf was
+    // manually emptied but a snapshot remains, the snapshot key
+    // set is the recovery path. Keys never tuned are not touched,
+    // so a user's later manual change elsewhere survives restore.
+    let keys: Vec<String> = if !conf.is_empty() {
+        conf.keys().cloned().collect()
+    } else if let Some(snap) = &snapshot {
+        snap.values.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    if keys.is_empty() {
+        return Ok(build_tune_status(
+            vec![
+                "无 FLYX 调优持久化配置与首次快照，未改动任何运行时参数（不再执行 sysctl --system 全量重载）"
+                    .to_string(),
+            ],
+            false,
+        ));
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    let (keys, unknown_keys): (Vec<String>, Vec<String>) = keys
+        .into_iter()
+        .partition(|k| MANAGED_TUNE_KEYS.contains(&k.as_str()));
+    if !unknown_keys.is_empty() {
+        notes.push(format!(
+            "持久化配置含非 FLYX 受管键（{}），未改动其运行时值，清空配置后重启不再加载",
+            unknown_keys.join(", ")
+        ));
+    }
+    if let Some(e) = &snapshot_corrupt {
+        notes.push(format!(
+            "调优快照损坏（{e}），本次改用内核默认推定值；快照文件保留在数据目录供检查"
+        ));
+    }
+    let legacy = snapshot.as_ref().is_some_and(|s| s.legacy_no_original);
+    let plan = plan_restore(&keys, snapshot.as_ref(), read_conntrack_hashsize());
+    let docker = docker_present();
+    let mut failures: Vec<String> = Vec::new();
+    let mut restored = 0usize;
+    let mut from_snapshot = 0usize;
+    let mut from_default: Vec<String> = Vec::new();
+    let mut guard_skipped: Vec<String> = Vec::new();
+    for (key, target, source) in &plan {
+        let Some(value) = target else {
+            failures.push(format!("{key}：无快照且无法推定内核默认，未写"));
+            continue;
+        };
+        // Never pull forwarding out from under a running Docker:
+        // skip with an explicit note, everything else still
+        // restores and the conf is cleared.
+        if docker
+            && FORWARDING_KEYS.contains(&key.as_str())
+            && value == "0"
+            && read_proc_sys(key).is_some_and(|cur| cur == "1")
+        {
+            guard_skipped.push(format!("{key} 保持 1（检测到 Docker）"));
+            continue;
+        }
+        match fs::write(proc_sys_path(key), format!("{value}\n")) {
+            Ok(()) => {
+                restored += 1;
+                match source {
+                    RestoreSource::Snapshot => from_snapshot += 1,
+                    RestoreSource::KernelDefault => {
+                        from_default.push(format!("{key}={value}"))
+                    }
+                    RestoreSource::NoDefault => {}
+                }
+            }
+            Err(e) => failures.push(format!("{key} 写回 {value} 失败: {e}")),
+        }
+    }
+    if !failures.is_empty() {
+        // Any failure means restore did not complete: report it as
+        // an error and keep conf + snapshot so the state stays
+        // visible and the restore can be retried. The old code
+        // cleared the conf, swallowed sysctl --system errors and
+        // always reported success while tuned values stayed live.
+        return Err(format!(
+            "恢复原配置未完成：已写回 {restored} 个键，{} 个失败（持久化配置与快照保留，可修复后重试）：{}",
+            failures.len(),
+            failures.join("；")
+        ));
+    }
+
+    // Truncate in place instead of deleting: unlink needs a
+    // writable parent dir, which the unit deliberately does not
+    // grant (see write_tune_conf_in_place), and the empty file
+    // must remain for the next apply.
+    if conf_nonempty || fs::symlink_metadata(SYSCTL_CONF_PATH).is_ok() {
+        write_tune_conf_in_place(Path::new(SYSCTL_CONF_PATH), b"").map_err(|e| {
+            format!(
+                "运行时参数已恢复，但清空 {SYSCTL_CONF_PATH} 失败（重启后调优会重新加载）: {e}"
+            )
+        })?;
+    }
+    let mut partial = !guard_skipped.is_empty() || snapshot_corrupt.is_some();
+    if snapshot.is_some() {
+        if let Err(e) = fs::remove_file(snapshot_path()) {
+            partial = true;
+            notes.push(format!("删除调优快照失败（不影响已恢复的运行时值）: {e}"));
+        }
+    }
+    if from_snapshot > 0 {
+        notes.push(format!(
+            "已按首次调优前快照逐键写回 {from_snapshot} 个参数原值"
+        ));
+    }
+    if !from_default.is_empty() {
+        notes.push(format!(
+            "以下 {} 个参数{}，已写入内核默认推定值（未必是本机原值）：{}",
+            from_default.len(),
+            if legacy {
+                "在快照功能上线前已被调优、无原始值记录"
+            } else {
+                "无快照记录"
+            },
+            from_default.join(", ")
+        ));
+    }
+    if !guard_skipped.is_empty() {
+        notes.push(format!(
+            "以下转发键未写回 0，如确认无需转发请自行关闭：{}",
+            guard_skipped.join("；")
+        ));
+    }
+    Ok(build_tune_status(notes, partial))
 }
 
 /// Persist the tune conf by truncating the existing file in
@@ -438,7 +1564,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
 /// 0600; create is only a fallback for writable-parent installs.
 /// A symlinked conf is refused — in-place write would follow it
 /// outside /etc/sysctl.d.
-fn write_tune_conf_in_place(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+fn write_tune_conf_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -466,29 +1592,6 @@ fn write_tune_conf_in_place(path: &std::path::Path, content: &[u8]) -> std::io::
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
     Ok(())
-}
-
-pub async fn restore_tune() -> Result<serde_json::Value, String> {
-    // Truncate in place instead of deleting: unlink needs a
-    // writable parent dir, which the unit deliberately does not
-    // grant (see write_tune_conf_in_place), and the empty file
-    // must remain for the next apply. An empty conf is a no-op
-    // for `sysctl --system`.
-    if fs::symlink_metadata(SYSCTL_CONF_PATH).is_ok() {
-        write_tune_conf_in_place(std::path::Path::new(SYSCTL_CONF_PATH), b"")
-            .map_err(|e| format!("清空 {SYSCTL_CONF_PATH} 失败: {e}"))?;
-    }
-    if let Ok(mut sysctl_cmd) = crate::privs::helper_tokio("sysctl", crate::privs::MASK_NET_ADMIN) {
-        let _ = timeout(
-            Duration::from_secs(15),
-            sysctl_cmd
-                .args(["--system"])
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-    }
-    Ok(get_tune_status())
 }
 
 fn is_valid_sysctl_key(k: &str) -> bool {
@@ -527,8 +1630,10 @@ fn validate_sysctl_entry(key: &str, value: &str) -> Result<(), String> {
         | "net.ipv4.tcp_slow_start_after_idle"
         | "net.netfilter.nf_conntrack_tcp_be_liberal" => parse_uint_in(value, 0, 1).is_some(),
         "net.ipv4.tcp_tw_reuse" => parse_uint_in(value, 0, 2).is_some(),
-        // Small enums.
-        "net.ipv4.tcp_fastopen" => parse_uint_in(value, 0, 0x7ff).is_some(),
+        // Small enums. tcp_fastopen is client|server bits only;
+        // the extra kernel flags (NO_COOKIE etc.) are not tuning
+        // surface we expose.
+        "net.ipv4.tcp_fastopen" => parse_uint_in(value, 0, 3).is_some(),
         "net.ipv4.tcp_mtu_probing" => parse_uint_in(value, 0, 2).is_some(),
         // Byte/count ceilings: at most 1 GiB buffers, sane table sizes.
         "net.core.rmem_max" | "net.core.wmem_max" => {
@@ -562,15 +1667,15 @@ fn validate_sysctl_entry(key: &str, value: &str) -> Result<(), String> {
                     .collect::<Option<Vec<_>>>()
                     .is_some_and(|n| n[0] <= n[1] && n[1] <= n[2])
         }
-        // Named algorithms: must be a single token; congestion
-        // control must additionally be in the kernel's available
+        // Qdiscs we are willing to make the system default; an
+        // arbitrary token would either fail the write or install
+        // a scheduler nobody reviewed.
+        "net.core.default_qdisc" => matches!(
+            value,
+            "fq" | "fq_codel" | "cake" | "pfifo_fast" | "noqueue" | "bfq"
+        ),
+        // Congestion control must be in the kernel's available
         // list when that list is readable.
-        "net.core.default_qdisc" => {
-            !value.contains(' ')
-                && value
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        }
         "net.ipv4.tcp_congestion_control" => {
             !value.contains(' ')
                 && fs::read_to_string(
@@ -598,6 +1703,9 @@ mod tests {
         assert!(is_valid_sysctl_key("net.ipv4.tcp_rmem"));
         assert!(!is_valid_sysctl_key("net.ipv4.conf.all.route_localnet"));
         assert!(!is_valid_sysctl_key("kernel.core_pattern"));
+        // accept_ra is agent-managed only, never panel-supplied.
+        assert!(!is_valid_sysctl_key("net.ipv6.conf.all.accept_ra"));
+        assert!(MANAGED_TUNE_KEYS.contains(&"net.ipv6.conf.all.accept_ra"));
 
         assert!(is_valid_sysctl_value("bbr"));
         assert!(is_valid_sysctl_value("4096 87380 6291456"));
@@ -645,6 +1753,7 @@ mod tests {
             ("net.core.rmem_max", "33554432"),
             ("net.ipv4.tcp_rmem", "4096 87380 6291456"),
             ("net.core.default_qdisc", "fq"),
+            ("net.core.default_qdisc", "fq_codel"),
             ("net.ipv4.tcp_fastopen", "3"),
             ("net.netfilter.nf_conntrack_max", "1048576"),
         ] {
@@ -661,7 +1770,10 @@ mod tests {
             ("net.ipv4.tcp_rmem", "a b c"),
             ("net.core.somaxconn", "0"),
             ("net.ipv4.tcp_mtu_probing", "99"),
+            // fastopen beyond client|server bits, qdisc off-whitelist.
+            ("net.ipv4.tcp_fastopen", "1027"),
             ("net.core.default_qdisc", "fq extra"),
+            ("net.core.default_qdisc", "whatever"),
             ("kernel.core_pattern", "|/tmp/x"),
         ] {
             assert!(validate_sysctl_entry(k, v).is_err(), "{k}={v}");
@@ -677,13 +1789,16 @@ mod tests {
         host.insert("net.netfilter.nf_conntrack_max".into(), "10485760".into());
         host.insert("net.core.somaxconn".into(), "131072".into());
 
-        // Small VPS (512 MiB) relay mode: 16 MiB TCP windows, ip_forward=1,
-        // raises dangerous 30s conntrack timeout to 7200s, never downgrades higher ceilings.
+        // Small VPS (512 MiB) relay mode: 16 MiB TCP windows, both
+        // forwarding families persisted, raises dangerous 30s
+        // conntrack timeout to 7200s, never downgrades higher ceilings.
         host.insert("net.netfilter.nf_conntrack_tcp_timeout_established".into(), "30".into());
         let small = default_tune_params_for_mem(512, "relay", &host);
         assert_eq!(small.get("net.ipv4.ip_forward").map(String::as_str), Some("1"));
+        assert_eq!(small.get("net.ipv6.conf.all.forwarding").map(String::as_str), Some("1"));
         assert_eq!(small.get("net.core.rmem_max").map(String::as_str), Some("16777216"));
         assert_eq!(small.get("net.ipv4.tcp_wmem").map(String::as_str), Some("4096 65536 16777216"));
+        // Host value above the old cap is kept, not reset to floor.
         assert_eq!(small.get("net.netfilter.nf_conntrack_max").map(String::as_str), Some("10485760"));
         assert_eq!(small.get("net.core.somaxconn").map(String::as_str), Some("131072"));
         assert_eq!(small.get("net.ipv4.tcp_slow_start_after_idle").map(String::as_str), Some("0"));
@@ -696,11 +1811,13 @@ mod tests {
         assert_eq!(small.get("net.netfilter.nf_conntrack_tcp_timeout_fin_wait").map(String::as_str), Some("60"));
         assert_eq!(small.get("net.netfilter.nf_conntrack_tcp_timeout_close_wait").map(String::as_str), Some("60"));
 
-        // Exit mode preserves higher conntrack timeout (21600s), disables ip_forward,
-        // and omits relay short-state GC overrides.
+        // Exit mode writes no forwarding key at all (Docker /
+        // nft_forward own ip_forward), preserves higher conntrack
+        // timeout (21600s), and omits relay short-state GC overrides.
         host.insert("net.netfilter.nf_conntrack_tcp_timeout_established".into(), "21600".into());
         let exit_p = default_tune_params_for_mem(2048, "exit", &host);
-        assert_eq!(exit_p.get("net.ipv4.ip_forward").map(String::as_str), Some("0"));
+        assert!(!exit_p.contains_key("net.ipv4.ip_forward"));
+        assert!(!exit_p.contains_key("net.ipv6.conf.all.forwarding"));
         assert_eq!(exit_p.get("net.netfilter.nf_conntrack_tcp_timeout_established").map(String::as_str), Some("21600"));
         assert!(!exit_p.contains_key("net.netfilter.nf_conntrack_tcp_timeout_time_wait"));
         assert!(!exit_p.contains_key("net.netfilter.nf_conntrack_tcp_timeout_fin_wait"));
@@ -730,11 +1847,208 @@ mod tests {
     }
 
     #[test]
-    fn sysctl_conf_override_check_matches_all_managed_keys_only() {
-        assert!(sysctl_conf_has_managed_key("net.core.somaxconn = 4096\n"));
-        assert!(sysctl_conf_has_managed_key("  net.netfilter.nf_conntrack_max = 262144\n"));
-        assert!(!sysctl_conf_has_managed_key(
-            "# net.core.somaxconn = 4096\n; net.ipv4.ip_forward = 1\nvm.swappiness = 10\n"
-        ));
+    fn conntrack_floor_scales_with_ram_share() {
+        // ~1/16 of RAM at ~320 B/entry, rounded down to 16k steps.
+        assert_eq!(conntrack_floor(512, false), 98304);
+        assert_eq!(conntrack_floor(512, true), 49152);
+        assert_eq!(conntrack_floor(1024, false), 196608);
+        assert_eq!(conntrack_floor(4096, false), 819200);
+        assert_eq!(conntrack_floor(16384, false), 1_048_576);
+        assert_eq!(conntrack_floor(16384, true), 524_288);
+        // Tiny hosts still get a usable table.
+        assert_eq!(conntrack_floor(128, false), 32768);
+        assert_eq!(conntrack_floor(128, true), 16384);
+    }
+
+    #[test]
+    fn cgroup_memory_limit_caps_host_ram() {
+        assert_eq!(parse_cgroup_memory_limit("max\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("536870912\n"), Some(536870912));
+        assert_eq!(parse_cgroup_memory_limit("9223372036854771712"), None);
+        assert_eq!(parse_cgroup_memory_limit(""), None);
+        // 8 GiB host capped to 512 MiB by cgroup sizes as 512 MiB.
+        assert_eq!(effective_mem_mb(8192, &[512 * 1024 * 1024]), 512);
+        assert_eq!(effective_mem_mb(512, &[8 * 1024 * 1024 * 1024]), 512);
+        assert_eq!(effective_mem_mb(8192, &[]), 8192);
+    }
+
+    #[test]
+    fn snapshot_roundtrip_and_legacy_marker() {
+        let mut snap = TuneSnapshot::default();
+        snap.values.insert("net.ipv4.ip_forward".into(), "0".into());
+        snap.values
+            .insert("net.ipv4.tcp_rmem".into(), "4096 131072 6291456".into());
+        snap.absent.push("net.netfilter.nf_conntrack_max".into());
+        let parsed = parse_snapshot(&serialize_snapshot(&snap)).unwrap();
+        assert_eq!(parsed, snap);
+
+        let legacy = TuneSnapshot {
+            legacy_no_original: true,
+            ..Default::default()
+        };
+        let parsed = parse_snapshot(&serialize_snapshot(&legacy)).unwrap();
+        assert!(parsed.legacy_no_original);
+        assert!(parsed.values.is_empty());
+
+        // Unknown keys / garbage lines are corruption, not ignored.
+        assert!(parse_snapshot("kernel.core_pattern=/tmp/x\n").is_err());
+        assert!(parse_snapshot("not a kv line\n").is_err());
+    }
+
+    #[test]
+    fn restore_plan_prefers_snapshot_then_kernel_default() {
+        let mut snap = TuneSnapshot::default();
+        snap.values.insert("net.ipv4.ip_forward".into(), "1".into());
+        snap.values
+            .insert("net.netfilter.nf_conntrack_max".into(), "262144".into());
+        let keys = vec![
+            "net.ipv4.ip_forward".to_string(),
+            "net.core.somaxconn".to_string(),
+            "net.netfilter.nf_conntrack_max".to_string(),
+        ];
+        let plan = plan_restore(&keys, Some(&snap), Some(16384));
+        assert_eq!(
+            plan[0],
+            (
+                "net.ipv4.ip_forward".to_string(),
+                Some("1".to_string()),
+                RestoreSource::Snapshot
+            )
+        );
+        assert_eq!(plan[1].1.as_deref(), Some("4096"));
+        assert_eq!(plan[1].2, RestoreSource::KernelDefault);
+        assert_eq!(plan[2].1.as_deref(), Some("262144"));
+
+        // No snapshot: conntrack_max estimated as hashsize*4, and
+        // un-estimable without hashsize instead of guessed.
+        let plan = plan_restore(&keys, None, Some(16384));
+        assert_eq!(plan[2].1.as_deref(), Some("65536"));
+        let plan = plan_restore(&keys, None, None);
+        assert_eq!(plan[2].1, None);
+        assert_eq!(plan[2].2, RestoreSource::NoDefault);
+        // Every managed key except conntrack_max has a default.
+        for key in MANAGED_TUNE_KEYS {
+            if *key != "net.netfilter.nf_conntrack_max" {
+                assert!(kernel_default_value(key, None).is_some(), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn compare_settings_requires_conf_and_runtime_match() {
+        let mut conf = BTreeMap::new();
+        conf.insert("net.ipv4.ip_forward".to_string(), "1".to_string());
+        conf.insert("net.ipv4.tcp_rmem".to_string(), "4096 87380 16777216".to_string());
+        conf.insert("net.core.somaxconn".to_string(), "65535".to_string());
+        let mut runtime = HashMap::new();
+        runtime.insert("net.ipv4.ip_forward".to_string(), "1".to_string());
+        // Kernel echoes triples tab-separated: still equal.
+        runtime.insert(
+            "net.ipv4.tcp_rmem".to_string(),
+            "4096\t87380\t16777216".to_string(),
+        );
+        runtime.insert("net.core.somaxconn".to_string(), "4096".to_string());
+        runtime.insert("net.ipv4.tcp_fastopen".to_string(), "1".to_string());
+        let writable = HashMap::new();
+        let settings = compare_settings(&conf, &runtime, &writable);
+        let by_key: HashMap<&str, &SettingStatus> =
+            settings.iter().map(|s| (s.key.as_str(), s)).collect();
+        assert!(by_key["net.ipv4.ip_forward"].ok);
+        assert!(by_key["net.ipv4.tcp_rmem"].ok);
+        // Persisted but runtime drifted: not ok, target shown.
+        assert!(!by_key["net.core.somaxconn"].ok);
+        assert_eq!(by_key["net.core.somaxconn"].target, "65535");
+        // Runtime-only key was never applied by tune: not ok.
+        assert!(!by_key["net.ipv4.tcp_fastopen"].ok);
+        assert!(!by_key["net.ipv4.tcp_fastopen"].in_conf);
+        // Absent key: unsupported, not ok.
+        assert!(!by_key["net.netfilter.nf_conntrack_max"].supported);
+    }
+
+    #[test]
+    fn override_scan_lists_managed_keys_per_file() {
+        let files = vec![
+            (
+                "/etc/sysctl.conf".to_string(),
+                true,
+                "net.core.somaxconn = 4096\nvm.swappiness = 10\n".to_string(),
+            ),
+            (
+                "/etc/sysctl.d/10-user.conf".to_string(),
+                false,
+                "# net.ipv4.ip_forward = 1\nnet/ipv4/tcp_fastopen = 3\n".to_string(),
+            ),
+            (
+                "/usr/lib/sysctl.d/50-default.conf".to_string(),
+                false,
+                "kernel.printk = 4 4 1 7\n".to_string(),
+            ),
+        ];
+        let found = scan_override_files(&files);
+        assert_eq!(found.len(), 2);
+        assert!(found[0].wins_over_flyx);
+        assert_eq!(found[0].keys, vec!["net.core.somaxconn"]);
+        assert!(!found[1].wins_over_flyx);
+        // Slash-separated keys normalize to dotted form.
+        assert_eq!(found[1].keys, vec!["net.ipv4.tcp_fastopen"]);
+        let warnings = override_warnings(&found);
+        assert!(warnings[0].contains("覆盖 FLYX"));
+        assert!(warnings[1].contains("快照"));
+    }
+
+    #[test]
+    fn parse_sysctl_conf_handles_comments_prefixes_and_last_wins() {
+        let conf = parse_sysctl_conf(
+            "# comment\n; another\n-net.ipv4.ip_forward = 1\nnet.core.somaxconn=4096\nnet.core.somaxconn = 8192\nbroken line\n",
+        );
+        assert_eq!(conf.get("net.ipv4.ip_forward").map(String::as_str), Some("1"));
+        assert_eq!(conf.get("net.core.somaxconn").map(String::as_str), Some("8192"));
+        assert_eq!(conf.len(), 2);
+    }
+
+    #[test]
+    fn effective_existing_unmasks_own_previous_tune() {
+        let mut runtime = HashMap::new();
+        runtime.insert("net.netfilter.nf_conntrack_max".into(), "262144".into());
+        runtime.insert("net.core.somaxconn".into(), "131072".into());
+        runtime.insert("net.ipv4.tcp_fastopen".into(), "3".into());
+        let mut conf = BTreeMap::new();
+        conf.insert("net.netfilter.nf_conntrack_max".into(), "262144".into());
+        conf.insert("net.core.somaxconn".into(), "65535".into());
+        conf.insert("net.ipv4.tcp_fastopen".into(), "3".into());
+
+        // conntrack runtime == our conf, no snapshot: dropped so
+        // the new lower floor applies on re-apply. somaxconn
+        // runtime is above our conf (host raised it): preserved.
+        // Non-ceiling presence is never dropped.
+        let eff = effective_existing(&runtime, &conf, None);
+        assert!(!eff.contains_key("net.netfilter.nf_conntrack_max"));
+        assert_eq!(eff.get("net.core.somaxconn").map(String::as_str), Some("131072"));
+        assert_eq!(eff.get("net.ipv4.tcp_fastopen").map(String::as_str), Some("3"));
+
+        // With a snapshot, the original host value is the ceiling.
+        let mut snap = TuneSnapshot::default();
+        snap.values
+            .insert("net.netfilter.nf_conntrack_max".into(), "524288".into());
+        let eff = effective_existing(&runtime, &conf, Some(&snap));
+        assert_eq!(
+            eff.get("net.netfilter.nf_conntrack_max").map(String::as_str),
+            Some("524288")
+        );
+    }
+
+    #[test]
+    fn at_least_keeps_host_value_above_cap() {
+        let mut existing = HashMap::new();
+        existing.insert("net.netfilter.nf_conntrack_max".into(), "10485760".into());
+        assert_eq!(
+            at_least_u64(&existing, "net.netfilter.nf_conntrack_max", 262144, 67_108_864),
+            "10485760"
+        );
+        existing.insert("net.netfilter.nf_conntrack_max".into(), "1000".into());
+        assert_eq!(
+            at_least_u64(&existing, "net.netfilter.nf_conntrack_max", 262144, 67_108_864),
+            "262144"
+        );
     }
 }

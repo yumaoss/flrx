@@ -1902,6 +1902,141 @@ pub async fn node_check_status(State(state): State<AppState>, Json(req): Json<Va
     ok(json!({ "onlineIds": online_ids }))
 }
 
+/// Shape an agent tune status/apply/restore payload for the UI.
+/// Current agents report per-key persisted-vs-runtime comparison
+/// (`settings`, `applied`, `supported` from a real writability
+/// probe, plus `notes`/`partial` for apply/restore outcomes); the
+/// panel forwards those verdicts instead of inferring "applied"
+/// from conf existence. Agents predating that report only a
+/// runtime map: fall back to the old shape but say the state is
+/// unverified rather than presenting every key as ok.
+fn tune_status_response(
+    raw: &Value,
+    host_kernel: &str,
+    recommended_profile: &str,
+    has_relay_rules: bool,
+) -> Value {
+    let sysctl = raw.get("sysctl").and_then(|v| v.as_object());
+    let mut warnings: Vec<String> = raw
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let notes: Vec<String> = raw
+        .get("notes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let conf_exists = raw
+        .get("confExists")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let has_snapshot = raw
+        .get("hasSnapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // A snapshot without a conf still has something to restore.
+    let has_backup = conf_exists || has_snapshot;
+    let profile = raw
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let (settings, applied) = match raw.get("settings").and_then(|v| v.as_array()) {
+        Some(items) => {
+            let settings: Vec<Value> = items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "key": item.get("key").and_then(|v| v.as_str()).unwrap_or(""),
+                        "current": item.get("current").and_then(|v| v.as_str()).unwrap_or(""),
+                        "target": item.get("target").and_then(|v| v.as_str()).unwrap_or(""),
+                        "supported": item.get("supported").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "ok": item.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+                    })
+                })
+                .collect();
+            let applied = raw
+                .get("applied")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (settings, applied)
+        }
+        None => {
+            warnings.push(
+                "当前 Agent 版本不报告逐键核对结果，调优状态未经验证；升级 Agent 后可查看每项是否真正生效"
+                    .to_string(),
+            );
+            let mut settings = Vec::new();
+            if let Some(map) = sysctl {
+                let mut keys: Vec<_> = map.keys().cloned().collect();
+                keys.sort();
+                for k in keys {
+                    let cur = map.get(&k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    settings.push(json!({
+                        "key": k,
+                        "current": cur,
+                        "target": cur,
+                        "supported": true,
+                        "ok": false,
+                    }));
+                }
+            }
+            (settings, false)
+        }
+    };
+    let congestion = sysctl
+        .and_then(|m| m.get("net.ipv4.tcp_congestion_control"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let available = raw
+        .get("availableCongestionControls")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let groups = if settings.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "id": "core",
+            "name": "网络、BBR 与 conntrack 参数",
+            "desc": "当前内核 sysctl 转发、拥塞控制与连接追踪参数（目标值为持久化配置，运行时不一致会标出）",
+            "applied": applied,
+            "settings": settings,
+        })]
+    };
+    json!({
+        "automatic": raw.get("supported").and_then(|v| v.as_bool()).unwrap_or(true),
+        "kernel": host_kernel,
+        "congestion": congestion,
+        "available": available,
+        "hasBackup": has_backup,
+        "hasSnapshot": has_snapshot,
+        "profile": profile,
+        "recommendedProfile": recommended_profile,
+        "hasRelayRules": has_relay_rules,
+        "groups": groups,
+        "warnings": warnings,
+        "notes": notes,
+        "partial": raw.get("partial").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
+}
+
 pub async fn node_tune(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let action = str_field(&req, &["action"]);
@@ -1954,75 +2089,12 @@ pub async fn node_tune(State(state): State<AppState>, Json(req): Json<Value>) ->
             if raw.get("groups").and_then(|v| v.as_array()).is_some() {
                 return ok(raw);
             }
-            let sysctl = raw.get("sysctl").and_then(|v| v.as_object());
-            let mut settings = Vec::new();
-            if let Some(map) = sysctl {
-                let mut keys: Vec<_> = map.keys().cloned().collect();
-                keys.sort();
-                for k in keys {
-                    let cur = map.get(&k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    settings.push(json!({
-                        "key": k,
-                        "current": cur,
-                        "target": cur,
-                        "supported": true,
-                        "ok": true,
-                    }));
-                }
-            }
-            let congestion = sysctl
-                .and_then(|m| m.get("net.ipv4.tcp_congestion_control"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let available = raw
-                .get("availableCongestionControls")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default();
-            let has_backup = raw.get("confExists").and_then(|v| v.as_bool()).unwrap_or(false);
-            let profile = raw
-                .get("profile")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let warnings: Vec<String> = raw
-                .get("warnings")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let groups = if settings.is_empty() {
-                Vec::new()
-            } else {
-                vec![json!({
-                    "id": "core",
-                    "name": "网络、BBR 与 conntrack 参数",
-                    "desc": "当前内核 sysctl 转发、拥塞控制与连接追踪参数",
-                    "applied": has_backup && warnings.is_empty(),
-                    "settings": settings,
-                })]
-            };
-            ok(json!({
-                "automatic": raw.get("supported").and_then(|v| v.as_bool()).unwrap_or(true),
-                "kernel": host_kernel,
-                "congestion": congestion,
-                "available": available,
-                "hasBackup": has_backup,
-                "profile": profile,
-                "recommendedProfile": recommended_profile,
-                "hasRelayRules": relay_refs > 0,
-                "groups": groups,
-                "warnings": warnings,
-            }))
+            ok(tune_status_response(
+                &raw,
+                &host_kernel,
+                recommended_profile,
+                relay_refs > 0,
+            ))
         }
         Ok(resp) => err_msg(resp.message),
         Err(e) => err_msg(e.to_string()),
@@ -2861,6 +2933,61 @@ mod upgrade_tests {
         assert!(!is_version_downgrade("4.2.0", "v4.1.0"));
         assert!(!is_version_downgrade("4.0.0", ""));
         assert!(!is_version_downgrade("4.0.0", "unknown"));
+    }
+
+
+    #[test]
+    fn tune_status_response_forwards_agent_verdicts() {
+        // Current agent: drifted key stays not-ok, applied=false,
+        // supported=false (read-only /proc) reaches the UI, and
+        // apply notes/partial pass through.
+        let raw = json!({
+            "supported": false,
+            "sysctl": {"net.ipv4.tcp_congestion_control": "cubic"},
+            "availableCongestionControls": ["cubic"],
+            "settings": [
+                {"key": "net.core.somaxconn", "current": "4096", "target": "65535",
+                 "supported": true, "ok": false},
+                {"key": "net.ipv4.ip_forward", "current": "1", "target": "1",
+                 "supported": true, "ok": true}
+            ],
+            "applied": false,
+            "confExists": true,
+            "hasSnapshot": true,
+            "profile": "relay",
+            "warnings": ["w1"],
+            "notes": ["n1"],
+            "partial": true
+        });
+        let out = tune_status_response(&raw, "6.8", "relay", true);
+        assert_eq!(out["automatic"], false);
+        assert_eq!(out["hasBackup"], true);
+        assert_eq!(out["partial"], true);
+        assert_eq!(out["notes"][0], "n1");
+        assert_eq!(out["groups"][0]["applied"], false);
+        assert_eq!(out["groups"][0]["settings"][0]["ok"], false);
+        assert_eq!(out["groups"][0]["settings"][0]["target"], "65535");
+        assert_eq!(out["groups"][0]["settings"][1]["ok"], true);
+
+        // Snapshot without conf still offers restore.
+        let raw = json!({"sysctl": {}, "settings": [], "confExists": false,
+                         "hasSnapshot": true});
+        let out = tune_status_response(&raw, "", "relay", false);
+        assert_eq!(out["hasBackup"], true);
+
+        // Old agent: no per-key report -> unverified, never all-ok.
+        let raw = json!({
+            "sysctl": {"net.core.somaxconn": "4096"},
+            "confExists": true,
+            "warnings": []
+        });
+        let out = tune_status_response(&raw, "", "relay", false);
+        assert_eq!(out["groups"][0]["applied"], false);
+        assert_eq!(out["groups"][0]["settings"][0]["ok"], false);
+        assert!(out["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("未经验证"));
     }
 
     #[test]
