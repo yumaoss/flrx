@@ -6,7 +6,8 @@ use crate::kernel::render::{
 };
 use crate::kernel::subscription::{
     apply_template, apply_template_pipeline, builder_to_content, chain_role, collect_subscription_nodes,
-    collect_subscription_nodes_ex, detect_client_format, node_meta_i64, node_meta_str,
+    collect_subscription_nodes_ex, detect_client_format, explicit_format_known,
+    node_meta_i64, node_meta_str, preview_format_report, required_min_client_version,
     node_order_key, parse_id_list, qure_icon, region_display, render_subscription_body,
     render_subscription_body_pipeline, summarize_template, template_catalog_json,
     template_service_groups, validate_subscription_options, SubInfo, MAX_ID_LIST,
@@ -31,6 +32,82 @@ fn preview_items(nodes: &[crate::kernel::share::ShareNode]) -> Vec<Value> {
         if !role.is_empty() { item["chain"] = json!(role); }
         item
     }).collect()
+}
+
+/// Remove a deleted id from a CSV/JSON id-list column across a
+/// table (dangling group/source/inbound references after a
+/// delete must not silently keep pointing at a reused id).
+pub(crate) fn prune_id_refs(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+    removed: i64,
+) -> Result<usize, String> {
+    // Minimal/legacy schemas may lack the referencing table;
+    // nothing to prune then.
+    let table_exists: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+    if !table_exists {
+        return Ok(0);
+    }
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare(&format!("SELECT id, {column} FROM {table}"))
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    let mut changed = 0usize;
+    for (row_id, raw) in rows {
+        let ids = parse_id_list(&raw);
+        if !ids.contains(&removed) {
+            continue;
+        }
+        let kept: Vec<i64> = ids.into_iter().filter(|i| *i != removed).collect();
+        conn.execute(
+            &format!("UPDATE {table} SET {column} = ?1 WHERE id = ?2"),
+            params![serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into()), row_id],
+        )
+        .map_err(|e| e.to_string())?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+/// Validate selector id lists reference existing rows.
+fn validate_selector_ids(
+    conn: &rusqlite::Connection,
+    group_ids: &str,
+    inbound_ids: &str,
+    source_ids: &str,
+) -> Result<(), String> {
+    for (label, table, raw) in [
+        ("节点组", "node_group", group_ids),
+        ("入站", "node_inbound", inbound_ids),
+        ("订阅源", "remote_source", source_ids),
+    ] {
+        for id in parse_id_list(raw) {
+            let exists: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE id = ?1"),
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if exists == 0 {
+                return Err(format!("{label} {id} 不存在，无法保存（悬空引用）"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn available_regions(conn: &rusqlite::Connection) -> Vec<String> {
@@ -855,13 +932,58 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
         return err_code(-2, "数据库错误");
     };
     let now = Utc::now().timestamp_millis();
-    let group_ids = join_id_vec(req.get("groupIds"));
-    let inbound_ids = join_id_vec(req.get("inboundIds"));
-    let source_ids = join_id_vec(req.get("sourceIds"));
+    // Editing/toggling must not clear fields the caller omitted
+    // (sourceAll/inboundIds/sourceIds/userId were wiped by the
+    // editor payload): missing keys keep the stored value.
+    let old_fields: Option<(String, i32, String, String, String, i64)> = if id > 0 {
+        conn.query_row(
+            "SELECT group_ids, source_all, inbound_ids, source_ids, options, user_id FROM subscription WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let group_ids = if req.get("groupIds").is_some() {
+        join_id_vec(req.get("groupIds"))
+    } else {
+        old_fields.as_ref().map(|f| f.0.clone()).unwrap_or_default()
+    };
+    let inbound_ids = if req.get("inboundIds").is_some() {
+        join_id_vec(req.get("inboundIds"))
+    } else {
+        old_fields.as_ref().map(|f| f.2.clone()).unwrap_or_default()
+    };
+    let source_ids = if req.get("sourceIds").is_some() {
+        join_id_vec(req.get("sourceIds"))
+    } else {
+        old_fields.as_ref().map(|f| f.3.clone()).unwrap_or_default()
+    };
+    let source_all = if req.get("sourceAll").is_some() {
+        bool_field(&req, &["sourceAll"], false)
+    } else {
+        old_fields.as_ref().is_some_and(|f| f.1 != 0)
+    };
+    let user_id = if req.get("userId").is_some() {
+        i64_field(&req, &["userId"], 0)
+    } else {
+        old_fields.as_ref().map(|f| f.5).unwrap_or(0)
+    };
     let options = req
         .get("options")
         .map(|v| v.to_string())
-        .unwrap_or_else(|| "{}".into());
+        .unwrap_or_else(|| {
+            old_fields
+                .as_ref()
+                .map(|f| f.4.clone())
+                .unwrap_or_else(|| "{}".into())
+        });
+    if let Err(e) = validate_selector_ids(&conn, &group_ids, &inbound_ids, &source_ids) {
+        return err_msg(e);
+    }
     if let Err(e) = validate_subscription_options(&options) {
         return err_msg(e.as_str());
     }
@@ -917,7 +1039,7 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
             "UPDATE subscription SET name = ?1, source_all = ?2, inbound_ids = ?3, source_ids = ?4, group_ids = ?5, options = ?6, expire_time = ?7, enabled = ?8, traffic_limit = ?9, reset_day = ?10, max_online_ips = ?11, ip_action = ?12, ip_suspend_minutes = ?13, max_pull_ips = ?14, remark = ?15, pinned = ?16, group_name = ?17, tags = ?18, user_id = ?19, updated_time = ?20 WHERE id = ?21",
             params![
                 name,
-                if bool_field(&req, &["sourceAll"], false) { 1 } else { 0 },
+                if source_all { 1 } else { 0 },
                 inbound_ids,
                 source_ids,
                 group_ids,
@@ -934,7 +1056,7 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 if bool_field(&req, &["pinned"], false) { 1 } else { 0 },
                 str_field(&req, &["group", "groupName"]),
                 encode_tags_field(&req),
-                i64_field(&req, &["userId"], 0),
+                user_id,
                 now,
                 id,
             ],
@@ -947,7 +1069,7 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 let new_ids = selector_inbound_ids(
                     &conn,
                     &group_ids,
-                    bool_field(&req, &["sourceAll"], false),
+                    source_all,
                     &inbound_ids,
                     &source_ids,
                     &options,
@@ -977,7 +1099,7 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 token,
                 uuid,
                 password,
-                if bool_field(&req, &["sourceAll"], false) { 1 } else { 0 },
+                if source_all { 1 } else { 0 },
                 inbound_ids,
                 source_ids,
                 group_ids,
@@ -995,7 +1117,7 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 if bool_field(&req, &["pinned"], false) { 1 } else { 0 },
                 str_field(&req, &["group", "groupName"]),
                 encode_tags_field(&req),
-                i64_field(&req, &["userId"], 0),
+                user_id,
             ],
         );
         if let Err(e) = ensure_one_affected(insert_result, "保存订阅失败") {
@@ -1487,6 +1609,18 @@ pub async fn subscription_preview(State(state): State<AppState>, Json(req): Json
             ).optional().ok().flatten();
             let entry = match row {
                 Some((name, kind, content, builder_raw)) => {
+                    // Slot/kind mismatch must error visibly, not
+                    // silently fall back to the built-in profile.
+                    let slot_kind = match slot.as_str() {
+                        "shadowrocket" => "clash",
+                        "stash" => "clash",
+                        other => other,
+                    };
+                    if kind != slot_kind {
+                        templates.insert(slot.clone(), json!({"id": id, "name": name,
+                            "error": format!("模板类型 {kind} 与槽位 {slot} 不匹配，下发时将报错")}));
+                        continue;
+                    }
                     let content = effective_template_content(&kind, &content, &builder_raw);
                     match summarize_template(&kind, &content, &names) {
                         Ok(summary) => json!({"id": id, "name": name,
@@ -1518,15 +1652,19 @@ pub async fn subscription_preview(State(state): State<AppState>, Json(req): Json
         }
     }
     let mut warnings: Vec<String> = Vec::new();
-    if nodes.iter().any(|n| chain_role(n) == "landing") && nodes.iter().any(|n| chain_role(n) == "relay") {
-        warnings.push("链式代理在 Loon / Quantumult X / Stash / Base64 中无法表达，这些格式将下发普通节点".into());
+    if nodes.iter().any(|n| chain_role(n) == "landing") {
+        warnings.push("链式落地节点只在 mihomo / Stash（dialer-proxy）、sing-box（detour）、Surge（underlying-proxy）与分享链接（dialerProxy）中表达；Loon / Quantumult X 中落地节点将被跳过（不会直连下发）".into());
     }
     ok(json!({
         "items": list, "total": total, "dropped": collected.dropped,
+        "droppedReason": if collected.dropped > 0 {
+            "选择器/筛选/脚本排除的节点数（与下发同一管线）"
+        } else { "" },
         "scriptError": collected.script_error,
         "inactiveRelays": inactive_relays,
         "warnings": warnings,
         "templates": templates,
+        "formats": preview_format_report(nodes, &opts),
     }))
 }
 
@@ -1560,6 +1698,10 @@ pub async fn open_subscription(
         }
         _ => client_ip.clone(),
     };
+    let explicit_raw = if !q.format.is_empty() { &q.format } else { &q.target };
+    if !explicit_format_known(explicit_raw) {
+        return (StatusCode::BAD_REQUEST, "unknown format").into_response();
+    }
     let clean_token = token.trim();
     if !state
         .check_rate_limit_ns("sub_ip", &rate_limit_key, 60, 60)
@@ -1645,6 +1787,7 @@ pub async fn open_subscription(
             };
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+            resp_headers.insert("Profile-Update-Interval", "24".parse().unwrap());
             return (StatusCode::OK, resp_headers, body).into_response();
         }
         return (StatusCode::NOT_FOUND, "subscription not found").into_response();
@@ -1695,7 +1838,7 @@ pub async fn open_subscription(
     // Offload pull-log DB write + node collection + YAML/JSON template
     // rendering to the blocking pool so concurrent client pulls never
     // stall Tokio worker threads or serialize needlessly on BEGIN IMMEDIATE.
-    let pull_and_render = tokio::task::spawn_blocking(move || -> Result<(String, &'static str), (StatusCode, &'static str)> {
+    let pull_and_render = tokio::task::spawn_blocking(move || -> Result<(String, &'static str, Option<&'static str>), (StatusCode, &'static str)> {
         let mut conn = db
             .get()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
@@ -1784,7 +1927,7 @@ pub async fn open_subscription(
     })
     .await;
 
-    let (body, content_type) = match pull_and_render {
+    let (body, content_type, min_client_version) = match pull_and_render {
         Ok(Ok(v)) => v,
         Ok(Err((sc, msg))) => return (sc, msg).into_response(),
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "render error").into_response(),
@@ -1798,6 +1941,12 @@ pub async fn open_subscription(
     );
     if let Ok(hv) = userinfo.parse() {
         resp_headers.insert("Subscription-Userinfo", hv);
+    }
+    resp_headers.insert("Profile-Update-Interval", "24".parse().unwrap());
+    if let Some(min_version) = min_client_version {
+        if let Ok(hv) = min_version.parse() {
+            resp_headers.insert("X-Flyx-Min-Client-Version", hv);
+        }
     }
     (StatusCode::OK, resp_headers, body).into_response()
 }
@@ -1948,6 +2097,19 @@ pub async fn node_group_save(State(state): State<AppState>, Json(req): Json<Valu
         }
     }
 
+    if let Err(e) = validate_selector_ids(&conn, "", &ibs, &srcs) {
+        return err_msg(e);
+    }
+    let dup: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM node_group WHERE name = ?1 AND id != ?2",
+            params![name, id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if dup > 0 {
+        return err_msg("节点组名称已存在");
+    }
     let before = if id > 0 { group_reach_snapshot(&conn, id) } else { Vec::new() };
     let saved_id = if id > 0 {
         let update_result = conn.execute(
@@ -1989,6 +2151,9 @@ pub async fn node_group_delete(State(state): State<AppState>, Json(req): Json<Va
         return err_code(-2, "数据库错误，节点组未删除");
     };
     let before = group_reach_snapshot(&conn, id);
+    if let Err(e) = prune_id_refs(&conn, "subscription", "group_ids", id) {
+        return err_code(-2, format!("清理订阅的节点组引用失败，未删除: {e}"));
+    }
     let delete_result = conn.execute("DELETE FROM node_group WHERE id = ?1", params![id]);
     if let Err(e) = ensure_one_affected(delete_result, "节点组不存在，未删除") {
         return err_code(-2, e);
@@ -2501,7 +2666,10 @@ const GENERATION_LOST_PREFIX: &str = "订阅源在刷新期间已被修改或删
 /// of 10+ nodes (19 -> 1 included) is an upstream error page
 /// that still parses, not a real shrink.
 fn remote_collapse(old_count: usize, new_count: usize) -> bool {
-    old_count >= 10 && new_count < old_count && new_count * 10 <= old_count
+    // Losing more than half the stock in one refresh is an
+    // upstream error page / partial response until proven
+    // otherwise; the stock is kept and the failure recorded.
+    old_count >= 10 && new_count * 2 <= old_count
 }
 
 /// Claim one sync generation inside the write transaction:
@@ -2890,10 +3058,22 @@ async fn apply_remote_source_body(
     userinfo: &str,
     expected_generation: Option<i64>,
 ) -> Result<RemoteSyncOutcome, String> {
-    // Synchronous inner: the DB transaction types are not Send,
-    // so delivery must be awaited after they are gone.
-    let mut outcome =
-        apply_remote_source_body_inner(state, id, body, userinfo, expected_generation)?;
+    // Parse on the blocking pool: a multi-MB source body must
+    // not stall Tokio workers. The DB transaction types are not
+    // Send, so delivery is awaited after they are gone.
+    let body_owned = body.to_string();
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_import_text_report_split(&body_owned)
+    })
+    .await
+    .map_err(|_| "订阅源解析任务异常".to_string())?;
+    let mut outcome = apply_remote_source_body_inner(
+        state,
+        id,
+        parsed,
+        userinfo,
+        expected_generation,
+    )?;
     outcome.sync_error = access_sync_error(state).await;
     Ok(outcome)
 }
@@ -2901,11 +3081,15 @@ async fn apply_remote_source_body(
 fn apply_remote_source_body_inner(
     state: &AppState,
     id: i64,
-    body: &str,
+    parsed_report: (
+        Vec<crate::kernel::share::ShareNode>,
+        Vec<String>,
+        Vec<String>,
+    ),
     userinfo: &str,
     expected_generation: Option<i64>,
 ) -> Result<RemoteSyncOutcome, String> {
-    let (parsed, skipped, degraded) = parse_import_text_report_split(body);
+    let (parsed, skipped, degraded) = parsed_report;
     let parsed_total = parsed.len();
     let (nodes, sanitize_counts) = sanitize_remote_nodes(parsed);
     let dropped = sanitize_counts.total();
@@ -3001,10 +3185,18 @@ fn apply_remote_source_body_inner(
     };
     let old_count = old_rows.len();
 
+    // Usable = nodes a subscription can actually emit (empty
+    // credentials etc. never count toward availability).
+    let usable_count = nodes
+        .iter()
+        .filter(|n| {
+            crate::kernel::share::empty_credential_reason(n, None, None).is_none()
+        })
+        .count();
     // Zero usable nodes, or a drastic collapse (upstream error
     // page that still parses a couple of lines), must never wipe
     // the stock: keep existing nodes, record last_error, error out.
-    if nodes.is_empty() || remote_collapse(old_count, nodes.len()) {
+    if usable_count == 0 || remote_collapse(old_count, usable_count) {
         let mut summary = if nodes.is_empty() {
             format!(
                 "远程源刷新解析到 0 个可用节点（解析 {parsed_total} 个），已保留原有 {old_count} 个节点，未做删除"
@@ -3012,7 +3204,7 @@ fn apply_remote_source_body_inner(
         } else {
             format!(
                 "远程源刷新可用节点骤降（原有 {old_count} 个，本次 {} 个），已保留原有节点，未做删除",
-                nodes.len()
+                usable_count
             )
         };
         // Rejected batch: degraded/cap wording must not claim
@@ -3126,6 +3318,10 @@ fn delete_remote_source(
         tx.execute("DELETE FROM node_inbound WHERE source_id = ?1", params![id])
             .map_err(|e| format!("数据库错误：删除订阅源节点失败: {e}"))?;
     }
+    prune_id_refs(&tx, "subscription", "source_ids", id)
+        .map_err(|e| format!("数据库错误：清理订阅的订阅源引用失败: {e}"))?;
+    prune_id_refs(&tx, "node_group", "source_ids", id)
+        .map_err(|e| format!("数据库错误：清理节点组的订阅源引用失败: {e}"))?;
     let deleted = tx
         .execute("DELETE FROM remote_source WHERE id = ?1", params![id])
         .map_err(|e| format!("数据库错误：删除订阅源失败: {e}"))?;
@@ -3195,14 +3391,11 @@ fn render_with_template(
     pwd: Option<&str>,
     username: Option<&str>,
     info: Option<&SubInfo>,
-) -> (String, &'static str) {
-    let slot = {
-        let e = explicit.trim().to_ascii_lowercase();
-        let u = ua.to_ascii_lowercase();
-        if e == "stash" || u.contains("stash") { "stash" }
-        else if e == "shadowrocket" || e == "sr" || u.contains("shadowrocket") { "shadowrocket" }
-        else { fmt }
-    };
+) -> (String, &'static str, Option<&'static str>) {
+    // Slot derives from the resolved format only: an explicit
+    // format must not be overridden by the UA (and vice versa).
+    let _ = (ua, explicit);
+    let slot = fmt;
     // Stash templates are stored as clash-kind profiles but must
     // render in the Stash dialect (server-cert-fingerprint, naive,
     // no smux/dialer-proxy); Shadowrocket profiles are mihomo.
@@ -3225,13 +3418,14 @@ fn render_with_template(
                             "singbox" => "application/json; charset=utf-8",
                             _ => "text/plain; charset=utf-8",
                         };
-                        return (body, ct);
+                        return (body, ct, required_min_client_version(nodes, fmt));
                     }
                 }
             }
         }
     }
-    render_subscription_body_pipeline(nodes, fmt, uuid, pwd, username, opts, info)
+    let (body, ct) = render_subscription_body_pipeline(nodes, fmt, uuid, pwd, username, opts, info);
+    (body, ct, required_min_client_version(nodes, fmt))
 }
 
 pub async fn template_catalog() -> ApiResult {
@@ -3340,11 +3534,30 @@ pub async fn template_check(State(state): State<AppState>, Json(req): Json<Value
         return err_msg("模板类型必须是 clash / singbox / surge");
     }
     let builder = req.get("builder").filter(|v| v.is_object()).cloned();
+    let source_url = str_field(&req, &["sourceUrl"]);
     let content = match &builder {
         Some(b) => match builder_to_content(&kind, b) {
             Ok(c) => c,
             Err(e) => return err_msg(e),
         },
+        None if str_field(&req, &["content"]).trim().is_empty()
+            && !source_url.trim().is_empty() =>
+        {
+            if !source_url.trim().starts_with("https://") {
+                return err_msg("模板远程地址必须是 https");
+            }
+            match fetch_http_bytes(
+                source_url.trim(),
+                None,
+                2 * 1024 * 1024,
+                fetch_allow_local(&state),
+            )
+            .await
+            {
+                Ok((bytes, _)) => String::from_utf8_lossy(&bytes).to_string(),
+                Err(e) => return err_msg(format!("抓取远程模板失败: {e}")),
+            }
+        }
         None => str_field(&req, &["content"]),
     };
     if content.trim().is_empty() {
@@ -3417,7 +3630,29 @@ pub async fn template_save(State(state): State<AppState>, Json(req): Json<Value>
         if content.trim().is_empty() && source_url.trim().is_empty() {
             return err_msg("模板内容不能为空");
         }
-        content
+        if content.trim().is_empty() {
+            // URL template created without a prior check: fetch
+            // now so the stored template actually has content.
+            match fetch_http_bytes(
+                source_url.trim(),
+                None,
+                2 * 1024 * 1024,
+                fetch_allow_local(&state),
+            )
+            .await
+            {
+                Ok((bytes, _)) => {
+                    let fetched = String::from_utf8_lossy(&bytes).to_string();
+                    if fetched.trim().is_empty() {
+                        return err_msg("远程模板内容为空，未保存");
+                    }
+                    fetched
+                }
+                Err(e) => return err_msg(format!("抓取远程模板失败，未保存: {e}")),
+            }
+        } else {
+            content
+        }
     } else {
         let builder: Value = serde_json::from_str(&builder_cfg).unwrap_or(json!({}));
         match builder_to_content(&kind, &builder) {
@@ -3435,6 +3670,16 @@ pub async fn template_save(State(state): State<AppState>, Json(req): Json<Value>
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
+    let dup: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM subscription_template WHERE name = ?1 AND id != ?2",
+            params![name, id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if dup > 0 {
+        return err_msg("模板名称已存在");
+    }
     let saved_id = if id > 0 {
         let update_result = conn.execute(
             // updated_time is the refresh generation: it must
@@ -3471,13 +3716,25 @@ pub async fn template_refresh(State(state): State<AppState>, Json(req): Json<Val
     if id <= 0 {
         return err_msg("模板 ID 不能为空");
     }
+    match refresh_template_by_id(&state, id).await {
+        Ok(full) => ok(full),
+        Err(e) => err_msg(e),
+    }
+}
+
+/// Refresh one URL template (manual endpoint + daily job).
+/// Errors keep the old content and record last_error.
+pub async fn refresh_template_by_id(
+    state: &AppState,
+    id: i64,
+) -> Result<Value, String> {
     // Capture the generation before fetching: a save/delete
     // during the fetch bumps/removes it, and this refresh must
     // not overwrite the newer template with a stale body (or
     // stamp its failure onto it).
     let (source_url, kind, generation): (String, String, i64) = {
         let Ok(conn) = state.db.get() else {
-            return err_code(-2, "数据库错误");
+            return Err("数据库错误".to_string());
         };
         match conn
             .query_row(
@@ -3488,18 +3745,18 @@ pub async fn template_refresh(State(state): State<AppState>, Json(req): Json<Val
             .optional()
         {
             Ok(Some(pair)) => pair,
-            Ok(None) => return err_msg("模板不存在"),
-            Err(e) => return err_code(-2, format!("数据库错误: {e}")),
+            Ok(None) => return Err("模板不存在".to_string()),
+            Err(e) => return Err(format!("数据库错误: {e}")),
         }
     };
     if source_url.trim().is_empty() {
-        return err_msg("该模板未配置远程订阅源 URL");
+        return Err("该模板未配置远程订阅源 URL".to_string());
     }
 
-    let fetched = fetch_http_bytes(&source_url, None, 2 * 1024 * 1024, fetch_allow_local(&state)).await;
+    let fetched = fetch_http_bytes(&source_url, None, 2 * 1024 * 1024, fetch_allow_local(state)).await;
     let now = Utc::now().timestamp_millis();
     let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
+        return Err("数据库错误".to_string());
     };
     match fetched {
         Ok((bytes, _)) => {
@@ -3510,7 +3767,7 @@ pub async fn template_refresh(State(state): State<AppState>, Json(req): Json<Val
             // content and record the failure otherwise.
             if content.trim().is_empty() {
                 let err = "远程模板内容为空，已保留原模板".to_string();
-                return err_msg(match conn.execute(
+                return Err(match conn.execute(
                     "UPDATE subscription_template SET last_error = ?1, updated_time = ?2 WHERE id = ?3 AND updated_time = ?4",
                     params![redact_error_for_last_error(&err), now.max(generation + 1), id, generation],
                 ) {
@@ -3521,7 +3778,7 @@ pub async fn template_refresh(State(state): State<AppState>, Json(req): Json<Val
             }
             if let Err(e) = summarize_template(&kind, &content, &[]) {
                 let err = format!("远程模板内容不合法，已保留原模板: {e}");
-                return err_msg(match conn.execute(
+                return Err(match conn.execute(
                     "UPDATE subscription_template SET last_error = ?1, updated_time = ?2 WHERE id = ?3 AND updated_time = ?4",
                     params![redact_error_for_last_error(&err), now.max(generation + 1), id, generation],
                 ) {
@@ -3535,16 +3792,16 @@ pub async fn template_refresh(State(state): State<AppState>, Json(req): Json<Val
                 params![content, now, now.max(generation + 1), id, generation],
             ) {
                 Ok(1) => {}
-                Ok(_) => return err_msg("模板在刷新期间已被修改或删除，未写入刷新内容"),
-                Err(e) => return err_code(-2, format!("更新模板失败: {e}")),
+                Ok(_) => return Err("模板在刷新期间已被修改或删除，未写入刷新内容".to_string()),
+                Err(e) => return Err(format!("更新模板失败: {e}")),
             }
             match conn.query_row(
                 "SELECT id, name, kind, content, builder_config, source_url, last_fetch, last_error, created_time, updated_time FROM subscription_template WHERE id = ?1",
                 params![id],
                 template_row_to_json,
             ) {
-                Ok(full) => ok(full),
-                Err(e) => err_code(-2, format!("模板已更新但读取失败: {e}")),
+                Ok(full) => Ok(full),
+                Err(e) => Err(format!("模板已更新但读取失败: {e}")),
             }
         }
         Err(err) => {
@@ -3552,9 +3809,9 @@ pub async fn template_refresh(State(state): State<AppState>, Json(req): Json<Val
                 "UPDATE subscription_template SET last_error = ?1, updated_time = ?2 WHERE id = ?3 AND updated_time = ?4",
                 params![redact_error_for_last_error(&err), now.max(generation + 1), id, generation],
             ) {
-                Ok(1) => err_msg(err),
-                Ok(_) => err_msg(format!("{err}（且记录刷新失败状态失败: 模板在刷新期间已被修改或删除）")),
-                Err(e) => err_msg(format!(
+                Ok(1) => Err(err),
+                Ok(_) => Err(format!("{err}（且记录刷新失败状态失败: 模板在刷新期间已被修改或删除）")),
+                Err(e) => Err(format!(
                     "{err}（且记录刷新失败状态失败: 数据库错误: {e}）"
                 )),
             }
@@ -3570,9 +3827,41 @@ pub async fn template_delete(State(state): State<AppState>, Json(req): Json<Valu
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误，模板未删除");
     };
+    let used_by = template_used_by(&conn).get(&id).copied().unwrap_or(0);
+    // Clear dangling template picks from subscriptions so a
+    // later template reusing this id is not silently adopted.
+    if let Ok(mut stmt) = conn.prepare("SELECT id, options FROM subscription") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (sub_id, opts) in rows.flatten() {
+                if let Ok(mut v) = serde_json::from_str::<Value>(&opts) {
+                    let mut changed = false;
+                    if let Some(picked) = v
+                        .get_mut("templates")
+                        .and_then(|t| t.as_object_mut())
+                    {
+                        picked.retain(|_, tid| {
+                            let keep = tid.as_i64() != Some(id);
+                            if !keep {
+                                changed = true;
+                            }
+                            keep
+                        });
+                    }
+                    if changed {
+                        let _ = conn.execute(
+                            "UPDATE subscription SET options = ?1 WHERE id = ?2",
+                            params![v.to_string(), sub_id],
+                        );
+                    }
+                }
+            }
+        }
+    }
     let delete_result = conn.execute("DELETE FROM subscription_template WHERE id = ?1", params![id]);
     match ensure_one_affected(delete_result, "模板不存在，未删除") {
-        Ok(()) => ok_empty(),
+        Ok(()) => ok(json!({ "id": id, "removed": true, "usedBy": used_by })),
         Err(e) => err_code(-2, e),
     }
 }
@@ -4218,7 +4507,8 @@ mod tests {
         assert!(remote_collapse(20, 2));
         assert!(remote_collapse(100, 10));
         assert!(!remote_collapse(9, 1));
-        assert!(!remote_collapse(20, 3));
+        assert!(remote_collapse(20, 3));
+        assert!(!remote_collapse(20, 11));
         assert!(!remote_collapse(19, 19));
         assert!(!remote_collapse(0, 0));
     }

@@ -614,10 +614,15 @@ export function NodeGroupEditor({
   const isLoopback = (listen?: string) => {
     const s = (listen ?? "").trim().toLowerCase();
 
-    return s === "127.0.0.1" || s === "::1" || s === "localhost";
+    return s.startsWith("127.") || s === "::1" || s === "localhost";
   };
+  // Backend口径: relay-only or PROXY-protocol inbounds emit no
+  // direct line; a loopback listen still emits direct when a
+  // share host is configured.
   const canDirect = (i: InboundApiItem) =>
-    !i.relayOnly && !isLoopback(i.listen);
+    !i.relayOnly &&
+    !i.acceptProxyProtocol &&
+    (!isLoopback(i.listen) || Boolean(i.shareHost?.trim()));
 
   // Effective selected direct/relay IDs: honors legacy groups (where explicitLines
   // wasn't set) by mirroring what they currently emit.
@@ -1163,7 +1168,7 @@ export function NodeGroupEditor({
             <Section
               collapsible
               defaultOpen={false}
-              hint="在上面的筛选、改名、排序之后运行，可以写任意 JS 来筛选、改名、排序；只取回节点顺序和名称"
+              hint="在上面的筛选、改名、排序之后运行。只支持声明式子集：filter/replace 的正则替换（支持 i/g 标志）等面板文档列出的写法，不是任意 JS；脚本不合法时整组节点不下发（fail-closed）"
               summary={o.script ? "已设置" : "未设置"}
               title="JS 脚本"
             >

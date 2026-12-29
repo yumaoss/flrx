@@ -34,6 +34,20 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+/// Whether an explicitly requested format string is one we
+/// know. Unknown explicit values must 400 instead of silently
+/// falling back to UA/base64 (the client then parses the wrong
+/// dialect and reports a broken subscription).
+pub fn explicit_format_known(explicit_format: &str) -> bool {
+    matches!(
+        explicit_format.trim().to_ascii_lowercase().as_str(),
+        "" | "clash" | "mihomo" | "meta" | "stash" | "singbox" | "sing-box"
+            | "sb" | "surge" | "shadowrocket" | "sr" | "loon" | "qx"
+            | "quantumultx" | "quantumult-x" | "quantumult" | "base64"
+            | "v2ray" | "uri"
+    )
+}
+
 pub fn detect_client_format(user_agent: &str, explicit_format: &str) -> &'static str {
     let f = explicit_format.trim().to_ascii_lowercase();
     match f.as_str() {
@@ -232,8 +246,12 @@ pub fn node_meta_str<'a>(node: &'a ShareNode, key: &str) -> &'a str {
 pub fn node_meta_i64(node: &ShareNode, key: &str) -> i64 {
     node.extra.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
 }
+/// Stable identity for manual ordering: inbound id + relay id +
+/// line only. Server/port/original-name changes must not lose the
+/// saved position (legacy 6-field keys still match by their
+/// id|relay|line prefix in apply_node_options).
 pub fn node_order_key(node: &ShareNode) -> String {
-    format!("{}|{}|{}|{}|{}|{}", node.id, node_meta_i64(node, "_relayId"), node_meta_str(node, "_line"), node.server, node.port, node_meta_str(node, "_original"))
+    format!("{}|{}|{}", node.id, node_meta_i64(node, "_relayId"), node_meta_str(node, "_line"))
 }
 
 fn fetch_nodes_by_selector(
@@ -367,10 +385,21 @@ fn fetch_nodes_by_selector(
                     // a relay entry is one forwarded port, so clients
                     // must not hop away from it.
                     let mut relay_base = base.clone();
-                    if let Some(obj) = relay_base.settings.as_object_mut() {
-                        obj.remove("portHopping");
-                        obj.remove("ports");
-                        obj.remove("mport");
+                    for obj in [
+                        relay_base.settings.as_object_mut(),
+                        relay_base.transport.as_object_mut(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        for key in [
+                            "portHopping", "ports", "mport", "portRange",
+                            "port-range", "port_range", "hopInterval",
+                            "hop_interval", "hop-interval", "hopPorts",
+                            "hop-ports",
+                        ] {
+                            obj.remove(key);
+                        }
                     }
                     let mut relay_node = ShareNode {
                         name: if entry.name.is_empty() {
@@ -422,6 +451,186 @@ fn truncate_name(name: &mut String) {
     }
 }
 
+/// Append at most `cap` bytes total (char-boundary safe).
+fn push_capped(out: &mut String, text: &str, cap: usize) {
+    if out.len() >= cap { return; }
+    let room = cap - out.len();
+    if text.len() <= room {
+        out.push_str(text);
+    } else {
+        let mut end = room;
+        while end > 0 && !text.is_char_boundary(end) { end -= 1; }
+        out.push_str(&text[..end]);
+    }
+}
+
+/// Expand a JS/regex-style replacement (`$0`..`$99`, `${name}`,
+/// `$$`) for one match, writing at most `cap` bytes into `out`.
+/// The old `Regex::replace_all` materialised the full expansion
+/// first (a `$0$0$0...` replacement on a long name allocated
+/// gigabytes) and only then truncated to the name cap.
+fn expand_replacement_capped(
+    caps: &regex::Captures<'_>,
+    replacement: &str,
+    out: &mut String,
+    cap: usize,
+) {
+    let bytes = replacement.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && out.len() < cap {
+        if bytes[i] != b'$' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'$' { i += 1; }
+            push_capped(out, &replacement[start..i], cap);
+            continue;
+        }
+        // '$' escape / group reference.
+        if i + 1 >= bytes.len() {
+            push_capped(out, "$", cap);
+            break;
+        }
+        let next = bytes[i + 1];
+        if next == b'$' {
+            push_capped(out, "$", cap);
+            i += 2;
+        } else if next == b'{' {
+            match replacement[i + 2..].find('}') {
+                Some(rel) => {
+                    let name = &replacement[i + 2..i + 2 + rel];
+                    let group = name
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|idx| caps.get(idx))
+                        .or_else(|| caps.name(name));
+                    if let Some(m) = group {
+                        push_capped(out, m.as_str(), cap);
+                    }
+                    i += 2 + rel + 1;
+                }
+                None => {
+                    push_capped(out, "$", cap);
+                    i += 1;
+                }
+            }
+        } else if next.is_ascii_digit() {
+            // Prefer the two-digit group when it exists (regex crate
+            // semantics), else the one-digit group.
+            let mut idx = (next - b'0') as usize;
+            let mut consumed = 2usize;
+            if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                let two = idx * 10 + (bytes[i + 2] - b'0') as usize;
+                if caps.get(two).is_some() {
+                    idx = two;
+                    consumed = 3;
+                }
+            }
+            if let Some(m) = caps.get(idx) {
+                push_capped(out, m.as_str(), cap);
+            }
+            i += consumed;
+        } else {
+            // Unknown escape: keep the '$' literally.
+            push_capped(out, "$", cap);
+            i += 1;
+        }
+    }
+}
+
+/// Bounded regex replace: output never exceeds `cap` bytes, so a
+/// hostile rename/script replacement cannot amplify memory.
+/// `all=false` replaces only the first match (JS replace without
+/// the `g` flag).
+fn bounded_regex_replace(
+    re: &Regex,
+    text: &str,
+    replacement: &str,
+    all: bool,
+    cap: usize,
+) -> String {
+    let mut out = String::with_capacity(text.len().min(cap));
+    let mut last = 0usize;
+    for caps in re.captures_iter(text) {
+        let m = caps.get(0).expect("group 0");
+        push_capped(&mut out, &text[last..m.start()], cap);
+        expand_replacement_capped(&caps, replacement, &mut out, cap);
+        last = m.end();
+        if out.len() >= cap || !all {
+            break;
+        }
+    }
+    if out.len() < cap {
+        push_capped(&mut out, &text[last..], cap);
+    }
+    out
+}
+
+/// Bounded literal replace (first occurrence only, JS string
+/// replace semantics), output capped.
+fn bounded_literal_replace(text: &str, from: &str, to: &str, cap: usize) -> String {
+    if from.is_empty() {
+        let mut out = String::new();
+        push_capped(&mut out, text, cap);
+        return out;
+    }
+    match text.find(from) {
+        Some(pos) => {
+            let mut out = String::with_capacity(text.len().min(cap));
+            push_capped(&mut out, &text[..pos], cap);
+            push_capped(&mut out, to, cap);
+            if out.len() < cap {
+                push_capped(&mut out, &text[pos + from.len()..], cap);
+            }
+            out
+        }
+        None => {
+            let mut out = String::new();
+            push_capped(&mut out, text, cap);
+            out
+        }
+    }
+}
+
+/// Compile a pattern with optional JS-style flags (`i` supported;
+/// `g` is a replace-count concern handled by callers). Unknown
+/// flags are an error, never silently swallowed.
+fn compile_flagged_regex(pat: &str, flags: &str) -> Result<Regex, String> {
+    let mut builder = RegexBuilder::new(pat);
+    builder.size_limit(256 * 1024);
+    for flag in flags.chars() {
+        match flag {
+            'i' => { builder.case_insensitive(true); }
+            'g' => {}
+            other => return Err(format!("正则 flag 不支持: {other}")),
+        }
+    }
+    builder.build().map_err(|_| format!("正则无效: {pat}"))
+}
+
+/// Split a `/pattern/flags` literal (the form the rename UI
+/// writes) into pattern + flags. Returns None when the text is
+/// not slash-delimited. The closing slash is the last `/` whose
+/// suffix is all flag letters, so patterns may contain `/`.
+fn split_slash_regex(text: &str) -> Option<(String, String)> {
+    let t = text.trim();
+    if !t.starts_with('/') || t.len() < 2 {
+        return None;
+    }
+    // Find last '/' such that the remainder is only [a-z]*.
+    let bytes = t.as_bytes();
+    for i in (1..bytes.len()).rev() {
+        if bytes[i] == b'/' && bytes[i + 1..].iter().all(|b| b.is_ascii_lowercase()) {
+            if i == 1 {
+                return None; // empty pattern "//"
+            }
+            return Some((
+                t[1..i].to_string(),
+                t[i + 1..].to_string(),
+            ));
+        }
+    }
+    None
+}
+
 /// Validate pipeline options at save time: size/array/string caps,
 /// include/exclude/chain filter and rename regexes compile, script
 /// stays inside the declarative subset. Render paths re-check via
@@ -463,6 +672,7 @@ pub fn validate_subscription_options(options_json: &str) -> Result<(), String> {
         Ok(())
     }
     walk(&opts, 0)?;
+    validate_options_schema(&opts)?;
     for key in ["include", "exclude", "chainLanding", "chainRelay"] {
         if let Some(pat) = opts.get(key).and_then(|v| v.as_str()) {
             name_matcher(pat).map_err(|e| format!("{key} 过滤器无效: {e}"))?;
@@ -473,9 +683,9 @@ pub fn validate_subscription_options(options_json: &str) -> Result<(), String> {
             name_matcher(pat).map_err(|e| format!("chainSourceFilters 过滤器无效: {e}"))?;
         }
     }
-    for (from, _) in rename_pairs(&opts)? {
-        compile_bounded_regex(&from)
-            .ok_or_else(|| format!("rename 正则无效: {from}"))?;
+    for (from, _, flags) in rename_pairs(&opts)? {
+        compile_flagged_regex(&from, &flags)
+            .map_err(|e| format!("rename {e}"))?;
     }
     if let Some(script) = opts.get("script").and_then(|v| v.as_str()) {
         if !script.trim().is_empty() {
@@ -485,33 +695,291 @@ pub fn validate_subscription_options(options_json: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// (from, to) rename pairs from either the array or the
-/// `regex => replacement` text form. A non-empty line without a
-/// separator is an error (fail closed) instead of being skipped.
-fn rename_pairs(opts: &Value) -> Result<Vec<(String, String)>, String> {
+/// Type-check known option keys so a malformed stored/imported
+/// options object fails at save time with a clear message instead
+/// of silently behaving as "unset" at render (or crashing the
+/// frontend editor, which assumes these shapes). Unknown keys are
+/// tolerated for forward compatibility. Legacy shapes that the
+/// pipeline already understands (rename as text, numeric-string
+/// ids) stay valid.
+fn validate_options_schema(opts: &Value) -> Result<(), String> {
+    const BOOL_KEYS: &[&str] = &[
+        "addFlag", "chainDropUnused", "chainHideRelays", "chainLandingOwn",
+        "chainRelayAuto", "dedup", "dedupe", "explicitLines", "infoNodes",
+        "regionGroups", "rules",
+    ];
+    const STRING_KEYS: &[&str] = &[
+        "chainLanding", "chainRelay", "exclude", "include", "lines",
+        "prefix", "script", "sort",
+    ];
+    const STRING_LIST_KEYS: &[&str] = &[
+        "chainLandingNames", "chainNoneNames", "chainRelayNames",
+        "nodeOrder", "protocols", "regions", "ruleGroups",
+    ];
+    const ID_LIST_KEYS: &[&str] = &[
+        "chainLandingSources", "chainRelaySources", "directIds", "relayIds",
+    ];
+    let obj = opts.as_object().expect("checked object");
+    for (key, value) in obj {
+        let bad = |want: &str| format!("订阅选项 {key} 类型无效（应为{want}）");
+        if BOOL_KEYS.contains(&key.as_str()) {
+            if !value.is_boolean() && !value.is_null() {
+                return Err(bad("布尔值"));
+            }
+        } else if STRING_KEYS.contains(&key.as_str()) {
+            if !value.is_string() && !value.is_null() {
+                return Err(bad("字符串"));
+            }
+        } else if STRING_LIST_KEYS.contains(&key.as_str()) {
+            let ok = value.is_null()
+                || value.as_array().is_some_and(|a| {
+                    a.iter().all(|v| v.is_string() || v.is_number())
+                });
+            if !ok {
+                return Err(bad("字符串数组"));
+            }
+        } else if ID_LIST_KEYS.contains(&key.as_str()) {
+            let ok = value.is_null()
+                || value.as_array().is_some_and(|a| {
+                    a.iter().all(|v| {
+                        v.is_i64()
+                            || v.as_str().is_some_and(|t| t.trim().parse::<i64>().is_ok())
+                    })
+                });
+            if !ok {
+                return Err(bad("数字数组"));
+            }
+        } else if key == "rename" {
+            let ok = value.is_null()
+                || value.is_string()
+                || value.as_array().is_some_and(|a| {
+                    a.iter().all(|r| {
+                        r.is_object()
+                            && r.get("from").is_none_or(|v| v.is_string())
+                            && r.get("to").is_none_or(|v| v.is_string())
+                    })
+                });
+            if !ok {
+                return Err(bad("规则数组或文本"));
+            }
+        } else if key == "chainSourceFilters" {
+            let ok = value.is_null()
+                || value.as_object().is_some_and(|m| {
+                    m.values().all(|v| v.is_string())
+                });
+            if !ok {
+                return Err(bad("对象（源 id → 过滤器）"));
+            }
+        } else if key == "clientVersions" {
+            let ok = value.is_null()
+                || value.as_object().is_some_and(|m| {
+                    m.iter().all(|(k, v)| {
+                        matches!(
+                            k.as_str(),
+                            "mihomo" | "singbox" | "stash" | "surge" | "loon" | "qx"
+                        ) && v.as_str().is_some_and(|t| parse_client_version(t).is_some())
+                    })
+                });
+            if !ok {
+                return Err(
+                    "订阅选项 clientVersions 类型无效（应为 {mihomo/singbox/stash/surge/loon/qx: 版本号}）"
+                        .into(),
+                );
+            }
+        }
+    }
+    // lines/sort enums: unknown values used to silently mean
+    // "no strategy"; reject at save so typos surface.
+    if let Some(lines) = opts.get("lines").and_then(|v| v.as_str()) {
+        if !matches!(lines, "" | "direct" | "relay" | "prefer_relay") {
+            return Err(format!("订阅选项 lines 取值无效: {lines}"));
+        }
+    }
+    if let Some(sort) = opts.get("sort").and_then(|v| v.as_str()) {
+        if !matches!(sort, "" | "name" | "asc" | "desc") {
+            return Err(format!("订阅选项 sort 取值无效: {sort}"));
+        }
+    }
+    Ok(())
+}
+
+/// Parse a dotted client version ("1.19.36", "v1.12", "3.2.5")
+/// into comparable numeric parts. None when malformed.
+pub fn parse_client_version(raw: &str) -> Option<Vec<u64>> {
+    let t = raw.trim().trim_start_matches(['v', 'V']);
+    if t.is_empty() || t.len() > 32 {
+        return None;
+    }
+    let core = t.split(['-', '+', ' ']).next()?;
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in parts {
+        if part.is_empty() || part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        out.push(part.parse::<u64>().ok()?);
+    }
+    Some(out)
+}
+
+/// True when `declared` >= `required` (missing parts count as 0).
+pub fn client_version_at_least(declared: &str, required: &str) -> bool {
+    let (Some(d), Some(r)) = (parse_client_version(declared), parse_client_version(required))
+    else {
+        return false;
+    };
+    for i in 0..d.len().max(r.len()) {
+        let dv = d.get(i).copied().unwrap_or(0);
+        let rv = r.get(i).copied().unwrap_or(0);
+        if dv != rv {
+            return dv > rv;
+        }
+    }
+    true
+}
+
+/// Declared minimum client version for a format from options
+/// `clientVersions`, if the admin pinned one.
+pub fn declared_client_version(options_json: &str, format: &str) -> Option<String> {
+    let opts: Value = serde_json::from_str(options_json).ok()?;
+    let key = match format {
+        "clash" => "mihomo",
+        "singbox" => "singbox",
+        "stash" => "stash",
+        "surge" => "surge",
+        "loon" => "loon",
+        "qx" => "qx",
+        _ => return None,
+    };
+    opts.get("clientVersions")?
+        .get(key)?
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| parse_client_version(s).is_some())
+}
+
+/// Minimum client version a rendered node set needs for a format,
+/// from the features actually emitted (naive in mihomo, sing-box
+/// http_client/domain_resolver, Stash dialer-proxy, ...).
+/// Returned for preview/response headers so old clients are
+/// identifiable instead of silently rejecting the whole profile.
+pub fn required_min_client_version(nodes: &[ShareNode], format: &str) -> Option<&'static str> {
+    match format {
+        "clash" => {
+            if nodes.iter().any(|n| n.protocol == "naive") {
+                Some("1.19.36")
+            } else {
+                None
+            }
+        }
+        "singbox" => Some("1.14.0"),
+        "stash" => {
+            if nodes.iter().any(|n| {
+                chain_role(n) == "landing" || !node_chain_target(n).is_empty()
+            }) {
+                Some("3.2.5")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// (pattern, replacement, flags) rename triples from either the
+/// array form or the `regex => replacement` text form. The UI
+/// writes `/regex/ => replacement` (rename-rules.tsx): the slash
+/// delimiters and trailing flags are stripped here so the rule
+/// actually matches (previously the literal `/.../` text was
+/// compiled as the pattern and never matched). A non-empty line
+/// without a separator is an error (fail closed).
+fn rename_pairs(opts: &Value) -> Result<Vec<(String, String, String)>, String> {
+    fn normalize(from: &str) -> (String, String) {
+        match split_slash_regex(from) {
+            Some((pat, flags)) => (pat, flags),
+            None => (from.trim().to_string(), String::new()),
+        }
+    }
     let mut out = Vec::new();
     if let Some(renames) = opts.get("rename").and_then(|v| v.as_array()) {
         for r in renames {
             let from = r.get("from").and_then(|v| v.as_str()).unwrap_or("");
             let to = r.get("to").and_then(|v| v.as_str()).unwrap_or("");
-            if !from.is_empty() {
-                out.push((from.to_string(), to.to_string()));
+            if !from.trim().is_empty() {
+                let (pat, flags) = normalize(from);
+                out.push((pat, to.to_string(), flags));
             }
         }
     } else if let Some(rename_str) = opts.get("rename").and_then(|v| v.as_str()) {
         for line in rename_str.lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with('#') { continue; }
-            let pair = t.split_once("=>").or_else(|| t.split_once("->")).or_else(|| t.split_once('='));
+            // A slash-delimited pattern may itself contain "=>";
+            // when the line starts with '/', the separator is the
+            // first "=>" after the closing slash+flags.
+            let pair = if t.starts_with('/') {
+                split_slash_regex_prefix(t).and_then(|(pat, flags, rest)| {
+                    rest.trim_start()
+                        .strip_prefix("=>")
+                        .or_else(|| rest.trim_start().strip_prefix("->"))
+                        .map(|to| (pat, flags, to.trim().to_string()))
+                })
+            } else {
+                None
+            };
             match pair {
-                Some((from_raw, to_raw)) if !from_raw.trim().is_empty() => {
-                    out.push((from_raw.trim().to_string(), to_raw.trim().to_string()));
+                Some((pat, flags, to)) => out.push((pat, to, flags)),
+                None => {
+                    let pair = t.split_once("=>").or_else(|| t.split_once("->")).or_else(|| t.split_once('='));
+                    match pair {
+                        Some((from_raw, to_raw)) if !from_raw.trim().is_empty() => {
+                            let (pat, flags) = normalize(from_raw);
+                            out.push((pat, to_raw.trim().to_string(), flags));
+                        }
+                        _ => return Err(format!("rename 规则格式无效: {t}")),
+                    }
                 }
-                _ => return Err(format!("rename 规则格式无效: {t}")),
             }
         }
     }
     Ok(out)
+}
+
+/// Parse a leading `/pattern/flags` at the start of `text`,
+/// returning (pattern, flags, remainder). Used for rename lines
+/// where the replacement follows the literal.
+fn split_slash_regex_prefix(text: &str) -> Option<(String, String, &str)> {
+    let t = text.trim_start();
+    if !t.starts_with('/') {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    // Scan for an unescaped closing slash.
+    let mut i = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'/' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_lowercase() {
+                    j += 1;
+                }
+                if i == 1 {
+                    return None;
+                }
+                return Some((
+                    t[1..i].to_string(),
+                    t[i + 1..j].to_string(),
+                    &t[j..],
+                ));
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 // ---------- subscription pipeline (node processing) ----------
@@ -554,23 +1022,56 @@ const REGION_TABLE: &[(&str, &str, &str, &[&str])] = &[
     ("MO", "🇲🇴", "澳门", &["澳门", "macau", "macao"]),
 ];
 
+/// Keyword match with word boundaries for ASCII keywords, so
+/// "usa" does not match inside another word and "india" does not
+/// fire on "indiana"-style substrings. Non-ASCII (Chinese)
+/// keywords keep substring semantics.
+fn region_keyword_match(haystack_lower: &str, keyword: &str) -> bool {
+    let kw = keyword.to_ascii_lowercase();
+    if !kw.is_ascii() {
+        return haystack_lower.contains(&kw);
+    }
+    let hay = haystack_lower.as_bytes();
+    let needle = kw.as_bytes();
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let boundary = |b: u8| !b.is_ascii_alphanumeric();
+    (0..=hay.len() - needle.len()).any(|i| {
+        &hay[i..i + needle.len()] == needle
+            && (i == 0 || boundary(hay[i - 1]))
+            && (i + needle.len() == hay.len() || boundary(hay[i + needle.len()]))
+    })
+}
+
 pub fn region_info(region: &str, name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     let r = region.trim();
     // Strip a leading flag emoji / separators, then match code or name.
     let stripped: String = r.chars().skip_while(|c| !c.is_alphanumeric()).collect();
     let upper = stripped.trim().to_ascii_uppercase();
+    let stripped_lower = stripped.to_ascii_lowercase();
     for (code, flag, display, kws) in REGION_TABLE {
         if upper == *code || stripped.trim() == *display {
             return Some((code, flag, display));
         }
-        if kws.iter().any(|k| stripped.to_ascii_lowercase().contains(&k.to_ascii_lowercase())) {
+        // Code-prefix forms in the region field itself, e.g.
+        // "HK-01" / "HK 01" (previously only the name was checked).
+        if stripped
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .is_some_and(|t| t.eq_ignore_ascii_case(code))
+            && stripped.trim().len() > code.len()
+        {
+            return Some((code, flag, display));
+        }
+        if kws.iter().any(|k| region_keyword_match(&stripped_lower, k)) {
             return Some((code, flag, display));
         }
     }
     // Fall back to recognizing the region from the node name.
     let lower = name.to_ascii_lowercase();
     for (code, flag, display, kws) in REGION_TABLE {
-        if kws.iter().any(|k| lower.contains(&k.to_ascii_lowercase())) {
+        if kws.iter().any(|k| region_keyword_match(&lower, k)) {
             return Some((code, flag, display));
         }
         // Standalone code token in the name, e.g. "HK-01".
@@ -632,9 +1133,8 @@ pub fn region_display(region: &str, name: &str) -> String {
 fn name_matcher(pattern: &str) -> Result<Option<Box<dyn Fn(&str) -> bool>>, String> {
     let p = pattern.trim();
     if p.is_empty() { return Ok(None); }
-    if p.len() > 2 && p.starts_with('/') && p.ends_with('/') {
-        let re = compile_bounded_regex(&p[1..p.len() - 1])
-            .ok_or_else(|| format!("正则无效: {p}"))?;
+    if let Some((pat, flags)) = split_slash_regex(p) {
+        let re = compile_flagged_regex(&pat, &flags)?;
         return Ok(Some(Box::new(move |s: &str| re.is_match(s))));
     }
     // A pattern with regex metachars keeps regex semantics (legacy
@@ -657,12 +1157,22 @@ fn name_matcher(pattern: &str) -> Result<Option<Box<dyn Fn(&str) -> bool>>, Stri
 fn opts_str_list(opts: &Value, key: &str) -> Vec<String> {
     opts.get(key).and_then(|v| v.as_array()).map(|a| {
         a.iter().take(MAX_OPTIONS_ARRAY)
-            .filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+            .filter_map(|v| {
+                v.as_str().map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .collect()
     }).unwrap_or_default()
 }
 fn opts_i64_list(opts: &Value, key: &str) -> Vec<i64> {
     opts.get(key).and_then(|v| v.as_array()).map(|a| {
-        a.iter().take(MAX_OPTIONS_ARRAY).filter_map(|v| v.as_i64()).collect()
+        a.iter().take(MAX_OPTIONS_ARRAY)
+            .filter_map(|v| {
+                v.as_i64().or_else(|| {
+                    v.as_str().and_then(|t| t.trim().parse::<i64>().ok())
+                })
+            })
+            .collect()
     }).unwrap_or_default()
 }
 fn opts_bool(opts: &Value, key: &str) -> bool {
@@ -682,7 +1192,7 @@ fn opts_bool(opts: &Value, key: &str) -> bool {
 /// supported part (which could leak nodes the script meant to drop).
 fn validate_declarative_script(script: &str) -> Result<(), String> {
     let s = script;
-    let unsupported = || "脚本不受支持：仅支持声明式 filter/map 改名/sort（不执行 JavaScript）".to_string();
+    let unsupported = || "脚本不受支持：仅支持声明式 filter/map 改名/sort（不执行 JavaScript）；为避免漏筛节点，该订阅/节点组将不下发任何节点（fail-closed），请改用筛选/改名规则或受支持的脚本形态".to_string();
     // Only whitelisted method calls may appear.
     let method_re = Regex::new(r"\.([A-Za-z_$][A-Za-z0-9_$]*)\s*\(").unwrap();
     for cap in method_re.captures_iter(s) {
@@ -706,20 +1216,22 @@ fn validate_declarative_script(script: &str) -> Result<(), String> {
     // Every .filter( must be a supported name-regex filter, every
     // .name assignment a supported replace, at most one .sort( and
     // it must be a supported comparator.
-    let filter_re = Regex::new(r"\.filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*(!?)\s*/((?:[^/\\]|\\.)+)/[a-z]*\.test\(\s*\w+\.name\s*\)\s*\)").unwrap();
+    let filter_re = Regex::new(r"\.filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*(!?)\s*/((?:[^/\\]|\\.)+)/([a-z]*)\.test\(\s*\w+\.name\s*\)\s*\)").unwrap();
     let filters: Vec<_> = filter_re.captures_iter(s).collect();
     if s.matches(".filter(").count() != filters.len() {
         return Err(unsupported());
     }
     for cap in &filters {
-        compile_bounded_regex(&cap[2]).ok_or("脚本筛选正则无效")?;
+        compile_flagged_regex(&cap[2], &cap[3])
+            .map_err(|_| "脚本筛选正则无效".to_string())?;
     }
     let replace_lit_re = Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*"([^"]*)"\s*,\s*"([^"]*)"\s*\)"#).unwrap();
-    let replace_re_re = Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*/((?:[^/\\]|\\.)+)/[a-z]*\s*,\s*"([^"]*)"\s*\)"#).unwrap();
+    let replace_re_re = Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*/((?:[^/\\]|\\.)+)/([a-z]*)\s*,\s*"([^"]*)"\s*\)"#).unwrap();
     let lit_count = replace_lit_re.captures_iter(s).count();
     let re_caps: Vec<_> = replace_re_re.captures_iter(s).collect();
     for cap in &re_caps {
-        compile_bounded_regex(&cap[1]).ok_or("脚本改名正则无效")?;
+        compile_flagged_regex(&cap[1], &cap[2])
+            .map_err(|_| "脚本改名正则无效".to_string())?;
     }
     // Assignments: only `.name = ...replace(...)` (counted above).
     // `+=`, `++`, `.server =` etc. are unsupported.
@@ -777,31 +1289,35 @@ fn apply_declarative_script(nodes: &mut Vec<ShareNode>, script: &str) -> Result<
     validate_declarative_script(script)?;
     let s = script;
     let mut work = nodes.clone();
-    // filter
-    for cap in Regex::new(r"\.filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*(!?)\s*/((?:[^/\\]|\\.)+)/[a-z]*\.test\(\s*\w+\.name\s*\)\s*\)")
+    // filter (flags honoured: i = case-insensitive)
+    for cap in Regex::new(r"\.filter\(\s*\(?\s*\w+\s*\)?\s*=>\s*(!?)\s*/((?:[^/\\]|\\.)+)/([a-z]*)\.test\(\s*\w+\.name\s*\)\s*\)")
         .unwrap().captures_iter(s) {
         let neg = &cap[1] == "!";
-        let re = compile_bounded_regex(&cap[2]).ok_or("脚本筛选正则无效")?;
+        let re = compile_flagged_regex(&cap[2], &cap[3])
+            .map_err(|_| "脚本筛选正则无效".to_string())?;
         work.retain(|n| re.is_match(&n.name) != neg);
     }
-    // map replace literal
+    // map replace literal: JS string replace replaces the FIRST
+    // occurrence only; expansion is bounded to the name cap.
     for cap in Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*"([^"]*)"\s*,\s*"([^"]*)"\s*\)"#)
         .unwrap().captures_iter(s) {
         let (from, to) = (cap[1].to_string(), cap[2].to_string());
         if !from.is_empty() {
             for n in work.iter_mut() {
-                n.name = n.name.replace(&from, &to);
-                truncate_name(&mut n.name);
+                n.name = bounded_literal_replace(&n.name, &from, &to, MAX_NODE_NAME_BYTES);
             }
         }
     }
-    for cap in Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*/((?:[^/\\]|\\.)+)/[a-z]*\s*,\s*"([^"]*)"\s*\)"#)
+    // map replace regex: `g` = all matches, without it first only;
+    // `i` = case-insensitive. Bounded expansion (no GB copy).
+    for cap in Regex::new(r#"\.name\s*=\s*\w+\.name\.replace\(\s*/((?:[^/\\]|\\.)+)/([a-z]*)\s*,\s*"([^"]*)"\s*\)"#)
         .unwrap().captures_iter(s) {
-        let re = compile_bounded_regex(&cap[1]).ok_or("脚本改名正则无效")?;
-        let to = cap[2].to_string();
+        let re = compile_flagged_regex(&cap[1], &cap[2])
+            .map_err(|_| "脚本改名正则无效".to_string())?;
+        let all = cap[2].contains('g');
+        let to = cap[3].to_string();
         for n in work.iter_mut() {
-            n.name = re.replace_all(&n.name, to.as_str()).to_string();
-            truncate_name(&mut n.name);
+            n.name = bounded_regex_replace(&re, &n.name, &to, all, MAX_NODE_NAME_BYTES);
         }
     }
     // sort
@@ -911,7 +1427,12 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<
     } else {
         serde_json::from_str(trimmed).map_err(|_| "订阅选项不是合法 JSON".to_string())?
     };
-    // Explicit direct/relay selection (node groups).
+    // Explicit direct/relay selection (node groups). Remote
+    // subscription-source nodes are selected as a whole source
+    // (sourceIds at fetch time), never by directIds: a fetched
+    // source node's direct line is kept, otherwise 指定节点 mode
+    // silently dropped every source node. Relay clones still
+    // need their relay id picked.
     if opts_bool(&opts, "explicitLines") {
         let direct_ids: HashSet<i64> = opts_i64_list(&opts, "directIds").into_iter().collect();
         let relay_ids: HashSet<i64> = opts_i64_list(&opts, "relayIds").into_iter().collect();
@@ -919,21 +1440,9 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<
             if node_meta_str(n, "_line") == "relay" {
                 relay_ids.contains(&node_meta_i64(n, "_relayId"))
             } else {
-                direct_ids.contains(&n.id)
+                direct_ids.contains(&n.id) || node_meta_i64(n, "_sourceId") > 0
             }
         });
-    }
-    // Lines strategy.
-    match opts.get("lines").and_then(|v| v.as_str()).unwrap_or("") {
-        "direct" => nodes.retain(|n| node_meta_str(n, "_line") != "relay"),
-        "relay" => nodes.retain(|n| node_meta_str(n, "_line") == "relay"),
-        "prefer_relay" => {
-            let with_relay: HashSet<i64> = nodes.iter()
-                .filter(|n| node_meta_str(n, "_line") == "relay")
-                .map(|n| n.id).collect();
-            nodes.retain(|n| node_meta_str(n, "_line") == "relay" || !with_relay.contains(&n.id));
-        }
-        _ => {}
     }
     if let Some(regions) = opts.get("regions").and_then(|v| v.as_array()) {
         let wanted: HashSet<String> = regions
@@ -973,12 +1482,26 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<
             nodes.retain(|n| !m(&n.name));
         }
     }
-    for (from, to) in rename_pairs(&opts)? {
-        let re = compile_bounded_regex(&from)
-            .ok_or_else(|| format!("rename 正则无效: {from}"))?;
+    // Lines strategy runs AFTER region/protocol/include/exclude
+    // filtering: prefer_relay used to drop the direct line first,
+    // so when the relay line was then filtered out the node
+    // vanished entirely instead of falling back to direct.
+    match opts.get("lines").and_then(|v| v.as_str()).unwrap_or("") {
+        "direct" => nodes.retain(|n| node_meta_str(n, "_line") != "relay"),
+        "relay" => nodes.retain(|n| node_meta_str(n, "_line") == "relay"),
+        "prefer_relay" => {
+            let with_relay: HashSet<i64> = nodes.iter()
+                .filter(|n| node_meta_str(n, "_line") == "relay")
+                .map(|n| n.id).collect();
+            nodes.retain(|n| node_meta_str(n, "_line") == "relay" || !with_relay.contains(&n.id));
+        }
+        _ => {}
+    }
+    for (from, to, flags) in rename_pairs(&opts)? {
+        let re = compile_flagged_regex(&from, &flags)
+            .map_err(|e| format!("rename {e}"))?;
         for n in nodes.iter_mut() {
-            n.name = re.replace_all(&n.name, to.as_str()).to_string();
-            truncate_name(&mut n.name);
+            n.name = bounded_regex_replace(&re, &n.name, &to, true, MAX_NODE_NAME_BYTES);
         }
     }
     if opts_bool(&opts, "addFlag") {
@@ -1016,7 +1539,16 @@ fn apply_node_options(nodes: &mut Vec<ShareNode>, options_json: &str) -> Result<
     }
     let order = opts_str_list(&opts, "nodeOrder");
     if !order.is_empty() {
-        let rank: HashMap<String, usize> = order.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
+        // Stable keys are id|relay|line; legacy keys appended
+        // server|port|original, so also index by that prefix.
+        let mut rank: HashMap<String, usize> = HashMap::new();
+        for (i, k) in order.into_iter().enumerate() {
+            rank.entry(k.clone()).or_insert(i);
+            let prefix: Vec<&str> = k.split('|').take(3).collect();
+            if prefix.len() == 3 {
+                rank.entry(prefix.join("|")).or_insert(i);
+            }
+        }
         nodes.sort_by_key(|n| rank.get(&node_order_key(n)).copied().unwrap_or(usize::MAX));
     }
     if let Some(script) = opts.get("script").and_then(|v| v.as_str()) {
@@ -1078,6 +1610,28 @@ struct PipelineCtx {
     /// landing dialing one would dial direct or through an
     /// ordinary node, so it skips instead.
     unsafe_dialer_targets: HashSet<String>,
+    /// Admin-declared client versions (options.clientVersions),
+    /// keyed by format name. Features needing a newer client skip
+    /// with a reason instead of breaking the whole profile on an
+    /// old core (unknown proxy type rejects everything).
+    declared_versions: HashMap<String, String>,
+}
+
+impl PipelineCtx {
+    fn declared_version(&self, format: &str) -> Option<&str> {
+        self.declared_versions.get(format).map(|v| v.as_str())
+    }
+    /// Some(reason) when a declared version is below `required`.
+    fn version_gate(&self, format: &str, required: &str, feature: &str) -> Option<String> {
+        let declared = self.declared_version(format)?;
+        if client_version_at_least(declared, required) {
+            None
+        } else {
+            Some(format!(
+                "{feature} requires {format} >= {required} (declared {declared})"
+            ))
+        }
+    }
 }
 
 fn fmt_bytes(b: i64) -> String {
@@ -1123,6 +1677,12 @@ fn pipeline_ctx(options_json: &str, info: Option<&SubInfo>) -> PipelineCtx {
         extra_targets: HashSet::new(),
         reserved_names: HashSet::new(),
         unsafe_dialer_targets: HashSet::new(),
+        declared_versions: ["clash", "singbox", "stash", "surge", "loon", "qx"]
+            .into_iter()
+            .filter_map(|fmt| {
+                declared_client_version(options_json, fmt).map(|v| (fmt.to_string(), v))
+            })
+            .collect(),
     };
     if let Some(info) = info {
         if !info.reason.is_empty() {
@@ -1661,6 +2221,149 @@ pub fn render_subscription_body_pipeline(
     render_with_ctx(nodes, format, uuid_override, pwd_override, username_override, &ctx)
 }
 
+/// Per-format preview report derived from the actual rendered
+/// bodies, so preview can never disagree with delivery: for
+/// each format, the emitted (deduped) node names and the
+/// skipped nodes with the renderer's own skip reason where it
+/// writes one (JSON formats skip silently; those get a generic
+/// reason naming the format).
+pub fn preview_format_report(nodes: &[ShareNode], options_json: &str) -> Value {
+    let ctx = pipeline_ctx(options_json, None);
+    let mut out = serde_json::Map::new();
+    for format in ["clash", "stash", "singbox", "surge", "loon", "qx", "base64", "shadowrocket"] {
+        let (body, _) = render_with_ctx(nodes, format, None, None, None, &ctx);
+        let mut emitted: Vec<String> = Vec::new();
+        let mut reasons: HashMap<String, String> = HashMap::new();
+        let text = if format == "base64" {
+            general_purpose::STANDARD
+                .decode(body.trim())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default()
+        } else {
+            body.clone()
+        };
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix('#') {
+                if let Some((name, reason)) = rest.trim().split_once(" skipped:") {
+                    reasons.insert(name.trim().to_string(), reason.trim().to_string());
+                }
+            }
+        }
+        match format {
+            // Shadowrocket with rules/region/chain renders a
+            // Clash-style profile; parse it like clash.
+            "clash" | "stash" | "shadowrocket"
+                if format != "shadowrocket"
+                    || ctx.rules
+                    || ctx.region_groups
+                    || chain_active(nodes) =>
+            {
+                if let Ok(doc) = serde_yaml::from_str::<Value>(&body) {
+                    if let Some(proxies) = doc.get("proxies").and_then(|v| v.as_array()) {
+                        for proxy in proxies {
+                            if let Some(name) = proxy.get("name").and_then(|v| v.as_str()) {
+                                if !ctx.info_names.iter().any(|i| i == name) {
+                                    emitted.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "singbox" => {
+                if let Ok(doc) = serde_json::from_str::<Value>(&body) {
+                    for key in ["outbounds", "endpoints"] {
+                        if let Some(items) = doc.get(key).and_then(|v| v.as_array()) {
+                            for item in items {
+                                let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                if matches!(ty, "selector" | "urltest" | "direct" | "block") {
+                                    continue;
+                                }
+                                if let Some(tag) = item.get("tag").and_then(|v| v.as_str()) {
+                                    if !ctx.info_names.iter().any(|i| i == tag)
+                                        && !tag.ends_with("-shadowtls")
+                                    {
+                                        emitted.push(tag.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "surge" | "loon" => {
+                let mut in_proxy = format == "loon";
+                for line in text.lines() {
+                    let t = line.trim();
+                    if t.starts_with('[') {
+                        in_proxy = t.eq_ignore_ascii_case("[Proxy]");
+                        continue;
+                    }
+                    if in_proxy && !t.is_empty() && !t.starts_with('#') {
+                        if let Some((name, _)) = t.split_once('=') {
+                            let name = name.trim().to_string();
+                            if !ctx.info_names.iter().any(|i| i == &name) {
+                                emitted.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+            "qx" => {
+                for line in text.lines() {
+                    if let Some(pos) = line.rfind("tag=") {
+                        let name = line[pos + 4..].trim().trim_end_matches(',').to_string();
+                        if !ctx.info_names.iter().any(|i| i == &name) {
+                            emitted.push(name);
+                        }
+                    }
+                }
+            }
+            _ => {
+                for line in text.lines() {
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((_, frag)) = t.rsplit_once('#') {
+                        let name = urlencoding::decode(frag)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| frag.to_string());
+                        if !ctx.info_names.iter().any(|i| i == &name) {
+                            emitted.push(name);
+                        }
+                    }
+                }
+            }
+        }
+        // Skipped = collected nodes whose (deduped) name is not
+        // emitted; match by base name so dedupe suffixes count.
+        let mut skipped: Vec<Value> = Vec::new();
+        for n in nodes {
+            let base = n.name.trim();
+            let is_emitted = emitted.iter().any(|e| {
+                e == base
+                    || e.strip_prefix(base)
+                        .is_some_and(|rest| rest.starts_with(" #"))
+            });
+            if !is_emitted {
+                let reason = reasons
+                    .get(base)
+                    .cloned()
+                    .unwrap_or_else(|| format!("cannot be expressed in {format}"));
+                skipped.push(json!({"name": base, "reason": reason}));
+            }
+        }
+        out.insert(
+            format.to_string(),
+            json!({"emitted": emitted, "skipped": skipped}),
+        );
+    }
+    Value::Object(out)
+}
+
 /// Conflicting stored spellings no format can carry both of:
 /// SNI vs serverNames, cert-pin aliases, ShadowTLS
 /// password/host representations. `label` names the format.
@@ -1738,7 +2441,9 @@ fn common_conflict_reason(n: &ShareNode, label: &str) -> Option<String> {
                     );
                 }
             }
-            "loon" => {}
+            // Loon and QX spell both pin kinds
+            // (tls-cert-sha256 / tls-pubkey-sha256).
+            "loon" | "qx" => {}
             _ => {
                 if whole.is_empty() && !spki.is_empty() {
                     return Some(format!(
@@ -1876,6 +2581,40 @@ fn uri_subscription_lines(
     username_override: Option<&str>,
     ctx: &PipelineCtx,
 ) -> Vec<String> {
+    // Dedupe display names (duplicate names make clients merge /
+    // drop nodes and dialerProxy references ambiguous) and sync
+    // stored dialer/detour references to the deduped name of the
+    // first node carrying the referenced original name.
+    let deduped_names = unique_names(nodes, &ctx.info_names, &ctx.reserved_names);
+    let mut first_name_for: HashMap<String, String> = HashMap::new();
+    for (n, deduped) in nodes.iter().zip(deduped_names.iter()) {
+        first_name_for
+            .entry(n.name.trim().to_string())
+            .or_insert_with(|| deduped.clone());
+    }
+    let owned_nodes: Vec<ShareNode> = nodes
+        .iter()
+        .zip(deduped_names.iter())
+        .map(|(n, deduped)| {
+            let mut node = n.clone();
+            node.name = deduped.clone();
+            if let Some(settings) = node.settings.as_object_mut() {
+                for key in ["dialerProxy", "dialer-proxy", "dialer_proxy", "detour"] {
+                    if let Some(target) = settings
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.trim().to_string())
+                    {
+                        if let Some(mapped) = first_name_for.get(&target) {
+                            settings.insert(key.into(), json!(mapped));
+                        }
+                    }
+                }
+            }
+            node
+        })
+        .collect();
+    let nodes: &[ShareNode] = &owned_nodes;
     let mut lines: Vec<String> = ctx.info_names.iter().map(|n| info_share_uri(n)).collect();
     // First pass: which nodes have a usable URI at all. A chain
     // landing has no URI form (it would dial direct), and a
@@ -2491,6 +3230,16 @@ fn stash_skip_reason(n: &ShareNode, net_raw: &str) -> Option<String> {
     None
 }
 
+/// Stored restls script (`security.restls.script` and aliases).
+fn restls_script(n: &ShareNode) -> Option<String> {
+    ["restls", "restlsOpts", "restls-opts", "restls_opts"]
+        .iter()
+        .find_map(|k| n.security.get(k))
+        .and_then(|r| value_str(r, &["script", "restlsScript", "restls-script"]))
+        .map(|v| v.to_string())
+        .filter(|v| !v.is_empty())
+}
+
 fn render_clash_yaml_ctx(
     nodes: &[ShareNode],
     uuid_override: Option<&str>,
@@ -2501,8 +3250,10 @@ fn render_clash_yaml_ctx(
 ) -> String {
     // Stash speaks a Clash-like YAML with its own field set
     // (stash.wiki proxy-types): cert pin is
-    // `server-cert-fingerprint`, naive exists, smux and
-    // dialer-proxy are not documented there.
+    // `server-cert-fingerprint`, naive exists, smux is not
+    // documented there. dialer-proxy IS documented (Stash
+    // iOS/tvOS 3.2.5+, macOS 4.1+), so chain landings emit
+    // with dialer-proxy like mihomo.
     let label = if stash { "Stash" } else { "mihomo" };
     let mut proxies = Vec::new();
     let mut names = Vec::new();
@@ -2515,18 +3266,34 @@ fn render_clash_yaml_ctx(
     // Template group names are reserved too: a node taking one
     // would shadow that group in the template's member lines.
     region_groups.extend(ctx.reserved_names.iter().cloned());
-    // Stash has no documented dialer-proxy: chain landings and
-    // stored dialer nodes skip below instead of dialing direct,
-    // and no chain groups are emitted.
-    let chain = chain_active(nodes) && !stash;
+    let chain = chain_active(nodes);
     let mut skipped_comments: Vec<String> = Vec::new();
     for n in nodes {
         // Chain landing with no relay role, or a stored dialer
         // overriding the relay group with DIRECT/an ordinary
-        // node: skip with a comment, never dial direct. (Stash
-        // landings skip below regardless: no dialer-proxy there.)
-        if !stash {
-            if let Some(reason) = landing_skip_reason(nodes, n, ctx) {
+        // node: skip with a comment, never dial direct.
+        if let Some(reason) = landing_skip_reason(nodes, n, ctx) {
+            skipped_comments.push(skipped_comment(&n.name, &reason));
+            continue;
+        }
+        // Declared-old Stash cannot express dialer-proxy: a
+        // landing/dialer node would dial direct there.
+        if stash
+            && (chain_role(n) == "landing" || !node_chain_target(n).is_empty())
+        {
+            if let Some(reason) =
+                ctx.version_gate("stash", "3.2.5", "dialer-proxy")
+            {
+                skipped_comments.push(skipped_comment(&n.name, &reason));
+                continue;
+            }
+        }
+        // Declared-old mihomo rejects the whole profile on an
+        // unknown naive type; skip naive nodes there.
+        if !stash && n.protocol == "naive" {
+            if let Some(reason) =
+                ctx.version_gate("clash", "1.19.36", "naive")
+            {
                 skipped_comments.push(skipped_comment(&n.name, &reason));
                 continue;
             }
@@ -2724,18 +3491,28 @@ fn render_clash_yaml_ctx(
             continue;
         }
         // TLS wrappers / ECH on protocols whose mihomo form has
-        // no such keys would be silently dropped.
+        // no such keys would be silently dropped (the node then
+        // dials without the wrapper). socks5/http have no
+        // restls/jls/shadow-tls-opts or ech-opts keys; ss carries
+        // wrappers only as plugin: restls/jls/shadow-tls (handled
+        // in its arm), never as generic *-opts.
         if (node_ech(n).is_some()
             && matches!(
                 n.protocol.as_str(),
-                "shadowsocks" | "snell" | "mieru" | "wireguard"
+                "shadowsocks" | "snell" | "mieru" | "wireguard" | "socks"
+                    | "http"
             ))
-            || ((node_restls(n).is_some()
-                || node_jls(n).is_some()
-                || shadowtls_wrapper_params(n).is_some())
+            || ((node_restls(n).is_some() || node_jls(n).is_some())
                 && matches!(
                     n.protocol.as_str(),
-                    "hysteria2" | "tuic" | "mieru" | "wireguard"
+                    "hysteria2" | "tuic" | "mieru" | "wireguard" | "socks"
+                        | "http"
+                ))
+            || (shadowtls_wrapper_params(n).is_some()
+                && matches!(
+                    n.protocol.as_str(),
+                    "hysteria2" | "tuic" | "mieru" | "wireguard" | "socks"
+                        | "http"
                 ))
         {
             skipped_comments.push(skipped_comment(
@@ -2746,6 +3523,92 @@ fn render_clash_yaml_ctx(
                 ),
             ));
             continue;
+        }
+        // ss restls/jls occupy the plugin slot: an ss node that
+        // also carries another plugin cannot express both.
+        if n.protocol == "shadowsocks"
+            && (node_restls(n).is_some() || node_jls(n).is_some())
+            && ss_plugin_kind(n) != SsPluginKind::None
+        {
+            skipped_comments.push(skipped_comment(
+                &n.name,
+                &format!("shadowsocks plugin + TLS wrapper cannot be expressed in {label}"),
+            ));
+            continue;
+        }
+        // mihomo socks5 has tls/skip-cert-verify/fingerprint only:
+        // no sni/alpn/client-fingerprint keys (writing them was
+        // silently ignored, dialing with the server name as SNI).
+        // http has tls/sni/skip-cert-verify/headers only: no
+        // alpn/client-fingerprint/fingerprint. Skip when the node
+        // actually needs the inexpressible field.
+        if !stash && sec == "tls" && matches!(n.protocol.as_str(), "socks" | "http") {
+            let fp_needed = !normalize_fingerprint(node_fingerprint(n), "mihomo")
+                .unwrap_or_default()
+                .is_empty();
+            let sni_needed = n.protocol == "socks"
+                && !sni.is_empty()
+                && !sni.eq_ignore_ascii_case(&n.server);
+            if fp_needed || sni_needed || !node_alpn(n).is_empty() {
+                skipped_comments.push(skipped_comment(
+                    &n.name,
+                    &format!(
+                        "{} TLS sni/alpn/client-fingerprint cannot be expressed in {label}",
+                        n.protocol
+                    ),
+                ));
+                continue;
+            }
+        }
+        if !stash && n.protocol == "http" && node_has_cert_pin(n) {
+            skipped_comments.push(skipped_comment(
+                &n.name,
+                &format!("certificate pin cannot be expressed in {label}"),
+            ));
+            continue;
+        }
+        // mihomo naive has no client-fingerprint/alpn/skip-cert-
+        // verify keys (certificate verification cannot be
+        // disabled there); a node needing them skips instead of
+        // silently dialing verified / without the fingerprint.
+        if !stash && n.protocol == "naive" {
+            let fp_needed = !normalize_fingerprint(node_fingerprint(n), "mihomo")
+                .unwrap_or_default()
+                .is_empty();
+            if fp_needed || !node_alpn(n).is_empty() || node_insecure(n) {
+                skipped_comments.push(skipped_comment(
+                    &n.name,
+                    &format!(
+                        "naive client-fingerprint/alpn/skip-cert-verify cannot be expressed in {label}"
+                    ),
+                ));
+                continue;
+            }
+        }
+        // Transport headers: mihomo http-opts/xhttp-opts carry
+        // headers and ws-opts does too, but h2-opts has only
+        // host/path and grpc-opts only grpc-user-agent. A node
+        // whose extra headers would be silently dropped skips.
+        {
+            let headers = transport_headers(n);
+            let inexpressible = match net_raw {
+                "h2" => headers
+                    .iter()
+                    .any(|(k, _)| !k.eq_ignore_ascii_case("host")),
+                "grpc" => headers
+                    .iter()
+                    .any(|(k, _)| !k.eq_ignore_ascii_case("user-agent")),
+                _ => false,
+            };
+            if inexpressible {
+                skipped_comments.push(skipped_comment(
+                    &n.name,
+                    &format!(
+                        "{net_raw} transport headers cannot be expressed in {label}"
+                    ),
+                ));
+                continue;
+            }
         }
         // WireGuard clash form has one ip + one ipv6 slot:
         // multiple v4 or multiple v6 tunnel addresses cannot be
@@ -2807,19 +3670,6 @@ fn render_clash_yaml_ctx(
             }
         }
         if stash {
-            // No documented dialer-proxy in Stash: a chain
-            // landing or stored dialer/detour node would dial
-            // direct if emitted plain, so it skips (relays
-            // themselves emit as ordinary proxies).
-            if chain_role(n) == "landing"
-                || !node_chain_target(n).is_empty()
-            {
-                skipped_comments.push(skipped_comment(
-                    &n.name,
-                    "chain/dialer-proxy cannot be expressed in Stash",
-                ));
-                continue;
-            }
             // No smux in the Stash proxy docs: stripping it
             // would degrade a multiplex node to plain, so a
             // multiplex=true node skips (multiplex=false just
@@ -2860,8 +3710,8 @@ fn render_clash_yaml_ctx(
             n.protocol.as_str(),
             "vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria2" | "tuic"
                 | "snell" | "socks" | "http" | "mieru" | "anytls" | "wireguard"
-        ) && !(stash && n.protocol == "naive")
-        {
+                | "naive"
+        ) {
             skipped_comments.push(skipped_comment(
                 &n.name,
                 &format!("{} cannot be expressed in {label}", n.protocol),
@@ -2953,10 +3803,18 @@ fn render_clash_yaml_ctx(
                     // No authority / multi-mode keys exist in
                     // mihomo grpc-opts; nodes needing them were
                     // skipped above, never written or dropped.
-                    if let Some(ua) = value_str(
+                    let ua = value_str(
                         &n.transport,
                         &["grpcUserAgent", "grpc-user-agent", "user-agent"],
-                    ) {
+                    )
+                    .map(|v| v.to_string())
+                    .or_else(|| {
+                        transport_headers(n)
+                            .into_iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                            .map(|(_, v)| v)
+                    });
+                    if let Some(ua) = ua {
                         grpc.insert("grpc-user-agent".into(), json!(ua));
                     }
                     if !grpc.is_empty() {
@@ -2965,6 +3823,15 @@ fn render_clash_yaml_ctx(
                 }
                 "h2" => {
                     let mut h2 = json!({ "path": path });
+                    let host: String = if host.is_empty() {
+                        transport_headers(n)
+                            .into_iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                            .map(|(_, v)| v)
+                            .unwrap_or_default()
+                    } else {
+                        host.to_string()
+                    };
                     if !host.is_empty() {
                         h2["host"] = json!([host]);
                     }
@@ -2972,8 +3839,19 @@ fn render_clash_yaml_ctx(
                 }
                 "http" => {
                     let mut http = json!({ "path": [path] });
-                    if !host.is_empty() {
-                        http["headers"] = json!({ "Host": [host] });
+                    // http-opts.headers is map[string][]string:
+                    // emit every stored header, not just Host.
+                    let mut headers = serde_json::Map::new();
+                    for (k, v) in transport_headers(n) {
+                        headers.insert(k, json!([v]));
+                    }
+                    if !host.is_empty()
+                        && !headers.keys().any(|k| k.eq_ignore_ascii_case("host"))
+                    {
+                        headers.insert("Host".into(), json!([host]));
+                    }
+                    if !headers.is_empty() {
+                        http["headers"] = Value::Object(headers);
                     }
                     m.insert("http-opts".into(), http);
                 }
@@ -2984,6 +3862,17 @@ fn render_clash_yaml_ctx(
                     }
                     if let Some(mode) = value_str(&n.transport, &["mode"]) {
                         xh["mode"] = json!(mode);
+                    }
+                    let headers: Vec<(String, String)> = transport_headers(n)
+                        .into_iter()
+                        .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
+                        .collect();
+                    if !headers.is_empty() {
+                        let mut map = serde_json::Map::new();
+                        for (k, v) in headers {
+                            map.insert(k, json!(v));
+                        }
+                        xh["headers"] = Value::Object(map);
                     }
                     m.insert("xhttp-opts".into(), xh);
                 }
@@ -3409,36 +4298,43 @@ fn render_clash_yaml_ctx(
                 }
             }
             "socks" | "http" => {
+                // mihomo socks5: tls/skip-cert-verify/fingerprint
+                // (no sni/alpn/client-fingerprint); http:
+                // tls/sni/skip-cert-verify/headers (no alpn/
+                // client-fingerprint/fingerprint). Nodes needing
+                // the missing fields were skipped above; writing
+                // the undocumented keys was silently ignored.
+                // Stash keeps its documented forms.
                 p.insert(
                     "type".into(),
                     json!(if n.protocol == "socks" { "socks5" } else { "http" }),
                 );
-                p.insert(
-                    "username".into(),
-                    json!(node_username(n, username_override)),
-                );
+                let username = node_username(n, username_override);
+                if !username.is_empty() {
+                    p.insert("username".into(), json!(username));
+                }
                 if !pwd.is_empty() {
                     p.insert("password".into(), json!(pwd));
                 }
                 if sec == "tls" {
                     p.insert("tls".into(), json!(true));
-                    if !sni.is_empty() {
+                    if (stash || n.protocol == "http") && !sni.is_empty() {
                         p.insert("sni".into(), json!(sni));
                     }
-                    if !fp.is_empty() {
+                    if stash && !fp.is_empty() {
                         p.insert("client-fingerprint".into(), json!(fp));
                     }
-                    if !alpn.is_empty() {
+                    if stash && !alpn.is_empty() {
                         p.insert("alpn".into(), json!(alpn));
                     }
                 }
             }
             "mieru" => {
                 p.insert("type".into(), json!("mieru"));
-                p.insert(
-                    "username".into(),
-                    json!(node_username(n, username_override)),
-                );
+                let username = node_username(n, username_override);
+                if !username.is_empty() {
+                    p.insert("username".into(), json!(username));
+                }
                 if !pwd.is_empty() {
                     p.insert("password".into(), json!(pwd));
                 }
@@ -3490,24 +4386,36 @@ fn render_clash_yaml_ctx(
                     }
                 }
             }
-            "naive" if stash => {
-                // Stash documents naive (mihomo does not),
-                // including quic/congestion/udp-over-tcp/
-                // extra-headers; concurrency/window skipped
-                // above.
+            "naive" => {
+                // Stash documents naive with quic/congestion/
+                // udp-over-tcp/extra-headers (object); mihomo
+                // (>= 1.19.36, version-gated above) spells
+                // protocol: https|quic and extra-headers as a
+                // "Name: value\r\n" string, with no
+                // client-fingerprint/alpn/skip-cert-verify keys
+                // (such nodes were skipped above).
                 p.insert("type".into(), json!("naive"));
-                p.insert(
-                    "username".into(),
-                    json!(node_username(n, username_override)),
-                );
+                let username = node_username(n, username_override);
+                if !username.is_empty() {
+                    p.insert("username".into(), json!(username));
+                }
                 if !pwd.is_empty() {
                     p.insert("password".into(), json!(pwd));
                 }
-                if value_bool(&n.settings, &["quic"]).unwrap_or(false) {
-                    p.insert("quic".into(), json!(true));
+                let quic = value_bool(&n.settings, &["quic"]).unwrap_or(false)
+                    || value_str(&n.settings, &["protocol"])
+                        .is_some_and(|v| v.eq_ignore_ascii_case("quic"));
+                if stash {
+                    if quic {
+                        p.insert("quic".into(), json!(true));
+                    }
+                } else if quic {
+                    p.insert("protocol".into(), json!("quic"));
                 }
                 if let Some(cc) = value_str(&n.settings, TUIC_CONGESTION_KEYS) {
-                    p.insert("congestion-controller".into(), json!(cc));
+                    if stash || quic {
+                        p.insert("congestion-controller".into(), json!(cc));
+                    }
                 }
                 if value_bool(
                     &n.settings,
@@ -3524,20 +4432,41 @@ fn render_clash_yaml_ctx(
                             "udp_over_tcp_version",
                         ],
                     )
-                    .unwrap_or(2);
+                    .unwrap_or(if stash { 2 } else { 1 });
                     p.insert("udp-over-tcp-version".into(), json!(version));
                 }
                 if let Some(headers) = naive_extra_headers(n) {
-                    p.insert("extra-headers".into(), headers.clone());
+                    if stash {
+                        p.insert("extra-headers".into(), headers.clone());
+                    } else if let Some(map) = headers.as_object() {
+                        let text = map
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                v.as_str().map(|v| format!("{k}: {v}\r\n"))
+                            })
+                            .collect::<String>();
+                        if !text.is_empty() {
+                            p.insert("extra-headers".into(), json!(text));
+                        }
+                    }
                 }
                 if !sni.is_empty() {
                     p.insert("sni".into(), json!(sni));
                 }
-                if !fp.is_empty() {
+                if stash && !fp.is_empty() {
                     p.insert("client-fingerprint".into(), json!(fp));
                 }
-                if !alpn.is_empty() {
+                if stash && !alpn.is_empty() {
                     p.insert("alpn".into(), json!(alpn));
+                }
+                if !stash {
+                    if let Some(ca) = value_str(&n.settings, &["ca"])
+                        .or_else(|| value_str(&n.security, &["ca"]))
+                    {
+                        if !ca.trim().is_empty() {
+                            p.insert("ca".into(), json!(ca));
+                        }
+                    }
                 }
             }
             "wireguard" => {
@@ -3653,19 +4582,39 @@ fn render_clash_yaml_ctx(
                 if !version_hint.is_empty() {
                     opts.insert("version-hint".into(), json!(version_hint));
                 }
+                if let Some(script) = restls_script(n) {
+                    opts.insert("restls-script".into(), json!(script));
+                }
                 p.insert("obfs-opts".into(), Value::Object(opts));
-            } else {
+            } else if n.protocol == "shadowsocks" {
+                // mihomo ss carries restls only as a plugin;
+                // restls-opts on ss is undocumented and was
+                // silently ignored (plain ss dial).
                 let mut opts = serde_json::Map::new();
+                if !sni.is_empty() {
+                    opts.insert("host".into(), json!(sni));
+                }
                 opts.insert("password".into(), json!(password));
                 if !version_hint.is_empty() {
                     opts.insert("version-hint".into(), json!(version_hint));
                 }
-                if let Some(script) = ["restls", "restlsOpts", "restls-opts", "restls_opts"]
-                    .iter()
-                    .find_map(|k| n.security.get(k))
-                    .and_then(|r| value_str(r, &["script"]))
-                {
-                    opts.insert("script".into(), json!(script));
+                if let Some(script) = restls_script(n) {
+                    opts.insert("restls-script".into(), json!(script));
+                }
+                p.insert("plugin".into(), json!("restls"));
+                p.insert("plugin-opts".into(), Value::Object(opts));
+                if !fp.is_empty() {
+                    p.insert("client-fingerprint".into(), json!(fp));
+                }
+            } else {
+                let mut opts = serde_json::Map::new();
+                opts.insert("host".into(), json!(sni));
+                opts.insert("password".into(), json!(password));
+                if !version_hint.is_empty() {
+                    opts.insert("version-hint".into(), json!(version_hint));
+                }
+                if let Some(script) = restls_script(n) {
+                    opts.insert("restls-script".into(), json!(script));
                 }
                 p.insert("tls".into(), json!(true));
                 if !sni.is_empty() && p.get("sni").is_none() && p.get("servername").is_none() {
@@ -3683,16 +4632,42 @@ fn render_clash_yaml_ctx(
                 }
                 opts.insert("username".into(), json!(username));
                 opts.insert("password".into(), json!(password));
+                let alpn = node_alpn(n);
+                if !alpn.is_empty() {
+                    opts.insert("alpn".into(), json!(alpn));
+                }
                 p.insert("obfs-opts".into(), Value::Object(opts));
+            } else if n.protocol == "shadowsocks" {
+                // mihomo ss carries jls only as a plugin.
+                let mut opts = serde_json::Map::new();
+                if !sni.is_empty() {
+                    opts.insert("host".into(), json!(sni));
+                }
+                opts.insert("username".into(), json!(username));
+                opts.insert("password".into(), json!(password));
+                let alpn = node_alpn(n);
+                if !alpn.is_empty() {
+                    opts.insert("alpn".into(), json!(alpn));
+                }
+                p.insert("plugin".into(), json!("jls"));
+                p.insert("plugin-opts".into(), Value::Object(opts));
+                if !fp.is_empty() {
+                    p.insert("client-fingerprint".into(), json!(fp));
+                }
             } else {
                 p.insert("tls".into(), json!(true));
                 if !sni.is_empty() && p.get("sni").is_none() && p.get("servername").is_none() {
                     p.insert("sni".into(), json!(sni));
                 }
-                p.insert(
-                    "jls-opts".into(),
-                    json!({ "username": username, "password": password }),
-                );
+                let mut opts = serde_json::Map::new();
+                opts.insert("host".into(), json!(sni));
+                opts.insert("username".into(), json!(username));
+                opts.insert("password".into(), json!(password));
+                let alpn = node_alpn(n);
+                if !alpn.is_empty() {
+                    opts.insert("alpn".into(), json!(alpn));
+                }
+                p.insert("jls-opts".into(), Value::Object(opts));
             }
         }
         if sec == "shadowtls" && n.protocol != "shadowsocks" {
@@ -3839,10 +4814,10 @@ fn render_clash_yaml_ctx(
                 }),
             );
         }
-        if stash {
-            // Dialer nodes were skipped above; never write a
-            // dialer-proxy key Stash does not document.
-        } else {
+        {
+            // dialer-proxy is documented for both mihomo and
+            // Stash (iOS/tvOS 3.2.5+ / macOS 4.1+, version-gated
+            // above when a version is declared).
             // Stored dialer-proxy (or a sing-box detour tag
             // mapped to the same-named target) wins over the
             // chain relay group, matching sing-box/Surge;
@@ -4412,8 +5387,21 @@ fn singbox_transport(n: &ShareNode) -> Option<Value> {
         }
         "http" | "h2" => {
             let mut t = json!({ "type": "http", "path": path });
+            let mut headers = serde_json::Map::new();
+            for (k, v) in transport_headers(n) {
+                if k.eq_ignore_ascii_case("host") {
+                    if host.is_empty() {
+                        t["host"] = json!([v]);
+                    }
+                } else {
+                    headers.insert(k, json!(v));
+                }
+            }
             if !host.is_empty() {
                 t["host"] = json!([host]);
+            }
+            if !headers.is_empty() {
+                t["headers"] = Value::Object(headers);
             }
             Some(t)
         }
@@ -4470,6 +5458,13 @@ fn render_singbox_json_ctx(
         // has no comment syntax) instead of dialing direct.
         if landing_skip_reason(nodes, n, ctx).is_some()
             || empty_credential_reason(n, uuid_override, pwd_override).is_some()
+        {
+            continue;
+        }
+        // Declared-old sing-box (<1.14) has no snell outbound;
+        // an unknown type rejects the whole profile there.
+        if n.protocol == "snell"
+            && ctx.version_gate("singbox", "1.14.0", "snell").is_some()
         {
             continue;
         }
@@ -4962,7 +5957,10 @@ fn render_singbox_json_ctx(
                 if !node_udp_enabled(n) {
                     o.insert("network".into(), json!("tcp"));
                 }
-                o.insert("username".into(), json!(node_username(n, username_override)));
+                let username = node_username(n, username_override);
+                if !username.is_empty() {
+                    o.insert("username".into(), json!(username));
+                }
                 if !pwd.is_empty() {
                     o.insert("password".into(), json!(pwd));
                 }
@@ -4971,7 +5969,10 @@ fn render_singbox_json_ctx(
             }
             "http" => {
                 o.insert("type".into(), json!("http"));
-                o.insert("username".into(), json!(node_username(n, username_override)));
+                let username = node_username(n, username_override);
+                if !username.is_empty() {
+                    o.insert("username".into(), json!(username));
+                }
                 if !pwd.is_empty() {
                     o.insert("password".into(), json!(pwd));
                 }
@@ -4981,7 +5982,10 @@ fn render_singbox_json_ctx(
             }
             "naive" => {
                 o.insert("type".into(), json!("naive"));
-                o.insert("username".into(), json!(node_username(n, username_override)));
+                let username = node_username(n, username_override);
+                if !username.is_empty() {
+                    o.insert("username".into(), json!(username));
+                }
                 o.insert("password".into(), json!(pwd));
                 // Field convention with the render side:
                 // settings.quic (bool), settings.udpOverTcp (bool,
@@ -5176,12 +6180,30 @@ fn render_singbox_json_ctx(
                     o.insert("tcp_fast_open".into(), json!(true));
                 }
             }
-            if let Some(strategy) = value_str(&n.settings, &["dnsStrategy", "dns_strategy", "dns-strategy"]) {
-                if matches!(
-                    strategy,
-                    "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only"
+            // domain_strategy was removed from sing-box; the
+            // dial-field form is domain_resolver {server,
+            // strategy} against the local DNS server this
+            // document always emits. With a detour, dial fields
+            // are ignored wholesale (official dial docs), so do
+            // not pretend the strategy takes effect there.
+            let has_detour = !node_detour(n).is_empty()
+                || !node_dialer_proxy(n).is_empty()
+                || (chain && chain_role(n) == "landing")
+                || o.contains_key("detour");
+            if !has_detour {
+                if let Some(strategy) = value_str(
+                    &n.settings,
+                    &["dnsStrategy", "dns_strategy", "dns-strategy", "domainStrategy", "domain_strategy"],
                 ) {
-                    o.insert("domain_strategy".into(), json!(strategy));
+                    if matches!(
+                        strategy,
+                        "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only"
+                    ) {
+                        o.insert(
+                            "domain_resolver".into(),
+                            json!({ "server": "local", "strategy": strategy }),
+                        );
+                    }
                 }
             }
         }
@@ -5332,8 +6354,16 @@ fn render_singbox_json_ctx(
             all_outbounds.push(json!({"type": "selector", "tag": sg["name"], "outbounds": members}));
         }
         route_rules.push(json!({"action": "sniff"}));
-        route_rules.push(json!({"ip_is_private": true, "outbound": "direct"}));
+        // Private/LAN direct comes from the selected private
+        // category (expanded first); hardcoding it here made
+        // region-only profiles direct LAN traffic the operator
+        // never asked for and duplicated the selected rule.
         let mut geoip_codes: Vec<String> = Vec::new();
+        if !ctx.rules && ctx.region_groups {
+            // Region-only parity with clash (GEOIP,CN,DIRECT).
+            geoip_codes.push("cn".to_string());
+            route_rules.push(json!({"rule_set": ["geoip-cn"], "outbound": "direct"}));
+        }
         for r in pipeline_rules(ctx) {
             let dest = singbox_target(&r.target);
             let is_reject = dest == "block";
@@ -5371,7 +6401,7 @@ fn render_singbox_json_ctx(
                         "type": "remote",
                         "format": "binary",
                         "url": format!("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{code}.srs"),
-                        "download_detour": MAIN_GROUP,
+                        "http_client": "rule-set-download",
                     })
                 })
                 .collect();
@@ -5401,8 +6431,12 @@ fn render_singbox_json_ctx(
     if !endpoints.is_empty() {
         doc["endpoints"] = json!(endpoints);
     }
+    // Always emit the minimal DNS + route.default_domain_resolver:
+    // pure-node documents previously had no DNS at all, so a
+    // per-outbound domain_resolver (and hostname server
+    // resolution on 1.14+) dangled.
+    doc["dns"] = json!({"servers": [{"tag": "local", "type": "local"}], "final": "local"});
     if ctx.rules || ctx.region_groups || chain {
-        doc["dns"] = json!({"servers": [{"tag": "local", "type": "local"}], "final": "local"});
         let mut route = json!({
             "rules": route_rules,
             "final": final_dest,
@@ -5410,9 +6444,22 @@ fn render_singbox_json_ctx(
             "default_domain_resolver": "local",
         });
         if !geoip_rule_sets.is_empty() {
+            // download_detour is removed in sing-box 1.16; the
+            // 1.14+ form is http_clients + default_http_client.
+            doc["http_clients"] = json!([{
+                "tag": "rule-set-download",
+                "detour": MAIN_GROUP,
+            }]);
+            route["default_http_client"] = json!("rule-set-download");
             route["rule_set"] = json!(geoip_rule_sets);
         }
         doc["route"] = route;
+    } else {
+        doc["route"] = json!({
+            "final": "Proxy",
+            "auto_detect_interface": true,
+            "default_domain_resolver": "local",
+        });
     }
     serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
@@ -5537,14 +6584,63 @@ fn shadowtls_text_params(n: &ShareNode) -> Option<(String, String, i64)> {
 /// pin (the two hashes are different values; Loon spells both,
 /// so neither kind has to be re-encoded into the other).
 fn loon_pin_parts(n: &ShareNode) -> Vec<String> {
+    // Loon spells both kinds; tls-pubkey-sha256 takes priority
+    // when both are present. Emit both so neither stored pin is
+    // silently dropped (one SPKI pin: Loon takes a single value).
+    let mut parts = Vec::new();
     let whole = node_cert_fingerprint_owned(n);
     if !whole.is_empty() {
-        return vec![format!("tls-cert-sha256={whole}")];
+        if let Some(hex) = canonical_cert_pin_hex(&whole) {
+            parts.push(format!("tls-cert-sha256={hex}"));
+        }
     }
-    node_cert_public_key_fingerprints_owned(n)
-        .into_iter()
-        .map(|pin| format!("tls-pubkey-sha256={pin}"))
-        .collect()
+    if let Some(pin) = node_cert_public_key_fingerprints_owned(n).into_iter().next() {
+        if let Some(hex) = canonical_cert_pin_hex(&pin) {
+            parts.push(format!("tls-pubkey-sha256={hex}"));
+        }
+    }
+    parts
+}
+
+/// QX pin parts: tls-pubkey-sha256 wins over tls-cert-sha256
+/// when both are set (official sample.conf: the cert pin is
+/// ignored then), so emit only the effective one. Hex form.
+fn qx_pin_parts(n: &ShareNode) -> Vec<String> {
+    if let Some(pin) = node_cert_public_key_fingerprints_owned(n).into_iter().next() {
+        if let Some(hex) = canonical_cert_pin_hex(&pin) {
+            return vec![format!("tls-pubkey-sha256={hex}")];
+        }
+    }
+    let whole = node_cert_fingerprint_owned(n);
+    if !whole.is_empty() {
+        if let Some(hex) = canonical_cert_pin_hex(&whole) {
+            return vec![format!("tls-cert-sha256={hex}")];
+        }
+    }
+    Vec::new()
+}
+
+/// SS cipher whitelist + spelling for text formats. Outside the
+/// list the client would reject the line (or the whole profile),
+/// so the node skips with a reason instead.
+fn text_ss_method(n: &ShareNode, format: &str) -> Option<String> {
+    let method = node_ss_method(n);
+    let aead = matches!(
+        method.as_str(),
+        "aes-128-gcm" | "aes-192-gcm" | "aes-256-gcm"
+            | "chacha20-poly1305" | "xchacha20-poly1305"
+            | "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm"
+            | "2022-blake3-chacha20-poly1305"
+    );
+    let ok = aead || (format == "qx" && method == "chacha20");
+    if !ok {
+        return None;
+    }
+    Some(match (format, method.as_str()) {
+        ("surge", "chacha20-poly1305") => "chacha20-ietf-poly1305".into(),
+        ("surge", "xchacha20-poly1305") => "xchacha20-ietf-poly1305".into(),
+        _ => method,
+    })
 }
 
 /// Extra key=value fields so stored values are not silently
@@ -5753,9 +6849,64 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
             ));
         }
     }
+    // SS cipher whitelist (Surge/Loon/QX).
+    if n.protocol == "shadowsocks" && text_ss_method(n, format).is_none() {
+        return Some(format!(
+            "{label} cannot express shadowsocks cipher {}",
+            node_ss_method(n)
+        ));
+    }
+    // QX has no snell type at all (official sample.conf).
+    if format == "qx" && n.protocol == "snell" {
+        return Some("Quantumult X cannot express snell".into());
+    }
+    // Loon Snell: OpenSnell v4/v5 only, obfs none/http.
+    if format == "loon" && n.protocol == "snell" {
+        let version = snell_version(&n.settings);
+        let (obfs_ty, _) = node_obfs(n);
+        if !matches!(version, 4 | 5)
+            || !matches!(obfs_ty.as_str(), "" | "none" | "http")
+        {
+            return Some(format!(
+                "Loon cannot express snell version {version} obfs {}",
+                if obfs_ty.is_empty() { "none" } else { &obfs_ty }
+            ));
+        }
+    }
+    // Mieru in Loon/QX: TCP carrier only (net=udp is a different
+    // carrier, not "udp relay on"), no port-range, and the
+    // traffic-pattern/multiplexing/handshake-mode values have no
+    // documented Loon/QX key: non-default values skip instead of
+    // being written as invented keys or dropped.
+    if matches!(format, "loon" | "qx") && n.protocol == "mieru" {
+        if f.net == "udp" {
+            return Some(format!("{label} cannot express mieru UDP transport"));
+        }
+        if value_str(&n.settings, &["portRange", "port-range", "port_range"])
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Some(format!("{label} cannot express mieru port-range"));
+        }
+        if mieru_traffic_pattern_string(&n.settings)
+            .is_some_and(|p| p.is_some())
+            || mieru_multiplexing(&n.settings).is_some()
+            || mieru_handshake_mode(&n.settings).is_some()
+        {
+            return Some(format!(
+                "{label} cannot express mieru traffic-pattern/multiplexing/handshake-mode"
+            ));
+        }
+    }
     // Transport/protocol combinations the text forms cannot
     // carry (ws/grpc on ss/socks/http/anytls/snell, ...).
+    // Surge VLESS additionally carries grpc/xhttp.
     let transport_ok = match n.protocol.as_str() {
+        "vless" if format == "surge" => {
+            matches!(
+                f.net.as_str(),
+                "tcp" | "ws" | "grpc" | "httpupgrade" | "xhttp"
+            )
+        }
         "vless" | "vmess" | "trojan" => {
             matches!(f.net.as_str(), "tcp" | "ws" | "grpc" | "httpupgrade")
         }
@@ -5861,7 +7012,16 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
                         "vless" | "vmess" | "trojan" | "hysteria2" | "anytls"
                     )
             }
-            _ => false,
+            // QX: tls-verification + tls-cert-sha256 /
+            // tls-pubkey-sha256 on its TLS forms.
+            _ => {
+                f.tls
+                    && matches!(
+                        n.protocol.as_str(),
+                        "vless" | "vmess" | "trojan" | "hysteria2" | "anytls"
+                            | "shadowsocks" | "socks" | "http"
+                    )
+            }
         };
         if !pin_ok {
             return Some(format!("{label} cannot express certificate pin"));
@@ -5996,11 +7156,6 @@ fn text_skip_reason(n: &ShareNode, f: &NodeFields, format: &str) -> Option<Strin
     // Loon socks has no TLS form; never degrade to plain socks5.
     if format == "loon" && n.protocol == "socks" && f.tls {
         return Some("Loon cannot express socks over TLS".into());
-    }
-    // QX certificate pin key is unconfirmed; skip rather than
-    // drop the pin. (Surge/Loon arms emit their pin keys.)
-    if format == "qx" && node_has_cert_pin(n) {
-        return Some("Quantumult X cannot express certificate pin".into());
     }
     // Text port-hopping interval is a single value.
     if matches!(n.protocol.as_str(), "hysteria2" | "tuic") {
@@ -6352,9 +7507,34 @@ fn render_surge_ctx(
                 format!("{} = trojan, {}, {}", f.name, f.server, f.port)
             }
             "vmess" | "vless" => {
-                if !matches!(f.net.as_str(), "tcp" | "ws" | "httpupgrade") {
+                // Surge VLESS (iOS 6.0+/Mac 6.12+) carries
+                // grpc/xhttp; VMess does not.
+                let net_ok = if n.protocol == "vless" {
+                    matches!(
+                        f.net.as_str(),
+                        "tcp" | "ws" | "httpupgrade" | "grpc" | "xhttp"
+                    )
+                } else {
+                    matches!(f.net.as_str(), "tcp" | "ws" | "httpupgrade")
+                };
+                if !net_ok {
                     lines.push(format!(
                         "# {} skipped: {} transport {} cannot be expressed in Surge",
+                        f.name, n.protocol, f.net
+                    ));
+                    continue;
+                }
+                // grpc authority / extra xhttp headers have no
+                // confirmed Surge key spelling: skip instead of
+                // guessing a key or dropping the value.
+                if (f.net == "grpc" && !transport_authority(n).is_empty())
+                    || (f.net == "xhttp"
+                        && transport_headers(n)
+                            .iter()
+                            .any(|(k, _)| !k.eq_ignore_ascii_case("host")))
+                {
+                    lines.push(format!(
+                        "# {} skipped: {} transport {} headers/authority cannot be expressed in Surge",
                         f.name, n.protocol, f.net
                     ));
                     continue;
@@ -6439,6 +7619,28 @@ fn render_surge_ctx(
                     let headers = surge_ws_headers(n, &f.host);
                     if !headers.is_empty() {
                         parts.push(format!("ws-headers={headers}"));
+                    }
+                } else if f.net == "grpc" {
+                    parts.push("grpc=true".into());
+                    push_kv(&mut parts, "grpc-service-name", &f.service_name);
+                    parts.push(format!(
+                        "grpc-mode={}",
+                        if transport_multi_mode(n) { "multi" } else { "gun" }
+                    ));
+                } else if f.net == "xhttp" {
+                    parts.push("xhttp=true".into());
+                    push_kv(
+                        &mut parts, "xhttp-path",
+                        if f.path.is_empty() { "/" } else { &f.path },
+                    );
+                    push_kv(&mut parts, "xhttp-host", &f.host);
+                    if let Some(mode) = value_str(&n.transport, &["mode"]) {
+                        if matches!(
+                            mode,
+                            "auto" | "packet-up" | "stream-up" | "stream-one"
+                        ) {
+                            push_kv(&mut parts, "xhttp-mode", mode);
+                        }
                     }
                 }
                 parts.push(format!("udp-relay={}", node_udp_enabled(n)));
@@ -6574,7 +7776,8 @@ fn render_surge_ctx(
                 format!("{} = anytls, {}, {}", f.name, f.server, f.port)
             }
             "shadowsocks" => {
-                let method = sanitize_surge_token(&node_ss_method(n));
+                let method = text_ss_method(n, "surge")
+                    .unwrap_or_else(|| node_ss_method(n));
                 push_kv(&mut parts, "encrypt-method", &method);
                 push_kv(&mut parts, "password", &f.pwd);
                 // simple-obfs -> Surge obfs params (any stored
@@ -7065,11 +8268,13 @@ fn render_loon_ctx(
                 push_transport(&mut parts);
                 push_tls(&mut parts);
                 push_kv(&mut parts, "flow", valid_vless_flow(n).unwrap_or(""));
-                let pbk = sanitize_kv_value(node_public_key(n));
-                if !pbk.is_empty() {
-                    parts.push(format!("public-key=\"{pbk}\""));
+                if node_is_reality(n) {
+                    let pbk = sanitize_kv_value(node_public_key(n));
+                    if !pbk.is_empty() {
+                        parts.push(format!("public-key=\"{pbk}\""));
+                    }
+                    push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
                 }
-                push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
                 parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!("{} = vless, {}, {}, {}", f.name, f.server, f.port, quoted(&f.uuid))
             }
@@ -7137,7 +8342,8 @@ fn render_loon_ctx(
                 format!("{} = trojan, {}, {}, {}", f.name, f.server, f.port, quoted(&f.pwd))
             }
             "shadowsocks" => {
-                let method = sanitize_surge_token(&node_ss_method(n));
+                let method = text_ss_method(n, "loon")
+                    .unwrap_or_else(|| node_ss_method(n));
                 // simple-obfs -> Loon obfs-name/host/uri (any stored
                 // representation); unsupported plugins were skipped
                 // by text_ss_skip instead of being dropped silently.
@@ -7200,9 +8406,8 @@ fn render_loon_ctx(
                 if let Some(down) = hy2_download_mbps(n) {
                     parts.push(format!("download-bandwidth={down}"));
                 }
-                if let Some(up) = value_bandwidth_mbps(&n.settings, &["up", "upMbps", "up_mbps", "up-mbps", "uploadBandwidth", "upload-bandwidth", "upload_bandwidth"]) {
-                    parts.push(format!("upload-bandwidth={up}"));
-                }
+                // Loon hy2 has download-bandwidth only; an
+                // upload-bandwidth key is undocumented there.
                 parts.extend(loon_pin_parts(n));
                 parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!(
@@ -7259,51 +8464,55 @@ fn render_loon_ctx(
             }
             "socks" => {
                 parts.push(format!("udp={}", node_udp_enabled(n)));
-                format!(
-                    "{} = socks5, {}, {}, {}, {}",
-                    f.name,
-                    f.server,
-                    f.port,
-                    f.username,
-                    quoted(&f.pwd)
-                )
+                // Username/password are optional positionals:
+                // omit both when unauthenticated instead of
+                // emitting empty fields / invented credentials.
+                if f.username.is_empty() && f.pwd.is_empty() {
+                    format!("{} = socks5, {}, {}", f.name, f.server, f.port)
+                } else {
+                    format!(
+                        "{} = socks5, {}, {}, {}, {}",
+                        f.name,
+                        f.server,
+                        f.port,
+                        f.username,
+                        quoted(&f.pwd)
+                    )
+                }
             }
             "http" => {
-                push_tls(&mut parts);
-                format!(
-                    "{} = http, {}, {}, {}, {}",
-                    f.name,
-                    f.server,
-                    f.port,
-                    f.username,
-                    quoted(&f.pwd)
-                )
+                // TLS http is the https type in Loon (sni /
+                // skip-cert-verify / pin keys, no over-tls).
+                if f.tls {
+                    if !f.sni.is_empty() {
+                        parts.push(format!("sni={}", f.sni));
+                    }
+                    if f.insecure {
+                        parts.push("skip-cert-verify=true".into());
+                    }
+                    parts.extend(loon_pin_parts(n));
+                }
+                let ty = if f.tls { "https" } else { "http" };
+                if f.username.is_empty() && f.pwd.is_empty() {
+                    format!("{} = {ty}, {}, {}", f.name, f.server, f.port)
+                } else {
+                    format!(
+                        "{} = {ty}, {}, {}, {}, {}",
+                        f.name,
+                        f.server,
+                        f.port,
+                        f.username,
+                        quoted(&f.pwd)
+                    )
+                }
             }
             "mieru" => {
-                if let Some(range) =
-                    value_str(&n.settings, &["portRange", "port-range", "port_range"])
-                {
-                    parts.push(format!("port-range={range}"));
-                }
-                if let Some(pattern) =
-                    mieru_traffic_pattern_string(&n.settings).flatten()
-                {
-                    if pattern.contains([',', '"']) || has_control(&pattern) {
-                        lines.push(format!(
-                            "# {} skipped: mieru traffic-pattern cannot be expressed in Loon",
-                            f.name
-                        ));
-                        continue;
-                    }
-                    parts.push(format!("traffic-pattern={pattern}"));
-                }
-                if let Some(mux) = mieru_multiplexing(&n.settings) {
-                    parts.push(format!("multiplexing={mux}"));
-                }
-                if let Some(hs) = mieru_handshake_mode(&n.settings) {
-                    parts.push(format!("handshake-mode={hs}"));
-                }
-                parts.push(format!("udp={}", f.net == "udp"));
+                // udp= is UDP relay over the TCP carrier (the
+                // node's udp setting), not the carrier itself;
+                // net=udp / port-range / pattern / multiplexing /
+                // handshake-mode nodes were skipped in
+                // text_skip_reason (no documented Loon keys).
+                parts.push(format!("udp={}", node_udp_enabled(n)));
                 format!(
                     "{} = mieru, {}, {}, {}, {}",
                     f.name,
@@ -7430,6 +8639,28 @@ fn render_loon_ctx(
     lines.join("\n")
 }
 
+/// Reality public key in QX `reality-base64-pubkey` form:
+/// stored keys are base64url (share-link spelling); QX wants
+/// standard base64 of the same 32 bytes.
+fn qx_reality_pubkey(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    for engine in [
+        &general_purpose::URL_SAFE_NO_PAD,
+        &general_purpose::URL_SAFE,
+        &general_purpose::STANDARD,
+    ] {
+        if let Ok(bytes) = engine.decode(raw) {
+            if bytes.len() == 32 {
+                return Some(general_purpose::STANDARD.encode(bytes));
+            }
+        }
+    }
+    None
+}
+
 /// Quantumult X server list:
 /// `protocol=server:port, key=value, ..., tag=Name`.
 fn render_qx_ctx(
@@ -7453,9 +8684,9 @@ fn render_qx_ctx(
     }
     for (n, name) in nodes.iter().zip(names.iter()) {
         // QX has no VLESS Encryption; Reality needs its key.
-        // QX has no TUIC format and no VMess/Trojan Reality
-        // (VLESS Reality is supported); a hysteria2 obfs type we
-        // cannot name must not degrade.
+        // QX has no TUIC format; VMess/VLESS/Trojan Reality is
+        // supported (reality-base64-pubkey/reality-hex-shortid).
+        // A hysteria2 obfs type we cannot name must not degrade.
         if let Some(version) = shadowtls_invalid_version(n) {
             lines.push(format!(
                 "# {} skipped: Quantumult X cannot express shadow-tls version {version}",
@@ -7467,7 +8698,6 @@ fn render_qx_ctx(
             || node_reality_missing_pbk(n)
             || text_ss_skip(n, "qx")
             || n.protocol == "tuic"
-            || (matches!(n.protocol.as_str(), "vmess" | "trojan") && node_is_reality(n))
             || (n.protocol == "hysteria2" && !hy2_obfs_supported(n))
         {
             lines.push(format!(
@@ -7505,35 +8735,49 @@ fn render_qx_ctx(
         let sanitized_base = f.name.clone();
         f.name = dedupe_display_name(&sanitized_base, &mut used_text_names, &text_reserved);
         let mut parts: Vec<String> = Vec::new();
-        // QX obfs= encodes the transport+TLS combination.
-        let qx_obfs = |f: &NodeFields| -> &'static str {
-            match (f.net.as_str(), f.tls) {
-                ("ws", true) => "wss",
-                ("ws", false) => "ws",
-                (_, true) => "over-tls",
-                _ => "",
+        // QX TLS/Reality forms (official sample.conf):
+        // - vmess/vless/ss over TLS: obfs=over-tls, obfs-host=SNI
+        // - wss: obfs=wss, obfs-host is BOTH the TLS handshake
+        //   name and the Host header (host != SNI cannot be
+        //   expressed and skips in the arms below)
+        // - trojan/anytls/socks/http TCP TLS: over-tls=true,
+        //   tls-host=SNI; trojan wss: only obfs=wss/host/uri
+        // - Reality replaces standard TLS when
+        //   reality-base64-pubkey is present (+ reality-hex-shortid)
+        // - pin: tls-verification=true + tls-cert-sha256 /
+        //   tls-pubkey-sha256 (pubkey wins when both set)
+        let reality = node_is_reality(n);
+        let pin_parts = qx_pin_parts(n);
+        let has_pin = !pin_parts.is_empty();
+        let push_verification = |parts: &mut Vec<String>, always: bool| {
+            if reality {
+                return;
+            }
+            if has_pin {
+                parts.push("tls-verification=true".into());
+                parts.extend(pin_parts.iter().cloned());
+            } else if f.insecure {
+                parts.push("tls-verification=false".into());
+            } else if always {
+                parts.push("tls-verification=true".into());
             }
         };
-        let push_tls = |parts: &mut Vec<String>| {
-            if f.tls {
-                if !f.sni.is_empty() {
-                    parts.push(format!("tls-host={}", f.sni));
+        let push_reality = |parts: &mut Vec<String>| {
+            if reality {
+                if let Some(pbk) = qx_reality_pubkey(node_public_key(n)) {
+                    parts.push(format!("reality-base64-pubkey={pbk}"));
                 }
-                parts.push(format!(
-                    "tls-verification={}",
-                    if f.insecure { "false" } else { "true" }
-                ));
-            }
-        };
-        let push_ws = |parts: &mut Vec<String>| {
-            if f.net == "ws" {
-                if !f.host.is_empty() {
-                    parts.push(format!("obfs-host={}", f.host));
+                let sid = node_short_id(n).trim();
+                if !sid.is_empty() {
+                    parts.push(format!("reality-hex-shortid={sid}"));
                 }
-                let path = if f.path.is_empty() { "/" } else { &f.path };
-                parts.push(format!("obfs-uri={path}"));
             }
         };
+        let wss_host_conflict = f.net == "ws"
+            && f.tls
+            && !f.host.is_empty()
+            && !f.sni.is_empty()
+            && !f.host.eq_ignore_ascii_case(&f.sni);
         let addr = if f.server.contains(':') && !f.server.starts_with('[') {
             format!("[{}]:{}", f.server, f.port)
         } else {
@@ -7549,14 +8793,35 @@ fn render_qx_ctx(
                     ));
                     continue;
                 }
+                if wss_host_conflict {
+                    lines.push(format!(
+                        "# {} skipped: Quantumult X wss obfs-host cannot differ from SNI",
+                        f.name
+                    ));
+                    continue;
+                }
                 parts.push("method=none".into());
                 push_kv(&mut parts, "password", &f.uuid);
-                push_kv(&mut parts, "obfs", qx_obfs(&f));
-                push_ws(&mut parts);
-                push_tls(&mut parts);
+                if f.net == "ws" {
+                    parts.push(
+                        if f.tls { "obfs=wss".into() } else { "obfs=ws".into() },
+                    );
+                    let host = if !f.host.is_empty() { &f.host } else { &f.sni };
+                    push_kv(&mut parts, "obfs-host", host);
+                    push_kv(
+                        &mut parts, "obfs-uri",
+                        if f.path.is_empty() { "/" } else { &f.path },
+                    );
+                    if f.tls {
+                        push_verification(&mut parts, false);
+                    }
+                } else if f.tls {
+                    parts.push("obfs=over-tls".into());
+                    push_kv(&mut parts, "obfs-host", &f.sni);
+                    push_verification(&mut parts, true);
+                }
+                push_reality(&mut parts);
                 push_kv(&mut parts, "vless-flow", valid_vless_flow(n).unwrap_or(""));
-                push_kv(&mut parts, "public-key", &sanitize_kv_value(node_public_key(n)));
-                push_kv(&mut parts, "short-id", &sanitize_kv_value(node_short_id(n)));
                 parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("vless={addr}")
             }
@@ -7605,11 +8870,34 @@ fn render_qx_ctx(
                     ));
                     continue;
                 }
+                if wss_host_conflict {
+                    lines.push(format!(
+                        "# {} skipped: Quantumult X wss obfs-host cannot differ from SNI",
+                        f.name
+                    ));
+                    continue;
+                }
                 parts.push(format!("method={method}"));
                 push_kv(&mut parts, "password", &f.uuid);
-                push_kv(&mut parts, "obfs", qx_obfs(&f));
-                push_ws(&mut parts);
-                push_tls(&mut parts);
+                if f.net == "ws" {
+                    parts.push(
+                        if f.tls { "obfs=wss".into() } else { "obfs=ws".into() },
+                    );
+                    let host = if !f.host.is_empty() { &f.host } else { &f.sni };
+                    push_kv(&mut parts, "obfs-host", host);
+                    push_kv(
+                        &mut parts, "obfs-uri",
+                        if f.path.is_empty() { "/" } else { &f.path },
+                    );
+                    if f.tls {
+                        push_verification(&mut parts, false);
+                    }
+                } else if f.tls {
+                    parts.push("obfs=over-tls".into());
+                    push_kv(&mut parts, "obfs-host", &f.sni);
+                    push_verification(&mut parts, true);
+                }
+                push_reality(&mut parts);
                 // alterId=64 is the legacy (non-AEAD) header,
                 // expressed as aead=false; alterId=0 is the AEAD
                 // default and needs no key. Other values were
@@ -7628,15 +8916,38 @@ fn render_qx_ctx(
                     ));
                     continue;
                 }
+                if wss_host_conflict {
+                    lines.push(format!(
+                        "# {} skipped: Quantumult X wss obfs-host cannot differ from SNI",
+                        f.name
+                    ));
+                    continue;
+                }
                 push_kv(&mut parts, "password", &f.pwd);
-                push_kv(&mut parts, "obfs", qx_obfs(&f));
-                push_ws(&mut parts);
-                push_tls(&mut parts);
+                if f.net == "ws" {
+                    // Trojan WSS: only obfs=wss + host/uri (no
+                    // over-tls/tls-host); verification only when
+                    // insecure or pinned.
+                    parts.push("obfs=wss".into());
+                    let host = if !f.host.is_empty() { &f.host } else { &f.sni };
+                    push_kv(&mut parts, "obfs-host", host);
+                    push_kv(
+                        &mut parts, "obfs-uri",
+                        if f.path.is_empty() { "/" } else { &f.path },
+                    );
+                    push_verification(&mut parts, false);
+                } else {
+                    parts.push("over-tls=true".into());
+                    push_kv(&mut parts, "tls-host", &f.sni);
+                    push_verification(&mut parts, true);
+                }
+                push_reality(&mut parts);
                 parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("trojan={addr}")
             }
             "shadowsocks" => {
-                let method = sanitize_surge_token(&node_ss_method(n));
+                let method = text_ss_method(n, "qx")
+                    .unwrap_or_else(|| node_ss_method(n));
                 push_kv(&mut parts, "method", &method);
                 push_kv(&mut parts, "password", &f.pwd);
                 // simple-obfs -> QX obfs=http|tls + host/uri (any
@@ -7647,13 +8958,19 @@ fn render_qx_ctx(
                     push_kv(&mut parts, "obfs", &sanitize_kv_value(&mode));
                     push_kv(&mut parts, "obfs-host", &sanitize_kv_value(&host));
                     push_kv(&mut parts, "obfs-uri", &sanitize_kv_value(&path));
+                } else if f.tls {
+                    parts.push("obfs=over-tls".into());
+                    push_kv(&mut parts, "obfs-host", &f.sni);
+                    push_verification(&mut parts, true);
+                    push_reality(&mut parts);
                 }
                 parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("shadowsocks={addr}")
             }
             "hysteria2" => {
                 push_kv(&mut parts, "password", &f.pwd);
-                push_tls(&mut parts);
+                push_kv(&mut parts, "tls-host", &f.sni);
+                push_verification(&mut parts, true);
                 let (_, obfs_pwd) = node_obfs(n);
                 if let Some(Some(key)) = hy2_obfs_text_key(n) {
                     push_kv(&mut parts, key, &sanitize_kv_value(&obfs_pwd));
@@ -7666,11 +8983,7 @@ fn render_qx_ctx(
                 if let Some(down) = hy2_download_mbps(n) {
                     parts.push(format!("download-bandwidth={down}"));
                 }
-                if let Some(up) =
-                    value_bandwidth_mbps(&n.settings, &["up", "upMbps", "up_mbps", "up-mbps", "uploadBandwidth", "upload-bandwidth", "upload_bandwidth"])
-                {
-                    parts.push(format!("upload-bandwidth={up}"));
-                }
+                // QX hy2 has download-bandwidth only.
                 if let Some((lo, _hi)) = node_hop_interval(n) {
                     parts.push(format!("port-hopping-interval={lo}"));
                 }
@@ -7680,43 +8993,40 @@ fn render_qx_ctx(
             "anytls" => {
                 push_kv(&mut parts, "password", &f.pwd);
                 parts.push("over-tls=true".into());
-                push_tls(&mut parts);
+                push_kv(&mut parts, "tls-host", &f.sni);
+                push_verification(&mut parts, true);
+                push_reality(&mut parts);
                 parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("anytls={addr}")
             }
-            "snell" => {
-                push_kv(&mut parts, "psk", &f.pwd);
-                parts.push(format!("version={}", snell_version(&n.settings)));
-                if snell_version(&n.settings) == 6 {
-                    if let Some(mode) = snell_mode(&n.settings) {
-                        if mode != "default" {
-                            parts.push(format!("mode={mode}"));
-                        }
-                    }
+            "mieru" => {
+                // QX mieru (official sample.conf): username/
+                // password, over-tls for the TLS form, UDP relay
+                // needs udp-relay + udp-over-tcp together.
+                push_kv(&mut parts, "username", &f.username);
+                push_kv(&mut parts, "password", &f.pwd);
+                if f.tls {
+                    parts.push("over-tls=true".into());
+                    push_kv(&mut parts, "tls-host", &f.sni);
+                    push_verification(&mut parts, true);
+                    push_reality(&mut parts);
                 }
-                let (obfs_ty, _) = node_obfs(n);
-                push_kv(&mut parts, "obfs", &sanitize_kv_value(&obfs_ty));
-                push_kv(
-                    &mut parts, "obfs-host",
-                    &sanitize_kv_value(
-                        value_str(&n.settings, &["obfsHost", "obfs-host"]).unwrap_or(""),
-                    ),
-                );
-                push_kv(
-                    &mut parts, "obfs-uri",
-                    &sanitize_kv_value(
-                        value_str(&n.settings, &["obfsUri", "obfs-uri"]).unwrap_or(""),
-                    ),
-                );
-                parts.push(format!("udp-relay={}", node_udp_enabled(n)));
-                format!("snell={addr}")
+                if node_udp_enabled(n) {
+                    parts.push("udp-relay=true".into());
+                    parts.push("udp-over-tcp=true".into());
+                } else {
+                    parts.push("udp-relay=false".into());
+                }
+                format!("mieru={addr}")
             }
             "socks" => {
                 push_kv(&mut parts, "username", &f.username);
                 push_kv(&mut parts, "password", &f.pwd);
                 if f.tls {
                     parts.push("over-tls=true".into());
-                    push_tls(&mut parts);
+                    push_kv(&mut parts, "tls-host", &f.sni);
+                    push_verification(&mut parts, true);
+                    push_reality(&mut parts);
                 }
                 parts.push(format!("udp-relay={}", node_udp_enabled(n)));
                 format!("socks5={addr}")
@@ -7726,7 +9036,9 @@ fn render_qx_ctx(
                 push_kv(&mut parts, "password", &f.pwd);
                 if f.tls {
                     parts.push("over-tls=true".into());
-                    push_tls(&mut parts);
+                    push_kv(&mut parts, "tls-host", &f.sni);
+                    push_verification(&mut parts, true);
+                    push_reality(&mut parts);
                 }
                 format!("http={addr}")
             }
@@ -7881,13 +9193,10 @@ mod tests {
         assert!(yaml.contains("private-key: CLIENT_PRIV"), "{yaml}");
         assert!(yaml.contains("public-key: SERVER_PUB"), "{yaml}");
         assert!(!yaml.contains("SERVER_PRIV"), "{yaml}");
-        // Naive is skipped with an explicit comment, never
-        // emitted as a proxy mihomo would reject.
-        assert!(yaml.contains("# Naive skipped: naive cannot be expressed in mihomo"), "{yaml}");
-        assert!(!yaml.contains("type: naive"), "{yaml}");
+        // mihomo >= 1.19.36 supports naive; emitted natively.
+        assert!(yaml.contains("type: naive"), "{yaml}");
         assert!(yaml.contains("version: 6"), "{yaml}");
-        // Preview of an unsupported protocol is empty, not invalid YAML.
-        assert_eq!(render_mihomo_proxy_yaml(&naive, None, None, None), "");
+        assert!(render_mihomo_proxy_yaml(&naive, None, None, None).contains("type: naive"));
     }
 
     #[test]
@@ -8301,15 +9610,10 @@ mod tests {
         let (qx_rich, _) = render_subscription_body(&nodes, "qx", None, None, Some("sub-1"));
         assert!(qx_rich.contains("# VL skipped"), "{qx_rich}");
         let (qx, _) = render_subscription_body(&text_nodes, "qx", None, None, Some("sub-1"));
-        assert!(qx.contains("vless=1.2.3.4:443"), "{qx}");
-        assert!(qx.contains("obfs=wss"), "{qx}");
-        assert!(qx.contains("obfs-host=ws.example.com"), "{qx}");
-        assert!(qx.contains("tls-host=cdn.example.com"), "{qx}");
-        assert!(qx.contains("tls-verification=false"), "{qx}");
-        // Rich vless is ws+vision: flow is dropped, node kept.
-        assert!(!qx.contains("vless-flow"), "{qx}");
-        assert!(qx.contains("tag=VL"), "{qx}");
-        assert!(qx.contains("vmess=1.2.3.4:443"), "{qx}");
+        // QX wss obfs-host is both TLS name and Host header:
+        // host != SNI cannot be expressed, both nodes skip.
+        assert!(qx.contains("# VL skipped: Quantumult X wss obfs-host cannot differ from SNI"), "{qx}");
+        assert!(qx.contains("# VM skipped: Quantumult X wss obfs-host cannot differ from SNI"), "{qx}");
         assert!(qx.contains("hysteria2=1.2.3.4:443"), "{qx}");
         assert!(qx.contains("socks5=1.2.3.4:443"), "{qx}");
         assert!(qx.contains("username=sub-1"), "{qx}");
@@ -8966,8 +10270,13 @@ mod tests {
             assert!(surge.contains("udp-relay=false"), "{proto} {surge}");
             assert!(!surge.contains("udp-relay=true"), "{proto} {surge}");
             let qx = body(&[n.clone()], "qx");
-            assert!(qx.contains("udp-relay=false"), "{proto} {qx}");
-            assert!(!qx.contains("udp-relay=true"), "{proto} {qx}");
+            if proto == "snell" {
+                // QX has no snell format at all.
+                assert!(qx.contains("# NOUDP skipped"), "{qx}");
+            } else {
+                assert!(qx.contains("udp-relay=false"), "{proto} {qx}");
+                assert!(!qx.contains("udp-relay=true"), "{proto} {qx}");
+            }
         }
         for proto in ["vmess", "trojan", "anytls", "snell", "socks"] {
             let mut n = sample_node("NOUDP", proto, "JP");
@@ -9013,7 +10322,7 @@ mod tests {
         // TLS trusts a certificate, not a pin): skipped, not
         // emitted un-pinned.
         let mut pinned = n.clone();
-        pinned.security["certFingerprint"] = json!("AA:BB");
+        pinned.security["certFingerprint"] = json!("AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA");
         assert!(!body(&[pinned], "singbox").contains("\"NAIVE\""));
         let doc: Value = serde_json::from_str(&body(&[n.clone()], "singbox")).unwrap();
         let o = doc["outbounds"].as_array().unwrap().iter()
@@ -9309,14 +10618,14 @@ mod tests {
         naive.settings = json!({ "username": "alice", "password": "p1" });
         naive.security = json!({
             "type": "tls", "sni": "cdn.example.com",
-            "fingerprint": "firefox", "certFingerprint": "AA:BB"
+            "fingerprint": "firefox", "certFingerprint": "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA"
         });
         let stash = body(&[naive.clone()], "stash");
         assert!(stash.contains("type: naive"), "{stash}");
-        assert!(stash.contains("server-cert-fingerprint: AA:BB"), "{stash}");
+        assert!(stash.contains("server-cert-fingerprint: AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA"), "{stash}");
         assert!(stash.contains("client-fingerprint: firefox"), "{stash}");
         assert!(!stash.contains("\n    fingerprint:"), "{stash}");
-        assert!(body(&[naive], "clash").contains("# NV skipped"));
+        assert!(body(&[naive], "clash").contains("# NV skipped")); // fp+pin cannot ride mihomo naive
         // Reality support key is documented in Stash
         // reality-opts too: emitted in both dialects.
         let vl = sample_node("VL", "vless", "JP");
@@ -9348,20 +10657,17 @@ mod tests {
         dialer.settings = json!({ "password": "p1", "dialerProxy": "RELAY" });
         dialer.security = json!({ "type": "tls", "sni": "cdn.example.com" });
         let stash = body(&[relay.clone(), dialer.clone()], "stash");
-        assert!(stash.contains("# DIAL skipped"), "{stash}");
-        assert!(!stash.contains("dialer-proxy:"), "{stash}");
+        assert!(stash.contains("dialer-proxy: RELAY"), "{stash}");
         assert!(stash.contains("RELAY"), "{stash}");
         assert!(body(&[relay.clone(), dialer.clone()], "clash")
             .contains("dialer-proxy: RELAY"));
-        // Chain landing skips in Stash, relay emits, no chain groups.
+        // Chain landing dials via dialer-proxy in Stash too.
         let mut landing = sample_node("LAND", "trojan", "JP");
         landing.security = json!({ "type": "tls", "sni": "cdn.example.com" });
         landing.extra = json!({ "_chainRole": "landing" });
         relay.extra = json!({ "_chainRole": "relay" });
         let stash = body(&[relay, landing], "stash");
-        assert!(stash.contains("# LAND skipped"), "{stash}");
-        assert!(!stash.contains("中转节点"), "{stash}");
-        assert!(!stash.contains("落地节点"), "{stash}");
+        assert!(stash.contains("dialer-proxy: 中转节点"), "{stash}");
     }
 
     #[test]
@@ -9644,11 +10950,28 @@ fn expand_builder_rules(builder: &Value) -> Vec<ExpandedRule> {
                 if !seen_categories.insert(value.clone()) { continue; }
                 let Some(cat) = category(&value) else { continue };
                 let dest = if service { cat.name.to_string() } else { target };
-                for d in cat.domains {
-                    out.push(ExpandedRule { kind: "DOMAIN-SUFFIX", value: d.to_string(), target: dest.clone() });
+                if cat.key == "noncn" {
+                    // 国外代理 is the catch-all: it becomes the
+                    // profile FINAL/MATCH destination instead of
+                    // an orphan service group no rule points at.
+                    out.push(ExpandedRule { kind: "FINAL", value: String::new(), target: dest });
+                    continue;
                 }
+                let mut expanded: Vec<ExpandedRule> = cat.domains.iter()
+                    .map(|d| ExpandedRule { kind: "DOMAIN-SUFFIX", value: d.to_string(), target: dest.clone() })
+                    .collect();
                 if let Some(g) = cat.geoip {
-                    out.push(ExpandedRule { kind: "GEOIP", value: g.into(), target: dest });
+                    expanded.push(ExpandedRule { kind: "GEOIP", value: g.into(), target: dest });
+                }
+                if cat.key == "private" {
+                    // LAN/private must win over every other
+                    // category (a CN geoip or domain rule must
+                    // not capture local traffic first).
+                    let mut front = expanded;
+                    front.append(&mut out);
+                    out = front;
+                } else {
+                    out.extend(expanded);
                 }
             }
             "domain" => out.push(ExpandedRule { kind: "DOMAIN", value, target }),
@@ -9748,6 +11071,23 @@ fn validate_builder(kind: &str, builder: &Value) -> Result<Vec<String>, String> 
         check_target(final_target, false)?;
     }
     for r in builder_rules(builder) {
+        // Custom rules were silently dropped when invalid;
+        // surface them at save/check time instead.
+        let ty = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let value = r.get("value").and_then(|v| v.as_str()).unwrap_or("").trim();
+        match ty {
+            "category" => {
+                if category(value).is_none() {
+                    return Err(format!("模板规则类别不存在: {value}"));
+                }
+            }
+            "domain" | "domain_suffix" | "domain_keyword" | "ip_cidr" => {
+                if !valid_builder_rule_value(ty, value) {
+                    return Err(format!("模板规则值无效: {ty} {value}"));
+                }
+            }
+            _ => return Err(format!("模板规则类型无效: {ty}")),
+        }
         let Some(target) = r.get("target").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -9774,7 +11114,9 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
         .filter(|t| valid_group_name(t))
         .unwrap_or(MAIN_GROUP)
         .to_string();
-    let final_dest = if builder_service_groups(builder) { FINAL_GROUP.to_string() } else { final_target.clone() };
+    let final_dest = rules.iter().find(|r| r.kind == "FINAL")
+        .map(|r| r.target.clone())
+        .unwrap_or_else(|| if builder_service_groups(builder) { FINAL_GROUP.to_string() } else { final_target.clone() });
     let group_names = validate_builder(kind, builder)?;
     match kind {
         "clash" | "stash" => {
@@ -9811,7 +11153,7 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
                 if !icon.is_empty() { grp["icon"] = json!(icon); }
                 pg.push(grp);
             }
-            let mut rule_strs: Vec<Value> = rules.iter().map(|r| {
+            let mut rule_strs: Vec<Value> = rules.iter().filter(|r| r.kind != "FINAL").map(|r| {
                 if r.kind == "GEOIP" && r.value == "LAN" {
                     json!(format!("GEOIP,LAN,{},no-resolve", r.target))
                 } else {
@@ -9890,25 +11232,32 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
                 "auto_detect_interface": true,
                 "default_domain_resolver": "local",
             });
-            if !geoip_codes.is_empty() {
-                route_obj["rule_set"] = json!(geoip_codes
-                    .iter()
-                    .map(|code| json!({
-                        "tag": format!("geoip-{code}"),
-                        "type": "remote",
-                        "format": "binary",
-                        "url": format!("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{code}.srs"),
-                        "download_detour": MAIN_GROUP,
-                    }))
-                    .collect::<Vec<_>>());
-            }
-            let doc = json!({
+            let mut doc = json!({
                 "log": {"level": "info"},
                 "dns": {"servers": [{"tag": "local", "type": "local"}], "final": "local"},
                 "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080}],
                 "outbounds": outbounds,
                 "route": route_obj,
             });
+            if !geoip_codes.is_empty() {
+                // download_detour is removed in sing-box 1.16;
+                // the 1.14+ form is http_clients + http_client.
+                doc["http_clients"] = json!([{
+                    "tag": "rule-set-download",
+                    "detour": MAIN_GROUP,
+                }]);
+                doc["route"]["default_http_client"] = json!("rule-set-download");
+                doc["route"]["rule_set"] = json!(geoip_codes
+                    .iter()
+                    .map(|code| json!({
+                        "tag": format!("geoip-{code}"),
+                        "type": "remote",
+                        "format": "binary",
+                        "url": format!("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{code}.srs"),
+                        "http_client": "rule-set-download",
+                    }))
+                    .collect::<Vec<_>>());
+            }
             serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
         }
         "surge" => {
@@ -9941,7 +11290,7 @@ pub fn builder_to_content(kind: &str, builder: &Value) -> Result<String, String>
             }
             lines.push(String::new());
             lines.push("[Rule]".into());
-            for r in &rules {
+            for r in rules.iter().filter(|r| r.kind != "FINAL") {
                 let kind = match r.kind { "IP-CIDR6" => "IP-CIDR6", k => k };
                 lines.push(format!("{kind},{},{}", r.value, r.target));
             }
@@ -11181,6 +12530,52 @@ pub fn apply_template_pipeline(
                 let target = prune_redirect_target(&group_names, "DIRECT");
                 doc["rules"] = json!([format!("MATCH,{target}")]);
             }
+            // include-all expands natively in mihomo over EVERY
+            // proxy, including info placeholders and hidden
+            // chain relays. Expand it explicitly here over the
+            // visible node names only (honoring filter /
+            // exclude-filter), so placeholders and relays never
+            // become selectable members.
+            {
+                let hidden: HashSet<String> = ctx.info_names.iter().cloned()
+                    .chain(nodes.iter()
+                        .filter(|n| ctx.chain_hide_relays && chain_role(n) == "relay")
+                        .map(|n| n.name.clone()))
+                    .collect();
+                let visible: Vec<String> = doc["proxies"].as_array().cloned().unwrap_or_default()
+                    .iter()
+                    .filter_map(|p| p.get("name").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                    .filter(|name| !hidden.contains(name))
+                    .collect();
+                if let Some(groups) = doc.get_mut("proxy-groups").and_then(|v| v.as_array_mut()) {
+                    for g in groups.iter_mut() {
+                        if g.get("include-all").and_then(|v| v.as_bool()) != Some(true) {
+                            continue;
+                        }
+                        let filter = g.get("filter").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let exclude = g.get("exclude-filter").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let mut picked = filter_names(&visible, &filter).unwrap_or_default();
+                        if !exclude.is_empty() {
+                            if let Ok(re) = compile_bounded_regex(&exclude).ok_or(()) {
+                                picked.retain(|name| !re.is_match(name));
+                            }
+                        }
+                        if let Some(obj) = g.as_object_mut() {
+                            let mut members: Vec<Value> = obj.get("proxies")
+                                .and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                            for name in picked {
+                                if !members.iter().any(|m| m.as_str() == Some(name.as_str())) {
+                                    members.push(json!(name));
+                                }
+                            }
+                            obj.insert("proxies".into(), json!(members));
+                            obj.remove("include-all");
+                            obj.remove("filter");
+                            obj.remove("exclude-filter");
+                        }
+                    }
+                }
+            }
             // Empty custom groups (filter matches nothing) are
             // pruned, references redirecting to the main group.
             let prune_comments = prune_clash_empty_groups(&mut doc);
@@ -11198,6 +12593,7 @@ pub fn apply_template_pipeline(
         }
         "singbox" => {
             let mut doc: Value = serde_json::from_str(content).map_err(|e| format!("模板 JSON 解析失败: {e}"))?;
+            if !doc.is_object() { return Err("模板 JSON 顶层必须是对象".into()); }
             // Template outbound tags are valid detour targets.
             let mut ctx = ctx.clone();
             if let Some(outbounds) = doc.get("outbounds").and_then(|v| v.as_array()) {
@@ -11252,11 +12648,20 @@ pub fn apply_template_pipeline(
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
+            // {all} must not include info placeholders or
+            // hidden chain relays.
+            let hidden_tags: HashSet<String> = ctx.info_names.iter().cloned()
+                .chain(nodes.iter()
+                    .filter(|n| ctx.chain_hide_relays && chain_role(n) == "relay")
+                    .map(|n| n.name.clone()))
+                .collect();
             let mut tags: Vec<String> = node_outbounds.iter()
-                .filter_map(|o| o.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+                .filter_map(|o| o.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .filter(|tag| !hidden_tags.contains(tag))
+                .collect();
             for e in &node_endpoints {
                 if let Some(tag) = e.get("tag").and_then(|v| v.as_str()) {
-                    if !tags.iter().any(|t| t == tag) {
+                    if !hidden_tags.contains(tag) && !tags.iter().any(|t| t == tag) {
                         tags.push(tag.to_string());
                     }
                 }
@@ -11568,6 +12973,51 @@ pub fn apply_template_pipeline(
                     }
                 }
             }
+            // include-all-proxies expands over every [Proxy]
+            // line including info placeholders and hidden
+            // relays; expand explicitly over visible names.
+            {
+                let hidden: HashSet<String> = ctx.info_names.iter().cloned()
+                    .chain(nodes.iter()
+                        .filter(|n| ctx.chain_hide_relays && chain_role(n) == "relay")
+                        .map(|n| n.name.clone()))
+                    .collect();
+                let visible: Vec<String> = proxy_lines.iter()
+                    .filter_map(|l| l.split_once('=').map(|(name, _)| name.trim().to_string()))
+                    .filter(|name| !hidden.contains(name))
+                    .collect();
+                let mut section = String::new();
+                for line in out.iter_mut() {
+                    let t = line.trim().to_string();
+                    if t.starts_with('[') && t.ends_with(']') {
+                        section = t;
+                        continue;
+                    }
+                    if !section.eq_ignore_ascii_case("[Proxy Group]")
+                        || !(t.contains("include-all-proxies=1") || t.contains("include-all-proxies=true"))
+                    {
+                        continue;
+                    }
+                    if let Some((name, parts)) = surge_group_parts(&t) {
+                        let filter = parts.iter()
+                            .find_map(|part| part.strip_prefix("policy-regex-filter="))
+                            .unwrap_or("")
+                            .to_string();
+                        let picked = filter_names(&visible, &filter).unwrap_or_default();
+                        let mut next: Vec<String> = Vec::new();
+                        for part in &parts {
+                            if part == "include-all-proxies=1" || part == "include-all-proxies=true" {
+                                next.extend(picked.iter().cloned());
+                            } else if part.starts_with("policy-regex-filter=") {
+                                continue;
+                            } else {
+                                next.push(part.clone());
+                            }
+                        }
+                        *line = format!("{name} = {}", next.join(", "));
+                    }
+                }
+            }
             // Empty custom groups are pruned, references
             // redirecting to the main group.
             prune_surge_empty_groups(&mut out);
@@ -11610,6 +13060,7 @@ pub fn summarize_template(kind: &str, content: &str, node_names: &[String]) -> R
         }
         "singbox" => {
             let doc: Value = serde_json::from_str(content).map_err(|e| format!("JSON 解析失败: {e}"))?;
+            if !doc.is_object() { return Err("JSON 顶层必须是对象".into()); }
             let mut groups = Vec::new();
             for o in doc.get("outbounds").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
                 let ty = o.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -11685,10 +13136,37 @@ pub fn summarize_template(kind: &str, content: &str, node_names: &[String]) -> R
                 continue;
             };
             if !seen.insert(name.to_string()) {
-                warnings.push(format!("模板组名重复: {name}"));
+                return Err(format!("模板组名重复: {name}"));
             }
             if node_names.iter().any(|n| n.trim() == name) {
                 warnings.push(format!("模板组名与节点名相同: {name}"));
+            }
+        }
+    }
+    // Dangling member references: a group member that is
+    // neither another group, a known node, nor a built-in
+    // policy will make clients reject the profile. Warning
+    // (not error) because the template may define its own
+    // proxies/outbounds the summary does not enumerate.
+    {
+        let group_names: HashSet<&str> = groups
+            .iter()
+            .filter_map(|g| g["name"].as_str())
+            .collect();
+        let builtins = ["DIRECT", "REJECT", "direct", "block", "{all}"];
+        for g in &groups {
+            let gname = g["name"].as_str().unwrap_or("");
+            if let Some(members) = g["proxies"].as_array() {
+                for m in members.iter().filter_map(|v| v.as_str()) {
+                    if !group_names.contains(m)
+                        && !builtins.contains(&m)
+                        && !node_names.iter().any(|n| n.trim() == m)
+                    {
+                        warnings.push(format!(
+                            "组 {gname} 引用了不存在的成员: {m}（若为模板自带节点可忽略）"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -11900,10 +13378,12 @@ mod template_tests {
         let mut remote_socks = node("远程SOCKS");
         remote_socks.protocol = "socks".into();
         remote_socks.settings = json!({"password": "upstream-pwd", "username": "upstream-user"});
+        remote_socks.security = json!({"type": "none"});
         set_node_meta(&mut remote_socks, "远程SOCKS", 7, false, "direct", 0);
         let mut own_socks = node("自有SOCKS");
         own_socks.protocol = "socks".into();
         own_socks.settings = json!({"password": "own-pwd", "username": "own-user"});
+        own_socks.security = json!({"type": "none"});
         set_node_meta(&mut own_socks, "自有SOCKS", 0, false, "direct", 0);
         let (body, _) = render_subscription_body(
             &[remote_socks, own_socks], "clash",
@@ -12072,8 +13552,8 @@ mod template_tests {
         for kind in ["clash", "singbox", "surge"] {
             assert!(builder_to_content(kind, &b).is_err(), "{kind}");
         }
-        // With valid groups/targets, poisoned rule *values* are
-        // still dropped at expansion instead of injecting lines.
+        // Poisoned rule values are rejected at validation
+        // instead of being silently dropped at expansion.
         let clean = json!({
             "version": 1, "serviceGroups": true,
             "groups": [
@@ -12092,6 +13572,14 @@ mod template_tests {
             ],
             "final": "节点选择",
         });
+        assert!(builder_to_content("clash", &clean).is_err());
+        let mut clean = clean.clone();
+        clean["rules"] = json!([
+            {"type": "domain", "value": "a.example.com", "target": "香港"},
+            {"type": "domain_keyword", "value": "keyword", "target": "香港"},
+            {"type": "ip_cidr", "value": "10.0.0.0/8", "target": "DIRECT"},
+            {"type": "category", "value": "cn", "target": "DIRECT"},
+        ]);
         let clash = builder_to_content("clash", &clean).unwrap();
         let doc: Value = serde_yaml::from_str(&clash).unwrap();
         let rules: Vec<&str> = doc["rules"].as_array().unwrap()
@@ -12201,7 +13689,7 @@ mod template_tests {
         assert!(yaml.contains("packet-encoding: packetaddr"), "{yaml}");
         assert!(yaml.contains("udp: false"), "{yaml}");
         assert!(yaml.contains("client-fingerprint: firefox"), "{yaml}");
-        assert!(yaml.contains("fingerprint: AA:BB"), "{yaml}");
+        assert!(yaml.contains("fingerprint: AA:BB:CC"), "{yaml}");
         assert!(yaml.contains("support-x25519mlkem768: false"), "{yaml}");
         assert!(yaml.contains("mode: stream-one"), "{yaml}");
 
@@ -12312,7 +13800,7 @@ mod template_tests {
         let surge_relay = plain_node("relay-b", "trojan");
         let (surge, _) =
             render_subscription_body(&[surge_node, surge_relay], "surge", None, None, None);
-        assert!(surge.contains("encrypt-method=chacha20-poly1305"), "{surge}");
+        assert!(surge.contains("encrypt-method=chacha20-ietf-poly1305"), "{surge}");
         assert!(surge.contains("udp-relay=false"), "{surge}");
         assert!(surge.contains("underlying-proxy=relay-b"), "{surge}");
         for fmt in ["loon", "qx"] {
@@ -12597,10 +14085,10 @@ mod template_tests {
         assert!(clash.contains("port-range: 9998-9999"), "{clash}");
         assert!(clash.contains("traffic-pattern: pattern1"), "{clash}");
         assert!(clash.contains("ss-opts:"), "{clash}");
-        // Mihomo has no naive (skipped with a comment); snell
+        // mihomo >= 1.19.36 naive emitted; snell
         // userkey/reuse/mode are expressible and emitted.
-        assert!(clash.contains("# NV skipped"), "{clash}");
-        assert!(!clash.contains("name: NV"), "{clash}");
+        assert!(clash.contains("name: NV"), "{clash}");
+        assert!(clash.contains("type: naive"), "{clash}");
         assert!(clash.contains("name: SN"), "{clash}");
         assert!(clash.contains("userkey: uk1"), "{clash}");
 
@@ -12717,9 +14205,8 @@ mod template_tests {
         let mieru = p2_node(
             "MR",
             "mieru",
-            json!({ "username": "alice", "password": "pw",
-                    "portRange": "9998-9999", "trafficPattern": "pattern1" }),
-            json!({ "type": "udp" }),
+            json!({ "username": "alice", "password": "pw" }),
+            json!({ "type": "tcp" }),
             json!({ "type": "none" }),
         );
         let vmess = p2_node(
@@ -12762,12 +14249,12 @@ mod template_tests {
         assert!(loon.contains("WG = WireGuard"), "{loon}");
         assert!(loon.contains("peers=[{public-key=\"SERVERKEY=\""), "{loon}");
         assert!(loon.contains("MR = mieru"), "{loon}");
-        assert!(loon.contains("traffic-pattern=pattern1"), "{loon}");
+        assert!(loon.contains("\"alice\""), "{loon}");
         let back = parse_import_text(&loon);
         let names: Vec<&str> = back.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["WG", "MR", "VM", "HY"], "{loon}");
         assert_eq!(back[0].settings["peerPrivateKey"], "CLIENTKEY=");
-        assert_eq!(back[1].settings["trafficPattern"], "pattern1");
+        assert_eq!(back[1].settings["username"], "alice");
         assert_eq!(back[1].transport["type"], "udp");
         assert_eq!(back[3].settings["hopInterval"], "30s");
     }
@@ -13094,11 +14581,11 @@ mod template_tests {
             None,
         )
         .unwrap();
-        assert!(out.contains("# NV skipped"), "{out}");
+        assert!(out.contains("type: naive"), "{out}");
         assert!(out.contains("dialer-proxy: 中转节点"), "{out}");
         assert!(out.contains("name: 中转节点"), "{out}");
-        // Stash template: naive emits, landing skips with a
-        // preserved comment, no dialer-proxy anywhere.
+        // Stash template: naive emits and the landing dials
+        // the relay group via dialer-proxy (3.2.5+).
         let out = apply_template(
             "stash",
             content,
@@ -13108,9 +14595,8 @@ mod template_tests {
             None,
         )
         .unwrap();
-        assert!(out.contains("# LAND skipped"), "{out}");
+        assert!(out.contains("dialer-proxy: 中转节点"), "{out}");
         assert!(out.contains("type: naive"), "{out}");
-        assert!(!out.contains("dialer-proxy:"), "{out}");
         // A dialer-proxy naming a template group that does not
         // contain the node is kept, not skipped as missing.
         let mut dialer = node("DIAL");
@@ -13245,12 +14731,7 @@ mod template_tests {
             "{summary}"
         );
         let dup = "proxies: []\nproxy-groups:\n  - {name: A, type: select, proxies: [DIRECT]}\n  - {name: A, type: select, proxies: [DIRECT]}\nrules: [MATCH,A]\n";
-        let summary = summarize_template("clash", dup, &[]).unwrap();
-        assert!(
-            summary["warnings"].as_array().unwrap().iter()
-                .any(|w| w.as_str() == Some("模板组名重复: A")),
-            "{summary}"
-        );
+        assert!(summarize_template("clash", dup, &[]).is_err());
         // And in apply, the node takes the suffix, not the group.
         let out = apply_template("clash", &content, &[node("香港")], None, None, None)
             .unwrap();
@@ -13479,6 +14960,7 @@ mod template_tests {
         landing2.settings = json!({ "password": "p1", "dialerProxy": "LAND" });
         let mut relay = plain_node("RELAY", "naive");
         relay.settings = json!({ "username": "alice", "password": "p1" });
+        relay.security["fingerprint"] = json!("chrome");
         let content = "proxies: []\nproxy-groups:\n  - {name: 节点选择, type: select, proxies: [LAND, LAND2, 中转节点, DIRECT]}\n  - {name: 中转节点, type: select, proxies: [RELAY]}\nrules: [MATCH,节点选择]\n";
         let out = apply_template(
             "clash",
@@ -14238,7 +15720,7 @@ mod template_tests {
             "snell",
             json!({"password": "pw", "version": 4}),
             json!({"type": "tcp"}),
-            json!({"type": "tls", "certFingerprint": "AA:BB"}),
+            json!({"type": "tls", "certFingerprint": "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA"}),
         );
         for fmt in ["clash", "surge", "loon", "qx"] {
             let (body, _) = render_subscription_body(&[snell.clone()], fmt, None, None, None);
@@ -14675,10 +16157,12 @@ mod template_tests {
             "ABEiM0RVZneImaq7zN3u/wARIjNEVWZ3iJmqu8zd7v8="
         );
         assert!(body(&[n.clone()], "loon").contains("tls-pubkey-sha256="));
-        for fmt in ["clash", "surge", "qx"] {
+        for fmt in ["clash", "surge"] {
             let out = body(&[n.clone()], fmt);
             assert!(out.contains("# TJ skipped"), "{fmt}: {out}");
         }
+        // QX spells the SPKI pin (tls-pubkey-sha256).
+        assert!(body(&[n.clone()], "qx").contains("tls-pubkey-sha256="));
         assert!(decoded_base64(&[n]).contains("# TJ skipped"));
         // Stock self-signed node (PEM, no pin fields): both pins
         // derive from the certificate.
@@ -14812,6 +16296,265 @@ mod template_tests {
             yaml.contains("# WG skipped: wireguard keys missing"),
             "{yaml}"
         );
+    }
+
+    // ---- 2026-12-30 subscription audit regression batch ----
+
+    #[test]
+    fn audit_singbox_domain_resolver_and_pure_dns() {
+        let mut vl = plain_node("VL", "vless");
+        vl.settings["dnsStrategy"] = json!("prefer_ipv6");
+        let out = body(&[vl], "singbox");
+        assert!(out.contains("\"domain_resolver\""), "{out}");
+        assert!(out.contains("\"strategy\": \"prefer_ipv6\""), "{out}");
+        assert!(!out.contains("domain_strategy"), "{out}");
+        // Pure-node mode carries minimal DNS + default resolver.
+        assert!(out.contains("\"default_domain_resolver\": \"local\""), "{out}");
+        assert!(out.contains("\"tag\": \"local\""), "{out}");
+        // detour present: resolver not emitted (would be ignored).
+        let mut vl2 = plain_node("VL2", "vless");
+        vl2.settings["dnsStrategy"] = json!("prefer_ipv6");
+        vl2.settings["detour"] = json!("VL");
+        let out2 = body(&[vl2], "singbox");
+        assert!(!out2.contains("\"strategy\": \"prefer_ipv6\""), "{out2}");
+    }
+
+    #[test]
+    fn audit_singbox_http_client_rule_set() {
+        let vl = plain_node("VL", "vless");
+        let opts = json!({"rules": true, "ruleGroups": ["cn"]}).to_string();
+        let (out, _) = render_subscription_body_pipeline(&[vl], "singbox", None, None, None, &opts, None);
+        assert!(!out.contains("download_detour"), "{out}");
+        assert!(out.contains("http_clients"), "{out}");
+        assert!(out.contains("rule-set-download"), "{out}");
+    }
+
+    #[test]
+    fn audit_mihomo_ss_restls_plugin_and_socks_skip() {
+        let mut ss = plain_node("SS", "shadowsocks");
+        ss.settings = json!({"method": "aes-256-gcm", "password": "p1"});
+        ss.security = json!({
+            "type": "none", "sni": "cdn.example.com",
+            "restls": {"password": "rp", "script": "250?100<1,350~100"}
+        });
+        let yaml = body(&[ss], "clash");
+        assert!(yaml.contains("plugin: restls"), "{yaml}");
+        assert!(yaml.contains("restls-script:"), "{yaml}");
+        assert!(!yaml.contains("restls-opts"), "{yaml}");
+        let mut socks = plain_node("SK", "socks");
+        socks.security = json!({"type": "tls", "sni": "other.example.com"});
+        let yaml = body(&[socks], "clash");
+        assert!(yaml.contains("# SK skipped"), "{yaml}");
+    }
+
+    #[test]
+    fn audit_mihomo_naive_arm_and_version_gate() {
+        let mut naive = plain_node("NV", "naive");
+        naive.settings = json!({"username": "u", "password": "p", "protocol": "quic"});
+        naive.security = json!({"type": "tls", "sni": "cdn.example.com"});
+        let yaml = body(&[naive.clone()], "clash");
+        assert!(yaml.contains("type: naive"), "{yaml}");
+        assert!(yaml.contains("protocol: quic"), "{yaml}");
+        let opts = json!({"clientVersions": {"mihomo": "1.19.0"}}).to_string();
+        let (yaml, _) = render_subscription_body_pipeline(&[naive], "clash", None, None, None, &opts, None);
+        assert!(yaml.contains("# NV skipped"), "{yaml}");
+        assert!(yaml.contains("1.19.36"), "{yaml}");
+    }
+
+    #[test]
+    fn audit_qx_reality_and_trojan_forms() {
+        let mut vl = sample_node("VL", "vless", "JP");
+        vl.security["realityPublicKey"] = json!("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8");
+        vl.transport = json!({"type": "tcp"});
+        let qx = body(&[vl], "qx");
+        assert!(qx.contains("obfs=over-tls"), "{qx}");
+        assert!(qx.contains("obfs-host=cdn.example.com"), "{qx}");
+        assert!(qx.contains("reality-base64-pubkey=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="), "{qx}");
+        assert!(qx.contains("reality-hex-shortid=abcd"), "{qx}");
+        let mut tj = plain_node("TJ", "trojan");
+        let qx = body(&[tj.clone()], "qx");
+        assert!(qx.contains("over-tls=true"), "{qx}");
+        assert!(qx.contains("tls-host=cdn.example.com"), "{qx}");
+        tj.transport = json!({"type": "ws", "path": "/ws", "host": "cdn.example.com"});
+        let qx = body(&[tj], "qx");
+        assert!(qx.contains("obfs=wss"), "{qx}");
+        assert!(!qx.contains("over-tls=true"), "{qx}");
+    }
+
+    #[test]
+    fn audit_qx_snell_skip_mieru_emit_and_pin_keys() {
+        let mut snell = plain_node("SN", "snell");
+        snell.settings = json!({"password": "p", "snellVersion": 4});
+        snell.security = json!({"type": "none"});
+        let qx = body(&[snell], "qx");
+        assert!(qx.contains("# SN skipped"), "{qx}");
+        let mut mieru = plain_node("MI", "mieru");
+        mieru.settings = json!({"username": "u", "password": "p"});
+        mieru.security = json!({"type": "none"});
+        let qx = body(&[mieru], "qx");
+        assert!(qx.contains("mieru="), "{qx}");
+        assert!(qx.contains("udp-relay=true"), "{qx}");
+    }
+
+    #[test]
+    fn audit_loon_snell_gate_https_and_ss_whitelist() {
+        let mut snell = plain_node("SN", "snell");
+        snell.settings = json!({"password": "p", "snellVersion": 3});
+        snell.security = json!({"type": "none"});
+        let loon = body(&[snell], "loon");
+        assert!(loon.contains("# SN skipped"), "{loon}");
+        let mut http = plain_node("HT", "http");
+        http.settings = json!({"username": "u", "password": "p"});
+        let loon = body(&[http], "loon");
+        assert!(loon.contains("https,"), "{loon}");
+        let mut ss = plain_node("SS", "shadowsocks");
+        ss.settings = json!({"method": "rc4-md5", "password": "p"});
+        ss.security = json!({"type": "none"});
+        for fmt in ["surge", "loon", "qx"] {
+            let out = body(&[ss.clone()], fmt);
+            assert!(out.contains("# SS skipped"), "{fmt}: {out}");
+        }
+        ss.settings["method"] = json!("chacha20-ietf-poly1305");
+        let surge = body(&[ss], "surge");
+        assert!(surge.contains("encrypt-method=chacha20-ietf-poly1305"), "{surge}");
+    }
+
+    #[test]
+    fn audit_surge_vless_grpc_xhttp() {
+        let mut vl = plain_node("VL", "vless");
+        vl.transport = json!({"type": "grpc", "serviceName": "svc"});
+        let surge = body(&[vl.clone()], "surge");
+        assert!(surge.contains("grpc=true"), "{surge}");
+        vl.transport = json!({"type": "xhttp", "path": "/x", "host": "h.example.com", "mode": "stream-one"});
+        let surge = body(&[vl], "surge");
+        assert!(surge.contains("xhttp=true"), "{surge}");
+        assert!(surge.contains("xhttp-mode=stream-one"), "{surge}");
+    }
+
+    #[test]
+    fn audit_rename_regex_slash_form_and_flags() {
+        let mut nodes = vec![sample_node("HK-01", "vless", "HK")];
+        let opts = json!({"rename": "/^HK-(\\d+)$/i => HongKong $1"}).to_string();
+        apply_node_options(&mut nodes, &opts).unwrap();
+        assert_eq!(nodes[0].name, "HongKong 01");
+        // Bounded expansion: pathological $0 repeat stays capped.
+        let mut nodes = vec![sample_node(&"A".repeat(200), "vless", "HK")];
+        let opts = json!({"rename": format!("/A+/ => {}", "$0".repeat(500))}).to_string();
+        apply_node_options(&mut nodes, &opts).unwrap();
+        assert!(nodes[0].name.len() <= MAX_NODE_NAME_BYTES);
+    }
+
+    #[test]
+    fn audit_region_word_boundary_and_code_prefix() {
+        assert!(region_info("", "Turkey-01").is_none()
+            || region_info("", "Turkey-01").unwrap().0 != "HK");
+        let (code, _, _) = region_info("HK-01", "").unwrap();
+        assert_eq!(code, "HK");
+    }
+
+    #[test]
+    fn audit_options_schema_and_legacy_migration() {
+        assert!(validate_subscription_options(
+            &json!({"regions": "HK"}).to_string()
+        ).is_err());
+        assert!(validate_subscription_options(
+            &json!({"lines": "bogus"}).to_string()
+        ).is_err());
+        assert!(validate_subscription_options(
+            &json!({"chainLandingSources": ["3"]}).to_string()
+        ).is_ok());
+        assert!(validate_subscription_options(
+            &json!({"clientVersions": {"mihomo": "1.19.36"}}).to_string()
+        ).is_ok());
+        assert!(validate_subscription_options(
+            &json!({"clientVersions": {"mihomo": 3}}).to_string()
+        ).is_err());
+    }
+
+    #[test]
+    fn audit_singbox_template_non_object_no_panic() {
+        let vl = plain_node("VL", "vless");
+        let (out, _) = render_subscription_body(
+            &[vl], "singbox", Some("[1,2,3]"), None, None,
+        );
+        assert!(!out.is_empty());
+        assert!(summarize_template("singbox", "[1,2,3]", &[]).is_err());
+        assert!(summarize_template("clash", "proxies: []\nproxy-groups:\n  - {name: A, type: select}\n  - {name: A, type: select}\n", &[]).is_err());
+    }
+
+    #[test]
+    fn audit_builder_noncn_final_and_rule_validation() {
+        let cfg = json!({
+            "preset": "custom",
+            "groups": [{"name": "G", "type": "select"}],
+            "rules": [
+                {"type": "category", "value": "noncn", "target": "G"},
+                {"type": "category", "value": "cn", "target": "DIRECT"}
+            ]
+        });
+        let clash = builder_to_content("clash", &cfg).unwrap();
+        assert!(clash.contains("MATCH,国外代理"), "{clash}");
+        let mut cfg2 = cfg.clone();
+        cfg2["serviceGroups"] = json!(false);
+        let clash = builder_to_content("clash", &cfg2).unwrap();
+        assert!(clash.contains("MATCH,G"), "{clash}");
+        let bad = json!({
+            "preset": "custom",
+            "groups": [{"name": "G", "type": "select"}],
+            "rules": [{"type": "category", "value": "nope", "target": "G"}]
+        });
+        assert!(builder_to_content("clash", &bad).is_err());
+    }
+
+    #[test]
+    fn audit_uri_dedupe_names() {
+        let a = plain_node("Dup", "trojan");
+        let b = plain_node("Dup", "trojan");
+        let text = decoded_base64(&[a, b]);
+        assert!(text.contains("#Dup\n") || text.contains("#Dup\r"), "{text}");
+        assert!(text.contains("Dup%20%232") || text.contains("Dup #2"), "{text}");
+    }
+
+    #[test]
+    fn audit_preview_format_report_matches_render() {
+        let mut snell = plain_node("SN", "snell");
+        snell.settings = json!({"password": "p", "snellVersion": 4});
+        snell.security = json!({"type": "none"});
+        let report = preview_format_report(&[snell], "{}");
+        let qx = report["qx"].clone();
+        assert_eq!(qx["emitted"].as_array().unwrap().len(), 0);
+        assert_eq!(qx["skipped"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn audit_stash_dialer_proxy_chain() {
+        let mut landing = plain_node("LAND", "trojan");
+        landing.extra = json!({"_chainRole": "landing"});
+        let mut relay = plain_node("RELAY", "trojan");
+        relay.extra = json!({"_chainRole": "relay"});
+        let yaml = body(&[landing, relay], "stash");
+        assert!(yaml.contains("dialer-proxy: 中转节点"), "{yaml}");
+    }
+
+    #[test]
+    fn audit_transport_headers_mihomo_and_singbox() {
+        let mut vl = plain_node("VL", "vless");
+        vl.transport = json!({
+            "type": "http", "path": "/h", "host": "h.example.com",
+            "headers": {"X-Custom": "v1", "Host": "h.example.com"}
+        });
+        let yaml = body(&[vl.clone()], "clash");
+        assert!(yaml.contains("X-Custom"), "{yaml}");
+        let out = body(&[vl], "singbox");
+        assert!(out.contains("X-Custom"), "{out}");
+    }
+
+    #[test]
+    fn audit_garbage_pin_skipped() {
+        let mut tj = plain_node("TJ", "trojan");
+        tj.security["certFingerprint"] = json!("not-a-pin");
+        let yaml = body(&[tj], "clash");
+        assert!(yaml.contains("# TJ skipped"), "{yaml}");
     }
 
 }

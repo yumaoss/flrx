@@ -3076,6 +3076,15 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
             Ok(_) => {}
             Err(e) => return err_code(-2, format!("删除入站失败: {e}")),
         }
+        // Dangling selector references must not survive to be
+        // adopted by a future inbound reusing this id.
+        for table in ["subscription", "node_group"] {
+            if let Err(e) =
+                crate::routes::subscription::prune_id_refs(&tx, table, "inbound_ids", id)
+            {
+                return err_code(-2, format!("清理{table}入站引用失败，未删除: {e}"));
+            }
+        }
         if let Err(e) = tx.commit() {
             return err_code(-2, format!("提交入站删除失败: {e}"));
         }

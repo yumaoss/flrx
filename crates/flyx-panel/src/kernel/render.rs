@@ -4667,20 +4667,43 @@ pub fn ensure_client_credential_result(
     let uuid_key = format!("{prefix}_client_uuid");
     let pwd_key = format!("{prefix}_client_password");
     let mut mint = |key: &str, value: String| -> Result<String> {
-        match get_config_value(conn, key).filter(|v| !v.trim().is_empty()) {
-            Some(v) => Ok(v),
-            None => {
-                set_config_value(conn, key, &value).map_err(|e| {
-                    anyhow!("{prefix} 客户端凭据落库失败（{key}）: {e}")
-                })?;
-                if get_config_value(conn, key).as_deref() != Some(value.as_str()) {
-                    return Err(anyhow!(
-                        "{prefix} 客户端凭据写后校验失败（{key} 未确认落库）"
-                    ));
+        // At rest the credential is master-key encrypted when
+        // the process master is installed (normal panel run);
+        // legacy plaintext rows are accepted and re-encrypted.
+        let stored = get_config_value(conn, key).filter(|v| !v.trim().is_empty());
+        if let Some(raw) = stored {
+            if let Some((master, jwt)) = crate::master_key::process_master() {
+                let plain = master
+                    .decrypt_config_value(jwt, key, &raw)
+                    .map_err(|e| anyhow!("{prefix} 客户端凭据解密失败（{key}）: {e}"))?
+                    .unwrap_or_default();
+                if !plain.trim().is_empty() {
+                    if !crate::master_key::MasterKey::is_current(&raw) {
+                        if let Ok(enc) = master.encrypt_config_value(key, &plain) {
+                            let _ = set_config_value(conn, key, &enc);
+                        }
+                    }
+                    return Ok(plain);
                 }
-                Ok(value)
+            } else if !crate::master_key::MasterKey::is_encrypted(&raw) {
+                return Ok(raw);
             }
         }
+        let to_store = match crate::master_key::process_master() {
+            Some((master, _)) => master
+                .encrypt_config_value(key, &value)
+                .map_err(|e| anyhow!("{prefix} 客户端凭据加密失败（{key}）: {e}"))?,
+            None => value.clone(),
+        };
+        set_config_value(conn, key, &to_store).map_err(|e| {
+            anyhow!("{prefix} 客户端凭据落库失败（{key}）: {e}")
+        })?;
+        if get_config_value(conn, key).as_deref() != Some(to_store.as_str()) {
+            return Err(anyhow!(
+                "{prefix} 客户端凭据写后校验失败（{key} 未确认落库）"
+            ));
+        }
+        Ok(value)
     };
     let uuid = mint(&uuid_key, Uuid::new_v4().to_string())?;
     let password = mint(&pwd_key, Uuid::new_v4().simple().to_string())?;

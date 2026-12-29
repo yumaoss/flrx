@@ -583,6 +583,29 @@ fn prepare_config_value(
     if let Some(kept) = mask_keep_existing(key, val, get_config_value(conn, key)) {
         return Ok(kept);
     }
+    // Weak credential values are refused on save and import:
+    // the global subscription token and admin/global client
+    // credentials are bearer secrets.
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && trimmed != SECRET_MASK {
+            let weak = match key {
+                "global_sub_token" | "admin_client_password"
+                | "global_client_password" => {
+                    !subscription_token_strong_enough(trimmed)
+                }
+                "admin_client_uuid" | "global_client_uuid" => {
+                    uuid::Uuid::parse_str(trimmed).is_err()
+                }
+                _ => false,
+            };
+            if weak {
+                return Err(format!(
+                    "{key} 值太弱：token/password 至少 16 字符且足够随机，uuid 必须是合法 UUID"
+                ));
+            }
+        }
+    }
     if crate::cf_access::is_cf_access_key(key) {
         return crate::cf_access::prepare_cf_access_value(key, val);
     }
@@ -1742,7 +1765,7 @@ fn mask_backup_secrets(payload: &mut serde_json::Map<String, Value>) {
         ("nodes", &["secret"]),
         ("subscriptions", &["token", "uuid", "password"]),
         ("remoteSources", &["url", "userinfo"]),
-        ("subscriptionTemplates", &["sourceUrl"]),
+        ("subscriptionTemplates", &["sourceUrl", "content"]),
         ("userTotp", &["secret", "recoveryHashes"]),
     ];
     for (table, fields) in row_fields {
@@ -2208,6 +2231,24 @@ async fn backup_export_inner(
     }
 
 
+    if has("nodes") || has("inbounds") || has("kernels") || has("nodeInbounds") {
+        // Relay lines are part of the inbound's subscription
+        // identity; without them a restore loses every relay
+        // line (and relay-only inbounds vanish from subs).
+        payload.insert("nodeInboundRelays".into(), dump_table(&conn, &mut export_error, "SELECT id, inbound_id, forward_id, name, share_host, managed, direct_inbound, created_time FROM node_inbound_relay", |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "inboundId": r.get::<_, i64>(1)?,
+                "forwardId": r.get::<_, i64>(2)?,
+                "name": r.get::<_, String>(3)?,
+                "shareHost": r.get::<_, String>(4)?,
+                "managed": r.get::<_, i32>(5)?,
+                "directInbound": r.get::<_, i32>(6)?,
+                "createdTime": r.get::<_, i64>(7)?,
+            }))
+        }));
+    }
+
     if has("remoteSources") {
         payload.insert("remoteSources".into(), dump_table(&conn, &mut export_error, "SELECT id, name, url, interval_hours, relay_only, kind, role, enabled, last_fetch, last_error, node_count, userinfo, user_agent, created_time, updated_time FROM remote_source", |r| {
             Ok(json!({
@@ -2465,6 +2506,32 @@ async fn backup_export_inner(
         if secrets_masked { "true" } else { "false" }.parse().unwrap(),
     );
     (StatusCode::OK, headers, body).into_response()
+}
+
+/// Import id-list field in either stored form: CSV/JSON string
+/// (our export) or a JSON array (hand-edited / other panels).
+fn import_id_list(row: &Value, key: &str) -> String {
+    match row.get(key) {
+        Some(Value::Array(items)) => {
+            let ids: Vec<i64> = items.iter().filter_map(|v| v.as_i64()).collect();
+            serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into())
+        }
+        Some(Value::String(text)) => text.clone(),
+        _ => "[]".to_string(),
+    }
+}
+
+/// Import JSON-text field in either form: string (our export)
+/// or inline object. None when the key is absent entirely, so
+/// callers can keep the existing value instead of overwriting.
+fn import_json_text(row: &Value, key: &str) -> Option<String> {
+    match row.get(key) {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Object(_)) | Some(Value::Array(_)) => {
+            row.get(key).map(|v| v.to_string())
+        }
+        _ => None,
+    }
 }
 
 pub async fn backup_import(
@@ -4062,6 +4129,72 @@ pub async fn backup_import(
         }
 
 
+        if has("nodes") || has("inbounds") || has("kernels") || has("nodeInbounds") {
+            match req.get("nodeInboundRelays").and_then(|v| v.as_array()) {
+                Some(rows) => {
+                    for row in rows {
+                        let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let inbound_id = row.get("inboundId").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let forward_id = row.get("forwardId").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let share_host = row.get("shareHost").and_then(|v| v.as_str()).unwrap_or("");
+                        let managed = row.get("managed").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                        let direct_inbound = row.get("directInbound").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
+                        let refs_ok = inbound_id > 0 && forward_id > 0
+                            && tx.query_row("SELECT COUNT(*) FROM node_inbound WHERE id = ?1", params![inbound_id], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
+                            && tx.query_row("SELECT COUNT(*) FROM forward WHERE id = ?1", params![forward_id], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
+                        if !refs_ok {
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "node_inbound_relays",
+                                &format!("relay {id} 引用的入站/转发不存在，已跳过"),
+                            );
+                            continue;
+                        }
+                        let res = if id > 0 {
+                            tx.execute(
+                                "INSERT INTO node_inbound_relay (id, inbound_id, forward_id, name, share_host, managed, direct_inbound, created_time)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                                 ON CONFLICT(id) DO UPDATE SET inbound_id = excluded.inbound_id,
+                                    forward_id = excluded.forward_id, name = excluded.name,
+                                    share_host = excluded.share_host, managed = excluded.managed,
+                                    direct_inbound = excluded.direct_inbound",
+                                params![id, inbound_id, forward_id, name, share_host, managed, direct_inbound, created_time],
+                            )
+                        } else {
+                            tx.execute(
+                                "INSERT INTO node_inbound_relay (inbound_id, forward_id, name, share_host, managed, direct_inbound, created_time)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                                 ON CONFLICT(forward_id) DO UPDATE SET inbound_id = excluded.inbound_id,
+                                    name = excluded.name, share_host = excluded.share_host,
+                                    managed = excluded.managed, direct_inbound = excluded.direct_inbound",
+                                params![inbound_id, forward_id, name, share_host, managed, direct_inbound, created_time],
+                            )
+                        };
+                        if let Err(e) = res {
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "node_inbound_relays",
+                                &e.to_string(),
+                            );
+                        }
+                    }
+                }
+                None => {
+                    // Old backup without the relay section:
+                    // restoring inbounds alone loses relay lines.
+                    skipped_sensitive.push(skipped_entry(
+                        "node_inbound_relays",
+                        "",
+                        "该备份不含入站中继线（nodeInboundRelays，旧版备份），恢复后中继线需手动重建",
+                    ));
+                }
+            }
+        }
+
         if has("remoteSources") {
             if let Some(rows) = req.get("remoteSources").and_then(|v| v.as_array()) {
                 for row in rows {
@@ -4159,9 +4292,18 @@ pub async fn backup_import(
                         continue;
                     }
                     let source_all = row.get("sourceAll").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    let inbound_ids = row.get("inboundIds").and_then(|v| v.as_str()).unwrap_or("[]");
-                    let source_ids = row.get("sourceIds").and_then(|v| v.as_str()).unwrap_or("[]");
-                    let options = row.get("options").and_then(|v| v.as_str()).unwrap_or("{}");
+                    let inbound_ids = import_id_list(row, "inboundIds");
+                    let source_ids = import_id_list(row, "sourceIds");
+                    let options = import_json_text(row, "options").unwrap_or_else(|| "{}".into());
+                    if crate::kernel::subscription::validate_subscription_options(&options).is_err() {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "node_groups",
+                            &format!("节点组 {name} 的 options 不合法，已跳过"),
+                        );
+                        continue;
+                    }
                     let inx = row.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
                     let created_time = row.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
                     let res = if id > 0 {
@@ -4202,8 +4344,53 @@ pub async fn backup_import(
                         continue;
                     }
                     let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("clash");
-                    let content = row.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    let builder_config = row.get("builderConfig").and_then(|v| v.as_str()).unwrap_or("{}");
+                    if !matches!(kind, "clash" | "singbox" | "surge") {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "subscription_templates",
+                            &format!("模板 {name} 类型 {kind} 不合法，已跳过"),
+                        );
+                        continue;
+                    }
+                    let raw_content = row.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    // Plaintext backups mask template content
+                    // (it can embed credentials): keep the
+                    // existing content, never plant the mask.
+                    let content: String = if raw_content.trim() == SECRET_MASK {
+                        skipped_sensitive.push(skipped_entry(
+                            "template_content",
+                            name,
+                            "明文备份中模板内容已掩码，保留现有内容（新模板需重新填写）",
+                        ));
+                        if id > 0 {
+                            tx.query_row(
+                                "SELECT content FROM subscription_template WHERE id = ?1",
+                                params![id],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .unwrap_or_default()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        raw_content.to_string()
+                    };
+                    // builderConfig absent must not overwrite the
+                    // stored builder (or the content it generates).
+                    let builder_config = match import_json_text(row, "builderConfig")
+                        .or_else(|| import_json_text(row, "builder"))
+                    {
+                        Some(b) => b,
+                        None if id > 0 => tx
+                            .query_row(
+                                "SELECT builder_config FROM subscription_template WHERE id = ?1",
+                                params![id],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .unwrap_or_else(|_| "{}".into()),
+                        None => "{}".to_string(),
+                    };
                     // Template source URLs can embed tokens too.
                     let source_url = row.get("sourceUrl").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let source_url = if source_url == SECRET_MASK {
@@ -4297,6 +4484,19 @@ pub async fn backup_import(
                         ));
                         continue;
                     }
+                    if confirm_sensitive
+                        && (!uuid.is_empty()
+                            && uuid::Uuid::parse_str(uuid).is_err()
+                            || !password.is_empty()
+                                && !subscription_token_strong_enough(password.trim()))
+                    {
+                        skipped_sensitive.push(skipped_entry(
+                            "subscription_credentials",
+                            name,
+                            "订阅 uuid 不是合法 UUID 或 password 熵不足，整条拒绝",
+                        ));
+                        continue;
+                    }
                     if confirm_sensitive && !subscription_token_strong_enough(token) {
                         skipped_sensitive.push(skipped_entry(
                             "subscription_credentials",
@@ -4342,10 +4542,24 @@ pub async fn backup_import(
                         };
                     let kind = row.get("kind").and_then(|v| v.as_str()).unwrap_or("clash");
                     let source_all = row.get("sourceAll").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    let inbound_ids = row.get("inboundIds").and_then(|v| v.as_str()).unwrap_or("[]");
-                    let source_ids = row.get("sourceIds").and_then(|v| v.as_str()).unwrap_or("[]");
-                    let group_ids = row.get("groupIds").and_then(|v| v.as_str()).unwrap_or("[]");
-                    let options = row.get("options").and_then(|v| v.as_str()).unwrap_or("{}");
+                    let inbound_ids = import_id_list(row, "inboundIds");
+                    let source_ids = import_id_list(row, "sourceIds");
+                    let group_ids = import_id_list(row, "groupIds");
+                    let options = import_json_text(row, "options").unwrap_or_else(|| "{}".into());
+                    if crate::kernel::subscription::validate_subscription_options(&options).is_err() {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "subscriptions",
+                            &format!("订阅 {name} 的 options 不合法，已跳过"),
+                        );
+                        continue;
+                    }
+                    let upload_bytes = row.get("uploadBytes").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+                    let download_bytes = row.get("downloadBytes").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+                    let traffic_reset_time = row.get("trafficResetTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let traffic_since = row.get("trafficSince").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ip_suspended_until = row.get("ipSuspendedUntil").and_then(|v| v.as_i64()).unwrap_or(0);
                     let expire_time = row.get("expireTime").and_then(|v| v.as_i64()).unwrap_or(0);
                     let enabled = row.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
                     let traffic_limit = row.get("trafficLimit").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -4394,8 +4608,8 @@ pub async fn backup_import(
                     };
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO subscription (id, name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?28, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                            "INSERT INTO subscription (id, name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time, upload_bytes, download_bytes, traffic_reset_time, traffic_since, ip_suspended_until)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?28, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?29, ?30, ?31, ?32, ?33)
                              ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind,
                                 token = excluded.token, uuid = excluded.uuid, password = excluded.password,
                                 source_all = excluded.source_all, inbound_ids = excluded.inbound_ids,
@@ -4408,14 +4622,19 @@ pub async fn backup_import(
                                 max_pull_ips = excluded.max_pull_ips, remark = excluded.remark,
                                 pinned = excluded.pinned, group_name = excluded.group_name,
                                 tags = excluded.tags, user_id = excluded.user_id, inx = excluded.inx,
-                                updated_time = excluded.updated_time",
-                            params![id, name, kind, effective_token, effective_uuid, effective_password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, now, applied_active],
+                                updated_time = excluded.updated_time,
+                                upload_bytes = excluded.upload_bytes,
+                                download_bytes = excluded.download_bytes,
+                                traffic_reset_time = excluded.traffic_reset_time,
+                                traffic_since = excluded.traffic_since,
+                                ip_suspended_until = excluded.ip_suspended_until",
+                            params![id, name, kind, effective_token, effective_uuid, effective_password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, now, applied_active, upload_bytes, download_bytes, traffic_reset_time, traffic_since, ip_suspended_until],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO subscription (name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?27, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
-                            params![name, kind, effective_token, effective_uuid, effective_password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, now, applied_active],
+                            "INSERT INTO subscription (name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time, upload_bytes, download_bytes, traffic_reset_time, traffic_since, ip_suspended_until)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?27, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?28, ?29, ?30, ?31, ?32)",
+                            params![name, kind, effective_token, effective_uuid, effective_password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, now, applied_active, upload_bytes, download_bytes, traffic_reset_time, traffic_since, ip_suspended_until],
                         )
                     };
                     match res {
@@ -4874,7 +5093,7 @@ mod tests {
         assert_eq!(payload["configs"]["app_name"], "FLYX");
         assert_eq!(payload["configs"]["ip"], "https://panel.example.com");
         assert_eq!(payload["users"][0]["user"], "alice");
-        assert_eq!(payload["subscriptionTemplates"][0]["content"], "keep");
+        assert_eq!(payload["subscriptionTemplates"][0]["content"], SECRET_MASK);
         let settings: Value =
             serde_json::from_str(payload["nodeInbounds"][0]["settings"].as_str().unwrap()).unwrap();
         assert_eq!(settings["clients"][0]["id"], SECRET_MASK);

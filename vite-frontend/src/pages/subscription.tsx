@@ -164,6 +164,57 @@ const EMPTY_PIPELINE: SubPipeline = {
   templates: {},
   infoNodes: false,
 };
+/** Stored options may carry legacy/wrong-typed values; coerce
+ * each known field to its expected shape so the editor never
+ * crashes on `.map`/`.includes` of a non-array. */
+function sanitizePipeline(raw: unknown): SubPipeline {
+  const o =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  const bool = (v: unknown) => v === true;
+  const strList = (v: unknown) =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  const numList = (v: unknown) =>
+    Array.isArray(v)
+      ? v.filter((x): x is number => typeof x === "number")
+      : [];
+  const obj = (v: unknown) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? (v as Record<string, never>)
+      : {};
+
+  return {
+    ...EMPTY_PIPELINE,
+    lines: str(o.lines),
+    regions: strList(o.regions),
+    protocols: strList(o.protocols),
+    include: str(o.include),
+    exclude: str(o.exclude),
+    rename: str(o.rename),
+    addFlag: bool(o.addFlag),
+    prefix: str(o.prefix),
+    dedupe: bool(o.dedupe),
+    sort: str(o.sort),
+    regionGroups: bool(o.regionGroups),
+    chainLanding: str(o.chainLanding),
+    chainRelay: str(o.chainRelay),
+    rules: bool(o.rules),
+    ruleGroups: strList(o.ruleGroups),
+    chainLandingNames: strList(o.chainLandingNames),
+    chainRelayNames: strList(o.chainRelayNames),
+    chainLandingSources: numList(o.chainLandingSources),
+    chainRelaySources: numList(o.chainRelaySources),
+    chainLandingOwn: bool(o.chainLandingOwn),
+    chainNoneNames: strList(o.chainNoneNames),
+    chainHideRelays: bool(o.chainHideRelays),
+    chainRelayAuto: bool(o.chainRelayAuto),
+    chainSourceFilters: obj(o.chainSourceFilters),
+    chainDropUnused: bool(o.chainDropUnused),
+    script: str(o.script),
+    templates: obj(o.templates),
+    infoNodes: bool(o.infoNodes),
+  } as SubPipeline;
+}
 
 function toDateInput(ms: number): string {
   if (!ms) return "";
@@ -287,6 +338,10 @@ function draftFrom(
       // expire, be capped or cut off; older own-credential ones keep working.
       kind: "share",
       groupIds: [],
+      sourceAll: false,
+      inboundIds: [],
+      sourceIds: [],
+      userId: 0,
       // Sources marked as relays (an airport in front of the own nodes)
       // set up the chain: they relay, the own nodes and landing sources
       // are the exits.
@@ -322,7 +377,11 @@ function draftFrom(
     name: s.name,
     kind: s.kind,
     groupIds: s.groupIds ?? [],
-    options: { ...EMPTY_PIPELINE, ...s.options },
+    sourceAll: Boolean(s.sourceAll),
+    inboundIds: s.inboundIds ?? [],
+    sourceIds: s.sourceIds ?? [],
+    userId: s.userId ?? 0,
+    options: sanitizePipeline(s.options),
     expireTime: s.expireTime,
     expire: toDateInput(s.expireTime),
     enabled: s.enabled,
@@ -1473,9 +1532,27 @@ function Editor({
                   )}
                   {preview.scriptError && (
                     <p className="rounded-lg bg-danger-50 px-3 py-2 text-xs text-danger dark:bg-danger-500/10">
-                      {preview.scriptError}；订阅会先不经过脚本输出
+                      {preview.scriptError}；脚本不合法时整组节点不下发（fail-closed），请修正脚本
                     </p>
                   )}
+                  {preview.formats &&
+                    Object.entries(preview.formats)
+                      .filter(([, f]) => f.skipped.length > 0)
+                      .map(([fmt, f]) => (
+                        <p
+                          key={fmt}
+                          className="rounded-lg bg-warning-50 px-3 py-2 text-xs text-warning-700 dark:bg-warning-500/10 dark:text-warning"
+                        >
+                          {fmt} 格式将跳过 {f.skipped.length} 个节点：
+                          {f.skipped
+                            .slice(0, 5)
+                            .map((x) => `${x.name}（${x.reason}）`)
+                            .join("、")}
+                          {f.skipped.length > 5
+                            ? ` 等 ${f.skipped.length} 个`
+                            : ""}
+                        </p>
+                      ))}
                   {preview.warnings?.map((w, i) => (
                     <p
                       key={`${i}-${w}`}

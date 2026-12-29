@@ -898,8 +898,12 @@ pub(crate) fn node_cert_fingerprint_invalid(node: &ShareNode) -> bool {
                 if v.is_empty() {
                     continue;
                 }
-                let canon =
-                    canonical_cert_pin_hex(v).unwrap_or_else(|| v.to_ascii_lowercase());
+                // Garbage pin shape (neither hex64 nor base64 of
+                // 32 bytes): emitting it verbatim pins nothing
+                // the client can verify, so the node skips.
+                let Some(canon) = canonical_cert_pin_hex(v) else {
+                    return true;
+                };
                 match &seen {
                     Some(prev) if *prev != canon => return true,
                     _ => seen = Some(canon),
@@ -911,9 +915,18 @@ pub(crate) fn node_cert_fingerprint_invalid(node: &ShareNode) -> bool {
     for key in CERT_PUBLIC_KEY_FINGERPRINT_KEYS {
         match node.security.get(key) {
             None | Some(Value::Null) => {}
-            Some(Value::String(_)) => {}
+            Some(Value::String(v)) => {
+                let v = v.trim();
+                if !v.is_empty() && canonical_cert_pin_hex(v).is_none() {
+                    return true;
+                }
+            }
             Some(Value::Array(items)) => {
-                if items.iter().any(|item| !item.is_string()) {
+                if items.iter().any(|item| {
+                    item.as_str().is_none_or(|v| {
+                        !v.trim().is_empty() && canonical_cert_pin_hex(v.trim()).is_none()
+                    })
+                }) {
                     return true;
                 }
             }
@@ -2958,7 +2971,30 @@ pub(crate) fn empty_credential_reason(
                 return Some("shadowsocks password empty".to_string());
             }
         }
+        "socks" | "http" => {
+            // Remote node with a password but no username: the
+            // password alone cannot authenticate, and inventing
+            // "admin" (the old fill) dialed with wrong creds.
+            if node_is_remote(node)
+                && value_str(&node.settings, &["username", "user"])
+                    .is_none_or(|u| u.trim().is_empty())
+                && value_str(&node.settings, &["password"])
+                    .is_some_and(|p| !p.trim().is_empty())
+            {
+                return Some(format!("{} username empty", node.protocol));
+            }
+        }
         _ => {}
+    }
+    // naive/mieru always authenticate with username+password; a
+    // remote node missing the username cannot connect (native
+    // nodes fall back to the admin/override label).
+    if matches!(node.protocol.as_str(), "naive" | "mieru")
+        && node_is_remote(node)
+        && value_str(&node.settings, &["username", "user"])
+            .is_none_or(|u| u.trim().is_empty())
+    {
+        return Some(format!("{} username empty", node.protocol));
     }
     None
 }
@@ -4168,15 +4204,28 @@ pub(crate) fn node_alter_id(node: &ShareNode) -> i64 {
 /// Username for socks/http/mieru/naive: the per-subscription override
 /// wins (native inbounds authenticate the client label), then the
 /// username an imported node carried, then the native admin label.
+/// A REMOTE node with no stored username stays empty: filling in
+/// "admin" invented credentials the upstream never issued (an
+/// unauthenticated socks/http node then failed auth, and a
+/// naive/mieru node dialed with a fabricated account). Callers
+/// omit the username key when this is empty; naive/mieru remote
+/// nodes without one skip via empty_credential_reason.
 pub(crate) fn node_username(node: &ShareNode, username_override: Option<&str>) -> String {
     if !node_is_remote(node) {
         if let Some(u) = username_override.filter(|u| !u.is_empty()) {
             return u.to_string();
         }
     }
-    value_str(&node.settings, &["username", "user"])
-        .unwrap_or("admin")
-        .to_string()
+    if let Some(u) = value_str(&node.settings, &["username", "user"]) {
+        if !u.trim().is_empty() {
+            return u.to_string();
+        }
+    }
+    if node_is_remote(node) {
+        String::new()
+    } else {
+        "admin".to_string()
+    }
 }
 
 /// Port-hopping range ("20000-30000" / "20000,30000-31000"), from
@@ -4943,6 +4992,13 @@ pub fn build_share_uri(
             let authority = transport_authority(node);
             if !authority.is_empty() {
                 obj["authority"] = json!(authority);
+            }
+            if net_type == "xhttp" {
+                if let Some(mode) = value_str(&node.transport, &["mode"]) {
+                    if !mode.trim().is_empty() {
+                        obj["mode"] = json!(mode);
+                    }
+                }
             }
             if transport_multi_mode(node) {
                 obj["multiMode"] = json!(true);
@@ -7423,7 +7479,17 @@ pub fn parse_import_text_report(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
 pub fn parse_import_text_report_split(
     raw: &str,
 ) -> (Vec<ShareNode>, Vec<String>, Vec<String>) {
-    let (nodes, mut raw_warnings) = parse_import_text_inner(raw);
+    let (mut nodes, mut raw_warnings) = parse_import_text_inner(raw);
+    // Hard caps: a hostile/huge source must not turn parsing
+    // into unbounded memory/CPU. Excess is reported, not silent.
+    const MAX_IMPORT_NODES: usize = 10_000;
+    if nodes.len() > MAX_IMPORT_NODES {
+        raw_warnings.push(format!(
+            "import truncated: {} nodes over the {MAX_IMPORT_NODES} cap skipped",
+            nodes.len() - MAX_IMPORT_NODES
+        ));
+        nodes.truncate(MAX_IMPORT_NODES);
+    }
     // Nodes that import fine but no subscription can emit get a
     // degraded warning up front instead of vanishing later.
     for n in &nodes {
@@ -7507,17 +7573,26 @@ pub fn parse_import_text_report_split(
     }
     let mut skipped: Vec<(String, usize)> = Vec::new();
     let mut degraded: Vec<(String, usize)> = Vec::new();
+    // HashMap index: linear find per warning is O(n^2) on a
+    // source with tens of thousands of distinct warnings.
+    let mut skipped_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut degraded_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for w in raw_warnings {
-        let (list, tag) = if warning_is_degraded(&w) {
-            (&mut degraded, "[degraded] ")
+        let degraded_w = warning_is_degraded(&w);
+        let (list, index, tag) = if degraded_w {
+            (&mut degraded, &mut degraded_index, "[degraded] ")
         } else {
-            (&mut skipped, "[skipped] ")
+            (&mut skipped, &mut skipped_index, "[skipped] ")
         };
         let tagged = format!("{tag}{w}");
-        if let Some(entry) = list.iter_mut().find(|(t, _)| *t == tagged) {
-            entry.1 += 1;
-        } else {
-            list.push((tagged, 1));
+        match index.get(&tagged) {
+            Some(&i) => list[i].1 += 1,
+            None => {
+                index.insert(tagged.clone(), list.len());
+                list.push((tagged, 1));
+            }
         }
     }
     // Nothing was imported at all: a "degraded" note (node
@@ -8240,6 +8315,9 @@ fn parse_share_link_report(
                 ),
             );
             insert_str(&mut transport, "authority", value_str(&obj, &["authority"]));
+            if net == "xhttp" {
+                insert_str(&mut transport, "mode", value_str(&obj, &["mode"]));
+            }
             if let Some(v) = value_bool(&obj, &["multiMode", "multi-mode", "multi_mode"]) {
                 transport.insert("multiMode".into(), json!(v));
             }
@@ -9641,7 +9719,7 @@ fn parse_clash_proxy_report(
             "remote-dns-resolve", "remoteDnsResolve", "remote_dns_resolve",
             "traffic-pattern",
             "trafficPattern", "traffic_pattern", "dns-strategy", "dnsStrategy",
-            "listen", "quic",
+            "listen", "quic", "protocol", "ca",
             "quic-congestion-control", "extra-headers", "extraHeaders",
             "extra_headers", "insecure-concurrency", "insecureConcurrency",
             "insecure_concurrency", "stream-receive-window",
@@ -9687,7 +9765,7 @@ fn parse_clash_proxy_report(
         ),
         ("h2-opts", &["path", "host"][..]),
         ("http-opts", &["path", "host", "headers", "method"][..]),
-        ("xhttp-opts", &["path", "host", "mode"][..]),
+        ("xhttp-opts", &["path", "host", "mode", "headers"][..]),
         (
             "reality-opts",
             &[
@@ -9710,9 +9788,9 @@ fn parse_clash_proxy_report(
         ),
         (
             "restls-opts",
-            &["password", "version-hint", "versionHint", "script", "host"][..],
+            &["password", "version-hint", "versionHint", "script", "restls-script", "host"][..],
         ),
-        ("jls-opts", &["username", "user", "password", "host"][..]),
+        ("jls-opts", &["username", "user", "password", "host", "alpn"][..]),
         ("ss-opts", &["enabled", "enable", "method", "password"][..]),
         (
             "smux",
@@ -10189,12 +10267,28 @@ fn parse_clash_proxy_report(
         insert_str(&mut settings, "listen", value_str(p, &["listen"]));
     }
     if protocol == "naive" {
+        // mihomo naive: protocol: https|quic (quic: true is the
+        // older/Stash spelling).
         if let Some(v) = value_bool(p, &["quic"]) {
             settings.insert("quic".into(), json!(v));
+        }
+        if let Some(proto) = value_str(p, &["protocol"]) {
+            settings.insert(
+                "quic".into(),
+                json!(proto.trim().eq_ignore_ascii_case("quic")),
+            );
+            settings.insert("protocol".into(), json!(proto.trim().to_ascii_lowercase()));
         }
         if let Some(v) = value_bool(p, &["udp-over-tcp", "udpOverTcp", "udp_over_tcp"]) {
             settings.insert("udpOverTcp".into(), json!(v));
         }
+        if let Some(v) = value_i64(
+            p,
+            &["udp-over-tcp-version", "udpOverTcpVersion", "udp_over_tcp_version"],
+        ) {
+            settings.insert("udpOverTcpVersion".into(), json!(v));
+        }
+        insert_str(&mut settings, "ca", value_str(p, &["ca"]));
         insert_str(
             &mut settings,
             "congestionControl",
@@ -10207,6 +10301,24 @@ fn parse_clash_proxy_report(
             .filter(|v| v.is_object())
         {
             settings.insert("extraHeaders".into(), headers.clone());
+        } else if let Some(text) = value_str(
+            p,
+            &["extra-headers", "extraHeaders", "extra_headers"],
+        ) {
+            // mihomo naive extra-headers is a "Name: value\r\n"
+            // string; parse it into the stored object form.
+            let mut map = serde_json::Map::new();
+            for line in text.split("\r\n").flat_map(|l| l.split('\n')) {
+                if let Some((k, v)) = line.split_once(':') {
+                    let (k, v) = (k.trim(), v.trim());
+                    if !k.is_empty() && !v.is_empty() {
+                        map.insert(k.to_string(), json!(v));
+                    }
+                }
+            }
+            if !map.is_empty() {
+                settings.insert("extraHeaders".into(), Value::Object(map));
+            }
         }
         if let Some(v) = value_i64(p, &["insecure-concurrency", "insecureConcurrency", "insecure_concurrency"]) {
             settings.insert("insecureConcurrency".into(), json!(v));
@@ -10581,7 +10693,7 @@ fn parse_clash_proxy_report(
             "versionHint",
             value_str(opts, &["version-hint", "versionHint", "version_hint"]),
         );
-        insert_str(&mut restls, "script", value_str(opts, &["script"]));
+        insert_str(&mut restls, "script", value_str(opts, &["script", "restls-script", "restlsScript"]));
         preserve_wrapper_enabled_conflict(opts, &mut restls);
         security.insert("restls".into(), Value::Object(restls));
     }
@@ -10597,6 +10709,10 @@ fn parse_clash_proxy_report(
         insert_str(&mut jls, "password", value_str(opts, &["password"]));
         preserve_wrapper_enabled_conflict(opts, &mut jls);
         security.insert("jls".into(), Value::Object(jls));
+        let alpn = value_str_list(opts, &["alpn"]);
+        if !alpn.is_empty() && security.get("alpn").is_none() {
+            security.insert("alpn".into(), json!(alpn));
+        }
     }
 
     if let Some(marker) = settings.remove("_snellObfsOpts") {
@@ -10635,7 +10751,7 @@ fn parse_clash_proxy_report(
                     "versionHint",
                     value_str(&opts, &["version-hint", "versionHint"]),
                 );
-                insert_str(&mut restls, "script", value_str(&opts, &["script"]));
+                insert_str(&mut restls, "script", value_str(&opts, &["script", "restls-script", "restlsScript"]));
                 security.insert("restls".into(), Value::Object(restls));
                 insert_str(&mut security, "sni", value_str(&opts, &["host"]));
             }
@@ -10645,6 +10761,10 @@ fn parse_clash_proxy_report(
                 insert_str(&mut jls, "password", value_str(&opts, &["password"]));
                 security.insert("jls".into(), Value::Object(jls));
                 insert_str(&mut security, "sni", value_str(&opts, &["host"]));
+                let alpn = value_str_list(&opts, &["alpn"]);
+                if !alpn.is_empty() && security.get("alpn").is_none() {
+                    security.insert("alpn".into(), json!(alpn));
+                }
             }
         }
     }
@@ -10697,7 +10817,7 @@ fn parse_clash_proxy_report(
                 "versionHint",
                 value_str(&opts, &["version-hint", "versionHint"]),
             );
-            insert_str(&mut restls, "script", value_str(&opts, &["script"]));
+            insert_str(&mut restls, "script", value_str(&opts, &["script", "restls-script", "restlsScript"]));
             security.insert("restls".into(), Value::Object(restls));
             insert_str(&mut security, "sni", value_str(&opts, &["host"]));
         } else if matches!(plugin, "jls") {
@@ -10706,6 +10826,10 @@ fn parse_clash_proxy_report(
             insert_str(&mut jls, "password", value_str(&opts, &["password"]));
             security.insert("jls".into(), Value::Object(jls));
             insert_str(&mut security, "sni", value_str(&opts, &["host"]));
+            let alpn = value_str_list(&opts, &["alpn"]);
+            if !alpn.is_empty() && security.get("alpn").is_none() {
+                security.insert("alpn".into(), json!(alpn));
+            }
         } else {
             settings.insert("plugin".into(), json!(plugin));
             settings.insert("pluginOpts".into(), opts);
@@ -10836,6 +10960,42 @@ fn parse_clash_proxy_report(
             xhttp_opts.and_then(|o| value_str(o, &["mode"])),
         );
     }
+    // http-opts/xhttp-opts headers (map of string or list) were
+    // known keys but never imported: the node lost them silently.
+    {
+        let opts = match net.as_str() {
+            "http" => http_opts,
+            "xhttp" => xhttp_opts,
+            _ => None,
+        };
+        if let Some(headers) = opts
+            .and_then(|o| o.get("headers"))
+            .and_then(|h| h.as_object())
+        {
+            let mut out = serde_json::Map::new();
+            for (k, v) in headers {
+                match v {
+                    Value::String(s) if !s.is_empty() => {
+                        out.insert(k.clone(), json!(s));
+                    }
+                    Value::Array(items) => {
+                        let joined = items
+                            .iter()
+                            .filter_map(|i| i.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if !joined.is_empty() {
+                            out.insert(k.clone(), json!(joined));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !out.is_empty() {
+                transport.insert("headers".into(), Value::Object(out));
+            }
+        }
+    }
 
     warnings_out.extend(local_warnings);
     Some(ShareNode {
@@ -10951,7 +11111,7 @@ fn parse_singbox_outbound_report(
             "global_padding", "globalPadding", "global-padding",
             "authenticated_length", "authenticatedLength", "authenticated-length",
             "network", "multiplex", "tcp_fast_open", "tcpFastOpen",
-            "domain_strategy", "detour", "tls", "transport", "private_key",
+            "domain_strategy", "domain_resolver", "detour", "tls", "transport", "private_key",
             "peer_public_key", "pre_shared_key", "local_address", "address",
             "mtu", "reserved", "persistent_keepalive_interval", "bind_interface",
             "routing_mark", "netns", "dns", "dns_server", "dnsServer",
@@ -11440,6 +11600,39 @@ fn parse_singbox_outbound_report(
         "dnsStrategy",
         value_str(p, &["domain_strategy"]),
     );
+    // domain_resolver {server, strategy, ...} (or a bare server
+    // tag string) replaces domain_strategy: keep the strategy;
+    // a non-default resolver server / extra fields cannot be
+    // modelled and warn instead of vanishing.
+    match p.get("domain_resolver") {
+        Some(Value::Object(resolver)) => {
+            if settings.get("dnsStrategy").is_none() {
+                insert_str(
+                    &mut settings,
+                    "dnsStrategy",
+                    value_str(&Value::Object(resolver.clone()), &["strategy"]),
+                );
+            }
+            let server = value_str(&Value::Object(resolver.clone()), &["server"])
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let extra = resolver
+                .keys()
+                .any(|k| !matches!(k.as_str(), "server" | "strategy"));
+            if (!server.is_empty() && server != "local") || extra {
+                warnings.push(format!(
+                    "{name}: sing-box key domain_resolver ignored on import"
+                ));
+            }
+        }
+        Some(Value::String(server)) if !server.trim().is_empty() && server.trim() != "local" => {
+            warnings.push(format!(
+                "{name}: sing-box key domain_resolver ignored on import"
+            ));
+        }
+        _ => {}
+    }
     if protocol == "shadowsocks" {
         // udp_over_tcp is a map ({enabled, version}) in sing-box; a
         // bare bool is accepted defensively.
@@ -12631,7 +12824,7 @@ proxies:
 
     #[test]
     fn vless_packet_xhttp_cert_mlkem_udp_uri_round_trip() {
-        let link = "vless://uuid-1@example.com:443?type=xhttp&security=tls&sni=cdn.example.com&fp=firefox&certFingerprint=AA%3ABB&packetEncoding=packetaddr&mode=stream-one&host=cdn.example.com&path=%2Fxh&udp=0&supportX25519Mlkem768=0#vl";
+        let link = "vless://uuid-1@example.com:443?type=xhttp&security=tls&sni=cdn.example.com&fp=firefox&certFingerprint=AA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA&packetEncoding=packetaddr&mode=stream-one&host=cdn.example.com&path=%2Fxh&udp=0&supportX25519Mlkem768=0#vl";
         let items = parse_import_text(link);
         assert_eq!(items.len(), 1);
         let n = &items[0];
@@ -12640,11 +12833,11 @@ proxies:
         assert_eq!(n.settings["supportX25519Mlkem768"], false);
         assert_eq!(n.transport["mode"], "stream-one");
         assert_eq!(n.security["fingerprint"], "firefox");
-        assert_eq!(n.security["certFingerprint"], "AA:BB");
+        assert_eq!(n.security["certFingerprint"], "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA");
         let uri = build_share_uri(n, None, None, None).unwrap();
         assert!(uri.contains("packetEncoding=packetaddr"), "{uri}");
         assert!(uri.contains("mode=stream-one"), "{uri}");
-        assert!(uri.contains("pinSHA256=AA%3ABB"), "{uri}");
+        assert!(uri.contains("pinSHA256=AA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA%3AAA"), "{uri}");
         assert!(uri.contains("fp=firefox"), "{uri}");
         assert!(uri.contains("udp=0"), "{uri}");
         assert!(uri.contains("supportX25519Mlkem768=0"), "{uri}");
@@ -12696,7 +12889,7 @@ proxies:
     servername: cdn.example.com
     packet-encoding: packetaddr
     udp: false
-    fingerprint: AA:BB
+    fingerprint: AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA
     client-fingerprint: firefox
     reality-opts:
       public-key: PUBKEY
@@ -12715,7 +12908,7 @@ proxies:
         assert_eq!(n.settings["supportX25519Mlkem768"], false);
         assert_eq!(n.transport["mode"], "stream-one");
         // Cert pin and uTLS fingerprint stay separate.
-        assert_eq!(n.security["certFingerprint"], "AA:BB");
+        assert_eq!(n.security["certFingerprint"], "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA");
         assert_eq!(n.security["fingerprint"], "firefox");
 
         let singbox = json!({
@@ -13106,7 +13299,7 @@ proxies:
             json!({ "type": "tcp" }),
             json!({
                 "type": "tls", "sni": "cdn.example.com", "insecure": true,
-                "fingerprint": "chrome", "certFingerprint": "AA:BB",
+                "fingerprint": "chrome", "certFingerprint": "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA",
                 "alpn": ["h2"]
             }),
         );
@@ -13538,7 +13731,7 @@ proxies:
             }),
             json!({
                 "type": "tls", "sni": "cdn.example.com",
-                "fingerprint": "firefox", "certFingerprint": "AA:BB"
+                "fingerprint": "firefox", "certFingerprint": "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA"
             }),
         );
         let uri = build_share_uri(&n, None, None, None).unwrap();
@@ -13552,7 +13745,7 @@ proxies:
         assert_eq!(b.transport["headers"]["X-Token"], "abc");
         assert_eq!(b.transport["maxEarlyData"], 2048);
         assert_eq!(b.security["fingerprint"], "firefox");
-        assert_eq!(b.security["certFingerprint"], "AA:BB");
+        assert_eq!(b.security["certFingerprint"], "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA");
     }
 
     #[test]
@@ -15119,9 +15312,9 @@ proxies:
     fn residual_cert_and_server_names() {
         // Stash spelling re-imports (was unknown + pin dropped).
         let (nodes, _) = parse_import_text_report(
-            "proxies:\n  - {name: t, type: trojan, server: example.com, port: 443, password: pw, server-cert-fingerprint: 'AA:BB'}\n",
+            "proxies:\n  - {name: t, type: trojan, server: example.com, port: 443, password: pw, server-cert-fingerprint: 'AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA'}\n",
         );
-        assert_eq!(node_cert_fingerprint(&nodes[0]), "AA:BB");
+        assert_eq!(node_cert_fingerprint(&nodes[0]), "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA");
         // Conflicting pin aliases: degraded, node kept but flagged.
         let (nodes, _, degraded) = parse_import_text_report_split(
             "trojan://pw@example.com:443?pinSHA256=AA&certFingerprint=BB#t",
@@ -15149,7 +15342,7 @@ proxies:
             "shadowsocks",
             json!({ "method": "aes-256-gcm", "password": "pw" }),
             json!({ "type": "tcp" }),
-            json!({ "type": "tls", "certFingerprint": "AA:BB" }),
+            json!({ "type": "tls", "certFingerprint": "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA" }),
         );
         assert!(build_share_uri(&ss, None, None, None).is_none());
     }

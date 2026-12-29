@@ -1682,6 +1682,9 @@ export interface SubscriptionItem {
   path: string;
   /** Node groups it lists, in order. */
   groupIds: number[];
+  sourceAll?: boolean;
+  inboundIds?: number[];
+  sourceIds?: number[];
   sharedIds: number[];
   options: SubPipeline;
   expireTime: number;
@@ -1720,6 +1723,10 @@ export interface SubscriptionDraft {
   name: string;
   kind: "own" | "share";
   groupIds: number[];
+  sourceAll?: boolean;
+  inboundIds?: number[];
+  sourceIds?: number[];
+  userId?: number;
   options: SubPipeline;
   expireTime: number;
   enabled?: boolean;
@@ -1956,6 +1963,13 @@ export interface SubPreview {
   items: SubPreviewItem[];
   total: number;
   dropped: number;
+  droppedReason?: string;
+  /** Per-format emitted/skipped, derived from the actual
+   * rendered bodies so preview matches delivery. */
+  formats?: Record<
+    string,
+    { emitted: string[]; skipped: { name: string; reason: string }[] }
+  >;
   /** Non-empty when the declarative script could not be applied. */
   scriptError?: string;
   /** Pipeline warnings, e.g. chain unsupported in some formats. */

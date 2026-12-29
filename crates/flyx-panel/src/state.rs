@@ -302,6 +302,10 @@ impl AppState {
             MasterKey::load(&cfg.db_path)
                 .unwrap_or_else(|e| panic!("主密钥初始化失败: {e}")),
         );
+        crate::master_key::install_process_master(
+            (*master_key).clone(),
+            jwt_secret.clone(),
+        );
         let live_store = Arc::new(StatusLiveStore::default());
         let ws = Arc::new(WsHub::new(db.clone(), jwt_secret.clone(), live_store.clone()));
 

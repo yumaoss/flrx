@@ -751,6 +751,9 @@ function Editor({
             <>
               <span className="mr-auto self-center text-xs text-danger">
                 删除这个模板？
+                {saved.usedBy > 0
+                  ? `有 ${saved.usedBy} 个订阅在用，删除后它们将改用内置规则。`
+                  : ""}
               </span>
               <Button variant="light" onPress={() => setConfirmDelete(false)}>
                 取消

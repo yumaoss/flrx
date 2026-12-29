@@ -8,7 +8,7 @@ use crate::nft_sync::{
     MAX_TELEMETRY_SAMPLES,
 };
 use crate::routes::monitor::{probe_node_latency_points, run_service_check};
-use crate::routes::subscription::refresh_remote_source_by_id;
+use crate::routes::subscription::{refresh_remote_source_by_id, refresh_template_by_id};
 use crate::state::{ActiveIdGuard, AppState};
 use chrono::{Datelike, NaiveDate, Offset, Utc};
 use flyx_common::netsec::is_forbidden_ssrf_ip;
@@ -1733,6 +1733,35 @@ async fn refresh_due_remote_sources(state: &AppState) {
 
     for id in due {
         let _ = refresh_remote_source_by_id(state, id).await;
+    }
+    // URL templates refresh daily (the editor copy promises
+    // it): due when never fetched or last fetch >= 24h ago.
+    // Failures keep the old content and record last_error
+    // inside refresh_template_by_id.
+    let due_templates: Vec<i64> = state
+        .db
+        .get()
+        .ok()
+        .and_then(|c| {
+            let now = Utc::now().timestamp_millis();
+            c.prepare(
+                "SELECT id, last_fetch FROM subscription_template WHERE source_url != ''",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                    .ok()
+                    .map(|it| {
+                        it.flatten()
+                            .filter(|(_, last)| *last <= 0 || now - *last >= 86_400_000)
+                            .map(|(id, _)| id)
+                            .collect()
+                    })
+            })
+        })
+        .unwrap_or_default();
+    for id in due_templates {
+        let _ = refresh_template_by_id(state, id).await;
     }
 }
 

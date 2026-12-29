@@ -298,7 +298,26 @@ pub const ENCRYPTED_CONFIG_KEYS: &[&str] = &[
     "notify_tg_bot_token",
     "notify_webhook_url",
     "global_sub_token",
+    "admin_client_uuid",
+    "admin_client_password",
+    "global_client_uuid",
+    "global_client_password",
 ];
+
+/// Process-wide master key + JWT secret, installed once by
+/// AppState::new so render paths that only hold a DB connection
+/// (admin/global client credential minting) can encrypt/decrypt
+/// the client credentials at rest.
+static PROCESS_MASTER: std::sync::OnceLock<(MasterKey, String)> =
+    std::sync::OnceLock::new();
+
+pub fn install_process_master(master: MasterKey, jwt_secret: String) {
+    let _ = PROCESS_MASTER.set((master, jwt_secret));
+}
+
+pub fn process_master() -> Option<&'static (MasterKey, String)> {
+    PROCESS_MASTER.get()
+}
 
 pub fn is_encrypted_config_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();

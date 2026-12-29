@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased（订阅面审计整批修复，未发版）
+
+- **sing-box 订阅（行为变化）**：`domain_strategy`（已移除字段）迁移为 `domain_resolver: {server: "local", strategy}`，带 detour 的节点不发（官方口径 detour 启用时其他 dial 字段全被忽略，不假装生效）；纯节点模式补最小 DNS + `route.default_domain_resolver`，不再悬空；geoip rule-set 的 `download_detour`（1.14 弃用、1.16 移除）迁移为顶层 `http_clients` + `http_client`，**sing-box 订阅最低版本抬到 1.14**；http/h2 transport headers 补发，grpc 带 headers 跳过给理由；导入认 `domain_resolver`（非 local server/额外字段给导入警告不吞）
+- **mihomo/Stash（行为变化）**：ss 的 restls/jls 改官方 `plugin: restls/jls` + 正确 plugin-opts（含 restls-script、jls alpn），snell obfs-opts 补齐；socks/http 官方无 sni/alpn/client-fingerprint/ECH/wrapper 键，无法表达的组合跳过给理由不再静默直连，ss ECH 同样跳过；transport headers 补发（http-opts/xhttp-opts 全量、grpc UA 映射、h2/grpc 无法表达的 header 跳过）；**mihomo naive 实现**（protocol/sni/congestion-controller/udp-over-tcp(-version)/extra-headers/ca，需 mihomo ≥1.19.36，老核心整份被拒风险见客户端版本声明）；Stash dialer-proxy 放行（iOS/tvOS 3.2.5+/macOS 4.1+），链式落地不再对 Stash 跳过
+- **客户端版本维度（新增）**：订阅 options 新增 `clientVersions: {mihomo,singbox,stash,surge,loon,qx}` 声明目标客户端版本，低于门槛的特性（mihomo naive <1.19.36、sing-box snell <1.14、Stash dialer-proxy <3.2.5）跳过给理由；下发响应带 `X-Flyx-Min-Client-Version` 与 `Profile-Update-Interval: 24`；未知显式 format 返回 400 不再回退默认
+- **QX（行为变化，键名修正）**：VMess/VLESS TCP TLS 改 `obfs=over-tls, obfs-host=SNI`，WSS host≠SNI 跳过给理由；Reality 改官方 `reality-base64-pubkey`/`reality-hex-shortid` 并放行 vmess/trojan Reality；Trojan TCP `over-tls=true+tls-host+tls-verification`、WSS 只 `obfs=wss+obfs-host+obfs-uri`；pin 双键实现（`tls-pubkey-sha256` 优先、`tls-cert-sha256` 整证）；snell 不存在改跳过；mieru 放行（udp-relay+udp-over-tcp 同发）；hy2 去未文档化 upload-bandwidth
+- **Loon/Surge/链接**：Loon Snell 仅 v4/v5 obfs none/http 其余跳过；Loon Mieru udp 语义修正、去未文档化键、port-range 跳过；Loon http+TLS 改 https 类型；文本格式 SS cipher 白名单（Surge/Loon 限 AEAD+2022、QX 另加 legacy chacha20，chacha ietf 映射），白名单外跳过给理由；Surge VLESS 放行 grpc/xhttp；URI 列表重名去重并同步 dialerProxy 引用；导入无认证 socks/http 不再填 admin，naive/mieru 缺 username 跳过；垃圾 pin 形状判 invalid 跳过；VMess XHTTP mode 往返
+- **管线/节点组**：relay 克隆完整剥离 hopping 字段（portRange/hopInterval 等）；改名规则 `/regex/flags =>` 统一剥离并 honoured i/g，展开有界（节点名封顶 256 字节防 GB 拷贝）；指定节点模式订阅源节点不再被 explicitLines 全过滤；lines 策略移到筛选之后（prefer_relay 不再先丢直连）；nodeOrder 改稳定身份键（旧键前缀兼容）；地区识别 ASCII 词边界 + HK-01 代码前缀；options schema 校验（已知键类型/枚举，未知键容忍）与旧形态迁移；脚本错误文案改 fail-closed 真实说明，前端不再宣称任意 JS；loopback 入站 canDirect 前端口径与后端对齐（shareHost/acceptProxyProtocol）
+- **模板**：URL 模板保存/检查抓取内容、每日自动刷新（失败保留旧内容记 last_error）；sing-box 非对象 JSON 模板不再 panic；重复组名保存拦截；builder 自定义规则校验报错不再静默丢弃，noncn 孤儿组实现为 FINAL；include-all/{all} 排除 info 与隐藏 relay；private 类别规则置首、region-only 补 CN 直连；删除模板清理订阅引用并提示受影响数；slot 由 format 派生，显式 format 不再被 UA 覆盖
+- **订阅/备份/安全**：编辑/启停订阅不再清 sourceAll/inboundIds/sourceIds/userId（前端往返+后端缺失保留）；删组/入站/源/模板清理悬空引用，保存校验 selector 存在与重名；预览与下发一致（per-format 可下发/跳过理由、模板 kind 错配报错）；远程源解析节点上限 10000、警告 HashMap 去重、spawn_blocking，可用口径排除必跳过、骤降阈值收紧；备份含 node_inbound_relay 导出导入（旧备份警告需手动重建中继线）、明文备份掩码模板 content、导入数组/object 形态兼容、builderConfig 缺失不覆盖、导入恢复流量计数；全局 token/admin/global client 弱值校验，admin/global client 凭据加密存储（主密钥），订阅导入 uuid/password 弱值拒绝
+- **残余（明说）**：Loon/QX XHTTP/gRPC 确切键名未核实不放行（跳过给理由）；订阅 token/uuid/password 仍 DB 明文（0600，已知结构性残余，哈希存储需 DB 迁移未做）；clientVersions 前端入口未加（后端 options 已支持）
+
 ## v4.3.32 (2026-12-29)
 
 - **升级动作清单**：先升面板、再用一键升级升 agent 到同版、浏览器硬刷新一次；升级前备份 DB 与 master.key。面板内升级 agent 后重跑一次安装脚本更新 unit 放行 `99-zz-flyx-tune.conf`（迁移完成前调优仍由 agent 启动重应用兜底）。中间跳源限制自动模式默认生效（上一跳为 agent 时限源）；上一跳为外部入口默认不限，外部为 realm 类中继且出口 IP 已登记时在隧道高级设置改「强制」；旧 agent 忽略限制字段、不限源，须同版本升级；登记出口与真实出口不一致断流时把真实出口加进节点 extra_ips 或关闭源限制
