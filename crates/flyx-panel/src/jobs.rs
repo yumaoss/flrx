@@ -1010,6 +1010,27 @@ async fn run_due_monitor_services(
     }
 }
 
+/// Per-round exit-probe dedup: tunnels sharing the same exit
+/// node and probe target would otherwise repeat the identical
+/// TcpPing in one round. Keyed by (exit node, host, port);
+/// never cached across rounds.
+#[derive(Default)]
+struct ExitProbeCache {
+    results: std::collections::HashMap<(i64, String, u16), (bool, f64, f64, String)>,
+}
+
+impl ExitProbeCache {
+    fn get(&self, exit_nid: i64, host: &str, port: u16) -> Option<(bool, f64, f64, String)> {
+        self.results
+            .get(&(exit_nid, host.to_string(), port))
+            .cloned()
+    }
+    fn insert(&mut self, exit_nid: i64, host: &str, port: u16, result: (bool, f64, f64, String)) {
+        self.results
+            .insert((exit_nid, host.to_string(), port), result);
+    }
+}
+
 async fn sample_tunnel_quality_and_metrics(
     state: &AppState,
     probe_quality: bool,
@@ -1057,6 +1078,7 @@ async fn sample_tunnel_quality_and_metrics(
     };
 
     let now = Utc::now().timestamp_millis();
+    let mut exit_probe_cache = ExitProbeCache::default();
     for (tid, host, port, entry_nid, exit_nid, bin, bout) in tunnels {
         let mut avg_ms = 0.0;
         if probe_quality && quality_enabled && exit_nid > 0 && state.ws.is_node_online(exit_nid).await {
@@ -1068,7 +1090,13 @@ async fn sample_tunnel_quality_and_metrics(
             let probe_port = if port > 0 && port <= 65535 { port as u16 } else { 443 };
             // Exit -> target: probed directly from the exit node
             // (does not traverse the tunnel; the UI labels it so).
-            let (ok_flag, ms, loss, err_msg) = match state
+            // Identical (exit, host, port) probes in this round
+            // reuse the first result.
+            let cached = exit_probe_cache.get(exit_nid, &probe_host, probe_port);
+            let (ok_flag, ms, loss, err_msg) = match cached {
+                Some(result) => result,
+                None => {
+                    let result = match state
                 .ws
                 .send_command(
                     exit_nid,
@@ -1089,6 +1117,15 @@ async fn sample_tunnel_quality_and_metrics(
                 }
                 Ok(r) => (false, 0.0, 100.0, r.message),
                 Err(e) => (false, 0.0, 100.0, e.to_string()),
+                    };
+                    exit_probe_cache.insert(
+                        exit_nid,
+                        &probe_host,
+                        probe_port,
+                        result.clone(),
+                    );
+                    result
+                }
             };
             // Entry -> exit: measured hop aggregate (throttled,
             // see probe_entry_exit).
@@ -1738,6 +1775,21 @@ fn prune_old_history(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_probe_cache_dedupes_same_exit_and_target() {
+        let mut cache = ExitProbeCache::default();
+        assert!(cache.get(7, "www.bing.com", 443).is_none());
+        cache.insert(7, "www.bing.com", 443, (true, 12.5, 0.0, String::new()));
+        assert_eq!(
+            cache.get(7, "www.bing.com", 443),
+            Some((true, 12.5, 0.0, String::new()))
+        );
+        // Different exit node / host / port are different probes.
+        assert!(cache.get(8, "www.bing.com", 443).is_none());
+        assert!(cache.get(7, "example.com", 443).is_none());
+        assert!(cache.get(7, "www.bing.com", 80).is_none());
+    }
 
     fn test_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
