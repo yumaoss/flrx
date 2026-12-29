@@ -137,7 +137,7 @@ function renderLatency(
   actions: NodeViewCallbacks,
 ) {
   if (node.connectionStatus !== "online") return null;
-  if (node.latencyTargets?.points.length === 0) {
+  if (node.latencyTargets?.custom && node.latencyTargets.pointIds.length === 0) {
     return (
       <button
         className="rounded-full bg-default-100 px-2 py-0.5 text-xs text-default-500 hover:text-default-700"

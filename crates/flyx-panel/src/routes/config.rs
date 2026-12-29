@@ -718,6 +718,18 @@ pub async fn config_list(
             }
         }
     }
+    if is_admin {
+        // Probe points live in probe_point now; the legacy
+        // latency_targets key is synthesized for old frontends and
+        // never read from (or written to) vite_config anymore.
+        let points = crate::probe_point::list_points(&conn);
+        if !points.is_empty() || map.contains_key(crate::probe_point::LEGACY_POOL_KEY) {
+            map.insert(
+                crate::probe_point::LEGACY_POOL_KEY.to_string(),
+                crate::probe_point::legacy_pool_json(&conn),
+            );
+        }
+    }
     ok(json!(map))
 }
 
@@ -737,6 +749,17 @@ pub async fn config_get(
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
+    if name == crate::probe_point::LEGACY_POOL_KEY {
+        // Synthesized from probe_point (see config_list).
+        let points = crate::probe_point::list_points(&conn);
+        if !points.is_empty() || get_config_value(&conn, &name).is_some() {
+            return ok(json!({
+                "name": name,
+                "value": crate::probe_point::legacy_pool_json(&conn),
+            }));
+        }
+        return err_code(-1, "配置不存在");
+    }
     let Some(val) = get_config_value(&conn, &name) else {
         return err_code(-1, "配置不存在");
     };
@@ -864,6 +887,19 @@ fn apply_guarded_config(
     }
     if key == "kernel_sha256_overrides" {
         validate_kernel_sha256_overrides(val_str)?;
+    }
+    if key == crate::probe_point::LEGACY_POOL_KEY {
+        // Legacy pool writes (old frontend, backup import) land on
+        // probe_point; the vite_config key itself is never written
+        // again. SSRF host validation applies inside.
+        let arr: Vec<Value> = if val_str.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(val_str)
+                .map_err(|e| format!("latency_targets 不是合法 JSON 数组: {e}"))?
+        };
+        crate::probe_point::apply_legacy_pool(tx, &arr, Utc::now().timestamp_millis())?;
+        return Ok(());
     }
     let stored_val = prepare_config_value(state, tx, key, val_str)?;
     set_config_value(tx, key, &stored_val).map_err(|e| e.to_string())?;
@@ -1874,7 +1910,26 @@ async fn backup_export_inner(
                 }
             }
         }
+        // Probe points are entities now: export the current pool
+        // synthesized into the legacy key (so an old panel can
+        // restore it) instead of the stale stored row, and as a
+        // first-class probePoints section below.
+        let points = crate::probe_point::list_points(&conn);
+        if !points.is_empty() || cfgs.contains_key(crate::probe_point::LEGACY_POOL_KEY) {
+            cfgs.insert(
+                crate::probe_point::LEGACY_POOL_KEY.to_string(),
+                json!(crate::probe_point::legacy_pool_json(&conn)),
+            );
+        }
         payload.insert("configs".into(), Value::Object(cfgs));
+    }
+
+    if has("configs") || has("nodes") {
+        let points: Vec<Value> = crate::probe_point::list_points(&conn)
+            .iter()
+            .map(|p| p.to_json())
+            .collect();
+        payload.insert("probePoints".into(), json!(points));
     }
 
     if has("users") {
@@ -1929,6 +1984,20 @@ async fn backup_export_inner(
                 "probePort": r.get::<_, i64>(26)?,
                 }))
         }));
+        // Per-node probe-point selection (custom flag + point ids);
+        // points themselves ride the probePoints section.
+        let selections = crate::probe_point::selections_by_node(&conn);
+        if let Some(nodes) = payload.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+            for node in nodes.iter_mut() {
+                let id = node.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                if let Some(ids) = selections.get(&id) {
+                    if let Some(obj) = node.as_object_mut() {
+                        obj.insert("latencyCustom".into(), json!(true));
+                        obj.insert("latencyPointIds".into(), json!(ids));
+                    }
+                }
+            }
+        }
     }
 
     if has("tunnels") {
@@ -2463,6 +2532,7 @@ pub async fn backup_import(
     let mut configs_imported = 0i64;
     let mut users_imported = 0i64;
     let mut nodes_imported = 0i64;
+    let mut probe_points_imported = 0i64;
     let mut tunnels_imported = 0i64;
     let mut chain_tunnels_imported = 0i64;
     let mut forwards_imported = 0i64;
@@ -2642,6 +2712,33 @@ pub async fn backup_import(
                 "cf_access_enabled",
                 "备份中 Cloudflare Access 配置不完整（团队域名/AUD），已保持禁用；补全后在系统设置中启用",
             ));
+        }
+
+        // Probe points: hosts are probe targets (SSRF surface), so
+        // the section is dangerous-gated like the legacy
+        // latency_targets config key. Imported before nodes so node
+        // selections can reference them; node_id links to nodes
+        // imported later are landed by the re-run after the nodes
+        // section. A backup carrying only the legacy config key was
+        // already converted in the configs section above.
+        if (has("configs") || has("nodes")) && req.get("probePoints").is_some() {
+            if let Some(points) = req.get("probePoints").and_then(|v| v.as_array()) {
+                if !confirm_sensitive {
+                    if !points.is_empty() {
+                        skipped_sensitive.push(skipped_entry(
+                            "config_dangerous",
+                            "probePoints",
+                            "测点含探测目标地址，需 confirmSensitive=true 才导入",
+                        ));
+                    }
+                } else {
+                    match crate::probe_point::import_points(&tx, points, now) {
+                        Ok(n) => probe_points_imported = n as i64,
+                        Err(e) => skipped_sensitive
+                            .push(skipped_entry("config_dangerous", "probePoints", &e)),
+                    }
+                }
+            }
         }
 
         if has("users") {
@@ -3149,6 +3246,82 @@ pub async fn backup_import(
                                     if let Some(evict_id) = evict_candidate {
                                         nodes_to_evict.insert(evict_id);
                                     }
+                                    // Probe-point selection from the
+                                    // backup row, when present. Ids
+                                    // that do not resolve (points
+                                    // section skipped/not selected)
+                                    // are dropped and reported, never
+                                    // planted as dangling references.
+                                    if n.get("latencyCustom").is_some() {
+                                        let node_row_id = if id > 0 {
+                                            id
+                                        } else {
+                                            tx.query_row(
+                                                "SELECT id FROM node WHERE secret = ?1",
+                                                params![secret],
+                                                |r| r.get::<_, i64>(0),
+                                            )
+                                            .unwrap_or(0)
+                                        };
+                                        if node_row_id > 0 {
+                                            let custom = n
+                                                .get("latencyCustom")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false);
+                                            if custom {
+                                                let wanted: Vec<i64> = n
+                                                    .get("latencyPointIds")
+                                                    .and_then(|v| v.as_array())
+                                                    .map(|arr| {
+                                                        arr.iter()
+                                                            .filter_map(|v| v.as_i64())
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default();
+                                                let existing: std::collections::HashSet<i64> =
+                                                    crate::probe_point::list_points(&tx)
+                                                        .into_iter()
+                                                        .map(|p| p.id)
+                                                        .collect();
+                                                let resolved: Vec<i64> = wanted
+                                                    .iter()
+                                                    .copied()
+                                                    .filter(|pid| existing.contains(pid))
+                                                    .collect();
+                                                if resolved.len() != wanted.len() {
+                                                    skipped_sensitive.push(skipped_entry(
+                                                        "config_dangerous",
+                                                        name,
+                                                        "备份中部分测点不存在（未导入测点段），该服务器的测点选择已按可解析部分恢复",
+                                                    ));
+                                                }
+                                                if let Err(e) = crate::probe_point::set_node_selection(
+                                                    &tx,
+                                                    node_row_id,
+                                                    Some(&resolved),
+                                                    now,
+                                                ) {
+                                                    record_import_error(
+                                                        &mut import_errors,
+                                                        &mut import_error_total,
+                                                        "nodes",
+                                                        &format!("恢复测点选择失败: {e}"),
+                                                    );
+                                                }
+                                            } else if let Err(e) =
+                                                crate::probe_point::set_node_selection(
+                                                    &tx, node_row_id, None, now,
+                                                )
+                                            {
+                                                record_import_error(
+                                                    &mut import_errors,
+                                                    &mut import_error_total,
+                                                    "nodes",
+                                                    &format!("恢复测点选择失败: {e}"),
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                                 Err(e) => {
                                     let _ = tx.execute_batch(
@@ -3177,6 +3350,20 @@ pub async fn backup_import(
                             );
                         }
                     }
+                }
+            }
+        }
+
+        // Land probe-point node_id links now that nodes exist.
+        if confirm_sensitive && (has("configs") || has("nodes")) {
+            if let Some(points) = req.get("probePoints").and_then(|v| v.as_array()) {
+                if let Err(e) = crate::probe_point::import_points(&tx, points, now) {
+                    record_import_error(
+                        &mut import_errors,
+                        &mut import_error_total,
+                        "probePoints",
+                        &format!("测点关联服务器恢复失败: {e}"),
+                    );
                 }
             }
         }
@@ -4228,6 +4415,7 @@ pub async fn backup_import(
         "configsImported": configs_imported,
         "usersImported": users_imported,
         "nodesImported": nodes_imported,
+        "probePointsImported": probe_points_imported,
         "tunnelsImported": tunnels_imported,
         "chainTunnelsImported": chain_tunnels_imported,
         "forwardsImported": forwards_imported,

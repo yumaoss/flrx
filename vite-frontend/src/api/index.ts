@@ -1,3 +1,4 @@
+import type { ProbePoint } from "@/utils/probe-points";
 import type {
   BatchOperationResult,
   ForwardDiagnosisApiData,
@@ -1884,12 +1885,17 @@ export const probeNodeLatency = (ids: number[] = []) =>
     { ids },
     { timeout: 60000 },
   );
-/** Sets the nodes' reference points: their own selection, or the defaults. */
+/** All stored probe points (测点 entities). */
+export const listProbePoints = () =>
+  Network.post<{ points: ProbePoint[] }>("/probe-point/list", {});
+/** Replaces the probe-point list (config-page save); ids are preserved. */
+export const saveProbePoints = (points: ProbePoint[]) =>
+  Network.post<{ points: ProbePoint[] }>("/probe-point/save", { points });
+/** Sets the nodes' probe points: their own selection by id, or the defaults. */
 export const setNodeLatencyTargets = (data: {
   ids: number[];
   custom: boolean;
-  points: string[];
-  pinned: string[];
+  pointIds: number[];
 }) => Network.post("/node/latency/targets", data, { timeout: 60000 });
 /** A node's latency to each reference point over the last hours. */
 export const getNodeLatencyHistory = (id: number, hours: number) =>

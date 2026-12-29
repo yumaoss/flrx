@@ -116,6 +116,7 @@ const MAX_PING_SAMPLES: usize = 240;
 
 struct PingRow {
     node_id: i64,
+    point_id: Option<i64>,
     name: String,
     latency_ms: f64,
     loss_pct: f64,
@@ -126,6 +127,8 @@ struct PingRow {
 
 #[derive(Default)]
 struct PingAcc {
+    point_id: Option<i64>,
+    name: String,
     samples: Vec<f64>,
     loss_sum: f64,
     count: usize,
@@ -142,12 +145,19 @@ struct PingAcc {
 fn build_node_pings(
     rows: &[PingRow],
     route_fallback: &HashMap<(i64, String), (String, String)>,
+    points_by_id: &HashMap<i64, crate::probe_point::ProbePoint>,
 ) -> HashMap<i64, Vec<Value>> {
     let mut order: Vec<(i64, String)> = Vec::new();
     let mut accs: HashMap<(i64, String), PingAcc> = HashMap::new();
     let mut points_per_node: HashMap<i64, usize> = HashMap::new();
     for row in rows {
-        let key = (row.node_id, row.name.clone());
+        // Identity is point_id for dual-written rows; legacy NULL
+        // rows group by name.
+        let identity = match row.point_id {
+            Some(id) => format!("id:{id}"),
+            None => format!("name:{}", row.name),
+        };
+        let key = (row.node_id, identity);
         if !accs.contains_key(&key) {
             let n = points_per_node.entry(row.node_id).or_insert(0);
             if *n >= MAX_PING_POINTS {
@@ -157,6 +167,8 @@ fn build_node_pings(
             order.push(key.clone());
         }
         let acc = accs.entry(key).or_default();
+        acc.point_id = row.point_id;
+        acc.name = row.name.clone();
         acc.count += 1;
         acc.loss_sum += row.loss_pct.clamp(0.0, 100.0);
         if row.ok {
@@ -175,10 +187,12 @@ fn build_node_pings(
         }
     }
     let mut out: HashMap<i64, Vec<Value>> = HashMap::new();
-    for (node_id, name) in order {
-        let Some(acc) = accs.remove(&(node_id, name.clone())) else {
+    for (node_id, identity) in order {
+        let Some(acc) = accs.remove(&(node_id, identity)) else {
             continue;
         };
+        let point = acc.point_id.and_then(|id| points_by_id.get(&id));
+        let name = point.map(|p| p.name.clone()).unwrap_or_else(|| acc.name.clone());
         let (mut route, mut route_v6) = (acc.route, acc.route_v6);
         if route.is_empty() || route_v6.is_empty() {
             if let Some((fr, fv6)) = route_fallback.get(&(node_id, name.clone())) {
@@ -196,7 +210,11 @@ fn build_node_pings(
             &acc.samples[..]
         };
         let mut obj = json!({
+            "pointId": acc.point_id,
             "name": name,
+            "region": point.map(|p| p.region.clone()).unwrap_or_default(),
+            "provider": point.map(|p| p.provider.clone()).unwrap_or_default(),
+            "countryCode": point.map(|p| p.country_code.clone()).unwrap_or_default(),
             "ms": acc.latest_ms,
             "loss": if acc.count > 0 { round1(acc.loss_sum / acc.count as f64) } else { 0.0 },
             "samples": samples,
@@ -230,7 +248,7 @@ fn load_node_pings(
     // Newest-first with a cap, then reversed: a pathological probe
     // rate drops the oldest rounds, never the latest.
     let sql = format!(
-        "SELECT node_id, point_name, latency_ms, loss_pct, ok, route, route_v6
+        "SELECT node_id, point_id, point_name, latency_ms, loss_pct, ok, route, route_v6
          FROM node_latency_history
          WHERE node_id IN ({csv}) AND checked_at >= ?1
          ORDER BY checked_at DESC, id DESC LIMIT 20000"
@@ -242,12 +260,13 @@ fn load_node_pings(
             stmt.query_map(params![since_ms], |r| {
                 Ok(PingRow {
                     node_id: r.get(0)?,
-                    name: r.get(1)?,
-                    latency_ms: r.get(2)?,
-                    loss_pct: r.get(3)?,
-                    ok: r.get::<_, i32>(4)? != 0,
-                    route: r.get(5)?,
-                    route_v6: r.get(6)?,
+                    point_id: r.get(1)?,
+                    name: r.get(2)?,
+                    latency_ms: r.get(3)?,
+                    loss_pct: r.get(4)?,
+                    ok: r.get::<_, i32>(5)? != 0,
+                    route: r.get(6)?,
+                    route_v6: r.get(7)?,
                 })
             })
             .ok()
@@ -292,7 +311,12 @@ fn load_node_pings(
             }
         }
     }
-    build_node_pings(&rows, &route_fallback)
+    let points_by_id: HashMap<i64, crate::probe_point::ProbePoint> =
+        crate::probe_point::list_points(conn)
+            .into_iter()
+            .map(|p| (p.id, p))
+            .collect();
+    build_node_pings(&rows, &route_fallback, &points_by_id)
 }
 
 /// Bucketed ping history series: one entry per point name, samples
@@ -315,24 +339,27 @@ fn load_ping_history(
             .join(",");
         format!(" AND h.node_id NOT IN ({csv})")
     };
+    // Identity is point_id for dual-written rows; legacy NULL rows
+    // group by name. Display metadata comes from the stored point.
     let sql = format!(
-        "SELECT h.point_name, (h.checked_at / ?3) * ?3 AS bucket_ts,
+        "SELECT h.point_id, h.point_name, (h.checked_at / ?3) * ?3 AS bucket_ts,
                 AVG(CASE WHEN h.ok != 0 THEN h.latency_ms END), AVG(h.loss_pct)
          FROM node_latency_history h JOIN node n ON n.id = h.node_id
          WHERE n.status_visible = 1 AND (?1 = 0 OR h.node_id = ?1) AND h.checked_at >= ?2{hidden_filter}
-         GROUP BY h.point_name, bucket_ts
+         GROUP BY h.point_id, h.point_name, bucket_ts
          ORDER BY bucket_ts ASC, h.point_name ASC LIMIT 8192"
     );
-    let rows: Vec<(String, i64, Option<f64>, f64)> = conn
+    let rows: Vec<(Option<i64>, String, i64, Option<f64>, f64)> = conn
         .prepare(&sql)
         .ok()
         .and_then(|mut stmt| {
             stmt.query_map(params![nid, since_ms, bucket_ms.max(1000)], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<f64>>(2)?,
-                    r.get::<_, f64>(3)?,
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<f64>>(3)?,
+                    r.get::<_, f64>(4)?,
                 ))
             })
             .ok()
@@ -340,16 +367,26 @@ fn load_ping_history(
         })
         .unwrap_or_default();
 
+    let points_by_id: HashMap<i64, crate::probe_point::ProbePoint> =
+        crate::probe_point::list_points(conn)
+            .into_iter()
+            .map(|p| (p.id, p))
+            .collect();
     let mut order: Vec<String> = Vec::new();
-    let mut series: HashMap<String, Vec<Value>> = HashMap::new();
-    for (name, t, ms, loss) in rows {
-        if !series.contains_key(&name) {
+    let mut series: HashMap<String, (Option<i64>, String, Vec<Value>)> = HashMap::new();
+    for (point_id, name, t, ms, loss) in rows {
+        let key = match point_id {
+            Some(id) => format!("id:{id}"),
+            None => format!("name:{name}"),
+        };
+        if !series.contains_key(&key) {
             if order.len() >= MAX_PING_POINTS {
                 continue;
             }
-            order.push(name.clone());
+            order.push(key.clone());
+            series.insert(key.clone(), (point_id, name, Vec::new()));
         }
-        series.entry(name).or_default().push(json!({
+        series.get_mut(&key).unwrap().2.push(json!({
             "t": t,
             "ms": ms.map(|v| round1(v.max(0.0))),
             "loss": round1(loss.clamp(0.0, 100.0)),
@@ -357,12 +394,20 @@ fn load_ping_history(
     }
     order
         .into_iter()
-        .filter_map(|name| {
-            let mut samples = series.remove(&name)?;
+        .filter_map(|key| {
+            let (point_id, name, mut samples) = series.remove(&key)?;
             if samples.len() > 400 {
                 samples.drain(..samples.len() - 400);
             }
-            Some(json!({ "name": name, "samples": samples }))
+            let point = point_id.and_then(|id| points_by_id.get(&id));
+            Some(json!({
+                "pointId": point_id,
+                "name": point.map(|p| p.name.clone()).unwrap_or(name),
+                "region": point.map(|p| p.region.clone()).unwrap_or_default(),
+                "provider": point.map(|p| p.provider.clone()).unwrap_or_default(),
+                "countryCode": point.map(|p| p.country_code.clone()).unwrap_or_default(),
+                "samples": samples,
+            }))
         })
         .collect()
 }
@@ -2884,6 +2929,7 @@ mod tests {
     fn ping_row(node_id: i64, name: &str, ms: f64, loss: f64, ok: bool) -> PingRow {
         PingRow {
             node_id,
+            point_id: None,
             name: name.into(),
             latency_ms: ms,
             loss_pct: loss,
@@ -2906,7 +2952,7 @@ mod tests {
         rows[3].route_v6 = "9929".into();
         let mut fallback = HashMap::new();
         fallback.insert((1, "联通".to_string()), ("163".to_string(), "163".to_string()));
-        let out = build_node_pings(&rows, &fallback);
+        let out = build_node_pings(&rows, &fallback, &HashMap::new());
         let ping = &out[&1];
         assert_eq!(ping.len(), 2);
         // First-seen order; latest ok round wins, samples oldest-first.
@@ -2930,7 +2976,7 @@ mod tests {
             "CREATE TABLE node (id INTEGER PRIMARY KEY, status_visible INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE node_latency_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                node_id INTEGER NOT NULL, point_name TEXT NOT NULL,
+                node_id INTEGER NOT NULL, point_id INTEGER, point_name TEXT NOT NULL,
                 latency_ms REAL NOT NULL DEFAULT 0, loss_pct REAL NOT NULL DEFAULT 0,
                 ok INTEGER NOT NULL DEFAULT 1,
                 route TEXT NOT NULL DEFAULT '', route_v6 TEXT NOT NULL DEFAULT '',

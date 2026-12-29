@@ -1,4 +1,4 @@
-use crate::db::{get_config_value, set_config_value};
+use crate::db::get_config_value;
 use crate::routes::helpers::{
     bool_field, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty,
     resolve_public_host_port, str_field, ApiResult,
@@ -1114,17 +1114,91 @@ pub async fn node_latency_probe(State(state): State<AppState>, Json(req): Json<V
     ok(snapshot)
 }
 
+/// Probe points the admin configured for one node (custom
+/// selection or the enabled default set); `None` when nothing is
+/// configured, so background probing doesn't surface the default
+/// Cloudflare/Google pool as admin-chosen test points. Only
+/// enabled points are returned (see crate::probe_point).
+pub(crate) fn configured_probe_points(
+    state: &AppState,
+    node_id: i64,
+) -> Option<Vec<crate::probe_point::ProbePoint>> {
+    let conn = state.db.get().ok()?;
+    crate::probe_point::configured_points(&conn, node_id)
+}
+
+/// Batch form for list endpoints / job task generation: one point
+/// list + one selection pass on the caller's connection resolves
+/// every node. Nodes with nothing configured are absent.
+pub(crate) fn configured_probe_points_batch(
+    conn: &rusqlite::Connection,
+    node_ids: &[i64],
+) -> HashMap<i64, Vec<crate::probe_point::ProbePoint>> {
+    crate::probe_point::configured_points_batch(conn, node_ids)
+}
+
+/// All stored probe points (config page list).
+pub async fn probe_point_list(State(state): State<AppState>) -> ApiResult {
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let points: Vec<Value> = crate::probe_point::list_points(&conn)
+        .iter()
+        .map(|p| p.to_json())
+        .collect();
+    ok(json!({ "points": points }))
+}
+
+/// Replace the probe-point list (config-page save). Hosts are
+/// SSRF-validated at save time (netsec always-forbidden classes
+/// rejected); ids of kept points are preserved so node selections
+/// and history identity survive edits and renames.
+pub async fn probe_point_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    let Some(arr) = req.get("points").and_then(|v| v.as_array()) else {
+        return err_msg("请求参数错误：points 须为数组");
+    };
+    let mut inputs = Vec::with_capacity(arr.len());
+    for v in arr {
+        match crate::probe_point::ProbePointInput::from_json(v) {
+            Ok(input) => inputs.push(input),
+            Err(e) => return err_msg(e),
+        }
+    }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let now = Utc::now().timestamp_millis();
+    match crate::probe_point::save_points(&conn, inputs, now) {
+        Ok(points) => {
+            state.invalidate_public_status_cache().await;
+            ok(json!({
+                "points": points.iter().map(|p| p.to_json()).collect::<Vec<_>>()
+            }))
+        }
+        Err(e) => err_msg(e),
+    }
+}
+
 pub(crate) async fn probe_single_node_latency(state: &AppState, node_id: i64) -> Value {
-    let targets = load_latency_targets(state, node_id);
+    let points = configured_probe_points(state, node_id)
+        .unwrap_or_else(crate::probe_point::default_health_points);
+    probe_node_latency_points(state, node_id, &points).await
+}
+
+/// Probe one node against an explicit point list (job task
+/// generation passes the already-resolved enabled points). Every
+/// sample dual-writes `point_id` + `point_name` so legacy
+/// name-keyed readers keep working for one release.
+pub(crate) async fn probe_node_latency_points(
+    state: &AppState,
+    node_id: i64,
+    targets: &[crate::probe_point::ProbePoint],
+) -> Value {
     let mut points = Vec::new();
     let now = Utc::now().timestamp_millis();
 
     for t in targets {
-        let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("target");
-        let host = t.get("host").and_then(|v| v.as_str()).unwrap_or("");
-        let port = t.get("port").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
-        let pinned = t.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-        if host.is_empty() {
+        if t.host.is_empty() {
             continue;
         }
         let res = state
@@ -1132,7 +1206,7 @@ pub(crate) async fn probe_single_node_latency(state: &AppState, node_id: i64) ->
             .send_command(
                 node_id,
                 "TcpPing",
-                json!({ "ip": host, "port": port, "count": 3, "timeout": 3000, "allowPrivate": true }),
+                json!({ "ip": t.host, "port": t.port, "count": 3, "timeout": 3000, "allowPrivate": true }),
                 Duration::from_secs(12),
             )
             .await;
@@ -1149,16 +1223,29 @@ pub(crate) async fn probe_single_node_latency(state: &AppState, node_id: i64) ->
         };
         if let Ok(conn) = state.db.get() {
             let _ = conn.execute(
-                "INSERT INTO node_latency_history (node_id, point_name, latency_ms, loss_pct, ok, checked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![node_id, name, ms, loss, if ok_flag { 1 } else { 0 }, now],
+                "INSERT INTO node_latency_history (node_id, point_id, point_name, latency_ms, loss_pct, ok, checked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    node_id,
+                    if t.id > 0 { Some(t.id) } else { None },
+                    t.name,
+                    ms,
+                    loss,
+                    if ok_flag { 1 } else { 0 },
+                    now
+                ],
             );
         }
         points.push(json!({
-            "name": name,
+            "pointId": if t.id > 0 { json!(t.id) } else { Value::Null },
+            "name": t.name,
+            "region": t.region,
+            "provider": t.provider,
+            "countryCode": t.country_code,
+            "kind": t.kind,
             "ok": ok_flag,
             "latencyMs": ms,
             "lossPct": loss,
-            "pinned": pinned,
+            "pinned": false,
         }));
     }
 
@@ -1171,93 +1258,12 @@ pub(crate) async fn probe_single_node_latency(state: &AppState, node_id: i64) ->
     snapshot
 }
 
-fn default_latency_pool() -> Vec<Value> {
-    vec![
-        json!({"name": "Cloudflare", "host": "1.1.1.1", "port": 443, "pinned": true}),
-        json!({"name": "Google DNS", "host": "8.8.8.8", "port": 53, "pinned": true}),
-    ]
-}
-
-fn load_latency_targets(state: &AppState, node_id: i64) -> Vec<Value> {
-    configured_latency_targets(state, node_id).unwrap_or_else(default_latency_pool)
-}
-
-/// Resolve one node's configured latency points from the global pool
-/// config and the node's raw `latency_targets` JSON. Pure so the
-/// single-node and batch paths share exactly one implementation.
-fn resolve_latency_targets(
-    global_configured: Option<&[Value]>,
-    node_targets_raw: &str,
-) -> Option<Vec<Value>> {
-    let default_pool = default_latency_pool();
-    let global_pool: &[Value] = global_configured.unwrap_or(&default_pool);
-    if !node_targets_raw.trim().is_empty() {
-        if let Ok(v) = serde_json::from_str::<Value>(node_targets_raw) {
-            if let Some(arr) = v.get("points").and_then(|x| x.as_array()) {
-                let mut resolved = Vec::new();
-                for entry in arr {
-                    if entry.is_object() {
-                        resolved.push(entry.clone());
-                    } else if let Some(name) = entry.as_str() {
-                        if let Some(found) = global_pool
-                            .iter()
-                            .find(|g| g.get("name").and_then(|x| x.as_str()) == Some(name))
-                        {
-                            resolved.push(found.clone());
-                        }
-                    }
-                }
-                return Some(resolved);
-            }
-        }
-    }
-    global_configured.map(|pool| {
-        pool.iter()
-            .filter(|g| g.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
-            .cloned()
-            .collect()
-    })
-}
-
-fn global_latency_pool(conn: &rusqlite::Connection) -> Option<Vec<Value>> {
-    get_config_value(conn, "latency_targets")
-        .and_then(|g| serde_json::from_str::<Vec<Value>>(&g).ok())
-        .filter(|arr| !arr.is_empty())
-}
-
-/// Latency test points the admin actually configured (global pool
-/// and/or per-node selection); `None` when nothing is configured, so
-/// background probing doesn't surface the default
-/// Cloudflare/Google pool as if it were admin-chosen test points.
-pub(crate) fn configured_latency_targets(state: &AppState, node_id: i64) -> Option<Vec<Value>> {
-    let Ok(conn) = state.db.get() else {
-        return None;
-    };
-    let global_configured = global_latency_pool(&conn);
-    let node_targets: String = conn
-        .query_row("SELECT latency_targets FROM node WHERE id = ?1", params![node_id], |r| r.get(0))
-        .unwrap_or_default();
-    resolve_latency_targets(global_configured.as_deref(), &node_targets)
-}
-
-/// Batch form for list endpoints: one global-config read on the
-/// caller's connection resolves every node, instead of opening a
-/// fresh connection (and re-reading the config) per node. Nodes with
-/// nothing configured are absent from the map.
-pub(crate) fn configured_latency_targets_batch(
-    conn: &rusqlite::Connection,
-    nodes: &[(i64, String)],
-) -> HashMap<i64, Vec<Value>> {
-    let global_configured = global_latency_pool(conn);
-    let mut map = HashMap::new();
-    for (node_id, raw) in nodes {
-        if let Some(targets) = resolve_latency_targets(global_configured.as_deref(), raw) {
-            map.insert(*node_id, targets);
-        }
-    }
-    map
-}
-
+/// Set nodes' probe-point selection. New form:
+/// `{ids, custom, pointIds}`. Legacy form `{ids, custom, points}`
+/// (names / inline objects) still resolves — names match stored
+/// points (first by that name), inline objects find-or-create —
+/// and the legacy global form `{targets: [...]}` applies the pool
+/// onto probe_point. Nothing writes the legacy JSON keys anymore.
 pub async fn node_latency_targets(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let mut node_ids = i64_vec_field(&req, "ids");
     if node_ids.is_empty() {
@@ -1266,34 +1272,79 @@ pub async fn node_latency_targets(State(state): State<AppState>, Json(req): Json
             node_ids.push(single);
         }
     }
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    let now = Utc::now().timestamp_millis();
 
-    if let Ok(conn) = state.db.get() {
-        if !node_ids.is_empty() {
-            let stored = if req.get("custom").and_then(|v| v.as_bool()) == Some(false) {
-                String::new()
-            } else {
-                let points = req
-                    .get("points")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let pinned = req
-                    .get("pinned")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                json!({ "points": points, "pinned": pinned }).to_string()
+    if node_ids.is_empty() {
+        if let Some(targets) = req.get("targets").and_then(|v| v.as_array()) {
+            return match crate::probe_point::apply_legacy_pool(&conn, targets, now) {
+                Ok(_) => ok_empty(),
+                Err(e) => err_msg(e),
             };
-            for nid in node_ids {
-                if nid > 0 {
-                    let _ = conn.execute(
-                        "UPDATE node SET latency_targets = ?1 WHERE id = ?2",
-                        params![stored, nid],
-                    );
+        }
+        return err_msg("无效服务器ID");
+    }
+
+    let custom = req.get("custom").and_then(|v| v.as_bool()) != Some(false);
+    if !custom {
+        for nid in node_ids {
+            if nid > 0 {
+                if let Err(e) = crate::probe_point::set_node_selection(&conn, nid, None, now) {
+                    return err_msg(e);
                 }
             }
-        } else if let Some(targets) = req.get("targets") {
-            let _ = set_config_value(&conn, "latency_targets", &targets.to_string());
+        }
+        return ok_empty();
+    }
+
+    let point_ids: Vec<i64> = if let Some(ids) = req.get("pointIds").and_then(|v| v.as_array()) {
+        ids.iter().filter_map(|v| v.as_i64()).collect()
+    } else {
+        // Legacy names / inline objects.
+        let stored = crate::probe_point::list_points(&conn);
+        let mut resolved = Vec::new();
+        for entry in req.get("points").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+            if entry.is_object() {
+                match crate::probe_point::find_or_create_point(&conn, &entry, now) {
+                    Ok(id) => resolved.push(id),
+                    Err(e) => return err_msg(e),
+                }
+            } else if let Some(name) = entry.as_str() {
+                match stored.iter().find(|p| p.name == name) {
+                    Some(p) => resolved.push(p.id),
+                    // Legacy resolver fell back to the
+                    // Cloudflare/Google default pool by name;
+                    // materialize that health point on first use.
+                    None => match crate::probe_point::default_health_points()
+                        .into_iter()
+                        .find(|d| d.name == name)
+                    {
+                        Some(d) => {
+                            let entry = json!({
+                                "name": d.name, "host": d.host, "port": d.port,
+                                "kind": "health",
+                            });
+                            match crate::probe_point::find_or_create_point(&conn, &entry, now) {
+                                Ok(id) => resolved.push(id),
+                                Err(e) => return err_msg(e),
+                            }
+                        }
+                        None => return err_msg(format!("测试点不存在: {name}")),
+                    },
+                }
+            }
+        }
+        resolved
+    };
+    for nid in node_ids {
+        if nid > 0 {
+            if let Err(e) =
+                crate::probe_point::set_node_selection(&conn, nid, Some(&point_ids), now)
+            {
+                return err_msg(e);
+            }
         }
     }
     ok_empty()
@@ -1307,12 +1358,23 @@ pub async fn node_latency_history(State(state): State<AppState>, Json(req): Json
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
+    // Identity is point_id when present; legacy NULL rows group by
+    // name. Display name/metadata come from the stored point when
+    // it still exists (renames apply retroactively), else the
+    // sample's own point_name.
+    let stored: HashMap<i64, crate::probe_point::ProbePoint> =
+        crate::probe_point::list_points(&conn)
+            .into_iter()
+            .map(|p| (p.id, p))
+            .collect();
     let Ok(mut stmt) = conn.prepare(
-        "SELECT point_name, latency_ms, loss_pct, ok, checked_at FROM node_latency_history WHERE node_id = ?1 AND checked_at >= ?2 ORDER BY checked_at DESC LIMIT 2000",
+        "SELECT point_id, point_name, latency_ms, loss_pct, ok, checked_at FROM node_latency_history WHERE node_id = ?1 AND checked_at >= ?2 ORDER BY checked_at DESC LIMIT 2000",
     ) else {
         return err_code(-2, "数据库错误");
     };
     struct PointAcc {
+        point_id: Option<i64>,
+        name: String,
         samples: Vec<Value>,
         ok_ms_sum: f64,
         ok_cnt: usize,
@@ -1321,51 +1383,58 @@ pub async fn node_latency_history(State(state): State<AppState>, Json(req): Json
         total_cnt: usize,
     }
     let mut order: Vec<String> = Vec::new();
-    let mut grouped: std::collections::HashMap<String, PointAcc> = std::collections::HashMap::new();
-    let mut raw_rows: Vec<(String, f64, f64, bool, i64)> = stmt
+    let mut grouped: HashMap<String, PointAcc> = HashMap::new();
+    let mut raw_rows: Vec<(Option<i64>, String, f64, f64, bool, i64)> = stmt
         .query_map(params![node_id, since], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, f64>(1)?,
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, String>(1)?,
                 r.get::<_, f64>(2)?,
-                r.get::<_, i32>(3)? != 0,
-                r.get::<_, i64>(4)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i32>(4)? != 0,
+                r.get::<_, i64>(5)?,
             ))
         })
         .ok()
         .map(|it| it.flatten().collect())
         .unwrap_or_default();
     raw_rows.reverse();
-    for (name, lat, loss, ok_flag, ts) in raw_rows {
-            let acc = grouped.entry(name.clone()).or_insert_with(|| {
-                order.push(name);
-                PointAcc {
-                    samples: Vec::new(),
-                    ok_ms_sum: 0.0,
-                    ok_cnt: 0,
-                    max_ms: 0.0,
-                    loss_sum: 0.0,
-                    total_cnt: 0,
-                }
-            });
-            acc.total_cnt += 1;
-            acc.loss_sum += loss;
-            let ms_val = if ok_flag {
-                acc.ok_cnt += 1;
-                acc.ok_ms_sum += lat;
-                if lat > acc.max_ms {
-                    acc.max_ms = lat;
-                }
-                json!(lat)
-            } else {
-                Value::Null
-            };
-            acc.samples.push(json!({ "t": ts, "ms": ms_val, "lossPct": loss }));
+    for (point_id, name, lat, loss, ok_flag, ts) in raw_rows {
+        let key = match point_id {
+            Some(id) => format!("id:{id}"),
+            None => format!("name:{name}"),
+        };
+        let acc = grouped.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            PointAcc {
+                point_id,
+                name: name.clone(),
+                samples: Vec::new(),
+                ok_ms_sum: 0.0,
+                ok_cnt: 0,
+                max_ms: 0.0,
+                loss_sum: 0.0,
+                total_cnt: 0,
+            }
+        });
+        acc.total_cnt += 1;
+        acc.loss_sum += loss;
+        let ms_val = if ok_flag {
+            acc.ok_cnt += 1;
+            acc.ok_ms_sum += lat;
+            if lat > acc.max_ms {
+                acc.max_ms = lat;
+            }
+            json!(lat)
+        } else {
+            Value::Null
+        };
+        acc.samples.push(json!({ "t": ts, "ms": ms_val, "lossPct": loss }));
     }
     let points: Vec<Value> = order
         .into_iter()
-        .filter_map(|name| {
-            let acc = grouped.remove(&name)?;
+        .filter_map(|key| {
+            let acc = grouped.remove(&key)?;
             let avg_ms = if acc.ok_cnt > 0 {
                 (acc.ok_ms_sum / acc.ok_cnt as f64 * 100.0).round() / 100.0
             } else {
@@ -1376,8 +1445,14 @@ pub async fn node_latency_history(State(state): State<AppState>, Json(req): Json
             } else {
                 0.0
             };
+            let point = acc.point_id.and_then(|id| stored.get(&id));
             Some(json!({
-                "name": name,
+                "pointId": acc.point_id,
+                "name": point.map(|p| p.name.clone()).unwrap_or(acc.name),
+                "region": point.map(|p| p.region.clone()).unwrap_or_default(),
+                "provider": point.map(|p| p.provider.clone()).unwrap_or_default(),
+                "countryCode": point.map(|p| p.country_code.clone()).unwrap_or_default(),
+                "kind": point.map(|p| p.kind.clone()).unwrap_or_default(),
                 "samples": acc.samples,
                 "avgMs": avg_ms,
                 "maxMs": acc.max_ms,
@@ -1677,39 +1752,5 @@ mod tests {
         assert_eq!(map[&1].6, 2000);
         assert_eq!(map[&2].0, 55.0);
         assert!(tunnel_quality_latest_batch(&conn, &[]).is_empty());
-    }
-
-    #[test]
-    fn resolve_latency_targets_matches_single_node_semantics() {
-        let global = vec![
-            json!({"name": "A", "host": "1.1.1.1", "pinned": true}),
-            json!({"name": "B", "host": "8.8.8.8", "enabled": false}),
-        ];
-        // No per-node selection: enabled global points only.
-        let got = resolve_latency_targets(Some(&global), "").unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0]["name"], "A");
-        // Nothing configured anywhere: None (no default pool leak).
-        assert!(resolve_latency_targets(None, "").is_none());
-        // Per-node names resolve against the pool (disabled included,
-        // matching the original per-node path); objects pass through;
-        // unknown names drop.
-        let raw = r#"{"points": ["B", {"name": "Custom", "pinned": true}, "Nope"]}"#;
-        let got = resolve_latency_targets(Some(&global), raw).unwrap();
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0]["name"], "B");
-        assert_eq!(got[1]["name"], "Custom");
-        // Per-node selection without a global pool resolves names
-        // against the default pool.
-        let got = resolve_latency_targets(None, r#"{"points": ["Cloudflare"]}"#).unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0]["name"], "Cloudflare");
-        // Explicit empty selection stays empty (not the global pool).
-        assert_eq!(
-            resolve_latency_targets(Some(&global), r#"{"points": []}"#).unwrap().len(),
-            0
-        );
-        // Garbage per-node JSON falls back to the global pool.
-        assert_eq!(resolve_latency_targets(Some(&global), "not json").unwrap().len(), 1);
     }
 }

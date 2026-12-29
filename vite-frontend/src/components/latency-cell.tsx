@@ -9,6 +9,7 @@ import {
   DropdownTrigger,
 } from "@/shadcn-bridge/heroui/dropdown";
 import { RouteTag } from "@/components/route-modal";
+import { probePointLabel } from "@/utils/probe-points";
 
 /** Latency below GOOD shows green, below FAIR orange, anything else red. */
 export const LATENCY_GOOD_MS = 100;
@@ -129,7 +130,7 @@ function Pill({
       {spinning && <Loader2 className="h-3 w-3 animate-spin" />}
       {label && (
         <span className="hidden text-xs text-default-400 sm:inline">
-          {point.name}
+          {probePointLabel(point)}
         </span>
       )}
       <span>{valueText(point)}</span>
@@ -245,12 +246,12 @@ export function LatencyCell({
 
               return (
                 <div
-                  key={p.name}
+                  key={p.pointId ?? p.name}
                   className="flex items-center justify-between gap-2 text-sm"
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
-                    <span className="shrink-0">{p.name}</span>
+                    <span className="shrink-0">{probePointLabel(p)}</span>
                     <span className="flex min-w-0 flex-wrap items-center gap-1">
                       <RouteTag short route={p.route ?? undefined} />
                       <V6Route point={p} />

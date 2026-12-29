@@ -18,7 +18,7 @@
 
 use crate::db::{get_config_value, set_config_value};
 use crate::notify::{event_enabled, node_event_enabled, send_notify};
-use crate::routes::monitor::{configured_latency_targets, probe_single_node_latency};
+use crate::routes::monitor::{configured_probe_points, probe_single_node_latency};
 use crate::state::AppState;
 use chrono::{Datelike, Offset, Timelike, Utc};
 use rusqlite::params;
@@ -710,17 +710,13 @@ async fn evaluate_latency_bad(state: &AppState) {
     let nodes = load_nodes(state);
     let node_by_id: HashMap<i64, &NodeRow> = nodes.iter().map(|n| (n.id, n)).collect();
 
-    // Configured point names per node; unconfigured nodes (default
+    // Configured probe points per node; unconfigured nodes (default
     // Cloudflare/Google pool) are neither probed nor alerted on.
-    let mut configured: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut configured: HashMap<i64, Vec<crate::probe_point::ProbePoint>> = HashMap::new();
     for node in &nodes {
-        if let Some(targets) = configured_latency_targets(state, node.id) {
-            let names: Vec<String> = targets
-                .iter()
-                .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
-                .collect();
-            if !names.is_empty() {
-                configured.insert(node.id, names);
+        if let Some(points) = configured_probe_points(state, node.id) {
+            if !points.is_empty() {
+                configured.insert(node.id, points);
             }
         }
     }
@@ -734,13 +730,13 @@ async fn evaluate_latency_bad(state: &AppState) {
             if probed_points >= MAX_PROBES_PER_ROUND {
                 break;
             }
-            let Some(names) = configured.get(&node.id) else {
+            let Some(points) = configured.get(&node.id) else {
                 continue;
             };
             if !online.contains(&node.id) {
                 continue;
             }
-            probed_points += names.len();
+            probed_points += points.len();
             probe_single_node_latency(state, node.id).await;
         }
     }
@@ -756,14 +752,14 @@ async fn evaluate_latency_bad(state: &AppState) {
         })
         .unwrap_or((20.0, None));
 
-    // (node_id, point_name, latency_ms, loss_pct, ok, checked_at)
-    let samples: Vec<(i64, String, f64, f64, bool, i64)> = state
+    // (node_id, point_id, point_name, latency_ms, loss_pct, ok, checked_at)
+    let samples: Vec<(i64, Option<i64>, String, f64, f64, bool, i64)> = state
         .db
         .get()
         .ok()
         .and_then(|conn| {
             conn.prepare(
-                "SELECT node_id, point_name, latency_ms, loss_pct, ok, checked_at
+                "SELECT node_id, point_id, point_name, latency_ms, loss_pct, ok, checked_at
                  FROM node_latency_history
                  WHERE checked_at >= ?1 ORDER BY checked_at ASC",
             )
@@ -775,8 +771,9 @@ async fn evaluate_latency_bad(state: &AppState) {
                         r.get(1)?,
                         r.get(2)?,
                         r.get(3)?,
-                        r.get::<_, i64>(4)? != 0,
-                        r.get(5)?,
+                        r.get(4)?,
+                        r.get::<_, i64>(5)? != 0,
+                        r.get(6)?,
                     ))
                 })
                 .ok()
@@ -791,23 +788,38 @@ async fn evaluate_latency_bad(state: &AppState) {
         let states = guard.get_or_insert_with(HashMap::new);
         let keys: HashSet<String> = configured
             .iter()
-            .flat_map(|(nid, names)| names.iter().map(move |n| format!("{nid}:{n}")))
+            .flat_map(|(nid, points)| {
+                points.iter().map(move |p| format!("{nid}:id:{}", p.id))
+            })
             .collect();
         states.retain(|k, _| keys.contains(k));
-        for (node_id, point_name, latency_ms, loss_pct, ok, checked_at) in samples {
+        for (node_id, point_id, point_name, latency_ms, loss_pct, ok, checked_at) in samples {
             if !online.contains(&node_id) {
                 continue;
             }
-            let Some(names) = configured.get(&node_id) else {
+            let Some(points) = configured.get(&node_id) else {
                 continue;
             };
-            if !names.iter().any(|n| n == &point_name) {
+            // Identity is point_id; legacy NULL rows match by name
+            // (only when that name is unambiguous among configured).
+            let matched = match point_id {
+                Some(pid) => points.iter().find(|p| p.id == pid),
+                None => {
+                    let mut by_name = points.iter().filter(|p| p.name == point_name);
+                    match (by_name.next(), by_name.next()) {
+                        (Some(p), None) => Some(p),
+                        _ => None,
+                    }
+                }
+            };
+            let Some(point) = matched else {
                 continue;
-            }
+            };
+            let point_name = point.name.clone();
             let Some(node) = node_by_id.get(&node_id) else {
                 continue;
             };
-            let key = format!("{node_id}:{point_name}");
+            let key = format!("{node_id}:id:{}", point.id);
             if !node_event_enabled(&node.notify_events, "latency_bad") {
                 states.remove(&key);
                 continue;

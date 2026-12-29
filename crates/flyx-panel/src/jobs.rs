@@ -7,7 +7,7 @@ use crate::nft_sync::{
     capped_counter_delta, ingest_nft_counters, sat_add_sql, sync_node_nft_forwards,
     MAX_TELEMETRY_SAMPLES,
 };
-use crate::routes::monitor::{configured_latency_targets, probe_single_node_latency, run_service_check};
+use crate::routes::monitor::{configured_probe_points, probe_single_node_latency, run_service_check};
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
 use chrono::{Datelike, NaiveDate, Offset, Utc};
@@ -1169,7 +1169,7 @@ async fn probe_latency_test_points(state: &AppState) {
         if !state.ws.is_node_online(node_id).await {
             continue;
         }
-        let Some(targets) = configured_latency_targets(state, node_id) else {
+        let Some(targets) = configured_probe_points(state, node_id) else {
             continue;
         };
         if targets.is_empty() {

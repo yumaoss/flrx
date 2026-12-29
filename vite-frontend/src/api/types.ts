@@ -816,7 +816,13 @@ export interface InboundProbe {
 }
 
 export interface InboundProbePoint {
+  /** Probe-point entity id; null for legacy/default-pool samples. */
+  pointId?: number | null;
   name: string;
+  region?: string;
+  provider?: string;
+  countryCode?: string;
+  kind?: string;
   /** Chosen in settings to always show on cards. */
   pinned?: boolean;
   ok: boolean;
@@ -850,7 +856,12 @@ export interface NodeRoutePoint {
 }
 
 export interface LatencyTrendPoint {
+  pointId?: number | null;
   name: string;
+  region?: string;
+  provider?: string;
+  countryCode?: string;
+  kind?: string;
   /** Averaged buckets; ms is null when every probe in it failed. */
   samples: { t: number; ms: number | null; lossPct: number }[];
   avgMs: number;

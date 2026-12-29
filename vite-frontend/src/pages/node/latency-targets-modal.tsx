@@ -3,7 +3,7 @@ import type { Node } from "@/pages/node/types";
 import { useEffect, useState } from "react";
 import toast from "react-hot-toast";
 
-import { getConfigByName, setNodeLatencyTargets } from "@/api";
+import { listProbePoints, setNodeLatencyTargets } from "@/api";
 import { Button } from "@/shadcn-bridge/heroui/button";
 import { Checkbox } from "@/shadcn-bridge/heroui/checkbox";
 import {
@@ -13,11 +13,7 @@ import {
   ModalFooter,
   ModalHeader,
 } from "@/shadcn-bridge/heroui/modal";
-import {
-  LATENCY_TARGETS_KEY,
-  type LatencyTarget,
-  parseLatencyTargets,
-} from "@/utils/latency-targets";
+import { probePointLabel, type ProbePoint } from "@/utils/probe-points";
 
 /**
  * Chooses which reference points one or more nodes measure: the defaults,
@@ -33,39 +29,39 @@ export function LatencyTargetsModal({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const [pool, setPool] = useState<LatencyTarget[]>([]);
+  const [pool, setPool] = useState<ProbePoint[]>([]);
   const [custom, setCustom] = useState(false);
-  const [points, setPoints] = useState<string[]>([]);
+  const [points, setPoints] = useState<number[]>([]);
   const [saving, setSaving] = useState(false);
   const open = nodes.length > 0;
   const batch = nodes.length > 1;
 
   useEffect(() => {
     if (!open) return;
-    getConfigByName(LATENCY_TARGETS_KEY)
+    listProbePoints()
       .then((res) =>
-        setPool(res.code === 0 ? parseLatencyTargets(res.data?.value) : []),
+        setPool(res.code === 0 ? (res.data?.points ?? []) : []),
       )
       .catch(() => setPool([]));
     // One node starts from its own setting; a batch from the defaults.
     const own = !batch ? nodes[0].latencyTargets : null;
 
-    setCustom(Boolean(own));
-    setPoints(own?.points ?? []);
+    setCustom(Boolean(own?.custom));
+    setPoints(own?.custom ? (own.pointIds ?? []) : []);
   }, [open, nodes, batch]);
 
-  const defaults = pool.filter((t) => t.enabled);
+  const defaults = pool.filter((t) => t.enabled && t.isDefault);
 
   const startCustom = () => {
     if (points.length === 0) {
-      setPoints(defaults.map((t) => t.name));
+      setPoints(defaults.map((t) => t.id));
     }
     setCustom(true);
   };
 
-  const toggle = (name: string, on: boolean) => {
+  const toggle = (id: number, on: boolean) => {
     setPoints((prev) =>
-      on ? [...prev, name] : prev.filter((n) => n !== name),
+      on ? [...prev, id] : prev.filter((n) => n !== id),
     );
   };
 
@@ -76,9 +72,7 @@ export function LatencyTargetsModal({
         ids: nodes.map((n) => n.id),
         custom,
         // Keep pool order.
-        points: pool.map((t) => t.name).filter((n) => points.includes(n)),
-        // Pins chose what node cards showed; lists show the worst point.
-        pinned: [],
+        pointIds: pool.map((t) => t.id).filter((id) => points.includes(id)),
       });
 
       if (res.code !== 0) {
@@ -148,10 +142,10 @@ export function LatencyTargetsModal({
               <div className="flex flex-wrap gap-1.5">
                 {defaults.map((t) => (
                   <span
-                    key={t.name}
+                    key={t.id}
                     className="rounded-md bg-default-100 px-2 py-0.5 text-xs"
                   >
-                    {t.name}
+                    {probePointLabel(t)}
                   </span>
                 ))}
               </div>
@@ -164,7 +158,7 @@ export function LatencyTargetsModal({
                   <button
                     className="text-primary"
                     type="button"
-                    onClick={() => setPoints(pool.map((t) => t.name))}
+                    onClick={() => setPoints(pool.map((t) => t.id))}
                   >
                     全选
                   </button>
@@ -179,19 +173,26 @@ export function LatencyTargetsModal({
               </div>
               <div className="divide-y divide-divider rounded-lg border border-divider">
                 {pool.map((t) => {
-                  const on = points.includes(t.name);
+                  const on = points.includes(t.id);
 
                   return (
                     <div
-                      key={t.name}
+                      key={t.id}
                       className="flex items-center gap-2 px-3 py-2"
                     >
                       <Checkbox
                         isSelected={on}
                         size="sm"
-                        onValueChange={(v) => toggle(t.name, v)}
+                        onValueChange={(v) => toggle(t.id, v)}
                       >
-                        <span className="text-sm">{t.name}</span>
+                        <span className="text-sm">
+                          {probePointLabel(t)}
+                          {!t.enabled && (
+                            <span className="ml-1 text-xs text-default-400">
+                              （已停用，不测）
+                            </span>
+                          )}
+                        </span>
                       </Checkbox>
                       <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-default-400">
                         {t.host}:{t.port}

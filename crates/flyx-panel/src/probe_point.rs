@@ -1287,6 +1287,83 @@ pub fn apply_legacy_pool(
     })
 }
 
+/// Backup import: upsert points by id (merge semantics like the
+/// other backup entities; points absent from the backup are kept).
+/// Every entry is validated like a save, including the SSRF host
+/// check for new/changed hosts; one bad entry rejects the whole
+/// section so a tampered backup cannot plant half a pool. A
+/// `nodeId` link to a node that does not exist yet is stored as
+/// NULL — the importer re-runs this after the nodes section to
+/// land the links. Returns the number of points upserted.
+pub fn import_points(conn: &Connection, arr: &[Value], now_ms: i64) -> Result<usize, String> {
+    ensure_migrated(conn);
+    if arr.len() > MAX_PROBE_POINTS {
+        return Err(format!("测试点过多（上限 {MAX_PROBE_POINTS} 个）"));
+    }
+    with_tx(conn, |conn| {
+        let existing: HashMap<i64, ProbePoint> =
+            list_points(conn).into_iter().map(|p| (p.id, p)).collect();
+        let mut inputs = Vec::with_capacity(arr.len());
+        for v in arr {
+            let mut input = ProbePointInput::from_json(v)?;
+            // Link target may not be imported yet; validate()
+            // would reject it, so defer: keep the id aside and
+            // only store it when the node exists at write time.
+            let link = input.node_id.take();
+            let existing_host = existing.get(&input.id).map(|p| p.host.as_str());
+            input.validate(conn, existing_host)?;
+            input.node_id = link.filter(|nid| {
+                table_exists(conn, "node")
+                    && conn
+                        .query_row("SELECT EXISTS(SELECT 1 FROM node WHERE id = ?1)", params![nid], |r| {
+                            r.get::<_, i64>(0)
+                        })
+                        .map(|v| v != 0)
+                        .unwrap_or(false)
+            });
+            inputs.push(input);
+        }
+        for (inx, input) in inputs.iter().enumerate() {
+            if input.id > 0 {
+                conn.execute(
+                    "INSERT INTO probe_point
+                         (id, name, region, provider, country_code, host, port, kind, node_id,
+                          enabled, is_default, inx, created_time, updated_time)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+                     ON CONFLICT(id) DO UPDATE SET
+                         name = excluded.name, region = excluded.region,
+                         provider = excluded.provider, country_code = excluded.country_code,
+                         host = excluded.host, port = excluded.port, kind = excluded.kind,
+                         node_id = excluded.node_id, enabled = excluded.enabled,
+                         is_default = excluded.is_default, inx = excluded.inx,
+                         updated_time = excluded.updated_time",
+                    params![
+                        input.id, input.name, input.region, input.provider, input.country_code,
+                        input.host, input.port, input.kind, input.node_id,
+                        input.enabled as i64, input.is_default as i64, inx as i64, now_ms
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "INSERT INTO probe_point
+                         (name, region, provider, country_code, host, port, kind, node_id,
+                          enabled, is_default, inx, created_time, updated_time)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                    params![
+                        input.name, input.region, input.provider, input.country_code,
+                        input.host, input.port, input.kind, input.node_id,
+                        input.enabled as i64, input.is_default as i64, inx as i64, now_ms
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        set_marker(conn, now_ms).map_err(|e| e.to_string())?;
+        Ok(inputs.len())
+    })
+}
+
 /// Synthesized legacy pool value for config read / backup export.
 pub fn legacy_pool_json(conn: &Connection) -> String {
     let arr: Vec<Value> = list_points(conn).iter().map(|p| p.to_legacy_json()).collect();
@@ -1570,6 +1647,29 @@ mod tests {
         let bad = vec![json!({"name": "x", "host": "169.254.169.254", "port": 80, "enabled": true})];
         assert!(apply_legacy_pool(&conn, &bad, 21_000).is_err());
         assert_eq!(list_points(&conn).len(), points.len(), "rejected save changed nothing");
+    }
+
+    #[test]
+    fn import_points_upserts_by_id_and_defers_node_link() {
+        let conn = legacy_db();
+        conn.execute_batch("INSERT INTO node (id, name) VALUES (1, 'n1');").unwrap();
+        migrate_legacy(&conn, 10_000).unwrap();
+        let arr = vec![
+            json!({"id": 5, "name": "广东电信", "region": "广东", "provider": "电信",
+                   "countryCode": "CN", "host": "gd.example.com", "port": 80,
+                   "kind": "reference", "nodeId": 99, "enabled": true, "isDefault": true}),
+        ];
+        assert_eq!(import_points(&conn, &arr, 11_000).unwrap(), 1);
+        let p = point_by_id(&conn, 5).unwrap();
+        assert_eq!(p.node_id, None, "dangling link deferred, not fatal");
+        // After the node lands, re-running lands the link.
+        conn.execute_batch("INSERT INTO node (id, name) VALUES (99, 'n99');").unwrap();
+        import_points(&conn, &arr, 12_000).unwrap();
+        assert_eq!(point_by_id(&conn, 5).unwrap().node_id, Some(99));
+        // SSRF host in a backup rejects the section.
+        let bad = vec![json!({"id": 6, "name": "x", "host": "127.0.0.1", "port": 80})];
+        assert!(import_points(&conn, &bad, 13_000).is_err());
+        assert!(point_by_id(&conn, 6).is_none());
     }
 
     #[test]

@@ -66,7 +66,7 @@ const NodeRowContent = memo(function NodeRowContent({
   } = actions;
   const renderLatency = (node: Node) =>
     node.connectionStatus === "online" ? (
-      node.latencyTargets?.points.length === 0 ? (
+      node.latencyTargets?.custom && node.latencyTargets.pointIds.length === 0 ? (
         <button
           className="rounded-full bg-default-100 px-2 py-0.5 text-xs text-default-500 hover:text-default-700"
           title={t("这台服务器没选测试点，点此设置")}

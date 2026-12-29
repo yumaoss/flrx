@@ -10,7 +10,8 @@ use crate::routes::helpers::{
     i64_field, i64_vec_field, ok, ok_empty, opt_str_field, random_token_hex, str_field,
     traffic_range_since_sec, ApiResult,
 };
-use crate::routes::monitor::configured_latency_targets_batch;
+use crate::probe_point::ProbePoint;
+use crate::routes::monitor::configured_probe_points_batch;
 use crate::state::AppState;
 use axum::{
     extract::{ConnectInfo, Extension, Query, State},
@@ -31,28 +32,40 @@ use tokio::time::Duration;
 type LatencySample = (f64, f64, bool, i64);
 
 /// Build the {ok, checkedAt, points} snapshot for one node from its
-/// configured targets (order preserved) and latest sample per point
-/// name. Points without a sample are omitted, as before.
+/// configured probe points (order preserved) and latest sample per
+/// point identity. Samples are keyed `id:{point_id}` for dual-written
+/// rows and `name:{point_name}` for legacy rows; the newer of the
+/// two wins. Points without a sample are omitted, as before.
 fn build_latency_snapshot(
-    targets: &[Value],
+    targets: &[ProbePoint],
     samples: &HashMap<String, LatencySample>,
 ) -> Option<Value> {
     let mut points = Vec::new();
     let mut checked_at = 0i64;
     for t in targets {
-        let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if name.is_empty() {
+        if t.name.is_empty() {
             continue;
         }
-        let pinned = t.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-        if let Some((lat, loss, ok_flag, ts)) = samples.get(name) {
+        let by_id = samples.get(&format!("id:{}", t.id));
+        let by_name = samples.get(&format!("name:{}", t.name));
+        let sample = match (by_id, by_name) {
+            (Some(a), Some(b)) => Some(if a.3 >= b.3 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        if let Some((lat, loss, ok_flag, ts)) = sample {
             checked_at = checked_at.max(*ts);
             points.push(json!({
-                "name": name,
+                "pointId": t.id,
+                "name": t.name,
+                "region": t.region,
+                "provider": t.provider,
+                "countryCode": t.country_code,
+                "kind": t.kind,
                 "ok": ok_flag,
                 "latencyMs": lat,
                 "lossPct": loss,
-                "pinned": pinned,
+                "pinned": false,
             }));
         }
     }
@@ -67,14 +80,14 @@ fn build_latency_snapshot(
 }
 
 /// Rebuild latency snapshots for every cache-miss node in one pass:
-/// one pooled connection, one global-config read, and one query for
-/// the latest persisted sample per (node, point) — instead of a
-/// fresh connection plus one query per point per node, which made
-/// node_list crawl after a panel restart (cold latency cache).
-/// `misses` is (node_id, raw latency_targets JSON from the node row).
+/// one pooled connection, one probe-point resolution pass, and one
+/// query for the latest persisted sample per (node, point) —
+/// instead of a fresh connection plus one query per point per node,
+/// which made node_list crawl after a panel restart (cold latency
+/// cache).
 fn latency_snapshots_from_history(
     state: &AppState,
-    misses: &[(i64, String)],
+    misses: &[i64],
 ) -> HashMap<i64, Value> {
     let mut out = HashMap::new();
     if misses.is_empty() {
@@ -83,7 +96,7 @@ fn latency_snapshots_from_history(
     let Ok(conn) = state.db.get() else {
         return out;
     };
-    let targets_by_node = configured_latency_targets_batch(&conn, misses);
+    let targets_by_node = configured_probe_points_batch(&conn, misses);
     let node_ids: Vec<i64> = targets_by_node
         .iter()
         .filter(|(_, targets)| !targets.is_empty())
@@ -106,11 +119,12 @@ fn latency_snapshots_from_history(
     out
 }
 
-/// Latest persisted sample per (node, point) for `node_ids`, in one
-/// query. SQLite bare-column rule: with a single MAX() aggregate the
+/// Latest persisted sample per (node, point identity) for
+/// `node_ids`, in one query. Identity is `id:{point_id}` for
+/// dual-written rows, `name:{point_name}` for legacy NULL rows.
+/// SQLite bare-column rule: with a single MAX() aggregate, the
 /// other columns come from the row holding that maximum, so each
-/// GROUP BY bucket yields its newest sample; the
-/// (node_id, point_name, checked_at) index serves the grouping.
+/// GROUP BY bucket yields its newest sample.
 fn latest_latency_samples(
     conn: &rusqlite::Connection,
     node_ids: &[i64],
@@ -124,29 +138,34 @@ fn latest_latency_samples(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT node_id, point_name, latency_ms, loss_pct, ok, MAX(checked_at)
+        "SELECT node_id, point_id, point_name, latency_ms, loss_pct, ok, MAX(checked_at)
          FROM node_latency_history
          WHERE node_id IN ({placeholders})
-         GROUP BY node_id, point_name"
+         GROUP BY node_id, point_id, point_name"
     );
     if let Ok(mut stmt) = conn.prepare(&sql) {
         if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(node_ids.iter()), |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, String>(2)?,
                 (
-                    r.get::<_, f64>(2)?,
                     r.get::<_, f64>(3)?,
-                    r.get::<_, i32>(4)? != 0,
-                    r.get::<_, i64>(5)?,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, i32>(5)? != 0,
+                    r.get::<_, i64>(6)?,
                 ),
             ))
         }) {
-            for (node_id, point_name, sample) in rows.flatten() {
+            for (node_id, point_id, point_name, sample) in rows.flatten() {
+                let key = match point_id {
+                    Some(id) => format!("id:{id}"),
+                    None => format!("name:{point_name}"),
+                };
                 samples_by_node
                     .entry(node_id)
                     .or_default()
-                    .insert(point_name, sample);
+                    .insert(key, sample);
             }
         }
     }
@@ -154,14 +173,12 @@ fn latest_latency_samples(
 }
 
 pub async fn node_list(State(state): State<AppState>) -> ApiResult {
-    // (item, raw latency_targets) pairs: the raw column feeds the
-    // batched history-snapshot rebuild below without re-querying.
-    let mut items: Vec<(Value, String)> = {
+    let mut items: Vec<Value> = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
         let mut stmt = match conn.prepare(
-            "SELECT n.id, n.name, n.remark, n.expiry_time, n.renewal_cycle, n.secret, n.server_ip, n.server_ip_v4, n.server_ip_v6, n.extra_ips, n.port, n.interface_name, n.version, n.status, n.tcp_listen_addr, n.udp_listen_addr, n.inx, n.expiry_reminder_dismissed, n.latency_targets, n.notify_events, n.nft_error, n.host_os, n.host_kernel, n.host_arch, n.host_cpu_name, n.host_virtualization, n.region, n.region_detected, n.group_name, n.public_note, n.status_visible, n.price, n.currency, n.traffic_quota_gb, n.traffic_calc, n.traffic_reset_day, n.traffic_adjust_up, n.traffic_adjust_down, COALESCE(n.traffic_adjust_period, 0), COALESCE(n.download_via_panel, 0), COALESCE(n.forward_mode, 'agent'), COALESCE(n.probe_port, 0), COALESCE(n.allow_private_targets, 0), COALESCE(fw.enabled, 0), COALESCE(fw.confirmed, 0)
+            "SELECT n.id, n.name, n.remark, n.expiry_time, n.renewal_cycle, n.secret, n.server_ip, n.server_ip_v4, n.server_ip_v6, n.extra_ips, n.port, n.interface_name, n.version, n.status, n.tcp_listen_addr, n.udp_listen_addr, n.inx, n.expiry_reminder_dismissed, n.notify_events, n.nft_error, n.host_os, n.host_kernel, n.host_arch, n.host_cpu_name, n.host_virtualization, n.region, n.region_detected, n.group_name, n.public_note, n.status_visible, n.price, n.currency, n.traffic_quota_gb, n.traffic_calc, n.traffic_reset_day, n.traffic_adjust_up, n.traffic_adjust_down, COALESCE(n.traffic_adjust_period, 0), COALESCE(n.download_via_panel, 0), COALESCE(n.forward_mode, 'agent'), COALESCE(n.probe_port, 0), COALESCE(n.allow_private_targets, 0), COALESCE(fw.enabled, 0), COALESCE(fw.confirmed, 0)
              FROM node n
              LEFT JOIN node_firewall fw ON fw.node_id = n.id
              ORDER BY n.inx ASC, n.id ASC",
@@ -171,12 +188,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
         };
 
         let rows = match stmt.query_map([], |r| {
-            let latency_targets_raw: String = r.get(18)?;
-            let latency_targets = serde_json::from_str::<Value>(&latency_targets_raw)
-                .ok()
-                .filter(|v| v.get("points").and_then(|p| p.as_array()).is_some())
-                .unwrap_or(Value::Null);
-            Ok((json!({
+            Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
                 "remark": r.get::<_, Option<String>>(2)?,
@@ -196,39 +208,66 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "udpListenAddr": r.get::<_, String>(15)?,
                 "inx": r.get::<_, i64>(16)?,
                 "expiryReminderDismissed": r.get::<_, i32>(17)?,
-                "latencyTargets": latency_targets,
-                "notifyEvents": serde_json::from_str::<Value>(&r.get::<_, String>(19)?).unwrap_or(Value::Null),
-                "nftError": sanitize_kernel_last_error(&r.get::<_, String>(20)?),
-                "hostOs": r.get::<_, String>(21)?,
-                "hostKernel": r.get::<_, String>(22)?,
-                "hostArch": r.get::<_, String>(23)?,
-                "hostCpuName": r.get::<_, String>(24)?,
-                "hostVirtualization": r.get::<_, String>(25)?,
-                "region": r.get::<_, String>(26)?,
-                "regionDetected": r.get::<_, String>(27)?,
-                "group": r.get::<_, String>(28)?,
-                "publicNote": r.get::<_, String>(29)?,
-                "statusVisible": r.get::<_, i32>(30)? == 1,
-                "price": r.get::<_, f64>(31)?,
-                "currency": r.get::<_, String>(32)?,
-                "trafficQuotaGb": r.get::<_, i64>(33)?,
-                "trafficCalc": r.get::<_, String>(34)?,
-                "trafficResetDay": r.get::<_, i64>(35)?,
-                "trafficAdjustUp": r.get::<_, i64>(36)?,
-                "trafficAdjustDown": r.get::<_, i64>(37)?,
-                "trafficAdjustPeriod": r.get::<_, i64>(38)?,
-                "downloadViaPanel": r.get::<_, i64>(39)? != 0,
-                "external": r.get::<_, String>(40)? == "external",
-                "probePort": r.get::<_, i64>(41)?,
-                "allowPrivateTargets": r.get::<_, i64>(42)? != 0,
-                "firewallEnabled": r.get::<_, i64>(43)? != 0,
-                "firewallConfirmed": r.get::<_, i64>(44)? != 0,
-            }), latency_targets_raw))
+                "latencyTargets": Value::Null,
+                "notifyEvents": serde_json::from_str::<Value>(&r.get::<_, String>(18)?).unwrap_or(Value::Null),
+                "nftError": sanitize_kernel_last_error(&r.get::<_, String>(19)?),
+                "hostOs": r.get::<_, String>(20)?,
+                "hostKernel": r.get::<_, String>(21)?,
+                "hostArch": r.get::<_, String>(22)?,
+                "hostCpuName": r.get::<_, String>(23)?,
+                "hostVirtualization": r.get::<_, String>(24)?,
+                "region": r.get::<_, String>(25)?,
+                "regionDetected": r.get::<_, String>(26)?,
+                "group": r.get::<_, String>(27)?,
+                "publicNote": r.get::<_, String>(28)?,
+                "statusVisible": r.get::<_, i32>(29)? == 1,
+                "price": r.get::<_, f64>(30)?,
+                "currency": r.get::<_, String>(31)?,
+                "trafficQuotaGb": r.get::<_, i64>(32)?,
+                "trafficCalc": r.get::<_, String>(33)?,
+                "trafficResetDay": r.get::<_, i64>(34)?,
+                "trafficAdjustUp": r.get::<_, i64>(35)?,
+                "trafficAdjustDown": r.get::<_, i64>(36)?,
+                "trafficAdjustPeriod": r.get::<_, i64>(37)?,
+                "downloadViaPanel": r.get::<_, i64>(38)? != 0,
+                "external": r.get::<_, String>(39)? == "external",
+                "probePort": r.get::<_, i64>(40)?,
+                "allowPrivateTargets": r.get::<_, i64>(41)? != 0,
+                "firewallEnabled": r.get::<_, i64>(42)? != 0,
+                "firewallConfirmed": r.get::<_, i64>(43)? != 0,
+            }))
         }) {
             Ok(r) => r,
             Err(e) => return err_code(-2, e.to_string()),
         };
-        rows.flatten().collect()
+        let mut rows: Vec<Value> = rows.flatten().collect();
+        // Probe-point selection per node: null = follow the default
+        // set; {custom, pointIds, points} = own selection (points
+        // carries names for display/legacy readers).
+        let selections = crate::probe_point::selections_by_node(&conn);
+        if !selections.is_empty() {
+            let names: HashMap<i64, String> = crate::probe_point::list_points(&conn)
+                .into_iter()
+                .map(|p| (p.id, p.name))
+                .collect();
+            for item in &mut rows {
+                let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                if let Some(ids) = selections.get(&id) {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert(
+                            "latencyTargets".into(),
+                            json!({
+                                "custom": true,
+                                "pointIds": ids,
+                                "points": ids.iter().filter_map(|pid| names.get(pid)).collect::<Vec<_>>(),
+                                "pinned": [],
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        rows
     };
     let online_ids = state.ws.online_node_ids().await;
     // Clone cache hits and drop the read guard before any DB work, so
@@ -237,7 +276,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
         let latency_cache = state.latency_cache.read().await;
         items
             .iter()
-            .filter_map(|(item, _)| {
+            .filter_map(|item| {
                 let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 latency_cache.get(&id).cloned().map(|lat| (id, lat))
             })
@@ -246,18 +285,18 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
     // Cache misses (e.g. panel restart): rebuild snapshots from
     // persisted node_latency_history in one batched pass instead of
     // showing nothing until the next probe round.
-    let misses: Vec<(i64, String)> = items
+    let misses: Vec<i64> = items
         .iter()
-        .filter_map(|(item, raw)| {
+        .filter_map(|item| {
             let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-            (!latency_by_node.contains_key(&id)).then(|| (id, raw.clone()))
+            (!latency_by_node.contains_key(&id)).then_some(id)
         })
         .collect();
     latency_by_node.extend(latency_snapshots_from_history(&state, &misses));
 
     let items: Vec<Value> = items
         .into_iter()
-        .map(|(mut item, _)| {
+        .map(|mut item| {
             let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
             let online = online_ids.contains(&id);
             if let Some(obj) = item.as_object_mut() {
@@ -1199,6 +1238,9 @@ fn delete_node_rows(
     tx.execute("DELETE FROM node_metric WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_uptime WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_latency_history WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_probe_point WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM node_probe_custom WHERE node_id = ?1", params![node_id])?;
+    tx.execute("UPDATE probe_point SET node_id = NULL WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_route WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_traffic_baseline WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM node_traffic_sample WHERE node_id = ?1", params![node_id])?;
@@ -3351,22 +3393,36 @@ mod upgrade_tests {
 
     #[test]
     fn latency_snapshot_keeps_target_order_and_skips_missing() {
-        let targets = vec![
-            json!({"name": "B", "pinned": true}),
-            json!({"name": "A"}),
-            json!({"name": "Missing"}),
-            json!({"name": ""}),
-        ];
+        let mk = |id: i64, name: &str| ProbePoint {
+            id,
+            name: name.to_string(),
+            region: String::new(),
+            provider: String::new(),
+            country_code: String::new(),
+            host: "h.example.com".to_string(),
+            port: 80,
+            kind: "reference".to_string(),
+            node_id: None,
+            enabled: true,
+            is_default: true,
+            inx: 0,
+            created_time: 0,
+            updated_time: 0,
+        };
+        let targets = vec![mk(2, "B"), mk(1, "A"), mk(3, "Missing"), mk(4, "")];
         let mut samples = HashMap::new();
-        samples.insert("A".to_string(), (10.0, 0.0, true, 5000));
-        samples.insert("B".to_string(), (20.0, 100.0, false, 6000));
+        samples.insert("id:1".to_string(), (10.0, 0.0, true, 5000));
+        // Legacy name-keyed sample for B; a stale id-keyed one must
+        // not shadow the newer legacy row.
+        samples.insert("name:B".to_string(), (20.0, 100.0, false, 6000));
+        samples.insert("id:2".to_string(), (99.0, 0.0, true, 4000));
         let snap = build_latency_snapshot(&targets, &samples).unwrap();
         assert_eq!(snap["ok"], true);
         assert_eq!(snap["checkedAt"], 6000);
         let points = snap["points"].as_array().unwrap();
         assert_eq!(points.len(), 2);
         assert_eq!(points[0]["name"], "B");
-        assert_eq!(points[0]["pinned"], true);
+        assert_eq!(points[0]["pointId"], 2);
         assert_eq!(points[0]["ok"], false);
         assert_eq!(points[1]["name"], "A");
         assert_eq!(points[1]["latencyMs"], 10.0);
@@ -3381,21 +3437,21 @@ mod upgrade_tests {
         conn.execute_batch(
             "CREATE TABLE node_latency_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, node_id INTEGER,
-                point_name TEXT, latency_ms REAL, loss_pct REAL,
+                point_id INTEGER, point_name TEXT, latency_ms REAL, loss_pct REAL,
                 ok INTEGER, checked_at INTEGER);
-             INSERT INTO node_latency_history (node_id, point_name, latency_ms, loss_pct, ok, checked_at)
-             VALUES (1, 'A', 90.0, 0.0, 1, 1000),
-                    (1, 'A', 12.0, 0.0, 1, 3000),
-                    (1, 'B', 0.0, 100.0, 0, 2000),
-                    (2, 'A', 33.0, 0.0, 1, 1500),
-                    (3, 'A', 44.0, 0.0, 1, 4000);",
+             INSERT INTO node_latency_history (node_id, point_id, point_name, latency_ms, loss_pct, ok, checked_at)
+             VALUES (1, 7, 'A', 90.0, 0.0, 1, 1000),
+                    (1, 7, 'A', 12.0, 0.0, 1, 3000),
+                    (1, NULL, 'B', 0.0, 100.0, 0, 2000),
+                    (2, 7, 'A', 33.0, 0.0, 1, 1500),
+                    (3, 7, 'A', 44.0, 0.0, 1, 4000);",
         )
         .unwrap();
         let map = latest_latency_samples(&conn, &[1, 2]);
         assert_eq!(map.len(), 2);
-        assert_eq!(map[&1]["A"], (12.0, 0.0, true, 3000));
-        assert_eq!(map[&1]["B"], (0.0, 100.0, false, 2000));
-        assert_eq!(map[&2]["A"].0, 33.0);
+        assert_eq!(map[&1]["id:7"], (12.0, 0.0, true, 3000));
+        assert_eq!(map[&1]["name:B"], (0.0, 100.0, false, 2000));
+        assert_eq!(map[&2]["id:7"].0, 33.0);
         assert!(latest_latency_samples(&conn, &[]).is_empty());
     }
 

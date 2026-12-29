@@ -37,6 +37,8 @@ import {
 } from "@/shadcn-bridge/heroui/modal";
 import {
   updateConfigs,
+  listProbePoints,
+  saveProbePoints,
   exportBackup,
   importBackup,
   getStorageSummary,
@@ -66,10 +68,10 @@ import {
   statusPageSummary,
 } from "@/pages/config/status-page-card";
 import {
-  LATENCY_TARGETS_KEY,
   LatencySettings,
   latencySummary,
 } from "@/pages/config/latency-card";
+import type { ProbePoint } from "@/utils/probe-points";
 import {
   type ConfigSearchHit,
   ConfigCard,
@@ -436,7 +438,7 @@ const SEARCH_EXTRA: Array<[SectionKey, string, string?]> = [
 
 // 每个分组包含的配置项，用于判断分组是否有未保存的修改
 const SECTION_CONFIG_KEYS: Partial<Record<SectionKey, string[]>> = {
-  latency: [LATENCY_TARGETS_KEY],
+  latency: [],
   basic: [
     "app_name",
     "ip",
@@ -619,6 +621,17 @@ export default function ConfigPage() {
   const [hasChanges, setHasChanges] = useState(false);
   const [originalConfigs, setOriginalConfigs] =
     useState<Record<string, string>>(initialConfigs);
+  // Probe points are entities (probe_point), not a config key:
+  // loaded/saved through their own API alongside the page save.
+  // null = not loaded (or load failed); saving is then blocked for
+  // points so a failed load can never wipe the stored list.
+  const [probePoints, setProbePoints] = useState<ProbePoint[] | null>(null);
+  const [originalProbePoints, setOriginalProbePoints] =
+    useState<ProbePoint[] | null>(null);
+  const probePointsChanged =
+    probePoints !== null &&
+    originalProbePoints !== null &&
+    JSON.stringify(probePoints) !== JSON.stringify(originalProbePoints);
 
   const [exportTypes, setExportTypes] = useState<string[]>([]);
   const [importTypes, setImportTypes] = useState<string[]>([]);
@@ -739,6 +752,21 @@ export default function ConfigPage() {
       return;
     }
   }, [navigate]);
+
+  // 加载测点（实体表，非配置键）
+  useEffect(() => {
+    if (!isAdmin()) return;
+    listProbePoints()
+      .then((res) => {
+        if (res.code === 0 && Array.isArray(res.data?.points)) {
+          setProbePoints(res.data.points);
+          setOriginalProbePoints(res.data.points);
+        } else {
+          toast.error("加载测试点失败: " + (res.msg || "未知错误"));
+        }
+      })
+      .catch(() => toast.error("加载测试点失败，请重试"));
+  }, []);
 
   // 加载配置数据（优先从缓存）
   const loadConfigs = async (currentConfigs?: Record<string, string>) => {
@@ -1167,10 +1195,34 @@ export default function ConfigPage() {
         (key) => configs[key] !== originalConfigs[key],
       );
 
-      if (changedKeys.length === 0) {
+      if (changedKeys.length === 0 && !probePointsChanged) {
         setHasChanges(false);
 
         return;
+      }
+
+      // Probe points save first: a validation error (e.g. SSRF
+      // host) must not leave the rest of the page half-saved
+      // behind a success toast.
+      if (probePointsChanged && probePoints) {
+        const pointsRes = await saveProbePoints(probePoints);
+
+        if (pointsRes.code !== 0) {
+          toast.error("保存测试点失败: " + pointsRes.msg);
+          openSection("latency", shown !== null);
+
+          return;
+        }
+        const savedPoints = pointsRes.data?.points ?? probePoints;
+
+        setProbePoints(savedPoints);
+        setOriginalProbePoints(savedPoints);
+        if (changedKeys.length === 0) {
+          setHasChanges(false);
+          toast.success("配置保存成功");
+
+          return;
+        }
       }
 
       const changedPayload: Record<string, string> = {};
@@ -1995,7 +2047,9 @@ export default function ConfigPage() {
   }
 
   const sectionChanged = (key: SectionKey) =>
-    (key === "notify" || key === "statuspage"
+    key === "latency"
+      ? probePointsChanged
+      : (key === "notify" || key === "statuspage"
       ? Object.keys({ ...configs, ...originalConfigs }).filter((k) =>
           k.startsWith(key === "notify" ? "notify_" : "status_page_"),
         )
@@ -2045,7 +2099,7 @@ export default function ConfigPage() {
     network: `${tunnelQualitySummary} · ${tr("监控数据保留天数")} ${
       configs.monitor_retention_days || 7
     }`,
-    latency: latencySummary(configs),
+    latency: latencySummary(probePoints),
     notify: notifySummary(configs),
     statuspage: statusPageSummary(configs),
     backup: importing
@@ -2126,12 +2180,14 @@ export default function ConfigPage() {
     category: sectionCategory[key],
   }));
 
-  const changedCount = Object.keys({ ...configs, ...originalConfigs }).filter(
-    (k) => configs[k] !== originalConfigs[k],
-  ).length;
+  const changedCount =
+    Object.keys({ ...configs, ...originalConfigs }).filter(
+      (k) => configs[k] !== originalConfigs[k],
+    ).length + (probePointsChanged ? 1 : 0);
 
   const handleDiscard = () => {
     setConfigs({ ...originalConfigs });
+    if (originalProbePoints) setProbePoints(originalProbePoints);
     setHasChanges(false);
     toast(tr("已放弃未保存的修改"));
   };
@@ -2239,7 +2295,11 @@ export default function ConfigPage() {
         title={tr("延迟测试点")}
       >
         <ConfigCard description={summaries.latency} title={tr("延迟测试点")}>
-          <LatencySettings configs={configs} onChange={handleConfigChange} />
+          {probePoints ? (
+            <LatencySettings points={probePoints} onChange={setProbePoints} />
+          ) : (
+            <p className="text-sm text-default-500">测试点加载中…</p>
+          )}
         </ConfigCard>
       </ConfigSection>
 
@@ -2704,7 +2764,7 @@ export default function ConfigPage() {
     </div>
   );
 
-  const unsavedBar = hasChanges && (
+  const unsavedBar = (hasChanges || probePointsChanged) && (
     <div
       className={`sticky z-20 mt-4 flex items-center gap-2 rounded-xl border border-warning-200 bg-background/95 px-3.5 py-2.5 shadow-sm backdrop-blur dark:border-warning-900/50 ${
         isH5 ? "bottom-[calc(5rem+var(--safe-area-bottom))]" : "bottom-4"

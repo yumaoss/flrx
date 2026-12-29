@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- 测点实体化（probe_point）：延迟测试点从 `vite_config.latency_targets` 全局池 JSON + 节点 `latency_targets` 子集/自定义（名字即身份）迁到新表 `probe_point`（id 为身份，名称纯展示；region/provider/country_code 为真实字段，迁移时用旧名称启发式预填；kind 分固定入口 `reference` 与普通测点 `health`；可关联已装 agent 服务器 node_id）。旧池 `enabled` 拆为「默认」（is_default，未单独选点的服务器测默认集）与「启用」（enabled，探测开关）——非默认但被某台服务器选中的测点继续为该服务器探测，存量语义不变。启动迁移在 schema 事务内按 (name,host,port) 去重导入全局池与各节点自定义点、节点选择落 `node_probe_custom`/`node_probe_point`，幂等且有迁移标记（删光测点不会被旧 JSON 复活）；`node_latency_history` 加 `point_id`，存量按名回填（同名多测点无法区分的保持 NULL 按名读），新样本双写 point_id+point_name。读写切新表：新增 `/probe-point/list|save`，配置页测点卡加地区/运营商/国旗/类型/关联服务器/启用/默认字段，节点选点弹窗按 id 选择；旧 `latency_targets` 键只读兼容一版（读时由新表合成、写时转换落新表，不再写旧键），备份导出合成旧键并新增 probePoints 段与节点测点选择、导入危险门控转换。保存时按 netsec 策略校验 host（元数据/回环/链路本地等永禁地址段拒绝，私网仍可存、探测仍受节点本地策略门控）
+
 ## v4.3.29 (2026-12-29)
 
 - 高级配置（advanced extra）sing-box keep-alive 字段第十二轮对齐（P2 两项，保存/渲染拒绝、预检 sync-block，字段形态以 sing-box 官方结构体为准）：`tcp_keep_alive_count` 经核官方 ListenOptions 与 DialerOptions 均无此字段（此前误作 listen 字段放行并加 1.13 门），从 listen 白名单/类型表/版本门移除——普通入站与 WireGuard 写它均保存/渲染拒绝，存量行预检 sync-block，需删除；普通入站 listen 侧 `tcp_keep_alive_interval` 补 1.11 版本门（1.10 及以下节点预检 sync-block 并指明升级到 sing-box 1.11 或删除字段，1.11 起放行），WireGuard dial 侧维持 1.13 门不变

@@ -22,7 +22,7 @@ use crate::routes::helpers::{
     bool_field, encode_tags_field, err_code, err_msg, i64_field, i64_vec_field, ok, ok_empty,
     parse_tags_vec, resolve_public_host_port, str_field, ApiResult,
 };
-use crate::routes::monitor::configured_latency_targets;
+use crate::routes::monitor::configured_probe_points;
 use crate::state::AppState;
 use std::collections::HashMap;
 use axum::{extract::{Extension, State}, Json};
@@ -4824,23 +4824,24 @@ fn relay_probe_plan(
             port,
         });
     }
-    // Reference points from the entry node's configured test points.
+    // Reference points from the entry node's configured probe points.
     let mut points = Vec::new();
     if entry_node_id > 0 {
-        if let Some(targets_cfg) = configured_latency_targets(state, entry_node_id) {
+        if let Some(targets_cfg) = configured_probe_points(state, entry_node_id) {
             for t in targets_cfg {
-                let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if name.is_empty() {
+                if t.name.is_empty() {
                     continue;
                 }
-                let pinned = t.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+                // Latest sample by point identity; legacy NULL rows
+                // match by name.
                 let row: Option<(f64, f64, bool, i64)> = conn
                     .query_row(
                         "SELECT latency_ms, loss_pct, ok, checked_at
                          FROM node_latency_history
-                         WHERE node_id = ?1 AND point_name = ?2
+                         WHERE node_id = ?1
+                           AND (point_id = ?2 OR (point_id IS NULL AND point_name = ?3))
                          ORDER BY checked_at DESC LIMIT 1",
-                        params![entry_node_id, name],
+                        params![entry_node_id, t.id, t.name],
                         |r| {
                             Ok((
                                 r.get(0)?,
@@ -4853,7 +4854,7 @@ fn relay_probe_plan(
                     .optional()
                     .ok()
                     .flatten();
-                points.push((name.to_string(), pinned, row));
+                points.push((t.name.clone(), false, row));
             }
         }
     }

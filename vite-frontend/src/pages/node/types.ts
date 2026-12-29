@@ -10,8 +10,13 @@ export interface Node {
   name: string;
   /** Latency from the node to each reference point. */
   latency?: InboundProbe | null;
-  /** The node's own reference points; null follows the defaults. */
-  latencyTargets?: { points: string[]; pinned: string[] } | null;
+  /** The node's own probe-point selection; null follows the defaults. */
+  latencyTargets?: {
+    custom: boolean;
+    pointIds: number[];
+    points: string[];
+    pinned: string[];
+  } | null;
   /** Missing event overrides follow the global notification settings. */
   notifyEvents?: NodeNotifyEvents;
   remark?: string;

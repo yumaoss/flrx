@@ -225,6 +225,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/subscription/icon-library/delete", post(subscription::icon_library_delete))
         .route("/api/v1/open_api/sub/{token}", get(subscription::open_subscription))
         // Latency, Route, Monitoring, Notifications
+        .route("/api/v1/probe-point/list", post(monitor::probe_point_list))
+        .route("/api/v1/probe-point/save", post(monitor::probe_point_save))
         .route("/api/v1/node/latency/probe", post(monitor::node_latency_probe))
         .route("/api/v1/node/latency/targets", post(monitor::node_latency_targets))
         .route("/api/v1/node/latency/history", post(monitor::node_latency_history))

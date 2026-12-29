@@ -14,6 +14,7 @@ import {
 
 import { useLatestRequest } from "@/hooks/use-latest-request";
 import { getNodeLatencyHistory } from "@/api";
+import { probePointLabel } from "@/utils/probe-points";
 import {
   Modal,
   ModalBody,
@@ -87,16 +88,23 @@ export function LatencyTrendModal({
     if (nodeId === null) setHours(24);
   }, [nodeId]);
 
+  // Series identity is the point id (names are display-only and
+  // may repeat); legacy samples without an id key by name.
+  const seriesKey = (p: { pointId?: number | null; name: string }) =>
+    p.pointId ? `id:${p.pointId}` : `name:${p.name}`;
+
   // One row per time with each point's latency and loss.
   const rows = useMemo(() => {
     const byTime = new Map<number, Record<string, number | null>>();
 
     for (const p of trend?.points ?? []) {
+      const key = seriesKey(p);
+
       for (const s of p.samples) {
         const row = byTime.get(s.t) ?? { t: s.t };
 
-        row[p.name] = s.ms;
-        row[`${p.name}\u0000loss`] = s.lossPct;
+        row[key] = s.ms;
+        row[`${key}\u0000loss`] = s.lossPct;
         byTime.set(s.t, row);
       }
     }
@@ -185,13 +193,17 @@ export function LatencyTrendModal({
                         ] ?? 0,
                       );
 
+                      const point = points.find(
+                        (p) => seriesKey(p) === String(name),
+                      );
+
                       return [
                         value === null || value === undefined
                           ? "超时"
                           : `${Number(value).toFixed(0)}ms${
                               loss > 0 ? ` · 丢包 ${loss}%` : ""
                             }`,
-                        String(name),
+                        point ? probePointLabel(point) : String(name),
                       ];
                     }}
                     itemStyle={{ padding: 0 }}
@@ -202,12 +214,12 @@ export function LatencyTrendModal({
                   />
                   {points.map((p, i) => (
                     <Line
-                      key={p.name}
+                      key={seriesKey(p)}
                       connectNulls={false}
-                      dataKey={p.name}
+                      dataKey={seriesKey(p)}
                       dot={false}
                       isAnimationActive={false}
-                      name={p.name}
+                      name={seriesKey(p)}
                       stroke={COLORS[i % COLORS.length]}
                       strokeWidth={1.5}
                       type="monotone"
@@ -232,7 +244,7 @@ export function LatencyTrendModal({
                 <tbody className="font-mono">
                   {points.map((p, i) => (
                     <tr
-                      key={p.name}
+                      key={seriesKey(p)}
                       className="border-b border-divider last:border-0"
                     >
                       <td className="py-1.5 font-sans">
@@ -240,7 +252,7 @@ export function LatencyTrendModal({
                           className="mr-2 inline-block h-2 w-2 rounded-full"
                           style={{ background: COLORS[i % COLORS.length] }}
                         />
-                        {p.name}
+                        {probePointLabel(p)}
                       </td>
                       <td className="py-1.5 text-right">
                         {p.avgMs ? `${Math.round(p.avgMs)} ms` : "-"}
