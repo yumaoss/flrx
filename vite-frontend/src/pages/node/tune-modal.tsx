@@ -19,15 +19,6 @@ import { nodeTune, type NodeTuneAction, type NodeTuneStatus } from "@/api";
 
 const mb = (bytes: number) => `${Math.round((bytes / 1048576) * 10) / 10} MiB`;
 
-// Apply/restore outcome detail the panel forwards from the agent:
-// skipped keys, snapshot vs kernel-default restore sources,
-// forwarding keys deliberately left untouched.
-type TuneStatusExtra = NodeTuneStatus & {
-  notes?: string[];
-  partial?: boolean;
-  hasSnapshot?: boolean;
-};
-
 export function NodeTuneModal({
   node,
   onClose,
@@ -35,7 +26,7 @@ export function NodeTuneModal({
   node: { id: number; name: string } | null;
   onClose: () => void;
 }) {
-  const [status, setStatus] = useState<TuneStatusExtra | null>(null);
+  const [status, setStatus] = useState<NodeTuneStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<NodeTuneAction | "">("");
   const [detail, setDetail] = useState<string | null>(null);
@@ -70,6 +61,19 @@ export function NodeTuneModal({
       detection.estimatedGB <= 1000,
   );
   const needsMeasurement = !hasRecentMeasurement || !hasTrafficEstimate;
+  // Partial with skipped keys but no drift means the persisted
+  // profile is live except those keys (kept at current values,
+  // unpersisted) — not "not fully in effect". Drift (persisted
+  // key whose runtime differs) keeps the stronger wording.
+  const tuneSettings = status?.groups[0]?.settings ?? [];
+  const hasDrift = tuneSettings.some((setting) =>
+    setting.inConf !== undefined
+      ? setting.inConf && !setting.ok
+      : !setting.ok && setting.target !== setting.current,
+  );
+  const skippedCount = status?.skippedKeys?.length ?? 0;
+  const partialOnly = Boolean(status?.partial) && skippedCount > 0 && !hasDrift;
+  const partialChipLabel = `已应用 · ${skippedCount} 项未持久化`;
   const deepPreparationMessage = !status?.automatic
     ? "这台服务器的 Agent 需要升级。请关闭窗口，在服务器操作菜单中升级 Agent，再重新打开调优。"
     : !detection?.applied
@@ -182,14 +186,17 @@ export function NodeTuneModal({
       setStatus(res.data);
       setShowDeep(continueToDeep);
       setAllowTraffic(false);
-      const partial = Boolean(
-        (res.data as TuneStatusExtra).partial,
-      );
+      const partial = Boolean(res.data.partial);
+      const skippedCount = res.data.skippedKeys?.length ?? 0;
       if (action === "relay" || action === "exit") {
         const label =
           action === "relay" ? "中转 / 兼落地" : "纯落地";
         if (partial) {
-          toast(`已应用「${label}」调优，但有参数未生效，明细见下方提示`);
+          toast(
+            skippedCount > 0
+              ? `已应用「${label}」调优，但有 ${skippedCount} 项未持久化（保持现值），明细见下方提示`
+              : `已应用「${label}」调优，但有参数未持久化（保持现值），明细见下方提示`,
+          );
         } else {
           toast.success(`已应用「${label}」调优并持久化`);
         }
@@ -257,6 +264,17 @@ export function NodeTuneModal({
                   ))}
                 </div>
               )}
+              {status.notices && status.notices.length > 0 && (
+                <div
+                  className="space-y-1 rounded-xl border border-dashed border-divider p-3 text-xs text-default-500"
+                  role="note"
+                >
+                  <p className="font-medium text-default-400">知悉</p>
+                  {status.notices.map((n) => (
+                    <p key={n}>• {n}</p>
+                  ))}
+                </div>
+              )}
               {status.notes && status.notes.length > 0 && (
                 <div
                   className="space-y-1 rounded-xl border border-divider bg-default-50 p-3 text-xs text-default-600"
@@ -304,6 +322,10 @@ export function NodeTuneModal({
                             (status.groups[0]?.applied ? (
                               <Chip color="success" size="sm" variant="flat">
                                 当前已应用
+                              </Chip>
+                            ) : partialOnly ? (
+                              <Chip color="warning" size="sm" variant="flat">
+                                {partialChipLabel}
                               </Chip>
                             ) : (
                               <Chip color="warning" size="sm" variant="flat">
@@ -494,7 +516,7 @@ export function NodeTuneModal({
               <p className="text-xs text-default-500">
                 {isLegacyAgent
                   ? "参数应用后立即生效并保存；恢复原配置会撤销 FLYX 的调优和整形。"
-                  : "参数应用后立即生效并写入 /etc/sysctl.d/99-flyx-tune.conf（不可写的参数会跳过并逐项列出，不会假装全部生效）。恢复原配置按首次调优前快照逐键写回原值；无快照的旧调优只能写入内核默认推定值并会明说；任一键写回失败都会报错且保留配置以便重试。"}
+                  : "参数应用后立即生效并写入 /etc/sysctl.d/99-flyx-tune.conf（不可写的参数会跳过并逐项列出，不会假装全部生效）。恢复原配置按首次调优前快照逐键写回原值；无快照的旧调优只能写入内核默认推定值并会明说，无法推定的键保持现值、其余恢复后清配置；写回失败则报错且保留配置以便重试。"}
               </p>
               {status.groups.map((group) => (
                 <details
@@ -514,7 +536,7 @@ export function NodeTuneModal({
                       color={
                         group.applied
                           ? "success"
-                          : status.hasBackup
+                          : partialOnly || status.hasBackup
                             ? "warning"
                             : "default"
                       }
@@ -525,9 +547,11 @@ export function NodeTuneModal({
                         ? isLegacyAgent
                           ? "已满足"
                           : "已应用"
-                        : status.hasBackup
-                          ? "部分生效 / 已偏离"
-                          : "未应用"}
+                        : partialOnly
+                          ? partialChipLabel
+                          : status.hasBackup
+                            ? "部分生效 / 已偏离"
+                            : "未应用"}
                     </Chip>
                   </summary>
                   <p className="mt-2 text-xs text-default-500">{group.desc}</p>

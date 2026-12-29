@@ -550,6 +550,8 @@ export interface NodeTuneSetting {
   current: string;
   target: string;
   supported: boolean;
+  /** Persisted in the FLYX tune conf (inConf && !ok = drift). */
+  inConf?: boolean;
   /** Already meets the recommendation (limits are only ever raised). */
   ok: boolean;
 }
@@ -617,6 +619,15 @@ export interface NodeTuneStatus {
   hasRelayRules?: boolean;
   groups: NodeTuneGroup[];
   warnings?: string[];
+  /** Informational state (normal sysctl layering, legacy/no
+   * snapshot): shown weakened, separate from warnings. */
+  notices?: string[];
+  /** Apply/restore outcome detail forwarded from the agent. */
+  notes?: string[];
+  partial?: boolean;
+  /** Keys the last apply could not write/persist (kept current). */
+  skippedKeys?: string[];
+  hasSnapshot?: boolean;
 }
 export interface NodeTuneSample {
   mbps: number;

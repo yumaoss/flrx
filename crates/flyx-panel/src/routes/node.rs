@@ -869,7 +869,7 @@ fn uninstall_tune_partial_warning(data: Option<&Value>, message: &str) -> Option
                 .collect()
         })
         .unwrap_or_default();
-    let mut warning = "agent 卸载时内核调优为部分恢复（partial），部分参数未恢复为原值或被跳过，卸载后请在该机核查 sysctl 现值"
+    let mut warning = "agent 卸载时内核调优为部分恢复，部分参数未恢复为原值或保持现值，卸载后请在该机核查 sysctl 现值"
         .to_string();
     if !notes.is_empty() {
         warning.push_str("：");
@@ -2292,6 +2292,24 @@ fn tune_status_response(
                 .collect()
         })
         .unwrap_or_default();
+    let notices: Vec<String> = raw
+        .get("notices")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let skipped_keys: Vec<String> = raw
+        .get("skippedKeys")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     let notes: Vec<String> = raw
         .get("notes")
         .and_then(|v| v.as_array())
@@ -2327,6 +2345,7 @@ fn tune_status_response(
                         "current": item.get("current").and_then(|v| v.as_str()).unwrap_or(""),
                         "target": item.get("target").and_then(|v| v.as_str()).unwrap_or(""),
                         "supported": item.get("supported").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "inConf": item.get("inConf").and_then(|v| v.as_bool()).unwrap_or(false),
                         "ok": item.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
                     })
                 })
@@ -2398,8 +2417,10 @@ fn tune_status_response(
         "hasRelayRules": has_relay_rules,
         "groups": groups,
         "warnings": warnings,
+        "notices": notices,
         "notes": notes,
         "partial": raw.get("partial").and_then(|v| v.as_bool()).unwrap_or(false),
+        "skippedKeys": skipped_keys,
     })
 }
 
@@ -3358,7 +3379,8 @@ mod upgrade_tests {
             "notes": ["以下 2 个参数无快照记录，已写入内核默认推定值", ""],
         });
         let w = uninstall_tune_partial_warning(Some(&data), "正在卸载 agent").unwrap();
-        assert!(w.contains("partial"), "{w}");
+        assert!(w.contains("部分恢复"), "{w}");
+        assert!(!w.contains("partial"), "{w}");
         assert!(w.contains("内核默认推定值"), "{w}");
         // Complete restore: no warning.
         let data = json!({ "partial": false, "notes": ["已按快照写回"] });
@@ -3443,23 +3465,28 @@ mod upgrade_tests {
             "availableCongestionControls": ["cubic"],
             "settings": [
                 {"key": "net.core.somaxconn", "current": "4096", "target": "65535",
-                 "supported": true, "ok": false},
+                 "supported": true, "inConf": true, "ok": false},
                 {"key": "net.ipv4.ip_forward", "current": "1", "target": "1",
-                 "supported": true, "ok": true}
+                 "supported": true, "inConf": true, "ok": true}
             ],
             "applied": false,
             "confExists": true,
             "hasSnapshot": true,
             "profile": "relay",
             "warnings": ["w1"],
+            "notices": ["知悉一"],
             "notes": ["n1"],
-            "partial": true
+            "partial": true,
+            "skippedKeys": ["net.netfilter.nf_conntrack_max"]
         });
         let out = tune_status_response(&raw, "6.8", "relay", true);
         assert_eq!(out["automatic"], false);
         assert_eq!(out["hasBackup"], true);
         assert_eq!(out["partial"], true);
         assert_eq!(out["notes"][0], "n1");
+        assert_eq!(out["notices"][0], "知悉一");
+        assert_eq!(out["skippedKeys"][0], "net.netfilter.nf_conntrack_max");
+        assert_eq!(out["groups"][0]["settings"][0]["inConf"], true);
         assert_eq!(out["groups"][0]["applied"], false);
         assert_eq!(out["groups"][0]["settings"][0]["ok"], false);
         assert_eq!(out["groups"][0]["settings"][0]["target"], "65535");

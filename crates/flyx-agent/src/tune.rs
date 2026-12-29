@@ -541,33 +541,37 @@ fn collect_override_files() -> Vec<OverrideFile> {
     scan_override_files(&candidates)
 }
 
-fn override_warnings(files: &[OverrideFile]) -> Vec<String> {
-    files
-        .iter()
-        .map(|f| {
-            let shown: Vec<&str> = f.keys.iter().take(6).map(String::as_str).collect();
-            let extra = if f.keys.len() > 6 {
-                format!(" 等 {} 个键", f.keys.len())
-            } else {
-                String::new()
-            };
-            if f.wins_over_flyx {
-                format!(
-                    "{} 设置了受管参数（{}{}），其重启加载顺序在 99-flyx-tune.conf 之后，重启后会覆盖 FLYX 调优值；建议清理该文件中的这些项",
-                    f.path,
-                    shown.join(", "),
-                    extra
-                )
-            } else {
-                format!(
-                    "{} 设置了受管参数（{}{}），应用调优会覆盖其运行时值（原值先写入首次快照，恢复时写回；该文件本身不改动）",
-                    f.path,
-                    shown.join(", "),
-                    extra
-                )
-            }
-        })
-        .collect()
+/// Split override files by severity: a file loading after
+/// 99-flyx-tune.conf wins at boot and defeats the tune (warning);
+/// a file loading before it is normal sysctl layering — FLYX
+/// values take precedence and the file is untouched (notice).
+fn override_warnings(files: &[OverrideFile]) -> (Vec<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut notices = Vec::new();
+    for f in files {
+        let shown: Vec<&str> = f.keys.iter().take(6).map(String::as_str).collect();
+        let extra = if f.keys.len() > 6 {
+            format!(" 等 {} 个键", f.keys.len())
+        } else {
+            String::new()
+        };
+        if f.wins_over_flyx {
+            warnings.push(format!(
+                "{} 设置了受管参数（{}{}），其重启加载顺序在 99-flyx-tune.conf 之后，重启后会覆盖 FLYX 调优值；建议清理该文件中的这些项",
+                f.path,
+                shown.join(", "),
+                extra
+            ));
+        } else {
+            notices.push(format!(
+                "{} 设置了受管参数（{}{}），其加载顺序在 99-flyx-tune.conf 之前，重启时 FLYX 调优值优先；该文件本身不改动",
+                f.path,
+                shown.join(", "),
+                extra
+            ));
+        }
+    }
+    (warnings, notices)
 }
 
 fn detect_tune_warnings(values: &HashMap<&str, String>) -> Vec<String> {
@@ -715,14 +719,23 @@ fn build_tune_status(notes: Vec<String>, partial: bool) -> serde_json::Value {
         SnapshotState::Corrupt(e) => (false, false, Some(e)),
     };
 
+    // Warnings need action (drift, skipped keys, a file that wins
+    // over FLYX at boot, unwritable /proc, no BBR, corrupt
+    // snapshot, Docker forwarding conflict, hashsize ratio);
+    // notices are informational state the user should know but
+    // that does not block or undo the tune (normal sysctl
+    // layering, legacy/no snapshot, snapshot without conf).
     let mut warnings = detect_tune_warnings(&inspect_values);
+    let mut notices: Vec<String> = Vec::new();
     if !skipped_keys.is_empty() {
         warnings.push(format!(
-            "调优为部分应用：以下参数上次应用时被跳过、未生效（applied=false）：{}",
+            "以下参数上次应用时未能写入、未持久化，运行时保持现值：{}；修复可写性后重新应用调优可重试",
             skipped_keys.join(", ")
         ));
     }
-    warnings.extend(override_warnings(&collect_override_files()));
+    let (override_warn, override_notice) = override_warnings(&collect_override_files());
+    warnings.extend(override_warn);
+    notices.extend(override_notice);
     if !net_writable {
         warnings.push(
             "当前环境 /proc/sys/net 不可写（容器只读挂载或缺少 CAP_NET_ADMIN），调优参数无法应用；请在宿主机上运行 agent 或授予网络管理能力"
@@ -742,13 +755,13 @@ fn build_tune_status(notes: Vec<String>, partial: bool) -> serde_json::Value {
         ));
     }
     if conf_nonempty && !has_snapshot && snapshot_corrupt.is_none() {
-        warnings.push(
+        notices.push(
             "存在已持久化的调优配置但没有首次调优前快照（旧版本调优或快照丢失），恢复原配置时只能写入内核默认推定值，未必是本机原值"
                 .to_string(),
         );
     }
     if snapshot_legacy {
-        warnings.push(
+        notices.push(
             "调优快照标记为无原始值（快照功能上线前已应用调优），恢复原配置时将写入内核默认推定值，未必是本机原值"
                 .to_string(),
         );
@@ -759,7 +772,7 @@ fn build_tune_status(notes: Vec<String>, partial: bool) -> serde_json::Value {
         ));
     }
     if has_snapshot && !conf_nonempty {
-        warnings.push(
+        notices.push(
             "存在首次调优前快照但持久化配置为空（配置可能被手动清空），恢复原配置将按快照逐键写回运行时值"
                 .to_string(),
         );
@@ -800,6 +813,7 @@ fn build_tune_status(notes: Vec<String>, partial: bool) -> serde_json::Value {
         "applied": applied,
         "profile": profile,
         "warnings": warnings,
+        "notices": notices,
         "notes": notes,
         "partial": partial,
         "skippedKeys": skipped_keys,
@@ -914,9 +928,14 @@ fn at_least_u64(existing: &HashMap<String, String>, key: &str, floor: u64, _cap:
 /// Existing values used for ceiling preservation. When the runtime
 /// value of a ceiling key exactly matches our own persisted conf,
 /// it is our previous tune talking, not a host setting: fall back
-/// to the snapshot original (or drop it) so re-applying can lower
-/// a floor that a newer version reduced. Presence of non-ceiling
-/// keys is untouched — it decides optional-key inclusion.
+/// to the snapshot original so re-applying can lower a floor that
+/// a newer version reduced. With no snapshot original the value is
+/// masked to "0" (at_least then lands on the floor) but the key
+/// stays present: presence decides optional-key inclusion in
+/// default_tune_params_for_mem, and dropping it excluded
+/// nf_conntrack_max / timeout_established from a legacy
+/// re-apply entirely, sending them down the cutover path instead.
+/// Presence of non-ceiling keys is untouched.
 fn effective_existing(
     runtime: &HashMap<String, String>,
     conf: &BTreeMap<String, String>,
@@ -933,7 +952,7 @@ fn effective_existing(
                     existing.insert((*key).to_string(), original.clone());
                 }
                 None => {
-                    existing.remove(*key);
+                    existing.insert((*key).to_string(), "0".to_string());
                 }
             }
         }
@@ -1128,11 +1147,6 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
             ));
         }
     }
-    if params.get("net.ipv4.ip_forward").is_some_and(|v| v == "0") && docker_present() {
-        notes.push(
-            "警告：本次参数含 ip_forward=0 且检测到 Docker，应用后 Docker 转发将被中断".to_string(),
-        );
-    }
 
     // IPv6 forwarding needs accept_ra=2 persisted alongside it so
     // SLAAC VPSes keep their default route across reboots; the
@@ -1207,10 +1221,8 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
         }
         SnapshotState::Missing => {
             let snap = if old_conf_nonempty {
-                notes.push(
-                    "检测到旧版本已持久化的调优配置且无首次快照：当前运行时值已是调优后状态，不会冒充原值保存；日后恢复将写入内核默认推定值"
-                        .to_string(),
-                );
+                // No apply note: build_tune_status reports the
+                // legacy/no-original state as a notice.
                 TuneSnapshot {
                     legacy_no_original: true,
                     ..Default::default()
@@ -1238,22 +1250,25 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     // Forwarding keys are exempt (see FORWARDING_KEYS).
     let hashsize = read_conntrack_hashsize();
     let mut cutover_writes: Vec<(String, String)> = Vec::new();
+    let mut cutover_kept: Vec<String> = Vec::new();
     let mut forwarding_kept: Vec<String> = Vec::new();
     for key in old_conf.keys() {
         if writable_params.contains_key(key) {
             continue;
         }
         if FORWARDING_KEYS.contains(&key.as_str()) {
-            if let Some(cur) = runtime.get(key) {
-                forwarding_kept.push(format!("{key}={cur}"));
+            // The exit-profile note above already covers
+            // ip_forward itself; listing it again here duplicated it.
+            if !(is_exit && key == "net.ipv4.ip_forward") {
+                if let Some(cur) = runtime.get(key) {
+                    forwarding_kept.push(format!("{key}={cur}"));
+                }
             }
             continue;
         }
         if params.contains_key(key) {
-            // Wanted but unwritable: already in the skip list.
-            notes.push(format!(
-                "旧配置中的 {key} 当前不可写，运行时保持现值、持久化已移除"
-            ));
+            // Wanted but unwritable: already in the skip list,
+            // which the status warning reports; no extra note.
             continue;
         }
         let target = snapshot
@@ -1263,20 +1278,25 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
         match target {
             Some(value) => match key_writable(key) {
                 Ok(()) => cutover_writes.push((key.clone(), value)),
+                // Cannot write the old-profile key back: it leaves
+                // the persisted conf and keeps its runtime value.
+                // That is not a partial apply of the new profile,
+                // so it stays out of skipped/partial and is
+                // reported once, aggregated, below.
                 Err(reason) => {
-                    skipped.push(format!("{key}（切档恢复不可写：{reason}，运行时保持调优值）"));
-                    notes.push(format!(
-                        "切档独有键 {key} 不可写（{reason}），运行时保持调优值、持久化已移除"
-                    ));
+                    cutover_kept.push(format!("{key}（不可写：{reason}）"));
                 }
             },
             None => {
-                skipped.push(format!("{key}（切档无快照且无法推定默认，运行时保持现值）"));
-                notes.push(format!(
-                    "切档独有键 {key} 无快照且无法推定内核默认，运行时保持现值、持久化已移除"
-                ));
+                cutover_kept.push(format!("{key}（无快照且无法推定内核默认）"));
             }
         }
+    }
+    if !cutover_kept.is_empty() {
+        notes.push(format!(
+            "旧档参数已从持久化移除，运行时保持现值（未能写回原值/推定值）：{}",
+            cutover_kept.join("；")
+        ));
     }
     if !forwarding_kept.is_empty() {
         notes.push(format!(
@@ -1433,25 +1453,17 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
                     Ok(()) => notes.push(format!(
                         "nf_conntrack hashsize 已由 {current_hashsize} 提升到 {desired}（运行时生效，重启后回内核默认，状态页会再提示）"
                     )),
-                    Err(e) => {
-                        if max > current_hashsize.saturating_mul(16) {
-                            notes.push(format!(
-                                "nf_conntrack hashsize={current_hashsize} 相对 max={max} 偏小且无法代写（{e}，需 root/CAP_SYS_ADMIN），查找链会偏长"
-                            ));
-                        }
-                    }
+                    // Failure with a bad ratio is reported once by
+                    // the status hashsize warning; no duplicate note.
+                    Err(_) => {}
                 }
             }
         }
     }
 
+    // No partial note: the status skipped warning already lists
+    // the unwritten/unpersisted keys.
     let partial = !skipped.is_empty();
-    if partial {
-        notes.push(format!(
-            "以下参数未生效（未写入持久化配置）：{}",
-            skipped.join("；")
-        ));
-    }
     Ok(build_tune_status(notes, partial))
 }
 
@@ -1509,7 +1521,7 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
         // dead state: clear it so the next apply captures fresh
         // originals instead of forever estimating defaults.
         let mut notes = vec![
-            "无 FLYX 调优持久化配置与首次快照，未改动任何运行时参数（不再执行 sysctl --system 全量重载）"
+            "无 FLYX 调优持久化配置，未改动任何运行时参数（不再执行 sysctl --system 全量重载）"
                 .to_string(),
         ];
         let mut partial = false;
@@ -1535,11 +1547,6 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
             unknown_keys.join(", ")
         ));
     }
-    if let Some(e) = &snapshot_corrupt {
-        notes.push(format!(
-            "调优快照损坏（{e}），本次改用内核默认推定值；快照文件保留在数据目录供检查"
-        ));
-    }
     let legacy = snapshot.as_ref().is_some_and(|s| s.legacy_no_original);
     let plan = plan_restore(&keys, snapshot.as_ref(), read_conntrack_hashsize());
     let docker = docker_present();
@@ -1550,7 +1557,11 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
     let mut guard_skipped: Vec<String> = Vec::new();
     for (key, target, source) in &plan {
         let Some(value) = target else {
-            failures.push(format!("{key}：无快照且无法推定内核默认，未写"));
+            // NoDefault (only nf_conntrack_max without a readable
+            // hashsize): keep the current value and finish as a
+            // partial restore with the conf cleared, instead of
+            // erroring forever with conf+snapshot retained.
+            guard_skipped.push(format!("{key}（无快照且无法推定内核默认）"));
             continue;
         };
         // Never pull forwarding out from under a running Docker:
@@ -1611,15 +1622,16 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
     if snapshot.is_some() {
         if guard_skipped.is_empty() && snapshot_corrupt.is_none() {
             // Delete only after a restore that actually wrote
-            // every key back; guard-skipped forwarding keys still
-            // need the snapshot for a later retry.
+            // every key back; guard-skipped keys (Docker
+            // forwarding, NoDefault) still need the snapshot for
+            // a later retry.
             if let Err(e) = fs::remove_file(snapshot_path()) {
                 partial = true;
                 notes.push(format!("删除调优快照失败（不影响已恢复的运行时值）: {e}"));
             }
         } else {
             notes.push(
-                "调优快照保留（仍有未写回的转发键或快照损坏），可再次执行恢复重试".to_string(),
+                "调优快照保留（仍有未写回参数或快照损坏），可再次执行恢复重试".to_string(),
             );
         }
     }
@@ -1642,7 +1654,7 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
     }
     if !guard_skipped.is_empty() {
         notes.push(format!(
-            "以下转发键未写回 0，如确认无需转发请自行关闭：{}",
+            "以下参数未写回、保持现值：{}",
             guard_skipped.join("；")
         ));
     }
@@ -2085,9 +2097,13 @@ mod tests {
         assert!(!found[1].wins_over_flyx);
         // Slash-separated keys normalize to dotted form.
         assert_eq!(found[1].keys, vec!["net.ipv4.tcp_fastopen"]);
-        let warnings = override_warnings(&found);
+        // Wins-over-FLYX is a warning; normal layering (loads
+        // before 99-flyx-tune.conf) is only a notice.
+        let (warnings, notices) = override_warnings(&found);
+        assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("覆盖 FLYX"));
-        assert!(warnings[1].contains("快照"));
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("FLYX 调优值优先"));
     }
 
     #[test]
@@ -2111,12 +2127,16 @@ mod tests {
         conf.insert("net.core.somaxconn".into(), "65535".into());
         conf.insert("net.ipv4.tcp_fastopen".into(), "3".into());
 
-        // conntrack runtime == our conf, no snapshot: dropped so
-        // the new lower floor applies on re-apply. somaxconn
-        // runtime is above our conf (host raised it): preserved.
-        // Non-ceiling presence is never dropped.
+        // conntrack runtime == our conf, no snapshot: masked to
+        // "0" so the new lower floor applies on re-apply, but the
+        // key stays present (presence gates optional inclusion).
+        // somaxconn runtime is above our conf (host raised it):
+        // preserved. Non-ceiling presence is never dropped.
         let eff = effective_existing(&runtime, &conf, None);
-        assert!(!eff.contains_key("net.netfilter.nf_conntrack_max"));
+        assert_eq!(
+            eff.get("net.netfilter.nf_conntrack_max").map(String::as_str),
+            Some("0")
+        );
         assert_eq!(eff.get("net.core.somaxconn").map(String::as_str), Some("131072"));
         assert_eq!(eff.get("net.ipv4.tcp_fastopen").map(String::as_str), Some("3"));
 
@@ -2128,6 +2148,40 @@ mod tests {
         assert_eq!(
             eff.get("net.netfilter.nf_conntrack_max").map(String::as_str),
             Some("524288")
+        );
+    }
+
+    #[test]
+    fn legacy_reapply_keeps_masked_ceiling_keys_in_default_params() {
+        // Legacy machine, no snapshot: runtime == old conf for the
+        // optional ceiling keys. Masking must keep them present so
+        // default params still include them at the floor, instead
+        // of excluding them into the cutover path (which then
+        // could not estimate conntrack_max without hashsize and
+        // reported a spurious partial apply).
+        let mut runtime = HashMap::new();
+        runtime.insert("net.netfilter.nf_conntrack_max".into(), "1048576".into());
+        runtime.insert(
+            "net.netfilter.nf_conntrack_tcp_timeout_established".into(),
+            "432000".into(),
+        );
+        let mut conf = BTreeMap::new();
+        conf.insert("net.netfilter.nf_conntrack_max".into(), "1048576".into());
+        conf.insert(
+            "net.netfilter.nf_conntrack_tcp_timeout_established".into(),
+            "432000".into(),
+        );
+        let eff = effective_existing(&runtime, &conf, None);
+        let params = default_tune_params_for_mem(2048, "relay", &eff);
+        assert_eq!(
+            params.get("net.netfilter.nf_conntrack_max").map(String::as_str),
+            Some(conntrack_floor(2048, false).to_string().as_str())
+        );
+        assert_eq!(
+            params
+                .get("net.netfilter.nf_conntrack_tcp_timeout_established")
+                .map(String::as_str),
+            Some("7200")
         );
     }
 
