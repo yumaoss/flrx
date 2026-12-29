@@ -3143,11 +3143,13 @@ pub async fn node_upgrade(
     let allow_downgrade = bool_field(&req, &["allowDowngrade", "confirmDowngrade"], false);
     // Mutual exclusion with the upgrade-all batch (and with a
     // concurrent upgrade of the same node).
-    if let Err(e) = super::upgrade_batch::claim_upgrade_inflight(&state, &[id]).await {
-        return err_msg(e);
-    }
+    // RAII guard: dropping this handler future mid-dispatch
+    // (disconnect/panic) releases the inflight claim.
+    let _inflight_guard = match super::upgrade_batch::claim_upgrade_inflight(&state, &[id]).await {
+        Ok(guard) => guard,
+        Err(e) => return err_msg(e),
+    };
     let (result, _waiter) = upgrade_one_node(&state, &auth, id, &version, allow_downgrade).await;
-    super::upgrade_batch::release_upgrade_inflight(&state, &[id]).await;
     if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
         ok(result)
     } else if result.get("downgrade").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -3205,9 +3207,10 @@ pub async fn node_batch_upgrade(
     let allow_downgrade = bool_field(&req, &["allowDowngrade", "confirmDowngrade"], false);
     // Mutual exclusion with the upgrade-all batch (and with a
     // concurrent upgrade of any selected node).
-    if let Err(e) = super::upgrade_batch::claim_upgrade_inflight(&state, &ids).await {
-        return err_msg(e);
-    }
+    let _inflight_guard = match super::upgrade_batch::claim_upgrade_inflight(&state, &ids).await {
+        Ok(guard) => guard,
+        Err(e) => return err_msg(e),
+    };
     const BATCH_UPGRADE_CONCURRENCY: usize = 4;
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(BATCH_UPGRADE_CONCURRENCY));
     let mut join = tokio::task::JoinSet::new();
@@ -3241,7 +3244,6 @@ pub async fn node_batch_upgrade(
         .iter()
         .filter(|r| r.get("success").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
-    super::upgrade_batch::release_upgrade_inflight(&state, &ids).await;
     ok(json!({
         "version": version,
         "total": results.len(),
@@ -3285,9 +3287,10 @@ pub async fn node_rollback(
     // Same mutual-exclusion claim as upgrades: a rollback must
     // not race an upgrade-all batch or a single upgrade of this
     // node.
-    if let Err(e) = super::upgrade_batch::claim_upgrade_inflight(&state, &[id]).await {
-        return err_msg(e);
-    }
+    let _inflight_guard = match super::upgrade_batch::claim_upgrade_inflight(&state, &[id]).await {
+        Ok(guard) => guard,
+        Err(e) => return err_msg(e),
+    };
     let previous_version: Option<String> = state.db.get().ok().and_then(|conn| {
         conn.query_row("SELECT version FROM node WHERE id = ?1", params![id], |r| {
             r.get::<_, Option<String>>(0)
@@ -3340,7 +3343,6 @@ pub async fn node_rollback(
             err_msg(message)
         }
     };
-    super::upgrade_batch::release_upgrade_inflight(&state, &[id]).await;
     result
 }
 

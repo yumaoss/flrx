@@ -2536,6 +2536,7 @@ pub async fn backup_import(
     let mut users_imported = 0i64;
     let mut nodes_imported = 0i64;
     let mut probe_points_imported = 0i64;
+    let mut probe_points_merged: Vec<String> = Vec::new();
     let mut tunnels_imported = 0i64;
     let mut chain_tunnels_imported = 0i64;
     let mut forwards_imported = 0i64;
@@ -2755,7 +2756,15 @@ pub async fn backup_import(
                     }
                 } else {
                     match crate::probe_point::import_points(&tx, points, now) {
-                        Ok(n) => probe_points_imported = n as i64,
+                        Ok(outcome) => {
+                            probe_points_imported = outcome.upserted as i64;
+                            // Triple merges onto stock ids are
+                            // reported, never silent. (The
+                            // post-nodes re-run below would
+                            // re-report the same merges, so only
+                            // this first run is captured.)
+                            probe_points_merged = outcome.merged;
+                        }
                         Err(e) => skipped_sensitive
                             .push(skipped_entry("config_dangerous", "probePoints", &e)),
                     }
@@ -4438,6 +4447,7 @@ pub async fn backup_import(
         "usersImported": users_imported,
         "nodesImported": nodes_imported,
         "probePointsImported": probe_points_imported,
+        "probePointsMerged": probe_points_merged,
         "tunnelsImported": tunnels_imported,
         "chainTunnelsImported": chain_tunnels_imported,
         "forwardsImported": forwards_imported,

@@ -496,6 +496,13 @@ export interface MonitorTunnelApiItem {
 export interface TunnelQualityApiItem {
   tunnelId: number;
   entryToExitLatency: number;
+  /**
+   * False when some entry->exit hop segments were unmeasurable
+   * and skipped: the latency/loss are a partial aggregate, not
+   * the full path. Absent on older backends (treat as unknown,
+   * not as complete or incomplete).
+   */
+  entryToExitComplete?: boolean;
   exitToBingLatency: number;
   entryToExitLoss: number;
   exitToBingLoss: number;

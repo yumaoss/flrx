@@ -1119,20 +1119,45 @@ fn store_background_sync_last_error(
     }
 }
 
+/// Outcome of a background firewall sync. `Skipped` is NOT a
+/// success: the agent's table was left untouched (offline /
+/// disabled / unconfirmed / interactive change in flight).
+/// Fire-and-forget callers may ignore it; callers that rely on
+/// the sync having landed (iperf temporary opening under a
+/// Protected assessment) must treat a skip as failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirewallSyncOutcome {
+    Applied,
+    Skipped(String),
+}
+
 /// Sync a node's already-confirmed host firewall (no confirmation prompt) when
 /// managed inbound ports, forwards, or referenced node IPs change, or on reconnect.
-pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> Result<()> {
+pub async fn sync_node_firewall_if_confirmed(
+    state: &AppState,
+    node_id: i64,
+) -> Result<FirewallSyncOutcome> {
     if !state.ws.is_node_online(node_id).await {
-        return Ok(());
+        return Ok(FirewallSyncOutcome::Skipped(
+            "节点离线，后台防火墙同步跳过".into(),
+        ));
     }
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
     let (mut plan, panel_cfg, mut source_warnings) = {
-        let built = (|| -> Result<Option<_>> {
+        let built = (|| -> Result<std::result::Result<_, String>> {
             let conn = state.db.get()?;
             let row = load_firewall_row(&conn, node_id)?;
-            if !row.enabled || !row.confirmed || row.pending_config.is_some() {
-                return Ok(None);
+            if !row.enabled {
+                return Ok(Err("宿主防火墙未启用，后台同步跳过".into()));
+            }
+            if !row.confirmed {
+                return Ok(Err("宿主防火墙配置未经确认，后台同步跳过".into()));
+            }
+            if row.pending_config.is_some() {
+                return Ok(Err(
+                    "有待确认的防火墙变更，后台同步跳过（不覆盖交互变更）".into(),
+                ));
             }
             let (plan, _, _, _, source_warnings) = build_plan_from_config(
                 &conn,
@@ -1143,11 +1168,11 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
                 // Background sync never carries the SSH-lockout waiver.
                 false,
             )?;
-            Ok(Some((plan, row.config, source_warnings)))
+            Ok(Ok((plan, row.config, source_warnings)))
         })();
         match built {
-            Ok(Some(v)) => v,
-            Ok(None) => return Ok(()),
+            Ok(Ok(v)) => v,
+            Ok(Err(reason)) => return Ok(FirewallSyncOutcome::Skipped(reason)),
             Err(e) => {
                 store_background_sync_last_error(
                     state,
@@ -1175,7 +1200,9 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
         };
         if probe.as_ref().is_some_and(|p| p.pending_confirm) {
             // Interactive change in flight; never trample it.
-            return Ok(());
+            return Ok(FirewallSyncOutcome::Skipped(
+                "agent 有待确认的防火墙变更，后台同步跳过（不覆盖交互变更）".into(),
+            ));
         }
         // Confirmation divergence: the agent already confirmed a
         // newer config (e.g. the confirm response was lost). Adopt
@@ -1284,7 +1311,7 @@ pub async fn sync_node_firewall_if_confirmed(state: &AppState, node_id: i64) -> 
                     ],
                 );
             }
-            Ok(())
+            Ok(FirewallSyncOutcome::Applied)
         }
         Ok(resp) => {
             store_background_sync_last_error(state, node_id, &resp.message, &source_warnings);
@@ -2774,6 +2801,56 @@ mod tests {
             last_error.contains("已变更，确认后将自动按最新 IP 重新同步"),
             "{last_error}"
         );
+    }
+
+    #[tokio::test]
+    async fn background_sync_skips_are_distinguished_from_applied() {
+        let (pool, jwt) = init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = crate::config::PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: "test-jwt-secret".into(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (1, 'n1', 's1', '192.0.2.1', 0)",
+                [],
+            )
+            .unwrap();
+            // Enabled but never confirmed: background sync must
+            // report Skipped, not a silent Ok that callers relying
+            // on the opening (iperf) would read as applied.
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, last_applied_hash, last_error, updated_time)
+                 VALUES (1, 1, 0, '{\"enabled\":true,\"input_policy\":\"drop\"}', '', '', '', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        // Offline first: skipped for that reason.
+        match sync_node_firewall_if_confirmed(&state, 1).await.unwrap() {
+            FirewallSyncOutcome::Skipped(reason) => {
+                assert!(reason.contains("离线"), "{reason}")
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+        let _rx = state.ws.insert_test_session(1, "s1").await;
+        match sync_node_firewall_if_confirmed(&state, 1).await.unwrap() {
+            FirewallSyncOutcome::Skipped(reason) => {
+                assert!(reason.contains("未经确认"), "{reason}")
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
     }
 
 }

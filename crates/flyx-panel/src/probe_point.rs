@@ -1339,6 +1339,15 @@ pub fn apply_legacy_pool(
     })
 }
 
+/// Result of a backup probe-point import: how many points were
+/// upserted, plus a human-readable note per triple merge (see
+/// [`import_points`]) for the import report.
+#[derive(Debug, Default)]
+pub struct ImportPointsOutcome {
+    pub upserted: usize,
+    pub merged: Vec<String>,
+}
+
 /// Backup import: upsert points by id (merge semantics like the
 /// other backup entities; points absent from the backup are kept).
 /// Every entry is validated like a save, including the SSRF host
@@ -1346,15 +1355,67 @@ pub fn apply_legacy_pool(
 /// section so a tampered backup cannot plant half a pool. A
 /// `nodeId` link to a node that does not exist yet is stored as
 /// NULL — the importer re-runs this after the nodes section to
-/// land the links. Returns the number of points upserted.
-pub fn import_points(conn: &Connection, arr: &[Value], now_ms: i64) -> Result<usize, String> {
+/// land the links.
+///
+/// Triple identity: an entry whose (name, host, port) already
+/// exists in stock under a DIFFERENT id merges onto the stock
+/// id instead of planting a twin the save API would then reject
+/// forever (`save_points` refuses duplicate triples, so one
+/// twin blocks every later config-page save). Pre-existing
+/// stock twins (planted by an older import) are likewise merged
+/// into the lowest id — node selections, tunnel reference
+/// bindings and history rows are repointed, never dropped — and
+/// every merge is reported in the outcome.
+pub fn import_points(
+    conn: &Connection,
+    arr: &[Value],
+    now_ms: i64,
+) -> Result<ImportPointsOutcome, String> {
     ensure_migrated(conn);
     if arr.len() > MAX_PROBE_POINTS {
         return Err(format!("测试点过多（上限 {MAX_PROBE_POINTS} 个）"));
     }
     with_tx(conn, |conn| {
-        let existing: HashMap<i64, ProbePoint> =
+        let mut existing: HashMap<i64, ProbePoint> =
             list_points(conn).into_iter().map(|p| (p.id, p)).collect();
+        // Pre-existing stock twins: group by triple, keep the
+        // lowest id, merge the rest into it (repoint + delete
+        // after the upserts, guarded on the twin still carrying
+        // the triple then — a backup entry may legitimately
+        // re-purpose that id to a different triple).
+        let mut merged: Vec<String> = Vec::new();
+        let mut twin_merges: Vec<(i64, i64, String)> = Vec::new();
+        {
+            let mut by_triple: HashMap<(String, String, i64), Vec<i64>> = HashMap::new();
+            for point in existing.values() {
+                by_triple
+                    .entry((point.name.clone(), point.host.clone(), point.port))
+                    .or_default()
+                    .push(point.id);
+            }
+            let mut triples: Vec<_> = by_triple.into_iter().collect();
+            triples.sort_by_key(|(_, ids)| *ids.iter().min().unwrap_or(&0));
+            for ((name, host, port), mut ids) in triples {
+                if ids.len() < 2 {
+                    continue;
+                }
+                ids.sort_unstable();
+                let keep_id = ids[0];
+                for twin_id in &ids[1..] {
+                    // Note is only reported once the twin row is
+                    // actually merged away below (a backup entry
+                    // may re-purpose the twin id instead).
+                    twin_merges.push((
+                        *twin_id,
+                        keep_id,
+                        format!(
+                            "存量测点「{name}」{host}:{port} 存在重复三元组（id={twin_id} 与 id={keep_id}），已合并到 id={keep_id}（节点选择/绑定/历史已迁移）"
+                        ),
+                    ));
+                    existing.remove(twin_id);
+                }
+            }
+        }
         let mut inputs = Vec::with_capacity(arr.len());
         for v in arr {
             let mut input = ProbePointInput::from_json(v)?;
@@ -1373,6 +1434,21 @@ pub fn import_points(conn: &Connection, arr: &[Value], now_ms: i64) -> Result<us
                         .map(|v| v != 0)
                         .unwrap_or(false)
             });
+            // Triple already in stock under a different id:
+            // merge onto the stock id (backup fields win) instead
+            // of planting a twin. Reported, never silent.
+            if let Some(stock) = existing.values().find(|p| {
+                p.id != input.id
+                    && p.name == input.name
+                    && p.host == input.host
+                    && p.port == input.port
+            }) {
+                merged.push(format!(
+                    "备份测点「{}」{}:{}（备份 id={}）与存量测点 id={} 三元组相同，已合并到存量 id={}",
+                    input.name, input.host, input.port, input.id, stock.id, stock.id
+                ));
+                input.id = stock.id;
+            }
             // Dedupe inside the section: a repeated id keeps the
             // last entry (at the first entry's position); a
             // repeated (name, host, port) triple under another id
@@ -1435,9 +1511,66 @@ pub fn import_points(conn: &Connection, arr: &[Value], now_ms: i64) -> Result<us
                 .map_err(|e| e.to_string())?;
             }
         }
+        // Merge pre-existing twins into their keep id: repoint
+        // selections / tunnel bindings / history, then delete.
+        // Guarded on the twin still carrying the keep point's
+        // triple — a backup entry that re-purposed the twin id
+        // to a different triple keeps its row.
+        for (twin_id, keep_id, note) in &twin_merges {
+            let still_twin = conn
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM probe_point t JOIN probe_point k ON k.id = ?2
+                         WHERE t.id = ?1 AND t.name = k.name AND t.host = k.host
+                           AND t.port = k.port)",
+                    params![twin_id, keep_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            if !still_twin {
+                continue;
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO node_probe_point (node_id, point_id, inx)
+                 SELECT node_id, ?2, inx FROM node_probe_point WHERE point_id = ?1",
+                params![twin_id, keep_id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM node_probe_point WHERE point_id = ?1",
+                params![twin_id],
+            )
+            .map_err(|e| e.to_string())?;
+            if table_exists(conn, "tunnel")
+                && column_exists(conn, "tunnel", "reference_point_id")
+            {
+                conn.execute(
+                    "UPDATE tunnel SET reference_point_id = ?2
+                     WHERE reference_point_id = ?1",
+                    params![twin_id, keep_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if table_exists(conn, "node_latency_history")
+                && column_exists(conn, "node_latency_history", "point_id")
+            {
+                conn.execute(
+                    "UPDATE node_latency_history SET point_id = ?2 WHERE point_id = ?1",
+                    params![twin_id, keep_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            conn.execute("DELETE FROM probe_point WHERE id = ?1", params![twin_id])
+                .map_err(|e| e.to_string())?;
+            merged.push(note.clone());
+        }
         clear_stale_tunnel_bindings(conn)?;
         set_marker(conn, now_ms).map_err(|e| e.to_string())?;
-        Ok(inputs.len())
+        Ok(ImportPointsOutcome {
+            upserted: inputs.len(),
+            merged,
+        })
     })
 }
 
@@ -1736,7 +1869,7 @@ mod tests {
                    "countryCode": "CN", "host": "gd.example.com", "port": 80,
                    "kind": "reference", "nodeId": 99, "enabled": true, "isDefault": true}),
         ];
-        assert_eq!(import_points(&conn, &arr, 11_000).unwrap(), 1);
+        assert_eq!(import_points(&conn, &arr, 11_000).unwrap().upserted, 1);
         let p = point_by_id(&conn, 5).unwrap();
         assert_eq!(p.node_id, None, "dangling link deferred, not fatal");
         // After the node lands, re-running lands the link.
@@ -1814,7 +1947,7 @@ mod tests {
             // id = 0 repeat of B's triple: dropped.
             json!({"name": "B", "host": "b.example.com", "port": 443, "kind": "health"}),
         ];
-        assert_eq!(import_points(&conn, &arr, 11_000).unwrap(), 2);
+        assert_eq!(import_points(&conn, &arr, 11_000).unwrap().upserted, 2);
         let points = list_points(&conn);
         assert_eq!(points.len(), 2);
         assert_eq!(point_by_id(&conn, 2).unwrap().region, "广东");
@@ -1887,4 +2020,81 @@ mod tests {
         assert_eq!(reference_country_code("广东电信"), "CN");
         assert_eq!(reference_country_code("Cloudflare"), "");
     }
+    #[test]
+    fn import_merges_triple_conflicts_onto_stock_ids() {
+        let conn = legacy_db();
+        conn.execute_batch("INSERT INTO node (id, name) VALUES (1, 'n1');")
+            .unwrap();
+        migrate_legacy(&conn, 10_000).unwrap();
+        // Stock: id=5 triple T, id=6 triple T2, plus pre-existing
+        // twins id=7/id=8 on T3 (planted by an older import) with
+        // the node selecting the twin id=8.
+        let seed = |id: i64, name: &str, host: &str| {
+            conn.execute(
+                "INSERT INTO probe_point (id, name, region, provider, country_code,
+                    host, port, kind, node_id, enabled, is_default, inx,
+                    created_time, updated_time)
+                 VALUES (?1, ?2, '', '', '', ?3, 80, 'reference', NULL, 1, 1, ?1, 0, 0)",
+                params![id, name, host],
+            )
+            .unwrap();
+        };
+        seed(5, "广东电信", "gd-ct.example.com");
+        seed(6, "上海联通", "sh-cu.example.com");
+        seed(7, "北京移动", "bj-cm.example.com");
+        seed(8, "北京移动", "bj-cm.example.com");
+        set_node_selection(&conn, 1, Some(&[8]), 11_000).unwrap();
+
+        // Backup: id=9 carries stock id=5's triple, an id-less
+        // entry carries stock id=6's triple, id=10 is new.
+        let outcome = import_points(
+            &conn,
+            &[
+                json!({"id": 9, "name": "广东电信", "region": "广东", "provider": "电信",
+                       "host": "gd-ct.example.com", "port": 80, "kind": "reference",
+                       "enabled": true, "isDefault": true}),
+                json!({"name": "上海联通", "host": "sh-cu.example.com", "port": 80,
+                       "kind": "reference", "enabled": true, "isDefault": false}),
+                json!({"id": 10, "name": "新点", "host": "new.example.com", "port": 443,
+                       "kind": "health", "enabled": true, "isDefault": false}),
+            ],
+            12_000,
+        )
+        .unwrap();
+        assert_eq!(outcome.upserted, 3);
+        // All three merges reported: stock twin + two backup
+        // triple conflicts.
+        assert_eq!(outcome.merged.len(), 3, "{:?}", outcome.merged);
+        assert!(outcome.merged.iter().any(|m| m.contains("备份 id=9")), "{:?}", outcome.merged);
+
+        let points = list_points(&conn);
+        let mut ids: Vec<i64> = points.iter().map(|p| p.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![5, 6, 7, 10], "{points:?}");
+        // Backup fields landed on the stock id.
+        let gd = points.iter().find(|p| p.id == 5).unwrap();
+        assert_eq!(gd.region, "广东");
+        // Twin selection repointed to the keep id, not dropped.
+        assert_eq!(node_selection(&conn, 1), Some(vec![7]));
+        // The whole list saves cleanly: no duplicate triple
+        // blocks save_points after the import.
+        let inputs: Vec<ProbePointInput> = points
+            .iter()
+            .map(|p| ProbePointInput {
+                id: p.id,
+                name: p.name.clone(),
+                region: p.region.clone(),
+                provider: p.provider.clone(),
+                country_code: p.country_code.clone(),
+                host: p.host.clone(),
+                port: p.port,
+                kind: p.kind.clone(),
+                node_id: p.node_id,
+                enabled: p.enabled,
+                is_default: p.is_default,
+            })
+            .collect();
+        save_points(&conn, inputs, 13_000).unwrap();
+    }
+
 }

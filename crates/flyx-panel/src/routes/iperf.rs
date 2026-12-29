@@ -47,9 +47,17 @@ const ACTIVE_STATUSES: [&str; 3] = ["pending", "server_ready", "running"];
 /// client can exceed 10 minutes) is never mistaken for a leftover.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 const HEARTBEAT_STALE_MS: i64 = 180 * 1000;
-/// Absolute cap even with a live heartbeat: every phase is
-/// command-timeout-bounded, so no legitimate task runs this long.
-const ABSOLUTE_MAX_ACTIVE_MS: i64 = 25 * 60 * 1000;
+/// Absolute cap even with a live heartbeat, sized from the sum
+/// of every phase timeout so a legitimate worst case is never
+/// reclaimed mid-flight: panel-cache downloads (600s per file,
+/// up to 2 archs x 2 nodes when both are download-via-panel
+/// with unknown arch = 2400s) + prepare (2 x 200s) + firewall
+/// syncs (3 x (15s probe + 30s apply), plus nft-lock waits) +
+/// server-start retries (3 x 200s) + client (260s) + stop
+/// (15s) ~= 64 minutes. 75 minutes leaves lock/DB margin while
+/// still catching a runner stuck despite heartbeating (the
+/// heartbeat task is independent of `run_inner`).
+const ABSOLUTE_MAX_ACTIVE_MS: i64 = 75 * 60 * 1000;
 
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
@@ -202,11 +210,12 @@ fn whitelist_for_family(source_ips: &[IpAddr], target_ip: IpAddr) -> Vec<String>
 }
 
 /// Is this active task a leftover with no live runner?
-/// Heartbeat first: a fresh heartbeat is never stale however old
-/// the task is (legitimate prepares/retries/client can run past
-/// 10 minutes). Rows without a heartbeat (pre-heartbeat build)
-/// fall back to per-status age bounds from creation. The absolute
-/// cap catches a runner stuck despite heartbeating.
+/// Heartbeat first: a fresh heartbeat means a live runner and is
+/// stale only past the absolute cap (sized above the sum of all
+/// phase timeouts, so legitimate panel-cache downloads /
+/// prepares / retries / client are never reclaimed). Rows
+/// without a heartbeat (pre-heartbeat build) fall back to
+/// per-status age bounds from creation.
 fn is_stale_task(status: &str, created_time: i64, updated_time: Option<i64>, now: i64) -> bool {
     if !ACTIVE_STATUSES.contains(&status) {
         return false;
@@ -218,8 +227,10 @@ fn is_stale_task(status: &str, created_time: i64, updated_time: Option<i64>, now
         Some(updated) => now - updated > HEARTBEAT_STALE_MS,
         None => {
             let bound_ms = match status {
-                // Two 200s prepares + firewall sync + 3x200s
-                // server-start attempts.
+                // Legacy rows only (no heartbeat column value):
+                // startup reconcile already fails every persisted
+                // active task, so this only bounds rows a
+                // pre-heartbeat build left in a live panel.
                 "pending" => 15 * 60 * 1000,
                 // Server up, client dispatch is immediate.
                 "server_ready" => 3 * 60 * 1000,
@@ -440,7 +451,8 @@ fn task_json(conn: &Connection, task_id: i64) -> Option<Value> {
                 protocol, duration_secs, parallel, udp_bandwidth_mbps, ip_version, target_host,
                 port, status, error, warning, sent_mbps, received_mbps, sent_bytes,
                 received_bytes, retransmits, jitter_ms, lost_percent, lost_packets, packets,
-                cancel_requested, created_by_name, created_time, started_time, finished_time
+                cancel_requested, created_by_name, created_time, started_time, finished_time,
+                COALESCE(confirm_unprotected, 0)
          FROM iperf_task WHERE id = ?1",
         params![task_id],
         |r| {
@@ -486,6 +498,7 @@ fn task_json(conn: &Connection, task_id: i64) -> Option<Value> {
                 "createdTime": r.get::<_, i64>(27)?,
                 "startedTime": r.get::<_, Option<i64>>(28)?,
                 "finishedTime": r.get::<_, Option<i64>>(29)?,
+                "confirmUnprotected": r.get::<_, i64>(30)? != 0,
             }))
         },
     )
@@ -637,6 +650,78 @@ fn firewall_protection(state: &AppState, target_id: i64) -> FirewallProtection {
     FirewallProtection::Protected
 }
 
+/// Gate one protection assessment against the confirmation
+/// persisted on the task row. The create-time check alone is
+/// not enough: the target firewall can become unprotected
+/// (disabled / unconfirmed / accept) between create and server
+/// start — including during the long prepare phase — and the
+/// admin never confirmed THAT exposure.
+fn check_protection(
+    state: &AppState,
+    target_id: i64,
+    confirm_unprotected: bool,
+) -> Result<FirewallProtection, String> {
+    match firewall_protection(state, target_id) {
+        FirewallProtection::Blocked(reason) => Err(reason),
+        FirewallProtection::Unprotected(warning) if !confirm_unprotected => Err(format!(
+            "目标机防火墙在任务创建后变为未保护状态，且发起时未确认未保护暴露，未启动测试 server：{warning}"
+        )),
+        other => Ok(other),
+    }
+}
+
+/// Assess protection, sync the temporary opening, and report
+/// whether the opening actually landed on the agent. Under a
+/// Protected assessment a skipped sync (state flipped between
+/// assessment and sync: unconfirmed / pending / offline) is a
+/// failure, never a silent proceed — the server would listen
+/// without the source-restricted opening the admin was promised.
+/// Under a confirmed-Unprotected assessment a skip/error only
+/// warns (connectivity does not depend on the opening).
+async fn ensure_firewall_opening(
+    state: &AppState,
+    task_id: i64,
+    target_id: i64,
+    confirm_unprotected: bool,
+) -> Result<bool, String> {
+    let protection = check_protection(state, target_id, confirm_unprotected)?;
+    let protected = matches!(protection, FirewallProtection::Protected);
+    if let FirewallProtection::Unprotected(warning) = &protection {
+        append_task_warning(state, task_id, warning);
+    }
+    match super::firewall::sync_node_firewall_if_confirmed(state, target_id).await {
+        Ok(super::firewall::FirewallSyncOutcome::Applied) => Ok(true),
+        Ok(super::firewall::FirewallSyncOutcome::Skipped(reason)) => {
+            if protected {
+                Err(format!(
+                    "目标机防火墙临时放行同步被跳过（{reason}），未启动测试 server"
+                ))
+            } else {
+                append_task_warning(
+                    state,
+                    task_id,
+                    &format!("目标机防火墙同步跳过（{reason}，不影响本次测试连通性判断）"),
+                );
+                Ok(false)
+            }
+        }
+        Err(e) => {
+            if protected {
+                Err(format!(
+                    "目标机防火墙临时放行同步失败，未启动测试 server: {e}"
+                ))
+            } else {
+                append_task_warning(
+                    state,
+                    task_id,
+                    &format!("目标机防火墙同步失败（不影响本次测试连通性判断）: {e}"),
+                );
+                Ok(false)
+            }
+        }
+    }
+}
+
 /// Download spec for one node, with panel-cache tokens filled for
 /// `download_via_panel` nodes (file cached + hash-verified on the
 /// panel first; the agent still verifies the compiled-in pin).
@@ -685,14 +770,15 @@ enum Outcome {
 
 async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
     // Load the task + nodes.
-    let (source_id, target_id, mut params, target_host, source_ips, mut port) = {
+    let (source_id, target_id, mut params, target_host, source_ips, mut port, confirm_unprotected) = {
         let Ok(conn) = state.db.get() else {
             return Outcome::Failed("面板数据库不可用".into());
         };
         let row = conn
             .query_row(
                 "SELECT source_node_id, target_node_id, direction, protocol, duration_secs,
-                        parallel, udp_bandwidth_mbps, ip_version, target_host, source_ips, port
+                        parallel, udp_bandwidth_mbps, ip_version, target_host, source_ips, port,
+                        COALESCE(confirm_unprotected, 0)
                  FROM iperf_task WHERE id = ?1",
                 params![task_id],
                 |r| {
@@ -710,17 +796,18 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
                         r.get::<_, String>(8)?,
                         r.get::<_, String>(9)?,
                         r.get::<_, i64>(10)? as u16,
+                        r.get::<_, i64>(11)? != 0,
                     ))
                 },
             )
             .optional()
             .ok()
             .flatten();
-        let Some((s, t, p, host, ips_json, port)) = row else {
+        let Some((s, t, p, host, ips_json, port, confirm_unprotected)) = row else {
             return Outcome::Failed("带宽测试任务不存在".into());
         };
         let ips: Vec<String> = serde_json::from_str(&ips_json).unwrap_or_default();
-        (s, t, p, host, ips, port)
+        (s, t, p, host, ips, port, confirm_unprotected)
     };
     // Bind/connect exactly the chosen literal's family: `auto`
     // must not widen the one-shot server to dual-stack when the
@@ -749,14 +836,17 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
         );
     }
 
-    // 1. Firewall protection assessment (no opening yet).
-    let protection = firewall_protection(state, target_id);
-    match &protection {
-        FirewallProtection::Blocked(reason) => return Outcome::Failed(reason.clone()),
-        FirewallProtection::Unprotected(warning) => {
-            append_task_warning(state, task_id, warning)
+    // 1. Firewall protection assessment (no opening yet), gated
+    //    on the confirmation persisted at create: a target that
+    //    became unprotected after create fails here instead of
+    //    exposing the one-shot port unconfirmed.
+    match check_protection(state, target_id, confirm_unprotected) {
+        Ok(FirewallProtection::Unprotected(warning)) => {
+            append_task_warning(state, task_id, &warning)
         }
-        FirewallProtection::Protected => {}
+        Ok(FirewallProtection::Protected) => {}
+        Ok(FirewallProtection::Blocked(reason)) => return Outcome::Failed(reason),
+        Err(reason) => return Outcome::Failed(reason),
     }
 
     // 2. Download specs (panel-cache tokens for restricted
@@ -804,19 +894,15 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
     }
 
     // 3. Temporary firewall opening (source IPs only) BEFORE the
-    //    server listens, as late as possible.
-    if let Err(e) = super::firewall::sync_node_firewall_if_confirmed(state, target_id).await {
-        if matches!(protection, FirewallProtection::Protected) {
-            return Outcome::Failed(format!(
-                "目标机防火墙临时放行同步失败，未启动测试 server: {e}"
-            ));
-        }
-        append_task_warning(
-            state,
-            task_id,
-            &format!("目标机防火墙同步失败（不影响本次测试连通性判断）: {e}"),
-        );
-    }
+    //    server listens, as late as possible. Protection is
+    //    re-assessed here (prepare can take minutes; the firewall
+    //    may have been disabled/unconfirmed meanwhile) and a
+    //    skipped sync under Protected fails the task.
+    let mut opening_applied =
+        match ensure_firewall_opening(state, task_id, target_id, confirm_unprotected).await {
+            Ok(applied) => applied,
+            Err(reason) => return Outcome::Failed(reason),
+        };
     if task_cancel_requested(state, task_id) {
         return Outcome::Cancelled;
     }
@@ -840,16 +926,51 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
                 p
             };
             // Re-sync so the opening follows the new port (and
-            // the old port's opening is reclaimed).
-            if let Err(e) =
-                super::firewall::sync_node_firewall_if_confirmed(state, target_id).await
+            // the old port's opening is reclaimed), re-gating
+            // protection for the new attempt.
+            opening_applied = match ensure_firewall_opening(
+                state,
+                task_id,
+                target_id,
+                confirm_unprotected,
+            )
+            .await
             {
-                if matches!(protection, FirewallProtection::Protected) {
-                    return Outcome::Failed(format!(
-                        "换端口后目标机防火墙临时放行同步失败，未启动测试 server: {e}"
-                    ));
+                Ok(applied) => applied,
+                Err(reason) => return Outcome::Failed(reason),
+            };
+        }
+        // Final recheck immediately before the server listens:
+        // protection may have flipped since the opening sync.
+        // Became unprotected without confirmation (or blocked)
+        // -> fail before start; became Protected while the
+        // opening never landed -> sync now and require it.
+        match check_protection(state, target_id, confirm_unprotected) {
+            Ok(FirewallProtection::Protected) if !opening_applied => {
+                opening_applied = match ensure_firewall_opening(
+                    state,
+                    task_id,
+                    target_id,
+                    confirm_unprotected,
+                )
+                .await
+                {
+                    Ok(applied) => applied,
+                    Err(reason) => return Outcome::Failed(reason),
+                };
+                match check_protection(state, target_id, confirm_unprotected) {
+                    Ok(FirewallProtection::Unprotected(warning)) => {
+                        append_task_warning(state, task_id, &warning)
+                    }
+                    Ok(_) => {}
+                    Err(reason) => return Outcome::Failed(reason),
                 }
             }
+            Ok(FirewallProtection::Unprotected(warning)) => {
+                append_task_warning(state, task_id, &warning)
+            }
+            Ok(_) => {}
+            Err(reason) => return Outcome::Failed(reason),
         }
         let req = IperfServerRequest {
             task_id,
@@ -1035,8 +1156,29 @@ async fn run_task(state: AppState, task_id: i64) {
     // rule until the next successful sync / freshness expiry;
     // surface that on the task instead of hiding it.
     if let Some(target_id) = target_id {
-        if let Err(e) = super::firewall::sync_node_firewall_if_confirmed(&state, target_id).await
+        // A skipped reclaim under a Protected assessment leaves
+        // the applied opening on the agent until the next sync;
+        // surface it like a failure. Under Unprotected there was
+        // no opening to reclaim, so a skip is expected.
+        let reclaim_error = match super::firewall::sync_node_firewall_if_confirmed(
+            &state, target_id,
+        )
+        .await
         {
+            Ok(super::firewall::FirewallSyncOutcome::Applied) => None,
+            Ok(super::firewall::FirewallSyncOutcome::Skipped(reason)) => {
+                if matches!(
+                    firewall_protection(&state, target_id),
+                    FirewallProtection::Protected
+                ) {
+                    Some(format!("同步被跳过（{reason}）"))
+                } else {
+                    None
+                }
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(e) = reclaim_error {
             warn!(task_id, target_id, %e, "iperf temp firewall reclaim sync failed");
             append_task_warning(
                 &state,
@@ -1271,11 +1413,17 @@ pub async fn iperf_create(
     // Protection gate, re-checked at create (meta may be stale):
     // blocked refuses; unprotected requires the admin's explicit
     // confirmation that the random one-shot port will be publicly
-    // reachable during its short window.
+    // reachable during its short window. The confirmation is
+    // persisted on the task row: the runner re-gates protection
+    // right before the server starts, so a target that becomes
+    // unprotected after create (without this confirmation) fails
+    // instead of exposing the port.
+    let confirm_unprotected =
+        bool_field(&req, &["confirmUnprotected", "confirm_unprotected"], false);
     match firewall_protection(&state, target_id) {
         FirewallProtection::Blocked(reason) => return err_msg(reason),
         FirewallProtection::Unprotected(warning) => {
-            if !bool_field(&req, &["confirmUnprotected", "confirm_unprotected"], false) {
+            if !confirm_unprotected {
                 return err_msg(format!(
                     "{warning}。如确认仍要发起，请在界面勾选未保护确认后重试（confirmUnprotected=true）"
                 ));
@@ -1303,8 +1451,8 @@ pub async fn iperf_create(
             "INSERT INTO iperf_task (source_node_id, target_node_id, source_name, target_name,
                 direction, protocol, duration_secs, parallel, udp_bandwidth_mbps, ip_version,
                 target_host, source_ips, port, status, created_by_id, created_by_name, created_time,
-                updated_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending', ?14, ?15, ?16, ?16)",
+                updated_time, confirm_unprotected)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending', ?14, ?15, ?16, ?16, ?17)",
             params![
                 source_id,
                 target_id,
@@ -1321,7 +1469,8 @@ pub async fn iperf_create(
                 port as i64,
                 auth.user_id,
                 auth.username,
-                now_ms()
+                now_ms(),
+                confirm_unprotected as i64
             ],
         ) {
             Ok(_) => {
@@ -1343,7 +1492,7 @@ pub async fn iperf_create(
         &auth,
         "node.iperf_created",
         format!(
-            "task_id={task_id} source={}({source_id}) target={}({target_id}) direction={} protocol={} duration={}s parallel={} udp_mbps={} ip_version={}",
+            "task_id={task_id} source={}({source_id}) target={}({target_id}) direction={} protocol={} duration={}s parallel={} udp_mbps={} ip_version={} confirm_unprotected={confirm_unprotected}",
             source.name, target.name, params.direction, params.protocol,
             params.duration_secs, params.parallel, params.udp_bandwidth_mbps, params.ip_version
         ),
@@ -1755,8 +1904,14 @@ mod tests {
         // Dead runner: heartbeat older than the bound -> stale.
         assert!(is_stale_task("pending", now - 14 * min, Some(now - 4 * min), now));
         assert!(is_stale_task("running", now - 5 * min, Some(now - 4 * min), now));
-        // Absolute cap beats a live heartbeat.
-        assert!(is_stale_task("pending", now - 26 * min, Some(now), now));
+        // Legitimate worst case (panel-cache downloads 4x600s +
+        // prepares + server retries + client ~= 64 min) with a
+        // live heartbeat is never reclaimed...
+        assert!(!is_stale_task("pending", now - 64 * min, Some(now), now));
+        assert!(!is_stale_task("running", now - 40 * min, Some(now - 5_000), now));
+        // ...but the absolute cap (75 min, above the phase sum)
+        // still beats a live heartbeat.
+        assert!(is_stale_task("pending", now - 76 * min, Some(now), now));
         // Legacy rows without heartbeat: per-status bounds.
         assert!(!is_stale_task("pending", now - 14 * min, None, now));
         assert!(is_stale_task("pending", now - 16 * min, None, now));
@@ -1979,4 +2134,85 @@ mod tests {
         let task = wait_task_status(&state, task_id, "cancelled").await;
         assert!(task["error"].as_str().unwrap().contains("取消"));
     }
+    fn insert_protected_firewall(state: &AppState, node_id: i64) {
+        let conn = state.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json,
+                pending_config_json, last_applied_hash, last_error, updated_time)
+             VALUES (?1, 1, 1, '{\"enabled\":true,\"input_policy\":\"drop\"}', '', '', '', 0)",
+            params![node_id],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn became_unprotected_after_create_fails_before_server_start() {
+        let state = test_state();
+        insert_node(&state, 1, "src", "4.3.29", "198.51.100.1");
+        insert_node(&state, 2, "tgt", "4.3.29", "203.0.113.2");
+        insert_protected_firewall(&state, 2);
+        drain_session(state.ws.insert_test_session_with_source(1, "secret-1", "198.51.100.1").await);
+        drain_session(state.ws.insert_test_session_with_source(2, "secret-2", "203.0.113.2").await);
+        // Protected at create: no confirmation needed or given,
+        // and the row persists confirm_unprotected = false.
+        let resp = iperf_create(
+            State(state.clone()),
+            Extension(admin()),
+            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 5})),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let task = resp.0.data.unwrap();
+        let task_id = task["id"].as_i64().unwrap();
+        assert_eq!(task["confirmUnprotected"], false, "{task}");
+        // Prepare target, then the firewall is disabled while the
+        // source prepares: protection flips to unprotected with
+        // no confirmation on the row.
+        complete_command(&state, 2, true, Some(json!({})), "ok").await;
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute("UPDATE node_firewall SET enabled = 0 WHERE node_id = 2", [])
+                .unwrap();
+        }
+        complete_command(&state, 1, true, Some(json!({})), "ok").await;
+        // Runner must fail BEFORE IperfServerStart; the only
+        // further target command is the cleanup stop.
+        complete_command(&state, 2, true, Some(json!({"stopped": false})), "ok").await;
+        let task = wait_task_status(&state, task_id, "failed").await;
+        assert!(
+            task["error"].as_str().unwrap().contains("未确认未保护暴露"),
+            "{task}"
+        );
+        assert!(
+            task["error"].as_str().unwrap().contains("未启动测试 server"),
+            "{task}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_opening_protected_skip_is_failure() {
+        let state = test_state();
+        insert_node(&state, 2, "tgt", "4.3.29", "203.0.113.2");
+        insert_protected_firewall(&state, 2);
+        // Protected assessment but node offline: sync skips, and
+        // that must fail rather than proceed without the opening.
+        let err = ensure_firewall_opening(&state, 1, 2, false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("同步被跳过"), "{err}");
+        // Unprotected + confirmed + skip: proceeds, opening not
+        // applied.
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute("UPDATE node_firewall SET enabled = 0 WHERE node_id = 2", [])
+                .unwrap();
+        }
+        assert!(!ensure_firewall_opening(&state, 1, 2, true).await.unwrap());
+        // Unprotected without confirmation: refused outright.
+        let err = ensure_firewall_opening(&state, 1, 2, false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("未确认未保护暴露"), "{err}");
+    }
+
 }

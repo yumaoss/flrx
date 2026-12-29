@@ -1034,6 +1034,15 @@ export function TunnelMonitorView() {
               <span className="text-xs text-default-500 flex items-center gap-1">
                 <Zap className="w-3 h-3" />
                 入口 → 出口 延迟
+                {quality?.entryToExitComplete === false &&
+                  quality.entryToExitLatency >= 0 && (
+                    <span
+                      className="text-warning"
+                      title="部分跳段不可测被跳过，此延迟/丢包为不完整分段聚合，不是全程实测"
+                    >
+                      （分段不完整）
+                    </span>
+                  )}
               </span>
               <LatencyDisplay
                 loading={qualityLoading}
@@ -1202,7 +1211,8 @@ export function TunnelMonitorView() {
                     quality.entryToExitLatency < 0 ||
                     quality.exitToBingLatency < 0
                   ? "bad"
-                  : quality.entryToExitLoss > 0 ||
+                  : quality.entryToExitComplete === false ||
+                      quality.entryToExitLoss > 0 ||
                       quality.exitToBingLoss > 0 ||
                       quality.entryToExitLatency > 200 ||
                       quality.exitToBingLatency > 200
@@ -1215,7 +1225,7 @@ export function TunnelMonitorView() {
               : quality.errorMessage
                 ? quality.errorMessage
                 : [
-                    `入口→出口 ${latencyText(quality.entryToExitLatency)}`,
+                    `入口→出口 ${latencyText(quality.entryToExitLatency)}${quality.entryToExitComplete === false && quality.entryToExitLatency >= 0 ? "（分段不完整）" : ""}`,
                     `出口直连→目标 ${latencyText(quality.exitToBingLatency)}`,
                     quality.timestamp
                       ? `更新 ${new Date(quality.timestamp).toLocaleTimeString("zh-CN")}`

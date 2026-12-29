@@ -472,6 +472,8 @@ export interface IperfTask {
   lostPackets: number | null;
   packets: number | null;
   cancelRequested: boolean;
+  /** Admin confirmed unprotected exposure at create (persisted on the task). */
+  confirmUnprotected?: boolean;
   createdByName: string;
   createdTime: number;
   startedTime: number | null;

@@ -963,7 +963,12 @@ CREATE TABLE IF NOT EXISTS iperf_task (
     -- Runner heartbeat (ms): stale回收 keys off this, not
     -- created_time, so a legitimate long prepare phase is never
     -- mistaken for a panel-restart leftover.
-    updated_time INTEGER
+    updated_time INTEGER,
+    -- Admin confirmed the unprotected-exposure warning at
+    -- create. The runner re-gates firewall protection right
+    -- before the server starts: becoming unprotected after
+    -- create without this confirmation fails the task.
+    confirm_unprotected INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_iperf_task_source_time
@@ -1133,6 +1138,12 @@ fn ensure_iperf_task_columns(conn: &Connection) -> Result<()> {
         .collect();
     if !cols.is_empty() && !cols.iter().any(|c| c == "updated_time") {
         conn.execute("ALTER TABLE iperf_task ADD COLUMN updated_time INTEGER", [])?;
+    }
+    if !cols.is_empty() && !cols.iter().any(|c| c == "confirm_unprotected") {
+        conn.execute(
+            "ALTER TABLE iperf_task ADD COLUMN confirm_unprotected INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
     }
     Ok(())
 }

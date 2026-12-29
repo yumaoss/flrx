@@ -184,10 +184,35 @@ pub(crate) fn build_plan(
     let weak: Vec<&PlanNode> = nodes.iter().filter(|n| n.source_loopback_only()).collect();
     let (panel_node_id, panel_identification) = match candidates.as_slice() {
         [(node, basis)] => {
-            let mut text = format!(
-                "面板机 agent 识别为「{}」（{basis}），先升它，失败/超时整批暂停",
-                node.name
-            );
+            // Wording must match what will actually happen: an
+            // offline / already-at-target / downgrade panel
+            // candidate is skipped (or refuses the batch), so
+            // there is no panel-first step and no pause gate.
+            let at_target =
+                normalized_version(node.version.as_deref()).as_deref() == Some(target_version);
+            let downgrade = normalized_version(node.version.as_deref())
+                .is_some_and(|cur| is_version_downgrade(target_version, &cur));
+            let mut text = if downgrade {
+                format!(
+                    "面板机 agent 识别为「{}」（{basis}），但其当前版本高于目标版本，整批将按降级拒绝",
+                    node.name
+                )
+            } else if at_target {
+                format!(
+                    "面板机 agent 识别为「{}」（{basis}），已是目标版本 v{target_version}，无需升级；其余服务器顺序升级，失败不暂停",
+                    node.name
+                )
+            } else if !node.online {
+                format!(
+                    "面板机 agent 识别为「{}」（{basis}），但当前离线，本批跳过它；其余服务器顺序升级，失败不暂停（面板机未参与，无面板优先与失败暂停）",
+                    node.name
+                )
+            } else {
+                format!(
+                    "面板机 agent 识别为「{}」（{basis}），先升它，失败/超时整批暂停",
+                    node.name
+                )
+            };
             if !weak.is_empty() {
                 text.push_str(&format!(
                     "；另有 {} 台仅连接来源回环（无节点地址回环，未作为面板机候选）",
@@ -224,7 +249,18 @@ pub(crate) fn build_plan(
             let names: Vec<String> = many
                 .iter()
                 .take(6)
-                .map(|(n, basis)| format!("「{}」({basis})", n.name))
+                .map(|(n, basis)| {
+                    let state = if !n.online {
+                        "，离线"
+                    } else if normalized_version(n.version.as_deref()).as_deref()
+                        == Some(target_version)
+                    {
+                        "，已是目标版本"
+                    } else {
+                        ""
+                    };
+                    format!("「{}」({basis}{state})", n.name)
+                })
                 .collect();
             let suffix = if many.len() > 6 {
                 format!(" 等 {} 台", many.len())
@@ -812,12 +848,97 @@ pub(crate) fn mark_interrupted_batches(state: &AppState, except: Option<i64>) ->
 // Mutual exclusion with single / selected-batch upgrades
 // ---------------------------------------------------------------------------
 
+/// RAII claim on the batch runner slot. Dropping the guard —
+/// handler future cancelled (client disconnect), panic, early
+/// return, or runner completion — releases the slot, so a
+/// dropped future can never leak the mutex and block every
+/// later upgrade until panel restart. The guard is moved into
+/// the spawned runner, which owns it for the batch's life.
+pub(crate) struct BatchRunnerGuard {
+    state: AppState,
+    /// Slot value this guard owns: -1 while creating/retrying,
+    /// then the batch id once known.
+    batch_id: i64,
+}
+
+impl BatchRunnerGuard {
+    /// Record the created batch id in the slot (and in the
+    /// guard, so drop only releases its own claim).
+    async fn set_batch_id(&mut self, batch_id: i64) {
+        *self.state.agent_upgrade_batch_runner.lock().await = Some(batch_id);
+        self.batch_id = batch_id;
+    }
+}
+
+impl Drop for BatchRunnerGuard {
+    fn drop(&mut self) {
+        // Drop cannot await: release synchronously when the lock
+        // is free (the common case), else hand the release to a
+        // spawned task. Only the runner lock is taken here, so
+        // no lock-order inversion with the claim critical
+        // section (runner, then inflight).
+        let batch_id = self.batch_id;
+        let release = |slot: &mut Option<i64>| {
+            if *slot == Some(batch_id) || *slot == Some(-1) {
+                *slot = None;
+            }
+        };
+        match self.state.agent_upgrade_batch_runner.try_lock() {
+            Ok(mut slot) => release(&mut slot),
+            Err(_) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let state = self.state.clone();
+                    handle.spawn(async move {
+                        let mut slot = state.agent_upgrade_batch_runner.lock().await;
+                        if *slot == Some(batch_id) || *slot == Some(-1) {
+                            *slot = None;
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// RAII claim on inflight node ids for a single / selected-batch
+/// upgrade or rollback. Same drop-releases contract as
+/// [`BatchRunnerGuard`]: a cancelled/panicking handler future
+/// cannot leak node ids into the inflight set forever.
+pub(crate) struct UpgradeInflightGuard {
+    state: AppState,
+    ids: Vec<i64>,
+}
+
+impl Drop for UpgradeInflightGuard {
+    fn drop(&mut self) {
+        let ids = std::mem::take(&mut self.ids);
+        match self.state.agent_upgrade_inflight.try_lock() {
+            Ok(mut inflight) => {
+                for id in &ids {
+                    inflight.remove(id);
+                }
+            }
+            Err(_) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let state = self.state.clone();
+                    handle.spawn(async move {
+                        let mut inflight = state.agent_upgrade_inflight.lock().await;
+                        for id in &ids {
+                            inflight.remove(id);
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Claim the batch runner slot (`-1` while creating/retrying)
 /// AND verify no single/selected upgrade is in flight, in one
 /// critical section (runner lock, then inflight lock — the only
 /// lock order used anywhere). Checking one, releasing, then
 /// claiming the other let a batch and a single upgrade both win.
-async fn claim_batch_runner(state: &AppState) -> Result<(), String> {
+async fn claim_batch_runner(state: &AppState) -> Result<BatchRunnerGuard, String> {
     let mut slot = state.agent_upgrade_batch_runner.lock().await;
     let inflight = state.agent_upgrade_inflight.lock().await;
     if let Some(id) = *slot {
@@ -831,18 +952,10 @@ async fn claim_batch_runner(state: &AppState) -> Result<(), String> {
         return Err("有单节点/批量升级正在进行中，请等其结束再创建/重试一键升级批次".into());
     }
     *slot = Some(-1);
-    Ok(())
-}
-
-async fn set_runner_slot(state: &AppState, batch_id: i64) {
-    *state.agent_upgrade_batch_runner.lock().await = Some(batch_id);
-}
-
-async fn release_runner_slot(state: &AppState, batch_id: i64) {
-    let mut slot = state.agent_upgrade_batch_runner.lock().await;
-    if *slot == Some(batch_id) || *slot == Some(-1) {
-        *slot = None;
-    }
+    Ok(BatchRunnerGuard {
+        state: state.clone(),
+        batch_id: -1,
+    })
 }
 
 async fn runner_batch_id(state: &AppState) -> Option<i64> {
@@ -859,7 +972,7 @@ async fn runner_batch_id(state: &AppState) -> Option<i64> {
 pub(crate) async fn claim_upgrade_inflight(
     state: &AppState,
     ids: &[i64],
-) -> Result<(), String> {
+) -> Result<UpgradeInflightGuard, String> {
     {
         let slot = state.agent_upgrade_batch_runner.lock().await;
         let mut inflight = state.agent_upgrade_inflight.lock().await;
@@ -878,14 +991,10 @@ pub(crate) async fn claim_upgrade_inflight(
         inflight.extend(ids.iter().copied());
     }
     mark_interrupted_batches(state, None);
-    Ok(())
-}
-
-pub(crate) async fn release_upgrade_inflight(state: &AppState, ids: &[i64]) {
-    let mut inflight = state.agent_upgrade_inflight.lock().await;
-    for id in ids {
-        inflight.remove(id);
-    }
+    Ok(UpgradeInflightGuard {
+        state: state.clone(),
+        ids: ids.to_vec(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,7 +1249,7 @@ fn audit_item(
     );
 }
 
-async fn run_batch(state: AppState, auth: AuthUser, batch_id: i64) {
+async fn run_batch(state: AppState, auth: AuthUser, batch_id: i64, runner_guard: BatchRunnerGuard) {
     let target_version: String = state
         .db
         .get()
@@ -1227,7 +1336,9 @@ async fn run_batch(state: AppState, auth: AuthUser, batch_id: i64) {
             }
         }
     }
-    release_runner_slot(&state, batch_id).await;
+    // Release the runner slot before the final broadcast so a
+    // status read racing it already sees the batch as free.
+    drop(runner_guard);
     broadcast_batch(&state, batch_id).await;
 }
 
@@ -1318,17 +1429,17 @@ pub async fn upgrade_batch_create(
     // claiming, so it cannot block forever (a creating batch
     // holding slot -1 is left alone by mark_interrupted_batches).
     mark_interrupted_batches(&state, None);
-    if let Err(e) = claim_batch_runner(&state).await {
-        return err_msg(e);
-    }
+    // The guard releases the slot on any early return / dropped
+    // handler future; on success it moves into the runner.
+    let mut runner_guard = match claim_batch_runner(&state).await {
+        Ok(guard) => guard,
+        Err(e) => return err_msg(e),
+    };
     let batch_id = match insert_batch(&state, &auth, &plan) {
         Ok(id) => id,
-        Err(e) => {
-            release_runner_slot(&state, -1).await;
-            return err_msg(format!("创建升级批次失败: {e}"));
-        }
+        Err(e) => return err_msg(format!("创建升级批次失败: {e}")),
     };
-    set_runner_slot(&state, batch_id).await;
+    runner_guard.set_batch_id(batch_id).await;
     audit_node_action(
         &state,
         &auth,
@@ -1346,7 +1457,7 @@ pub async fn upgrade_batch_create(
     let runner_state = state.clone();
     let runner_auth = auth.clone();
     tokio::spawn(async move {
-        run_batch(runner_state, runner_auth, batch_id).await;
+        run_batch(runner_state, runner_auth, batch_id, runner_guard).await;
     });
     match load_batch_detail(&state, batch_id) {
         Some(detail) => ok(detail),
@@ -1591,12 +1702,14 @@ pub async fn upgrade_batch_retry_failed(
             downgrade.join("、")
         ));
     }
-    if let Err(e) = claim_batch_runner(&state).await {
-        return err_msg(e);
-    }
+    let mut runner_guard = match claim_batch_runner(&state).await {
+        Ok(guard) => guard,
+        Err(e) => return err_msg(e),
+    };
     // Conditional terminal -> running flip before touching items:
     // a concurrent retry/cancel that already moved the batch
-    // makes this call back out without resetting anything.
+    // makes this call back out without resetting anything (the
+    // guard drop releases the slot).
     if !transition_batch_status(
         &state,
         batch_id,
@@ -1604,7 +1717,6 @@ pub async fn upgrade_batch_retry_failed(
         "running",
         false,
     ) {
-        release_runner_slot(&state, -1).await;
         return match batch_status(&state, batch_id).as_deref() {
             Some(other) => err_msg(format!("批次状态已变为 {other}，重试未生效")),
             None => err_msg("升级批次不存在"),
@@ -1619,7 +1731,7 @@ pub async fn upgrade_batch_retry_failed(
             params![batch_id],
         );
     }
-    set_runner_slot(&state, batch_id).await;
+    runner_guard.set_batch_id(batch_id).await;
     audit_node_action(
         &state,
         &auth,
@@ -1629,7 +1741,7 @@ pub async fn upgrade_batch_retry_failed(
     let runner_state = state.clone();
     let runner_auth = auth.clone();
     tokio::spawn(async move {
-        run_batch(runner_state, runner_auth, batch_id).await;
+        run_batch(runner_state, runner_auth, batch_id, runner_guard).await;
     });
     match load_batch_detail(&state, batch_id) {
         Some(detail) => ok(detail),
@@ -1753,8 +1865,24 @@ mod tests {
         let plan = build_plan(&nodes, "4.3.29", "stable", "4.3.29");
         assert_eq!(plan.panel_node_id, Some(1));
         assert!(plan.panel_identification.contains("节点地址回环"));
+        // Wording must not promise panel-first/pause for an
+        // offline candidate that will be skipped.
+        assert!(plan.panel_identification.contains("当前离线"), "{}", plan.panel_identification);
+        assert!(!plan.panel_identification.contains("先升它"), "{}", plan.panel_identification);
         assert_eq!(plan.items[0].node_id, 1);
         assert_eq!(plan.items[0].status, "skipped");
+        assert!(plan.can_start());
+
+        // Already-at-target panel candidate: no upgrade, no
+        // pause gate, wording says so.
+        let nodes = vec![
+            plan_node(1, "panel-host", Some("4.3.29"), false, true, Some("127.0.0.1"), &["127.0.0.1"]),
+            plan_node(2, "overseas", Some("4.3.28"), false, true, Some("203.0.113.9"), &["203.0.113.9"]),
+        ];
+        let plan = build_plan(&nodes, "4.3.29", "stable", "4.3.29");
+        assert_eq!(plan.panel_node_id, Some(1));
+        assert!(plan.panel_identification.contains("已是目标版本"), "{}", plan.panel_identification);
+        assert!(!plan.panel_identification.contains("先升它"), "{}", plan.panel_identification);
         assert!(plan.can_start());
     }
 
@@ -1855,18 +1983,62 @@ mod tests {
     async fn claims_are_mutually_exclusive_both_directions() {
         let state = test_state();
         // Batch claim blocks single/rollback claim.
-        claim_batch_runner(&state).await.unwrap();
+        let guard = claim_batch_runner(&state).await.unwrap();
         assert!(claim_upgrade_inflight(&state, &[1]).await.is_err());
         assert!(claim_batch_runner(&state).await.is_err());
-        release_runner_slot(&state, -1).await;
+        drop(guard);
         // Single claim blocks batch claim; overlapping single too.
-        claim_upgrade_inflight(&state, &[1]).await.unwrap();
+        let guard1 = claim_upgrade_inflight(&state, &[1]).await.unwrap();
         assert!(claim_batch_runner(&state).await.is_err());
         assert!(claim_upgrade_inflight(&state, &[1]).await.is_err());
-        claim_upgrade_inflight(&state, &[2]).await.unwrap();
-        release_upgrade_inflight(&state, &[1, 2]).await;
-        claim_batch_runner(&state).await.unwrap();
-        release_runner_slot(&state, -1).await;
+        let guard2 = claim_upgrade_inflight(&state, &[2]).await.unwrap();
+        drop(guard1);
+        drop(guard2);
+        let guard = claim_batch_runner(&state).await.unwrap();
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn dropped_claim_future_releases_mutex() {
+        // Simulate a handler future being dropped mid-dispatch
+        // (client disconnect) and a panicking runner: the RAII
+        // guards must release inflight ids and the runner slot
+        // instead of leaking them until panel restart.
+        let state = test_state();
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            let _guard = claim_upgrade_inflight(&handler_state, &[1, 2])
+                .await
+                .unwrap();
+            // Dispatch in flight when the future is dropped.
+            std::future::pending::<()>().await;
+        });
+        // Wait until the claim lands, then abort (drop) it.
+        for _ in 0..200 {
+            if !state.agent_upgrade_inflight.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(claim_batch_runner(&state).await.is_err());
+        handler.abort();
+        let _ = handler.await;
+        // Inflight released by guard drop: batch claim succeeds.
+        let guard = claim_batch_runner(&state).await.unwrap();
+        drop(guard);
+        assert!(state.agent_upgrade_inflight.lock().await.is_empty());
+
+        // Panic while holding the runner guard also releases.
+        let panic_state = state.clone();
+        let runner = tokio::spawn(async move {
+            let mut guard = claim_batch_runner(&panic_state).await.unwrap();
+            guard.set_batch_id(42).await;
+            panic!("simulated runner panic");
+        });
+        assert!(runner.await.is_err());
+        assert_eq!(runner_batch_id(&state).await, None);
+        let guard = claim_upgrade_inflight(&state, &[1]).await.unwrap();
+        drop(guard);
     }
 
     #[tokio::test]
@@ -1885,10 +2057,10 @@ mod tests {
         };
         // While creating (slot -1), mark_interrupted must not
         // touch the just-inserted running batch.
-        claim_batch_runner(&state).await.unwrap();
+        let guard = claim_batch_runner(&state).await.unwrap();
         assert!(mark_interrupted_batches(&state, None).is_empty());
         assert_eq!(batch_status(&state, batch_id).as_deref(), Some("running"));
-        release_runner_slot(&state, -1).await;
+        drop(guard);
         // Conditional transitions: wrong from-status loses.
         assert!(!transition_batch_status(
             &state,
