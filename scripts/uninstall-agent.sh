@@ -11,7 +11,10 @@ if [ "${1:-}" = "--purge" ]; then
   PURGE=1
 fi
 
-TUNE_CONF="/etc/sysctl.d/99-flyx-tune.conf"
+TUNE_CONF="/etc/sysctl.d/99-zz-flyx-tune.conf"
+# Legacy name (pre-rename installs that never re-ran install):
+# restored from and deleted alongside the current file.
+LEGACY_TUNE_CONF="/etc/sysctl.d/99-flyx-tune.conf"
 TUNE_SNAPSHOT="/var/lib/flyx-agent/tune-snapshot.conf"
 
 # --- Restore tuned sysctls to their pre-tune runtime values ------
@@ -20,7 +23,8 @@ TUNE_SNAPSHOT="/var/lib/flyx-agent/tune-snapshot.conf"
 # mode, reapplied them at every boot after uninstall. Both modes
 # now write back the first-apply snapshot per key; without a
 # snapshot they write kernel-default estimates and say so. The
-# key set is the union of the persisted conf and the full
+# key set is the union of both persisted confs (current
+# 99-zz-flyx-tune.conf and legacy 99-flyx-tune.conf) and the full
 # snapshot (profile-switch/cutover/skipped keys and keys manually
 # removed from the conf may still hold tuned runtime values).
 # Only whitelisted managed keys
@@ -48,6 +52,23 @@ net.ipv4.tcp_keepalive_probes|net.ipv4.tcp_max_syn_backlog|\
 net.core.netdev_max_backlog|net.ipv4.tcp_mtu_probing|\
 net.ipv4.tcp_slow_start_after_idle|net.ipv4.tcp_notsent_lowat)
       return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Switch values judge by number, not spelling: a persisted
+# 00 is zero and must not slip past the Docker forwarding
+# guard below.
+tune_is_zero() {
+  case "$1" in
+    ''|*[!0]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+tune_is_nonzero() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *[!0]*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -110,7 +131,7 @@ tune_parse_kv() {
 }
 
 restore_tuned_sysctls() {
-  _conf_kv="$(tune_parse_kv "$TUNE_CONF")"
+  _conf_kv="$(tune_parse_kv "$TUNE_CONF"; tune_parse_kv "$LEGACY_TUNE_CONF")"
   _snap_kv="$(tune_parse_kv "$TUNE_SNAPSHOT")"
   _keys="$(printf '%s\n%s\n' "$_conf_kv" "$_snap_kv" | cut -d= -f1 | sed '/^$/d' | sort -u)"
   if [ -z "$_keys" ]; then
@@ -145,8 +166,8 @@ restore_tuned_sysctls() {
     case "$_key" in
       net.ipv4.ip_forward|net.ipv6.conf.all.forwarding|\
 net.ipv6.conf.all.accept_ra|net.ipv6.conf.default.accept_ra)
-        if [ "$_docker" -eq 1 ] && [ "$_value" = "0" ] \
-           && [ "$(cat "$_path" 2>/dev/null || true)" = "1" ]; then
+        if [ "$_docker" -eq 1 ] && tune_is_zero "$_value" \
+           && tune_is_nonzero "$(cat "$_path" 2>/dev/null || true)"; then
           echo "保留 $_key=1（检测到 Docker，未写回 0；如确认无需转发请自行关闭）。"
           TUNE_GUARD_SKIPPED=$((TUNE_GUARD_SKIPPED + 1))
           continue
@@ -167,12 +188,49 @@ net.ipv6.conf.all.accept_ra|net.ipv6.conf.default.accept_ra)
   echo "sysctl 运行时恢复完成：成功 $_restored 个键，失败 $TUNE_RESTORE_FAILURES 个键。"
 }
 
+# Refuse symlinked/non-regular/multiply-hardlinked tune paths
+# before parsing them: tune_parse_kv would follow a symlink
+# outside /etc/sysctl.d, and rm -f would then delete the link
+# while the target keeps applying at boot; a third hard link
+# (another name, possibly another sysctl.d file) would keep
+# the tune content alive after both known names are removed.
+# New/legacy being the same inode with exactly two links is
+# the one allowed exception: removing both names removes the
+# file. Nothing has been changed yet at this point.
+_tune_new_id=""
+_tune_legacy_id=""
+if [ -e "$TUNE_CONF" ]; then _tune_new_id="$(stat -c '%d:%i' "$TUNE_CONF")"; fi
+if [ -e "$LEGACY_TUNE_CONF" ]; then _tune_legacy_id="$(stat -c '%d:%i' "$LEGACY_TUNE_CONF")"; fi
+for _p in "$TUNE_CONF" "$LEGACY_TUNE_CONF"; do
+  if [ -L "$_p" ]; then
+    echo "拒绝卸载: $_p 是符号链接，请先手动移除该链接（及其目标中的调优配置）后重试" >&2
+    exit 1
+  fi
+  if [ -e "$_p" ] && [ ! -f "$_p" ]; then
+    echo "拒绝卸载: $_p 不是普通文件，请先手动移除后重试" >&2
+    exit 1
+  fi
+  if [ -e "$_p" ] && [ "$(stat -c %h "$_p")" -gt 1 ] \
+    && { [ -z "$_tune_new_id" ] || [ "$_tune_new_id" != "$_tune_legacy_id" ] || [ "$(stat -c %h "$_p")" -ne 2 ]; }; then
+    echo "拒绝卸载: $_p 有多个硬链接（第三个名字可能仍在开机加载调优），请先手动移除多余硬链接后重试" >&2
+    exit 1
+  fi
+done
+
+# Stop/disable the agent BEFORE restoring sysctls: a running
+# agent could reapply the tune (startup hook on a restart, a
+# panel apply racing the uninstall) after the restore, leaving
+# tuned values live with no agent left to undo them.
+systemctl stop flyx-agent 2>/dev/null || true
+systemctl disable flyx-agent 2>/dev/null || true
+
 # Restore while the snapshot (in the data dir) still exists, i.e.
 # before any --purge deletion below.
 restore_tuned_sysctls
-# Both modes drop the persisted tune: keeping it would reapply
-# FLYX sysctls at every boot after the agent is gone.
-rm -f "$TUNE_CONF"
+# Both modes drop the persisted tune (current and legacy names):
+# keeping either would reapply FLYX sysctls at every boot after
+# the agent is gone.
+rm -f "$TUNE_CONF" "$LEGACY_TUNE_CONF"
 # Snapshot deletion timing: only after a restore that wrote every
 # key back. Failures / Docker guard skips keep the snapshot so a
 # later retry (or reinstall) still knows the originals; a clean
@@ -182,8 +240,6 @@ if [ "$TUNE_RESTORE_FAILURES" -eq 0 ] && [ "$TUNE_GUARD_SKIPPED" -eq 0 ]; then
   rm -f "$TUNE_SNAPSHOT"
 fi
 
-systemctl stop flyx-agent 2>/dev/null || true
-systemctl disable flyx-agent 2>/dev/null || true
 rm -f /etc/systemd/system/flyx-agent.service
 systemctl daemon-reload
 
@@ -238,7 +294,7 @@ else
   # Keep the flyx-agent/flyx-kernel accounts: retained data files are
   # owned by them, and deleting the accounts would orphan the files and
   # risk uid reuse by an unrelated service.
-  echo "flyx-agent 已卸载（已保留 /etc/flyx-agent、/var/lib/flyx-agent 与 flyx-agent/flyx-kernel 用户；调优持久化配置 $TUNE_CONF 已删除、运行时已恢复，调优快照在恢复完整时已删除、未完整时保留于 $TUNE_SNAPSHOT 供重试；如需一并删除数据请追加 --purge）。"
+  echo "flyx-agent 已卸载（已保留 /etc/flyx-agent、/var/lib/flyx-agent 与 flyx-agent/flyx-kernel 用户；调优持久化配置 $TUNE_CONF 与旧版 $LEGACY_TUNE_CONF 已删除、运行时已恢复，调优快照在恢复完整时已删除、未完整时保留于 $TUNE_SNAPSHOT 供重试；如需一并删除数据请追加 --purge）。"
 fi
 
 _exit=0

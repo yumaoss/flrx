@@ -33,6 +33,14 @@ async fn main() -> anyhow::Result<()> {
     let cfg = AgentConfig::load(cli)?;
     cfg.save_if_writable();
 
+    // Migrate the persisted tune conf to its new name and
+    // reapply tuned sysctl values that boot-time loading may
+    // have overridden (procps reads /etc/sysctl.conf last, a
+    // later-sorting sysctl.d file wins over the tune conf).
+    // Best effort: failures are logged inside and never block
+    // agent startup.
+    tune::reapply_persisted_tune_on_startup();
+
     let nft = Arc::new(NftForwardManager::new(&cfg.data_dir));
     nft.restore_on_startup().await;
 

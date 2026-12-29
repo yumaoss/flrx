@@ -1585,12 +1585,13 @@ const AGENT_UNIT: &str = include_str!("../../../../scripts/flyx-agent.service");
 /// tune file, full sandbox). Re-running it on a legacy root-form
 /// node is the migration path: users are created first (aborting
 /// untouched if that fails), the current unit/config/binary/tune
-/// file are backed up before anything is replaced, the service is
+/// files (99-zz-flyx-tune.conf and legacy 99-flyx-tune.conf) are
+/// backed up before anything is replaced, the service is
 /// stopped for the ownership migration, an existing config that
 /// already targets this panel/node is preserved (local policy
 /// fields survive), and the result is verified to be active
 /// running as flyx-agent — any failure after migration starts
-/// rolls back unit/config/binary/tune and directory ownership
+/// rolls back unit/config/binary/tune files and directory ownership
 /// (root-owned again for a legacy root unit, whose
 /// capability-restricted root has no CAP_DAC_OVERRIDE to read
 /// flyx-agent-owned 0700 dirs). In-panel agent upgrade does not
@@ -1615,20 +1616,49 @@ BIN_PATH="/usr/local/bin/flyx-agent"
 CFG_DIR="/etc/flyx-agent"
 DATA_DIR="/var/lib/flyx-agent"
 UNIT_PATH="/etc/systemd/system/flyx-agent.service"
-TUNE_PATH="/etc/sysctl.d/99-flyx-tune.conf"
+# 99-zz- sorts after 99-sysctl.conf (Debian/Ubuntu symlink to
+# /etc/sysctl.conf) in systemd-sysctl's lexicographic order, so
+# the tune wins at boot. The legacy 99-flyx-tune.conf is kept
+# as a byte-identical mirror (downgrade path), see below.
+TUNE_PATH="/etc/sysctl.d/99-zz-flyx-tune.conf"
+LEGACY_TUNE_PATH="/etc/sysctl.d/99-flyx-tune.conf"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "请使用 root 权限执行安装脚本" >&2
   exit 1
 fi
-# Refuse symlinked install dirs/unit: chown -R / cat > would follow
-# them outside the expected tree.
-for p in "$CFG_DIR" "$CFG_DIR/config.json" "$DATA_DIR" "$UNIT_PATH"; do
+# Refuse symlinked install dirs/unit/tune files: chown -R /
+# cat > / the tune migration copy would follow them outside
+# the expected tree.
+for p in "$CFG_DIR" "$CFG_DIR/config.json" "$DATA_DIR" "$UNIT_PATH" "$TUNE_PATH" "$LEGACY_TUNE_PATH"; do
   if [ -L "$p" ]; then
     echo "拒绝安装: $p 是符号链接，请先移除后重试" >&2
     exit 1
   fi
 done
+# Refuse non-regular or multiply-hardlinked tune files: the
+# migration/mirror writes below truncate in place and would
+# follow them outside the tune files. New/legacy being the
+# same inode (hardlinked pair) is the one allowed exception:
+# both names already share one content.
+_tune_new_id=""
+_tune_legacy_id=""
+if [ -e "$TUNE_PATH" ]; then _tune_new_id="$(stat -c '%d:%i' "$TUNE_PATH")"; fi
+if [ -e "$LEGACY_TUNE_PATH" ]; then _tune_legacy_id="$(stat -c '%d:%i' "$LEGACY_TUNE_PATH")"; fi
+for p in "$TUNE_PATH" "$LEGACY_TUNE_PATH"; do
+  if [ -e "$p" ] && [ ! -f "$p" ]; then
+    echo "拒绝安装: $p 不是普通文件，请先移除后重试" >&2
+    exit 1
+  fi
+  if [ -e "$p" ] && [ "$(stat -c %h "$p")" -gt 1 ] \
+    && {{ [ -z "$_tune_new_id" ] || [ "$_tune_new_id" != "$_tune_legacy_id" ] || [ "$(stat -c %h "$p")" -ne 2 ]; }}; then
+    echo "拒绝安装: $p 有多个硬链接，请先移除多余硬链接后重试" >&2
+    exit 1
+  fi
+done
+if [ -n "$_tune_new_id" ] && [ "$_tune_new_id" = "$_tune_legacy_id" ]; then
+  echo "提示: 新旧调优持久化文件为同一文件（硬链接），将保留该形态并同步内容"
+fi
 
 # Refuse to install over systemd drop-ins: flyx-agent.service.d/*.conf
 # (e.g. a caps.conf stopgap from the legacy root form) overrides the
@@ -1694,6 +1724,155 @@ fi
   fi
 fi
 
+# Tune conf handling, same rules as the agent: a conf counts as
+# holding a tune only when it parses to at least one managed
+# key (comment/unknown-key files never shadow the other file,
+# and their header/skipped markers never revive), the
+# effective tune is the union of both files' managed keys,
+# unknown keys are dropped (logged), and both files end up
+# byte-identical so the legacy name stays a downgrade mirror
+# for old agents. Managed-key conflicts are decided by mtime:
+# the legacy file wins only when clearly newer than the new
+# file (more than 2s; a mirror sync writes both back to
+# back), which is the downgrade shape where an old agent's
+# apply or a manual edit rewrote only the legacy name after
+# the sync. Close/equal mtimes keep the new file winning.
+tune_has_managed_key() {{
+  [ -f "$1" ] && grep -Eq '^[[:space:]]*-?[[:space:]]*(net[./]core[./]default_qdisc|net[./]ipv4[./]tcp_congestion_control|net[./]ipv4[./]ip_forward|net[./]ipv6[./]conf[./]all[./]accept_ra|net[./]ipv6[./]conf[./]default[./]accept_ra|net[./]ipv6[./]conf[./]all[./]forwarding|net[./]core[./]rmem_max|net[./]core[./]wmem_max|net[./]ipv4[./]tcp_rmem|net[./]ipv4[./]tcp_wmem|net[./]core[./]somaxconn|net[./]ipv4[./]tcp_fastopen|net[./]netfilter[./]nf_conntrack_max|net[./]netfilter[./]nf_conntrack_tcp_be_liberal|net[./]netfilter[./]nf_conntrack_tcp_timeout_established|net[./]netfilter[./]nf_conntrack_tcp_timeout_time_wait|net[./]netfilter[./]nf_conntrack_tcp_timeout_fin_wait|net[./]netfilter[./]nf_conntrack_tcp_timeout_close_wait|net[./]ipv4[./]tcp_tw_reuse|net[./]ipv4[./]tcp_fin_timeout|net[./]ipv4[./]tcp_keepalive_time|net[./]ipv4[./]tcp_keepalive_intvl|net[./]ipv4[./]tcp_keepalive_probes|net[./]ipv4[./]tcp_max_syn_backlog|net[./]core[./]netdev_max_backlog|net[./]ipv4[./]tcp_mtu_probing|net[./]ipv4[./]tcp_slow_start_after_idle|net[./]ipv4[./]tcp_notsent_lowat)[[:space:]]*=' "$1"
+}}
+# Merge legacy ($1) and new ($2) confs to stdout: header and
+# skipped marker preserved only from files holding managed
+# keys (conflict winner's header first), managed keys only
+# (union, mtime conflict winner), fixed key order with
+# accept_ra before IPv6 forwarding. Conflict/only keys and
+# dropped unknown keys are reported on stderr. No managed
+# key in either file prints nothing, so both files are
+# cleared of unknown-key-only residue.
+tune_merge_confs() {{
+  _tune_legacy_mtime=0
+  _tune_new_mtime=0
+  if [ -f "$1" ]; then _tune_legacy_mtime="$(stat -c %Y "$1" 2>/dev/null || echo 0)"; fi
+  if [ -f "$2" ]; then _tune_new_mtime="$(stat -c %Y "$2" 2>/dev/null || echo 0)"; fi
+  awk -v legacy_mtime="$_tune_legacy_mtime" -v new_mtime="$_tune_new_mtime" '
+    BEGIN {{
+      n = split("net.core.default_qdisc net.ipv4.tcp_congestion_control net.ipv4.ip_forward net.ipv6.conf.all.accept_ra net.ipv6.conf.default.accept_ra net.ipv6.conf.all.forwarding net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.somaxconn net.ipv4.tcp_fastopen net.netfilter.nf_conntrack_max net.netfilter.nf_conntrack_tcp_be_liberal net.netfilter.nf_conntrack_tcp_timeout_established net.netfilter.nf_conntrack_tcp_timeout_time_wait net.netfilter.nf_conntrack_tcp_timeout_fin_wait net.netfilter.nf_conntrack_tcp_timeout_close_wait net.ipv4.tcp_tw_reuse net.ipv4.tcp_fin_timeout net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes net.ipv4.tcp_max_syn_backlog net.core.netdev_max_backlog net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_notsent_lowat", ord, " ")
+      for (i = 1; i <= n; i++) managed[ord[i]] = 1
+    }}
+    function trim(s) {{ gsub(/^[ \t]+|[ \t]+$/, "", s); return s }}
+    function norm(s,   m, parts, i, t, out) {{
+      m = split(s, parts, /[ \t]+/)
+      out = ""
+      for (i = 1; i <= m; i++) {{
+        t = parts[i]
+        if (t ~ /^[0-9]+$/) {{ sub(/^0+/, "", t); if (t == "") t = "0" }}
+        out = out (out == "" ? "" : " ") t
+      }}
+      return out
+    }}
+    {{
+      line = trim($0)
+      if (line ~ /^# Generated by flyx-agent/) {{
+        if (is_legacy) {{ if (header_legacy == "") header_legacy = line }}
+        else if (header_new == "") header_new = line
+        next
+      }}
+      if (line ~ /^# flyx-skipped:/) {{
+        rest = trim(substr(line, 16))
+        m = split(rest, parts, ",")
+        for (i = 1; i <= m; i++) {{
+          k = trim(parts[i])
+          if (k == "") continue
+          if (is_legacy) {{
+            if (!(k in skipped_legacy_seen)) {{
+              skipped_legacy_seen[k] = 1
+              skipped_legacy = skipped_legacy (skipped_legacy == "" ? "" : ",") k
+            }}
+          }} else if (!(k in skipped_new_seen)) {{
+            skipped_new_seen[k] = 1
+            skipped_new = skipped_new (skipped_new == "" ? "" : ",") k
+          }}
+        }}
+        next
+      }}
+      if (line == "" || line ~ /^#/ || line ~ /^;/) next
+      eq = index(line, "=")
+      if (eq == 0) {{
+        print "调优持久化文件丢弃无法解析行: " line > "/dev/stderr"
+        next
+      }}
+      key = trim(substr(line, 1, eq - 1))
+      sub(/^-/, "", key)
+      key = trim(key)
+      gsub(/\//, ".", key)
+      value = trim(substr(line, eq + 1))
+      if (key == "" || value == "") next
+      if (key in managed) {{
+        if (is_legacy) {{ legacy_values[key] = value; legacy_managed = 1 }}
+        else {{ new_values[key] = value; new_managed = 1 }}
+      }} else if (!(key in dropped_seen)) {{
+        dropped_seen[key] = 1
+        print "调优持久化文件丢弃非受管键: " key > "/dev/stderr"
+      }}
+    }}
+    END {{
+      if (!legacy_managed && !new_managed) exit 0
+      legacy_wins = (legacy_managed && new_managed && legacy_mtime > new_mtime + 2)
+      conflicts = ""; legacy_only = ""; new_only = ""
+      for (i = 1; i <= n; i++) {{
+        k = ord[i]
+        if ((k in legacy_values) && (k in new_values)) {{
+          if (norm(legacy_values[k]) != norm(new_values[k]))
+            conflicts = conflicts (conflicts == "" ? "" : ", ") k
+        }} else if (k in legacy_values) {{
+          legacy_only = legacy_only (legacy_only == "" ? "" : ", ") k
+        }} else if (k in new_values) {{
+          new_only = new_only (new_only == "" ? "" : ", ") k
+        }}
+      }}
+      if (conflicts != "")
+        print "调优持久化文件受管键冲突（" conflicts "），以" (legacy_wins ? "旧文件为准（旧文件修改时间明显较新，疑似降级期间旧版 agent 应用或手动修改旧文件）" : "新文件为准（两文件修改时间接近或新文件较新）") > "/dev/stderr"
+      if (legacy_managed && new_managed && legacy_only != "")
+        print "调优持久化文件旧文件独有键（" legacy_only "）按并集保留" > "/dev/stderr"
+      if (legacy_managed && new_managed && new_only != "")
+        print "调优持久化文件新文件独有键（" new_only "）按并集保留" > "/dev/stderr"
+      if (legacy_wins) {{
+        header = legacy_managed ? header_legacy : ""
+        if (header == "" && new_managed) header = header_new
+      }} else {{
+        header = new_managed ? header_new : ""
+        if (header == "" && legacy_managed) header = header_legacy
+      }}
+      if (header == "") header = sprintf("%c Generated by flyx-agent", 35)
+      print header
+      skipped = ""
+      if (legacy_managed && skipped_legacy != "") {{
+        m = split(skipped_legacy, parts, ",")
+        for (i = 1; i <= m; i++) if (!(parts[i] in skipped_seen)) {{
+          skipped_seen[parts[i]] = 1
+          skipped = skipped (skipped == "" ? "" : ",") parts[i]
+        }}
+      }}
+      if (new_managed && skipped_new != "") {{
+        m = split(skipped_new, parts, ",")
+        for (i = 1; i <= m; i++) if (!(parts[i] in skipped_seen)) {{
+          skipped_seen[parts[i]] = 1
+          skipped = skipped (skipped == "" ? "" : ",") parts[i]
+        }}
+      }}
+      if (skipped != "") printf "%c flyx-skipped: %s\n", 35, skipped
+      for (i = 1; i <= n; i++) {{
+        k = ord[i]
+        if (legacy_wins) {{
+          if (k in legacy_values) print k " = " legacy_values[k]
+          else if (k in new_values) print k " = " new_values[k]
+        }} else {{
+          if (k in new_values) print k " = " new_values[k]
+          else if (k in legacy_values) print k " = " legacy_values[k]
+        }}
+      }}
+    }}
+  ' is_legacy=1 "$1" is_legacy=0 "$2"
+}}
 # Back up the current install (legacy root form or current form)
 # before the binary is replaced, so a failed migration can roll
 # back. Root-only: the config copy contains the node secret.
@@ -1715,19 +1894,21 @@ HAD_UNIT=0
 HAD_CONFIG=0
 HAD_BINARY=0
 HAD_TUNE=0
+HAD_LEGACY_TUNE=0
 WAS_ACTIVE=0
 MIGRATION_STARTED=0
 if [ -f "$UNIT_PATH" ]; then cp -a "$UNIT_PATH" "$BACKUP_DIR/flyx-agent.service"; HAD_UNIT=1; fi
 if [ -f "$CFG_DIR/config.json" ]; then cp -a "$CFG_DIR/config.json" "$BACKUP_DIR/config.json"; HAD_CONFIG=1; fi
 if [ -f "$BIN_PATH" ]; then cp -a "$BIN_PATH" "$BACKUP_DIR/flyx-agent"; HAD_BINARY=1; fi
-if [ -f "$TUNE_PATH" ]; then cp -a "$TUNE_PATH" "$BACKUP_DIR/99-flyx-tune.conf"; HAD_TUNE=1; fi
+if [ -f "$TUNE_PATH" ]; then cp -a "$TUNE_PATH" "$BACKUP_DIR/99-zz-flyx-tune.conf"; HAD_TUNE=1; fi
+if [ -f "$LEGACY_TUNE_PATH" ]; then cp -a "$LEGACY_TUNE_PATH" "$BACKUP_DIR/99-flyx-tune.conf"; HAD_LEGACY_TUNE=1; fi
 if systemctl is-active --quiet flyx-agent 2>/dev/null; then WAS_ACTIVE=1; fi
 cleanup_backup() {{ rm -rf "$BACKUP_DIR"; }}
 trap cleanup_backup EXIT
 
 {download_block}
 # From here the install is mutated. Any failure rolls back to the
-# backed-up unit/config/binary/tune file and restores directory
+# backed-up unit/config/binary/tune files and restores directory
 # ownership for whichever form the restored unit runs as.
 rollback_install() {{
   set +e
@@ -1735,15 +1916,20 @@ rollback_install() {{
   systemctl stop flyx-agent >/dev/null 2>&1
   if [ "$HAD_BINARY" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent" "$BIN_PATH"; else rm -f "$BIN_PATH"; fi
   if [ "$HAD_UNIT" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent.service" "$UNIT_PATH"; else rm -f "$UNIT_PATH"; fi
-  mkdir -p "$CFG_DIR" "$DATA_DIR"
+  mkdir -p "$CFG_DIR" "$DATA_DIR" /etc/sysctl.d
   if [ "$HAD_CONFIG" = 1 ]; then cp -a "$BACKUP_DIR/config.json" "$CFG_DIR/config.json"; else rm -f "$CFG_DIR/config.json"; fi
-  if [ "$HAD_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-flyx-tune.conf" "$TUNE_PATH"; else rm -f "$TUNE_PATH"; fi
+  # Restore both tune files to their pre-install existence/content,
+  # undoing the union/mirror sync below.
+  if [ "$HAD_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-zz-flyx-tune.conf" "$TUNE_PATH"; else rm -f "$TUNE_PATH"; fi
+  if [ "$HAD_LEGACY_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-flyx-tune.conf" "$LEGACY_TUNE_PATH"; else rm -f "$LEGACY_TUNE_PATH"; fi
   if [ "$HAD_UNIT" = 1 ] && grep -q '^User=flyx-agent' "$UNIT_PATH"; then
     chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
     if [ "$HAD_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$TUNE_PATH"; fi
+    if [ "$HAD_LEGACY_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$LEGACY_TUNE_PATH"; fi
   else
     chown_tree_excluding_acme root:root "$CFG_DIR" "$DATA_DIR"
     if [ "$HAD_TUNE" = 1 ]; then chown root:root "$TUNE_PATH"; fi
+    if [ "$HAD_LEGACY_TUNE" = 1 ]; then chown root:root "$LEGACY_TUNE_PATH"; fi
   fi
   systemctl daemon-reload
   if [ "$WAS_ACTIVE" = 1 ]; then systemctl restart flyx-agent; fi
@@ -1772,12 +1958,36 @@ MIGRATION_STARTED=1
 if [ "$WAS_ACTIVE" = 1 ]; then systemctl stop flyx-agent; fi
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
 chmod 700 "$CFG_DIR" "$DATA_DIR"
-# The unit narrows ReadWritePaths to this single tune file; it
-# must exist before systemd sets up the mount namespace.
+# The unit narrows ReadWritePaths to the tune files. Merge the
+# legacy 99-flyx-tune.conf and the new 99-zz-flyx-tune.conf by
+# managed-key union (mtime conflict winner, unknown keys
+# dropped and logged) and write the result to BOTH files: the legacy
+# name stays a byte-identical mirror so downgrading to an old
+# agent (which only reads the legacy name) still sees the
+# tune. Pre-create both files agent-owned 600: the unit's
+# single-file ReadWritePaths entries need them to exist before
+# systemd sets up the mount namespace. A failed install rolls
+# both files back from the backup above.
 mkdir -p /etc/sysctl.d
-touch "$TUNE_PATH"
-chown flyx-agent:flyx-agent "$TUNE_PATH"
-chmod 600 "$TUNE_PATH"
+if tune_has_managed_key "$LEGACY_TUNE_PATH" && tune_has_managed_key "$TUNE_PATH"; then
+  if cmp -s "$LEGACY_TUNE_PATH" "$TUNE_PATH"; then
+    echo "新旧调优持久化文件内容一致（降级镜像已同步）"
+  else
+    echo "提示: 新旧调优持久化文件均含受管键，将按受管键并集合并（冲突按修改时间判胜方：旧文件明显较新时以旧文件为准，否则以新文件为准；独有键保留，冲突键与胜方见下）并同步为一致镜像"
+  fi
+fi
+_tune_legacy_src="$LEGACY_TUNE_PATH"
+[ -f "$_tune_legacy_src" ] || _tune_legacy_src=/dev/null
+_tune_new_src="$TUNE_PATH"
+[ -f "$_tune_new_src" ] || _tune_new_src=/dev/null
+_tune_merge_tmp="$(mktemp /root/.flyx-tune-merge.XXXXXX)"
+tune_merge_confs "$_tune_legacy_src" "$_tune_new_src" > "$_tune_merge_tmp"
+cat "$_tune_merge_tmp" > "$TUNE_PATH"
+cat "$_tune_merge_tmp" > "$LEGACY_TUNE_PATH"
+rm -f "$_tune_merge_tmp"
+touch "$TUNE_PATH" "$LEGACY_TUNE_PATH"
+chown flyx-agent:flyx-agent "$TUNE_PATH" "$LEGACY_TUNE_PATH"
+chmod 600 "$TUNE_PATH" "$LEGACY_TUNE_PATH"
 # Preserve an existing config that already targets this panel and
 # node: local policy fields (allow_private_targets,
 # download_hosts) must survive a migration re-run. Anything else
@@ -3668,12 +3878,19 @@ mod upgrade_tests {
             "RestrictNamespaces=yes",
             "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
             "SystemCallFilter=@system-service setuid setgid setgroups capset prctl",
-            "ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d/99-flyx-tune.conf /proc/sys/net -/run/mita",
+            // Tune file renamed to 99-zz- (sorts after
+            // 99-sysctl.conf); legacy path stays listed, both
+            // `-`-prefixed so a missing file cannot fail startup.
+            "ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf /proc/sys/net -/run/mita",
         ] {
             assert!(script.contains(needle), "missing {needle}");
         }
         // Legacy root-form remnants must be gone.
         assert!(!script.contains("ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d /proc/sys/net"));
+        assert!(!script.contains("ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d/99-flyx-tune.conf /proc/sys/net"));
+        // (Anchored to line start: LEGACY_TUNE_PATH=... contains
+        // the unanchored substring.)
+        assert!(!script.contains("\nTUNE_PATH=\"/etc/sysctl.d/99-flyx-tune.conf\""));
         assert!(!script.contains("ensure_system_user flyx-kernel || true"));
     }
 
@@ -3711,9 +3928,43 @@ mod upgrade_tests {
             "CapAmb:",
             "trap on_exit EXIT",
             "MIGRATION_STARTED=1",
-            // Tune file created and owned by the agent user.
-            "touch \"$TUNE_PATH\"",
-            "chown flyx-agent:flyx-agent \"$TUNE_PATH\"",
+            // Tune rename: new 99-zz- path is canonical, legacy
+            // 99-flyx-tune.conf is backed up and kept as a
+            // byte-identical downgrade mirror (managed-key union
+            // merge); rollback restores both files.
+            "TUNE_PATH=\"/etc/sysctl.d/99-zz-flyx-tune.conf\"",
+            "LEGACY_TUNE_PATH=\"/etc/sysctl.d/99-flyx-tune.conf\"",
+            "HAD_LEGACY_TUNE=0",
+            "cp -a \"$TUNE_PATH\" \"$BACKUP_DIR/99-zz-flyx-tune.conf\"",
+            "cp -a \"$LEGACY_TUNE_PATH\" \"$BACKUP_DIR/99-flyx-tune.conf\"",
+            "cp -a \"$BACKUP_DIR/99-zz-flyx-tune.conf\" \"$TUNE_PATH\"",
+            "cp -a \"$BACKUP_DIR/99-flyx-tune.conf\" \"$LEGACY_TUNE_PATH\"",
+            "chown flyx-agent:flyx-agent \"$LEGACY_TUNE_PATH\"",
+            "chown root:root \"$LEGACY_TUNE_PATH\"",
+            // Tune union/mirror: managed-key grep (comment or
+            // unknown-key files do not shadow), both-managed
+            // notice, merge to both files byte-identically so
+            // the legacy name stays a downgrade mirror; unknown
+            // keys dropped with a log line. Non-regular /
+            // multiply-hardlinked tune paths refused up front
+            // (same-inode pair excepted).
+            "tune_has_managed_key()",
+            "tune_merge_confs()",
+            "legacy_mtime > new_mtime + 2",
+            "调优持久化文件受管键冲突",
+            "header = legacy_managed ? header_legacy",
+            "if (legacy_managed && skipped_legacy",
+            "调优持久化文件丢弃非受管键",
+            "均含受管键，将按受管键并集合并（冲突按修改时间判胜方",
+            "内容一致（降级镜像已同步）",
+            "cat \"$_tune_merge_tmp\" > \"$TUNE_PATH\"",
+            "cat \"$_tune_merge_tmp\" > \"$LEGACY_TUNE_PATH\"",
+            "不是普通文件，请先移除后重试",
+            "有多个硬链接，请先移除多余硬链接后重试",
+            // Both tune files pre-created and owned by the agent.
+            "touch \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
+            "chown flyx-agent:flyx-agent \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
+            "chmod 600 \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
             // Existing same-node config (local policy) preserved.
             "KEEP_CONFIG=0",
             "保留现有 config.json",
@@ -3724,6 +3975,7 @@ mod upgrade_tests {
         ] {
             assert!(script.contains(needle), "missing {needle}");
         }
+        assert!(!script.contains("\nrm -f \"$LEGACY_TUNE_PATH\"\ntouch"));
         assert!(!script.contains("chown -R flyx-agent:flyx-agent"));
         assert!(!script.contains("chown -R root:root"));
         // Drop-in check precedes user creation and backup.

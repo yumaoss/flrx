@@ -53,15 +53,28 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-# /etc/sysctl.d is narrowed to the single tune file (install creates it);
-# /proc/sys/net must stay writable for ip_forward + tune, which is also
-# why ProtectKernelTunables is NOT set (it would remount /proc/sys ro and
-# break tune). ProtectKernelModules/Logs/ControlGroups cover the rest.
+# /etc/sysctl.d is narrowed to the tune files (install creates the
+# current one); /proc/sys/net must stay writable for ip_forward +
+# tune, which is also why ProtectKernelTunables is NOT set (it
+# would remount /proc/sys ro and break tune).
+# ProtectKernelModules/Logs/ControlGroups cover the rest.
+# The tune file is 99-zz-flyx-tune.conf so it sorts after
+# 99-sysctl.conf (the Debian/Ubuntu symlink to /etc/sysctl.conf)
+# in systemd-sysctl's lexicographic order and wins at boot; the
+# legacy 99-flyx-tune.conf stays listed because the agent keeps
+# it as a byte-identical mirror of the new file, so downgrading
+# to an old agent (which only reads the legacy name) still sees
+# the tune. Both carry the `-` prefix (ignore if missing at
+# namespace setup): a manually deleted tune file must not keep
+# the whole service from starting (persistence/mirror sync then
+# stays degraded until the install script recreates the file;
+# the agent still reapplies tune values at runtime on start and
+# reports the missing file in tune status).
 # -/run/mita: mita (mieru) binds its RPC socket there; the `-`
 # prefix ignores a missing dir at namespace setup (tmpfs + no
 # tmpfiles run yet) instead of failing the whole service — the
 # agent's root-repair loop pre-creates it then.
-ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent /etc/sysctl.d/99-flyx-tune.conf /proc/sys/net -/run/mita
+ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf /proc/sys/net -/run/mita
 ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm
 PrivateDevices=yes
 ProtectKernelModules=yes

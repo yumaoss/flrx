@@ -3,8 +3,21 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use tracing::{info, warn};
 
-const SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-flyx-tune.conf";
+/// Persisted tune conf. The `99-zz-` name sorts after
+/// `99-sysctl.conf` (Debian/Ubuntu symlink to /etc/sysctl.conf)
+/// and almost every other `99-*` file in sysctl.d lexicographic
+/// load order, so a stock user file no longer overrides the tune
+/// at boot. The legacy `99-flyx-tune.conf` name is kept as an
+/// identical mirror of the new file so a downgraded old agent
+/// (which only reads the legacy name) still sees the tune;
+/// migration/mirroring happens on agent startup / apply, see
+/// `reapply_persisted_tune_on_startup`.
+const SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-zz-flyx-tune.conf";
+const LEGACY_SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-flyx-tune.conf";
+const SYSCTL_CONF_NAME: &str = "99-zz-flyx-tune.conf";
+const LEGACY_SYSCTL_CONF_NAME: &str = "99-flyx-tune.conf";
 const SNAPSHOT_FILE_NAME: &str = "tune-snapshot.conf";
 const CONNTRACK_HASHSIZE_PATH: &str = "/sys/module/nf_conntrack/parameters/hashsize";
 
@@ -197,6 +210,22 @@ fn values_equal(a: &str, b: &str) -> bool {
     })
 }
 
+/// Numeric equality for switch values: a persisted `00`/`01`
+/// is zero/one, not a distinct non-zero string. Forwarding
+/// guards must judge by value, or a hand-edited `forwarding =
+/// 00` would slip past the "never write 0 over a live 1" rule.
+fn numeric_value_eq(value: &str, n: u64) -> bool {
+    value.trim().parse::<u64>().is_ok_and(|v| v == n)
+}
+
+fn is_zero_value(value: &str) -> bool {
+    numeric_value_eq(value, 0)
+}
+
+fn is_nonzero_value(value: &str) -> bool {
+    value.trim().parse::<u64>().is_ok_and(|v| v != 0)
+}
+
 /// Parse a sysctl conf file into key -> value (last assignment
 /// wins, matching sysctl --system). Handles `#`/`;` comments, the
 /// systemd-sysctl `-` ignore-error prefix and `/`-separated keys.
@@ -219,17 +248,709 @@ fn parse_sysctl_conf(text: &str) -> BTreeMap<String, String> {
     map
 }
 
-fn read_tune_conf() -> (String, BTreeMap<String, String>, bool) {
-    let Ok(text) = fs::read_to_string(SYSCTL_CONF_PATH) else {
-        return (String::new(), BTreeMap::new(), false);
-    };
-    let profile = match text.lines().next() {
-        Some(first) if first.contains("profile=exit") => "exit".to_string(),
-        Some(first) if first.contains("profile=relay") => "relay".to_string(),
+/// Which persisted tune file(s) hold managed keys right now.
+/// Both files normally hold the *same* content: the new
+/// `99-zz-` name is authoritative for current agents, and the
+/// legacy `99-flyx-tune.conf` is kept as an identical mirror so
+/// downgrading to an old agent (which only reads the legacy
+/// name) still sees the tune. Identical content applying twice
+/// at boot is harmless. When the two diverge (manual edit, a
+/// mirror write that failed, an old agent rewriting only the
+/// legacy file), the effective conf is the union of managed
+/// keys. Conflicts are decided by mtime: the legacy file wins
+/// only when it is clearly newer than the new file (see
+/// `LEGACY_WINS_MTIME_TOLERANCE_SECS`) — the downgrade shape,
+/// where an old agent's apply (or a manual edit) rewrote only
+/// the legacy name after the mirror was synced, and silently
+/// letting `99-zz-` win on upgrade would drop that tune.
+/// Close/equal mtimes (a mirror sync writes both files back
+/// to back) and a newer new file keep the new file winning,
+/// which is also what boot loading produces (legacy loads
+/// first, `99-zz-` overrides shared keys, legacy-only keys
+/// still land) until the startup reapply enforces the winner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuneConfSource {
+    /// New `99-zz-flyx-tune.conf` holds managed keys (the legacy
+    /// file is its mirror, empty/absent, or divergent).
+    New,
+    /// Only the legacy `99-flyx-tune.conf` holds managed keys
+    /// (migration to the new name still pending).
+    Legacy,
+    /// Neither file holds a managed key. Comment-only or
+    /// unknown-key-only files do not count: they must not shadow
+    /// a real tune in the other file.
+    None,
+}
+
+/// Read state of one persisted conf file. `Unreadable` is kept
+/// distinct from `Absent`: treating a present-but-unreadable
+/// conf as "no tune" would let apply capture already-tuned
+/// runtime values as the pre-tune snapshot and let a fallback
+/// write be shadowed by the unreadable file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfFileState {
+    Absent,
+    Present(String),
+    Unreadable(String),
+}
+
+impl ConfFileState {
+    fn text(&self) -> Option<&str> {
+        match self {
+            ConfFileState::Present(t) => Some(t),
+            _ => None,
+        }
+    }
+    fn has_managed(&self) -> bool {
+        self.text().is_some_and(conf_has_managed_key)
+    }
+    fn is_absent(&self) -> bool {
+        matches!(self, ConfFileState::Absent)
+    }
+    /// Present with any content at all (comments/unknown keys
+    /// included), or present but unreadable.
+    fn has_residue(&self) -> bool {
+        match self {
+            ConfFileState::Absent => false,
+            ConfFileState::Present(t) => !t.trim().is_empty(),
+            ConfFileState::Unreadable(_) => true,
+        }
+    }
+}
+
+fn read_conf_file(path: &Path) -> ConfFileState {
+    match fs::read_to_string(path) {
+        Ok(text) => ConfFileState::Present(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfFileState::Absent,
+        Err(e) => ConfFileState::Unreadable(e.to_string()),
+    }
+}
+
+/// Managed keys parsed from a conf text.
+fn managed_conf_entries(text: &str) -> BTreeMap<String, String> {
+    parse_sysctl_conf(text)
+        .into_iter()
+        .filter(|(k, _)| MANAGED_TUNE_KEYS.contains(&k.as_str()))
+        .collect()
+}
+
+/// "Non-empty" for a tune conf means it parses to at least one
+/// managed key. The install scripts use the same definition
+/// (grep for managed keys), so a comment/unknown-key file never
+/// shadows the real tune in the other file on either side.
+fn conf_has_managed_key(text: &str) -> bool {
+    parse_sysctl_conf(text)
+        .keys()
+        .any(|k| MANAGED_TUNE_KEYS.contains(&k.as_str()))
+}
+
+/// Effective conf selection by managed-key presence: a new file
+/// holding managed keys wins, otherwise fall back to legacy.
+fn effective_conf_source(new_has_managed: bool, legacy_has_managed: bool) -> TuneConfSource {
+    if new_has_managed {
+        TuneConfSource::New
+    } else if legacy_has_managed {
+        TuneConfSource::Legacy
+    } else {
+        TuneConfSource::None
+    }
+}
+
+/// The `# Generated by flyx-agent ...` header line of a conf,
+/// wherever it sits (first one wins). The install scripts'
+/// awk merge uses the same rule.
+fn header_from_conf_text(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("# Generated by flyx-agent"))
+        .map(str::to_string)
+}
+
+fn profile_from_header(header: Option<&str>) -> String {
+    match header {
+        Some(h) if h.contains("profile=exit") => "exit".to_string(),
+        Some(h) if h.contains("profile=relay") => "relay".to_string(),
         _ => String::new(),
+    }
+}
+
+/// How much newer (whole seconds, matching the install
+/// scripts' `stat -c %Y`) the legacy file must be before it
+/// wins managed-key conflicts over the new file. A mirror
+/// sync writes the new file then the legacy file back to
+/// back, so their mtimes land within this window and the new
+/// file stays authoritative; a downgrade-era apply/manual
+/// edit of the legacy file happens well after the sync.
+const LEGACY_WINS_MTIME_TOLERANCE_SECS: i64 = 2;
+
+/// Both persisted files analysed together: union conf, source,
+/// mirror/divergence state and the key sets status/apply must
+/// report instead of silently dropping.
+#[derive(Debug, Clone)]
+struct TuneConfFiles {
+    new_state: ConfFileState,
+    legacy_state: ConfFileState,
+    profile: String,
+    /// Header line selected from a file holding managed keys
+    /// (conflict winner first, then the other managed file);
+    /// a header in a comment/unknown-only file never revives.
+    header: Option<String>,
+    /// Union of both files' parsed keys, conflict winner
+    /// winning shared keys (unknown keys included so
+    /// restore/status can report them; managed-only views
+    /// filter as needed).
+    conf: BTreeMap<String, String>,
+    source: TuneConfSource,
+    /// Both files hold the same managed keys with equal values
+    /// (numeric/whitespace-insensitive): the downgrade mirror
+    /// is in sync, not a pending migration. Header, key order
+    /// or comment differences alone are not divergence.
+    mirror_consistent: bool,
+    /// The legacy file wins managed-key conflicts (both files
+    /// managed and legacy mtime clearly newer; see
+    /// `LEGACY_WINS_MTIME_TOLERANCE_SECS`).
+    legacy_wins_conflict: bool,
+    /// Managed keys only in the legacy file (divergent state).
+    legacy_only_keys: Vec<String>,
+    /// Managed keys only in the new file (divergent state).
+    new_only_keys: Vec<String>,
+    /// Managed keys in both files with different values.
+    differing_keys: Vec<String>,
+    /// Non-managed keys present in either file; migration/apply
+    /// drop them (logged/reported), restore clears them.
+    unknown_keys: Vec<String>,
+    /// Skipped-key marker union from files holding managed keys.
+    skipped_keys: Vec<String>,
+}
+
+impl TuneConfFiles {
+    fn has_managed(&self) -> bool {
+        self.source != TuneConfSource::None
+    }
+    fn divergent(&self) -> bool {
+        self.new_state.has_managed()
+            && self.legacy_state.has_managed()
+            && !self.mirror_consistent
+    }
+    /// (path, error) for each present-but-unreadable file.
+    fn unreadable(&self) -> Vec<(&'static str, &str)> {
+        let mut out = Vec::new();
+        if let ConfFileState::Unreadable(e) = &self.new_state {
+            out.push((SYSCTL_CONF_PATH, e.as_str()));
+        }
+        if let ConfFileState::Unreadable(e) = &self.legacy_state {
+            out.push((LEGACY_SYSCTL_CONF_PATH, e.as_str()));
+        }
+        out
+    }
+}
+
+fn analyze_tune_conf(new_state: ConfFileState, legacy_state: ConfFileState) -> TuneConfFiles {
+    analyze_tune_conf_with_mtimes(new_state, legacy_state, None, None)
+}
+
+/// `new_mtime_secs` / `legacy_mtime_secs` are whole-second
+/// mtimes (the install scripts compare `stat -c %Y` the same
+/// way); unknown mtimes keep the new file winning.
+fn analyze_tune_conf_with_mtimes(
+    new_state: ConfFileState,
+    legacy_state: ConfFileState,
+    new_mtime_secs: Option<i64>,
+    legacy_mtime_secs: Option<i64>,
+) -> TuneConfFiles {
+    let new_managed = new_state
+        .text()
+        .map(managed_conf_entries)
+        .unwrap_or_default();
+    let legacy_managed = legacy_state
+        .text()
+        .map(managed_conf_entries)
+        .unwrap_or_default();
+    let source = effective_conf_source(!new_managed.is_empty(), !legacy_managed.is_empty());
+    let legacy_wins_conflict = !new_managed.is_empty()
+        && !legacy_managed.is_empty()
+        && matches!(
+            (new_mtime_secs, legacy_mtime_secs),
+            (Some(new_m), Some(legacy_m))
+                if legacy_m > new_m + LEGACY_WINS_MTIME_TOLERANCE_SECS
+        );
+    // Mirror consistency is judged on managed key/value sets,
+    // not bytes: header, ordering, spacing or a `00` vs `0`
+    // spelling difference is not divergence.
+    let mirror_consistent = !new_managed.is_empty()
+        && new_managed.len() == legacy_managed.len()
+        && new_managed.iter().all(|(k, v)| {
+            legacy_managed
+                .get(k)
+                .is_some_and(|lv| values_equal(lv, v))
+        });
+    let legacy_only_keys: Vec<String> = legacy_managed
+        .keys()
+        .filter(|k| !new_managed.contains_key(*k))
+        .cloned()
+        .collect();
+    let new_only_keys: Vec<String> = new_managed
+        .keys()
+        .filter(|k| !legacy_managed.contains_key(*k))
+        .cloned()
+        .collect();
+    let differing_keys: Vec<String> = legacy_managed
+        .iter()
+        .filter(|(k, v)| {
+            new_managed
+                .get(*k)
+                .is_some_and(|nv| !values_equal(nv, v))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    // Union, loser first so the conflict winner's values land.
+    let (first_state, second_state) = if legacy_wins_conflict {
+        (&new_state, &legacy_state)
+    } else {
+        (&legacy_state, &new_state)
     };
-    let nonempty = !text.trim().is_empty();
-    (profile, parse_sysctl_conf(&text), nonempty)
+    let mut conf = BTreeMap::new();
+    if let Some(text) = first_state.text() {
+        conf.extend(parse_sysctl_conf(text));
+    }
+    if let Some(text) = second_state.text() {
+        conf.extend(parse_sysctl_conf(text));
+    }
+    let unknown_keys: Vec<String> = conf
+        .keys()
+        .filter(|k| !MANAGED_TUNE_KEYS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    // Header/profile and skipped markers only count from a
+    // file holding managed keys: a comment/unknown-only file
+    // must not revive a stale profile or skipped set over the
+    // real tune in the other file (install-script awk merge
+    // uses the same rule). Header preference follows the
+    // conflict winner, then the other managed file — so a
+    // valid new file without a header keeps the legacy
+    // file's header (and profile) instead of dropping it.
+    let header_candidates: [(&ConfFileState, bool); 2] = if legacy_wins_conflict {
+        [
+            (&legacy_state, !legacy_managed.is_empty()),
+            (&new_state, !new_managed.is_empty()),
+        ]
+    } else {
+        [
+            (&new_state, !new_managed.is_empty()),
+            (&legacy_state, !legacy_managed.is_empty()),
+        ]
+    };
+    let header = header_candidates
+        .iter()
+        .filter(|(_, has_managed)| *has_managed)
+        .find_map(|(state, _)| state.text().and_then(header_from_conf_text));
+    let profile = profile_from_header(header.as_deref());
+    let mut skipped_keys: Vec<String> = Vec::new();
+    for state in [&legacy_state, &new_state] {
+        if state.has_managed() {
+            for key in parse_skipped_marker(state.text().unwrap_or_default()) {
+                if !skipped_keys.contains(&key) {
+                    skipped_keys.push(key);
+                }
+            }
+        }
+    }
+    TuneConfFiles {
+        new_state,
+        legacy_state,
+        profile,
+        header,
+        conf,
+        source,
+        mirror_consistent,
+        legacy_wins_conflict,
+        legacy_only_keys,
+        new_only_keys,
+        differing_keys,
+        unknown_keys,
+        skipped_keys,
+    }
+}
+
+/// Human-readable divergence summary shared by status and
+/// apply: which keys only one file holds (kept by union),
+/// which keys conflict, and which file wins them and why.
+/// Never a silent drop.
+fn divergent_description(files: &TuneConfFiles) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !files.legacy_only_keys.is_empty() {
+        parts.push(format!(
+            "旧文件独有键（{}）按并集保留",
+            files.legacy_only_keys.join(", ")
+        ));
+    }
+    if !files.new_only_keys.is_empty() {
+        parts.push(format!(
+            "新文件独有键（{}）按并集保留",
+            files.new_only_keys.join(", ")
+        ));
+    }
+    if !files.differing_keys.is_empty() {
+        parts.push(format!(
+            "两文件不同值冲突键（{}）{}",
+            files.differing_keys.join(", "),
+            if files.legacy_wins_conflict {
+                "以旧文件为准（旧文件修改时间明显较新，疑似降级期间旧版 agent 应用或手动修改旧文件）"
+            } else {
+                "以新文件为准（两文件修改时间接近或新文件较新）"
+            }
+        ));
+    }
+    if parts.is_empty() {
+        parts.push("两文件受管键不一致".to_string());
+    }
+    parts.join("；")
+}
+
+/// Signed whole-second epoch time, matching the install
+/// scripts' `stat -c %Y` (which prints negative seconds for
+/// pre-1970 mtimes). The fractional part floors toward
+/// negative infinity, like the `tv_sec` stat reports: half a
+/// second before the epoch is -1, not 0.
+fn system_time_epoch_secs(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => {
+            let d = e.duration();
+            let secs = i64::try_from(d.as_secs()).ok()?;
+            let magnitude = if d.subsec_nanos() == 0 {
+                secs
+            } else {
+                secs.checked_add(1)?
+            };
+            magnitude.checked_neg()
+        }
+    }
+}
+
+/// Whole-second mtime of a conf path, `None` when absent or
+/// unstatable. Follows symlinks (the target's mtime is what a
+/// writer would have touched); writers refuse symlinks anyway.
+fn conf_mtime_secs(path: &Path) -> Option<i64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    system_time_epoch_secs(modified)
+}
+
+fn read_tune_conf_files_at(new_path: &Path, legacy_path: &Path) -> TuneConfFiles {
+    analyze_tune_conf_with_mtimes(
+        read_conf_file(new_path),
+        read_conf_file(legacy_path),
+        conf_mtime_secs(new_path),
+        conf_mtime_secs(legacy_path),
+    )
+}
+
+fn read_tune_conf_files() -> TuneConfFiles {
+    read_tune_conf_files_at(
+        Path::new(SYSCTL_CONF_PATH),
+        Path::new(LEGACY_SYSCTL_CONF_PATH),
+    )
+}
+
+/// Sanitized conf content for migration/mirroring: header and
+/// skipped marker preserved (only from files holding managed
+/// keys, conflict winner's header first), managed keys only
+/// (union, conflict winner winning), unknown keys dropped.
+/// `None` when no managed key exists in either file.
+fn sanitized_tune_conf_content(files: &TuneConfFiles) -> Option<String> {
+    if !files.has_managed() {
+        return None;
+    }
+    let header = files.header.clone().unwrap_or_else(|| {
+        if files.profile.is_empty() {
+            "# Generated by flyx-agent".to_string()
+        } else {
+            format!("# Generated by flyx-agent (profile={})", files.profile)
+        }
+    });
+    let mut out = format!("{header}\n");
+    if !files.skipped_keys.is_empty() {
+        out.push_str(&format!("# flyx-skipped: {}\n", files.skipped_keys.join(",")));
+    }
+    for (k, v) in files
+        .conf
+        .iter()
+        .filter(|(k, _)| MANAGED_TUNE_KEYS.contains(&k.as_str()))
+    {
+        out.push_str(&format!("{k} = {v}\n"));
+    }
+    Some(out)
+}
+
+/// True when two paths resolve to the same physical file
+/// (hardlink, or one symlinked to the other). Writing one name
+/// then writes both; clearing the "legacy residue" would erase
+/// the just-written new conf.
+fn same_physical_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+fn path_is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Existing path that is not a regular file (directory, fifo,
+/// device...). Symlinks are reported separately by
+/// `path_is_symlink`; a symlink to a regular file is not
+/// "non-regular" here but is still refused by writers.
+fn path_is_non_regular(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && !m.is_file())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn path_nlink(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| m.nlink())
+}
+
+#[cfg(not(unix))]
+fn path_nlink(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Why a persist write failed, as operator advice. The classic
+/// case is a panel self-upgrade where the installed unit still
+/// only allows the legacy file under ReadWritePaths; a missing
+/// file (deleted after install, so the `-`-prefixed unit entry
+/// never bind-mounted it) and a symlinked/hardlinked path need
+/// different handling, so the wording branches on the cause.
+fn persist_failure_advice(path: &Path, err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    if err.kind() == ErrorKind::InvalidInput {
+        format!(
+            "{} 为符号链接/非普通文件/多硬链接路径，请手动移除该路径后重跑安装脚本",
+            path.display()
+        )
+    } else if err.kind() == ErrorKind::NotFound {
+        format!(
+            "{} 或其目录缺失，请重跑安装脚本预创建调优持久化文件",
+            path.display()
+        )
+    } else if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(30) {
+        // EROFS (30): parent read-only under ProtectSystem=strict
+        // because the unit does not list this file yet.
+        "unit 可能尚未放行该文件或文件属主/权限损坏，请重跑安装脚本更新 unit 并修复属主".to_string()
+    } else {
+        "请重跑安装脚本修复调优持久化文件后重试".to_string()
+    }
+}
+
+/// Truncate a persisted conf file in place if it exists. A
+/// missing file is not created: on a unit that only allows the
+/// legacy file, creating the new one would fail anyway, and an
+/// absent mirror stays absent until install recreates it. An
+/// already-empty regular file counts as cleared without a
+/// write attempt, so restore still succeeds when the file is
+/// empty but no longer writable.
+fn truncate_conf_if_exists(path: &Path, allow_shared_inode: bool) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.is_file() && meta.len() == 0 {
+                return Ok(true);
+            }
+            write_tune_conf_in_place_inner(path, b"", allow_shared_inode)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Persist an applied tune: write the new conf name, then sync
+/// the legacy file to identical content as the downgrade
+/// mirror (a mirror failure is a note, not a rollback — the
+/// new file is authoritative, but a downgraded old agent would
+/// read the stale legacy copy). When the new file cannot be
+/// written — the classic case is a panel self-upgrade where
+/// the installed unit still only allows the legacy file under
+/// ReadWritePaths and the sysctl.d parent is read-only — fall
+/// back to the legacy file and say plainly that migration is
+/// pending (re-run the install script to update the unit);
+/// the startup reapply covers boot ordering in the meantime.
+/// Returns notes for the apply response.
+fn persist_tune_conf_to(
+    new_path: &Path,
+    legacy_path: &Path,
+    content: &[u8],
+) -> Result<Vec<String>, String> {
+    // Shared-inode allowance is only for the exact new/legacy
+    // pair; a third hard link must not be clobbered.
+    let same_inode = same_physical_file(new_path, legacy_path)
+        && path_nlink(new_path) == Some(2);
+    match write_tune_conf_in_place_inner(new_path, content, same_inode) {
+        Ok(()) => {
+            if same_inode {
+                return Ok(vec![format!(
+                    "新旧调优持久化文件 {} 与 {} 为同一文件（硬链接），写入已同时生效于两个名字；建议移除该硬链接并重跑安装脚本恢复双文件镜像",
+                    new_path.display(),
+                    legacy_path.display()
+                )]);
+            }
+            let legacy_before = read_conf_file(legacy_path);
+            match write_tune_conf_in_place(legacy_path, content) {
+                Ok(()) => {
+                    let mut notes = Vec::new();
+                    if legacy_before.is_absent() {
+                        notes.push(format!(
+                            "已创建旧文件 {} 作为与新文件内容一致的镜像（降级旧版 agent 仍可读到调优）",
+                            legacy_path.display()
+                        ));
+                    } else if legacy_before.has_managed()
+                        && legacy_before.text().map(str::as_bytes) != Some(content)
+                    {
+                        notes.push(format!(
+                            "旧文件 {} 已同步为与新文件 {} 内容一致的镜像（降级旧版 agent 仍可读到调优）",
+                            legacy_path.display(),
+                            new_path.display()
+                        ));
+                    }
+                    Ok(notes)
+                }
+                Err(mirror_err) => Ok(vec![format!(
+                    "已写入新持久化文件 {}，但同步旧文件 {} 镜像失败（{mirror_err}；{}）；有效配置以新文件为准，降级旧版 agent 可能读到旧配置，agent 下次启动或下次应用调优时会再尝试同步",
+                    new_path.display(),
+                    legacy_path.display(),
+                    persist_failure_advice(legacy_path, &mirror_err)
+                )]),
+            }
+        }
+        Err(new_err) => {
+            if same_inode {
+                return Err(format!(
+                    "写入 {} 失败（{new_err}；{}），且新旧文件为同一文件、回退写入 {} 无效；请重跑安装脚本修复后重试",
+                    new_path.display(),
+                    persist_failure_advice(new_path, &new_err),
+                    legacy_path.display()
+                ));
+            }
+            // A new file holding managed keys that we could not
+            // overwrite would shadow the legacy fallback
+            // (effective-conf precedence). Clear it first; if
+            // that is impossible too, fail the apply instead of
+            // persisting into a file nothing will read. A
+            // comment/unknown-key-only new file does not shadow
+            // (managed-key precedence), so clearing it is
+            // best-effort only.
+            let new_state = read_conf_file(new_path);
+            let mut cleared_stale_new = false;
+            let mut residue_note = String::new();
+            if new_state.has_residue() {
+                match write_tune_conf_in_place(new_path, b"") {
+                    Ok(()) => cleared_stale_new = true,
+                    Err(clear_err) => {
+                        if new_state.has_managed()
+                            || matches!(new_state, ConfFileState::Unreadable(_))
+                        {
+                            return Err(format!(
+                                "写入 {} 失败（{new_err}），且无法清空其中旧配置（{clear_err}）；为避免旧配置遮蔽回退写入，未回退写入 {}。{}",
+                                new_path.display(),
+                                legacy_path.display(),
+                                persist_failure_advice(new_path, &new_err)
+                            ));
+                        }
+                        let unknown: Vec<String> = new_state
+                            .text()
+                            .map(|t| {
+                                parse_sysctl_conf(t)
+                                    .keys()
+                                    .filter(|k| !MANAGED_TUNE_KEYS.contains(&k.as_str()))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !unknown.is_empty() {
+                            residue_note = format!(
+                                "；新文件中非受管键（{}）未能清空，开机时仍会被加载，请手动清理该文件",
+                                unknown.join(", ")
+                            );
+                        }
+                    }
+                }
+            }
+            match write_tune_conf_in_place(legacy_path, content) {
+                Ok(()) => Ok(vec![format!(
+                    "新持久化文件 {} 写入失败（{new_err}），已回退写入旧文件 {}；迁移待完成：{}，之后重启 agent 或重新应用调优完成迁移并同步镜像；在此之前 agent 每次启动会自动重应用调优值兜底{residue_note}",
+                    new_path.display(),
+                    legacy_path.display(),
+                    persist_failure_advice(new_path, &new_err)
+                )]),
+                Err(legacy_err) => Err(format!(
+                    "写入 {} 失败（{new_err}），回退写入 {} 亦失败：{legacy_err}。{}；{}。请重跑安装脚本预创建并放行两个调优持久化文件后重试{}",
+                    new_path.display(),
+                    legacy_path.display(),
+                    persist_failure_advice(new_path, &new_err),
+                    persist_failure_advice(legacy_path, &legacy_err),
+                    if cleared_stale_new {
+                        "（新文件中的旧配置已清空以避免遮蔽回退写入）"
+                    } else {
+                        ""
+                    }
+                )),
+            }
+        }
+    }
+}
+
+/// Clear both persisted tune files (restore). Missing or
+/// already-empty files are success; new/legacy sharing one
+/// inode are cleared once. Every other existing file is
+/// attempted and failures are aggregated so one stuck file
+/// does not hide the other.
+fn clear_tune_conf_files_at(new_path: &Path, legacy_path: &Path) -> Result<(), String> {
+    if same_physical_file(new_path, legacy_path) && path_nlink(new_path) == Some(2) {
+        return truncate_conf_if_exists(new_path, true)
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "清空 {} 失败: {e}（{}）",
+                    new_path.display(),
+                    persist_failure_advice(new_path, &e)
+                )
+            });
+    }
+    let mut failures = Vec::new();
+    for path in [new_path, legacy_path] {
+        if let Err(e) = truncate_conf_if_exists(path, false) {
+            failures.push(format!(
+                "清空 {} 失败: {e}（{}）",
+                path.display(),
+                persist_failure_advice(path, &e)
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("；"))
+    }
+}
+
+fn clear_tune_conf_files() -> Result<(), String> {
+    clear_tune_conf_files_at(
+        Path::new(SYSCTL_CONF_PATH),
+        Path::new(LEGACY_SYSCTL_CONF_PATH),
+    )
 }
 
 /// Skipped keys from the last partial apply, persisted as a conf
@@ -237,22 +958,19 @@ fn read_tune_conf() -> (String, BTreeMap<String, String>, bool) {
 /// applied=false/partial with the skipped set instead of
 /// forgetting them once the apply response is gone.
 fn parse_skipped_marker(text: &str) -> Vec<String> {
+    // Union of every marker line, matching the install
+    // scripts' awk merge.
+    let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("# flyx-skipped:") {
-            return rest
-                .split(',')
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty())
-                .collect();
+            for key in rest.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                if !out.iter().any(|k| k == key) {
+                    out.push(key.to_string());
+                }
+            }
         }
     }
-    Vec::new()
-}
-
-fn read_tune_skipped() -> Vec<String> {
-    fs::read_to_string(SYSCTL_CONF_PATH)
-        .map(|t| parse_skipped_marker(&t))
-        .unwrap_or_default()
+    out
 }
 
 /// Restore key set: union of the current conf keys and the full
@@ -465,45 +1183,164 @@ fn capture_snapshot() -> TuneSnapshot {
 // Override scan: user sysctl files tune interacts with
 // ---------------------------------------------------------------------
 
-struct OverrideFile {
+/// How a user sysctl file interacts with the FLYX tune conf at
+/// boot. Load order facts this encodes: systemd-sysctl reads
+/// only the sysctl.d directories in lexicographic basename order
+/// (same basename in a higher-precedence directory masks lower
+/// ones) and never reads /etc/sysctl.conf directly — Debian/
+/// Ubuntu reach it through the sysctl.d/99-sysctl.conf symlink,
+/// which sorts before 99-zz-flyx-tune.conf. procps
+/// `sysctl --system` follows the same sysctl.d order but reads
+/// /etc/sysctl.conf last, so it always has the final word there.
+/// The agent's startup reapply (see
+/// `reapply_persisted_tune_on_startup`) covers the cases where a
+/// user file still lands after the tune conf, so none of these
+/// need manual cleanup anymore. Classification is against the
+/// *effective* tune file: while only the legacy
+/// 99-flyx-tune.conf holds the tune (migration pending, e.g.
+/// the unit does not allow the new name yet), files sorting
+/// after the legacy name — 99-sysctl.conf included — can still
+/// override it at boot until the startup reapply runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverrideKind {
+    /// Basename sorts before the effective tune conf: FLYX wins
+    /// at boot, normal sysctl layering.
+    BeforeFlyx,
+    /// Basename sorts after the effective tune conf: may
+    /// override the tune during boot, until the agent starts
+    /// and reapplies.
+    AfterFlyx,
+    /// /etc/sysctl.conf itself: procps reads it last under
+    /// `sysctl --system`; systemd-sysctl reaches it only via a
+    /// sysctl.d symlink such as 99-sysctl.conf.
+    SysctlConf,
+}
+
+impl OverrideKind {
+    /// Strongest classification wins when the same inode is
+    /// reachable under several names (e.g. /etc/sysctl.conf and
+    /// its 99-sysctl.conf symlink): the procps last-read path is
+    /// the one that can override the tune.
+    fn rank(self) -> u8 {
+        match self {
+            OverrideKind::BeforeFlyx => 0,
+            OverrideKind::AfterFlyx => 1,
+            OverrideKind::SysctlConf => 2,
+        }
+    }
+}
+
+/// Basename of the effective tune conf for override
+/// classification/wording: the legacy name while only it holds
+/// managed keys, otherwise the new name.
+fn effective_conf_name(source: TuneConfSource) -> &'static str {
+    match source {
+        TuneConfSource::Legacy => LEGACY_SYSCTL_CONF_NAME,
+        _ => SYSCTL_CONF_NAME,
+    }
+}
+
+/// Classification of a sysctl.d basename against the effective
+/// tune conf name. `99-sysctl.conf` sorts before
+/// `99-zz-flyx-tune.conf` but after legacy `99-flyx-tune.conf`.
+fn override_kind_for_basename(name: &str, effective_name: &str) -> OverrideKind {
+    if name > effective_name {
+        OverrideKind::AfterFlyx
+    } else {
+        OverrideKind::BeforeFlyx
+    }
+}
+
+struct OverrideCandidate {
     path: String,
-    /// True when this file is applied after 99-flyx-tune.conf at
-    /// boot (basename sorts later, or /etc/sysctl.conf via the
-    /// 99-sysctl.conf symlink), so it wins over FLYX after reboot.
-    wins_over_flyx: bool,
+    kind: OverrideKind,
+    /// (dev, ino) of the file behind the path (symlinks
+    /// followed), for de-duplicating the same physical file
+    /// reached under several names.
+    identity: Option<(u64, u64)>,
+    text: String,
+}
+
+struct OverrideFile {
+    /// Display path; merged duplicates name every alias, e.g.
+    /// "/etc/sysctl.conf（与 /etc/sysctl.d/99-sysctl.conf 为同一文件）".
+    path: String,
+    kind: OverrideKind,
+    identity: Option<(u64, u64)>,
     keys: Vec<String>,
 }
 
-/// Pure core of the scan: given (path, wins_over_flyx, text) for
-/// candidate files, list those setting managed keys.
-fn scan_override_files(files: &[(String, bool, String)]) -> Vec<OverrideFile> {
-    let mut out = Vec::new();
-    for (path, wins, text) in files {
-        let conf = parse_sysctl_conf(text);
+/// Pure core of the scan: list candidate files setting managed
+/// keys, de-duplicated by (dev, ino) so the same physical file
+/// (classically /etc/sysctl.conf and its 99-sysctl.conf symlink)
+/// is reported once, with all its names in the display path and
+/// the strongest classification among them.
+fn scan_override_files(candidates: &[OverrideCandidate]) -> Vec<OverrideFile> {
+    let mut out: Vec<OverrideFile> = Vec::new();
+    for cand in candidates {
+        let conf = parse_sysctl_conf(&cand.text);
         let keys: Vec<String> = conf
             .keys()
             .filter(|k| MANAGED_TUNE_KEYS.contains(&k.as_str()))
             .cloned()
             .collect();
-        if !keys.is_empty() {
-            out.push(OverrideFile {
-                path: path.clone(),
-                wins_over_flyx: *wins,
+        if keys.is_empty() {
+            continue;
+        }
+        let existing = cand.identity.and_then(|id| {
+            out.iter_mut()
+                .find(|f| f.identity == Some(id))
+        });
+        match existing {
+            Some(file) => {
+                if !file.path.contains(&cand.path) {
+                    file.path = format!("{}（与 {} 为同一文件）", file.path, cand.path);
+                }
+                if cand.kind.rank() > file.kind.rank() {
+                    file.kind = cand.kind;
+                }
+                for key in keys {
+                    if !file.keys.contains(&key) {
+                        file.keys.push(key);
+                    }
+                }
+                file.keys.sort();
+            }
+            None => out.push(OverrideFile {
+                path: cand.path.clone(),
+                kind: cand.kind,
+                identity: cand.identity,
                 keys,
-            });
+            }),
         }
     }
     out
 }
 
-fn collect_override_files() -> Vec<OverrideFile> {
-    let mut candidates: Vec<(String, bool, String)> = Vec::new();
-    if let Ok(text) = fs::read_to_string("/etc/sysctl.conf") {
-        // On Debian/Ubuntu /etc/sysctl.d/99-sysctl.conf symlinks
-        // here and loads after 99-flyx-tune.conf.
-        candidates.push(("/etc/sysctl.conf".to_string(), true, text));
+fn file_identity(path: &str) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
     }
-    // sysctl --system precedence: /etc > /run > /usr/local/lib >
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn collect_override_files(source: TuneConfSource) -> Vec<OverrideFile> {
+    let mut candidates: Vec<OverrideCandidate> = Vec::new();
+    if let Ok(text) = fs::read_to_string("/etc/sysctl.conf") {
+        candidates.push(OverrideCandidate {
+            path: "/etc/sysctl.conf".to_string(),
+            kind: OverrideKind::SysctlConf,
+            identity: file_identity("/etc/sysctl.conf"),
+            text,
+        });
+    }
+    // sysctl.d precedence: /etc > /run > /usr/local/lib >
     // /usr/lib > /lib; a basename seen in a higher-precedence dir
     // masks the same basename below it.
     let mut seen_basenames: Vec<String> = Vec::new();
@@ -528,25 +1365,49 @@ fn collect_override_files() -> Vec<OverrideFile> {
                 continue;
             }
             seen_basenames.push(name.clone());
-            if dir == "/etc/sysctl.d" && name == "99-flyx-tune.conf" {
+            // Our own persisted files (new and legacy) are not
+            // user overrides.
+            if dir == "/etc/sysctl.d"
+                && (name == SYSCTL_CONF_NAME || name == LEGACY_SYSCTL_CONF_NAME)
+            {
                 continue;
             }
             let path = format!("{dir}/{name}");
             if let Ok(text) = fs::read_to_string(&path) {
-                let wins = name.as_str() > "99-flyx-tune.conf";
-                candidates.push((path, wins, text));
+                candidates.push(OverrideCandidate {
+                    kind: override_kind_for_basename(&name, effective_conf_name(source)),
+                    identity: file_identity(&path),
+                    path,
+                    text,
+                });
             }
         }
     }
     scan_override_files(&candidates)
 }
 
-/// Split override files by severity: a file loading after
-/// 99-flyx-tune.conf wins at boot and defeats the tune (warning);
-/// a file loading before it is normal sysctl layering — FLYX
-/// values take precedence and the file is untouched (notice).
-fn override_warnings(files: &[OverrideFile]) -> (Vec<String>, Vec<String>) {
-    let mut warnings = Vec::new();
+/// Override files are notices, never warnings: every case is
+/// handled automatically (FLYX sorts later, or the agent
+/// reapplies the tune on startup), so the wording explains the
+/// mechanism instead of asking for manual cleanup.
+/// `tune_persisted` keeps the wording honest when no tune has
+/// been applied yet — nothing has been reapplied then.
+fn override_notices(
+    files: &[OverrideFile],
+    tune_persisted: bool,
+    source: TuneConfSource,
+    divergent: bool,
+) -> Vec<String> {
+    let effective_name = effective_conf_name(source);
+    // Where 99-sysctl.conf (the Debian/Ubuntu /etc/sysctl.conf
+    // symlink) sorts relative to the effective tune file.
+    let sysctl_conf_order = if source == TuneConfSource::Legacy {
+        format!(
+            "如 Debian/Ubuntu 经 99-sysctl.conf 符号链接加载，排序在旧文件 {LEGACY_SYSCTL_CONF_NAME} 之后（迁移到 {SYSCTL_CONF_NAME} 后将排在其之前）"
+        )
+    } else {
+        format!("如 Debian/Ubuntu 经 99-sysctl.conf 符号链接加载，排序在 {SYSCTL_CONF_NAME} 之前")
+    };
     let mut notices = Vec::new();
     for f in files {
         let shown: Vec<&str> = f.keys.iter().take(6).map(String::as_str).collect();
@@ -555,23 +1416,50 @@ fn override_warnings(files: &[OverrideFile]) -> (Vec<String>, Vec<String>) {
         } else {
             String::new()
         };
-        if f.wins_over_flyx {
-            warnings.push(format!(
-                "{} 设置了受管参数（{}{}），其重启加载顺序在 99-flyx-tune.conf 之后，重启后会覆盖 FLYX 调优值；建议清理该文件中的这些项",
-                f.path,
-                shown.join(", "),
-                extra
-            ));
+        let keys = format!("{}{}", shown.join(", "), extra);
+        let notice = match (f.kind, tune_persisted) {
+            (OverrideKind::BeforeFlyx, true) => format!(
+                "{} 设置了受管参数（{}），其加载顺序在 {} 之前，重启时 FLYX 调优值优先；该文件本身不改动",
+                f.path, keys, effective_name
+            ),
+            (OverrideKind::BeforeFlyx, false) => format!(
+                "{} 设置了受管参数（{}），其加载顺序在 FLYX 调优文件 {} 之前，应用调优后重启时 FLYX 调优值优先；该文件本身不改动",
+                f.path, keys, effective_name
+            ),
+            (OverrideKind::AfterFlyx, true) => format!(
+                "{} 设置了受管参数（{}），其重启加载顺序在 {} 之后，开机时可能先覆盖 FLYX 调优值；agent 启动时会自动重应用调优值，无需清理该文件。手动执行 sysctl --system 后，需重新应用调优或重启 agent 才能恢复调优值",
+                f.path, keys, effective_name
+            ),
+            (OverrideKind::AfterFlyx, false) => format!(
+                "{} 设置了受管参数（{}），其重启加载顺序在 FLYX 调优文件 {} 之后；当前尚未应用调优，如后续应用，开机时该文件可能先覆盖调优值，agent 启动时会自动重应用调优值，无需清理该文件。应用调优后手动执行 sysctl --system，需重新应用调优或重启 agent 才能恢复调优值",
+                f.path, keys, effective_name
+            ),
+            (OverrideKind::SysctlConf, true) => format!(
+                "{} 设置了受管参数（{}）；systemd-sysctl 不直接读取 /etc/sysctl.conf（{sysctl_conf_order}），但 procps sysctl --system 会最后读取它，开机时可能先覆盖 FLYX 调优值；agent 启动时会自动重应用调优值，无需清理该文件。手动执行 sysctl --system 后，需重新应用调优或重启 agent 才能恢复调优值",
+                f.path, keys
+            ),
+            (OverrideKind::SysctlConf, false) => format!(
+                "{} 设置了受管参数（{}）；systemd-sysctl 不直接读取 /etc/sysctl.conf（{sysctl_conf_order}），但 procps sysctl --system 会最后读取它；当前尚未应用调优，如后续应用，开机时它可能先覆盖调优值，agent 启动时会自动重应用调优值，无需清理该文件。应用调优后手动执行 sysctl --system，需重新应用调优或重启 agent 才能恢复调优值",
+                f.path, keys
+            ),
+        };
+        // While the two tune files diverge, the effective
+        // conf is their managed-key union and boot loading
+        // alone does not reproduce it (a file sorting between
+        // the legacy and new names can override legacy-only
+        // keys, and `99-zz-` overrides a newer legacy file's
+        // conflict values): say that the startup migration +
+        // reapply is what enforces the union/winner.
+        let notice = if divergent && tune_persisted {
+            format!(
+                "{notice}；当前新旧调优持久化文件内容不一致，有效配置为两文件受管键并集（冲突按修改时间判胜方），agent 启动时会迁移同步镜像并重应用调优值"
+            )
         } else {
-            notices.push(format!(
-                "{} 设置了受管参数（{}{}），其加载顺序在 99-flyx-tune.conf 之前，重启时 FLYX 调优值优先；该文件本身不改动",
-                f.path,
-                shown.join(", "),
-                extra
-            ));
-        }
+            notice
+        };
+        notices.push(notice);
     }
-    (warnings, notices)
+    notices
 }
 
 fn detect_tune_warnings(values: &HashMap<&str, String>) -> Vec<String> {
@@ -588,7 +1476,7 @@ fn detect_tune_warnings(values: &HashMap<&str, String>) -> Vec<String> {
     }
     if values
         .get("net.netfilter.nf_conntrack_tcp_be_liberal")
-        .is_some_and(|v| v == "0")
+        .is_some_and(|v| is_zero_value(v))
     {
         warnings.push(
             "当前 nf_conntrack_tcp_be_liberal = 0，开启状态防火墙时可能误杀合法连接包，建议应用调优开启"
@@ -672,6 +1560,50 @@ fn bbr_unavailable_warning(bbr_available: bool, skipped_keys: &[String]) -> Opti
     )
 }
 
+/// Mirror-not-synced warning, or `None` when the mirror is
+/// fine or its state is already reported another way. An
+/// unreadable legacy file is NOT "empty/no managed keys":
+/// the unreadable warning covers it, and claiming the mirror
+/// is empty would misstate what a downgrade would read.
+fn mirror_missing_warning(files: &TuneConfFiles) -> Option<String> {
+    if files.source != TuneConfSource::New
+        || files.legacy_state.has_managed()
+        || matches!(files.legacy_state, ConfFileState::Unreadable(_))
+    {
+        return None;
+    }
+    Some(format!(
+        "旧文件 {LEGACY_SYSCTL_CONF_PATH} {}，与新文件的降级镜像未同步：降级旧版 agent 将读不到调优；请重跑安装脚本预创建该文件后重启 agent 或重新应用调优同步镜像",
+        if files.legacy_state.is_absent() {
+            "缺失"
+        } else {
+            "为空/无受管键"
+        }
+    ))
+}
+
+/// Both persisted files missing while a snapshot exists: the
+/// tune was applied once but both confs are gone (deleted by
+/// hand, or a downgrade restore plus manual cleanup). The
+/// unit's `-` prefix lets the agent start, but it cannot
+/// recreate the files under the read-only parent, so say
+/// plainly to re-run the install script instead of only
+/// noting the snapshot.
+fn both_confs_missing_snapshot_warning(
+    files: &TuneConfFiles,
+    has_snapshot: bool,
+) -> Option<String> {
+    if !has_snapshot
+        || !files.new_state.is_absent()
+        || !files.legacy_state.is_absent()
+    {
+        return None;
+    }
+    Some(format!(
+        "新旧调优持久化文件（{SYSCTL_CONF_PATH} 与 {LEGACY_SYSCTL_CONF_PATH}）均缺失，但首次调优前快照仍存在：调优不会在重启后加载，agent 也无法在只读父目录下自行重建这两文件；请重跑安装脚本预创建两文件并更新 unit，之后重新应用调优（或执行恢复原配置按快照写回运行时值）"
+    ))
+}
+
 /// `skipped_detail` carries the apply-time skip reasons
 /// (unwritable / algorithm rejected); a later status read only
 /// has the persisted marker keys, so the warning lists keys then.
@@ -688,7 +1620,11 @@ fn build_tune_status(
             inspect_values.insert(key, v);
         }
     }
-    let (profile, conf, conf_nonempty) = read_tune_conf();
+    let conf_files = read_tune_conf_files();
+    let profile = conf_files.profile.clone();
+    let conf = &conf_files.conf;
+    let conf_nonempty = conf_files.has_managed();
+    let conf_source = conf_files.source;
     for key in conf.keys() {
         if !runtime.contains_key(key) {
             if let Some(v) = read_proc_sys(key) {
@@ -722,7 +1658,7 @@ fn build_tune_status(
         .to_string();
     let bbr_available = avail_cc.split_whitespace().any(|a| a == "bbr");
 
-    let settings = compare_settings(&conf, &runtime, &writable);
+    let settings = compare_settings(conf, &runtime, &writable);
     let drift: Vec<String> = settings
         .iter()
         .filter(|s| s.in_conf && !s.ok)
@@ -735,7 +1671,7 @@ fn build_tune_status(
             )
         })
         .collect();
-    let skipped_keys = read_tune_skipped();
+    let skipped_keys = conf_files.skipped_keys.clone();
     let partial = partial || !skipped_keys.is_empty();
     let applied = conf_nonempty && !conf.is_empty() && drift.is_empty() && !partial;
 
@@ -745,12 +1681,13 @@ fn build_tune_status(
         SnapshotState::Corrupt(e) => (false, false, Some(e)),
     };
 
-    // Warnings need action (drift, skipped keys, a file that wins
-    // over FLYX at boot, unwritable /proc, BBR not loaded, corrupt
-    // snapshot, Docker forwarding conflict, hashsize ratio);
-    // notices are informational state the user should know but
-    // that does not block or undo the tune (normal sysctl
-    // layering, legacy/no snapshot, snapshot without conf).
+    // Warnings need action (drift, skipped keys, unwritable
+    // /proc, BBR not loaded, corrupt snapshot, Docker forwarding
+    // conflict, hashsize ratio); notices are informational state
+    // the user should know but that does not block or undo the
+    // tune (user sysctl files — handled by load order plus the
+    // startup reapply — legacy conf pending migration,
+    // legacy/no snapshot, snapshot without conf).
     let mut warnings = detect_tune_warnings(&inspect_values);
     let mut notices: Vec<String> = Vec::new();
     if !skipped_keys.is_empty() {
@@ -763,9 +1700,61 @@ fn build_tune_status(
             "以下参数上次应用时未能写入、未持久化，运行时保持现值：{listed}；修复可写性后重新应用调优可重试"
         ));
     }
-    let (override_warn, override_notice) = override_warnings(&collect_override_files());
-    warnings.extend(override_warn);
-    notices.extend(override_notice);
+    // Present-but-unreadable persisted files are a warning, not
+    // "no tune": apply aborts on them, and the readable file's
+    // union view below may be incomplete.
+    for (path, err) in conf_files.unreadable() {
+        warnings.push(format!(
+            "调优持久化文件 {path} 存在但不可读（{err}），状态可能不完整、应用调优将中止；请修复文件属主/权限或重跑安装脚本"
+        ));
+    }
+    // The apply response already says migration is pending in
+    // its notes when it just fell back to the legacy file; do
+    // not report the same state twice in one response. An
+    // identical legacy mirror is in sync and reports nothing.
+    if conf_source == TuneConfSource::Legacy
+        && !notes.iter().any(|n| n.contains("迁移待完成"))
+    {
+        notices.push(format!(
+            "调优持久化配置仍在旧文件 {LEGACY_SYSCTL_CONF_PATH}，尚未迁移到 {SYSCTL_CONF_PATH}{}；agent 启动时会自动尝试迁移并重应用调优值，如因 unit 未放行新文件迁移失败，请重跑安装脚本后重启 agent 或重新应用调优",
+            if conf_files.new_state.is_absent() {
+                "（新文件缺失）"
+            } else {
+                ""
+            }
+        ));
+    }
+    if conf_files.divergent() {
+        // Both files hold managed keys but their managed
+        // key/value sets differ: the union is effective
+        // (conflict winner by mtime) and the next startup
+        // migration / apply re-mirrors; name the keys and the
+        // winner instead of silently dropping either side.
+        warnings.push(format!(
+            "新旧调优持久化文件内容不一致：{}；agent 启动时会按上述胜方迁移同步为一致镜像并重应用调优值，重新应用调优亦会同步镜像",
+            divergent_description(&conf_files)
+        ));
+    }
+    if let Some(warning) = mirror_missing_warning(&conf_files) {
+        warnings.push(warning);
+    }
+    if !conf_files.unknown_keys.is_empty() {
+        notices.push(format!(
+            "调优持久化文件含非 FLYX 受管键（{}），开机时仍会被加载；agent 启动迁移或重新应用调优时会丢弃这些键，恢复原配置会一并清空{}",
+            conf_files.unknown_keys.join(", "),
+            if conf_files.unreadable().is_empty() {
+                ""
+            } else {
+                "（存在不可读持久化文件时迁移/应用会先中止，修复可读性后才会丢弃）"
+            }
+        ));
+    }
+    notices.extend(override_notices(
+        &collect_override_files(conf_source),
+        conf_nonempty,
+        conf_source,
+        conf_files.divergent(),
+    ));
     if !net_writable {
         warnings.push(
             "当前环境 /proc/sys/net 不可写（容器只读挂载或缺少 CAP_NET_ADMIN），调优参数无法应用；请在宿主机上运行 agent 或授予网络管理能力"
@@ -777,7 +1766,7 @@ fn build_tune_status(
     }
     if !drift.is_empty() {
         warnings.push(format!(
-            "以下参数运行时值与持久化配置不一致（可能被其他工具改动，或重启后未被加载）：{}",
+            "以下参数运行时值与持久化配置不一致（可能被其他工具改动，或重启后未被加载）：{}；如刚手动执行 sysctl --system，请重新应用调优或重启 agent 恢复调优值",
             drift.join("；")
         ));
     }
@@ -798,15 +1787,30 @@ fn build_tune_status(
             "调优快照损坏（{e}），恢复时将改用内核默认推定值；快照文件位于数据目录 {SNAPSHOT_FILE_NAME}"
         ));
     }
+    if let Some(warning) =
+        both_confs_missing_snapshot_warning(&conf_files, has_snapshot)
+    {
+        warnings.push(warning);
+    }
     // A legacy snapshot holds no values: the legacy notice above
     // already covers it, and restore would not write per-snapshot.
-    if has_snapshot && !conf_nonempty && !snapshot_legacy {
+    if has_snapshot
+        && !conf_nonempty
+        && !snapshot_legacy
+        && !(conf_files.new_state.is_absent() && conf_files.legacy_state.is_absent())
+    {
+        // Both-absent is covered by the rerun-install warning
+        // above; do not report the same state twice.
         notices.push(
             "存在首次调优前快照但持久化配置为空（配置可能被手动清空），恢复原配置将按快照逐键写回运行时值"
                 .to_string(),
         );
     }
-    if docker_present() && conf.get("net.ipv4.ip_forward").is_some_and(|v| v == "0") {
+    if docker_present()
+        && conf
+            .get("net.ipv4.ip_forward")
+            .is_some_and(|v| is_zero_value(v))
+    {
         warnings.push(
             "检测到 Docker，但持久化配置含 ip_forward=0（旧版纯落地档写入），重启后可能中断 Docker 转发；重新应用调优即可移除该键（新版纯落地档不再写 ip_forward）"
                 .to_string(),
@@ -849,8 +1853,8 @@ fn build_tune_status(
         "hasSnapshot": has_snapshot,
         "snapshotLegacy": snapshot_legacy,
         "dockerPresent": docker_present(),
-        // The install scripts pre-create the (empty) tune file so
-        // the unit's single-file ReadWritePaths works, and restore
+        // The install scripts pre-create the (empty) tune files
+        // so the unit's ReadWritePaths works, and restore
         // truncates instead of deleting — existence alone does not
         // mean a tune is persisted.
         "confExists": conf_nonempty,
@@ -1120,7 +2124,24 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
         return Err(format!("未知 tune profile: {}", req.profile.trim()));
     }
     let normalized_profile = normalize_tune_profile(&req.profile);
-    let (_old_profile, old_conf, old_conf_nonempty) = read_tune_conf();
+    let old_files = read_tune_conf_files();
+    // A present-but-unreadable persisted conf aborts the apply
+    // before anything changes: proceeding could capture
+    // already-tuned runtime values as the pre-tune snapshot
+    // (when the unreadable file is the only tune record) or
+    // persist into a file the unreadable one shadows.
+    if let Some((path, err)) = old_files.unreadable().into_iter().next() {
+        return Err(format!(
+            "调优持久化文件 {path} 存在但不可读（{err}），为避免误抓首次调优前快照或被旧配置遮蔽已中止应用，未做任何改动；请修复文件属主/权限或重跑安装脚本后重试"
+        ));
+    }
+    // Old conf is the union of both files (conflict winner
+    // by mtime): legacy-only keys enter cutover instead of
+    // being silently dropped when the mirror is re-synced,
+    // and a downgrade-era legacy rewrite is the old conf,
+    // not the stale mirror in the new file.
+    let old_conf = old_files.conf.clone();
+    let old_conf_nonempty = old_files.has_managed();
     let snapshot_state = load_snapshot();
     let snapshot_ref = match &snapshot_state {
         SnapshotState::Present(s) => Some(s),
@@ -1159,13 +2180,25 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     }
 
     let mut notes: Vec<String> = Vec::new();
+    if old_files.divergent() {
+        notes.push(format!(
+            "新旧调优持久化文件内容不一致：{}；旧配置已按该胜方并集纳入切档/恢复口径，本次应用后两文件将同步为一致镜像",
+            divergent_description(&old_files)
+        ));
+    }
+    if !old_files.unknown_keys.is_empty() {
+        notes.push(format!(
+            "旧调优持久化文件中的非受管键（{}）将在本次应用后丢弃，不再开机加载",
+            old_files.unknown_keys.join(", ")
+        ));
+    }
     let is_exit = normalized_profile == "exit" && req.profile.trim() == "exit";
     if is_exit && !params.contains_key("net.ipv4.ip_forward") {
         let current = runtime
             .get("net.ipv4.ip_forward")
             .map(String::as_str)
             .unwrap_or("未知");
-        if current == "1" || docker_present() {
+        if is_nonzero_value(current) || docker_present() {
             notes.push(format!(
                 "纯落地档不再写 ip_forward：当前 ip_forward={current} 将保持不变{}；如确认本机无需任何转发（Docker / nft 转发 / 隧道），请自行执行 sysctl -w net.ipv4.ip_forward=0 并持久化",
                 if docker_present() { "（检测到 Docker，关闭会中断其转发）" } else { "" }
@@ -1183,7 +2216,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     // the forwarding key itself.
     let enable_v6_fwd = params
         .get("net.ipv6.conf.all.forwarding")
-        .is_some_and(|v| v.trim() != "0");
+        .is_some_and(|v| is_nonzero_value(v));
     if enable_v6_fwd {
         params
             .entry("net.ipv6.conf.all.accept_ra".into())
@@ -1355,7 +2388,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     let mut fatal: Option<String> = None;
     for key in &write_order {
         let value = &writable_params[key];
-        if key == "net.ipv6.conf.all.forwarding" && value.trim() != "0" {
+        if key == "net.ipv6.conf.all.forwarding" && is_nonzero_value(value) {
             // Also set accept_ra=2 on every already-up non-loopback
             // interface so enabling forwarding does not immediately
             // drop SLAAC routes; best effort, failures noted.
@@ -1453,16 +2486,26 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     for (k, v) in &applied_params {
         content.push_str(&format!("{k} = {v}\n"));
     }
-    if let Err(e) = write_tune_conf_in_place(Path::new(SYSCTL_CONF_PATH), content.as_bytes()) {
-        let rollback_failures = rollback_writes(&written);
-        return Err(format!(
-            "写入 {SYSCTL_CONF_PATH} 失败，已回滚运行时改动：{e}{}",
-            if rollback_failures.is_empty() {
-                String::new()
-            } else {
-                format!("；回滚亦有失败：{}", rollback_failures.join("；"))
-            }
-        ));
+    // Write the new conf name and sync the legacy mirror, or
+    // fall back to the legacy name with a migration-pending
+    // note when the unit does not allow the new file yet.
+    match persist_tune_conf_to(
+        Path::new(SYSCTL_CONF_PATH),
+        Path::new(LEGACY_SYSCTL_CONF_PATH),
+        content.as_bytes(),
+    ) {
+        Ok(persist_notes) => notes.extend(persist_notes),
+        Err(e) => {
+            let rollback_failures = rollback_writes(&written);
+            return Err(format!(
+                "持久化调优配置失败，已回滚运行时改动：{e}{}",
+                if rollback_failures.is_empty() {
+                    String::new()
+                } else {
+                    format!("；回滚亦有失败：{}", rollback_failures.join("；"))
+                }
+            ));
+        }
     }
 
     // Conntrack hash buckets: raising nf_conntrack_max without
@@ -1524,7 +2567,19 @@ fn plan_restore(
 }
 
 pub async fn restore_tune() -> Result<serde_json::Value, String> {
-    let (_profile, conf, conf_nonempty) = read_tune_conf();
+    // Union of both persisted files (mirror or divergent):
+    // legacy-only keys restore too, never silently stranded.
+    let conf_files = read_tune_conf_files();
+    let conf = conf_files.conf.clone();
+    let unreadable_notes: Vec<String> = conf_files
+        .unreadable()
+        .into_iter()
+        .map(|(path, err)| {
+            format!(
+                "调优持久化文件 {path} 存在但不可读（{err}），其中键无法核对；恢复按可读文件与快照的并集执行并尝试清空两文件"
+            )
+        })
+        .collect();
     let (snapshot, snapshot_corrupt) = match load_snapshot() {
         SnapshotState::Present(s) => (Some(s), None),
         SnapshotState::Missing => (None, None),
@@ -1537,23 +2592,46 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
     // runtime values and must be written back too.
     let keys: Vec<String> = restore_key_set(&conf, snapshot.as_ref());
     if keys.is_empty() {
+        // Even with no effective conf keys, clear both persisted
+        // files: a legacy residue (or comment/unknown-only file)
+        // must not resurrect a tune at the next boot or startup
+        // migration.
+        let had_residue =
+            conf_files.new_state.has_residue() || conf_files.legacy_state.has_residue();
+        let clear_result = clear_tune_conf_files();
         if let Some(e) = &snapshot_corrupt {
-            return Ok(build_tune_status(
-                vec![format!(
-                    "无调优持久化配置，但调优快照损坏（{e}），未改动运行时参数；快照保留供检查"
-                )],
-                true,
-                &[],
+            let mut notes = unreadable_notes.clone();
+            notes.push(format!(
+                "无调优持久化配置，但调优快照损坏（{e}），未改动运行时参数；快照保留供检查"
             ));
+            if let Err(clear_err) = clear_result {
+                notes.push(format!(
+                    "清空调优持久化配置未完成（重启后可能重新加载）：{clear_err}"
+                ));
+            }
+            return Ok(build_tune_status(notes, true, &[]));
         }
         // A legacy snapshot with no originals and no conf keys is
         // dead state: clear it so the next apply captures fresh
         // originals instead of forever estimating defaults.
-        let mut notes = vec![
+        let mut notes = unreadable_notes.clone();
+        notes.push(
             "无 FLYX 调优持久化配置，未改动任何运行时参数（不再执行 sysctl --system 全量重载）"
                 .to_string(),
-        ];
-        let mut partial = false;
+        );
+        let mut partial = !unreadable_notes.is_empty();
+        match clear_result {
+            Ok(()) if had_residue => {
+                notes.push("已清空新旧调优持久化文件残留".to_string());
+            }
+            Ok(()) => {}
+            Err(e) => {
+                partial = true;
+                notes.push(format!(
+                    "清空调优持久化配置未完成（重启后可能重新加载）：{e}"
+                ));
+            }
+        }
         if snapshot.is_some() {
             match fs::remove_file(snapshot_path()) {
                 Ok(()) => notes.push("已清除无原始值的旧调优快照标记".to_string()),
@@ -1566,7 +2644,7 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
         return Ok(build_tune_status(notes, partial, &[]));
     }
 
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = unreadable_notes.clone();
     let (keys, unknown_keys): (Vec<String>, Vec<String>) = keys
         .into_iter()
         .partition(|k| MANAGED_TUNE_KEYS.contains(&k.as_str()));
@@ -1599,8 +2677,8 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
         // restores and the conf is cleared.
         if docker
             && FORWARDING_KEYS.contains(&key.as_str())
-            && value == "0"
-            && read_proc_sys(key).is_some_and(|cur| cur == "1")
+            && is_zero_value(value)
+            && read_proc_sys(key).is_some_and(|cur| is_nonzero_value(&cur))
         {
             docker_guard.push(format!("{key} 保持 1（检测到 Docker）"));
             continue;
@@ -1632,20 +2710,23 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
         ));
     }
 
-    // Truncate in place instead of deleting: unlink needs a
-    // writable parent dir, which the unit deliberately does not
-    // grant (see write_tune_conf_in_place), and the empty file
-    // must remain for the next apply.
-    if conf_nonempty || fs::symlink_metadata(SYSCTL_CONF_PATH).is_ok() {
-        write_tune_conf_in_place(Path::new(SYSCTL_CONF_PATH), b"").map_err(|e| {
-            format!(
-                "运行时参数已恢复，但清空 {SYSCTL_CONF_PATH} 失败（重启后调优会重新加载）: {e}"
-            )
-        })?;
-    }
+    // Truncate both persisted files in place instead of
+    // deleting: unlink needs a writable parent dir, which the
+    // unit deliberately does not grant (see
+    // write_tune_conf_in_place), and the empty files must remain
+    // for the next apply/mirror sync. Clearing only one file
+    // would let the other (mirror or residue) resurrect the
+    // tune at boot — including after a downgrade, where the old
+    // agent's restore only clears the legacy name and a
+    // leftover 99-zz- file must be removed manually or by
+    // re-running the new install script (see CHANGELOG).
+    clear_tune_conf_files().map_err(|e| {
+        format!("运行时参数已恢复，但清空调优持久化配置未完成（重启后调优可能重新加载）：{e}")
+    })?;
     // Estimated defaults and untouched unknown keys are partial
     // restores, said plainly — never a clean "restored original".
-    let mut partial = !docker_guard.is_empty()
+    let mut partial = !unreadable_notes.is_empty()
+        || !docker_guard.is_empty()
         || !nodefault_skipped.is_empty()
         || snapshot_corrupt.is_some()
         || !from_default.is_empty()
@@ -1710,17 +2791,467 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
     Ok(build_tune_status(notes, partial, &[]))
 }
 
+// ---------------------------------------------------------------------
+// Startup migration + reapply
+// ---------------------------------------------------------------------
+
+/// Validate a value read back from our own persisted conf before
+/// reapplying it at startup. Managed keys only, with typed
+/// ranges. Differences from panel-input validation
+/// (`validate_sysctl_entry`): accept_ra is agent-managed and
+/// allows 0/1/2; congestion control is not gated on the kernel's
+/// available list (tcp_bbr may simply not be loaded yet — the
+/// write autoloads it, as in apply); ceiling keys accept the
+/// higher host values apply deliberately preserves instead of
+/// downgrading, up to a generous sanity bound.
+fn validate_persisted_managed_entry(key: &str, value: &str) -> Result<(), String> {
+    if !MANAGED_TUNE_KEYS.contains(&key) {
+        return Err(format!("非 FLYX 受管键: {key}"));
+    }
+    if !is_valid_sysctl_value(value) {
+        return Err(format!("sysctl {key} 值格式无效: {value:?}"));
+    }
+    let ok = match key {
+        "net.ipv6.conf.all.accept_ra" | "net.ipv6.conf.default.accept_ra" => {
+            parse_uint_in(value, 0, 2).is_some()
+        }
+        "net.ipv4.tcp_congestion_control" => !value.contains(' '),
+        // Preserved host ceilings (see CEILING_KEYS): wider caps
+        // than panel input, still bounded against garbage.
+        "net.core.rmem_max" | "net.core.wmem_max" => {
+            parse_uint_in(value, 1024, 1 << 36).is_some()
+        }
+        "net.core.somaxconn" | "net.ipv4.tcp_max_syn_backlog"
+        | "net.core.netdev_max_backlog" => {
+            parse_uint_in(value, 128, u64::from(u32::MAX)).is_some()
+        }
+        "net.netfilter.nf_conntrack_max" => {
+            parse_uint_in(value, 1024, u64::from(u32::MAX)).is_some()
+        }
+        "net.netfilter.nf_conntrack_tcp_timeout_established" => {
+            parse_uint_in(value, 60, u64::from(u32::MAX)).is_some()
+        }
+        "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => {
+            let parts: Vec<&str> = value.split_whitespace().collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .map(|p| parse_uint_in(p, 256, 1 << 36))
+                    .collect::<Option<Vec<_>>>()
+                    .is_some_and(|n| n[0] <= n[1] && n[1] <= n[2])
+        }
+        _ => return validate_sysctl_entry(key, value),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("sysctl {key} 值超出允许范围: {value:?}"))
+    }
+}
+
+struct StartupReapplyPlan {
+    /// (key, value) writes in execution order: accept_ra before
+    /// IPv6 forwarding, then the rest sorted.
+    writes: Vec<(String, String)>,
+    /// Human-readable reasons for keys deliberately not written
+    /// (unknown/illegal persisted entries, absent kernel keys,
+    /// Docker forwarding guard). Logged, never fatal.
+    skipped: Vec<String>,
+}
+
+/// Pure core of the startup reapply: only keys whose runtime
+/// value differs from the persisted tune are written, so a
+/// normal boot where sysctl.d already applied the conf is a
+/// no-op. This is the backstop for boot paths that still land
+/// after the tune conf — procps `sysctl --system` reading
+/// /etc/sysctl.conf last, or a sysctl.d file sorting after
+/// 99-zz-flyx-tune.conf — without modifying any user file.
+fn plan_startup_reapply(
+    conf: &BTreeMap<String, String>,
+    runtime: &HashMap<String, String>,
+    docker: bool,
+) -> StartupReapplyPlan {
+    let mut ordered_keys: Vec<&str> = Vec::new();
+    for key in [
+        "net.ipv6.conf.all.accept_ra",
+        "net.ipv6.conf.default.accept_ra",
+        "net.ipv6.conf.all.forwarding",
+    ] {
+        if conf.contains_key(key) {
+            ordered_keys.push(key);
+        }
+    }
+    for key in conf.keys() {
+        if !ordered_keys.contains(&key.as_str()) {
+            ordered_keys.push(key.as_str());
+        }
+    }
+
+    let mut writes = Vec::new();
+    let mut skipped = Vec::new();
+    for key in ordered_keys {
+        let value = &conf[key];
+        if let Err(reason) = validate_persisted_managed_entry(key, value) {
+            skipped.push(format!("{key}={value}（{reason}）"));
+            continue;
+        }
+        let Some(current) = runtime.get(key) else {
+            skipped.push(format!("{key}（内核无此键或不可读）"));
+            continue;
+        };
+        if values_equal(current, value) {
+            continue;
+        }
+        // Forwarding=0 is never written over a live non-zero at
+        // startup: ip_forward/IPv6 forwarding have other owners
+        // (Docker, and nft_forward's ensure_ip_forwarding, which
+        // runs right after this hook and would flip it back to
+        // 1 — writing 0 first only flaps forwarding and can
+        // drop transit traffic in between). The persisted 0
+        // stays visible as drift in status; an explicit apply
+        // still writes it. accept_ra=0 gets the same guard when
+        // Docker is present (restore parity: FORWARDING_KEYS).
+        let forwarding_switch = matches!(
+            key,
+            "net.ipv4.ip_forward" | "net.ipv6.conf.all.forwarding"
+        );
+        let accept_ra = matches!(
+            key,
+            "net.ipv6.conf.all.accept_ra" | "net.ipv6.conf.default.accept_ra"
+        );
+        if is_zero_value(value)
+            && is_nonzero_value(current)
+            && (forwarding_switch || (docker && accept_ra))
+        {
+            skipped.push(format!(
+                "{key}={value}（当前 {current}，转发由 Docker / nft 转发共同所有，启动重应用不写 0 以免抖动；如确认无需转发请重新应用调优或手动关闭）"
+            ));
+            continue;
+        }
+        writes.push((key.to_string(), value.clone()));
+    }
+    StartupReapplyPlan { writes, skipped }
+}
+
+/// Whether startup must ensure per-interface accept_ra=2:
+/// persisted IPv6 forwarding on plus accept_ra=2 persisted
+/// (all or default). Checked unconditionally, not only when
+/// the global keys differ — boot loading may have applied the
+/// globals while an interface that came up later (or a
+/// per-interface override) still sits at accept_ra=1, which
+/// drops SLAAC default routes once forwarding is on.
+fn should_ensure_per_interface_accept_ra(conf: &BTreeMap<String, String>) -> bool {
+    conf.get("net.ipv6.conf.all.forwarding")
+        .is_some_and(|v| is_nonzero_value(v))
+        && ["net.ipv6.conf.all.accept_ra", "net.ipv6.conf.default.accept_ra"]
+            .iter()
+            .any(|k| conf.get(*k).is_some_and(|v| numeric_value_eq(v, 2)))
+}
+
+/// accept_ra=2 on every already-up non-loopback interface
+/// whose current value differs. Best effort; failures logged.
+fn ensure_per_interface_accept_ra() {
+    let Ok(entries) = fs::read_dir("/proc/sys/net/ipv6/conf") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some("all" | "default" | "lo")) {
+            continue;
+        }
+        let path = entry.path().join("accept_ra");
+        let current = fs::read_to_string(&path).unwrap_or_default();
+        if numeric_value_eq(&current, 2) {
+            continue;
+        }
+        if let Err(e) = fs::write(&path, b"2\n") {
+            warn!(
+                interface = %name.to_string_lossy(),
+                error = %e,
+                "per-interface accept_ra=2 write failed"
+            );
+        }
+    }
+}
+
+/// Best-effort migration/mirror sync of the persisted tune:
+/// the union of both files' managed keys (conflict winner by
+/// mtime, unknown keys dropped and logged, header/skipped
+/// marker preserved from managed files only) is written to
+/// the new name and mirrored byte-identically to the legacy
+/// name, so a downgraded old agent still reads the tune.
+/// Unknown-key-only files (no managed key anywhere) are
+/// cleared, matching the install scripts' merge producing an
+/// empty conf — otherwise status would promise a discard the
+/// startup migration never performs and the unknown keys
+/// would keep loading at boot. Failure to write the new file
+/// (unit still only allows the legacy file, read-only parent)
+/// leaves the legacy file untouched as the effective fallback
+/// — the mirror logic must never break the rollback path.
+/// A mirror-write failure after the new file landed is logged;
+/// the new file stays authoritative.
+fn migrate_tune_conf_at(new_path: &Path, legacy_path: &Path) {
+    // A symlinked/non-regular conf, or a hardlink to a third
+    // file (nlink > 1 without new/legacy being the same inode),
+    // makes copy/mirror writes destructive outside the tune
+    // files. Leave both untouched; the reapply below still
+    // reads the union.
+    let same_inode = same_physical_file(new_path, legacy_path);
+    for path in [new_path, legacy_path] {
+        if path_is_symlink(path) || path_is_non_regular(path) {
+            warn!(
+                path = %path.display(),
+                "tune conf is a symlink or non-regular file; skipping conf migration/mirror sync"
+            );
+            return;
+        }
+        if path_nlink(path).is_some_and(|n| n > 1 && !(same_inode && n == 2)) {
+            warn!(
+                path = %path.display(),
+                "tune conf has multiple hard links; skipping conf migration/mirror sync"
+            );
+            return;
+        }
+    }
+    let files = read_tune_conf_files_at(new_path, legacy_path);
+    // An unreadable file must not be treated as empty: syncing
+    // the mirror from the readable side could destroy the only
+    // copy of keys the unreadable side holds.
+    for (path, err) in files.unreadable() {
+        warn!(
+            path,
+            error = err,
+            "tune conf exists but is unreadable; skipping conf migration/mirror sync"
+        );
+    }
+    if !files.unreadable().is_empty() {
+        return;
+    }
+    let Some(content) = sanitized_tune_conf_content(&files) else {
+        // No managed key in either file. Unknown keys here are
+        // not a tune; clear both files so they stop loading at
+        // boot (the install scripts' awk merge does the same:
+        // empty merge output written to both names). Comment/
+        // header/skipped-only residue goes with them — it must
+        // not revive over a later real tune. A clear failure
+        // is logged and leaves that file for status/restore
+        // to report.
+        if !files.unknown_keys.is_empty() {
+            warn!(
+                keys = %files.unknown_keys.join(", "),
+                "dropping unknown-key-only tune conf residue during migration"
+            );
+            if same_inode {
+                if let Err(e) = truncate_conf_if_exists(new_path, true) {
+                    warn!(
+                        path = %new_path.display(),
+                        error = %e,
+                        "failed to clear unknown-key-only tune conf"
+                    );
+                }
+            } else {
+                for path in [new_path, legacy_path] {
+                    if let Err(e) = truncate_conf_if_exists(path, false) {
+                        warn!(
+                            path = %path.display(),
+                            error = %e,
+                            "failed to clear unknown-key-only tune conf"
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    };
+    if files.divergent() {
+        info!(
+            divergence = %divergent_description(&files),
+            "tune conf files diverge; migrating by managed-key union with mtime conflict winner"
+        );
+    }
+    if !files.unknown_keys.is_empty() {
+        warn!(
+            keys = %files.unknown_keys.join(", "),
+            "dropping non-managed keys from tune conf during migration/mirror sync"
+        );
+    }
+    if same_inode {
+        if files.new_state.text() != Some(content.as_str()) {
+            match write_tune_conf_in_place_inner(new_path, content.as_bytes(), true) {
+                Ok(()) => info!(
+                    path = %new_path.display(),
+                    "sanitized shared-inode tune conf (new/legacy are the same file)"
+                ),
+                Err(e) => warn!(
+                    path = %new_path.display(),
+                    error = %e,
+                    "failed to sanitize shared-inode tune conf"
+                ),
+            }
+        }
+        return;
+    }
+    // Early return only when BOTH files already hold the
+    // sanitized content byte-for-byte. Mirror consistency is
+    // judged on managed keys alone, so a legacy file with the
+    // same managed keys plus unknown keys or a different
+    // header is "consistent" yet still carries residue that
+    // loads at boot; gating on the new file alone would leave
+    // that residue in place forever.
+    if files.new_state.text() == Some(content.as_str())
+        && files.legacy_state.text() == Some(content.as_str())
+    {
+        return;
+    }
+    if let Err(e) = write_tune_conf_in_place(new_path, content.as_bytes()) {
+        warn!(
+            from = %legacy_path.display(),
+            to = %new_path.display(),
+            error = %e,
+            advice = %persist_failure_advice(new_path, &e),
+            "tune conf migration failed; existing conf files remain effective (union/mtime winner on read, startup reapply enforces it)"
+        );
+        return;
+    }
+    match write_tune_conf_in_place(legacy_path, content.as_bytes()) {
+        Ok(()) => info!(
+            new = %new_path.display(),
+            legacy = %legacy_path.display(),
+            legacy_only = %files.legacy_only_keys.join(","),
+            new_only = %files.new_only_keys.join(","),
+            differing = %files.differing_keys.join(","),
+            legacy_wins_conflict = files.legacy_wins_conflict,
+            "migrated persisted tune conf and synced legacy mirror"
+        ),
+        Err(e) => warn!(
+            path = %legacy_path.display(),
+            error = %e,
+            advice = %persist_failure_advice(legacy_path, &e),
+            "failed to sync legacy tune conf mirror; new conf holds the union/winner content, downgrade may read stale tune"
+        ),
+    }
+}
+
+fn migrate_tune_conf_on_startup() {
+    migrate_tune_conf_at(
+        Path::new(SYSCTL_CONF_PATH),
+        Path::new(LEGACY_SYSCTL_CONF_PATH),
+    );
+}
+
+/// Agent startup hook: migrate/mirror-sync the persisted tune
+/// conf if needed, then reapply its managed keys whose runtime
+/// values differ. Covers boot-time overrides that load after
+/// the tune conf (procps reading /etc/sysctl.conf last, a
+/// later-sorting sysctl.d file) without touching user files.
+/// Every failure is logged only — this must never block agent
+/// startup.
+pub fn reapply_persisted_tune_on_startup() {
+    migrate_tune_conf_on_startup();
+
+    let files = read_tune_conf_files();
+    for (path, err) in files.unreadable() {
+        warn!(
+            path,
+            error = err,
+            "startup tune reapply: persisted conf unreadable, reapplying readable union only"
+        );
+    }
+    if !files.has_managed() {
+        return;
+    }
+    if files.divergent() {
+        // Migration could not sync the mirror (e.g. unit does
+        // not allow the new file yet): the reapply below still
+        // enforces the union with the mtime conflict winner,
+        // so a downgrade-era legacy rewrite is not overridden
+        // by the stale new file at runtime.
+        warn!(
+            divergence = %divergent_description(&files),
+            "startup tune reapply: conf files still divergent after migration attempt; reapplying union with mtime conflict winner"
+        );
+    }
+    let conf = &files.conf;
+    let mut runtime: HashMap<String, String> = HashMap::new();
+    for key in conf.keys() {
+        if let Some(v) = read_proc_sys(key) {
+            runtime.insert(key.clone(), v);
+        }
+    }
+    let plan = plan_startup_reapply(conf, &runtime, docker_present());
+    for skipped in &plan.skipped {
+        warn!(key = %skipped, "startup tune reapply skipped persisted key");
+    }
+    // Unconditional per-interface accept_ra when the persisted
+    // tune forwards IPv6 with accept_ra=2, before any forwarding
+    // write below; the write loop's own per-interface pass then
+    // only covers forwarding writes without a persisted
+    // accept_ra=2.
+    let mut per_interface_done = false;
+    if should_ensure_per_interface_accept_ra(conf) {
+        ensure_per_interface_accept_ra();
+        per_interface_done = true;
+    }
+    let mut written = 0usize;
+    let mut failures = 0usize;
+    for (key, value) in &plan.writes {
+        if !per_interface_done
+            && key == "net.ipv6.conf.all.forwarding"
+            && is_nonzero_value(value)
+        {
+            // Mirror apply: accept_ra=2 on every already-up
+            // non-loopback interface before enabling forwarding,
+            // so SLAAC default routes survive. Best effort.
+            ensure_per_interface_accept_ra();
+            per_interface_done = true;
+        }
+        match fs::write(proc_sys_path(key), format!("{value}\n")) {
+            Ok(()) => written += 1,
+            Err(e) => {
+                failures += 1;
+                warn!(
+                    key = %key,
+                    value = %value,
+                    error = %e,
+                    "startup tune reapply write failed"
+                );
+            }
+        }
+    }
+    if written > 0 || failures > 0 || !plan.skipped.is_empty() {
+        info!(
+            written,
+            failures,
+            skipped = plan.skipped.len(),
+            source = ?files.source,
+            "startup tune reapply finished"
+        );
+    }
+}
+
 /// Persist the tune conf by truncating the existing file in
-/// place. The canonical unit narrows ReadWritePaths to this single
-/// file under ProtectSystem=strict, so the parent directory is
-/// read-only in the agent's mount namespace: an atomic
-/// tmp-file+rename (write_file_atomic) or an unlink would fail
-/// EROFS. The install scripts pre-create the file agent-owned
-/// 0600; create is only a fallback for writable-parent installs.
-/// A symlinked conf is refused — in-place write would follow it
-/// outside /etc/sysctl.d.
+/// place. The canonical unit narrows ReadWritePaths to the tune
+/// conf files under ProtectSystem=strict, so the parent
+/// directory is read-only in the agent's mount namespace: an
+/// atomic tmp-file+rename (write_file_atomic) or an unlink would
+/// fail EROFS. The install scripts pre-create both files
+/// agent-owned 0600; create is only a fallback for
+/// writable-parent installs. A symlinked/non-regular conf is
+/// refused — in-place write would follow it outside
+/// /etc/sysctl.d — and so is a file with extra hard links
+/// (nlink > 1), whose other name would silently change too,
+/// unless the caller verified the extra link is exactly the
+/// other tune file (`allow_shared_inode`).
 fn write_tune_conf_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+    write_tune_conf_in_place_inner(path, content, false)
+}
+
+fn write_tune_conf_in_place_inner(
+    path: &Path,
+    content: &[u8],
+    allow_shared_inode: bool,
+) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(std::io::Error::new(
@@ -1730,13 +3261,39 @@ fn write_tune_conf_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> 
         }
     }
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
+    // Check the opened file (not just the path) before
+    // truncating: a hardlink swapped in after the path check
+    // must not be clobbered through this name.
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} 不是真实文件，拒绝写入", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 && !allow_shared_inode {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} 有 {} 个硬链接，拒绝写入以免影响其他文件",
+                    path.display(),
+                    meta.nlink()
+                ),
+            ));
+        }
+    }
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
     file.write_all(content)?;
     file.sync_all()?;
     #[cfg(unix)]
@@ -2120,39 +3677,896 @@ mod tests {
         assert!(!by_key["net.netfilter.nf_conntrack_max"].supported);
     }
 
+    fn override_candidate(
+        path: &str,
+        kind: OverrideKind,
+        identity: Option<(u64, u64)>,
+        text: &str,
+    ) -> OverrideCandidate {
+        OverrideCandidate {
+            path: path.to_string(),
+            kind,
+            identity,
+            text: text.to_string(),
+        }
+    }
+
+    fn tune_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-tune-{name}-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn effective_conf_source_prefers_new_then_legacy() {
+        assert_eq!(effective_conf_source(true, true), TuneConfSource::New);
+        assert_eq!(effective_conf_source(true, false), TuneConfSource::New);
+        assert_eq!(effective_conf_source(false, true), TuneConfSource::Legacy);
+        assert_eq!(effective_conf_source(false, false), TuneConfSource::None);
+        // Non-empty means at least one managed key: comments and
+        // unknown keys alone never shadow the other file.
+        assert!(conf_has_managed_key("net.core.somaxconn = 1\n"));
+        assert!(conf_has_managed_key("-net/ipv4/ip_forward = 1\n"));
+        assert!(!conf_has_managed_key("# net.core.somaxconn = 1\n"));
+        assert!(!conf_has_managed_key("vm.swappiness = 10\n"));
+        assert!(!conf_has_managed_key("  \n"));
+        assert!(!conf_has_managed_key(""));
+    }
+
+    #[test]
+    fn analyze_tune_conf_union_mirror_and_divergence() {
+        let present = |t: &str| ConfFileState::Present(t.to_string());
+        // Identical files: mirror consistent, source New, no
+        // divergence to report.
+        let text = "# Generated by flyx-agent (profile=relay)\nnet.core.somaxconn = 65535\n";
+        let files = analyze_tune_conf(present(text), present(text));
+        assert_eq!(files.source, TuneConfSource::New);
+        assert!(files.mirror_consistent);
+        assert!(!files.divergent());
+        assert_eq!(files.profile, "relay");
+
+        // Both managed but different: union with new winning,
+        // legacy-only and differing keys named.
+        let files = analyze_tune_conf(
+            present("net.core.somaxconn = 65535\nnet.ipv4.tcp_fastopen = 3\n"),
+            present("net.core.somaxconn = 4096\nnet.ipv4.tcp_fin_timeout = 15\n"),
+        );
+        assert_eq!(files.source, TuneConfSource::New);
+        assert!(files.divergent());
+        assert_eq!(files.legacy_only_keys, vec!["net.ipv4.tcp_fin_timeout"]);
+        assert_eq!(files.differing_keys, vec!["net.core.somaxconn"]);
+        assert_eq!(files.conf["net.core.somaxconn"], "65535");
+        assert_eq!(files.conf["net.ipv4.tcp_fin_timeout"], "15");
+        assert_eq!(files.conf["net.ipv4.tcp_fastopen"], "3");
+
+        // Comment/unknown-only new file does not shadow a real
+        // legacy tune; unknown keys are still reported.
+        let files = analyze_tune_conf(
+            present("# hello\nvm.swappiness = 10\n"),
+            present("net.core.somaxconn = 65535\n"),
+        );
+        assert_eq!(files.source, TuneConfSource::Legacy);
+        assert_eq!(files.unknown_keys, vec!["vm.swappiness"]);
+        assert_eq!(files.conf["net.core.somaxconn"], "65535");
+
+        // Unreadable is distinct from absent and from empty.
+        let files = analyze_tune_conf(
+            ConfFileState::Unreadable("Permission denied".into()),
+            present("net.core.somaxconn = 65535\n"),
+        );
+        assert_eq!(files.source, TuneConfSource::Legacy);
+        assert_eq!(files.unreadable().len(), 1);
+        assert_eq!(files.unreadable()[0].0, SYSCTL_CONF_PATH);
+
+        // Sanitized content: header + skipped preserved, managed
+        // union only, unknown dropped.
+        let files = analyze_tune_conf(
+            present("# Generated by flyx-agent (profile=exit)\n# flyx-skipped: net.core.default_qdisc\nnet.core.somaxconn = 65535\nvm.swappiness = 10\n"),
+            present("net.ipv4.tcp_fin_timeout = 15\n"),
+        );
+        let content = sanitized_tune_conf_content(&files).unwrap();
+        assert!(content.starts_with("# Generated by flyx-agent (profile=exit)\n"));
+        assert!(content.contains("# flyx-skipped: net.core.default_qdisc\n"));
+        assert!(content.contains("net.core.somaxconn = 65535\n"));
+        assert!(content.contains("net.ipv4.tcp_fin_timeout = 15\n"));
+        assert!(!content.contains("swappiness"));
+        // No managed keys anywhere: nothing to migrate.
+        let files = analyze_tune_conf(present("# only a comment\n"), ConfFileState::Absent);
+        assert_eq!(files.source, TuneConfSource::None);
+        assert!(sanitized_tune_conf_content(&files).is_none());
+    }
+
+    #[test]
+    fn header_and_skipped_only_from_managed_files() {
+        let present = |t: &str| ConfFileState::Present(t.to_string());
+        // Legacy header/skipped/profile with NO managed key
+        // must not revive over the real new tune.
+        let files = analyze_tune_conf(
+            present("net.core.somaxconn = 65535\n"),
+            present("# Generated by flyx-agent (profile=exit)\n# flyx-skipped: net.core.default_qdisc\nvm.swappiness = 10\n"),
+        );
+        assert_eq!(files.profile, "");
+        assert!(files.skipped_keys.is_empty(), "{:?}", files.skipped_keys);
+        let content = sanitized_tune_conf_content(&files).unwrap();
+        assert!(content.starts_with("# Generated by flyx-agent\n"), "{content}");
+        assert!(!content.contains("profile=exit"), "{content}");
+        assert!(!content.contains("flyx-skipped"), "{content}");
+
+        // Mirror image: new header/skipped without managed
+        // keys does not revive over a legacy tune.
+        let files = analyze_tune_conf(
+            present("# Generated by flyx-agent (profile=exit)\n# flyx-skipped: net.core.default_qdisc\n# placeholder\n"),
+            present("# Generated by flyx-agent (profile=relay)\nnet.core.somaxconn = 65535\n"),
+        );
+        assert_eq!(files.profile, "relay");
+        assert!(files.skipped_keys.is_empty(), "{:?}", files.skipped_keys);
+
+        // New file valid but headerless, legacy valid with a
+        // header: the legacy header/profile/skipped are kept
+        // (same rule as the install scripts' awk merge).
+        let files = analyze_tune_conf(
+            present("net.core.somaxconn = 65535\n"),
+            present("# Generated by flyx-agent (profile=exit)\n# flyx-skipped: net.core.default_qdisc\nnet.ipv4.tcp_fin_timeout = 15\n"),
+        );
+        assert_eq!(files.profile, "exit");
+        assert_eq!(files.skipped_keys, vec!["net.core.default_qdisc"]);
+        let content = sanitized_tune_conf_content(&files).unwrap();
+        assert!(
+            content.starts_with("# Generated by flyx-agent (profile=exit)\n"),
+            "{content}"
+        );
+        assert!(content.contains("# flyx-skipped: net.core.default_qdisc\n"));
+    }
+
+    #[test]
+    fn conflict_winner_by_mtime_legacy_only_when_clearly_newer() {
+        let present = |t: &str| ConfFileState::Present(t.to_string());
+        let new_text = "net.core.somaxconn = 65535\nnet.ipv4.tcp_fastopen = 3\n";
+        let legacy_text = "net.core.somaxconn = 4096\nnet.ipv4.tcp_fin_timeout = 15\n";
+        // Downgrade shape: legacy rewritten long after the
+        // mirror sync -> legacy conflict value wins, union
+        // keeps both sides' exclusive keys, winner is named.
+        let files = analyze_tune_conf_with_mtimes(
+            present(new_text),
+            present(legacy_text),
+            Some(1_000),
+            Some(1_000 + 3_600),
+        );
+        assert!(files.legacy_wins_conflict);
+        assert_eq!(files.conf["net.core.somaxconn"], "4096");
+        assert_eq!(files.conf["net.ipv4.tcp_fastopen"], "3");
+        assert_eq!(files.conf["net.ipv4.tcp_fin_timeout"], "15");
+        assert_eq!(files.differing_keys, vec!["net.core.somaxconn"]);
+        let desc = divergent_description(&files);
+        assert!(desc.contains("net.core.somaxconn"), "{desc}");
+        assert!(desc.contains("以旧文件为准"), "{desc}");
+        assert!(desc.contains("net.ipv4.tcp_fin_timeout"), "{desc}");
+        assert!(desc.contains("net.ipv4.tcp_fastopen"), "{desc}");
+
+        // Mirror-sync-close mtimes (legacy written just after
+        // new), equal mtimes, newer new file, and unknown
+        // mtimes all keep the new file winning.
+        for (new_m, legacy_m) in [
+            (Some(1_000), Some(1_001)),
+            (Some(1_000), Some(1_002)),
+            (Some(1_000), Some(1_000)),
+            (Some(2_000), Some(1_000)),
+            (None, Some(9_999)),
+            (Some(1_000), None),
+            (None, None),
+        ] {
+            let files = analyze_tune_conf_with_mtimes(
+                present(new_text),
+                present(legacy_text),
+                new_m,
+                legacy_m,
+            );
+            assert!(!files.legacy_wins_conflict, "{new_m:?}/{legacy_m:?}");
+            assert_eq!(files.conf["net.core.somaxconn"], "65535");
+            assert!(
+                divergent_description(&files).contains("以新文件为准"),
+                "{new_m:?}/{legacy_m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn epoch_secs_signed_like_stat_percent_y() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(system_time_epoch_secs(UNIX_EPOCH), Some(0));
+        assert_eq!(
+            system_time_epoch_secs(UNIX_EPOCH + Duration::new(1, 900_000_000)),
+            Some(1)
+        );
+        // Pre-1970 mtimes are negative, as `stat -c %Y` prints
+        // them, flooring like tv_sec: -0.5s is -1, -1.5s is -2.
+        assert_eq!(
+            system_time_epoch_secs(UNIX_EPOCH - Duration::from_secs(1)),
+            Some(-1)
+        );
+        assert_eq!(
+            system_time_epoch_secs(UNIX_EPOCH - Duration::new(0, 500_000_000)),
+            Some(-1)
+        );
+        assert_eq!(
+            system_time_epoch_secs(UNIX_EPOCH - Duration::new(1, 500_000_000)),
+            Some(-2)
+        );
+    }
+
+    #[test]
+    fn mirror_consistency_by_managed_values_not_bytes() {
+        let present = |t: &str| ConfFileState::Present(t.to_string());
+        // Header/order/spacing and `00` vs `0` differences are
+        // not divergence.
+        let files = analyze_tune_conf(
+            present("# Generated by flyx-agent (profile=relay)\nnet.ipv4.ip_forward = 00\nnet.core.somaxconn = 65535\n"),
+            present("net.core.somaxconn=65535\nnet.ipv4.ip_forward = 0\n# a comment\n"),
+        );
+        assert!(files.mirror_consistent);
+        assert!(!files.divergent());
+        assert!(files.differing_keys.is_empty());
+        // A managed key present on only one side is divergence
+        // even when shared values agree.
+        let files = analyze_tune_conf(
+            present("net.core.somaxconn = 65535\nnet.ipv4.tcp_fastopen = 3\n"),
+            present("net.core.somaxconn = 65535\n"),
+        );
+        assert!(!files.mirror_consistent);
+        assert!(files.divergent());
+        assert_eq!(files.new_only_keys, vec!["net.ipv4.tcp_fastopen"]);
+    }
+
+    #[test]
+    fn mirror_and_missing_file_warnings() {
+        let present = |t: &str| ConfFileState::Present(t.to_string());
+        // Legacy unreadable: no "mirror empty" misreport.
+        let files = analyze_tune_conf(
+            present("net.core.somaxconn = 65535\n"),
+            ConfFileState::Unreadable("Permission denied".into()),
+        );
+        assert_eq!(mirror_missing_warning(&files), None);
+        // Legacy absent/empty with a new tune: mirror warning.
+        let files = analyze_tune_conf(
+            present("net.core.somaxconn = 65535\n"),
+            ConfFileState::Absent,
+        );
+        assert!(
+            mirror_missing_warning(&files)
+                .is_some_and(|w| w.contains("缺失") && w.contains("重跑安装脚本"))
+        );
+        // Both files absent + snapshot: rerun-install warning;
+        // without a snapshot it stays silent.
+        let files = analyze_tune_conf(ConfFileState::Absent, ConfFileState::Absent);
+        assert!(
+            both_confs_missing_snapshot_warning(&files, true)
+                .is_some_and(|w| w.contains("均缺失") && w.contains("重跑安装脚本"))
+        );
+        assert_eq!(both_confs_missing_snapshot_warning(&files, false), None);
+        let files = analyze_tune_conf(present(""), ConfFileState::Absent);
+        assert_eq!(both_confs_missing_snapshot_warning(&files, true), None);
+    }
+
+    #[test]
+    fn migrate_tune_conf_mirrors_union_and_sanitizes() {
+        let dir = tune_test_dir("migrate-mirror");
+        let new_path = dir.join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        // Legacy-only tune with an unknown key: new file gets
+        // the sanitized tune and legacy becomes its mirror.
+        fs::write(
+            &legacy_path,
+            "# Generated by flyx-agent (profile=relay)\nnet.core.somaxconn = 65535\nvm.swappiness = 10\n",
+        )
+        .unwrap();
+        migrate_tune_conf_at(&new_path, &legacy_path);
+        let new_text = fs::read_to_string(&new_path).unwrap();
+        assert_eq!(new_text, fs::read_to_string(&legacy_path).unwrap());
+        assert!(new_text.contains("net.core.somaxconn = 65535"));
+        assert!(!new_text.contains("swappiness"));
+
+        // Divergent pair: union merged, new wins conflicts,
+        // both files end identical.
+        fs::write(&new_path, "net.core.somaxconn = 65535\n").unwrap();
+        fs::write(
+            &legacy_path,
+            "net.core.somaxconn = 4096\nnet.ipv4.tcp_fin_timeout = 15\n",
+        )
+        .unwrap();
+        migrate_tune_conf_at(&new_path, &legacy_path);
+        let new_text = fs::read_to_string(&new_path).unwrap();
+        assert_eq!(new_text, fs::read_to_string(&legacy_path).unwrap());
+        assert!(new_text.contains("net.core.somaxconn = 65535"));
+        assert!(new_text.contains("net.ipv4.tcp_fin_timeout = 15"));
+
+        // Comment-only new file does not block migration.
+        fs::write(&new_path, "# placeholder\n").unwrap();
+        fs::write(&legacy_path, "net.core.somaxconn = 65535\n").unwrap();
+        migrate_tune_conf_at(&new_path, &legacy_path);
+        assert_eq!(
+            fs::read_to_string(&new_path).unwrap(),
+            fs::read_to_string(&legacy_path).unwrap()
+        );
+        assert!(fs::read_to_string(&new_path)
+            .unwrap()
+            .contains("net.core.somaxconn = 65535"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_sanitizes_legacy_residue_when_managed_keys_match() {
+        // New file already holds the sanitized content and the
+        // legacy file has the same managed keys, so the pair is
+        // mirror-consistent — but the legacy file also carries
+        // an unknown key and a different header. Startup
+        // migration must still rewrite it: gating the early
+        // return on the new file alone would leave the unknown
+        // key loading at boot forever.
+        let dir = tune_test_dir("migrate-legacy-residue");
+        let new_path = dir.join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        let sanitized =
+            "# Generated by flyx-agent (profile=relay)\nnet.core.somaxconn = 65535\n";
+        // Legacy first so its mtime is not clearly newer and
+        // the new file's header stays the sanitized one.
+        fs::write(
+            &legacy_path,
+            "# Generated by flyx-agent (profile=exit)\nnet.core.somaxconn = 65535\nvm.swappiness = 10\n",
+        )
+        .unwrap();
+        fs::write(&new_path, sanitized).unwrap();
+        migrate_tune_conf_at(&new_path, &legacy_path);
+        assert_eq!(fs::read(&new_path).unwrap(), sanitized.as_bytes());
+        assert_eq!(fs::read(&legacy_path).unwrap(), sanitized.as_bytes());
+        assert!(!fs::read_to_string(&legacy_path)
+            .unwrap()
+            .contains("swappiness"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_tune_conf_failure_leaves_legacy_fallback() {
+        // New file unwritable (unit only allows legacy): the
+        // legacy tune must stay byte-identical for the old
+        // agent / rollback path.
+        let dir = tune_test_dir("migrate-fallback");
+        let new_path = dir.join("missing-dir").join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        let legacy_text = "net.core.somaxconn = 65535\nvm.swappiness = 10\n";
+        fs::write(&legacy_path, legacy_text).unwrap();
+        migrate_tune_conf_at(&new_path, &legacy_path);
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy_text);
+        assert!(!new_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_clears_unknown_key_only_residue() {
+        // No managed key anywhere, unknown keys present:
+        // startup migration clears both files (install-script
+        // merge parity) instead of leaving them loading at
+        // boot while status promises a discard.
+        let dir = tune_test_dir("migrate-unknown-only");
+        let new_path = dir.join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        fs::write(&new_path, "# Generated by flyx-agent (profile=exit)\nvm.swappiness = 10\n")
+            .unwrap();
+        fs::write(&legacy_path, "kernel.printk = 4 4 1 7\n").unwrap();
+        migrate_tune_conf_at(&new_path, &legacy_path);
+        assert_eq!(fs::read_to_string(&new_path).unwrap(), "");
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_newer_conflict_wins_and_resyncs() {
+        // Downgrade apply rewrote only the legacy file (B)
+        // after the mirror sync (A in both): on upgrade the
+        // migration must adopt B into both files, not let the
+        // stale zz mirror overwrite it.
+        let dir = tune_test_dir("migrate-legacy-newer");
+        let new_path = dir.join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        fs::write(&new_path, "net.core.somaxconn = 65535\n").unwrap();
+        fs::write(&legacy_path, "net.core.somaxconn = 4096\n").unwrap();
+        let touch = |path: &Path, secs: u64| {
+            let ok = std::process::Command::new("touch")
+                .arg("-d")
+                .arg(format!("@{secs}"))
+                .arg(path)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "touch {path:?}");
+        };
+        touch(&new_path, 1_700_000_000);
+        touch(&legacy_path, 1_700_003_600);
+        migrate_tune_conf_at(&new_path, &legacy_path);
+        let new_text = fs::read_to_string(&new_path).unwrap();
+        assert_eq!(new_text, fs::read_to_string(&legacy_path).unwrap());
+        assert!(new_text.contains("net.core.somaxconn = 4096"), "{new_text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn override_scan_lists_managed_keys_per_file() {
         let files = vec![
-            (
-                "/etc/sysctl.conf".to_string(),
-                true,
-                "net.core.somaxconn = 4096\nvm.swappiness = 10\n".to_string(),
+            override_candidate(
+                "/etc/sysctl.conf",
+                OverrideKind::SysctlConf,
+                Some((1, 100)),
+                "net.core.somaxconn = 4096\nvm.swappiness = 10\n",
             ),
-            (
-                "/etc/sysctl.d/10-user.conf".to_string(),
-                false,
-                "# net.ipv4.ip_forward = 1\nnet/ipv4/tcp_fastopen = 3\n".to_string(),
+            override_candidate(
+                "/etc/sysctl.d/10-user.conf",
+                OverrideKind::BeforeFlyx,
+                Some((1, 101)),
+                "# net.ipv4.ip_forward = 1\nnet/ipv4/tcp_fastopen = 3\n",
             ),
-            (
-                "/usr/lib/sysctl.d/50-default.conf".to_string(),
-                false,
-                "kernel.printk = 4 4 1 7\n".to_string(),
+            override_candidate(
+                "/usr/lib/sysctl.d/50-default.conf",
+                OverrideKind::BeforeFlyx,
+                Some((1, 102)),
+                "kernel.printk = 4 4 1 7\n",
             ),
         ];
         let found = scan_override_files(&files);
         assert_eq!(found.len(), 2);
-        assert!(found[0].wins_over_flyx);
+        assert_eq!(found[0].kind, OverrideKind::SysctlConf);
         assert_eq!(found[0].keys, vec!["net.core.somaxconn"]);
-        assert!(!found[1].wins_over_flyx);
+        assert_eq!(found[1].kind, OverrideKind::BeforeFlyx);
         // Slash-separated keys normalize to dotted form.
         assert_eq!(found[1].keys, vec!["net.ipv4.tcp_fastopen"]);
-        // Wins-over-FLYX is a warning; normal layering (loads
-        // before 99-flyx-tune.conf) is only a notice.
-        let (warnings, notices) = override_warnings(&found);
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("覆盖 FLYX"));
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].contains("FLYX 调优值优先"));
+    }
+
+    #[test]
+    fn override_scan_dedupes_same_inode_and_merges_aliases() {
+        // The KFC-style case: /etc/sysctl.conf and its
+        // 99-sysctl.conf symlink are one physical file and must
+        // be reported once, under the sysctl.conf classification
+        // (procps reads it last), naming both paths.
+        let text = "net.core.somaxconn = 4096\nnet.ipv4.ip_forward = 0\n";
+        let files = vec![
+            override_candidate(
+                "/etc/sysctl.conf",
+                OverrideKind::SysctlConf,
+                Some((7, 42)),
+                text,
+            ),
+            override_candidate(
+                "/etc/sysctl.d/99-sysctl.conf",
+                override_kind_for_basename("99-sysctl.conf", SYSCTL_CONF_NAME),
+                Some((7, 42)),
+                text,
+            ),
+            override_candidate(
+                "/etc/sysctl.d/99-zzz-user.conf",
+                override_kind_for_basename("99-zzz-user.conf", SYSCTL_CONF_NAME),
+                Some((7, 43)),
+                "net.ipv4.tcp_fastopen = 1\n",
+            ),
+        ];
+        let found = scan_override_files(&files);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].kind, OverrideKind::SysctlConf);
+        assert!(found[0].path.contains("/etc/sysctl.conf"), "{}", found[0].path);
+        assert!(
+            found[0].path.contains("/etc/sysctl.d/99-sysctl.conf"),
+            "{}",
+            found[0].path
+        );
+        assert!(found[0].path.contains("同一文件"), "{}", found[0].path);
+        assert_eq!(found[0].keys.len(), 2);
+        assert_eq!(found[1].kind, OverrideKind::AfterFlyx);
+
+        // Same basename content on a different inode is a
+        // different file and is not merged.
+        let files = vec![
+            override_candidate(
+                "/etc/sysctl.conf",
+                OverrideKind::SysctlConf,
+                Some((7, 42)),
+                text,
+            ),
+            override_candidate(
+                "/etc/sysctl.d/99-sysctl.conf",
+                OverrideKind::BeforeFlyx,
+                Some((7, 99)),
+                text,
+            ),
+        ];
+        assert_eq!(scan_override_files(&files).len(), 2);
+    }
+
+    #[test]
+    fn override_kind_classification_against_new_name() {
+        // 99-sysctl.conf sorts before 99-zz-flyx-tune.conf: the
+        // whole point of the rename.
+        assert_eq!(
+            override_kind_for_basename("99-sysctl.conf", SYSCTL_CONF_NAME),
+            OverrideKind::BeforeFlyx
+        );
+        assert_eq!(
+            override_kind_for_basename("10-user.conf", SYSCTL_CONF_NAME),
+            OverrideKind::BeforeFlyx
+        );
+        assert_eq!(
+            override_kind_for_basename("99-zzz-user.conf", SYSCTL_CONF_NAME),
+            OverrideKind::AfterFlyx
+        );
+        assert_eq!(
+            override_kind_for_basename("zz-user.conf", SYSCTL_CONF_NAME),
+            OverrideKind::AfterFlyx
+        );
+        // While only the legacy file is effective, classification
+        // is against the legacy name: 99-sysctl.conf sorts after
+        // it and can override at boot until migration/reapply.
+        assert_eq!(
+            override_kind_for_basename("99-sysctl.conf", LEGACY_SYSCTL_CONF_NAME),
+            OverrideKind::AfterFlyx
+        );
+        assert_eq!(
+            override_kind_for_basename("10-user.conf", LEGACY_SYSCTL_CONF_NAME),
+            OverrideKind::BeforeFlyx
+        );
+        assert_eq!(effective_conf_name(TuneConfSource::Legacy), LEGACY_SYSCTL_CONF_NAME);
+        assert_eq!(effective_conf_name(TuneConfSource::New), SYSCTL_CONF_NAME);
+        assert_eq!(effective_conf_name(TuneConfSource::None), SYSCTL_CONF_NAME);
+    }
+
+    #[test]
+    fn override_notices_never_suggest_cleanup() {
+        let files = vec![
+            override_candidate(
+                "/etc/sysctl.conf",
+                OverrideKind::SysctlConf,
+                Some((7, 42)),
+                "net.core.somaxconn = 4096\n",
+            ),
+            override_candidate(
+                "/etc/sysctl.d/99-zzz-user.conf",
+                OverrideKind::AfterFlyx,
+                Some((7, 43)),
+                "net.ipv4.tcp_fastopen = 1\n",
+            ),
+            override_candidate(
+                "/etc/sysctl.d/10-user.conf",
+                OverrideKind::BeforeFlyx,
+                Some((7, 44)),
+                "net.ipv4.tcp_fin_timeout = 60\n",
+            ),
+        ];
+        let found = scan_override_files(&files);
+
+        // Tune applied: after/sysctl.conf explain the startup
+        // reapply and the manual sysctl --system recovery, all
+        // as notices with no cleanup request.
+        let notices = override_notices(&found, true, TuneConfSource::New, false);
+        assert_eq!(notices.len(), 3);
+        for notice in &notices {
+            assert!(!notice.contains("建议清理"), "{notice}");
+        }
+        for notice in &notices[..2] {
+            assert!(notice.contains("无需清理"), "{notice}");
+            assert!(notice.contains("agent 启动时会自动重应用调优值"), "{notice}");
+            assert!(notice.contains("sysctl --system"), "{notice}");
+            assert!(
+                notice.contains("重新应用调优或重启 agent"),
+                "{notice}"
+            );
+        }
+        assert!(notices[2].contains("FLYX 调优值优先"), "{}", notices[2]);
+
+        // Tune not applied yet: wording must not claim a reapply
+        // already protects anything.
+        let notices = override_notices(&found, false, TuneConfSource::New, false);
+        assert_eq!(notices.len(), 3);
+        for notice in &notices {
+            assert!(!notice.contains("建议清理"), "{notice}");
+        }
+        for notice in &notices[..2] {
+            assert!(notice.contains("尚未应用调优"), "{notice}");
+            assert!(notice.contains("无需清理"), "{notice}");
+        }
+        assert!(notices[2].contains("应用调优后"), "{}", notices[2]);
+
+        // Legacy-effective wording names the legacy file and
+        // says 99-sysctl.conf sorts after it (boot may override
+        // first, startup reapply restores).
+        let notices = override_notices(&found, true, TuneConfSource::Legacy, false);
+        assert!(notices[0].contains("排序在旧文件 99-flyx-tune.conf 之后"), "{}", notices[0]);
+        assert!(notices[1].contains("99-flyx-tune.conf"), "{}", notices[1]);
+        assert!(notices[1].contains("开机时可能先覆盖"), "{}", notices[1]);
+
+        // Divergent tune files: every override notice must
+        // say the effective conf is the union and the startup
+        // migration + reapply enforces it (boot loading alone
+        // does not reproduce the union/winner).
+        let notices = override_notices(&found, true, TuneConfSource::New, true);
+        for notice in &notices {
+            assert!(notice.contains("受管键并集"), "{notice}");
+            assert!(notice.contains("启动时会迁移同步镜像并重应用"), "{notice}");
+        }
+    }
+
+    #[test]
+    fn persist_tune_conf_writes_new_and_mirrors_legacy() {
+        let dir = tune_test_dir("persist-new");
+        let new_path = dir.join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        fs::write(&legacy_path, "net.core.somaxconn = 4096\n").unwrap();
+        let notes = persist_tune_conf_to(
+            &new_path,
+            &legacy_path,
+            b"net.core.somaxconn = 65535\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&new_path).unwrap(),
+            "net.core.somaxconn = 65535\n"
+        );
+        // Legacy becomes a byte-identical downgrade mirror,
+        // not an empty residue.
+        assert_eq!(
+            fs::read_to_string(&legacy_path).unwrap(),
+            "net.core.somaxconn = 65535\n"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("镜像")),
+            "{notes:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_tune_conf_falls_back_to_legacy_when_new_unwritable() {
+        // Panel self-upgrade shape: the new file cannot be
+        // created/written (unit still only allows the legacy
+        // file, parent read-only), the legacy file can.
+        let dir = tune_test_dir("persist-fallback");
+        let new_path = dir.join("missing-dir").join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        fs::write(&legacy_path, "").unwrap();
+        let notes = persist_tune_conf_to(
+            &new_path,
+            &legacy_path,
+            b"net.core.somaxconn = 65535\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&legacy_path).unwrap(),
+            "net.core.somaxconn = 65535\n"
+        );
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("回退写入旧文件"), "{}", notes[0]);
+        assert!(notes[0].contains("迁移待完成"), "{}", notes[0]);
+        assert!(notes[0].contains("重跑安装脚本"), "{}", notes[0]);
+        assert!(notes[0].contains("自动重应用"), "{}", notes[0]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_tune_conf_refuses_shadowed_fallback() {
+        // A non-empty new conf that cannot be overwritten or
+        // cleared would shadow a legacy fallback write (and
+        // startup migration would clear the fallback as
+        // residue): fail instead, legacy untouched. A directory
+        // stands in for the unclearable stale file.
+        let dir = tune_test_dir("persist-shadowed");
+        let new_path = dir.join(SYSCTL_CONF_NAME);
+        fs::create_dir_all(&new_path).unwrap();
+        fs::write(new_path.join("occupant"), "x").unwrap();
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        fs::write(&legacy_path, "net.core.somaxconn = 4096\n").unwrap();
+        let err = persist_tune_conf_to(
+            &new_path,
+            &legacy_path,
+            b"net.core.somaxconn = 65535\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("遮蔽"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&legacy_path).unwrap(),
+            "net.core.somaxconn = 4096\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_tune_conf_same_inode_legacy_not_cleared() {
+        // Hardlinked new/legacy: clearing "legacy residue" would
+        // erase the just-written conf through the shared inode.
+        let dir = tune_test_dir("persist-hardlink");
+        let new_path = dir.join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        fs::write(&legacy_path, "net.core.somaxconn = 4096\n").unwrap();
+        fs::hard_link(&legacy_path, &new_path).unwrap();
+        let notes = persist_tune_conf_to(
+            &new_path,
+            &legacy_path,
+            b"net.core.somaxconn = 65535\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&new_path).unwrap(),
+            "net.core.somaxconn = 65535\n"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("同一文件")),
+            "{notes:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_tune_conf_files_clears_both_and_tolerates_missing() {
+        let dir = tune_test_dir("clear-both");
+        let new_path = dir.join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        fs::write(&new_path, "net.core.somaxconn = 65535\n").unwrap();
+        fs::write(&legacy_path, "net.core.somaxconn = 4096\n").unwrap();
+        clear_tune_conf_files_at(&new_path, &legacy_path).unwrap();
+        assert_eq!(fs::read_to_string(&new_path).unwrap(), "");
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), "");
+        // Missing files are not recreated and do not error.
+        fs::remove_file(&legacy_path).unwrap();
+        clear_tune_conf_files_at(&new_path, &legacy_path).unwrap();
+        assert!(!legacy_path.exists());
+        // Already-empty files count as cleared even when no
+        // longer writable (restore must not fail on them).
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&legacy_path, "").unwrap();
+        fs::set_permissions(&new_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&legacy_path, fs::Permissions::from_mode(0o444)).unwrap();
+        clear_tune_conf_files_at(&new_path, &legacy_path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_reapply_plan_orders_and_filters() {
+        let mut conf = BTreeMap::new();
+        for (k, v) in [
+            ("net.ipv6.conf.all.accept_ra", "2"),
+            ("net.ipv6.conf.default.accept_ra", "2"),
+            ("net.ipv6.conf.all.forwarding", "1"),
+            ("net.ipv4.ip_forward", "0"),
+            ("net.core.somaxconn", "65535"),
+            ("net.core.rmem_max", "2147483648"),
+            ("net.ipv4.tcp_fastopen", "3"),
+            ("net.ipv4.tcp_mtu_probing", "99"),
+            ("net.netfilter.nf_conntrack_max", "262144"),
+            ("kernel.core_pattern", "core"),
+        ] {
+            conf.insert(k.to_string(), v.to_string());
+        }
+        let mut runtime = HashMap::new();
+        for (k, v) in [
+            ("net.ipv6.conf.all.accept_ra", "1"),
+            ("net.ipv6.conf.default.accept_ra", "2"),
+            ("net.ipv6.conf.all.forwarding", "0"),
+            ("net.ipv4.ip_forward", "1"),
+            ("net.core.somaxconn", "4096"),
+            ("net.core.rmem_max", "212992"),
+            ("net.ipv4.tcp_fastopen", "3"),
+            ("net.ipv4.tcp_mtu_probing", "0"),
+            // nf_conntrack_max absent from the kernel.
+        ] {
+            runtime.insert(k.to_string(), v.to_string());
+        }
+
+        let plan = plan_startup_reapply(&conf, &runtime, true);
+        // accept_ra before IPv6 forwarding; only differing keys;
+        // preserved ceiling above the panel-input cap still
+        // reapplies; equal keys are no-ops.
+        assert_eq!(
+            plan.writes,
+            vec![
+                ("net.ipv6.conf.all.accept_ra".to_string(), "2".to_string()),
+                (
+                    "net.ipv6.conf.all.forwarding".to_string(),
+                    "1".to_string()
+                ),
+                ("net.core.rmem_max".to_string(), "2147483648".to_string()),
+                ("net.core.somaxconn".to_string(), "65535".to_string()),
+            ]
+        );
+        // Docker guard, illegal value, unknown key and absent
+        // kernel key are skipped with reasons, not written.
+        assert_eq!(plan.skipped.len(), 4, "{:?}", plan.skipped);
+        assert!(
+            plan.skipped.iter().any(|s| s.contains("Docker")),
+            "{:?}",
+            plan.skipped
+        );
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.contains("net.ipv4.tcp_mtu_probing")),
+            "{:?}",
+            plan.skipped
+        );
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.contains("kernel.core_pattern")),
+            "{:?}",
+            plan.skipped
+        );
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.contains("nf_conntrack_max") && s.contains("内核无此键")),
+            "{:?}",
+            plan.skipped
+        );
+
+        // Even without Docker, forwarding=0 is not written over
+        // a live 1 at startup: nft_forward runs right after and
+        // would flip it back, flapping transit traffic.
+        let plan = plan_startup_reapply(&conf, &runtime, false);
+        assert!(
+            !plan
+                .writes
+                .contains(&("net.ipv4.ip_forward".to_string(), "0".to_string())),
+            "{:?}",
+            plan.writes
+        );
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.contains("net.ipv4.ip_forward") && s.contains("抖动")),
+            "{:?}",
+            plan.skipped
+        );
+    }
+
+    #[test]
+    fn persisted_managed_entry_validation() {
+        // accept_ra is agent-managed: 0/1/2 legal, beyond is not.
+        for v in ["0", "1", "2"] {
+            assert!(
+                validate_persisted_managed_entry("net.ipv6.conf.all.accept_ra", v).is_ok(),
+                "{v}"
+            );
+        }
+        assert!(validate_persisted_managed_entry("net.ipv6.conf.all.accept_ra", "3").is_err());
+        // BBR reapplies even when the module is not loaded yet
+        // (no available-list gate; the write autoloads it).
+        assert!(
+            validate_persisted_managed_entry("net.ipv4.tcp_congestion_control", "bbr").is_ok()
+        );
+        assert!(
+            validate_persisted_managed_entry("net.ipv4.tcp_congestion_control", "bbr extra")
+                .is_err()
+        );
+        // Preserved host ceilings above panel-input caps are
+        // legal persisted values; absurd magnitudes are not.
+        assert!(validate_persisted_managed_entry("net.core.rmem_max", "2147483648").is_ok());
+        assert!(
+            validate_persisted_managed_entry("net.core.rmem_max", "1099511627776").is_err()
+        );
+        assert!(
+            validate_persisted_managed_entry(
+                "net.ipv4.tcp_rmem",
+                "4096 131072 2147483648"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_persisted_managed_entry("net.ipv4.tcp_rmem", "2147483648 131072 4096")
+                .is_err()
+        );
+        // Unknown keys and out-of-range switches are rejected.
+        assert!(validate_persisted_managed_entry("kernel.core_pattern", "core").is_err());
+        assert!(validate_persisted_managed_entry("net.ipv4.ip_forward", "999").is_err());
+        assert!(validate_persisted_managed_entry("net.core.default_qdisc", "fq").is_ok());
+        assert!(
+            validate_persisted_managed_entry("net.core.default_qdisc", "whatever").is_err()
+        );
     }
 
     #[test]
@@ -2278,6 +4692,126 @@ mod tests {
             ]
         );
         assert!(parse_skipped_marker("net.core.somaxconn = 1\n").is_empty());
+    }
+
+
+    #[test]
+    fn startup_reapply_accept_ra_docker_guard_and_per_interface_condition() {
+        let mut conf = BTreeMap::new();
+        conf.insert("net.ipv6.conf.all.accept_ra".into(), "0".into());
+        conf.insert("net.ipv6.conf.all.forwarding".into(), "0".into());
+        let mut runtime = HashMap::new();
+        runtime.insert("net.ipv6.conf.all.accept_ra".into(), "2".into());
+        runtime.insert("net.ipv6.conf.all.forwarding".into(), "1".into());
+        // Docker present: accept_ra=0 and forwarding=0 both held.
+        let plan = plan_startup_reapply(&conf, &runtime, true);
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert_eq!(plan.skipped.len(), 2, "{:?}", plan.skipped);
+        // No Docker: accept_ra=0 writes, forwarding=0 still held
+        // (nft forwarding may own it).
+        let plan = plan_startup_reapply(&conf, &runtime, false);
+        assert_eq!(
+            plan.writes,
+            vec![("net.ipv6.conf.all.accept_ra".to_string(), "0".to_string())]
+        );
+
+        // Per-interface ensure is unconditional when forwarding
+        // is persisted on with accept_ra=2 (all or default).
+        let mut conf = BTreeMap::new();
+        conf.insert("net.ipv6.conf.all.forwarding".into(), "1".into());
+        conf.insert("net.ipv6.conf.default.accept_ra".into(), "2".into());
+        assert!(should_ensure_per_interface_accept_ra(&conf));
+        conf.insert("net.ipv6.conf.default.accept_ra".into(), "1".into());
+        assert!(!should_ensure_per_interface_accept_ra(&conf));
+        conf.insert("net.ipv6.conf.all.accept_ra".into(), "2".into());
+        conf.insert("net.ipv6.conf.all.forwarding".into(), "0".into());
+        assert!(!should_ensure_per_interface_accept_ra(&conf));
+
+        // Non-canonical zero/one spellings judge by value:
+        // forwarding=00 is held like 0, forwarding=01 with
+        // accept_ra=02 still ensures per-interface accept_ra.
+        let mut conf = BTreeMap::new();
+        conf.insert("net.ipv4.ip_forward".into(), "00".into());
+        conf.insert("net.ipv6.conf.all.forwarding".into(), "00".into());
+        conf.insert("net.ipv6.conf.all.accept_ra".into(), "00".into());
+        let mut runtime = HashMap::new();
+        runtime.insert("net.ipv4.ip_forward".into(), "1".into());
+        runtime.insert("net.ipv6.conf.all.forwarding".into(), "1".into());
+        runtime.insert("net.ipv6.conf.all.accept_ra".into(), "2".into());
+        let plan = plan_startup_reapply(&conf, &runtime, true);
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert_eq!(plan.skipped.len(), 3, "{:?}", plan.skipped);
+        conf.insert("net.ipv6.conf.all.forwarding".into(), "01".into());
+        conf.insert("net.ipv6.conf.all.accept_ra".into(), "02".into());
+        assert!(should_ensure_per_interface_accept_ra(&conf));
+        assert!(is_zero_value("00") && !is_zero_value("01"));
+        assert!(is_nonzero_value("01") && !is_nonzero_value("00"));
+    }
+
+    #[test]
+    fn persist_mirror_failure_and_double_failure_advice() {
+        // Mirror target is a directory: new file still lands,
+        // failure is a note with cause-specific advice.
+        let dir = tune_test_dir("persist-mirror-fail");
+        let new_path = dir.join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        fs::create_dir_all(&legacy_path).unwrap();
+        let notes = persist_tune_conf_to(
+            &new_path,
+            &legacy_path,
+            b"net.core.somaxconn = 65535\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&new_path).unwrap(),
+            "net.core.somaxconn = 65535\n"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("镜像失败") && n.contains("符号链接/非普通文件")),
+            "{notes:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Both writes fail: error names both and tells the
+        // operator to re-run the install script.
+        let dir = tune_test_dir("persist-double-fail");
+        let new_path = dir.join("missing-a").join(SYSCTL_CONF_NAME);
+        let legacy_path = dir.join("missing-b").join(LEGACY_SYSCTL_CONF_NAME);
+        let err = persist_tune_conf_to(
+            &new_path,
+            &legacy_path,
+            b"net.core.somaxconn = 65535\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("亦失败"), "{err}");
+        assert!(err.contains("重跑安装脚本"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tune_conf_write_refuses_third_hardlink() {
+        // nlink > 1 to a file that is not the other tune conf:
+        // writing through this name would clobber that file.
+        let dir = tune_test_dir("write-nlink");
+        let path = dir.join(SYSCTL_CONF_NAME);
+        let other = dir.join("other.conf");
+        fs::write(&path, "net.core.somaxconn = 4096\n").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        assert!(write_tune_conf_in_place(&path, b"net.core.somaxconn = 65535\n").is_err());
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            "net.core.somaxconn = 4096\n"
+        );
+        // Clearing a non-empty third-hardlinked file also fails
+        // instead of truncating the shared inode.
+        let legacy_path = dir.join(LEGACY_SYSCTL_CONF_NAME);
+        fs::write(&legacy_path, "").unwrap();
+        assert!(clear_tune_conf_files_at(&path, &legacy_path).is_err());
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            "net.core.somaxconn = 4096\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
