@@ -2492,7 +2492,6 @@ export default function NodePage({
                       {
                         key: "iperf",
                         label: "带宽测试",
-                        disabled: !online,
                         onPress: () => setIperfNode(node),
                       },
                       {
