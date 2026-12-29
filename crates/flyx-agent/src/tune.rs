@@ -653,6 +653,25 @@ pub fn get_tune_status() -> serde_json::Value {
     build_tune_status(Vec::new(), false, &[])
 }
 
+/// BBR missing from the available list usually just means the
+/// tcp_bbr module is not loaded yet: writing
+/// tcp_congestion_control=bbr autoloads it, so the status warning
+/// must not claim the kernel lacks BBR or that apply will skip the
+/// key. When the last apply already skipped the key, the skipped
+/// warning above carries the reason — do not report BBR twice.
+fn bbr_unavailable_warning(bbr_available: bool, skipped_keys: &[String]) -> Option<String> {
+    if bbr_available
+        || skipped_keys
+            .iter()
+            .any(|k| k == "net.ipv4.tcp_congestion_control")
+    {
+        return None;
+    }
+    Some(
+        "当前未加载 BBR（可用列表无 bbr），应用调优时将尝试加载，失败则保留现值".to_string(),
+    )
+}
+
 /// `skipped_detail` carries the apply-time skip reasons
 /// (unwritable / algorithm rejected); a later status read only
 /// has the persisted marker keys, so the warning lists keys then.
@@ -727,7 +746,7 @@ fn build_tune_status(
     };
 
     // Warnings need action (drift, skipped keys, a file that wins
-    // over FLYX at boot, unwritable /proc, no BBR, corrupt
+    // over FLYX at boot, unwritable /proc, BBR not loaded, corrupt
     // snapshot, Docker forwarding conflict, hashsize ratio);
     // notices are informational state the user should know but
     // that does not block or undo the tune (normal sysctl
@@ -753,11 +772,8 @@ fn build_tune_status(
                 .to_string(),
         );
     }
-    if !bbr_available {
-        warnings.push(
-            "当前内核未提供 BBR 拥塞控制（tcp_available_congestion_control 无 bbr），应用调优时该键将被跳过并保留现值"
-                .to_string(),
-        );
+    if let Some(warning) = bbr_unavailable_warning(bbr_available, &skipped_keys) {
+        warnings.push(warning);
     }
     if !drift.is_empty() {
         warnings.push(format!(
@@ -1194,21 +1210,18 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
             Err(reason) => skipped.push(format!("{key}（{reason}）")),
         }
     }
-    // BBR absent from the available list would fail the write with
-    // EINVAL; skip it up front with the reason instead.
-    if writable_params
-        .get("net.ipv4.tcp_congestion_control")
-        .is_some_and(|v| v == "bbr")
-    {
-        let avail = fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
-            .unwrap_or_default();
-        if !avail.is_empty() && !avail.split_whitespace().any(|a| a == "bbr") {
-            writable_params.remove("net.ipv4.tcp_congestion_control");
-            skipped.push(
-                "net.ipv4.tcp_congestion_control（内核未提供 bbr，保留现值）".to_string(),
-            );
-        }
-    }
+    // Algorithm keys (tcp_congestion_control=bbr,
+    // default_qdisc=fq) are deliberately NOT pre-skipped when the
+    // module is unloaded: bbr absent from
+    // tcp_available_congestion_control (or sch_fq unloaded) is the
+    // normal not-yet-loaded state, and the write itself triggers
+    // the kernel's module autoload (request_module tcp_bbr /
+    // sch_fq). Pre-skipping on the available list would never
+    // attempt the write, so autoload could never happen. A write
+    // the kernel still rejects (module not built, autoload
+    // disabled) lands in algorithm_skipped below: current value
+    // kept, key not persisted, partial reported, other keys not
+    // rolled back.
     if writable_params.is_empty() {
         return Err(format!(
             "所有调优参数均不可写，未做任何改动：{}",
@@ -1373,9 +1386,11 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
                 ) =>
             {
                 // Algorithm keys can pass the open precheck yet be
-                // rejected (module not loaded / not built). Skip
-                // with the reason and keep them out of the conf;
-                // the rest of the tune is still valid.
+                // rejected even after the write's module-autoload
+                // attempt (module not built / autoload disabled).
+                // Skip with the reason and keep them out of the
+                // conf; the rest of the tune is still valid and is
+                // not rolled back for an algorithm-key failure.
                 algorithm_skipped.push(format!("{key}={value}（{e}，保留现值）"));
             }
             Err(e) => {
@@ -2263,5 +2278,32 @@ mod tests {
             ]
         );
         assert!(parse_skipped_marker("net.core.somaxconn = 1\n").is_empty());
+    }
+
+    #[test]
+    fn bbr_warning_dedupes_against_skipped_key() {
+        // Module not loaded yet: warn once, with the autoload
+        // wording — never "kernel does not provide BBR / will skip".
+        let warning = bbr_unavailable_warning(false, &[]).expect("warning when bbr unloaded");
+        assert!(warning.contains("当前未加载 BBR"), "{warning}");
+        assert!(warning.contains("应用调优时将尝试加载"), "{warning}");
+        assert!(warning.contains("失败则保留现值"), "{warning}");
+        // Last apply already skipped the key: the skipped warning
+        // carries the reason, no second BBR warning.
+        assert_eq!(
+            bbr_unavailable_warning(
+                false,
+                &["net.ipv4.tcp_congestion_control".to_string()]
+            ),
+            None
+        );
+        // An unrelated skipped key does not suppress the warning.
+        assert!(bbr_unavailable_warning(false, &["net.core.default_qdisc".to_string()]).is_some());
+        // Loaded: no warning regardless of skipped state.
+        assert_eq!(bbr_unavailable_warning(true, &[]), None);
+        assert_eq!(
+            bbr_unavailable_warning(true, &["net.ipv4.tcp_congestion_control".to_string()]),
+            None
+        );
     }
 }
