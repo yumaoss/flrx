@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v4.3.29 (2026-12-29)
 
 - 高级配置（advanced extra）sing-box keep-alive 字段第十二轮对齐（P2 两项，保存/渲染拒绝、预检 sync-block，字段形态以 sing-box 官方结构体为准）：`tcp_keep_alive_count` 经核官方 ListenOptions 与 DialerOptions 均无此字段（此前误作 listen 字段放行并加 1.13 门），从 listen 白名单/类型表/版本门移除——普通入站与 WireGuard 写它均保存/渲染拒绝，存量行预检 sync-block，需删除；普通入站 listen 侧 `tcp_keep_alive_interval` 补 1.11 版本门（1.10 及以下节点预检 sync-block 并指明升级到 sing-box 1.11 或删除字段，1.11 起放行），WireGuard dial 侧维持 1.13 门不变
 - 高级配置（advanced extra）sing-box WireGuard dial-only 字段版本门第十一轮对齐（P2 一项，预检 sync-block/渲染拒绝）：WG endpoint 的 dial-only 字段 `bind_interface`/`routing_mark`/`reuse_addr`/`connect_timeout`/`inet4_bind_address`/`inet6_bind_address`/`network_strategy`/`network_type`/`fallback_network_type`/`fallback_delay` 并入 1.11 endpoint 版本门——1.10 及以下节点渲染 legacy inbound、严格解码拒绝这些字段，此前无门会同步到旧内核才失败，现在预检 sync-block 并指明升级到 sing-box 1.11 或删除字段，1.11 起放行。已有更高版本门的 WG 字段（`netns`/`domain_resolver` 1.12、`disable_tcp_keep_alive`/`tcp_keep_alive`/`bind_address_no_port`/`tcp_keep_alive_interval` 1.13、`udp_mapping`/`udp_filtering`/`udp_nat_max` 1.14）不受影响、不重复报 1.11 门；legacy inbound 本就带有的共享字段（`tcp_fast_open`/`tcp_multi_path`/`udp_fragment`/`udp_timeout`/`mtu`）不加门，普通入站 `bind_interface`/`routing_mark`/`reuse_addr` 的 1.12 listen 门不变。经核官方结构体，`domain_resolver.remove_client_subnet`（及 `speculative`）是 DNS rule action 字段、不在 `domain_resolver`（DomainResolveOptions）字段表内，继续保存/渲染拒绝、存量行预检 sync-block，需删除
