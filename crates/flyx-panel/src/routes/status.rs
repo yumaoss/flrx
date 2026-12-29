@@ -341,13 +341,23 @@ fn load_ping_history(
     };
     // Identity is point_id for dual-written rows; legacy NULL rows
     // group by name. Display metadata comes from the stored point.
+    // Group by identity only: (point_id, bucket), with the name
+    // joining the key solely for legacy NULL point_id rows. A
+    // renamed point must not split one bucket into two rows of
+    // the same series; the display name is the newest stored one.
     let sql = format!(
-        "SELECT h.point_id, h.point_name, (h.checked_at / ?3) * ?3 AS bucket_ts,
+        "SELECT h.point_id,
+                (SELECT h2.point_name FROM node_latency_history h2
+                 WHERE h2.point_id IS h.point_id
+                   AND (h.point_id IS NOT NULL OR h2.point_name = h.point_name)
+                 ORDER BY h2.checked_at DESC, h2.id DESC LIMIT 1),
+                (h.checked_at / ?3) * ?3 AS bucket_ts,
                 AVG(CASE WHEN h.ok != 0 THEN h.latency_ms END), AVG(h.loss_pct)
          FROM node_latency_history h JOIN node n ON n.id = h.node_id
          WHERE n.status_visible = 1 AND (?1 = 0 OR h.node_id = ?1) AND h.checked_at >= ?2{hidden_filter}
-         GROUP BY h.point_id, h.point_name, bucket_ts
-         ORDER BY bucket_ts ASC, h.point_name ASC LIMIT 8192"
+         GROUP BY h.point_id,
+                  CASE WHEN h.point_id IS NULL THEN h.point_name END, bucket_ts
+         ORDER BY bucket_ts ASC, 2 ASC LIMIT 8192"
     );
     let rows: Vec<(Option<i64>, String, i64, Option<f64>, f64)> = conn
         .prepare(&sql)
@@ -3043,6 +3053,31 @@ mod tests {
         // Aggregate (node=0) still excludes invisible and hidden nodes.
         let all = load_ping_history(&conn, 0, &hidden, 0, 60_000);
         assert_eq!(all[0]["samples"][0]["ms"], json!(15.0));
+    }
+
+    #[test]
+    fn ping_history_renamed_point_stays_one_bucket() {
+        let conn = latency_conn();
+        // Same point_id, renamed mid-bucket: one averaged sample,
+        // not two rows of the same series at the same t.
+        conn.execute_batch(
+            "INSERT INTO node_latency_history
+                (node_id, point_id, point_name, latency_ms, loss_pct, ok, checked_at)
+             VALUES (1, 7, '旧名', 10.0, 0.0, 1, 61000),
+                    (1, 7, '新名', 20.0, 0.0, 1, 62000),
+                    (1, NULL, '旧名', 99.0, 0.0, 1, 61000);",
+        )
+        .unwrap();
+        let points = load_ping_history(&conn, 1, &HashSet::new(), 0, 60_000);
+        assert_eq!(points.len(), 2, "{points:?}");
+        let by_id = points.iter().find(|p| p["pointId"] == 7).unwrap();
+        assert_eq!(by_id["name"], "新名");
+        let samples = by_id["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0]["ms"], json!(15.0));
+        // Legacy NULL row groups by name as its own series.
+        let legacy = points.iter().find(|p| p["pointId"].is_null()).unwrap();
+        assert_eq!(legacy["samples"][0]["ms"], json!(99.0));
     }
 
     #[test]
