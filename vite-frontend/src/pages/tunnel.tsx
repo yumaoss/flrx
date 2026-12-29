@@ -475,6 +475,7 @@ export default function TunnelPage({
       ipPreference: tunnel.ipPreference || "",
       probeTargetHost: tunnel.probeTargetHost || "",
       probeTargetPort: tunnel.probeTargetPort || 0,
+      hopSourceRestrict: tunnel.hopSourceRestrict ?? 1,
       status: tunnel.status,
     });
     setErrors({});

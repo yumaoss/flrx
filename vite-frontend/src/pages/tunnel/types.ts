@@ -45,6 +45,7 @@ export interface Tunnel {
   ipPreference?: string;
   probeTargetHost?: string;
   probeTargetPort?: number;
+  hopSourceRestrict?: number; // 0=关闭 1=自动 2=强制
   bestExitState?: BestExitState;
   status: number;
   createdTime: string;
@@ -74,6 +75,7 @@ export interface TunnelForm {
   ipPreference: string;
   probeTargetHost?: string;
   probeTargetPort?: number;
+  hopSourceRestrict: number;
   status: number;
 }
 

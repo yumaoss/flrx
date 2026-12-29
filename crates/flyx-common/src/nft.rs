@@ -38,6 +38,92 @@ pub const MAX_NFT_FORWARD_RULES: usize = 4096;
 /// Upper bound on landing targets per forward (multi-target strategy).
 pub const MAX_FORWARD_TARGETS: usize = 8;
 
+/// Upper bound on allowed-source entries per forward rule (previous
+/// hop's registered addresses). Far above realistic multi-IP nodes
+/// while keeping the rendered saddr set bounded.
+pub const MAX_ALLOWED_SOURCES: usize = 128;
+
+/// Parse one allowed-source entry (IP literal or CIDR) into
+/// `(network address, prefix)`. IPv4-mapped IPv6 collapses to IPv4,
+/// host bits are masked off, a full-length prefix means a plain IP.
+/// `/0` is rejected: it would silently allow every source, which is
+/// never a node's registered address.
+fn parse_allowed_source(raw: &str) -> Option<(IpAddr, Option<u32>)> {
+    let v = raw.trim();
+    if v.is_empty() || v.len() > 64 {
+        return None;
+    }
+    // Accept bracketed IPv6, with or without a prefix: [::1], [2001:db8::]/32.
+    let v = if let Some(rest) = v.strip_prefix('[') {
+        let (inner, tail) = rest.split_once(']')?;
+        if tail.is_empty() {
+            inner.to_string()
+        } else if let Some(prefix) = tail.strip_prefix('/') {
+            format!("{inner}/{prefix}")
+        } else {
+            return None;
+        }
+    } else {
+        v.to_string()
+    };
+    let (addr_raw, prefix_raw) = match v.split_once('/') {
+        Some((a, p)) => (a.trim(), Some(p.trim())),
+        None => (v.as_str(), None),
+    };
+    let mut ip: IpAddr = addr_raw.parse().ok()?;
+    let mut prefix: Option<u32> = match prefix_raw {
+        Some(p) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(p.parse().ok()?)
+        }
+        None => None,
+    };
+    if let IpAddr::V6(v6) = ip {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            ip = IpAddr::V4(v4);
+            if let Some(p) = prefix {
+                // ::ffff:a.b.c.d/120 == a.b.c.d/24; anything shorter
+                // spans beyond the mapped range and is not a v4 net.
+                prefix = Some(p.checked_sub(96)?);
+            }
+        }
+    }
+    let max_prefix = if ip.is_ipv6() { 128 } else { 32 };
+    match prefix {
+        None => Some((ip, None)),
+        Some(0) => None,
+        Some(p) if p > max_prefix => None,
+        Some(p) if p == max_prefix => Some((ip, None)),
+        Some(p) => {
+            let masked = match ip {
+                IpAddr::V4(v4) => {
+                    let mask = u32::MAX << (32 - p);
+                    IpAddr::V4((u32::from(v4) & mask).into())
+                }
+                IpAddr::V6(v6) => {
+                    let mask = u128::MAX << (128 - p);
+                    IpAddr::V6((u128::from(v6) & mask).into())
+                }
+            };
+            Some((masked, Some(p)))
+        }
+    }
+}
+
+/// Canonical string form of an allowed-source entry (`1.2.3.4`,
+/// `10.0.0.0/24`, `2001:db8::/32`), or `None` when the entry is not
+/// a valid IP/CIDR. The panel builds restriction sets with this so
+/// what it sends is exactly what the agent validates and renders.
+pub fn normalize_allowed_source(raw: &str) -> Option<String> {
+    let (ip, prefix) = parse_allowed_source(raw)?;
+    Some(match prefix {
+        Some(p) => format!("{ip}/{p}"),
+        None => ip.to_string(),
+    })
+}
+
 /// Is `raw` a valid egress selector: an IP literal (SNAT source) or an
 /// interface name the agent resolves to that interface's primary IP?
 pub fn valid_egress_selector(raw: &str) -> bool {
@@ -155,6 +241,31 @@ pub fn validate_forward_plan(plan: &NftForwardPlan) -> Result<()> {
                 rule.protocols
             );
         }
+        if rule.allowed_sources.len() > MAX_ALLOWED_SOURCES {
+            bail!(
+                "转发 {} allowed_sources 数量 {} 超过上限 {}",
+                rule.forward_id,
+                rule.allowed_sources.len(),
+                MAX_ALLOWED_SOURCES
+            );
+        }
+        let mut seen_sources = BTreeSet::new();
+        for src in &rule.allowed_sources {
+            let Some(canon) = normalize_allowed_source(src) else {
+                bail!(
+                    "转发 {} allowed_sources 含非法 IP/CIDR: {:?}",
+                    rule.forward_id,
+                    src
+                );
+            };
+            if !seen_sources.insert(canon) {
+                bail!(
+                    "转发 {} allowed_sources 含重复项: {:?}",
+                    rule.forward_id,
+                    src
+                );
+            }
+        }
         let bind = bind_key(&rule.bind_ip)
             .ok_or_else(|| anyhow!("转发 {} bind_ip 不合法: {}", rule.forward_id, rule.bind_ip))?;
         for proto in &protos {
@@ -185,15 +296,25 @@ pub fn rule_hash(rule: &NftForwardRule) -> String {
         .map(|t| format!("{}:{}", t.host.trim(), t.port))
         .collect::<Vec<_>>()
         .join(",");
+    // Canonical + sorted so entry order/spelling cannot churn the
+    // hash, but any real restriction change does.
+    let sources: Vec<String> = rule
+        .allowed_sources
+        .iter()
+        .map(|s| normalize_allowed_source(s).unwrap_or_else(|| s.trim().to_string()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let raw = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}",
         rule.forward_id,
         rule.in_port,
         rule.bind_ip.trim(),
         targets,
         normalized_strategy(&rule.strategy),
         protos.join(","),
-        rule.paused
+        rule.paused,
+        sources.join(",")
     );
     sha256_hex(raw.as_bytes())
 }
@@ -344,6 +465,38 @@ fn dnat_target_expr(strategy: &str, group: &[(IpAddr, u16)]) -> String {
     )
 }
 
+/// Source-address match for one (rule, target family). Packet family
+/// equals target family in this design (no NAT64: `daddr_match`
+/// already pins the family), so the saddr set is the allowed sources
+/// of that family. `Some("")` = unrestricted; `None` = restricted
+/// but no allowed source of this family, so this family's DNAT must
+/// not render at all (fail-closed: the previous hop can only arrive
+/// from its registered addresses, and none of them is this family).
+/// Invalid entries are dropped here; `validate_forward_plan` rejects
+/// them before an external plan reaches rendering.
+fn saddr_match(rule: &NftForwardRule, target_v6: bool) -> Option<String> {
+    if rule.allowed_sources.is_empty() {
+        return Some(String::new());
+    }
+    let entries: Vec<String> = rule
+        .allowed_sources
+        .iter()
+        .filter_map(|s| parse_allowed_source(s))
+        .filter(|(ip, _)| ip.is_ipv6() == target_v6)
+        .map(|(ip, prefix)| match prefix {
+            Some(p) => format!("{ip}/{p}"),
+            None => ip.to_string(),
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let family = if target_v6 { "ip6" } else { "ip" };
+    Some(format!("{family} saddr {{ {} }} ", entries.join(", ")))
+}
+
 pub fn render_forward_table(plan: &NftForwardPlan) -> String {
     let rules = sorted_rules(&plan.rules);
     // (rule, resolved targets); paused rules render no DNAT/counters
@@ -381,6 +534,12 @@ pub fn render_forward_table(plan: &NftForwardPlan) -> String {
                 let Some(bind_match) = daddr_match(plan, rule, &proto, target_v6) else {
                     continue;
                 };
+                // Source restriction: skip this family's DNAT when
+                // the previous hop has no registered source of the
+                // family (fail-closed per family).
+                let Some(saddr) = saddr_match(rule, target_v6) else {
+                    continue;
+                };
                 let family = if target_v6 { "ip6" } else { "ip" };
                 let comment = counter_comment(
                     rule.forward_id,
@@ -389,7 +548,7 @@ pub fn render_forward_table(plan: &NftForwardPlan) -> String {
                     &plan.generation,
                 );
                 out.push_str(&format!(
-                    "    {bind_match}{proto} dport {} counter ct mark set {FLYX_DNAT_MARK} dnat {family} to {} comment \"{comment}\"\n",
+                    "    {bind_match}{saddr}{proto} dport {} counter ct mark set {FLYX_DNAT_MARK} dnat {family} to {} comment \"{comment}\"\n",
                     rule.in_port,
                     dnat_target_expr(strategy, &group)
                 ));
@@ -772,6 +931,7 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: false,
                     allow_private_target: true,
+                    allowed_sources: Vec::new(),
                     targets: Vec::new(),
                     strategy: String::new(),
                 },
@@ -784,6 +944,7 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: false,
                     allow_private_target: true,
+                    allowed_sources: Vec::new(),
                     targets: Vec::new(),
                     strategy: String::new(),
                 },
@@ -796,6 +957,7 @@ mod tests {
                     protocols: vec!["udp".into(), "tcp".into()],
                     paused: false,
                     allow_private_target: true,
+                    allowed_sources: Vec::new(),
                     targets: Vec::new(),
                     strategy: String::new(),
                 },
@@ -828,6 +990,7 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: true,
                     allow_private_target: true,
+                    allowed_sources: Vec::new(),
                     targets: Vec::new(),
                     strategy: String::new(),
                 },
@@ -840,6 +1003,7 @@ mod tests {
                     protocols: vec!["tcp".into()],
                     paused: false,
                     allow_private_target: true,
+                    allowed_sources: Vec::new(),
                     targets: Vec::new(),
                     strategy: String::new(),
                 },
@@ -902,6 +1066,7 @@ mod tests {
             protocols: vec!["tcp".into()],
             paused: false,
             allow_private_target: true,
+            allowed_sources: Vec::new(),
             targets: Vec::new(),
             strategy: String::new(),
         }
@@ -1063,6 +1228,129 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         assert!(parse_multi_target(&many).is_err());
+    }
+
+    #[test]
+    fn render_allowed_sources_per_family() {
+        let mut rule = valid_rule(1, 10000);
+        rule.target_host = "10.0.0.2".into();
+        rule.targets = vec![
+            crate::protocol::NftTarget { host: "10.0.0.2".into(), port: 443 },
+            crate::protocol::NftTarget { host: "2001:db8::2".into(), port: 443 },
+        ];
+        rule.allowed_sources = vec![
+            "192.0.2.1".into(),
+            "198.51.100.9/24".into(), // host bits masked in render
+            "2001:db8:1::5".into(),
+            "2001:db8:2::/48".into(),
+        ];
+        let plan = NftForwardPlan {
+            generation: "g".into(),
+            node_id: 1,
+            rules: vec![rule],
+            ..Default::default()
+        };
+        assert!(validate_forward_plan(&plan).is_ok());
+        let rendered = render_forward_table(&plan);
+        assert!(
+            rendered.contains(
+                "meta nfproto ipv4 fib daddr type local ip saddr { 192.0.2.1, 198.51.100.0/24 } tcp dport 10000 counter"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "meta nfproto ipv6 fib daddr type local ip6 saddr { 2001:db8:1::5, 2001:db8:2::/48 } tcp dport 10000 counter"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn render_allowed_sources_fail_closed_per_family() {
+        // Only IPv4 sources registered: the IPv6 target family gets
+        // no DNAT at all (previous hop cannot arrive over IPv6),
+        // while IPv4 stays restricted and counters still render.
+        let mut rule = valid_rule(1, 10000);
+        rule.targets = vec![
+            crate::protocol::NftTarget { host: "10.0.0.2".into(), port: 443 },
+            crate::protocol::NftTarget { host: "2001:db8::2".into(), port: 443 },
+        ];
+        rule.allowed_sources = vec!["192.0.2.1".into()];
+        let plan = NftForwardPlan {
+            generation: "g".into(),
+            node_id: 1,
+            rules: vec![rule],
+            ..Default::default()
+        };
+        let rendered = render_forward_table(&plan);
+        assert!(rendered.contains("ip saddr { 192.0.2.1 } tcp dport 10000"), "{rendered}");
+        assert!(!rendered.contains("dnat ip6"), "{rendered}");
+        // Counter chains unchanged.
+        assert!(rendered.contains("ip6 daddr 2001:db8::2 tcp dport 443 counter"), "{rendered}");
+    }
+
+    #[test]
+    fn validate_allowed_sources_and_hash() {
+        let plan = |rules: Vec<NftForwardRule>| NftForwardPlan {
+            generation: "g".into(),
+            node_id: 1,
+            rules,
+            ..Default::default()
+        };
+        let mut r = valid_rule(1, 1000);
+        for bad in [
+            "example.com",
+            "1.2.3.4/33",
+            "2001:db8::1/129",
+            "0.0.0.0/0",
+            "::/0",
+            "1.2.3.4/-1",
+            "1.2.3.4/24/25",
+            "",
+        ] {
+            r.allowed_sources = vec![bad.into()];
+            assert!(validate_forward_plan(&plan(vec![r.clone()])).is_err(), "{bad}");
+        }
+        // Duplicate after canonicalization (mapped + masked forms).
+        r.allowed_sources = vec!["192.0.2.1".into(), "::ffff:192.0.2.1".into()];
+        assert!(validate_forward_plan(&plan(vec![r.clone()])).is_err());
+        r.allowed_sources = vec!["10.0.0.9/24".into(), "10.0.0.0/24".into()];
+        assert!(validate_forward_plan(&plan(vec![r.clone()])).is_err());
+        // Over the entry cap.
+        r.allowed_sources = (0..=MAX_ALLOWED_SOURCES)
+            .map(|i| format!("10.{}.{}.1", i / 256, i % 256))
+            .collect();
+        assert!(validate_forward_plan(&plan(vec![r.clone()])).is_err());
+
+        // Hash: restriction changes it, order/spelling does not.
+        let base = valid_rule(1, 1000);
+        let mut a = base.clone();
+        a.allowed_sources = vec!["192.0.2.1".into(), "10.0.0.9/24".into()];
+        let mut b = base.clone();
+        b.allowed_sources = vec!["10.0.0.0/24".into(), "::ffff:192.0.2.1".into()];
+        assert_ne!(rule_hash(&base), rule_hash(&a));
+        assert_eq!(rule_hash(&a), rule_hash(&b));
+    }
+
+    #[test]
+    fn allowed_sources_serde_compat() {
+        // Old panel payload (no field) defaults to unrestricted;
+        // empty set is not serialized (old agents see no change).
+        let rule: NftForwardRule = serde_json::from_value(serde_json::json!({
+            "forward_id": 1,
+            "in_port": 1000,
+            "target_host": "10.0.0.2",
+            "target_port": 443
+        }))
+        .unwrap();
+        assert!(rule.allowed_sources.is_empty());
+        let v = serde_json::to_value(&rule).unwrap();
+        assert!(v.get("allowed_sources").is_none(), "{v}");
+        let mut restricted = rule;
+        restricted.allowed_sources = vec!["192.0.2.1".into()];
+        let v = serde_json::to_value(&restricted).unwrap();
+        assert_eq!(v["allowed_sources"], serde_json::json!(["192.0.2.1"]));
     }
 
     #[test]

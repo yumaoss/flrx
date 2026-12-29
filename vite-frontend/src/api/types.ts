@@ -36,6 +36,7 @@ export interface TunnelApiItem {
   ipPreference?: string;
   probeTargetHost?: string;
   probeTargetPort?: number;
+  hopSourceRestrict?: number;
   inNodeId?: TunnelChainNodePayload[];
   outNodeId?: TunnelChainNodePayload[];
   chainNodes?: TunnelChainNodePayload[][];
@@ -278,6 +279,7 @@ export interface TunnelMutationPayload {
   ipPreference?: string;
   probeTargetHost?: string;
   probeTargetPort?: number;
+  hopSourceRestrict?: number;
   inNodeId?: TunnelChainNodePayload[];
   outNodeId?: TunnelChainNodePayload[];
   chainNodes?: TunnelChainNodePayload[][];

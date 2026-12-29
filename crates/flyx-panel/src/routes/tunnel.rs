@@ -17,14 +17,30 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::time::Duration;
 
-type TunnelExistingRow = (i64, f64, i64, i64, String, String, String, i64);
+type TunnelExistingRow = (i64, f64, i64, i64, String, String, String, i64, i64);
+
+/// Parse/validate the tri-state intermediate-hop source restriction
+/// (0=off escape hatch, 1=auto default, 2=force incl. external
+/// previous hop). `None` = field absent (keep/default), `Err` =
+/// present but invalid.
+fn hop_source_restrict_field(req: &Value) -> Result<Option<i64>, String> {
+    if req.get("hopSourceRestrict").is_none() && req.get("hop_source_restrict").is_none() {
+        return Ok(None);
+    }
+    let v = i64_field(req, &["hopSourceRestrict", "hop_source_restrict"], -1);
+    if (0..=2).contains(&v) {
+        Ok(Some(v))
+    } else {
+        Err("中间跳源限制不合法（应为 0=关闭 / 1=自动 / 2=强制）".into())
+    }
+}
 
 pub async fn tunnel_list(State(state): State<AppState>) -> ApiResult {
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
     let mut stmt = match conn.prepare(
-        "SELECT id, name, traffic_ratio, type, protocol, flow, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine
+        "SELECT id, name, traffic_ratio, type, protocol, flow, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine, COALESCE(hop_source_restrict, 1)
          FROM tunnel ORDER BY inx ASC, id ASC",
     ) {
         Ok(s) => s,
@@ -46,9 +62,10 @@ pub async fn tunnel_list(State(state): State<AppState>) -> ApiResult {
             let probe_host: String = r.get(10)?;
             let probe_port: i64 = r.get(11)?;
             let engine: String = r.get(12)?;
+            let hop_source_restrict: i64 = r.get(13)?;
             Ok((
                 id, name, ratio, typ, protocol, flow, status, in_ip, inx, ip_pref, probe_host,
-                probe_port, engine,
+                probe_port, engine, hop_source_restrict,
             ))
         })
         .ok()
@@ -122,6 +139,7 @@ type TunnelRowTuple = (
     String,
     i64,
     String,
+    i64,
 );
 
 fn build_tunnel_json(conn: &rusqlite::Connection, t: TunnelRowTuple) -> Value {
@@ -170,7 +188,7 @@ fn build_tunnel_json_from_rows(
     t: TunnelRowTuple,
     chain_rows: Vec<(String, i64, i64, Value, bool, String)>,
 ) -> Value {
-    let (id, name, ratio, typ, protocol, flow, status, in_ip, inx, ip_pref, probe_host, probe_port, _engine) = t;
+    let (id, name, ratio, typ, protocol, flow, status, in_ip, inx, ip_pref, probe_host, probe_port, _engine, hop_source_restrict) = t;
     let mut in_nodes: Vec<Value> = Vec::new();
     let mut out_nodes: Vec<Value> = Vec::new();
     let mut chain_grouped: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
@@ -228,6 +246,7 @@ fn build_tunnel_json_from_rows(
         "ipPreference": ip_pref,
         "probeTargetHost": probe_host,
         "probeTargetPort": probe_port,
+        "hopSourceRestrict": hop_source_restrict,
         "engine": "nft",
         "inNodeId": in_nodes,
         "outNodeId": out_nodes,
@@ -356,9 +375,9 @@ pub async fn tunnel_get(State(state): State<AppState>, Json(req): Json<Value>) -
     };
     let row: Option<TunnelRowTuple> = conn
         .query_row(
-            "SELECT id, name, traffic_ratio, type, protocol, flow, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine FROM tunnel WHERE id = ?1",
+            "SELECT id, name, traffic_ratio, type, protocol, flow, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine, COALESCE(hop_source_restrict, 1) FROM tunnel WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?)),
         )
         .optional()
         .ok()
@@ -408,11 +427,15 @@ pub async fn tunnel_create(State(state): State<AppState>, Json(req): Json<Value>
     }
     let probe_host = str_field(&req, &["probeTargetHost"]);
     let probe_port = i64_field(&req, &["probeTargetPort"], 0);
+    let hop_source_restrict = match hop_source_restrict_field(&req) {
+        Ok(v) => v.unwrap_or(1),
+        Err(e) => return err_msg(e),
+    };
 
     if let Err(e) = tx.execute(
-        "INSERT INTO tunnel (name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine)
-         VALUES (?1, ?2, ?3, 'nft', ?4, ?5, ?5, 1, ?6, ?7, ?8, ?9, ?10, 'nft')",
-        params![name, ratio, typ, flow, now, in_ip, inx, ip_pref, probe_host, probe_port],
+        "INSERT INTO tunnel (name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine, hop_source_restrict)
+         VALUES (?1, ?2, ?3, 'nft', ?4, ?5, ?5, 1, ?6, ?7, ?8, ?9, ?10, 'nft', ?11)",
+        params![name, ratio, typ, flow, now, in_ip, inx, ip_pref, probe_host, probe_port, hop_source_restrict],
     ) {
         return err_code(-2, format!("创建隧道失败: {e}"));
     }
@@ -449,14 +472,14 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
         };
         let existing: Option<TunnelExistingRow> = tx
             .query_row(
-                "SELECT type, traffic_ratio, flow, status, COALESCE(in_ip, ''), COALESCE(ip_preference, ''), COALESCE(probe_target_host, ''), COALESCE(probe_target_port, 0) FROM tunnel WHERE id = ?1",
+                "SELECT type, traffic_ratio, flow, status, COALESCE(in_ip, ''), COALESCE(ip_preference, ''), COALESCE(probe_target_host, ''), COALESCE(probe_target_port, 0), COALESCE(hop_source_restrict, 1) FROM tunnel WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
             )
             .optional()
             .ok()
             .flatten();
-        let Some((cur_type, cur_ratio, cur_flow, cur_status, cur_in_ip, cur_ip_pref, cur_probe_host, cur_probe_port)) = existing else {
+        let Some((cur_type, cur_ratio, cur_flow, cur_status, cur_in_ip, cur_ip_pref, cur_probe_host, cur_probe_port, cur_hop_source_restrict)) = existing else {
             return err_msg("隧道不存在");
         };
         let now = Utc::now().timestamp_millis();
@@ -499,10 +522,14 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
         } else {
             cur_probe_port
         };
+        let hop_source_restrict = match hop_source_restrict_field(&req) {
+            Ok(v) => v.unwrap_or(cur_hop_source_restrict),
+            Err(e) => return err_msg(e),
+        };
 
         if let Err(e) = tx.execute(
-            "UPDATE tunnel SET name = ?1, traffic_ratio = ?2, flow = ?3, status = ?4, in_ip = ?5, ip_preference = ?6, probe_target_host = ?7, probe_target_port = ?8, updated_time = ?9 WHERE id = ?10",
-            params![name, ratio, flow, status, in_ip, ip_pref, probe_host, probe_port, now, id],
+            "UPDATE tunnel SET name = ?1, traffic_ratio = ?2, flow = ?3, status = ?4, in_ip = ?5, ip_preference = ?6, probe_target_host = ?7, probe_target_port = ?8, updated_time = ?9, hop_source_restrict = ?10 WHERE id = ?11",
+            params![name, ratio, flow, status, in_ip, ip_pref, probe_host, probe_port, now, hop_source_restrict, id],
         ) {
             return err_code(-2, format!("更新隧道失败: {e}"));
         }

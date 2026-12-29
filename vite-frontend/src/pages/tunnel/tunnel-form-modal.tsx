@@ -769,6 +769,27 @@ export function TunnelFormModal({
                         </Select>
                       )}
 
+                      {form.type === 2 && (
+                        <Select
+                          description="限制中间/落地跳端口只接受上一跳登记 IP（连接IP、服务器IP、extra_ips、出口IP）的连接，防止绕过入口直连中间端口。自动：上一跳为 Agent 时限制，外部入口不限（其真实出口未知）；强制：外部入口也按登记 IP 限制（仅当外部为中继/SNAT 且出口 IP 已登记时使用，否则会断流）；关闭：不限制。若上一跳真实出口与登记不一致，请把真实出口加到该节点 extra_ips，或关闭此项"
+                          label="中间跳源限制"
+                          selectedKeys={[String(form.hopSourceRestrict ?? 1)]}
+                          variant="bordered"
+                          onSelectionChange={(keys) => {
+                            const selectedKey = Array.from(keys)[0] as string;
+
+                            setForm((prev) => ({
+                              ...prev,
+                              hopSourceRestrict: Number(selectedKey ?? 1),
+                            }));
+                          }}
+                        >
+                          <SelectItem key="1">自动（推荐）</SelectItem>
+                          <SelectItem key="2">强制（含外部入口）</SelectItem>
+                          <SelectItem key="0">关闭</SelectItem>
+                        </Select>
+                      )}
+
                       <div>
                         <div className="text-sm font-medium">质量检测目标</div>
                         <p className="text-xs text-default-500 mt-0.5">

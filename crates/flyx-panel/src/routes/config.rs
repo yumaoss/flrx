@@ -2004,7 +2004,7 @@ async fn backup_export_inner(
     }
 
     if has("tunnels") {
-        payload.insert("tunnels".into(), dump_table(&conn, &mut export_error, "SELECT id, name, traffic_ratio, type, protocol, flow, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, created_time FROM tunnel", |r| {
+        payload.insert("tunnels".into(), dump_table(&conn, &mut export_error, "SELECT id, name, traffic_ratio, type, protocol, flow, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, created_time, COALESCE(hop_source_restrict, 1) FROM tunnel", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -2019,6 +2019,7 @@ async fn backup_export_inner(
                 "probeTargetHost": r.get::<_, String>(10)?,
                 "probeTargetPort": r.get::<_, i64>(11)?,
                 "createdTime": r.get::<_, i64>(12)?,
+                "hopSourceRestrict": r.get::<_, i64>(13)?,
             }))
         }));
     }
@@ -3452,12 +3453,26 @@ pub async fn backup_import(
                     let ip_preference = t.get("ipPreference").and_then(|v| v.as_str()).unwrap_or("");
                     let probe_target_host = t.get("probeTargetHost").and_then(|v| v.as_str()).unwrap_or("");
                     let probe_target_port = t.get("probeTargetPort").and_then(|v| v.as_i64()).unwrap_or(0);
+                    // Old backups have no field: default auto (1).
+                    // Invalid values also fall back to auto rather
+                    // than silently disabling the restriction.
+                    let hop_source_restrict = match t
+                        .get("hopSourceRestrict")
+                        .or_else(|| t.get("hop_source_restrict"))
+                        .and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                        })
+                    {
+                        Some(v @ 0..=2) => v,
+                        _ => 1,
+                    };
                     let created_time = t.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO tunnel (id, name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine)
-                             VALUES (?1, ?2, ?3, ?4, 'nft', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'nft')
+                            "INSERT INTO tunnel (id, name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine, hop_source_restrict)
+                             VALUES (?1, ?2, ?3, ?4, 'nft', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'nft', ?14)
                              ON CONFLICT(id) DO UPDATE SET
                                 name = excluded.name,
                                 type = excluded.type,
@@ -3469,14 +3484,15 @@ pub async fn backup_import(
                                 inx = excluded.inx,
                                 ip_preference = excluded.ip_preference,
                                 probe_target_host = excluded.probe_target_host,
-                                probe_target_port = excluded.probe_target_port",
-                            params![id, name, ratio, typ, flow, created_time, now, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port],
+                                probe_target_port = excluded.probe_target_port,
+                                hop_source_restrict = excluded.hop_source_restrict",
+                            params![id, name, ratio, typ, flow, created_time, now, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, hop_source_restrict],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO tunnel (name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine)
-                             VALUES (?1, ?2, ?3, 'nft', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'nft')",
-                            params![name, ratio, typ, flow, created_time, now, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port],
+                            "INSERT INTO tunnel (name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, engine, hop_source_restrict)
+                             VALUES (?1, ?2, ?3, 'nft', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'nft', ?13)",
+                            params![name, ratio, typ, flow, created_time, now, status, in_ip, inx, ip_preference, probe_target_host, probe_target_port, hop_source_restrict],
                         )
                     };
                     match res {

@@ -263,7 +263,8 @@ CREATE TABLE IF NOT EXISTS tunnel (
     ip_preference TEXT NOT NULL DEFAULT '',
     probe_target_host TEXT NOT NULL DEFAULT '',
     probe_target_port INTEGER NOT NULL DEFAULT 0,
-    engine TEXT NOT NULL DEFAULT 'nft'
+    engine TEXT NOT NULL DEFAULT 'nft',
+    hop_source_restrict INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS chain_tunnel (
@@ -1041,6 +1042,7 @@ CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
         "#,
     )?;
     ensure_forward_port_columns(conn)?;
+    ensure_tunnel_columns(conn)?;
     ensure_relay_columns(conn)?;
     ensure_node_metric_columns(conn)?;
     ensure_failover_columns(conn)?;
@@ -1281,6 +1283,24 @@ fn ensure_forward_port_columns(conn: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_forward_port_fwd_hop ON forward_port(forward_id, hop_index)",
         [],
     )?;
+    Ok(())
+}
+
+fn ensure_tunnel_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tunnel)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !cols.is_empty() && !cols.iter().any(|c| c == "hop_source_restrict") {
+        // Existing tunnels default to auto (1): intermediate hops
+        // behind an agent previous hop get source-restricted on the
+        // next sync; external-entry hops stay unrestricted.
+        conn.execute(
+            "ALTER TABLE tunnel ADD COLUMN hop_source_restrict INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
     Ok(())
 }
 

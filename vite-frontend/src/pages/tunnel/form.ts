@@ -122,6 +122,7 @@ export const createTunnelFormDefaults = () => {
     ipPreference: "",
     probeTargetHost: "",
     probeTargetPort: 0,
+    hopSourceRestrict: 1,
     status: 1,
   };
 };

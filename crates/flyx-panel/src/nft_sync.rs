@@ -3,14 +3,15 @@ use crate::state::{ActiveIdGuard, AppState};
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use flyx_common::nft::{
-    parse_multi_target, plan_hashes, COUNTER_DIR_FROM_TARGET, COUNTER_DIR_TO_TARGET,
+    normalize_allowed_source, parse_multi_target, plan_hashes, COUNTER_DIR_FROM_TARGET,
+    COUNTER_DIR_TO_TARGET, MAX_ALLOWED_SOURCES,
 };
 use flyx_common::protocol::{
     normalized_strategy, NftBlockRequest, NftForwardCollectResponse, NftForwardPlan,
     NftForwardRule, NftTarget,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::time::Duration;
 use tracing::warn;
@@ -510,6 +511,144 @@ pub async fn collect_node_nft_counters(state: &AppState, node_id: i64) {
     }
 }
 
+/// Registered source set of a previous-hop node: the addresses its
+/// forwarded traffic may legitimately arrive from. Only IP literals
+/// count — a domain connect/server address is never resolved here
+/// (DNS answers change and could be rebound; the admin registers
+/// the real egress IPs in extra_ips instead). `extra_ips` may carry
+/// CIDRs; an `interface_name` that is an IP literal is the node's
+/// SNAT egress and must be allowed or its own traffic is dropped.
+fn registered_source_set(
+    connect_ip: &str,
+    server_ip: &str,
+    server_ip_v4: &str,
+    server_ip_v6: &str,
+    extra_ips: &str,
+    interface_name: &str,
+) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    let mut push_plain = |raw: &str, set: &mut BTreeSet<String>| {
+        let v = raw.trim().trim_start_matches('[').trim_end_matches(']');
+        if v.parse::<std::net::IpAddr>().is_ok() {
+            if let Some(canon) = normalize_allowed_source(v) {
+                set.insert(canon);
+            }
+        }
+    };
+    push_plain(connect_ip, &mut set);
+    push_plain(server_ip, &mut set);
+    push_plain(server_ip_v4, &mut set);
+    push_plain(server_ip_v6, &mut set);
+    push_plain(interface_name, &mut set);
+    for tok in extra_ips.split([',', ';', '\n', ' ', '\t']) {
+        if let Some(canon) = normalize_allowed_source(tok) {
+            set.insert(canon);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Ordered `(node_id, explicit connect_ip)` chain hops of a tunnel,
+/// same ordering as `load_tunnel_hops` (entry, chain by inx, exit),
+/// so index `hop_index - 1` is the previous hop of a forward_port.
+fn tunnel_chain_connect_ips(conn: &Connection, tunnel_id: i64) -> Vec<(i64, String)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT ct.node_id, COALESCE(ct.connect_ip, '')
+         FROM chain_tunnel ct
+         WHERE ct.tunnel_id = ?1
+         ORDER BY CASE ct.chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 WHEN '3' THEN 3 ELSE 4 END ASC,
+                  COALESCE(ct.inx, 0) ASC, ct.id ASC",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map(params![tunnel_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })
+    .ok()
+    .map(|it| it.flatten().collect())
+    .unwrap_or_default()
+}
+
+/// Nodes whose forward rules are source-restricted by
+/// `changed_node_id` as the previous hop (downstream hops). Their
+/// plans embed the changed node's registered addresses, so an
+/// address edit must re-sync them, not just the edited node.
+pub(crate) fn downstream_hop_node_ids(conn: &Connection, changed_node_id: i64) -> Vec<i64> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT fp.node_id
+         FROM forward_port fp
+         JOIN forward_port prev
+           ON prev.forward_id = fp.forward_id AND prev.hop_index = fp.hop_index - 1
+         WHERE prev.node_id = ?1 AND fp.hop_index >= 1",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map(params![changed_node_id], |r| r.get::<_, i64>(0))
+        .ok()
+        .map(|it| it.flatten().filter(|id| *id > 0).collect())
+        .unwrap_or_default()
+}
+
+/// Fire-and-forget re-sync of downstream hop nodes after a node's
+/// registered addresses change (extra_ips / interface_name /
+/// server_ip*), mirroring `spawn_sync_firewalls_referencing_node`.
+pub fn spawn_sync_downstream_hops(state: AppState, changed_node_id: i64) {
+    tokio::spawn(async move {
+        let target_ids: Vec<i64> = {
+            let Ok(conn) = state.db.get() else { return };
+            downstream_hop_node_ids(&conn, changed_node_id)
+        };
+        for nid in target_ids {
+            if state.ws.is_node_online(nid).await {
+                if let Err(err) = sync_node_nft_forwards(&state, nid).await {
+                    warn!(node_id = nid, changed_node_id, %err, "re-sync downstream hop after node address change failed");
+                }
+            }
+        }
+    });
+}
+
+/// Warning when the plan carries source restrictions but the node's
+/// agent predates them (older agents ignore `allowed_sources`, so
+/// the intermediate ports stay open to anyone until upgraded).
+/// Same-version gate as iperf: agent must be at least the panel's
+/// version; unknown agent version warns instead of assuming.
+fn old_agent_restrict_warning(
+    conn: &Connection,
+    node_id: i64,
+    panel_version: &str,
+    plan: &NftForwardPlan,
+) -> Option<String> {
+    if !plan.rules.iter().any(|r| !r.allowed_sources.is_empty()) {
+        return None;
+    }
+    let agent_version: String = conn
+        .query_row(
+            "SELECT COALESCE(version, '') FROM node WHERE id = ?1",
+            params![node_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let Some(agent) = crate::routes::node::normalize_release_version(&agent_version) else {
+        return Some(
+            "agent 版本未知，中间跳源限制可能不生效（旧 agent 会忽略限制字段），请升级 agent 与面板同版本"
+                .to_string(),
+        );
+    };
+    let Some(panel) = crate::routes::node::normalize_release_version(panel_version) else {
+        return None;
+    };
+    if crate::routes::node::is_version_downgrade(&agent, &panel) {
+        return Some(format!(
+            "agent v{agent} 过旧，中间跳源限制不生效（旧 agent 忽略限制字段，中间/落地端口仍可被任意来源直连），请升级 agent 与面板同版本 v{panel}"
+        ));
+    }
+    None
+}
+
 /// Build the node's forward plan. Rules that cannot be built (bad
 /// port, unparsable target) are skipped for that rule only and
 /// returned as explicit warnings for the caller to surface in
@@ -530,78 +669,158 @@ pub fn build_node_nft_plan(
         .optional()?
         .unwrap_or_default();
 
+    // Intermediate/landing hops (hop_index >= 1) additionally carry
+    // the previous hop's identity + registered addresses so the
+    // rule can be source-restricted to it (tunnel.hop_source_restrict:
+    // 0=off, 1=auto, 2=force). Without this anyone who learns an
+    // intermediate port can bypass the entry hop and connect
+    // directly to the middle/landing DNAT.
+    struct PlanRow {
+        forward_id: i64,
+        port: i64,
+        in_ip: String,
+        remote_addr: String,
+        status: i32,
+        raw_target_addr: String,
+        role_id: i32,
+        strategy: String,
+        owner_id: i64,
+        owner_status: i32,
+        owner_exp: i64,
+        owner_exists: i32,
+        ut_status: i32,
+        ut_exp: i64,
+        ut_exists: i32,
+        hop_index: i64,
+        tunnel_id: i64,
+        hop_source_restrict: i64,
+        prev_node_id: Option<i64>,
+        prev_name: String,
+        prev_external: bool,
+        prev_server_ip: String,
+        prev_server_ip_v4: String,
+        prev_server_ip_v6: String,
+        prev_extra_ips: String,
+        prev_interface_name: String,
+    }
     let mut stmt = conn.prepare(
         "SELECT f.id, fp.port, COALESCE(fp.in_ip, ''),
                 CASE WHEN COALESCE(fp.target_addr, '') != '' THEN fp.target_addr ELSE f.remote_addr END,
                 f.status, COALESCE(fp.target_addr, ''), COALESCE(u.role_id, 1),
                 COALESCE(f.strategy, 'fifo'), f.user_id,
                 COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL),
-                COALESCE(ut.status, 0), COALESCE(ut.exp_time, 0), (ut.id IS NOT NULL)
+                COALESCE(ut.status, 0), COALESCE(ut.exp_time, 0), (ut.id IS NOT NULL),
+                COALESCE(fp.hop_index, 0), f.tunnel_id, COALESCE(t.hop_source_restrict, 1),
+                prev.node_id, COALESCE(pn.name, ''),
+                COALESCE(pn.forward_mode, 'agent') = 'external',
+                COALESCE(pn.server_ip, ''), COALESCE(pn.server_ip_v4, ''),
+                COALESCE(pn.server_ip_v6, ''), COALESCE(pn.extra_ips, ''),
+                COALESCE(pn.interface_name, '')
          FROM forward f
          JOIN forward_port fp ON fp.forward_id = f.id
          JOIN tunnel t ON t.id = f.tunnel_id
          LEFT JOIN \"user\" u ON u.id = f.user_id
          LEFT JOIN user_tunnel ut ON ut.user_id = f.user_id AND ut.tunnel_id = f.tunnel_id
+         LEFT JOIN forward_port prev
+           ON prev.id = (SELECT id FROM forward_port
+                         WHERE forward_id = f.id AND hop_index = fp.hop_index - 1
+                         ORDER BY id ASC LIMIT 1)
+         LEFT JOIN node pn ON pn.id = prev.node_id
          WHERE fp.node_id = ?1 AND t.status = 1 AND t.type IN (1, 2)
          ORDER BY fp.port ASC, f.id ASC",
     )?;
 
     let rows = stmt.query_map(params![node_id], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i32>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, i32>(6)?,
-            r.get::<_, String>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, i32>(9)?,
-            r.get::<_, i64>(10)?,
-            r.get::<_, i32>(11)?,
-            r.get::<_, i32>(12)?,
-            r.get::<_, i64>(13)?,
-            r.get::<_, i32>(14)?,
-        ))
+        Ok(PlanRow {
+            forward_id: r.get(0)?,
+            port: r.get(1)?,
+            in_ip: r.get(2)?,
+            remote_addr: r.get(3)?,
+            status: r.get(4)?,
+            raw_target_addr: r.get(5)?,
+            role_id: r.get(6)?,
+            strategy: r.get(7)?,
+            owner_id: r.get(8)?,
+            owner_status: r.get(9)?,
+            owner_exp: r.get(10)?,
+            owner_exists: r.get(11)?,
+            ut_status: r.get(12)?,
+            ut_exp: r.get(13)?,
+            ut_exists: r.get(14)?,
+            hop_index: r.get(15)?,
+            tunnel_id: r.get(16)?,
+            hop_source_restrict: r.get(17)?,
+            prev_node_id: r.get(18)?,
+            prev_name: r.get(19)?,
+            prev_external: r.get::<_, i64>(20)? != 0,
+            prev_server_ip: r.get(21)?,
+            prev_server_ip_v4: r.get(22)?,
+            prev_server_ip_v6: r.get(23)?,
+            prev_extra_ips: r.get(24)?,
+            prev_interface_name: r.get(25)?,
+        })
     })?;
 
     let now = Utc::now().timestamp_millis();
     let mut rules = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut push_warning = |warnings: &mut Vec<String>, w: String| {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
+    };
+    // tunnel_id -> ordered chain hops, loaded lazily for connect_ip.
+    let mut chain_cache: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
     for row in rows {
-        let (forward_id, port, in_ip, remote_addr, status, raw_target_addr, role_id, strategy,
-             owner_id, owner_status, owner_exp, owner_exists, ut_status, ut_exp, ut_exists) =
-            row?;
+        let row = row?;
+        let forward_id = row.forward_id;
         // Revoked tunnel authorization (row deleted), a disabled/
         // expired owner, or a disabled/expired grant pauses the
         // forward in the plan itself — not only in quota enforce.
-        let unauthorized = owner_id > 0
-            && role_id != 0
-            && (owner_exists == 0
-                || owner_status != 1
-                || (owner_exp > 0 && owner_exp <= now)
-                || ut_exists == 0
-                || ut_status != 1
-                || (ut_exp > 0 && ut_exp <= now));
-        if port <= 0 || port > 65535 {
-            warnings.push(format!(
-                "转发 {forward_id} 入口端口 {port} 不合法，已跳过该规则"
-            ));
+        let unauthorized = row.owner_id > 0
+            && row.role_id != 0
+            && (row.owner_exists == 0
+                || row.owner_status != 1
+                || (row.owner_exp > 0 && row.owner_exp <= now)
+                || row.ut_exists == 0
+                || row.ut_status != 1
+                || (row.ut_exp > 0 && row.ut_exp <= now));
+        if row.port <= 0 || row.port > 65535 {
+            push_warning(
+                &mut warnings,
+                format!("转发 {forward_id} 入口端口 {} 不合法，已跳过该规则", row.port),
+            );
             continue;
         }
         // Chain hops (target_addr set) are single-target by
         // construction; only the final hop carries the forward's
         // possibly multi-target remote_addr + strategy.
-        let parsed = match parse_multi_target(&remote_addr) {
+        let parsed = match parse_multi_target(&row.remote_addr) {
             Ok(parsed) if !parsed.is_empty() => parsed,
             _ => {
-                warnings.push(format!(
-                    "转发 {forward_id} 目标地址 {remote_addr:?} 解析失败，已跳过该规则"
-                ));
+                push_warning(
+                    &mut warnings,
+                    format!(
+                        "转发 {forward_id} 目标地址 {:?} 解析失败，已跳过该规则",
+                        row.remote_addr
+                    ),
+                );
                 continue;
             }
         };
+        // IP-literal target families, for the source-restriction
+        // family-mismatch warning below (domain targets unknown).
+        let target_families: Vec<bool> = parsed
+            .iter()
+            .filter_map(|(host, _)| {
+                host.trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(|ip| ip.is_ipv6())
+            })
+            .collect();
         let (target_host, target_port) = parsed[0].clone();
         let targets = if parsed.len() > 1 {
             parsed
@@ -611,17 +830,117 @@ pub fn build_node_nft_plan(
         } else {
             Vec::new()
         };
+        let paused = row.status != 1 || unauthorized;
+        // Source restriction for intermediate/landing hops. Entry
+        // hops (hop 0) face end users and stay unrestricted. Auto
+        // (1) restricts only behind an agent previous hop — an
+        // external entry's real egress is unknown (it may NAT/SNAT
+        // from unregistered addresses), so restricting it by
+        // default could cut the tunnel; force (2) restricts it too
+        // for admins who know the external hop is a relay/SNAT with
+        // registered egress. Off (0) is the escape hatch. Unknown
+        // stored values fall back to auto.
+        let restrict_mode = match row.hop_source_restrict {
+            0 => 0,
+            2 => 2,
+            _ => 1,
+        };
+        let mut allowed_sources: Vec<String> = Vec::new();
+        if !paused && row.hop_index >= 1 && restrict_mode != 0 {
+            match row.prev_node_id {
+                None => push_warning(
+                    &mut warnings,
+                    format!(
+                        "转发 {forward_id} 第{}跳缺少上一跳记录，中间跳源限制未生效",
+                        row.hop_index
+                    ),
+                ),
+                Some(prev_node_id) => {
+                    let should_restrict = restrict_mode == 2 || !row.prev_external;
+                    if should_restrict {
+                        let chain = chain_cache
+                            .entry(row.tunnel_id)
+                            .or_insert_with(|| tunnel_chain_connect_ips(conn, row.tunnel_id));
+                        // The previous hop's explicit connect_ip: by
+                        // chain position when it matches, else the
+                        // first chain row for that node.
+                        let connect_ip = chain
+                            .get((row.hop_index - 1) as usize)
+                            .filter(|(nid, _)| *nid == prev_node_id)
+                            .or_else(|| chain.iter().find(|(nid, _)| *nid == prev_node_id))
+                            .map(|(_, cip)| cip.as_str())
+                            .unwrap_or("");
+                        let set = registered_source_set(
+                            connect_ip,
+                            &row.prev_server_ip,
+                            &row.prev_server_ip_v4,
+                            &row.prev_server_ip_v6,
+                            &row.prev_extra_ips,
+                            &row.prev_interface_name,
+                        );
+                        if set.is_empty() {
+                            // Fail-open with an explicit warning:
+                            // cutting the tunnel because the
+                            // previous hop only registered domains
+                            // would be worse than the open port,
+                            // but it must never be silent.
+                            push_warning(
+                                &mut warnings,
+                                format!(
+                                    "上一跳节点「{}」无登记 IP（地址均为域名），中间跳源限制未生效，中间/落地端口仍可被任意来源直连；请在该节点登记 server_ip/extra_ips（真实出口 IP），或在隧道设置关闭源限制",
+                                    row.prev_name
+                                ),
+                            );
+                        } else if set.len() > MAX_ALLOWED_SOURCES {
+                            push_warning(
+                                &mut warnings,
+                                format!(
+                                    "上一跳节点「{}」登记地址 {} 项超过源限制上限 {MAX_ALLOWED_SOURCES}，中间跳源限制未生效；请精简 extra_ips（可用 CIDR 合并）",
+                                    row.prev_name,
+                                    set.len()
+                                ),
+                            );
+                        } else {
+                            // A target family with no registered
+                            // source renders no DNAT (fail-closed
+                            // per family); say so instead of the
+                            // family silently going dark.
+                            for target_v6 in [false, true] {
+                                let has_target = target_families.contains(&target_v6);
+                                let has_source = set.iter().any(|s| {
+                                    s.contains(':') == target_v6
+                                });
+                                if has_target && !has_source {
+                                    push_warning(
+                                        &mut warnings,
+                                        format!(
+                                            "转发 {forward_id} 目标为 {} 但上一跳节点「{}」无登记 {} 来源，该族 DNAT 已按源限制关闭；请登记上一跳 {} 出口 IP（extra_ips）或关闭隧道源限制",
+                                            if target_v6 { "IPv6" } else { "IPv4" },
+                                            row.prev_name,
+                                            if target_v6 { "IPv6" } else { "IPv4" },
+                                            if target_v6 { "IPv6" } else { "IPv4" },
+                                        ),
+                                    );
+                                }
+                            }
+                            allowed_sources = set;
+                        }
+                    }
+                }
+            }
+        }
         rules.push(NftForwardRule {
             forward_id,
-            in_port: port as u16,
-            bind_ip: in_ip.trim().to_string(),
+            in_port: row.port as u16,
+            bind_ip: row.in_ip.trim().to_string(),
             target_host,
             target_port,
             targets,
-            strategy: normalized_strategy(&strategy).to_string(),
+            strategy: normalized_strategy(&row.strategy).to_string(),
             protocols: vec!["tcp".to_string(), "udp".to_string()],
-            paused: status != 1 || unauthorized,
-            allow_private_target: role_id == 0 || !raw_target_addr.trim().is_empty(),
+            paused,
+            allow_private_target: row.role_id == 0 || !row.raw_target_addr.trim().is_empty(),
+            allowed_sources,
         });
     }
 
@@ -730,7 +1049,7 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
         let conn = state.db.get()?;
         build_node_nft_plan(&conn, node_id)
     })();
-    let (plan, build_warnings) = match built {
+    let (plan, mut build_warnings) = match built {
         Ok(pair) => pair,
         Err(err) => {
             if let Some(attempt) =
@@ -741,6 +1060,15 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
             return Err(err);
         }
     };
+    // A restricted plan on an old agent is silently unrestricted
+    // there; surface that in nft_error like other build warnings.
+    if let Ok(conn) = state.db.get() {
+        if let Some(w) = old_agent_restrict_warning(&conn, node_id, &state.cfg.version, &plan) {
+            if !build_warnings.contains(&w) {
+                build_warnings.push(w);
+            }
+        }
+    }
     // Record build warnings only if the identity is still
     // current; if it ended during the build, dispatching the
     // plan would target a session that no longer owns the node
@@ -1661,6 +1989,167 @@ mod tests {
         // Unknown node adopts its first generation (panel restart).
         assert!(generation_accepted(990_002, "g777"));
         assert!(!generation_accepted(990_002, "g778"));
+    }
+
+    /// Seed a 2-hop tunnel: node 1 (entry) -> node 2 (landing),
+    /// forward 10 with hop0 port 20000 / hop1 port 10000.
+    /// `entry_mode`/`restrict`/`entry_addrs` vary per case; entry
+    /// address fields are (server_ip, v4, v6, extra_ips, interface,
+    /// connect_ip).
+    fn seed_two_hop(
+        entry_mode: &str,
+        restrict: i64,
+        entry_addrs: (&str, &str, &str, &str, &str, &str),
+    ) -> crate::db::DbPool {
+        let (pool, _jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let (sip, v4, v6, extra, iface, cip) = entry_addrs;
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, server_ip_v4, server_ip_v6, extra_ips, interface_name, forward_mode, created_time)
+             VALUES (1, 'entry', 's1', ?1, ?2, ?3, ?4, ?5, ?6, 0),
+                    (2, 'landing', 's2', '203.0.113.2', '', '', '', '', 'agent', 0)",
+            params![sip, v4, v6, extra, iface, entry_mode],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tunnel (id, name, type, created_time, updated_time, status, hop_source_restrict)
+             VALUES (1, 't', 2, 0, 0, 1, ?1)",
+            params![restrict],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chain_tunnel (tunnel_id, chain_type, node_id, inx, connect_ip)
+             VALUES (1, '1', 1, 0, ?1), (1, '3', 2, 0, '')",
+            params![cip],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status)
+             VALUES (10, 0, 'admin', 'f', 1, '198.51.100.7:443', 0, 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO forward_port (forward_id, node_id, port, hop_index, target_addr)
+             VALUES (10, 1, 20000, 0, '203.0.113.2:10000'), (10, 2, 10000, 1, '')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        pool
+    }
+
+    #[test]
+    fn plan_restricts_landing_hop_behind_agent_entry() {
+        let pool = seed_two_hop(
+            "agent",
+            1,
+            (
+                "entry.example.com",
+                "192.0.2.1",
+                "2001:db8::1",
+                "198.51.100.9/24, 192.0.2.99",
+                "192.0.2.50",
+                "192.0.2.7",
+            ),
+        );
+        let conn = pool.get().unwrap();
+        // Entry hop faces end users: unrestricted.
+        let (entry_plan, w) = build_node_nft_plan(&conn, 1).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(entry_plan.rules.len(), 1);
+        assert!(entry_plan.rules[0].allowed_sources.is_empty());
+        // Landing hop: restricted to the entry's registered set
+        // (domain server_ip excluded, CIDR masked, interface IP and
+        // explicit connect_ip included).
+        let (plan, w) = build_node_nft_plan(&conn, 2).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(plan.rules.len(), 1);
+        assert_eq!(
+            plan.rules[0].allowed_sources,
+            vec![
+                "192.0.2.1",
+                "192.0.2.50",
+                "192.0.2.7",
+                "192.0.2.99",
+                "198.51.100.0/24",
+                "2001:db8::1",
+            ]
+        );
+        // Downstream lookup for address-change re-sync.
+        assert_eq!(downstream_hop_node_ids(&conn, 1), vec![2]);
+        assert!(downstream_hop_node_ids(&conn, 2).is_empty());
+    }
+
+    #[test]
+    fn plan_external_entry_auto_unrestricted_force_restricted_off_unrestricted() {
+        let addrs = ("192.0.2.1", "", "", "", "", "");
+        // Auto + external previous hop: unrestricted (real egress
+        // of an external entry is unknown).
+        let pool = seed_two_hop("external", 1, addrs);
+        let (plan, w) = build_node_nft_plan(&pool.get().unwrap(), 2).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(plan.rules[0].allowed_sources.is_empty());
+        // Force + external: restricted to registered IPs.
+        let pool = seed_two_hop("external", 2, addrs);
+        let (plan, w) = build_node_nft_plan(&pool.get().unwrap(), 2).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(plan.rules[0].allowed_sources, vec!["192.0.2.1"]);
+        // Off + agent: escape hatch, unrestricted.
+        let pool = seed_two_hop("agent", 0, addrs);
+        let (plan, w) = build_node_nft_plan(&pool.get().unwrap(), 2).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(plan.rules[0].allowed_sources.is_empty());
+    }
+
+    #[test]
+    fn plan_empty_registered_set_fail_open_with_warning() {
+        // Agent previous hop with only domains: fail-open, but the
+        // warning must surface (nft_error channel), never silent.
+        let pool = seed_two_hop(
+            "agent",
+            1,
+            ("entry.example.com", "", "", "", "eth0", "relay.example.com"),
+        );
+        let (plan, w) = build_node_nft_plan(&pool.get().unwrap(), 2).unwrap();
+        assert!(plan.rules[0].allowed_sources.is_empty());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("无登记 IP"), "{w:?}");
+        assert!(w[0].contains("entry"), "{w:?}");
+    }
+
+    #[test]
+    fn plan_target_family_without_source_warns() {
+        // Entry registered IPv6-only, landing target is IPv4: the
+        // IPv4 DNAT closes (fail-closed) and the plan says why.
+        let pool = seed_two_hop("agent", 1, ("2001:db8::1", "", "", "", "", ""));
+        let (plan, w) = build_node_nft_plan(&pool.get().unwrap(), 2).unwrap();
+        assert_eq!(plan.rules[0].allowed_sources, vec!["2001:db8::1"]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("无登记 IPv4 来源"), "{w:?}");
+    }
+
+    #[test]
+    fn old_agent_restrict_warning_version_gate() {
+        let pool = seed_two_hop("agent", 1, ("192.0.2.1", "", "", "", "", ""));
+        let conn = pool.get().unwrap();
+        let (plan, _) = build_node_nft_plan(&conn, 2).unwrap();
+        assert!(!plan.rules[0].allowed_sources.is_empty());
+        // Unknown version warns; old warns; same/newer silent.
+        let w = old_agent_restrict_warning(&conn, 2, "4.3.32", &plan).unwrap();
+        assert!(w.contains("版本未知"), "{w}");
+        conn.execute("UPDATE node SET version = '4.3.31' WHERE id = 2", [])
+            .unwrap();
+        let w = old_agent_restrict_warning(&conn, 2, "4.3.32", &plan).unwrap();
+        assert!(w.contains("过旧"), "{w}");
+        conn.execute("UPDATE node SET version = '4.3.32' WHERE id = 2", [])
+            .unwrap();
+        assert!(old_agent_restrict_warning(&conn, 2, "4.3.32", &plan).is_none());
+        // Unrestricted plan never warns.
+        let (entry_plan, _) = build_node_nft_plan(&conn, 1).unwrap();
+        conn.execute("UPDATE node SET version = '4.0.0' WHERE id = 1", [])
+            .unwrap();
+        assert!(old_agent_restrict_warning(&conn, 1, "4.3.32", &entry_plan).is_none());
     }
 
     fn sync_test_state(node_id: i64) -> AppState {

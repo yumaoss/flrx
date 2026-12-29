@@ -167,6 +167,17 @@ pub struct NftForwardRule {
     /// authorized; metadata/loopback/link-local are always rejected.
     #[serde(default)]
     pub allow_private_target: bool,
+    /// Source restriction for tunnel intermediate/landing hops:
+    /// IP/CIDR entries the previous hop may connect from. Empty =
+    /// unrestricted (entry hops, external previous hop in auto
+    /// mode, restriction disabled). Non-empty renders an
+    /// `ip/ip6 saddr {…}` match on the DNAT rule; a target family
+    /// with no allowed source of that family renders no DNAT at
+    /// all (fail-closed per family). Older agents ignore this
+    /// field, so the restriction only takes effect once the agent
+    /// is upgraded to the panel's version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_sources: Vec<String>,
 }
 
 impl NftForwardRule {

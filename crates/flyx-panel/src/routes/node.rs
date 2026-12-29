@@ -2,7 +2,8 @@ use crate::db::record_audit;
 use crate::kernel::render::sanitize_kernel_last_error;
 use crate::middleware::AuthUser;
 use crate::nft_sync::{
-    clear_node_nftables, forget_node_nft_state, sync_node_nft_forwards, test_node_nftables,
+    clear_node_nftables, forget_node_nft_state, spawn_sync_downstream_hops,
+    sync_node_nft_forwards, test_node_nftables,
 };
 use crate::routes::helpers::{
     billing_cycle_start_sec, bool_field, effective_traffic_adjust, err_code, err_msg,
@@ -472,7 +473,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         }
     }
 
-    let (nodes_to_sync, switched_to_external, private_targets_push): (Vec<i64>, bool, Option<bool>) = {
+    let (nodes_to_sync, switched_to_external, private_targets_push, addr_changed): (Vec<i64>, bool, Option<bool>, bool) = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -480,13 +481,14 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             Ok(t) => t,
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        let old_row: Option<(String, String, String, String, String, String, i64, String, i64, bool, String)> = tx
+        let old_row: Option<(String, String, String, String, String, String, i64, String, i64, bool, String, String)> = tx
             .query_row(
                 "SELECT server_ip, COALESCE(server_ip_v4, ''), COALESCE(server_ip_v6, ''),
                         COALESCE(interface_name, ''), COALESCE(tcp_listen_addr, ''),
                         COALESCE(udp_listen_addr, ''), COALESCE(traffic_reset_day, 0),
                         COALESCE(forward_mode, 'agent'), COALESCE(probe_port, 0),
-                        COALESCE(allow_private_targets, 0), COALESCE(secret, '')
+                        COALESCE(allow_private_targets, 0), COALESCE(secret, ''),
+                        COALESCE(extra_ips, '')
                  FROM node WHERE id = ?1",
                 params![id],
                 |r| {
@@ -502,6 +504,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                         r.get(8)?,
                         r.get::<_, i64>(9)? != 0,
                         r.get(10)?,
+                        r.get(11)?,
                     ))
                 },
             )
@@ -520,6 +523,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             old_probe_port,
             old_allow_private,
             old_secret,
+            old_extra_ips,
         )) = old_row
         else {
             return err_msg("服务器不存在");
@@ -601,6 +605,16 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         let new_v6_cmp = opt_str_field(&req, &["serverIpV6"])
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
+        // Registered-address changes alter downstream hops'
+        // source-restriction sets (this node as previous hop).
+        let new_extra_cmp = opt_str_field(&req, &["extraIPs"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let addr_changed = old_server_ip != server_ip
+            || old_v4 != new_v4_cmp
+            || old_v6 != new_v6_cmp
+            || old_extra_ips != new_extra_cmp
+            || new_interface != old_interface;
 
         let main_update = tx.execute(
             "UPDATE node SET name = ?1, remark = ?2, expiry_time = ?3, renewal_cycle = ?4, server_ip = ?5, server_ip_v4 = ?6, server_ip_v6 = ?7, extra_ips = ?8, port = ?9, interface_name = ?10, updated_time = ?11, forward_mode = ?12, probe_port = ?13
@@ -780,6 +794,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             affected.into_iter().collect(),
             new_is_external && old_forward_mode != "external",
             private_targets_push,
+            addr_changed,
         )
     };
 
@@ -812,6 +827,11 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         if nid > 0 && state.ws.is_node_online(nid).await {
             let _ = sync_node_nft_forwards(&state, nid).await;
         }
+    }
+    if addr_changed {
+        // Downstream hops embed this node's registered addresses
+        // in their DNAT source restriction; re-sync them too.
+        spawn_sync_downstream_hops(state.clone(), id);
     }
     crate::routes::firewall::spawn_sync_firewalls_referencing_node(state.clone(), id);
     state.invalidate_public_status_cache().await;
