@@ -1924,7 +1924,10 @@ async fn backup_export_inner(
         payload.insert("configs".into(), Value::Object(cfgs));
     }
 
-    if has("configs") || has("nodes") {
+    // Tunnels ride along too: on rc a tunnel may bind a reference
+    // point, and exporting the binding without the point section
+    // would leave a dangling id on restore.
+    if has("configs") || has("nodes") || has("tunnels") {
         let points: Vec<Value> = crate::probe_point::list_points(&conn)
             .iter()
             .map(|p| p.to_json())
@@ -2550,6 +2553,16 @@ pub async fn backup_import(
     // authenticated under the old secret/mode and must be evicted
     // once the import commits (never on preview rollback).
     let mut nodes_to_evict: HashSet<i64> = HashSet::new();
+    // A backup carrying the first-class probePoints section also
+    // carries the synthesized legacy latency_targets config key
+    // (for old panels). Applying both would double-apply the pool:
+    // the legacy path matches by triple and deletes unselected
+    // stock points, then the section upserts by (sparse) id,
+    // duplicating / misaligning points. The section is
+    // authoritative; the legacy key is skipped whenever it exists.
+    let has_probe_points_section = req
+        .get("probePoints")
+        .is_some_and(|v| v.is_array());
 
     {
         let Ok(mut conn) = state.db.get() else {
@@ -2588,6 +2601,11 @@ pub async fn backup_import(
                 for (k, v) in &cfg_entries {
                     let k = k.as_str();
                     let v = v;
+                    if has_probe_points_section
+                        && canonical_config_key(k) == crate::probe_point::LEGACY_POOL_KEY
+                    {
+                        continue;
+                    }
                     if canonical_config_key(k) == "jwt_secret" {
                         // Never importable, even confirmed: a known JWT
                         // secret is instant admin forgery.
@@ -2720,8 +2738,12 @@ pub async fn backup_import(
         // selections can reference them; node_id links to nodes
         // imported later are landed by the re-run after the nodes
         // section. A backup carrying only the legacy config key was
-        // already converted in the configs section above.
-        if (has("configs") || has("nodes")) && req.get("probePoints").is_some() {
+        // already converted in the configs section above; a backup
+        // carrying both applies only this section (see
+        // has_probe_points_section).
+        if (has("configs") || has("nodes") || has("tunnels"))
+            && req.get("probePoints").is_some()
+        {
             if let Some(points) = req.get("probePoints").and_then(|v| v.as_array()) {
                 if !confirm_sensitive {
                     if !points.is_empty() {
@@ -3355,7 +3377,7 @@ pub async fn backup_import(
         }
 
         // Land probe-point node_id links now that nodes exist.
-        if confirm_sensitive && (has("configs") || has("nodes")) {
+        if confirm_sensitive && (has("configs") || has("nodes") || has("tunnels")) {
             if let Some(points) = req.get("probePoints").and_then(|v| v.as_array()) {
                 if let Err(e) = crate::probe_point::import_points(&tx, points, now) {
                     record_import_error(
@@ -4945,6 +4967,123 @@ mod tests {
         assert!(version_is_newer("4.3.1-rc9", "4.3.1-rc18"));
         assert!(!version_is_newer("4.3.1-rc18", "4.3.1-rc9"));
         assert!(!version_is_newer("4.1.0", "garbage"));
+    }
+
+    #[tokio::test]
+    async fn backup_import_probe_points_section_wins_over_legacy_key() {
+        // P1: a new-panel backup carries BOTH the probePoints
+        // section (sparse ids A=2, B=5) and the synthesized legacy
+        // latency_targets config key. Applying both duplicated /
+        // misaligned points and deleted stock points absent from
+        // the legacy pool. The section must be the only apply.
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        // Stock panel: point 9 already exists (not in the backup)
+        // and a node selecting it.
+        {
+            let conn = state.db.get().unwrap();
+            crate::probe_point::import_points(
+                &conn,
+                &[json!({"id": 9, "name": "存量点", "host": "stock.example.com",
+                         "port": 80, "kind": "reference", "enabled": true,
+                         "isDefault": false})],
+                1_000,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (31, 'n31', 'Xk9mQ2vR8nL4pW7zA3bC6dE1fG5hJ0sT', '192.0.2.31', 0)",
+                [],
+            )
+            .unwrap();
+            crate::probe_point::set_node_selection(&conn, 31, Some(&[9]), 1_000).unwrap();
+        }
+        let legacy_pool = json!([
+            {"id": 2, "name": "A", "host": "a.example.com", "port": 80,
+             "enabled": true, "probeEnabled": true, "kind": "reference"},
+            {"id": 5, "name": "B", "host": "b.example.com", "port": 443,
+             "enabled": false, "probeEnabled": true, "kind": "health"},
+        ])
+        .to_string();
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["configs", "nodes"],
+                "configs": { "latency_targets": legacy_pool, "app_name": "restored" },
+                "probePoints": [
+                    {"id": 2, "name": "A", "region": "广东", "provider": "电信",
+                     "countryCode": "CN", "host": "a.example.com", "port": 80,
+                     "kind": "reference", "enabled": true, "isDefault": true},
+                    {"id": 5, "name": "B", "host": "b.example.com", "port": 443,
+                     "kind": "health", "enabled": true, "isDefault": false},
+                ],
+                "nodes": [{
+                    "id": 31, "name": "n31",
+                    "secret": "Xk9mQ2vR8nL4pW7zA3bC6dE1fG5hJ0sT",
+                    "serverIp": "192.0.2.31",
+                    "latencyCustom": true, "latencyPointIds": [2, 5, 9],
+                }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let data = resp.0.data.unwrap();
+        assert_eq!(data["probePointsImported"], 2, "{data}");
+        let conn = state.db.get().unwrap();
+        let points = crate::probe_point::list_points(&conn);
+        let ids: Vec<i64> = points.iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), 3, "no duplicates, stock kept: {points:?}");
+        assert!(ids.contains(&2) && ids.contains(&5) && ids.contains(&9), "{ids:?}");
+        let a = crate::probe_point::point_by_id(&conn, 2).unwrap();
+        assert_eq!((a.name.as_str(), a.region.as_str(), a.provider.as_str()), ("A", "广东", "电信"));
+        assert!(a.is_default);
+        let b = crate::probe_point::point_by_id(&conn, 5).unwrap();
+        assert_eq!(b.name, "B");
+        assert!(!b.is_default);
+        let stock = crate::probe_point::point_by_id(&conn, 9).unwrap();
+        assert_eq!(stock.name, "存量点", "stock point not deleted/overwritten");
+        // Node selection resolves to exactly the sparse ids + stock.
+        assert_eq!(
+            crate::probe_point::node_selection(&conn, 31),
+            Some(vec![2, 5, 9]),
+            "import report: {data}"
+        );
+        // Re-importing the same backup is a no-op for points.
+        drop(conn);
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["configs"],
+                "configs": { "latency_targets": legacy_pool },
+                "probePoints": [
+                    {"id": 2, "name": "A", "region": "广东", "provider": "电信",
+                     "countryCode": "CN", "host": "a.example.com", "port": 80,
+                     "kind": "reference", "enabled": true, "isDefault": true},
+                    {"id": 5, "name": "B", "host": "b.example.com", "port": 443,
+                     "kind": "health", "enabled": true, "isDefault": false},
+                ],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let conn = state.db.get().unwrap();
+        assert_eq!(crate::probe_point::list_points(&conn).len(), 3);
     }
 
     #[tokio::test]

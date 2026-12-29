@@ -44,6 +44,12 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 pub const MIGRATED_MARKER_KEY: &str = "probe_point_migrated";
+/// Independent marker for the one-time legacy history backfill.
+/// Separate from the pool-migration marker so a panel that already
+/// migrated (marker present, this one absent because it predates
+/// the split) never backfills again: a point created later with a
+/// deleted point's name must not claim that point's old history.
+pub const HISTORY_BACKFILLED_MARKER_KEY: &str = "probe_point_history_backfilled";
 pub const LEGACY_POOL_KEY: &str = "latency_targets";
 /// Hard cap on points saved through the API; the config UI caps at
 /// 30, this only bounds a hand-crafted request / imported backup.
@@ -417,24 +423,56 @@ impl PointBuilder {
     }
 }
 
-fn marker_present(conn: &Connection) -> bool {
+fn marker_present_key(conn: &Connection, key: &str) -> bool {
     table_exists(conn, "vite_config")
         && conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM vite_config WHERE name = ?1)",
-                params![MIGRATED_MARKER_KEY],
+                params![key],
                 |r| r.get::<_, i64>(0),
             )
             .map(|v| v != 0)
             .unwrap_or(false)
 }
 
-fn set_marker(conn: &Connection, now_ms: i64) -> Result<()> {
+fn marker_present(conn: &Connection) -> bool {
+    marker_present_key(conn, MIGRATED_MARKER_KEY)
+}
+
+fn set_marker_key(conn: &Connection, key: &str, now_ms: i64) -> Result<()> {
     if table_exists(conn, "vite_config") {
         conn.execute(
             "INSERT OR REPLACE INTO vite_config (name, value, time) VALUES (?1, '1', ?2)",
-            params![MIGRATED_MARKER_KEY, now_ms],
+            params![key, now_ms],
         )?;
+    }
+    Ok(())
+}
+
+fn set_marker(conn: &Connection, now_ms: i64) -> Result<()> {
+    set_marker_key(conn, MIGRATED_MARKER_KEY, now_ms)
+}
+
+/// Clear tunnel reference bindings that no longer point at a
+/// reference-kind point (point deleted or re-kinded). The
+/// `tunnel.reference_point_id` column only exists on the rc
+/// topology line; on main this is a no-op. Runs inside the
+/// caller's transaction at every point write, so the binding can
+/// never outlive the point it names (and silently resurrect if
+/// the point is later re-kinded back to reference).
+fn clear_stale_tunnel_bindings(conn: &Connection) -> Result<(), String> {
+    if table_exists(conn, "tunnel") && column_exists(conn, "tunnel", "reference_point_id") {
+        conn.execute(
+            "UPDATE tunnel SET reference_point_id = NULL
+             WHERE reference_point_id IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM probe_point
+                   WHERE probe_point.id = tunnel.reference_point_id
+                     AND probe_point.kind = 'reference'
+               )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -478,17 +516,24 @@ pub fn migrate_legacy(conn: &Connection, now_ms: i64) -> Result<MigrationReport>
     ensure_probe_point_schema(conn)?;
     let mut report = MigrationReport::default();
     if marker_present(conn) {
+        // Pool migration already ran in a previous life; the
+        // history backfill was part of that run (or of a build
+        // predating the split marker). Never backfill again — a
+        // same-name point created since must not claim old rows.
         report.already_migrated = true;
-        report.history_backfilled = backfill_history_point_ids(conn)?;
+        set_marker_key(conn, HISTORY_BACKFILLED_MARKER_KEY, now_ms)?;
         return Ok(report);
     }
     let existing: i64 = conn.query_row("SELECT COUNT(*) FROM probe_point", [], |r| r.get(0))?;
     if existing > 0 {
         // Points already exist without a marker (partial restore):
-        // never re-import over them, just adopt + backfill.
+        // never re-import over them, just adopt. No history
+        // backfill either: these points were not created by the
+        // legacy migration, so name-matching old rows onto them
+        // could hand one point another point's history.
         set_marker(conn, now_ms)?;
+        set_marker_key(conn, HISTORY_BACKFILLED_MARKER_KEY, now_ms)?;
         report.already_migrated = true;
-        report.history_backfilled = backfill_history_point_ids(conn)?;
         return Ok(report);
     }
 
@@ -645,7 +690,12 @@ pub fn migrate_legacy(conn: &Connection, now_ms: i64) -> Result<MigrationReport>
         report.custom_nodes += 1;
     }
     set_marker(conn, now_ms)?;
-    report.history_backfilled = backfill_history_point_ids(conn)?;
+    // The one and only history backfill: this genuine first
+    // migration, guarded by its own marker.
+    if !marker_present_key(conn, HISTORY_BACKFILLED_MARKER_KEY) {
+        report.history_backfilled = backfill_history_point_ids(conn)?;
+        set_marker_key(conn, HISTORY_BACKFILLED_MARKER_KEY, now_ms)?;
+    }
     Ok(report)
 }
 
@@ -1056,6 +1106,7 @@ pub fn save_points(
                 .map_err(|e| e.to_string())?;
             }
         }
+        clear_stale_tunnel_bindings(conn)?;
         set_marker(conn, now_ms).map_err(|e| e.to_string())?;
         Ok(list_points(conn))
     })
@@ -1282,6 +1333,7 @@ pub fn apply_legacy_pool(
                 .map_err(|e| e.to_string())?;
             }
         }
+        clear_stale_tunnel_bindings(conn)?;
         set_marker(conn, now_ms).map_err(|e| e.to_string())?;
         Ok(list_points(conn))
     })
@@ -1321,6 +1373,30 @@ pub fn import_points(conn: &Connection, arr: &[Value], now_ms: i64) -> Result<us
                         .map(|v| v != 0)
                         .unwrap_or(false)
             });
+            // Dedupe inside the section: a repeated id keeps the
+            // last entry (at the first entry's position); a
+            // repeated (name, host, port) triple under another id
+            // (or id = 0) is dropped instead of planting a twin
+            // point the save API would have rejected.
+            if input.id > 0 {
+                if inputs.iter().any(|i: &ProbePointInput| {
+                    i.id != input.id
+                        && i.name == input.name
+                        && i.host == input.host
+                        && i.port == input.port
+                }) {
+                    continue;
+                }
+                if let Some(slot) = inputs.iter_mut().find(|i: &&mut ProbePointInput| i.id == input.id) {
+                    *slot = input;
+                    continue;
+                }
+            }
+            if inputs.iter().any(|i: &ProbePointInput| {
+                i.name == input.name && i.host == input.host && i.port == input.port
+            }) {
+                continue;
+            }
             inputs.push(input);
         }
         for (inx, input) in inputs.iter().enumerate() {
@@ -1359,6 +1435,7 @@ pub fn import_points(conn: &Connection, arr: &[Value], now_ms: i64) -> Result<us
                 .map_err(|e| e.to_string())?;
             }
         }
+        clear_stale_tunnel_bindings(conn)?;
         set_marker(conn, now_ms).map_err(|e| e.to_string())?;
         Ok(inputs.len())
     })
@@ -1670,6 +1747,136 @@ mod tests {
         let bad = vec![json!({"id": 6, "name": "x", "host": "127.0.0.1", "port": 80})];
         assert!(import_points(&conn, &bad, 13_000).is_err());
         assert!(point_by_id(&conn, 6).is_none());
+    }
+
+    #[test]
+    fn history_backfill_runs_only_on_first_migration() {
+        let conn = legacy_db();
+        seed_legacy(&conn);
+        let report = migrate_legacy(&conn, 10_000).unwrap();
+        assert_eq!(report.history_backfilled, 1);
+        assert!(marker_present_key(&conn, HISTORY_BACKFILLED_MARKER_KEY));
+        // A point created later reusing a deleted point's name
+        // ("已删除点" has NULL-point_id history) must not claim
+        // that history on the next startup migration.
+        conn.execute(
+            "INSERT INTO probe_point (name, host, port, kind, enabled, is_default, inx)
+             VALUES ('已删除点', 'new.example.com', 80, 'reference', 1, 1, 99)",
+            [],
+        )
+        .unwrap();
+        let again = migrate_legacy(&conn, 20_000).unwrap();
+        assert_eq!(again.history_backfilled, 0);
+        let claimed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM node_latency_history
+                 WHERE point_name = '已删除点' AND point_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claimed, 0, "same-name new point claimed old history");
+        // A panel that migrated before the split marker existed
+        // (migrated marker present, history marker absent) also
+        // never backfills again; the marker is simply adopted.
+        conn.execute(
+            "DELETE FROM vite_config WHERE name = ?1",
+            params![HISTORY_BACKFILLED_MARKER_KEY],
+        )
+        .unwrap();
+        let adopted = migrate_legacy(&conn, 30_000).unwrap();
+        assert_eq!(adopted.history_backfilled, 0);
+        assert!(marker_present_key(&conn, HISTORY_BACKFILLED_MARKER_KEY));
+        let claimed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM node_latency_history
+                 WHERE point_name = '已删除点' AND point_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claimed, 0);
+    }
+
+    #[test]
+    fn import_points_dedupes_within_section() {
+        let conn = legacy_db();
+        conn.execute_batch("INSERT INTO node (id, name) VALUES (1, 'n1');").unwrap();
+        migrate_legacy(&conn, 10_000).unwrap();
+        let arr = vec![
+            json!({"id": 2, "name": "A", "host": "a.example.com", "port": 80, "kind": "reference"}),
+            // Exact repeat of id 2: last wins, still one point.
+            json!({"id": 2, "name": "A", "host": "a.example.com", "port": 80,
+                   "kind": "reference", "region": "广东"}),
+            // Same triple under another id: dropped, no twin.
+            json!({"id": 5, "name": "A", "host": "a.example.com", "port": 80, "kind": "reference"}),
+            json!({"id": 5, "name": "B", "host": "b.example.com", "port": 443, "kind": "health"}),
+            // id = 0 repeat of B's triple: dropped.
+            json!({"name": "B", "host": "b.example.com", "port": 443, "kind": "health"}),
+        ];
+        assert_eq!(import_points(&conn, &arr, 11_000).unwrap(), 2);
+        let points = list_points(&conn);
+        assert_eq!(points.len(), 2);
+        assert_eq!(point_by_id(&conn, 2).unwrap().region, "广东");
+        assert_eq!(point_by_id(&conn, 5).unwrap().name, "B");
+    }
+
+    #[test]
+    fn point_delete_or_rekind_clears_tunnel_binding() {
+        // rc shape: tunnel carries reference_point_id. Main has no
+        // such column and the clear is a no-op there; the fixture
+        // creates it so both lines exercise the same code path.
+        let conn = legacy_db();
+        conn.execute_batch(
+            "INSERT INTO node (id, name) VALUES (1, 'n1');
+             CREATE TABLE tunnel (id INTEGER PRIMARY KEY, reference_point_id INTEGER);",
+        )
+        .unwrap();
+        migrate_legacy(&conn, 10_000).unwrap();
+        let mk = |id: i64, kind: &str| ProbePointInput {
+            id,
+            name: "广东电信".into(),
+            region: "广东".into(),
+            provider: "电信".into(),
+            country_code: "CN".into(),
+            host: "gd.example.com".into(),
+            port: 80,
+            kind: kind.into(),
+            node_id: None,
+            enabled: true,
+            is_default: true,
+        };
+        let saved = save_points(&conn, vec![mk(0, "reference")], 11_000).unwrap();
+        let pid = saved[0].id;
+        conn.execute(
+            "INSERT INTO tunnel (id, reference_point_id) VALUES (1, ?1), (2, ?1)",
+            params![pid],
+        )
+        .unwrap();
+        // Re-kind reference -> health clears both bindings in the
+        // same save.
+        save_points(&conn, vec![mk(pid, "health")], 12_000).unwrap();
+        let bound: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tunnel WHERE reference_point_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, 0, "re-kinded point left a stale binding");
+        // Re-bind, then delete the point: binding clears too.
+        save_points(&conn, vec![mk(pid, "reference")], 13_000).unwrap();
+        conn.execute("UPDATE tunnel SET reference_point_id = ?1", params![pid])
+            .unwrap();
+        save_points(&conn, vec![], 14_000).unwrap();
+        let bound: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tunnel WHERE reference_point_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, 0, "deleted point left a stale binding");
     }
 
     #[test]

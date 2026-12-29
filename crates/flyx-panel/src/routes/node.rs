@@ -121,10 +121,13 @@ fn latency_snapshots_from_history(
 
 /// Latest persisted sample per (node, point identity) for
 /// `node_ids`, in one query. Identity is `id:{point_id}` for
-/// dual-written rows, `name:{point_name}` for legacy NULL rows.
-/// SQLite bare-column rule: with a single MAX() aggregate, the
-/// other columns come from the row holding that maximum, so each
-/// GROUP BY bucket yields its newest sample.
+/// dual-written rows, `name:{point_name}` for legacy NULL rows:
+/// grouping is by (node_id, point_id) with the name only breaking
+/// up the NULL bucket, so a renamed point's samples stay one
+/// identity instead of splitting by point_name and letting an
+/// arbitrary (possibly stale) name bucket win the map insert.
+/// The window function picks the newest row per identity
+/// (checked_at, then id for same-ms ties).
 fn latest_latency_samples(
     conn: &rusqlite::Connection,
     node_ids: &[i64],
@@ -138,10 +141,18 @@ fn latest_latency_samples(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT node_id, point_id, point_name, latency_ms, loss_pct, ok, MAX(checked_at)
-         FROM node_latency_history
-         WHERE node_id IN ({placeholders})
-         GROUP BY node_id, point_id, point_name"
+        "SELECT node_id, point_id, point_name, latency_ms, loss_pct, ok, checked_at
+         FROM (
+             SELECT node_id, point_id, point_name, latency_ms, loss_pct, ok, checked_at,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY node_id, point_id,
+                            CASE WHEN point_id IS NULL THEN point_name END
+                        ORDER BY checked_at DESC, id DESC
+                    ) AS rn
+             FROM node_latency_history
+             WHERE node_id IN ({placeholders})
+         )
+         WHERE rn = 1"
     );
     if let Ok(mut stmt) = conn.prepare(&sql) {
         if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(node_ids.iter()), |r| {
@@ -162,10 +173,13 @@ fn latest_latency_samples(
                     Some(id) => format!("id:{id}"),
                     None => format!("name:{point_name}"),
                 };
-                samples_by_node
-                    .entry(node_id)
-                    .or_default()
-                    .insert(key, sample);
+                let bucket = samples_by_node.entry(node_id).or_default();
+                match bucket.get(&key) {
+                    Some(existing) if existing.3 >= sample.3 => {}
+                    _ => {
+                        bucket.insert(key, sample);
+                    }
+                }
             }
         }
     }
@@ -3475,7 +3489,15 @@ mod upgrade_tests {
                     (1, 7, 'A', 12.0, 0.0, 1, 3000),
                     (1, NULL, 'B', 0.0, 100.0, 0, 2000),
                     (2, 7, 'A', 33.0, 0.0, 1, 1500),
-                    (3, 7, 'A', 44.0, 0.0, 1, 4000);",
+                    (3, 7, 'A', 44.0, 0.0, 1, 4000),
+                    -- Renamed point 8: newest sample carries the new
+                    -- name; grouping by point_name would split it
+                    -- and could surface the stale 99ms bucket.
+                    (1, 8, '旧名', 99.0, 0.0, 1, 1000),
+                    (1, 8, '新名', 15.0, 0.0, 1, 5000),
+                    -- Same-ms tie for point 9: higher id wins.
+                    (1, 9, 'C', 50.0, 0.0, 1, 6000),
+                    (1, 9, 'C', 20.0, 0.0, 1, 6000);",
         )
         .unwrap();
         let map = latest_latency_samples(&conn, &[1, 2]);
@@ -3483,6 +3505,8 @@ mod upgrade_tests {
         assert_eq!(map[&1]["id:7"], (12.0, 0.0, true, 3000));
         assert_eq!(map[&1]["name:B"], (0.0, 100.0, false, 2000));
         assert_eq!(map[&2]["id:7"].0, 33.0);
+        assert_eq!(map[&1]["id:8"], (15.0, 0.0, true, 5000), "renamed point");
+        assert_eq!(map[&1]["id:9"].0, 20.0, "same-ms tie by id");
         assert!(latest_latency_samples(&conn, &[]).is_empty());
     }
 
