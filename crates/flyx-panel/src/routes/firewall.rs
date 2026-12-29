@@ -784,6 +784,7 @@ pub fn collect_managed_ports_for_node(
                     protocol: kind.to_string(),
                     port: port.to_string(),
                     source: format!("入站:{name}"),
+                    allow_sources: Vec::new(),
                 });
                 }
             }
@@ -803,6 +804,7 @@ pub fn collect_managed_ports_for_node(
                         protocol: kind.to_string(),
                         port: pr,
                         source: format!("Mieru范围:{name}"),
+                        allow_sources: Vec::new(),
                     });
                 }
             }
@@ -814,6 +816,7 @@ pub fn collect_managed_ports_for_node(
                         protocol: "udp".to_string(),
                         port: format!("{from}-{to}"),
                         source: format!("端口跳跃:{name}"),
+                        allow_sources: Vec::new(),
                     });
                 }
             }
@@ -837,6 +840,7 @@ pub fn collect_managed_ports_for_node(
                 protocol: "tcp".to_string(),
                 port: mp.to_string(),
                 source: "SNI 端口复用".to_string(),
+                allow_sources: Vec::new(),
             });
         }
     }
@@ -846,7 +850,61 @@ pub fn collect_managed_ports_for_node(
             protocol: "tcp".to_string(),
             port: "80".to_string(),
             source: "ACME HTTP-01 证书校验".to_string(),
+            allow_sources: Vec::new(),
         });
+    }
+
+    // Temporary iperf3 test ports on this node as target: only
+    // while the task is active (pending/server_ready/running) and
+    // fresh, opened to the source node's IPs only (tcp+udp: the
+    // iperf3 control channel is TCP even for UDP tests). The
+    // orchestration syncs the firewall before starting the
+    // server and again after the task reaches a terminal status,
+    // which is what reclaims the opening; the freshness bound
+    // also drops it on any later sync if the panel died mid-task.
+    // Guarded by a table-existence check so pre-iperf test DBs
+    // that hand-build the schema keep working.
+    let has_iperf_task: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='iperf_task')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if has_iperf_task {
+        let fresh_after = chrono::Utc::now().timestamp_millis() - 10 * 60 * 1000;
+        let mut stmt = conn.prepare(
+            "SELECT id, port, source_ips FROM iperf_task
+             WHERE target_node_id = ?1
+               AND status IN ('pending', 'server_ready', 'running')
+               AND created_time >= ?2 AND port > 0
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![node_id, fresh_after], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (task_id, port, source_ips_json) = row?;
+            let allow_sources: Vec<String> =
+                serde_json::from_str(&source_ips_json).unwrap_or_default();
+            if allow_sources.is_empty() || !(1..=65535).contains(&port) {
+                // No source list = no opening (never widen to
+                // any-source); the task itself will surface the
+                // missing source IPs as its failure/warning.
+                continue;
+            }
+            ports.push(FirewallManagedPort {
+                protocol: "both".to_string(),
+                port: port.to_string(),
+                source: format!("iperf带宽测试:任务{task_id}"),
+                allow_sources,
+            });
+        }
     }
 
     let has_active_forwards: bool = conn

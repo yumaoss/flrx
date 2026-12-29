@@ -920,6 +920,55 @@ CREATE TABLE IF NOT EXISTS agent_upgrade_batch_item (
 CREATE INDEX IF NOT EXISTS idx_agent_upgrade_batch_item_batch
     ON agent_upgrade_batch_item(batch_id, seq);
 
+-- Managed one-shot iperf3 bandwidth tests (see routes/iperf.rs):
+-- one row per task, doubling as the history record. Active rows
+-- (pending/server_ready/running) also drive the temporary
+-- source-restricted firewall managed-port on the target node:
+-- collect_managed_ports_for_node reads them, so reaching a
+-- terminal status + one firewall sync reclaims the opening.
+-- Results never count toward user/node traffic quotas.
+CREATE TABLE IF NOT EXISTS iperf_task (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_node_id INTEGER NOT NULL,
+    target_node_id INTEGER NOT NULL,
+    source_name TEXT NOT NULL DEFAULT '',
+    target_name TEXT NOT NULL DEFAULT '',
+    direction TEXT NOT NULL DEFAULT 'upload',
+    protocol TEXT NOT NULL DEFAULT 'tcp',
+    duration_secs INTEGER NOT NULL DEFAULT 10,
+    parallel INTEGER NOT NULL DEFAULT 1,
+    udp_bandwidth_mbps INTEGER NOT NULL DEFAULT 0,
+    ip_version TEXT NOT NULL DEFAULT 'auto',
+    target_host TEXT NOT NULL DEFAULT '',
+    source_ips TEXT NOT NULL DEFAULT '[]',
+    port INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT NOT NULL DEFAULT '',
+    warning TEXT NOT NULL DEFAULT '',
+    sent_mbps REAL,
+    received_mbps REAL,
+    sent_bytes INTEGER,
+    received_bytes INTEGER,
+    retransmits INTEGER,
+    jitter_ms REAL,
+    lost_percent REAL,
+    lost_packets INTEGER,
+    packets INTEGER,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    created_by_id INTEGER NOT NULL DEFAULT 0,
+    created_by_name TEXT NOT NULL DEFAULT '',
+    created_time INTEGER NOT NULL,
+    started_time INTEGER,
+    finished_time INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_iperf_task_source_time
+    ON iperf_task(source_node_id, created_time);
+CREATE INDEX IF NOT EXISTS idx_iperf_task_target_time
+    ON iperf_task(target_node_id, created_time);
+CREATE INDEX IF NOT EXISTS idx_iperf_task_status
+    ON iperf_task(status, created_time);
+
 CREATE TABLE IF NOT EXISTS ws_handshake_replay (
     node_id INTEGER NOT NULL,
     ts_ms INTEGER NOT NULL,

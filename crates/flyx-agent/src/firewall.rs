@@ -2134,6 +2134,7 @@ Match User backup
             protocol: "tcp".into(),
             port: "443".into(),
             source: "inbound:x".into(),
+            allow_sources: Vec::new(),
         }];
         mgr.apply_plan(same).await.unwrap();
         // Different config background sync refused.
@@ -2203,6 +2204,7 @@ Match User backup
             protocol: "tcp".into(),
             port: "443".into(),
             source: "inbound:x".into(),
+            allow_sources: Vec::new(),
         }];
         let mut new = enabled_plan(52021, false);
         // Managed 443 removed + policy accept->drop.

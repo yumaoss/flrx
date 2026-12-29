@@ -93,6 +93,12 @@ pub struct FirewallManagedPort {
     pub port: String,
     #[serde(default)]
     pub source: String,
+    /// When non-empty, the port is only opened to these source
+    /// IPs/CIDRs (temporary iperf3 test ports). Empty = open to
+    /// any source, the historical managed-inbound behavior.
+    /// Absent on old panels/agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -656,6 +662,15 @@ pub fn validate_firewall_plan(plan: &FirewallPlan) -> Result<()> {
             bail!("自动放行端口协议无效: {}", mp.protocol);
         }
         parse_port_expr(&mp.port)?;
+        if !mp.allow_sources.is_empty() {
+            // Restricted managed port (temporary iperf3): sources
+            // must be valid IPs/CIDRs and must not resolve to
+            // nothing, which would silently render no rule.
+            let (v4, v6) = split_v4_v6_sources(&mp.allow_sources)?;
+            if v4.is_empty() && v6.is_empty() {
+                bail!("自动放行端口 {} 的来源限制为空，拒绝渲染", mp.port);
+            }
+        }
     }
     Ok(())
 }
@@ -1093,10 +1108,43 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         }
     }
     // Auto-allowed FLYX managed inbound / mux / ACME ports
-    if cfg.auto_allow_inbounds && !plan.managed_ports.is_empty() {
+    // (unrestricted), plus source-restricted temporary ports
+    // (iperf3 tests). Restricted ports render even when
+    // auto_allow_inbounds is off: they are explicit, short-lived
+    // and source-limited, not a standing inbound opening. They
+    // must never be merged into the unrestricted sets.
+    if !plan.managed_ports.is_empty() {
         let mut tcp_ranges: BTreeSet<PortRange> = BTreeSet::new();
         let mut udp_ranges: BTreeSet<PortRange> = BTreeSet::new();
         for mp in &plan.managed_ports {
+            if !mp.allow_sources.is_empty() {
+                let (v4_srcs, v6_srcs) = split_v4_v6_sources(&mp.allow_sources)?;
+                let port_expr = format_port_set(&parse_port_expr(&mp.port)?);
+                let protos: &[&str] = match mp.protocol.as_str() {
+                    "tcp" => &["tcp"],
+                    "udp" => &["udp"],
+                    "both" => &["tcp", "udp"],
+                    _ => &[],
+                };
+                let mut prefixes = Vec::new();
+                if !v4_srcs.is_empty() {
+                    prefixes.push(format!("ip saddr {} ", format_addr_set(&v4_srcs)));
+                }
+                if !v6_srcs.is_empty() {
+                    prefixes.push(format!("ip6 saddr {} ", format_addr_set(&v6_srcs)));
+                }
+                for prefix in &prefixes {
+                    for proto in protos {
+                        out.push_str(&format!(
+                            "    {prefix}{proto} dport {port_expr} accept comment \"flyx_managed_restricted\"\n"
+                        ));
+                    }
+                }
+                continue;
+            }
+            if !cfg.auto_allow_inbounds {
+                continue;
+            }
             let ranges = parse_port_expr(&mp.port)?;
             match mp.protocol.as_str() {
                 "tcp" => tcp_ranges.extend(ranges),
@@ -1214,6 +1262,63 @@ mod tests {
     }
 
     #[test]
+    fn restricted_managed_port_only_opens_to_sources() {
+        // Temporary iperf3 port: source-restricted, renders even
+        // with auto_allow_inbounds off, and is never merged into
+        // the unrestricted managed-inbound sets.
+        let plan = FirewallPlan {
+            config: FirewallConfig {
+                enabled: true,
+                input_policy: "drop".into(),
+                auto_allow_inbounds: false,
+                ..Default::default()
+            },
+            managed_ports: vec![
+                FirewallManagedPort {
+                    protocol: "both".into(),
+                    port: "40001".into(),
+                    source: "iperf:task-1".into(),
+                    allow_sources: vec!["8.8.8.8".into(), "2001:db8::5".into()],
+                },
+                FirewallManagedPort {
+                    protocol: "tcp".into(),
+                    port: "443".into(),
+                    source: "inbound:AnyTLS".into(),
+                    allow_sources: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let script = render_firewall_script(&plan).unwrap();
+        assert!(script.contains(
+            "ip saddr 8.8.8.8 tcp dport 40001 accept comment \"flyx_managed_restricted\""
+        ), "{script}");
+        assert!(script.contains(
+            "ip saddr 8.8.8.8 udp dport 40001 accept comment \"flyx_managed_restricted\""
+        ));
+        assert!(script.contains(
+            "ip6 saddr 2001:db8::5 tcp dport 40001 accept comment \"flyx_managed_restricted\""
+        ));
+        // No unrestricted opening of the test port or of 443
+        // (auto_allow_inbounds off suppresses only the latter).
+        assert!(!script.contains("tcp dport 40001 accept comment \"flyx_managed_inbounds\""));
+        assert!(!script.contains("dport 443"));
+        // Invalid / empty-after-parse sources are rejected, never
+        // widened to any-source.
+        let mut bad = plan.clone();
+        bad.managed_ports[0].allow_sources = vec!["not-an-ip".into()];
+        assert!(render_firewall_script(&bad).is_err());
+        bad.managed_ports[0].allow_sources = vec!["  ".into()];
+        assert!(render_firewall_script(&bad).is_err());
+        // Wire compat: old agents/panels omit allowSources.
+        let mp: FirewallManagedPort =
+            serde_json::from_str(r#"{"protocol":"tcp","port":"443","source":"x"}"#).unwrap();
+        assert!(mp.allow_sources.is_empty());
+        let wire = serde_json::to_string(&mp).unwrap();
+        assert!(!wire.contains("allowSources"), "{wire}");
+    }
+
+    #[test]
     fn renders_full_ruleset_with_ssh_ratelimit_sources_docker_and_redirect() {
         let plan = FirewallPlan {
             generation: "fw1".into(),
@@ -1259,11 +1364,13 @@ mod tests {
                     protocol: "tcp".into(),
                     port: "443".into(),
                     source: "inbound:AnyTLS".into(),
+                    allow_sources: Vec::new(),
                 },
                 FirewallManagedPort {
                     protocol: "udp".into(),
                     port: "20000-30000".into(),
                     source: "hop:Hy2".into(),
+                    allow_sources: Vec::new(),
                 },
             ],
             has_active_forwards: true,
@@ -1496,16 +1603,19 @@ mod tests {
                         protocol: "tcp".into(),
                         port: "443".into(),
                         source: "inbound:AnyTLS".into(),
+                        allow_sources: Vec::new(),
                     },
                     FirewallManagedPort {
                         protocol: "udp".into(),
                         port: "20000-30000".into(),
                         source: "hop:Hy2".into(),
+                        allow_sources: Vec::new(),
                     },
                     FirewallManagedPort {
                         protocol: "udp".into(),
                         port: "20000".into(),
                         source: "inbound:Hy2".into(),
+                        allow_sources: Vec::new(),
                     },
                 ],
                 has_active_forwards: true,

@@ -4,6 +4,7 @@ pub mod config;
 pub mod firewall;
 pub mod forward;
 pub mod helpers;
+pub mod iperf;
 pub mod kernel;
 pub mod monitor;
 pub mod node;
@@ -129,6 +130,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/node/upgrade-batch/retry-failed",
             post(upgrade_batch::upgrade_batch_retry_failed),
         )
+        .route("/api/v1/node/iperf/meta", post(iperf::iperf_meta))
+        .route("/api/v1/node/iperf/create", post(iperf::iperf_create))
+        .route("/api/v1/node/iperf/list", post(iperf::iperf_list))
+        .route("/api/v1/node/iperf/status", post(iperf::iperf_status))
+        .route("/api/v1/node/iperf/cancel", post(iperf::iperf_cancel))
         .route("/api/v1/node/nftables/test", post(node::node_nftables_test))
         .route("/api/v1/node/nftables/reconcile", post(node::node_nftables_reconcile))
         .route("/api/v1/node/nftables/clear", post(node::node_nftables_clear))
