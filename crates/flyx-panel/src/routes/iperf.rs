@@ -279,12 +279,41 @@ fn mark_active_tasks_failed(
     targets
 }
 
+/// Append a reclaim outcome note to a terminal task's error
+/// text (deduped, capped like the other task text fields).
+fn append_task_error_note(state: &AppState, task_id: i64, note: &str) {
+    if let Ok(conn) = state.db.get() {
+        let existing: String = conn
+            .query_row(
+                "SELECT error FROM iperf_task WHERE id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        if existing.contains(note) {
+            return;
+        }
+        let merged = if existing.trim().is_empty() {
+            note.to_string()
+        } else {
+            format!("{existing}；{note}")
+        };
+        let _ = conn.execute(
+            "UPDATE iperf_task SET error = ?1 WHERE id = ?2",
+            params![merged.chars().take(1024).collect::<String>(), task_id],
+        );
+    }
+}
+
 /// Reclaim transitioned tasks' temporary firewall openings (stop
 /// server best-effort, then firewall sync — collect no longer
-/// includes terminal tasks).
+/// includes terminal tasks). The sync outcome is never
+/// swallowed: a skipped/failed sync leaves the opening on the
+/// agent until the next successful sync, and the task text says
+/// exactly that instead of claiming the opening was reclaimed.
 async fn reclaim_task_openings(state: &AppState, targets: &[(i64, i64)]) {
     for &(task_id, target_id) in targets {
-        let _ = state
+        let stop_note = match state
             .ws
             .send_command(
                 target_id,
@@ -292,8 +321,52 @@ async fn reclaim_task_openings(state: &AppState, targets: &[(i64, i64)]) {
                 json!({ "taskId": task_id }),
                 Duration::from_secs(15),
             )
-            .await;
-        let _ = super::firewall::sync_node_firewall_if_confirmed(state, target_id).await;
+            .await
+        {
+            Ok(resp) if resp.success => None,
+            Ok(resp) => Some(format!(
+                "停止一次性 server 指令未被确认（{}），server 将在空闲/时长上限内自行退出",
+                resp.message
+            )),
+            Err(e) => Some(format!(
+                "停止一次性 server 指令未送达（{e}），server 将在空闲/时长上限内自行退出"
+            )),
+        };
+        let reclaim_note = match super::firewall::sync_node_firewall_if_confirmed(
+            state, target_id,
+        )
+        .await
+        {
+            Ok(super::firewall::FirewallSyncOutcome::Applied) => {
+                "目标机临时防火墙放行已回收".to_string()
+            }
+            Ok(super::firewall::FirewallSyncOutcome::Skipped(reason)) => {
+                warn!(
+                    task_id,
+                    target_id,
+                    %reason,
+                    "iperf stale/startup reclaim sync skipped"
+                );
+                format!(
+                    "临时防火墙放行回收同步被跳过（{reason}），未回收，将在目标机下次防火墙同步时回收"
+                )
+            }
+            Err(e) => {
+                warn!(
+                    task_id,
+                    target_id,
+                    %e,
+                    "iperf stale/startup reclaim sync failed"
+                );
+                format!(
+                    "临时防火墙放行回收同步失败（{e}），未回收，将在目标机下次防火墙同步时回收"
+                )
+            }
+        };
+        append_task_error_note(state, task_id, &reclaim_note);
+        if let Some(note) = stop_note {
+            append_task_error_note(state, task_id, &note);
+        }
     }
 }
 
@@ -330,7 +403,7 @@ async fn reconcile_stale_tasks(state: &AppState) {
         let targets = mark_active_tasks_failed(
             state,
             &stale,
-            "任务心跳超时未完成（面板可能已重启），已标记失败；目标机临时防火墙放行已回收",
+            "任务心跳超时未完成（面板可能已重启），已标记失败",
         );
         reclaim_task_openings(state, &targets).await;
     }
@@ -363,16 +436,26 @@ pub fn reconcile_iperf_on_startup(state: &AppState) {
     let targets = mark_active_tasks_failed(
         state,
         &active,
-        "面板重启时任务未完成，已标记失败；目标机临时防火墙放行已回收",
+        "面板重启时任务未完成，已标记失败",
     );
     if targets.is_empty() {
         return;
     }
-    let state = state.clone();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let state = state.clone();
         handle.spawn(async move {
             reclaim_task_openings(&state, &targets).await;
         });
+    } else {
+        // No runtime to reclaim on: say so on the task instead
+        // of leaving the opening's fate unstated.
+        for &(task_id, _) in &targets {
+            append_task_error_note(
+                state,
+                task_id,
+                "临时防火墙放行未回收（无可用运行时执行回收同步），将在目标机下次防火墙同步时回收",
+            );
+        }
     }
 }
 
@@ -2017,6 +2100,87 @@ mod tests {
         }
         // Background reclaim stops the server on the target.
         complete_command(&state, 2, true, Some(json!({"stopped": true})), "ok").await;
+        // No confirmed firewall on the target: the reclaim sync
+        // is skipped, and the task text must say the opening was
+        // NOT reclaimed instead of claiming it was.
+        let mut error = String::new();
+        for _ in 0..400 {
+            let conn = state.db.get().unwrap();
+            let task = task_json(&conn, task_id).unwrap();
+            error = task["error"].as_str().unwrap_or_default().to_string();
+            if error.contains("未回收") {
+                break;
+            }
+            drop(conn);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(error.contains("回收同步被跳过"), "{error}");
+        assert!(error.contains("未回收"), "{error}");
+        assert!(!error.contains("临时防火墙放行已回收"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn stale_reclaim_reports_skip_and_applied_honestly() {
+        // Offline target: stale reclaim sync is skipped; the
+        // task must not claim the opening was reclaimed.
+        let state = test_state();
+        insert_node(&state, 1, "src", "4.3.29", "198.51.100.1");
+        insert_node(&state, 2, "tgt", "4.3.29", "203.0.113.2");
+        let now = now_ms();
+        let insert_task = |state: &AppState, port: i64, updated: i64| -> i64 {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO iperf_task (source_node_id, target_node_id, source_name, target_name,
+                    target_host, source_ips, port, status, created_time, updated_time)
+                 VALUES (1, 2, 'src', 'tgt', '203.0.113.2', '[\"198.51.100.1\"]', ?1,
+                         'running', ?2, ?3)",
+                params![port, now - 10 * 60_000, updated],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let stale_id = insert_task(&state, 40002, now - 10 * 60_000);
+        reconcile_stale_tasks(&state).await;
+        {
+            let conn = state.db.get().unwrap();
+            let task = task_json(&conn, stale_id).unwrap();
+            assert_eq!(task["status"], "failed", "{task}");
+            let error = task["error"].as_str().unwrap();
+            assert!(error.contains("心跳超时"), "{error}");
+            assert!(error.contains("回收同步被跳过"), "{error}");
+            assert!(error.contains("未回收"), "{error}");
+            assert!(!error.contains("临时防火墙放行已回收"), "{error}");
+        }
+
+        // Online target with a confirmed firewall whose sync
+        // applies: only then does the text say reclaimed.
+        insert_protected_firewall(&state, 2);
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "UPDATE node_firewall SET config_json = '{\"enabled\":true,\"inputPolicy\":\"accept\"}'
+                 WHERE node_id = 2",
+                [],
+            )
+            .unwrap();
+        }
+        drain_session(state.ws.insert_test_session_with_source(2, "secret-2", "203.0.113.2").await);
+        let stale_id = insert_task(&state, 40003, now - 10 * 60_000);
+        let reclaim_state = state.clone();
+        let reclaim = tokio::spawn(async move {
+            reconcile_stale_tasks(&reclaim_state).await;
+        });
+        // Stop, then FirewallStatus, then FirewallApply.
+        complete_command(&state, 2, true, Some(json!({"stopped": true})), "ok").await;
+        complete_command(&state, 2, true, Some(json!({})), "ok").await;
+        complete_command(&state, 2, true, Some(json!({})), "ok").await;
+        reclaim.await.unwrap();
+        let conn = state.db.get().unwrap();
+        let task = task_json(&conn, stale_id).unwrap();
+        assert_eq!(task["status"], "failed", "{task}");
+        let error = task["error"].as_str().unwrap();
+        assert!(error.contains("临时防火墙放行已回收"), "{error}");
+        assert!(!error.contains("未回收"), "{error}");
     }
 
     #[tokio::test]

@@ -1340,12 +1340,26 @@ pub fn apply_legacy_pool(
 }
 
 /// Result of a backup probe-point import: how many points were
-/// upserted, plus a human-readable note per triple merge (see
-/// [`import_points`]) for the import report.
+/// upserted, a human-readable note per triple merge (see
+/// [`import_points`]) for the import report, and the id remap
+/// every merge produced.
 #[derive(Debug, Default)]
 pub struct ImportPointsOutcome {
     pub upserted: usize,
     pub merged: Vec<String>,
+    /// Backup/stock id -> the id that point actually landed on:
+    /// a backup entry merged onto a stock id, a stock twin merged
+    /// into its keep id, a within-section duplicate triple dropped
+    /// in favour of the kept entry. Callers MUST map backup
+    /// references (node `latencyPointIds`, tunnel
+    /// `referencePointId`) through this before validating them —
+    /// the unmapped id either no longer exists (selection /
+    /// binding silently lost) or is an unrelated stock point that
+    /// happens to share the id (selection / binding silently
+    /// inherited by the wrong point). Only merges that actually
+    /// landed are present, and only while the target row still
+    /// carries the merged triple.
+    pub id_remap: HashMap<i64, i64>,
 }
 
 /// Backup import: upsert points by id (merge semantics like the
@@ -1365,7 +1379,11 @@ pub struct ImportPointsOutcome {
 /// stock twins (planted by an older import) are likewise merged
 /// into the lowest id — node selections, tunnel reference
 /// bindings and history rows are repointed, never dropped — and
-/// every merge is reported in the outcome.
+/// every merge is reported in the outcome. The outcome's
+/// `id_remap` carries each merged-away id to its landed id so
+/// backup references imported afterwards (node selections,
+/// tunnel bindings) follow the merge instead of dangling or
+/// landing on an unrelated point sharing the id.
 pub fn import_points(
     conn: &Connection,
     arr: &[Value],
@@ -1417,6 +1435,15 @@ pub fn import_points(
             }
         }
         let mut inputs = Vec::with_capacity(arr.len());
+        // Id-remap candidates: backup id -> (landed id, triple).
+        // Validated against the final table below (a later entry
+        // may re-purpose the landed id to another triple, in
+        // which case the remap must not follow). `backup_ids_seen`
+        // marks ids the backup section itself speaks for, so a
+        // stock-twin remap never overrides the backup entry's own
+        // landing for the same id.
+        let mut remap_candidates: HashMap<i64, (i64, (String, String, i64))> = HashMap::new();
+        let mut backup_ids_seen: HashSet<i64> = HashSet::new();
         for v in arr {
             let mut input = ProbePointInput::from_json(v)?;
             // Link target may not be imported yet; validate()
@@ -1434,6 +1461,7 @@ pub fn import_points(
                         .map(|v| v != 0)
                         .unwrap_or(false)
             });
+            let backup_id = input.id;
             // Triple already in stock under a different id:
             // merge onto the stock id (backup fields win) instead
             // of planting a twin. Reported, never silent.
@@ -1443,36 +1471,77 @@ pub fn import_points(
                     && p.host == input.host
                     && p.port == input.port
             }) {
-                merged.push(format!(
-                    "备份测点「{}」{}:{}（备份 id={}）与存量测点 id={} 三元组相同，已合并到存量 id={}",
-                    input.name, input.host, input.port, input.id, stock.id, stock.id
-                ));
+                // A backup entry carrying a stock twin's own id
+                // and triple is the same merge the twin pass
+                // below reports (with the selection/binding/
+                // history migration note); don't report it twice.
+                let twin_merge = twin_merges
+                    .iter()
+                    .any(|(twin_id, keep_id, _)| *twin_id == backup_id && *keep_id == stock.id);
+                if !twin_merge {
+                    merged.push(format!(
+                        "备份测点「{}」{}:{}（备份 id={}）与存量测点 id={} 三元组相同，已合并到存量 id={}",
+                        input.name, input.host, input.port, input.id, stock.id, stock.id
+                    ));
+                }
                 input.id = stock.id;
             }
+            // Record where this backup id landed (or that it
+            // landed on itself, clearing any earlier remap for a
+            // repeated backup id: the last entry wins).
+            if backup_id > 0 {
+                backup_ids_seen.insert(backup_id);
+            }
+            let triple = (input.name.clone(), input.host.clone(), input.port);
+            let mut record_landing = |landed_id: i64,
+                                      candidates: &mut HashMap<
+                i64,
+                (i64, (String, String, i64)),
+            >| {
+                if backup_id <= 0 {
+                    return;
+                }
+                if landed_id == backup_id {
+                    candidates.remove(&backup_id);
+                } else {
+                    candidates.insert(backup_id, (landed_id, triple.clone()));
+                }
+            };
             // Dedupe inside the section: a repeated id keeps the
             // last entry (at the first entry's position); a
             // repeated (name, host, port) triple under another id
             // (or id = 0) is dropped instead of planting a twin
-            // point the save API would have rejected.
+            // point the save API would have rejected. A dropped
+            // entry's backup id remaps to the kept entry so
+            // selections / bindings referencing it follow.
             if input.id > 0 {
-                if inputs.iter().any(|i: &ProbePointInput| {
+                if let Some(kept) = inputs.iter().find(|i: &&ProbePointInput| {
                     i.id != input.id
                         && i.name == input.name
                         && i.host == input.host
                         && i.port == input.port
                 }) {
+                    let kept_id = kept.id;
+                    record_landing(kept_id, &mut remap_candidates);
                     continue;
                 }
                 if let Some(slot) = inputs.iter_mut().find(|i: &&mut ProbePointInput| i.id == input.id) {
+                    record_landing(input.id, &mut remap_candidates);
                     *slot = input;
                     continue;
                 }
             }
-            if inputs.iter().any(|i: &ProbePointInput| {
+            if let Some(kept) = inputs.iter().find(|i: &&ProbePointInput| {
                 i.name == input.name && i.host == input.host && i.port == input.port
             }) {
+                // kept.id may be 0 (id-less kept entry): the
+                // candidate then resolves by triple against the
+                // final table.
+                let kept_id = kept.id;
+                record_landing(kept_id, &mut remap_candidates);
                 continue;
             }
+            record_landing(input.id, &mut remap_candidates);
             inputs.push(input);
         }
         for (inx, input) in inputs.iter().enumerate() {
@@ -1564,12 +1633,45 @@ pub fn import_points(
             conn.execute("DELETE FROM probe_point WHERE id = ?1", params![twin_id])
                 .map_err(|e| e.to_string())?;
             merged.push(note.clone());
+            // Backup references to the twin id follow to the
+            // keep id — unless the backup section itself has an
+            // entry for that id, whose own landing (recorded
+            // above) is what backup references mean.
+            if !backup_ids_seen.contains(twin_id) {
+                if let Some(keep) = point_by_id(conn, *keep_id) {
+                    remap_candidates.insert(
+                        *twin_id,
+                        (*keep_id, (keep.name, keep.host, keep.port)),
+                    );
+                }
+            }
         }
         clear_stale_tunnel_bindings(conn)?;
         set_marker(conn, now_ms).map_err(|e| e.to_string())?;
+        // Keep only remaps whose target still carries the merged
+        // triple in the final table: a later entry re-purposing
+        // the landed id must not inherit references meant for
+        // the merged point. A 0 target (dropped in favour of an
+        // id-less kept entry) resolves by triple.
+        let final_points = list_points(conn);
+        let mut id_remap: HashMap<i64, i64> = HashMap::new();
+        for (from_id, (to_id, (name, host, port))) in remap_candidates {
+            let target = final_points.iter().find(|p| {
+                (to_id <= 0 || p.id == to_id)
+                    && p.name == name
+                    && p.host == host
+                    && p.port == port
+            });
+            if let Some(point) = target {
+                if point.id != from_id {
+                    id_remap.insert(from_id, point.id);
+                }
+            }
+        }
         Ok(ImportPointsOutcome {
             upserted: inputs.len(),
             merged,
+            id_remap,
         })
     })
 }
@@ -2066,6 +2168,11 @@ mod tests {
         // triple conflicts.
         assert_eq!(outcome.merged.len(), 3, "{:?}", outcome.merged);
         assert!(outcome.merged.iter().any(|m| m.contains("备份 id=9")), "{:?}", outcome.merged);
+        // Remap: backup id 9 -> stock id 5, stock twin 8 -> keep
+        // id 7. The id-less entry and the new point need none.
+        assert_eq!(outcome.id_remap.get(&9), Some(&5), "{:?}", outcome.id_remap);
+        assert_eq!(outcome.id_remap.get(&8), Some(&7), "{:?}", outcome.id_remap);
+        assert_eq!(outcome.id_remap.len(), 2, "{:?}", outcome.id_remap);
 
         let points = list_points(&conn);
         let mut ids: Vec<i64> = points.iter().map(|p| p.id).collect();
@@ -2095,6 +2202,79 @@ mod tests {
             })
             .collect();
         save_points(&conn, inputs, 13_000).unwrap();
+    }
+
+    #[test]
+    fn import_points_id_remap_follows_merges_only() {
+        let conn = legacy_db();
+        conn.execute_batch("INSERT INTO node (id, name) VALUES (1, 'n1');")
+            .unwrap();
+        migrate_legacy(&conn, 10_000).unwrap();
+        let seed = |id: i64, name: &str, host: &str| {
+            conn.execute(
+                "INSERT INTO probe_point (id, name, region, provider, country_code,
+                    host, port, kind, node_id, enabled, is_default, inx,
+                    created_time, updated_time)
+                 VALUES (?1, ?2, '', '', '', ?3, 80, 'reference', NULL, 1, 1, ?1, 0, 0)",
+                params![id, name, host],
+            )
+            .unwrap();
+        };
+        // Stock: id=3 triple X, id=7 an UNRELATED point (the
+        // backup id that will merge onto 3), twins id=11/id=12.
+        seed(3, "广东电信", "gd.example.com");
+        seed(7, "上海联通", "sh.example.com");
+        seed(11, "北京移动", "bj.example.com");
+        seed(12, "北京移动", "bj.example.com");
+
+        // Backup id=7 carries stock id=3's triple: it merges onto
+        // 3, and the remap must say 7 -> 3 so a backup selection
+        // of 7 follows the merge instead of landing on the
+        // unrelated stock point 7. The twin entry id=12 merges
+        // onto keep id=11. A within-section duplicate triple
+        // (id=21 after id=20) remaps to the kept entry.
+        let outcome = import_points(
+            &conn,
+            &[
+                json!({"id": 7, "name": "广东电信", "host": "gd.example.com",
+                       "port": 80, "kind": "reference", "enabled": true,
+                       "isDefault": true}),
+                json!({"id": 12, "name": "北京移动", "host": "bj.example.com",
+                       "port": 80, "kind": "reference", "enabled": true,
+                       "isDefault": false}),
+                json!({"id": 20, "name": "新点", "host": "new.example.com",
+                       "port": 443, "kind": "health", "enabled": true,
+                       "isDefault": false}),
+                json!({"id": 21, "name": "新点", "host": "new.example.com",
+                       "port": 443, "kind": "health", "enabled": true,
+                       "isDefault": false}),
+            ],
+            12_000,
+        )
+        .unwrap();
+        assert_eq!(outcome.id_remap.get(&7), Some(&3), "{:?}", outcome.id_remap);
+        assert_eq!(outcome.id_remap.get(&12), Some(&11), "{:?}", outcome.id_remap);
+        assert_eq!(outcome.id_remap.get(&21), Some(&20), "{:?}", outcome.id_remap);
+        // The unrelated stock point 7 is untouched.
+        assert_eq!(point_by_id(&conn, 7).unwrap().name, "上海联通");
+        assert!(point_by_id(&conn, 12).is_none(), "twin merged away");
+
+        // Re-purposing a twin id to a different triple keeps the
+        // row and produces NO remap for it: references to that id
+        // mean the re-purposed point, not the keep id.
+        seed(31, "天津电信", "tj.example.com");
+        seed(32, "天津电信", "tj.example.com");
+        let outcome = import_points(
+            &conn,
+            &[json!({"id": 32, "name": "重庆联通", "host": "cq.example.com",
+                     "port": 80, "kind": "reference", "enabled": true,
+                     "isDefault": false})],
+            13_000,
+        )
+        .unwrap();
+        assert!(!outcome.id_remap.contains_key(&32), "{:?}", outcome.id_remap);
+        assert_eq!(point_by_id(&conn, 32).unwrap().name, "重庆联通");
+        assert_eq!(point_by_id(&conn, 31).unwrap().name, "天津电信");
     }
 
 }

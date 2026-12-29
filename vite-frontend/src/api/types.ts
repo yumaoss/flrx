@@ -335,6 +335,11 @@ export interface BackupImportResult {
   importErrors?: Array<{ kind?: string; error?: string }>;
   /** Exact failure total, including entries beyond the cap. */
   importErrorCount?: number;
+  /** Probe points upserted from the backup probePoints section. */
+  probePointsImported?: number;
+  /** One note per probe-point triple merge onto a stock id
+   * (backup id merged away; selections/bindings followed). */
+  probePointsMerged?: string[];
   autoBackup?: unknown;
 }
 

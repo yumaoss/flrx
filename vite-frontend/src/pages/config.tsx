@@ -663,6 +663,12 @@ export default function ConfigPage() {
     useState<NormalizedImportErrors | null>(null);
   const [lastImportErrors, setLastImportErrors] =
     useState<NormalizedImportErrors | null>(null);
+  // Probe-point triple merges from the last completed import
+  // (backup id merged onto a stock id); listed in the backup
+  // card like the partial-import failures.
+  const [lastProbePointsMerged, setLastProbePointsMerged] = useState<
+    string[] | null
+  >(null);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
   // One backup import at a time, including the file-read phase
   // before runImport sets the loading state.
@@ -1834,6 +1840,12 @@ export default function ConfigPage() {
           response.data?.importErrors,
           response.data?.importErrorCount,
         );
+        const probePointsMerged = (
+          response.data?.probePointsMerged ?? []
+        ).filter(
+          (note): note is string =>
+            typeof note === "string" && note.trim().length > 0,
+        );
         if (!confirmSensitive && response.data?.preview) {
           // True preview: nothing was written yet.
           setPendingImport(data);
@@ -1865,6 +1877,9 @@ export default function ConfigPage() {
           })
           .join(tr("、"));
         setLastImportErrors(importErrors.total > 0 ? importErrors : null);
+        setLastProbePointsMerged(
+          probePointsMerged.length > 0 ? probePointsMerged : null,
+        );
         if (importErrors.total > 0) {
           // Partial import: never a clean success toast. The
           // failed rows stay listed in the backup card.
@@ -1887,6 +1902,11 @@ export default function ConfigPage() {
           adminSkipped > 0
             ? tr("跳过管理员账号 {n} 个（不从备份恢复）", {
                 n: adminSkipped,
+              })
+            : "",
+          probePointsMerged.length > 0
+            ? tr("测点合并 {n} 项（详见备份卡合并报告）", {
+                n: probePointsMerged.length,
               })
             : "",
         ]
@@ -2388,6 +2408,33 @@ export default function ConfigPage() {
                     size="sm"
                     variant="light"
                     onPress={() => setLastImportErrors(null)}
+                  >
+                    {tr("关闭")}
+                  </Button>
+                </div>
+              </div>
+            )}
+            {lastProbePointsMerged && (
+              <div className="border-t border-divider/70 pt-3">
+                <div className="space-y-1.5 rounded-lg border border-warning/40 bg-warning/5 p-3 text-xs">
+                  <p className="font-medium text-warning-600 dark:text-warning-400">
+                    {tr("测点合并报告：{n} 项测点已合并到存量 id（节点选择/绑定已跟随）", {
+                      n: lastProbePointsMerged.length,
+                    })}
+                  </p>
+                  <ul className="max-h-48 list-disc space-y-1 overflow-auto pl-5">
+                    {lastProbePointsMerged.map((note, i) => (
+                      <li key={i} className="break-all">
+                        {note}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="mt-2 flex justify-end">
+                  <Button
+                    size="sm"
+                    variant="light"
+                    onPress={() => setLastProbePointsMerged(null)}
                   >
                     {tr("关闭")}
                   </Button>

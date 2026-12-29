@@ -63,6 +63,10 @@ export const EN_DICT: Record<string, string> = {
   降级提示: "degraded notes",
   "导入完成，但有 {n} 项失败，未写入":
     "Import finished, but {n} item(s) failed and were not written",
+  "测点合并 {n} 项（详见备份卡合并报告）":
+    "{n} probe point(s) merged (see the merge report in the backup card)",
+  "测点合并报告：{n} 项测点已合并到存量 id（节点选择/绑定已跟随）":
+    "Probe-point merge report: {n} point(s) merged onto stock ids (node selections/bindings followed)",
   入口自动切换: "Entry Failover",
   入口域名: "Entry hostname",
   "TCP 探测端口": "TCP probe port",

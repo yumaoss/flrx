@@ -2537,6 +2537,14 @@ pub async fn backup_import(
     let mut nodes_imported = 0i64;
     let mut probe_points_imported = 0i64;
     let mut probe_points_merged: Vec<String> = Vec::new();
+    // Backup probe-point id -> landed id for every triple merge
+    // (backup entry onto a stock id, stock twin into its keep
+    // id). Node selections and tunnel bindings from the backup
+    // are mapped through this before validation, so they follow
+    // the merge instead of dangling or inheriting an unrelated
+    // stock point that shares the backup id.
+    let mut probe_point_id_remap: std::collections::HashMap<i64, i64> =
+        std::collections::HashMap::new();
     let mut tunnels_imported = 0i64;
     let mut chain_tunnels_imported = 0i64;
     let mut forwards_imported = 0i64;
@@ -2764,6 +2772,7 @@ pub async fn backup_import(
                             // re-report the same merges, so only
                             // this first run is captured.)
                             probe_points_merged = outcome.merged;
+                            probe_point_id_remap = outcome.id_remap;
                         }
                         Err(e) => skipped_sensitive
                             .push(skipped_entry("config_dangerous", "probePoints", &e)),
@@ -3314,12 +3323,30 @@ pub async fn backup_import(
                                                         .into_iter()
                                                         .map(|p| p.id)
                                                         .collect();
-                                                let resolved: Vec<i64> = wanted
-                                                    .iter()
-                                                    .copied()
-                                                    .filter(|pid| existing.contains(pid))
-                                                    .collect();
-                                                if resolved.len() != wanted.len() {
+                                                // Map merged-away backup
+                                                // ids to their landed id
+                                                // first: unmapped, a
+                                                // merged selection would
+                                                // dangle (dropped) or
+                                                // land on an unrelated
+                                                // stock point sharing
+                                                // the backup id.
+                                                let mut resolved: Vec<i64> = Vec::new();
+                                                let mut unresolved = 0usize;
+                                                for pid in &wanted {
+                                                    let mapped = probe_point_id_remap
+                                                        .get(pid)
+                                                        .copied()
+                                                        .unwrap_or(*pid);
+                                                    if existing.contains(&mapped) {
+                                                        if !resolved.contains(&mapped) {
+                                                            resolved.push(mapped);
+                                                        }
+                                                    } else {
+                                                        unresolved += 1;
+                                                    }
+                                                }
+                                                if unresolved > 0 {
                                                     skipped_sensitive.push(skipped_entry(
                                                         "config_dangerous",
                                                         name,
@@ -3388,13 +3415,22 @@ pub async fn backup_import(
         // Land probe-point node_id links now that nodes exist.
         if confirm_sensitive && (has("configs") || has("nodes") || has("tunnels")) {
             if let Some(points) = req.get("probePoints").and_then(|v| v.as_array()) {
-                if let Err(e) = crate::probe_point::import_points(&tx, points, now) {
-                    record_import_error(
+                match crate::probe_point::import_points(&tx, points, now) {
+                    Ok(outcome) => {
+                        // Merges were already reported from the
+                        // first run; only fold in any remap this
+                        // re-run adds (tunnel bindings below map
+                        // through the combined table).
+                        for (from_id, to_id) in outcome.id_remap {
+                            probe_point_id_remap.entry(from_id).or_insert(to_id);
+                        }
+                    }
+                    Err(e) => record_import_error(
                         &mut import_errors,
                         &mut import_error_total,
                         "probePoints",
                         &format!("测点关联服务器恢复失败: {e}"),
-                    );
+                    ),
                 }
             }
         }
@@ -5094,6 +5130,117 @@ mod tests {
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
         let conn = state.db.get().unwrap();
         assert_eq!(crate::probe_point::list_points(&conn).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn backup_import_selection_follows_point_merge() {
+        // P2-1: a backup point whose triple already exists in
+        // stock under a different id merges onto the stock id;
+        // the node's latencyPointIds must follow the merge —
+        // not dangle (selection lost) and not land on an
+        // unrelated stock point sharing the backup id. Stock
+        // twins likewise: a selection of the twin id follows to
+        // the keep id.
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        {
+            let conn = state.db.get().unwrap();
+            // Stock: id=3 triple X, id=5 triple Y, id=7 an
+            // unrelated point occupying a backup id, twins
+            // id=11/id=12 (12 planted directly, as an older
+            // import would have).
+            crate::probe_point::import_points(
+                &conn,
+                &[
+                    json!({"id": 3, "name": "广东电信", "host": "gd.example.com",
+                           "port": 443, "kind": "reference", "enabled": true,
+                           "isDefault": true}),
+                    json!({"id": 5, "name": "四川移动", "host": "sc.example.com",
+                           "port": 80, "kind": "health", "enabled": true,
+                           "isDefault": false}),
+                    json!({"id": 7, "name": "上海联通", "host": "sh.example.com",
+                           "port": 80, "kind": "health", "enabled": true,
+                           "isDefault": false}),
+                    json!({"id": 11, "name": "北京移动", "host": "bj.example.com",
+                           "port": 80, "kind": "reference", "enabled": true,
+                           "isDefault": false}),
+                ],
+                1_000,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO probe_point (id, name, region, provider, country_code,
+                    host, port, kind, node_id, enabled, is_default, inx,
+                    created_time, updated_time)
+                 VALUES (12, '北京移动', '', '', '', 'bj.example.com', 80,
+                         'reference', NULL, 1, 0, 12, 0, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        // Backup: id=7 carries stock id=3's triple (merges to 3;
+        // selection of 7 must NOT land on stock 上海联通 id=7),
+        // id=9 carries stock id=5's triple (merges to 5; id=9
+        // does not exist in stock, selection must not be lost),
+        // id=12 is the twin entry (merges to keep id=11).
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "probePoints": [
+                    {"id": 7, "name": "广东电信", "host": "gd.example.com",
+                     "port": 443, "kind": "reference", "enabled": true,
+                     "isDefault": true},
+                    {"id": 9, "name": "四川移动", "host": "sc.example.com",
+                     "port": 80, "kind": "health", "enabled": true,
+                     "isDefault": false},
+                    {"id": 12, "name": "北京移动", "host": "bj.example.com",
+                     "port": 80, "kind": "reference", "enabled": true,
+                     "isDefault": false},
+                ],
+                "nodes": [{
+                    "id": 31, "name": "n31",
+                    "secret": "Xk9mQ2vR8nL4pW7zA3bC6dE1fG5hJ0sT",
+                    "serverIp": "192.0.2.31",
+                    "latencyCustom": true, "latencyPointIds": [7, 9, 12],
+                }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let data = resp.0.data.unwrap();
+        assert_eq!(
+            data["probePointsMerged"].as_array().map(|a| a.len()),
+            Some(3),
+            "all three merges reported: {data}"
+        );
+        let conn = state.db.get().unwrap();
+        assert_eq!(
+            crate::probe_point::node_selection(&conn, 31),
+            Some(vec![3, 5, 11]),
+            "selection follows merges, nothing lost, no wrong point: {data}"
+        );
+        // The unrelated stock point 7 kept its identity and was
+        // not selected.
+        assert_eq!(
+            crate::probe_point::point_by_id(&conn, 7).unwrap().name,
+            "上海联通"
+        );
+        assert!(crate::probe_point::point_by_id(&conn, 12).is_none());
     }
 
     #[tokio::test]
