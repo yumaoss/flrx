@@ -178,6 +178,23 @@ impl IperfParams {
 
 // ─── Wire protocol ────────────────────────────────────────────────────
 
+/// Panel -> either agent: download/verify the pinned binary ahead
+/// of the test, so a slow first download never eats into the
+/// one-shot server's exposure window (or its TTL).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IperfPrepareRequest {
+    pub download: KernelDownload,
+}
+
+impl std::fmt::Debug for IperfPrepareRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IperfPrepareRequest")
+            .field("download", &self.download)
+            .finish()
+    }
+}
+
 /// Panel -> target agent: start the one-shot server on `port`
 /// (panel-allocated random high port so the temporary firewall
 /// managed-port can be synced before the server listens).

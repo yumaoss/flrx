@@ -167,6 +167,19 @@ impl IperfManager {
         });
     }
 
+    /// Download/verify the pinned binary ahead of a test.
+    pub async fn prepare(
+        &self,
+        kernel: &KernelManager,
+        req: flyx_common::iperf::IperfPrepareRequest,
+    ) -> Result<serde_json::Value> {
+        let bin = kernel.ensure_iperf3(&req.download).await?;
+        Ok(serde_json::json!({
+            "version": flyx_common::iperf::IPERF3_VERSION,
+            "path": bin.display().to_string(),
+        }))
+    }
+
     pub async fn start_server(
         self: &Arc<Self>,
         kernel: &KernelManager,

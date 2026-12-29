@@ -297,7 +297,7 @@ fn command_timeout(cmd_type: &str) -> Duration {
         "ServiceMonitorCheck" => Duration::from_secs(60),
         // iperf may first download the pinned binary (bounded by
         // the 120s HTTP client timeout), then run up to 30s.
-        "IperfServerStart" => Duration::from_secs(180),
+        "IperfPrepare" | "IperfServerStart" => Duration::from_secs(180),
         "IperfClient" => Duration::from_secs(240),
         "IperfServerStop" => Duration::from_secs(15),
         "TuneApply" | "TuneStart" | "TuneRestore" => Duration::from_secs(60),
@@ -1280,6 +1280,13 @@ async fn dispatch_command(
                 cmd.request_id,
             )
         }
+        "IperfPrepare" => match serde_json::from_value::<flyx_common::iperf::IperfPrepareRequest>(cmd.data) {
+            Ok(req) => match crate::iperf::manager().prepare(kernel, req).await {
+                Ok(v) => ok_resp("IperfPrepareResponse", "iperf3 托管二进制已就绪", Some(v), cmd.request_id),
+                Err(e) => err_resp("IperfPrepareResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("IperfPrepareResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
         "IperfServerStart" => match serde_json::from_value::<flyx_common::iperf::IperfServerRequest>(cmd.data) {
             Ok(req) => match crate::iperf::manager().start_server(kernel, req).await {
                 Ok(v) => ok_resp("IperfServerStartResponse", "iperf 一次性 server 已启动", Some(v), cmd.request_id),

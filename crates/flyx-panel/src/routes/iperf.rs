@@ -550,8 +550,7 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
         );
     }
 
-    // 1. Temporary firewall opening (source IPs only) BEFORE the
-    //    server listens.
+    // 1. Firewall protection assessment (no opening yet).
     let protection = firewall_protection(state, target_id);
     match &protection {
         FirewallProtection::Blocked(reason) => return Outcome::Failed(reason.clone()),
@@ -560,6 +559,53 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
         }
         FirewallProtection::Protected => {}
     }
+
+    // 2. Download specs (panel-cache tokens for restricted
+    //    nodes), then pre-warm the pinned binary on BOTH agents:
+    //    a slow first download must not eat into the one-shot
+    //    server's exposure window or TTL.
+    let target_spec = match download_spec_for_node(state, &target).await {
+        Ok(s) => s,
+        Err(e) => return Outcome::Failed(e),
+    };
+    let source_spec = match download_spec_for_node(state, &source).await {
+        Ok(s) => s,
+        Err(e) => return Outcome::Failed(e),
+    };
+    for (node, spec) in [(&target, &target_spec), (&source, &source_spec)] {
+        let req = flyx_common::iperf::IperfPrepareRequest {
+            download: spec.clone(),
+        };
+        let payload = match serde_json::to_value(&req) {
+            Ok(v) => v,
+            Err(e) => return Outcome::Failed(format!("序列化 iperf prepare 请求失败: {e}")),
+        };
+        match state
+            .ws
+            .send_command(node.id, "IperfPrepare", payload, Duration::from_secs(200))
+            .await
+        {
+            Ok(resp) if resp.success => {}
+            Ok(resp) => {
+                return Outcome::Failed(format!(
+                    "服务器「{}」准备 iperf3 二进制失败: {}",
+                    node.name, resp.message
+                ))
+            }
+            Err(e) => {
+                return Outcome::Failed(format!(
+                    "服务器「{}」准备 iperf3 二进制失败: {e}",
+                    node.name
+                ))
+            }
+        }
+    }
+    if task_cancel_requested(state, task_id) {
+        return Outcome::Cancelled;
+    }
+
+    // 3. Temporary firewall opening (source IPs only) BEFORE the
+    //    server listens, as late as possible.
     if let Err(e) = super::firewall::sync_node_firewall_if_confirmed(state, target_id).await {
         if matches!(protection, FirewallProtection::Protected) {
             return Outcome::Failed(format!(
@@ -576,19 +622,9 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
         return Outcome::Cancelled;
     }
 
-    // 2. Download specs (panel-cache tokens for restricted nodes).
-    let target_spec = match download_spec_for_node(state, &target).await {
-        Ok(s) => s,
-        Err(e) => return Outcome::Failed(e),
-    };
-    let source_spec = match download_spec_for_node(state, &source).await {
-        Ok(s) => s,
-        Err(e) => return Outcome::Failed(e),
-    };
-
-    // 3. One-shot server on the target, retrying a fresh random
+    // 4. One-shot server on the target, retrying a fresh random
     //    port when the allocated one is taken locally.
-    let ttl_secs = (params.duration_secs + 30).min(IPERF_SERVER_MAX_TTL_SECS);
+    let ttl_secs = (params.duration_secs + 20).min(IPERF_SERVER_MAX_TTL_SECS);
     let mut server_started = false;
     let mut last_server_error = String::new();
     for attempt in 0..3 {
@@ -663,7 +699,7 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
         return Outcome::Cancelled;
     }
 
-    // 4. Client on the source; its result confirms the terminal
+    // 5. Client on the source; its result confirms the terminal
     //    state.
     set_task_status(state, task_id, "running");
     let req = IperfClientRequest {
@@ -983,7 +1019,13 @@ pub async fn iperf_create(
         let Ok(conn) = state.db.get() else {
             return err_msg("面板数据库不可用");
         };
+        // Busy check + insert under one write transaction so two
+        // concurrent creates cannot both pass the busy check.
+        if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
+            return err_msg("面板数据库繁忙，请稍后重试");
+        }
         if let Some((busy_id, busy_name, role)) = busy_task(&conn, source_id, target_id) {
+            let _ = conn.execute_batch("ROLLBACK");
             return err_msg(format!(
                 "服务器「{busy_name}」正在作为{role}进行带宽测试（任务 #{busy_id}），同一台服务器同时只能测一次，请等待结束"
             ));
@@ -1013,8 +1055,18 @@ pub async fn iperf_create(
                 now_ms()
             ],
         ) {
-            Ok(_) => conn.last_insert_rowid(),
-            Err(e) => return err_msg(format!("创建带宽测试任务失败: {e}")),
+            Ok(_) => {
+                let id = conn.last_insert_rowid();
+                if conn.execute_batch("COMMIT").is_err() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return err_msg("创建带宽测试任务失败: 提交事务失败");
+                }
+                id
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return err_msg(format!("创建带宽测试任务失败: {e}"));
+            }
         }
     };
     audit_node_action(
@@ -1214,6 +1266,12 @@ mod tests {
         panic!("no pending command for node {node_id}");
     }
 
+    /// Drain a test session's outbound channel: it holds only 4
+    /// messages, and an undrained channel blocks send_command.
+    fn drain_session(mut rx: tokio::sync::mpsc::Receiver<axum::extract::ws::Message>) {
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    }
+
     async fn wait_task_status(state: &AppState, task_id: i64, want: &str) -> Value {
         for _ in 0..400 {
             let task = {
@@ -1257,9 +1315,9 @@ mod tests {
         insert_node(&state, 1, "src", "4.3.29", "198.51.100.1");
         insert_node(&state, 2, "tgt", "4.3.29", "203.0.113.2");
         insert_node(&state, 3, "old", "4.3.28", "203.0.113.3");
-        let _rx1 = state.ws.insert_test_session_with_source(1, "secret-1", "198.51.100.1").await;
-        let _rx2 = state.ws.insert_test_session_with_source(2, "secret-2", "203.0.113.2").await;
-        let _rx3 = state.ws.insert_test_session_with_source(3, "secret-3", "203.0.113.3").await;
+        drain_session(state.ws.insert_test_session_with_source(1, "secret-1", "198.51.100.1").await);
+        drain_session(state.ws.insert_test_session_with_source(2, "secret-2", "203.0.113.2").await);
+        drain_session(state.ws.insert_test_session_with_source(3, "secret-3", "203.0.113.3").await);
 
         // Non-admin refused; old agent refused with upgrade hint;
         // same-node refused.
@@ -1324,8 +1382,10 @@ mod tests {
         assert_ne!(resp.0.code, 0);
         assert!(resp.0.msg.contains("正在作为"), "{}", resp.0.msg);
 
-        // Runner: IperfServerStart -> target, IperfClient -> source,
-        // then cleanup IperfServerStop -> target.
+        // Runner: IperfPrepare -> target + source, IperfServerStart
+        // -> target, IperfClient -> source, cleanup stop -> target.
+        complete_command(&state, 2, true, Some(json!({})), "ok").await;
+        complete_command(&state, 1, true, Some(json!({})), "ok").await;
         complete_command(&state, 2, true, Some(json!({"port": port})), "ok").await;
         complete_command(
             &state,
@@ -1365,6 +1425,8 @@ mod tests {
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
         let task2 = resp.0.data.unwrap()["id"].as_i64().unwrap();
         complete_command(&state, 2, true, Some(json!({})), "ok").await;
+        complete_command(&state, 1, true, Some(json!({})), "ok").await;
+        complete_command(&state, 2, true, Some(json!({})), "ok").await;
         complete_command(&state, 1, false, None, "iperf3 测试失败: unable to connect").await;
         complete_command(&state, 2, true, Some(json!({"stopped": false})), "ok").await;
         let task = wait_task_status(&state, task2, "failed").await;
@@ -1382,8 +1444,8 @@ mod tests {
         let state = test_state();
         insert_node(&state, 1, "src", "4.3.29", "198.51.100.1");
         insert_node(&state, 2, "tgt", "4.3.29", "203.0.113.2");
-        let _rx1 = state.ws.insert_test_session_with_source(1, "secret-1", "198.51.100.1").await;
-        let _rx2 = state.ws.insert_test_session_with_source(2, "secret-2", "203.0.113.2").await;
+        drain_session(state.ws.insert_test_session_with_source(1, "secret-1", "198.51.100.1").await);
+        drain_session(state.ws.insert_test_session_with_source(2, "secret-2", "203.0.113.2").await);
         let resp = iperf_create(
             State(state.clone()),
             Extension(admin()),
@@ -1392,6 +1454,8 @@ mod tests {
         .await;
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
         let task_id = resp.0.data.unwrap()["id"].as_i64().unwrap();
+        complete_command(&state, 2, true, Some(json!({})), "ok").await;
+        complete_command(&state, 1, true, Some(json!({})), "ok").await;
         complete_command(&state, 2, true, Some(json!({})), "ok").await;
         // Cancel while client in flight: cancel handler sends
         // IperfServerStop to target; client then errors; runner
