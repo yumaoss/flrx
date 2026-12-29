@@ -42,6 +42,13 @@ struct NodeSession {
     node_id: i64,
     crypto: AesCrypto,
     tx: mpsc::Sender<Message>,
+    /// Connection source as resolved by `extract_client_ip`
+    /// (trusted-proxy aware): a loopback source is one signal that
+    /// the agent runs on the panel machine itself. Behind an
+    /// unconfigured reverse proxy every agent looks loopback, so
+    /// consumers must treat multiple loopback sources as ambiguous
+    /// rather than guessing (see upgrade_batch panel detection).
+    source_ip: String,
 }
 
 struct AdminSession {
@@ -108,6 +115,29 @@ struct PendingAgentRestart {
     previous_version: Option<String>,
     saw_disconnect: bool,
     deadline: Instant,
+    /// Awaitable terminal verdicts for orchestrators (the
+    /// upgrade-all batch runner) that must not proceed to the next
+    /// node until this restart is confirmed or has timed out. The
+    /// admin broadcast remains the UI-facing signal; waiters get
+    /// the same verdict exactly once.
+    waiters: Vec<oneshot::Sender<AgentRestartVerdict>>,
+}
+
+/// Terminal outcome of an agent restart confirmation.
+#[derive(Debug, Clone)]
+pub struct AgentRestartVerdict {
+    pub success: bool,
+    pub message: String,
+    /// Version the agent last reported, when known.
+    pub reported_version: Option<String>,
+}
+
+impl PendingAgentRestart {
+    fn notify_waiters(&mut self, verdict: AgentRestartVerdict) {
+        for waiter in self.waiters.drain(..) {
+            let _ = waiter.send(verdict.clone());
+        }
+    }
 }
 
 fn normalize_agent_version(version: &str) -> String {
@@ -251,6 +281,7 @@ impl WsHub {
                 node_id,
                 crypto: AesCrypto::new_ws_v2(secret).expect("test secret"),
                 tx,
+                source_ip: "127.0.0.1".to_string(),
             },
         );
         rx
@@ -281,6 +312,18 @@ impl WsHub {
         self.nodes.read().await.keys().copied().collect()
     }
 
+    /// Online node id -> connection source IP (trusted-proxy
+    /// resolved). Used only to identify a possible panel-machine
+    /// agent for upgrade ordering; never exposed to clients.
+    pub async fn online_node_sources(&self) -> HashMap<i64, String> {
+        self.nodes
+            .read()
+            .await
+            .iter()
+            .map(|(id, sess)| (*id, sess.source_ip.clone()))
+            .collect()
+    }
+
     pub async fn fail_pending_for_node(&self, node_id: i64) {
         let mut pending = self.pending.lock().await;
         pending.retain(|_, (nid, _)| *nid != node_id);
@@ -297,7 +340,16 @@ impl WsHub {
         self.metric_buckets.lock().await.remove(&node_id);
         self.telemetry_locks.lock().await.remove(&node_id);
         self.last_broadcast_ts.write().await.remove(&node_id);
-        self.pending_agent_restarts.lock().await.remove(&node_id);
+        if let Some(mut pending) = self.pending_agent_restarts.lock().await.remove(&node_id) {
+            // An orchestrator awaiting this restart must learn the
+            // session was revoked (secret rotation / mode switch /
+            // deletion) instead of hanging until its own timeout.
+            pending.notify_waiters(AgentRestartVerdict {
+                success: false,
+                message: "节点会话已被吊销（密钥轮换/模式切换/删除），重启确认中断".to_string(),
+                reported_version: None,
+            });
+        }
         self.fail_pending_for_node(node_id).await;
     }
 
@@ -535,22 +587,37 @@ impl WsHub {
     /// the reconnected agent reports the target version, or the
     /// confirmation timeout judges by the last known version/online
     /// state. Without this the UI progress stayed at 90% forever.
+    /// Returns a receiver for the same terminal verdict, for
+    /// orchestrators that must wait for it; callers that only need
+    /// the broadcast may drop it.
     pub async fn expect_agent_restart(
         self: &Arc<Self>,
         node_id: i64,
         target_version: Option<String>,
         previous_version: Option<String>,
-    ) {
+    ) -> oneshot::Receiver<AgentRestartVerdict> {
         let deadline = Instant::now() + AGENT_RESTART_CONFIRM_TIMEOUT;
-        self.pending_agent_restarts.lock().await.insert(
+        let (waiter_tx, waiter_rx) = oneshot::channel();
+        let replaced = self.pending_agent_restarts.lock().await.insert(
             node_id,
             PendingAgentRestart {
                 target_version,
                 previous_version,
                 saw_disconnect: false,
                 deadline,
+                waiters: vec![waiter_tx],
             },
         );
+        if let Some(mut replaced) = replaced {
+            // A newer upgrade/rollback superseded the old
+            // registration; its waiters must not hang or later
+            // receive the new registration's verdict.
+            replaced.notify_waiters(AgentRestartVerdict {
+                success: false,
+                message: "重启确认已被新的升级/回退取代".to_string(),
+                reported_version: None,
+            });
+        }
         let hub = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(AGENT_RESTART_CONFIRM_TIMEOUT).await;
@@ -563,7 +630,7 @@ impl WsHub {
                     _ => None,
                 }
             };
-            let Some(pending) = pending else { return };
+            let Some(mut pending) = pending else { return };
             let online = hub.is_node_online(node_id).await;
             let reported: Option<String> = hub.db.get().ok().and_then(|conn| {
                 conn.query_row(
@@ -577,6 +644,11 @@ impl WsHub {
             if let Some((stage, percent, message)) =
                 agent_restart_verdict(&pending, reported.as_deref(), online, true)
             {
+                pending.notify_waiters(AgentRestartVerdict {
+                    success: stage == "done",
+                    message: message.clone(),
+                    reported_version: reported.clone(),
+                });
                 hub.broadcast_upgrade_progress(
                     node_id,
                     stage,
@@ -587,25 +659,31 @@ impl WsHub {
                 .await;
             }
         });
+        waiter_rx
     }
 
     /// Feed a version report from the agent's telemetry into any
     /// pending restart confirmation for the node.
     async fn note_agent_version(&self, node_id: i64, version: &str) {
-        let verdict = {
+        let (verdict, mut pending) = {
             let mut guard = self.pending_agent_restarts.lock().await;
             let Some(pending) = guard.get(&node_id) else {
                 return;
             };
             match agent_restart_verdict(pending, Some(version), true, false) {
                 Some(verdict) => {
-                    guard.remove(&node_id);
-                    verdict
+                    let pending = guard.remove(&node_id).expect("checked above");
+                    (verdict, pending)
                 }
                 None => return,
             }
         };
         let (stage, percent, message) = verdict;
+        pending.notify_waiters(AgentRestartVerdict {
+            success: stage == "done",
+            message: message.clone(),
+            reported_version: Some(version.to_string()),
+        });
         self.broadcast_upgrade_progress(node_id, stage, percent, &message, Some(version))
             .await;
     }
@@ -741,7 +819,9 @@ pub async fn ws_handler(
             return ws
                 .max_message_size(4 << 20)
                 .max_frame_size(1 << 20)
-                .on_upgrade(move |socket| handle_node_ws(socket, state, node_id, secret));
+                .on_upgrade(move |socket| {
+                    handle_node_ws(socket, state, node_id, secret, client_ip)
+                });
         }
         // No live node matches: the agent may belong to a deleted
         // node whose uninstall is still pending. Authenticate it
@@ -1137,6 +1217,7 @@ async fn handle_node_ws(
     state: crate::state::AppState,
     node_id: i64,
     secret: String,
+    source_ip: String,
 ) {
     let Ok(crypto) = AesCrypto::new_ws_v2(&secret) else {
         return;
@@ -1153,6 +1234,7 @@ async fn handle_node_ws(
                 node_id,
                 crypto: crypto.clone(),
                 tx: tx.clone(),
+                source_ip,
             },
         );
         if let Some(previous) = previous {
@@ -1746,6 +1828,7 @@ mod tests {
             previous_version: previous.map(str::to_string),
             saw_disconnect,
             deadline: Instant::now(),
+            waiters: Vec::new(),
         }
     }
 
@@ -1794,6 +1877,39 @@ mod tests {
         let (stage, _, _) =
             agent_restart_verdict(&pending, Some("4.1.11"), true, true).unwrap();
         assert_eq!(stage, "failed");
+    }
+
+    #[tokio::test]
+    async fn restart_waiter_gets_terminal_verdict_and_replacement_fails_old() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let hub = Arc::new(WsHub::new(
+            pool,
+            jwt,
+            Arc::new(StatusLiveStore::default()),
+        ));
+        // Replaced registration: the first waiter fails immediately
+        // instead of hanging or receiving the second verdict.
+        let first = hub
+            .expect_agent_restart(7, Some("4.2.0".into()), Some("4.1.0".into()))
+            .await;
+        let second = hub
+            .expect_agent_restart(7, Some("4.2.0".into()), Some("4.1.0".into()))
+            .await;
+        let verdict = first.await.unwrap();
+        assert!(!verdict.success && verdict.message.contains("取代"));
+        // Disconnect + target version report confirms the second.
+        hub.note_agent_disconnect(7).await;
+        hub.note_agent_version(7, "4.2.0").await;
+        let verdict = second.await.unwrap();
+        assert!(verdict.success);
+        assert_eq!(verdict.reported_version.as_deref(), Some("4.2.0"));
+        // Eviction also resolves a waiter (secret rotation mid-batch).
+        let third = hub
+            .expect_agent_restart(8, Some("4.2.0".into()), Some("4.1.0".into()))
+            .await;
+        hub.evict_node(8).await;
+        let verdict = third.await.unwrap();
+        assert!(!verdict.success && verdict.message.contains("吊销"));
     }
 
     #[test]
