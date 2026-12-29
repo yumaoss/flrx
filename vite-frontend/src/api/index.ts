@@ -345,6 +345,95 @@ export const batchUpgradeNodes = (
 export const getNodeReleases = (channel: ReleaseChannel = "stable") =>
   Network.post<NodeReleaseApiItem[]>("/node/releases", { channel });
 
+/** Upgrade-all agent batch (sequential, panel agent first). */
+export type UpgradeBatchItemStatus =
+  | "waiting"
+  | "downloading"
+  | "restarting"
+  | "done"
+  | "failed"
+  | "skipped"
+  | "cancelled";
+export type UpgradeBatchStatus =
+  | "running"
+  | "paused_panel_failed"
+  | "cancelling"
+  | "completed"
+  | "completed_with_failures"
+  | "cancelled"
+  | "interrupted";
+export interface UpgradeBatchItem {
+  nodeId: number;
+  name: string;
+  fromVersion: string;
+  status: UpgradeBatchItemStatus;
+  reason: string;
+  message: string;
+  isPanel: boolean;
+  counted: boolean;
+  attempts: number;
+  seq: number;
+}
+export interface UpgradeBatchCounts {
+  total: number;
+  waiting: number;
+  downloading: number;
+  restarting: number;
+  done: number;
+  failed: number;
+  skipped: number;
+  cancelled: number;
+  excluded: number;
+}
+export interface UpgradeBatchPlan {
+  targetVersion: string;
+  channel: ReleaseChannel;
+  panelVersion: string;
+  versionMismatch: boolean;
+  warning: string;
+  panelNodeId: number | null;
+  panelIdentification: string;
+  canStart: boolean;
+  downgradeNodes: { nodeId: number; name: string; currentVersion: string }[];
+  counts: UpgradeBatchCounts;
+  items: UpgradeBatchItem[];
+  activeBatchId?: number | null;
+  singleUpgradeInflight?: boolean;
+}
+export interface UpgradeBatch extends Omit<
+  UpgradeBatchPlan,
+  "canStart" | "downgradeNodes" | "activeBatchId" | "singleUpgradeInflight"
+> {
+  id: number;
+  status: UpgradeBatchStatus;
+  note: string;
+  progressPercent: number;
+  createdByName: string;
+  createdTime: number;
+  finishedTime: number | null;
+}
+export const previewUpgradeBatch = (version?: string, channel?: ReleaseChannel) =>
+  Network.post<UpgradeBatchPlan>("/node/upgrade-batch/preview", {
+    version: version || "",
+    channel: channel || "",
+  });
+export const createUpgradeBatch = (version?: string, channel?: ReleaseChannel) =>
+  Network.post<UpgradeBatch>("/node/upgrade-batch/create", {
+    version: version || "",
+    channel: channel || "",
+  });
+export const getUpgradeBatchStatus = (id?: number) =>
+  Network.post<{ activeBatchId: number | null; batch: UpgradeBatch | null }>(
+    "/node/upgrade-batch/status",
+    id ? { id } : {},
+  );
+export const cancelUpgradeBatch = (id: number) =>
+  Network.post<UpgradeBatch>("/node/upgrade-batch/cancel", { id });
+export const continueUpgradeBatch = (id: number) =>
+  Network.post<UpgradeBatch>("/node/upgrade-batch/continue", { id });
+export const retryUpgradeBatchFailed = (id: number) =>
+  Network.post<UpgradeBatch>("/node/upgrade-batch/retry-failed", { id });
+
 /** One agent release package the panel has cached for 面板通道 nodes. */
 export interface AgentCacheItem {
   version: string;

@@ -39,6 +39,7 @@ import {
   batchDeleteNodes,
   upgradeNode,
   batchUpgradeNodes,
+  getUpgradeBatchStatus,
   getNodeReleases,
   rollbackNode,
   dismissNodeExpiryReminder,
@@ -65,6 +66,7 @@ import {
 } from "@/components/page-kit";
 import { GroupHeader, groupItems, useCollapsed } from "@/pages/inbound/group";
 import { NodeTuneModal } from "@/pages/node/tune-modal";
+import { UpgradeBatchModal } from "@/pages/node/upgrade-batch-modal";
 import { NodeFirewallModal } from "@/pages/node/firewall-modal";
 import { NodeBillingModal } from "@/pages/node/billing-modal";
 import { NodePortMuxModal } from "@/pages/node/port-mux-modal";
@@ -297,6 +299,33 @@ export default function NodePage({
 
   // 升级相关状态
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
+  const [upgradeBatchOpen, setUpgradeBatchOpen] = useState(false);
+  const [activeUpgradeBatch, setActiveUpgradeBatch] = useState<{
+    id: number;
+    status: string;
+    progressPercent: number;
+  } | null>(null);
+  const refreshActiveUpgradeBatch = useCallback(async () => {
+    try {
+      const res = await getUpgradeBatchStatus();
+
+      if (res.code === 0 && res.data?.activeBatchId != null && res.data.batch) {
+        setActiveUpgradeBatch({
+          id: res.data.batch.id,
+          status: res.data.batch.status,
+          progressPercent: res.data.batch.progressPercent,
+        });
+      } else {
+        setActiveUpgradeBatch(null);
+      }
+    } catch {
+      // Non-admin or transient failure: no banner.
+      setActiveUpgradeBatch(null);
+    }
+  }, []);
+  useEffect(() => {
+    void refreshActiveUpgradeBatch();
+  }, [refreshActiveUpgradeBatch]);
   const [upgradeTarget, setUpgradeTarget] = useState<"single" | "batch">(
     "single",
   );
@@ -2024,6 +2053,12 @@ export default function NodePage({
               disabled: displayNodes.length === 0,
               onPress: toggleSelectMode,
             },
+            {
+              key: "upgrade-all",
+              label: tr("一键升级全部 agent"),
+              disabled: displayNodes.length === 0,
+              onPress: () => setUpgradeBatchOpen(true),
+            },
           ]}
           placeholder={tr("搜索名称或 IP")}
           primary={
@@ -2218,6 +2253,38 @@ export default function NodePage({
             </div>
           )}
         </div>
+      )}
+
+      {activeUpgradeBatch && (
+        <Alert
+          className="mb-3"
+          color={
+            activeUpgradeBatch.status === "paused_panel_failed"
+              ? "danger"
+              : "primary"
+          }
+          description={
+            <>
+              {activeUpgradeBatch.status === "paused_panel_failed"
+                ? tr(
+                    "一键升级批次 #{id} 已暂停：面板机 agent 升级失败，等待继续或中止",
+                    { id: activeUpgradeBatch.id },
+                  )
+                : tr("一键升级批次 #{id} 进行中（{percent}%）", {
+                    id: activeUpgradeBatch.id,
+                    percent: activeUpgradeBatch.progressPercent,
+                  })}{" "}
+              <button
+                className="font-medium underline underline-offset-2"
+                type="button"
+                onClick={() => setUpgradeBatchOpen(true)}
+              >
+                {tr("查看批次")}
+              </button>
+            </>
+          }
+          variant="flat"
+        />
       )}
 
       {/* A connection that comes up within a moment needs no notice. */}
@@ -2609,6 +2676,17 @@ export default function NodePage({
         setUpgradeModalOpen={setUpgradeModalOpen}
         upgradeModalOpen={upgradeModalOpen}
         upgradeTarget={upgradeTarget}
+      />
+
+      <UpgradeBatchModal
+        open={upgradeBatchOpen}
+        onOpenChange={(open) => {
+          setUpgradeBatchOpen(open);
+          if (!open) {
+            void refreshActiveUpgradeBatch();
+            void loadNodes({ silent: true });
+          }
+        }}
       />
 
       {/* 批量删除确认模态框 */}

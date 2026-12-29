@@ -538,6 +538,111 @@ function AgentCacheSection({
   );
 }
 
+export interface ReleaseVersionPickerProps {
+  onChangeChannel: (channel: ReleaseChannel) => void;
+  releaseChannel: ReleaseChannel;
+  releases: UpgradeNodeModalProps["releases"];
+  releasesLoading: boolean;
+  selectedVersion: string;
+  setSelectedVersion: Dispatch<SetStateAction<string>>;
+  /** Placeholder/hint for the empty (default) selection. */
+  emptyPlaceholder?: string;
+  emptyHint?: string;
+}
+
+/** Release channel toggle + version select, shared by the single /
+ * selected-batch upgrade modal and the upgrade-all batch modal. */
+export function ReleaseVersionPicker({
+  onChangeChannel,
+  releaseChannel,
+  releases,
+  releasesLoading,
+  selectedVersion,
+  setSelectedVersion,
+  emptyPlaceholder,
+  emptyHint,
+}: ReleaseVersionPickerProps) {
+  const { t } = useI18n();
+
+  return (
+    <>
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-divider/80 bg-default-50/60 dark:bg-default-100/30 px-3 py-2">
+        <span className="text-xs font-medium text-default-600">
+          {t("发布通道")}
+        </span>
+        <div className="flex items-center gap-1 rounded-lg border border-divider bg-content1 p-0.5">
+          <Button
+            color={releaseChannel === "stable" ? "primary" : "default"}
+            isDisabled={releasesLoading}
+            size="sm"
+            variant={releaseChannel === "stable" ? "solid" : "light"}
+            onPress={() => onChangeChannel("stable")}
+          >
+            {t("正式版")}
+          </Button>
+          <Button
+            color={releaseChannel === "dev" ? "warning" : "default"}
+            isDisabled={releasesLoading}
+            size="sm"
+            variant={releaseChannel === "dev" ? "solid" : "light"}
+            onPress={() => onChangeChannel("dev")}
+          >
+            {t("RC 预发布")}
+          </Button>
+        </div>
+      </div>
+      {releasesLoading ? (
+        <div className="flex justify-center py-8">
+          <Spinner size="lg" />
+        </div>
+      ) : (
+        <>
+          <Select
+            label={t("选择版本")}
+            placeholder={emptyPlaceholder || t("留空则使用最新版本")}
+            selectedKeys={selectedVersion ? [selectedVersion] : []}
+            onSelectionChange={(keys) => {
+              const selected = Array.from(keys)[0] as string;
+
+              setSelectedVersion(selected || "");
+            }}
+          >
+            {releases.map((r) => (
+              <SelectItem key={r.version} textValue={r.version}>
+                <div className="flex items-center justify-between">
+                  <span>{r.version}</span>
+                  <span className="text-xs text-default-400">
+                    {r.publishedAt
+                      ? new Date(r.publishedAt).toLocaleDateString()
+                      : ""}
+                    {r.channel === "dev" && (
+                      <Chip
+                        className="ml-1 shrink-0 whitespace-nowrap"
+                        color="warning"
+                        size="sm"
+                        variant="flat"
+                      >
+                        {t("测试")}
+                      </Chip>
+                    )}
+                  </span>
+                </div>
+              </SelectItem>
+            ))}
+          </Select>
+          <p className="text-sm text-default-500">
+            {selectedVersion
+              ? t("将升级到版本 {version}", {
+                  version: selectedVersion,
+                })
+              : emptyHint || t("未选择版本，将自动使用最新版")}
+          </p>
+        </>
+      )}
+    </>
+  );
+}
+
 export interface UpgradeNodeModalProps {
   handleConfirmUpgrade: () => Promise<void>;
   onChangeChannel: (channel: ReleaseChannel) => void;
@@ -599,79 +704,14 @@ export function UpgradeNodeModal({
             </ModalHeader>
             <ModalBody>
               <div className="space-y-4">
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-divider/80 bg-default-50/60 dark:bg-default-100/30 px-3 py-2">
-                  <span className="text-xs font-medium text-default-600">
-                    {t("发布通道")}
-                  </span>
-                  <div className="flex items-center gap-1 rounded-lg border border-divider bg-content1 p-0.5">
-                    <Button
-                      color={releaseChannel === "stable" ? "primary" : "default"}
-                      isDisabled={releasesLoading}
-                      size="sm"
-                      variant={releaseChannel === "stable" ? "solid" : "light"}
-                      onPress={() => onChangeChannel("stable")}
-                    >
-                      {t("正式版")}
-                    </Button>
-                    <Button
-                      color={releaseChannel === "dev" ? "warning" : "default"}
-                      isDisabled={releasesLoading}
-                      size="sm"
-                      variant={releaseChannel === "dev" ? "solid" : "light"}
-                      onPress={() => onChangeChannel("dev")}
-                    >
-                      {t("RC 预发布")}
-                    </Button>
-                  </div>
-                </div>
-                {releasesLoading ? (
-                  <div className="flex justify-center py-8">
-                    <Spinner size="lg" />
-                  </div>
-                ) : (
-                  <>
-                    <Select
-                      label={t("选择版本")}
-                      placeholder={t("留空则使用最新版本")}
-                      selectedKeys={selectedVersion ? [selectedVersion] : []}
-                      onSelectionChange={(keys) => {
-                        const selected = Array.from(keys)[0] as string;
-
-                        setSelectedVersion(selected || "");
-                      }}
-                    >
-                      {releases.map((r) => (
-                        <SelectItem key={r.version} textValue={r.version}>
-                          <div className="flex items-center justify-between">
-                            <span>{r.version}</span>
-                            <span className="text-xs text-default-400">
-                              {r.publishedAt
-                                ? new Date(r.publishedAt).toLocaleDateString()
-                                : ""}
-                              {r.channel === "dev" && (
-                                <Chip
-                                  className="ml-1 shrink-0 whitespace-nowrap"
-                                  color="warning"
-                                  size="sm"
-                                  variant="flat"
-                                >
-                                  {t("测试")}
-                                </Chip>
-                              )}
-                            </span>
-                          </div>
-                        </SelectItem>
-                      ))}
-                    </Select>
-                    <p className="text-sm text-default-500">
-                      {selectedVersion
-                        ? t("将升级到版本 {version}", {
-                            version: selectedVersion,
-                          })
-                        : t("未选择版本，将自动使用最新版")}
-                    </p>
-                  </>
-                )}
+                <ReleaseVersionPicker
+                  onChangeChannel={onChangeChannel}
+                  releaseChannel={releaseChannel}
+                  releases={releases}
+                  releasesLoading={releasesLoading}
+                  selectedVersion={selectedVersion}
+                  setSelectedVersion={setSelectedVersion}
+                />
                 <AgentCacheSection
                   open={upgradeModalOpen}
                   releaseChannel={releaseChannel}
