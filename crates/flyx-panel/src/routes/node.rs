@@ -3497,6 +3497,8 @@ mod upgrade_tests {
         assert_eq!(out["groups"][0]["applied"], false);
         assert_eq!(out["groups"][0]["settings"][0]["ok"], false);
         assert_eq!(out["groups"][0]["settings"][0]["target"], "65535");
+        assert_eq!(out["groups"][0]["settings"][1]["ok"], true);
+
         // Older agent: settings without inConf/notices/skippedKeys
         // must not gain a synthesized inConf=false.
         let raw = json!({
@@ -3517,7 +3519,6 @@ mod upgrade_tests {
         assert!(out["groups"][0]["settings"][0].get("inConf").is_none());
         assert_eq!(out["notices"].as_array().map(Vec::len), Some(0));
         assert_eq!(out["skippedKeys"].as_array().map(Vec::len), Some(0));
-        assert_eq!(out["groups"][0]["settings"][1]["ok"], true);
 
         // Snapshot without conf still offers restore.
         let raw = json!({"sysctl": {}, "settings": [], "confExists": false,
