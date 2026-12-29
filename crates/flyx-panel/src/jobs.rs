@@ -7,7 +7,7 @@ use crate::nft_sync::{
     capped_counter_delta, ingest_nft_counters, sat_add_sql, sync_node_nft_forwards,
     MAX_TELEMETRY_SAMPLES,
 };
-use crate::routes::monitor::{configured_probe_points, probe_single_node_latency, run_service_check};
+use crate::routes::monitor::{probe_node_latency_points, run_service_check};
 use crate::routes::subscription::refresh_remote_source_by_id;
 use crate::state::{ActiveIdGuard, AppState};
 use chrono::{Datelike, NaiveDate, Offset, Utc};
@@ -1126,13 +1126,57 @@ async fn sample_tunnel_quality_and_metrics(
     }
 }
 
+/// Latency probe tasks from probe_point: (node_id, enabled points
+/// that node probes) for online nodes, in node order, capped at
+/// `cap` points per round. A node with a custom selection probes
+/// exactly its enabled selected points; a node following defaults
+/// probes the enabled default set; unconfigured panels (no stored
+/// points) and custom-empty nodes generate no tasks, so the
+/// Cloudflare/Google fallback pool is never probed in background.
+/// Pure over the connection so the task shape is unit-tested.
+fn latency_probe_tasks(
+    conn: &Connection,
+    online: &HashSet<i64>,
+    cap: usize,
+) -> Vec<(i64, Vec<crate::probe_point::ProbePoint>)> {
+    let node_ids: Vec<i64> = conn
+        .prepare("SELECT id FROM node ORDER BY inx ASC, id ASC")
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| r.get(0))
+                .ok()
+                .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+    let mut by_node = crate::probe_point::configured_points_batch(conn, &node_ids);
+    let mut tasks = Vec::new();
+    let mut total = 0usize;
+    for node_id in node_ids {
+        if total >= cap {
+            break;
+        }
+        if !online.contains(&node_id) {
+            continue;
+        }
+        let Some(mut points) = by_node.remove(&node_id) else {
+            continue;
+        };
+        if points.is_empty() {
+            continue;
+        }
+        points.truncate(cap - total);
+        total += points.len();
+        tasks.push((node_id, points));
+    }
+    tasks
+}
+
 /// Latency test points: probe every online node that has configured
 /// points (~60s cadence from the minute tick). TcpPing count 3 /
-/// timeout 3000 inside probe_single_node_latency, written to
-/// node_latency_history for the monitor/status pages and the
-/// latency_bad notification. Only when the admin configured test
-/// points — the default Cloudflare/Google pool is never probed.
-/// Single-flight: a slow round skips the next tick.
+/// timeout 3000 per point, samples dual-write point_id+point_name
+/// into node_latency_history for the monitor/status pages and the
+/// latency_bad notification. Only enabled probe_point entities are
+/// probed. Single-flight: a slow round skips the next tick.
 static LATENCY_PROBE_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1149,34 +1193,16 @@ async fn probe_latency_test_points(state: &AppState) {
         return;
     }
     let _running_guard = AtomicFlagGuard(&LATENCY_PROBE_RUNNING);
-    let node_ids: Vec<i64> = match state.db.get() {
-        Ok(conn) => conn
-            .prepare("SELECT id FROM node ORDER BY inx ASC, id ASC")
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map([], |r| r.get(0))
-                    .ok()
-                    .map(|it| it.flatten().collect())
-            })
-            .unwrap_or_default(),
+    let online: HashSet<i64> = state.ws.online_node_ids().await.into_iter().collect();
+    if online.is_empty() {
+        return;
+    }
+    let tasks = match state.db.get() {
+        Ok(conn) => latency_probe_tasks(&conn, &online, 200),
         Err(_) => Vec::new(),
     };
-    let mut probed_points = 0usize;
-    for node_id in node_ids {
-        if probed_points >= 200 {
-            break;
-        }
-        if !state.ws.is_node_online(node_id).await {
-            continue;
-        }
-        let Some(targets) = configured_probe_points(state, node_id) else {
-            continue;
-        };
-        if targets.is_empty() {
-            continue;
-        }
-        probed_points += targets.len();
-        probe_single_node_latency(state, node_id).await;
+    for (node_id, points) in tasks {
+        probe_node_latency_points(state, node_id, &points).await;
     }
 }
 
@@ -1732,6 +1758,79 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn latency_probe_tasks_only_enabled_configured_online() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE node (
+                 id INTEGER PRIMARY KEY, inx INTEGER NOT NULL DEFAULT 0,
+                 latency_targets TEXT NOT NULL DEFAULT '');
+             CREATE TABLE vite_config (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL UNIQUE, value TEXT NOT NULL, time INTEGER NOT NULL);
+             CREATE TABLE node_latency_history (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, node_id INTEGER NOT NULL,
+                 point_name TEXT NOT NULL, checked_at INTEGER NOT NULL);
+             INSERT INTO node (id, inx) VALUES (1, 0), (2, 1), (3, 2), (4, 3);",
+        )
+        .unwrap();
+        crate::probe_point::migrate_legacy(&conn, 1_000).unwrap();
+        // Unconfigured: no tasks even online.
+        let online: HashSet<i64> = [1, 2, 3, 4].into_iter().collect();
+        assert!(latency_probe_tasks(&conn, &online, 200).is_empty());
+        let mk = |name: &str, enabled: bool, is_default: bool| {
+            crate::probe_point::ProbePointInput {
+                id: 0,
+                name: name.into(),
+                region: String::new(),
+                provider: String::new(),
+                country_code: String::new(),
+                host: format!("{name}.example.com"),
+                port: 80,
+                kind: "reference".into(),
+                node_id: None,
+                enabled,
+                is_default,
+            }
+        };
+        let saved = crate::probe_point::save_points(
+            &conn,
+            vec![
+                mk("default-on", true, true),
+                mk("default-off", false, true),
+                mk("custom-only", true, false),
+            ],
+            2_000,
+        )
+        .unwrap();
+        // Node 2 custom-selects custom-only + the disabled default;
+        // node 3 custom-empty; node 4 offline.
+        crate::probe_point::set_node_selection(
+            &conn,
+            2,
+            Some(&[saved[2].id, saved[1].id]),
+            3_000,
+        )
+        .unwrap();
+        crate::probe_point::set_node_selection(&conn, 3, Some(&[]), 3_000).unwrap();
+        let online: HashSet<i64> = [1, 2, 3].into_iter().collect();
+        let tasks = latency_probe_tasks(&conn, &online, 200);
+        let shape: Vec<(i64, Vec<&str>)> = tasks
+            .iter()
+            .map(|(nid, pts)| (*nid, pts.iter().map(|p| p.name.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![(1, vec!["default-on"]), (2, vec!["custom-only"])],
+            "disabled never probed, custom-empty and offline skipped"
+        );
+        // Cap truncates the round.
+        let capped = latency_probe_tasks(&conn, &online, 1);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].1.len(), 1);
     }
 
     #[test]

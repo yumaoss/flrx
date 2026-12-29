@@ -18,7 +18,7 @@
 
 use crate::db::{get_config_value, set_config_value};
 use crate::notify::{event_enabled, node_event_enabled, send_notify};
-use crate::routes::monitor::{configured_probe_points, probe_single_node_latency};
+use crate::routes::monitor::{configured_probe_points, probe_node_latency_points};
 use crate::state::AppState;
 use chrono::{Datelike, Offset, Timelike, Utc};
 use rusqlite::params;
@@ -737,7 +737,7 @@ async fn evaluate_latency_bad(state: &AppState) {
                 continue;
             }
             probed_points += points.len();
-            probe_single_node_latency(state, node.id).await;
+            probe_node_latency_points(state, node.id, points).await;
         }
     }
 
