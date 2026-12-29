@@ -1,5 +1,6 @@
 mod config;
 mod firewall;
+mod iperf;
 mod kernel;
 mod metrics;
 mod nft_forward;

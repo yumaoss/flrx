@@ -2650,6 +2650,65 @@ impl KernelManager {
         Ok((resolved_version, downloaded, bin_sha256, actual))
     }
 
+    /// Ensure the pinned iperf3 binary is present under
+    /// `<data_dir>/iperf3/` (isolated from kernels and from any
+    /// system iperf3) and return its path. The panel-supplied
+    /// download spec must agree with the compiled-in artifact pin
+    /// for this architecture, and the file on disk is re-hashed
+    /// against the pin on every call: a cached binary that was
+    /// tampered with is re-downloaded, never executed. Downloads
+    /// reuse the KernelDownload machinery (direct GitHub release
+    /// asset, or the panel file cache when `panelTokens` is set,
+    /// with no fallback between channels).
+    pub async fn ensure_iperf3(&self, dl: &KernelDownload) -> Result<PathBuf> {
+        use flyx_common::iperf::{iperf3_pinned_sha256, IPERF3_VERSION};
+        let arch = go_arch_name();
+        let pin = iperf3_pinned_sha256(arch).ok_or_else(|| {
+            anyhow::anyhow!("当前架构 {arch} 无 iperf3 托管产物（仅 amd64/arm64），无法进行带宽测试")
+        })?;
+        if !dl.archive.trim().eq_ignore_ascii_case("raw") {
+            bail!("iperf3 下载规格 archive 须为 raw，拒绝安装");
+        }
+        // The panel pin must equal the compiled-in pin: whoever
+        // controls the panel/channel cannot substitute a binary by
+        // supplying a matching hash for different content.
+        match dl.sha256.get(arch) {
+            Some(v) if v.trim().eq_ignore_ascii_case(pin) => {}
+            _ => bail!(
+                "iperf3 下载规格 SHA-256 与 agent 内置 pin 不一致（arch={arch}），拒绝下载/执行；请升级面板与 agent 到同一版本"
+            ),
+        }
+        let data_dir = self
+            .base_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.base_dir.clone());
+        let dir = data_dir.join("iperf3");
+        let dest = dir.join(format!("iperf3-{IPERF3_VERSION}"));
+        if dest.is_file() {
+            if let Ok(actual) = hash_file_sha256(&dest) {
+                if actual.eq_ignore_ascii_case(pin) {
+                    return Ok(dest);
+                }
+                warn!("cached iperf3 hash mismatch, re-downloading pinned artifact");
+            }
+        }
+        tokio::fs::create_dir_all(&dir).await?;
+        let mut perms = tokio::fs::metadata(&dir).await?.permissions();
+        perms.set_mode(0o700);
+        let _ = tokio::fs::set_permissions(&dir, perms).await;
+        // ~260KB artifact; 16MB cap is generous headroom.
+        self.install_binary(dl, IPERF3_VERSION, &dest, 16 * 1024 * 1024)
+            .await
+            .context("下载 iperf3 托管二进制失败")?;
+        let actual = hash_file_sha256(&dest)?;
+        if !actual.eq_ignore_ascii_case(pin) {
+            let _ = tokio::fs::remove_file(&dest).await;
+            bail!("iperf3 二进制 SHA-256 与内置 pin 不一致，已删除并拒绝执行");
+        }
+        info!(path = %dest.display(), "iperf3 pinned binary ready");
+        Ok(dest)
+    }
 }
 
 

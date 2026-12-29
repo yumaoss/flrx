@@ -295,6 +295,11 @@ fn command_timeout(cmd_type: &str) -> Duration {
         }
         "Traceroute" => Duration::from_secs(120),
         "ServiceMonitorCheck" => Duration::from_secs(60),
+        // iperf may first download the pinned binary (bounded by
+        // the 120s HTTP client timeout), then run up to 30s.
+        "IperfServerStart" => Duration::from_secs(180),
+        "IperfClient" => Duration::from_secs(240),
+        "IperfServerStop" => Duration::from_secs(15),
         "TuneApply" | "TuneStart" | "TuneRestore" => Duration::from_secs(60),
         _ => Duration::from_secs(30),
     }
@@ -1275,6 +1280,30 @@ async fn dispatch_command(
                 cmd.request_id,
             )
         }
+        "IperfServerStart" => match serde_json::from_value::<flyx_common::iperf::IperfServerRequest>(cmd.data) {
+            Ok(req) => match crate::iperf::manager().start_server(kernel, req).await {
+                Ok(v) => ok_resp("IperfServerStartResponse", "iperf 一次性 server 已启动", Some(v), cmd.request_id),
+                Err(e) => err_resp("IperfServerStartResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("IperfServerStartResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
+        "IperfServerStop" => {
+            let task_id = cmd.data.get("taskId").and_then(|v| v.as_i64()).unwrap_or(0);
+            let stopped = crate::iperf::manager().stop_server(task_id).await;
+            ok_resp(
+                "IperfServerStopResponse",
+                if stopped { "iperf server 已停止" } else { "无运行中的 iperf server" },
+                Some(json!({ "stopped": stopped })),
+                cmd.request_id,
+            )
+        }
+        "IperfClient" => match serde_json::from_value::<flyx_common::iperf::IperfClientRequest>(cmd.data) {
+            Ok(req) => match crate::iperf::manager().run_client(kernel, req).await {
+                Ok(result) => ok_resp("IperfClientResponse", "ok", serde_json::to_value(result).ok(), cmd.request_id),
+                Err(e) => err_resp("IperfClientResponse", e.to_string(), cmd.request_id),
+            },
+            Err(e) => err_resp("IperfClientResponse", format!("参数错误: {e}"), cmd.request_id),
+        },
         "UninstallAgent" => {
             // Restore kernel tuning first (runtime values +
             // truncating 99-flyx-tune.conf via the shared restore
@@ -1369,7 +1398,7 @@ systemctl disable --now "$u"
         }
         other => err_resp(
             format!("{other}Response"),
-            format!("当前内核态模式不支持命令: {other}"),
+            format!("当前 agent 版本不支持命令: {other}（请先升级 agent 到与面板相同的版本）"),
             cmd.request_id,
         ),
     }
