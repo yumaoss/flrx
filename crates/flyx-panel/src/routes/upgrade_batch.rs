@@ -5,12 +5,14 @@
 //! Semantics that differ from the selected-nodes batch upgrade:
 //!
 //! - The panel-machine agent goes first when it can be identified
-//!   unambiguously (unique loopback connection source and/or
-//!   loopback node address). Multiple candidates are never
-//!   guessed: the batch runs in plain order with no pause gate,
-//!   and the ambiguity is recorded on the batch. No candidate
-//!   (panel agent not installed / offline / non-loopback source)
-//!   likewise proceeds without a panel step.
+//!   unambiguously: a loopback node address is required (a
+//!   loopback connection source may corroborate it, but alone it
+//!   proves nothing — behind cloudflared / a reverse proxy every
+//!   agent's source can appear loopback, and a unique such agent
+//!   would be misidentified and given the pause gate). Multiple
+//!   candidates are never guessed, and source-loopback-only nodes
+//!   are reported as unidentified with a strong preview warning:
+//!   the batch runs in plain order with no pause gate.
 //! - If the identified panel agent fails or its restart
 //!   confirmation times out, the batch pauses; an admin chooses
 //!   to continue with the rest or abort. Other nodes' failures do
@@ -35,8 +37,8 @@
 
 use super::helpers::{err_code, err_msg, i64_field, ok, str_field, ApiResult};
 use super::node::{
-    audit_node_action, effective_node_release_channel, is_version_downgrade,
-    normalize_release_version, upgrade_one_node,
+    audit_node_action, channel_for_version, is_version_downgrade, normalize_release_version,
+    upgrade_one_node, validate_channel_version,
 };
 use crate::db::record_audit;
 use crate::middleware::AuthUser;
@@ -96,26 +98,38 @@ pub(crate) struct PlanNode {
 }
 
 impl PlanNode {
-    /// Why this node looks like the panel-machine agent, if it
-    /// does. A loopback connection source only counts while the
-    /// agent is online; a loopback configured address counts even
-    /// offline (the panel agent may simply be down).
+    fn source_loopback(&self) -> bool {
+        !self.external
+            && self.online
+            && self.source_ip.as_deref().is_some_and(is_loopback_str)
+    }
+
+    fn address_loopback(&self) -> bool {
+        !self.external && self.addresses.iter().any(|a| is_loopback_str(a))
+    }
+
+    /// Strong panel-machine signal: a loopback configured node
+    /// address (counts even offline — the panel agent may simply
+    /// be down), optionally corroborated by a loopback connection
+    /// source. Source loopback alone is NOT a signal: behind
+    /// cloudflared / a reverse proxy without trusted-proxy config
+    /// every agent can appear to connect from loopback.
     fn panel_signal(&self) -> Option<String> {
-        if self.external {
+        if !self.address_loopback() {
             return None;
         }
-        let source_loopback = self.online
-            && self
-                .source_ip
-                .as_deref()
-                .is_some_and(is_loopback_str);
-        let address_loopback = self.addresses.iter().any(|a| is_loopback_str(a));
-        match (source_loopback, address_loopback) {
-            (true, true) => Some("连接来源回环 + 节点地址回环".to_string()),
-            (true, false) => Some("连接来源回环".to_string()),
-            (false, true) => Some("节点地址回环".to_string()),
-            (false, false) => None,
+        if self.source_loopback() {
+            Some("节点地址回环 + 连接来源回环".to_string())
+        } else {
+            Some("节点地址回环".to_string())
         }
+    }
+
+    /// Weak signal only: loopback connection source without a
+    /// loopback node address. Never identifies the panel machine;
+    /// surfaced as a preview warning instead.
+    fn source_loopback_only(&self) -> bool {
+        self.source_loopback() && !self.address_loopback()
     }
 }
 
@@ -167,14 +181,43 @@ pub(crate) fn build_plan(
         .iter()
         .filter_map(|n| n.panel_signal().map(|basis| (n, basis)))
         .collect();
+    let weak: Vec<&PlanNode> = nodes.iter().filter(|n| n.source_loopback_only()).collect();
     let (panel_node_id, panel_identification) = match candidates.as_slice() {
-        [(node, basis)] => (
-            Some(node.id),
-            format!("面板机 agent 识别为「{}」（{basis}），先升它，失败/超时整批暂停", node.name),
-        ),
+        [(node, basis)] => {
+            let mut text = format!(
+                "面板机 agent 识别为「{}」（{basis}），先升它，失败/超时整批暂停",
+                node.name
+            );
+            if !weak.is_empty() {
+                text.push_str(&format!(
+                    "；另有 {} 台仅连接来源回环（无节点地址回环，未作为面板机候选）",
+                    weak.len()
+                ));
+            }
+            (Some(node.id), text)
+        }
+        [] if !weak.is_empty() => {
+            let names: Vec<String> = weak
+                .iter()
+                .take(6)
+                .map(|n| format!("「{}」", n.name))
+                .collect();
+            let suffix = if weak.len() > 6 {
+                format!(" 等 {} 台", weak.len())
+            } else {
+                String::new()
+            };
+            (
+                None,
+                format!(
+                    "未识别到面板机 agent：{}{suffix} 仅连接来源回环、节点地址非回环——经 cloudflared/反代接入或可信代理未配置时，远端 agent 的来源也会显示为回环，单凭来源回环不能认定面板机。本批不设面板优先与失败暂停：面板机 agent 若在其中，失败不会暂停整批。如需面板优先，请把面板机节点的地址登记为回环（如 127.0.0.1）后重新预览",
+                    names.join("、")
+                ),
+            )
+        }
         [] => (
             None,
-            "未识别到面板机 agent（未装、离线或连接来源非回环），跳过面板优先步骤，顺序升级其余服务器，失败不暂停"
+            "未识别到面板机 agent（未装、离线，或节点地址非回环），跳过面板优先步骤，顺序升级其余服务器，失败不暂停"
                 .to_string(),
         ),
         many => {
@@ -191,7 +234,7 @@ pub(crate) fn build_plan(
             (
                 None,
                 format!(
-                    "多个面板机候选（{}{suffix}），无法判定哪台是面板机，不猜测：按普通顺序升级且失败不暂停。如经 cloudflared/反代接入且未配置可信代理，各 agent 连接来源都会显示为回环",
+                    "多个面板机候选（{}{suffix}），无法判定哪台是面板机，不猜测：按普通顺序升级且失败不暂停",
                     names.join("、")
                 ),
             )
@@ -333,24 +376,34 @@ fn plan_json(plan: &Plan) -> Value {
 }
 
 /// Resolve (target_version, channel, panel_version). Empty version
-/// means the panel's own version; empty channel the panel's
-/// channel. Picking anything else is allowed but flagged as a
-/// mismatch in the plan.
+/// means the panel's own version; the channel then is the panel
+/// version's channel (an explicitly toggled channel only selects
+/// which release list to pick a version from — labelling a
+/// panel-version target with the other channel would lie).
+/// Explicit version + explicit channel must agree (prerelease =
+/// dev, stable = stable); explicit version alone derives its
+/// channel; an unknown channel is refused. Picking a version
+/// other than the panel's is allowed but flagged as a mismatch.
 fn resolve_target(state: &AppState, req: &Value) -> Result<(String, String, String), String> {
     let panel_version = normalize_release_version(&state.cfg.version)
         .unwrap_or_else(|| state.cfg.version.trim().trim_start_matches('v').to_string());
     let raw_version = str_field(req, &["version"]);
-    let target_version = if raw_version.trim().is_empty() {
-        normalize_release_version(&panel_version).ok_or_else(|| {
+    let raw_channel = str_field(req, &["channel"]);
+    let (target_version, channel) = if raw_version.trim().is_empty() {
+        validate_channel_version(&raw_channel, None)?;
+        let target = normalize_release_version(&panel_version).ok_or_else(|| {
             format!("面板版本 {panel_version} 无法解析为发布版本，请手动选择目标版本")
-        })?
+        })?;
+        let channel = channel_for_version(&target).to_string();
+        (target, channel)
     } else {
-        normalize_release_version(&raw_version)
-            .ok_or_else(|| format!("版本号格式无效: {raw_version}"))?
-    };
-    let channel =
-        effective_node_release_channel(&str_field(req, &["channel"]), &state.cfg.version)
+        let target = normalize_release_version(&raw_version)
+            .ok_or_else(|| format!("版本号格式无效: {raw_version}"))?;
+        let channel = validate_channel_version(&raw_channel, Some(&target))?
+            .unwrap_or_else(|| channel_for_version(&target))
             .to_string();
+        (target, channel)
+    };
     Ok((target_version, channel, panel_version))
 }
 
@@ -468,21 +521,46 @@ fn batch_status(state: &AppState, batch_id: i64) -> Option<String> {
     })
 }
 
-fn set_batch_status(state: &AppState, batch_id: i64, status: &str, finished: bool) {
-    if let Ok(conn) = state.db.get() {
-        let now = now_ms();
-        if finished {
-            let _ = conn.execute(
-                "UPDATE agent_upgrade_batch SET status = ?1, updated_time = ?2, finished_time = ?2 WHERE id = ?3",
-                params![status, now, batch_id],
-            );
-        } else {
-            let _ = conn.execute(
-                "UPDATE agent_upgrade_batch SET status = ?1, updated_time = ?2, finished_time = NULL WHERE id = ?3",
-                params![status, now, batch_id],
-            );
-        }
+/// Atomic batch-status transition: conditional UPDATE from one
+/// of `from` statuses, true only when exactly one row moved.
+/// Every status flip (runner completion/pause/cancel handling,
+/// cancel, continue, retry) goes through here so concurrent
+/// cancel/continue/runner actions cannot overwrite each other —
+/// the loser re-reads the status instead of clobbering it.
+fn transition_batch_status(
+    state: &AppState,
+    batch_id: i64,
+    from: &[&str],
+    status: &str,
+    finished: bool,
+) -> bool {
+    let Ok(conn) = state.db.get() else {
+        return false;
+    };
+    let placeholders = from.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let sql = if finished {
+        format!(
+            "UPDATE agent_upgrade_batch SET status = ?, updated_time = ?, finished_time = ?
+             WHERE id = ? AND status IN ({placeholders})"
+        )
+    } else {
+        format!(
+            "UPDATE agent_upgrade_batch SET status = ?, updated_time = ?, finished_time = NULL
+             WHERE id = ? AND status IN ({placeholders})"
+        )
+    };
+    let now = now_ms();
+    let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&status, &now];
+    if finished {
+        binds.push(&now);
     }
+    binds.push(&batch_id);
+    for f in from {
+        binds.push(f);
+    }
+    conn.execute(&sql, binds.as_slice())
+        .map(|n| n == 1)
+        .unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -654,6 +732,18 @@ async fn broadcast_batch(state: &AppState, batch_id: i64) {
 /// items fail with an unknown-result reason; waiting items are
 /// cancelled. Returns the interrupted batch ids.
 pub(crate) fn mark_interrupted_batches(state: &AppState, except: Option<i64>) -> Vec<i64> {
+    // A creating/retry-claiming batch holds the runner slot as
+    // -1 before its id is known: that is a live runner, and the
+    // just-inserted row must not be marked interrupted under it.
+    // A contended slot lock likewise means a claim is in flight.
+    let except = match state.agent_upgrade_batch_runner.try_lock() {
+        Ok(slot) => match *slot {
+            Some(-1) => return Vec::new(),
+            Some(id) => Some(id),
+            None => except,
+        },
+        Err(_) => return Vec::new(),
+    };
     let Ok(conn) = state.db.get() else {
         return Vec::new();
     };
@@ -673,6 +763,23 @@ pub(crate) fn mark_interrupted_batches(state: &AppState, except: Option<i64>) ->
             continue;
         }
         let now = now_ms();
+        // Conditional batch transition first: only the caller
+        // that actually moves the batch out of an active status
+        // touches its items / audits / reports it.
+        let changed = conn
+            .execute(
+                "UPDATE agent_upgrade_batch
+                 SET status = 'interrupted', updated_time = ?1, finished_time = ?1,
+                     note = CASE WHEN note = '' THEN '面板重启，批次中断'
+                                 ELSE note || '；面板重启，批次中断' END
+                 WHERE id = ?2
+                   AND status IN ('running', 'paused_panel_failed', 'cancelling')",
+                params![now, batch_id],
+            )
+            .unwrap_or(0);
+        if changed != 1 {
+            continue;
+        }
         let _ = conn.execute(
             "UPDATE agent_upgrade_batch_item
              SET status = 'failed',
@@ -686,14 +793,6 @@ pub(crate) fn mark_interrupted_batches(state: &AppState, except: Option<i64>) ->
             "UPDATE agent_upgrade_batch_item
              SET status = 'cancelled', reason = '面板重启，批次中断，未开始', finished_time = ?1
              WHERE batch_id = ?2 AND status = 'waiting'",
-            params![now, batch_id],
-        );
-        let _ = conn.execute(
-            "UPDATE agent_upgrade_batch
-             SET status = 'interrupted', updated_time = ?1, finished_time = ?1,
-                 note = CASE WHEN note = '' THEN '面板重启，批次中断'
-                             ELSE note || '；面板重启，批次中断' END
-             WHERE id = ?2",
             params![now, batch_id],
         );
         record_audit(
@@ -713,15 +812,26 @@ pub(crate) fn mark_interrupted_batches(state: &AppState, except: Option<i64>) ->
 // Mutual exclusion with single / selected-batch upgrades
 // ---------------------------------------------------------------------------
 
-/// Claim the batch runner slot (`-1` while creating). False when a
-/// batch is already being orchestrated by this process.
-async fn claim_runner_slot(state: &AppState) -> bool {
+/// Claim the batch runner slot (`-1` while creating/retrying)
+/// AND verify no single/selected upgrade is in flight, in one
+/// critical section (runner lock, then inflight lock — the only
+/// lock order used anywhere). Checking one, releasing, then
+/// claiming the other let a batch and a single upgrade both win.
+async fn claim_batch_runner(state: &AppState) -> Result<(), String> {
     let mut slot = state.agent_upgrade_batch_runner.lock().await;
-    if slot.is_some() {
-        return false;
+    let inflight = state.agent_upgrade_inflight.lock().await;
+    if let Some(id) = *slot {
+        return Err(if id > 0 {
+            format!("已有升级批次 #{id} 运行中，不能并发创建/重试")
+        } else {
+            "已有升级批次正在创建，不能并发创建/重试".to_string()
+        });
+    }
+    if !inflight.is_empty() {
+        return Err("有单节点/批量升级正在进行中，请等其结束再创建/重试一键升级批次".into());
     }
     *slot = Some(-1);
-    true
+    Ok(())
 }
 
 async fn set_runner_slot(state: &AppState, batch_id: i64) {
@@ -739,35 +849,35 @@ async fn runner_batch_id(state: &AppState) -> Option<i64> {
     (*state.agent_upgrade_batch_runner.lock().await).filter(|id| *id > 0)
 }
 
-/// Why a single / selected-batch upgrade must not start now, if
-/// any. Also reconciles stale persisted batches (panel restart)
-/// so they stop blocking.
-pub(crate) async fn upgrade_all_blocker(state: &AppState) -> Option<String> {
-    if let Some(batch_id) = runner_batch_id(state).await {
-        return Some(format!(
-            "一键升级批次 #{batch_id} 进行中，单节点/批量升级已互斥，请等批次结束或先取消批次"
-        ));
-    }
-    if state.agent_upgrade_batch_runner.lock().await.is_some() {
-        return Some("一键升级批次正在创建，单节点/批量升级已互斥，请稍后再试".to_string());
-    }
-    mark_interrupted_batches(state, None);
-    None
-}
-
-/// Claim nodes for a single / selected-batch upgrade dispatch.
+/// Claim nodes for a single / selected-batch upgrade / rollback
+/// dispatch. Runner slot and inflight set are checked and
+/// claimed in one critical section (runner lock, then inflight
+/// lock), so a batch create/retry cannot slip between the check
+/// and the claim. Stale persisted batches (panel restart) are
+/// reconciled after the claim so they stop blocking without
+/// reopening the race.
 pub(crate) async fn claim_upgrade_inflight(
     state: &AppState,
     ids: &[i64],
 ) -> Result<(), String> {
-    if let Some(blocker) = upgrade_all_blocker(state).await {
-        return Err(blocker);
+    {
+        let slot = state.agent_upgrade_batch_runner.lock().await;
+        let mut inflight = state.agent_upgrade_inflight.lock().await;
+        if let Some(batch_id) = *slot {
+            return Err(if batch_id > 0 {
+                format!(
+                    "一键升级批次 #{batch_id} 进行中，单节点/批量升级/回退已互斥，请等批次结束或先取消批次"
+                )
+            } else {
+                "一键升级批次正在创建，单节点/批量升级/回退已互斥，请稍后再试".to_string()
+            });
+        }
+        if let Some(id) = ids.iter().find(|id| inflight.contains(id)) {
+            return Err(format!("服务器 #{id} 的升级/回退正在进行中，请等其结束"));
+        }
+        inflight.extend(ids.iter().copied());
     }
-    let mut inflight = state.agent_upgrade_inflight.lock().await;
-    if let Some(id) = ids.iter().find(|id| inflight.contains(id)) {
-        return Err(format!("服务器 #{id} 的升级正在进行中，请等其结束"));
-    }
-    inflight.extend(ids.iter().copied());
+    mark_interrupted_batches(state, None);
     Ok(())
 }
 
@@ -1056,13 +1166,15 @@ async fn run_batch(state: AppState, auth: AuthUser, batch_id: i64) {
             }
             Some("cancelling") => {
                 cancel_waiting_items(&state, batch_id, "管理员取消批次，未开始");
-                set_batch_status(&state, batch_id, "cancelled", true);
-                audit_node_action(
-                    &state,
-                    &auth,
-                    "node.upgrade_batch_cancelled",
-                    format!("batch_id={batch_id}"),
-                );
+                if transition_batch_status(&state, batch_id, &["cancelling"], "cancelled", true)
+                {
+                    audit_node_action(
+                        &state,
+                        &auth,
+                        "node.upgrade_batch_cancelled",
+                        format!("batch_id={batch_id}"),
+                    );
+                }
                 break;
             }
             // cancelled (aborted while paused) / terminal / row gone.
@@ -1075,22 +1187,33 @@ async fn run_batch(state: AppState, auth: AuthUser, batch_id: i64) {
             } else {
                 "completed"
             };
-            set_batch_status(&state, batch_id, status, true);
-            audit_node_action(
-                &state,
-                &auth,
-                "node.upgrade_batch_completed",
-                format!("batch_id={batch_id} status={status} failed={failed}"),
-            );
-            break;
+            if transition_batch_status(&state, batch_id, &["running"], status, true) {
+                audit_node_action(
+                    &state,
+                    &auth,
+                    "node.upgrade_batch_completed",
+                    format!("batch_id={batch_id} status={status} failed={failed}"),
+                );
+                break;
+            }
+            // A cancel raced the completion: loop around and let
+            // the cancelling branch finish the batch instead of
+            // overwriting it with completed.
+            continue;
         };
         let proceed = process_item(&state, &auth, batch_id, &target_version, &item).await;
         if !proceed && item.is_panel {
             // Panel-machine agent failed/timed out: pause the whole
-            // batch for an explicit continue/abort decision. Only
-            // flip from running so a concurrent cancel wins.
-            if batch_status(&state, batch_id).as_deref() == Some("running") {
-                set_batch_status(&state, batch_id, "paused_panel_failed", false);
+            // batch for an explicit continue/abort decision. The
+            // conditional flip from running lets a concurrent
+            // cancel win.
+            if transition_batch_status(
+                &state,
+                batch_id,
+                &["running"],
+                "paused_panel_failed",
+                false,
+            ) {
                 audit_node_action(
                     &state,
                     &auth,
@@ -1191,20 +1314,12 @@ pub async fn upgrade_batch_create(
             plan_json(&plan),
         );
     }
-    if !state.agent_upgrade_inflight.lock().await.is_empty() {
-        return err_msg("有单节点/批量升级正在进行中，请等其结束再创建一键升级批次");
-    }
     // Reconcile a stale persisted batch (panel restart) before
-    // claiming, so it cannot block forever.
-    if runner_batch_id(&state).await.is_none() {
-        mark_interrupted_batches(&state, None);
-    }
-    if !claim_runner_slot(&state).await {
-        let active = runner_batch_id(&state).await;
-        return err_msg(match active {
-            Some(id) => format!("已有升级批次 #{id} 运行中，不能并发创建"),
-            None => "已有升级批次正在创建，不能并发创建".to_string(),
-        });
+    // claiming, so it cannot block forever (a creating batch
+    // holding slot -1 is left alone by mark_interrupted_batches).
+    mark_interrupted_batches(&state, None);
+    if let Err(e) = claim_batch_runner(&state).await {
+        return err_msg(e);
     }
     let batch_id = match insert_batch(&state, &auth, &plan) {
         Ok(id) => id,
@@ -1281,17 +1396,47 @@ pub async fn upgrade_batch_cancel(
     mark_interrupted_batches(&state, runner_batch_id(&state).await);
     match batch_status(&state, batch_id).as_deref() {
         Some("running") => {
-            set_batch_status(&state, batch_id, "cancelling", false);
-            audit_node_action(
-                &state,
-                &auth,
-                "node.upgrade_batch_cancel_requested",
-                format!("batch_id={batch_id}"),
-            );
+            if transition_batch_status(&state, batch_id, &["running"], "cancelling", false) {
+                audit_node_action(
+                    &state,
+                    &auth,
+                    "node.upgrade_batch_cancel_requested",
+                    format!("batch_id={batch_id}"),
+                );
+            } else {
+                // Raced with runner completion/pause: report the
+                // status that actually won.
+                return match batch_status(&state, batch_id).as_deref() {
+                    Some("cancelling") => match load_batch_detail(&state, batch_id) {
+                        Some(detail) => ok(detail),
+                        None => err_msg("升级批次不存在"),
+                    },
+                    Some(other) => {
+                        err_msg(format!("批次状态已变为 {other}，取消未生效"))
+                    }
+                    None => err_msg("升级批次不存在"),
+                };
+            }
         }
         Some("paused_panel_failed") => {
+            // Transition first; only cancel waiting items when
+            // this call actually won the flip (a concurrent
+            // continue must not lose its waiting items).
+            if !transition_batch_status(
+                &state,
+                batch_id,
+                &["paused_panel_failed"],
+                "cancelled",
+                true,
+            ) {
+                return match batch_status(&state, batch_id).as_deref() {
+                    Some(other) => {
+                        err_msg(format!("批次状态已变为 {other}，取消未生效"))
+                    }
+                    None => err_msg("升级批次不存在"),
+                };
+            }
             cancel_waiting_items(&state, batch_id, "管理员在面板机失败暂停时中止批次，未开始");
-            set_batch_status(&state, batch_id, "cancelled", true);
             audit_node_action(
                 &state,
                 &auth,
@@ -1330,7 +1475,20 @@ pub async fn upgrade_batch_continue(
             if runner_batch_id(&state).await != Some(batch_id) {
                 return err_msg("批次执行器不在运行（面板可能已重启），不能继续");
             }
-            set_batch_status(&state, batch_id, "running", false);
+            if !transition_batch_status(
+                &state,
+                batch_id,
+                &["paused_panel_failed"],
+                "running",
+                false,
+            ) {
+                return match batch_status(&state, batch_id).as_deref() {
+                    Some(other) => {
+                        err_msg(format!("批次状态已变为 {other}，继续未生效"))
+                    }
+                    None => err_msg("升级批次不存在"),
+                };
+            }
             audit_node_action(
                 &state,
                 &auth,
@@ -1367,9 +1525,7 @@ pub async fn upgrade_batch_retry_failed(
     if batch_id <= 0 {
         return err_msg("批次ID不能为空");
     }
-    if runner_batch_id(&state).await.is_none() {
-        mark_interrupted_batches(&state, None);
-    }
+    mark_interrupted_batches(&state, None);
     let status = batch_status(&state, batch_id);
     match status.as_deref() {
         Some("completed_with_failures" | "cancelled" | "interrupted") => {}
@@ -1382,9 +1538,6 @@ pub async fn upgrade_batch_retry_failed(
     }
     if failed_count(&state, batch_id) == 0 {
         return err_msg("没有失败项可重试");
-    }
-    if !state.agent_upgrade_inflight.lock().await.is_empty() {
-        return err_msg("有单节点/批量升级正在进行中，请等其结束再重试");
     }
     // A failed node may meanwhile have been upgraded past the
     // target by hand; retrying would be a downgrade.
@@ -1438,8 +1591,24 @@ pub async fn upgrade_batch_retry_failed(
             downgrade.join("、")
         ));
     }
-    if !claim_runner_slot(&state).await {
-        return err_msg("已有升级批次运行中，不能并发重试");
+    if let Err(e) = claim_batch_runner(&state).await {
+        return err_msg(e);
+    }
+    // Conditional terminal -> running flip before touching items:
+    // a concurrent retry/cancel that already moved the batch
+    // makes this call back out without resetting anything.
+    if !transition_batch_status(
+        &state,
+        batch_id,
+        &["completed_with_failures", "cancelled", "interrupted"],
+        "running",
+        false,
+    ) {
+        release_runner_slot(&state, -1).await;
+        return match batch_status(&state, batch_id).as_deref() {
+            Some(other) => err_msg(format!("批次状态已变为 {other}，重试未生效")),
+            None => err_msg("升级批次不存在"),
+        };
     }
     if let Ok(conn) = state.db.get() {
         let _ = conn.execute(
@@ -1450,7 +1619,6 @@ pub async fn upgrade_batch_retry_failed(
             params![batch_id],
         );
     }
-    set_batch_status(&state, batch_id, "running", false);
     set_runner_slot(&state, batch_id).await;
     audit_node_action(
         &state,
@@ -1497,14 +1665,14 @@ mod tests {
     fn plan_panel_first_exclusions_and_order() {
         let nodes = vec![
             plan_node(1, "overseas", Some("4.3.28"), false, true, Some("203.0.113.9"), &["203.0.113.9"]),
-            plan_node(2, "panel-host", Some("4.3.28"), false, true, Some("127.0.0.1"), &["198.51.100.7"]),
+            plan_node(2, "panel-host", Some("4.3.28"), false, true, Some("127.0.0.1"), &["127.0.0.1"]),
             plan_node(3, "fixed-entry", None, true, false, None, &["192.0.2.1"]),
             plan_node(4, "offline", Some("4.3.28"), false, false, None, &["192.0.2.2"]),
             plan_node(5, "latest", Some("v4.3.29"), false, true, Some("203.0.113.10"), &["203.0.113.10"]),
         ];
         let plan = build_plan(&nodes, "4.3.29", "stable", "4.3.29");
         assert_eq!(plan.panel_node_id, Some(2));
-        assert!(plan.panel_identification.contains("连接来源回环"));
+        assert!(plan.panel_identification.contains("节点地址回环"));
         assert!(!plan.version_mismatch);
         assert!(plan.can_start());
         let order: Vec<i64> = plan.items.iter().map(|i| i.node_id).collect();
@@ -1525,16 +1693,40 @@ mod tests {
     #[test]
     fn plan_ambiguous_loopback_never_guesses_panel() {
         // cloudflared without trusted-proxy config: every agent
-        // appears to come from loopback.
+        // appears to come from loopback. Source loopback alone
+        // never identifies the panel machine.
         let nodes = vec![
             plan_node(1, "a", Some("4.3.28"), false, true, Some("127.0.0.1"), &["203.0.113.1"]),
             plan_node(2, "b", Some("4.3.28"), false, true, Some("::1"), &["203.0.113.2"]),
         ];
         let plan = build_plan(&nodes, "4.3.29", "stable", "4.3.29");
         assert_eq!(plan.panel_node_id, None);
-        assert!(plan.panel_identification.contains("不猜测"));
+        assert!(plan.panel_identification.contains("未识别到面板机"));
+        assert!(plan.panel_identification.contains("仅连接来源回环"));
+        assert!(plan.panel_identification.contains("失败不会暂停"));
         assert!(plan.items.iter().all(|i| !i.is_panel));
         assert!(plan.can_start(), "ambiguity must not block the batch");
+
+        // A UNIQUE source-loopback-only agent is still not the
+        // panel machine (the old single-signal misidentification).
+        let nodes = vec![
+            plan_node(1, "only", Some("4.3.28"), false, true, Some("127.0.0.1"), &["203.0.113.1"]),
+            plan_node(2, "overseas", Some("4.3.28"), false, true, Some("203.0.113.9"), &["203.0.113.9"]),
+        ];
+        let plan = build_plan(&nodes, "4.3.29", "stable", "4.3.29");
+        assert_eq!(plan.panel_node_id, None);
+        assert!(plan.panel_identification.contains("未识别到面板机"));
+        assert!(plan.items.iter().all(|i| !i.is_panel));
+
+        // Two loopback-address candidates: still never guessed.
+        let nodes = vec![
+            plan_node(1, "a", Some("4.3.28"), false, true, Some("127.0.0.1"), &["127.0.0.1"]),
+            plan_node(2, "b", Some("4.3.28"), false, false, None, &["::1"]),
+        ];
+        let plan = build_plan(&nodes, "4.3.29", "stable", "4.3.29");
+        assert_eq!(plan.panel_node_id, None);
+        assert!(plan.panel_identification.contains("多个面板机候选"));
+        assert!(plan.panel_identification.contains("不猜测"));
     }
 
     #[test]
@@ -1660,9 +1852,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claims_are_mutually_exclusive_both_directions() {
+        let state = test_state();
+        // Batch claim blocks single/rollback claim.
+        claim_batch_runner(&state).await.unwrap();
+        assert!(claim_upgrade_inflight(&state, &[1]).await.is_err());
+        assert!(claim_batch_runner(&state).await.is_err());
+        release_runner_slot(&state, -1).await;
+        // Single claim blocks batch claim; overlapping single too.
+        claim_upgrade_inflight(&state, &[1]).await.unwrap();
+        assert!(claim_batch_runner(&state).await.is_err());
+        assert!(claim_upgrade_inflight(&state, &[1]).await.is_err());
+        claim_upgrade_inflight(&state, &[2]).await.unwrap();
+        release_upgrade_inflight(&state, &[1, 2]).await;
+        claim_batch_runner(&state).await.unwrap();
+        release_runner_slot(&state, -1).await;
+    }
+
+    #[tokio::test]
+    async fn transitions_are_conditional_and_creating_batch_is_not_interrupted() {
+        let state = test_state();
+        let batch_id = {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO agent_upgrade_batch
+                    (target_version, channel, panel_version, status, created_time, updated_time)
+                 VALUES ('4.3.29', 'stable', '4.3.29', 'running', 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        // While creating (slot -1), mark_interrupted must not
+        // touch the just-inserted running batch.
+        claim_batch_runner(&state).await.unwrap();
+        assert!(mark_interrupted_batches(&state, None).is_empty());
+        assert_eq!(batch_status(&state, batch_id).as_deref(), Some("running"));
+        release_runner_slot(&state, -1).await;
+        // Conditional transitions: wrong from-status loses.
+        assert!(!transition_batch_status(
+            &state,
+            batch_id,
+            &["paused_panel_failed"],
+            "cancelled",
+            true
+        ));
+        assert_eq!(batch_status(&state, batch_id).as_deref(), Some("running"));
+        assert!(transition_batch_status(
+            &state,
+            batch_id,
+            &["running"],
+            "cancelling",
+            false
+        ));
+        // Second flip from running (the racing loser) fails.
+        assert!(!transition_batch_status(
+            &state,
+            batch_id,
+            &["running"],
+            "completed",
+            true
+        ));
+        assert_eq!(batch_status(&state, batch_id).as_deref(), Some("cancelling"));
+        // No runner now: interrupted marking wins the conditional
+        // flip exactly once.
+        assert_eq!(mark_interrupted_batches(&state, None), vec![batch_id]);
+        assert_eq!(batch_status(&state, batch_id).as_deref(), Some("interrupted"));
+        assert!(mark_interrupted_batches(&state, None).is_empty());
+    }
+
+    #[test]
+    fn resolve_target_channel_version_consistency() {
+        let state = test_state(); // panel 4.3.29 (stable)
+        // Empty version = panel version; channel is the panel
+        // version's, even when the UI toggled dev to browse rc.
+        let (v, ch, _) = resolve_target(&state, &json!({"channel": "dev"})).unwrap();
+        assert_eq!((v.as_str(), ch.as_str()), ("4.3.29", "stable"));
+        // Explicit prerelease derives dev; explicit stable ok.
+        let (v, ch, _) = resolve_target(&state, &json!({"version": "4.4.0-rc.1"})).unwrap();
+        assert_eq!((v.as_str(), ch.as_str()), ("4.4.0-rc.1", "dev"));
+        let (_, ch, _) =
+            resolve_target(&state, &json!({"version": "4.3.30", "channel": "stable"})).unwrap();
+        assert_eq!(ch, "stable");
+        // Mismatched explicit pair and unknown channel refused.
+        assert!(resolve_target(
+            &state,
+            &json!({"version": "4.4.0-rc.1", "channel": "stable"})
+        )
+        .is_err());
+        assert!(resolve_target(
+            &state,
+            &json!({"version": "4.3.30", "channel": "dev"})
+        )
+        .is_err());
+        assert!(resolve_target(&state, &json!({"channel": "nightly"})).is_err());
+    }
+
+    #[tokio::test]
     async fn batch_panel_failure_pauses_then_continue_retry_and_cancel() {
         let state = test_state();
-        insert_node(&state, 1, "panel-host", "4.3.28", "198.51.100.7");
+        insert_node(&state, 1, "panel-host", "4.3.28", "127.0.0.1");
         insert_node(&state, 2, "overseas", "4.3.28", "203.0.113.9");
         let _rx1 = state
             .ws

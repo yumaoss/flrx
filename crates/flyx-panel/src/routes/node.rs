@@ -2753,6 +2753,52 @@ async fn fetch_node_releases(state: &AppState) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
+/// Validate an explicitly requested channel, and its consistency
+/// with an explicitly requested version. Empty channel is fine
+/// (derived later); an unknown channel is an error instead of
+/// silently defaulting, and a prerelease version on the stable
+/// channel (or a stable version on dev) is refused rather than
+/// quietly ignoring one of the two. Returns the normalized
+/// channel when one was explicitly given.
+pub(crate) fn validate_channel_version(
+    raw_channel: &str,
+    version: Option<&str>,
+) -> Result<Option<&'static str>, String> {
+    let channel = match raw_channel.trim().to_ascii_lowercase().as_str() {
+        "" => return Ok(None),
+        "dev" | "rc" | "prerelease" | "pre-release" | "beta" => "dev",
+        "stable" => "stable",
+        other => {
+            return Err(format!(
+                "发布通道无效: {other}（须为 stable 或 dev）"
+            ))
+        }
+    };
+    if let Some(version) = version {
+        let prerelease = crate::routes::config::is_prerelease_version(version);
+        if prerelease && channel != "dev" {
+            return Err(format!(
+                "版本 v{version} 是预发布版，与 stable 通道不一致，请改选 dev 通道或稳定版本"
+            ));
+        }
+        if !prerelease && channel != "stable" {
+            return Err(format!(
+                "版本 v{version} 是稳定版，与 dev 通道不一致，请改选 stable 通道或预发布版本"
+            ));
+        }
+    }
+    Ok(Some(channel))
+}
+
+/// Channel a version belongs to, by prerelease-ness.
+pub(crate) fn channel_for_version(version: &str) -> &'static str {
+    if crate::routes::config::is_prerelease_version(version) {
+        "dev"
+    } else {
+        "stable"
+    }
+}
+
 pub(crate) fn effective_node_release_channel(raw: &str, panel_version: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "dev" | "rc" | "prerelease" | "pre-release" | "beta" => "dev",
@@ -2768,6 +2814,9 @@ pub(crate) fn effective_node_release_channel(raw: &str, panel_version: &str) -> 
 }
 
 pub async fn node_releases(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
+    if let Err(e) = validate_channel_version(&str_field(&req, &["channel"]), None) {
+        return err_msg(e);
+    }
     let channel = effective_node_release_channel(&str_field(&req, &["channel"]), &state.cfg.version);
     match fetch_node_releases(&state).await {
         Ok(items) => {
@@ -2822,9 +2871,12 @@ async fn resolve_upgrade_version(
     channel: &str,
 ) -> Result<String, String> {
     if !raw.trim().is_empty() {
-        return normalize_release_version(raw)
-            .ok_or_else(|| format!("版本号格式无效: {raw}"));
+        let version = normalize_release_version(raw)
+            .ok_or_else(|| format!("版本号格式无效: {raw}"))?;
+        validate_channel_version(channel, Some(&version))?;
+        return Ok(version);
     }
+    validate_channel_version(channel, None)?;
     let effective = effective_node_release_channel(channel, &state.cfg.version);
     let want_prerelease = effective == "dev";
     let items = fetch_node_releases(state).await?;
@@ -2877,11 +2929,8 @@ pub async fn agent_cache_refresh(
     if auth.role_id != 0 {
         return err_code(403, "仅管理员可刷新 agent 缓存");
     }
-    let channel = effective_node_release_channel(
-        &str_field(&req, &["channel"]),
-        &state.cfg.version,
-    );
-    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), channel).await
+    let channel = str_field(&req, &["channel"]);
+    let version = match resolve_upgrade_version(&state, &str_field(&req, &["version"]), &channel).await
     {
         Ok(v) => v,
         Err(e) => return err_msg(e),
@@ -3233,6 +3282,12 @@ pub async fn node_rollback(
     if !state.ws.is_node_online(id).await {
         return err_msg("服务器离线，无法回退");
     }
+    // Same mutual-exclusion claim as upgrades: a rollback must
+    // not race an upgrade-all batch or a single upgrade of this
+    // node.
+    if let Err(e) = super::upgrade_batch::claim_upgrade_inflight(&state, &[id]).await {
+        return err_msg(e);
+    }
     let previous_version: Option<String> = state.db.get().ok().and_then(|conn| {
         conn.query_row("SELECT version FROM node WHERE id = ?1", params![id], |r| {
             r.get::<_, Option<String>>(0)
@@ -3242,7 +3297,7 @@ pub async fn node_rollback(
     });
     audit_node_action(&state, &auth, "node.rollback_requested", format!("node_id={id}"));
     broadcast_upgrade_progress(&state, id, "rollback", 50, "正在回退 agent 版本", None).await;
-    match state
+    let result = match state
         .ws
         .send_command(id, "AgentRollback", json!({}), Duration::from_secs(120))
         .await
@@ -3284,7 +3339,9 @@ pub async fn node_rollback(
             broadcast_upgrade_progress(&state, id, "failed", 0, &message, None).await;
             err_msg(message)
         }
-    }
+    };
+    super::upgrade_batch::release_upgrade_inflight(&state, &[id]).await;
+    result
 }
 
 #[cfg(test)]
@@ -3344,6 +3401,24 @@ mod upgrade_tests {
         assert_eq!(buf, b"12345678");
         assert!(append_capped(&mut Vec::new(), b"123456789", 8).is_err());
     }
+    #[test]
+    fn channel_version_consistency() {
+        assert_eq!(validate_channel_version("", Some("4.4.0-rc.1")).unwrap(), None);
+        assert_eq!(
+            validate_channel_version("rc", Some("4.4.0-rc.1")).unwrap(),
+            Some("dev")
+        );
+        assert_eq!(
+            validate_channel_version("stable", Some("4.3.29")).unwrap(),
+            Some("stable")
+        );
+        assert!(validate_channel_version("stable", Some("4.4.0-rc.1")).is_err());
+        assert!(validate_channel_version("dev", Some("4.3.29")).is_err());
+        assert!(validate_channel_version("nightly", None).is_err());
+        assert_eq!(channel_for_version("4.4.0-rc.1"), "dev");
+        assert_eq!(channel_for_version("4.3.29"), "stable");
+    }
+
     #[test]
     fn downgrade_detection() {
         assert!(is_version_downgrade("4.0.0", "4.1.0"));
