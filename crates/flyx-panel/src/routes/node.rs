@@ -2626,14 +2626,14 @@ pub async fn node_traffic_history(
 // payload: the panel caches the verified package first and the agent
 // pulls it from the panel channel (see agent_cache).
 
-fn normalize_release_version(raw: &str) -> Option<String> {
+pub(crate) fn normalize_release_version(raw: &str) -> Option<String> {
     crate::agent_cache::normalize_version(raw)
 }
 
 /// True when `target` is older than `current` (semver-ish;
 /// prerelease < release of the same core, natural rc18 > rc9 ordering).
 /// Unparseable current version returns false (unknown, cannot prove downgrade).
-fn is_version_downgrade(target: &str, current: &str) -> bool {
+pub(crate) fn is_version_downgrade(target: &str, current: &str) -> bool {
     crate::self_upgrade::is_downgrade(current, target)
 }
 
@@ -2739,7 +2739,7 @@ async fn fetch_node_releases(state: &AppState) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
-fn effective_node_release_channel(raw: &str, panel_version: &str) -> &'static str {
+pub(crate) fn effective_node_release_channel(raw: &str, panel_version: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "dev" | "rc" | "prerelease" | "pre-release" | "beta" => "dev",
         "stable" => "stable",
@@ -2794,7 +2794,7 @@ async fn broadcast_upgrade_progress(
         .await;
 }
 
-fn audit_node_action(state: &AppState, auth: &AuthUser, action: &str, detail: String) {
+pub(crate) fn audit_node_action(state: &AppState, auth: &AuthUser, action: &str, detail: String) {
     if let Ok(conn) = state.db.get() {
         record_audit(&conn, auth.user_id, &auth.username, action, "", &detail);
     }
@@ -2904,13 +2904,22 @@ pub async fn agent_cache_refresh(
     }
 }
 
-async fn upgrade_one_node(
+/// Dispatch one agent upgrade. On a successful dispatch the
+/// second return value is the restart-confirmation waiter: the
+/// terminal verdict (reconnect reporting the target version, or
+/// the confirmation timeout) the upgrade-all batch runner waits
+/// on before touching the next node. Single / selected-batch
+/// callers drop it and rely on the progress broadcast.
+pub(crate) async fn upgrade_one_node(
     state: &AppState,
     auth: &AuthUser,
     id: i64,
     version: &str,
     allow_downgrade: bool,
-) -> Value {
+) -> (
+    Value,
+    Option<tokio::sync::oneshot::Receiver<crate::ws_hub::AgentRestartVerdict>>,
+) {
     let node_row: Option<(Option<String>, bool, bool, String)> = state.db.get().ok().and_then(|conn| {
         conn.query_row(
             "SELECT version, COALESCE(download_via_panel, 0), COALESCE(forward_mode, 'agent') = 'external', COALESCE(host_arch, '') FROM node WHERE id = ?1",
@@ -2920,26 +2929,29 @@ async fn upgrade_one_node(
         .ok()
     });
     let Some((current_version, download_via_panel, is_external, host_arch)) = node_row else {
-        return json!({ "id": id, "success": false, "message": "服务器不存在" });
+        return (json!({ "id": id, "success": false, "message": "服务器不存在" }), None);
     };
     if is_external {
-        return json!({ "id": id, "success": false, "message": "外部入口（无 Agent）不支持升级" });
+        return (json!({ "id": id, "success": false, "message": "外部入口（无 Agent）不支持升级" }), None);
     }
     // Downgrade needs explicit confirmation; old releases may
     // reintroduce fixed vulnerabilities.
     if let Some(current) = current_version.as_deref().filter(|v| !v.trim().is_empty()) {
         if is_version_downgrade(version, current) && !allow_downgrade {
-            return json!({
-                "id": id, "success": false, "version": version,
-                "downgrade": true, "currentVersion": current,
-                "message": format!(
-                    "目标版本 v{version} 低于节点当前版本 v{current}，降级需显式确认（allowDowngrade=true）"
-                ),
-            });
+            return (
+                json!({
+                    "id": id, "success": false, "version": version,
+                    "downgrade": true, "currentVersion": current,
+                    "message": format!(
+                        "目标版本 v{version} 低于节点当前版本 v{current}，降级需显式确认（allowDowngrade=true）"
+                    ),
+                }),
+                None,
+            );
         }
     }
     if !state.ws.is_node_online(id).await {
-        return json!({ "id": id, "success": false, "message": "服务器离线，无法升级" });
+        return (json!({ "id": id, "success": false, "message": "服务器离线，无法升级" }), None);
     }
     audit_node_action(
         state,
@@ -2982,7 +2994,7 @@ async fn upgrade_one_node(
                     "node.upgrade_failed",
                     format!("node_id={id} version={version} error={message}"),
                 );
-                return json!({ "id": id, "success": false, "version": version, "message": message });
+                return (json!({ "id": id, "success": false, "version": version, "message": message }), None);
             }
         }
     } else {
@@ -2998,7 +3010,7 @@ async fn upgrade_one_node(
             // Register before broadcasting 90%: the agent restarts
             // within a second, and the terminal 100%/failed verdict
             // comes from its reconnect (or the confirmation timeout).
-            state
+            let waiter = state
                 .ws
                 .clone()
                 .expect_agent_restart(
@@ -3015,13 +3027,16 @@ async fn upgrade_one_node(
                 "node.upgrade_dispatched",
                 format!("node_id={id} version={version}"),
             );
-            json!({
-                "id": id,
-                "success": true,
-                "version": version,
-                "message": resp.message,
-                "staged": resp.data.as_ref().and_then(|d| d.get("staged")).and_then(|v| v.as_bool()).unwrap_or(false),
-            })
+            (
+                json!({
+                    "id": id,
+                    "success": true,
+                    "version": version,
+                    "message": resp.message,
+                    "staged": resp.data.as_ref().and_then(|d| d.get("staged")).and_then(|v| v.as_bool()).unwrap_or(false),
+                }),
+                Some(waiter),
+            )
         }
         Ok(resp) => {
             broadcast_upgrade_progress(state, id, "failed", 0, &resp.message, Some(version)).await;
@@ -3031,12 +3046,12 @@ async fn upgrade_one_node(
                 "node.upgrade_failed",
                 format!("node_id={id} version={version} error={}", resp.message),
             );
-            json!({ "id": id, "success": false, "version": version, "message": resp.message })
+            (json!({ "id": id, "success": false, "version": version, "message": resp.message }), None)
         }
         Err(e) => {
             let message = format!("升级命令发送失败: {e}");
             broadcast_upgrade_progress(state, id, "failed", 0, &message, Some(version)).await;
-            json!({ "id": id, "success": false, "version": version, "message": message })
+            (json!({ "id": id, "success": false, "version": version, "message": message }), None)
         }
     }
 }
@@ -3059,7 +3074,13 @@ pub async fn node_upgrade(
         Err(e) => return err_msg(e),
     };
     let allow_downgrade = bool_field(&req, &["allowDowngrade", "confirmDowngrade"], false);
-    let result = upgrade_one_node(&state, &auth, id, &version, allow_downgrade).await;
+    // Mutual exclusion with the upgrade-all batch (and with a
+    // concurrent upgrade of the same node).
+    if let Err(e) = super::upgrade_batch::claim_upgrade_inflight(&state, &[id]).await {
+        return err_msg(e);
+    }
+    let (result, _waiter) = upgrade_one_node(&state, &auth, id, &version, allow_downgrade).await;
+    super::upgrade_batch::release_upgrade_inflight(&state, &[id]).await;
     if result.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
         ok(result)
     } else if result.get("downgrade").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -3115,6 +3136,11 @@ pub async fn node_batch_upgrade(
     // could block for hours; unbounded would stampede GitHub and the
     // panel. Results keep request order.
     let allow_downgrade = bool_field(&req, &["allowDowngrade", "confirmDowngrade"], false);
+    // Mutual exclusion with the upgrade-all batch (and with a
+    // concurrent upgrade of any selected node).
+    if let Err(e) = super::upgrade_batch::claim_upgrade_inflight(&state, &ids).await {
+        return err_msg(e);
+    }
     const BATCH_UPGRADE_CONCURRENCY: usize = 4;
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(BATCH_UPGRADE_CONCURRENCY));
     let mut join = tokio::task::JoinSet::new();
@@ -3126,7 +3152,7 @@ pub async fn node_batch_upgrade(
         let id = *id;
         join.spawn(async move {
             let _permit = semaphore.acquire_owned().await;
-            (idx, upgrade_one_node(&state, &auth, id, &version, allow_downgrade).await)
+            (idx, upgrade_one_node(&state, &auth, id, &version, allow_downgrade).await.0)
         });
     }
     let mut slots: Vec<Option<Value>> = (0..ids.len()).map(|_| None).collect();
@@ -3148,6 +3174,7 @@ pub async fn node_batch_upgrade(
         .iter()
         .filter(|r| r.get("success").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
+    super::upgrade_batch::release_upgrade_inflight(&state, &ids).await;
     ok(json!({
         "version": version,
         "total": results.len(),

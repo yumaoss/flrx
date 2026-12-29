@@ -274,6 +274,17 @@ impl WsHub {
         node_id: i64,
         secret: &str,
     ) -> mpsc::Receiver<Message> {
+        self.insert_test_session_with_source(node_id, secret, "127.0.0.1")
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_test_session_with_source(
+        &self,
+        node_id: i64,
+        secret: &str,
+        source_ip: &str,
+    ) -> mpsc::Receiver<Message> {
         let (tx, rx) = mpsc::channel::<Message>(4);
         self.nodes.write().await.insert(
             node_id,
@@ -281,7 +292,7 @@ impl WsHub {
                 node_id,
                 crypto: AesCrypto::new_ws_v2(secret).expect("test secret"),
                 tx,
-                source_ip: "127.0.0.1".to_string(),
+                source_ip: source_ip.to_string(),
             },
         );
         rx

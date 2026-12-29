@@ -41,6 +41,10 @@ pub fn build_app_with_pool(
     // Re-encrypt legacy JWT-derived credential ciphertexts under the
     // master key (no-op once everything is enc2:).
     master_key::migrate_stored_secrets(&state);
+    // A persisted active upgrade-all batch has no runner in this
+    // fresh process: mark it interrupted honestly (in-flight
+    // items failed/unknown, waiting items cancelled).
+    routes::upgrade_batch::mark_interrupted_batches(&state, None);
     jobs::register_ws_hooks(state.clone());
     jobs::spawn_background_jobs(state.clone(), shutdown_rx);
     let router = routes::build_router(state.clone());

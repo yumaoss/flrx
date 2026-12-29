@@ -878,6 +878,48 @@ CREATE TABLE IF NOT EXISTS pending_agent_uninstall (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_agent_uninstall_key_id
     ON pending_agent_uninstall(key_id);
 
+-- Upgrade-all agent batches (see routes/upgrade_batch.rs): the
+-- batch row plus one item per node, persisted so a panel restart
+-- can honestly mark an unfinished batch interrupted instead of
+-- losing it. External (no-agent) nodes are recorded for display
+-- with counted = 0 and never enter the progress denominator.
+CREATE TABLE IF NOT EXISTS agent_upgrade_batch (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_version TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'stable',
+    panel_version TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'running',
+    panel_node_id INTEGER,
+    panel_identification TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_by_id INTEGER NOT NULL DEFAULT 0,
+    created_by_name TEXT NOT NULL DEFAULT '',
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER NOT NULL,
+    finished_time INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS agent_upgrade_batch_item (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER NOT NULL,
+    node_id INTEGER NOT NULL,
+    node_name TEXT NOT NULL DEFAULT '',
+    from_version TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'waiting',
+    reason TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    seq INTEGER NOT NULL DEFAULT 0,
+    is_panel INTEGER NOT NULL DEFAULT 0,
+    counted INTEGER NOT NULL DEFAULT 1,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    started_time INTEGER,
+    finished_time INTEGER,
+    UNIQUE(batch_id, node_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_upgrade_batch_item_batch
+    ON agent_upgrade_batch_item(batch_id, seq);
+
 CREATE TABLE IF NOT EXISTS ws_handshake_replay (
     node_id INTEGER NOT NULL,
     ts_ms INTEGER NOT NULL,

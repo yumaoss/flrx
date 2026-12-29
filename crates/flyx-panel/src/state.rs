@@ -67,6 +67,15 @@ pub struct AppState {
     pub ws_challenges: WsChallengeMap,
     pub install_tokens: InstallTokenMap,
     pub syncing_nodes: Arc<std::sync::Mutex<HashSet<i64>>>,
+    /// Upgrade-all batch runner slot: the batch id currently being
+    /// orchestrated by this process (`Some(-1)` while a create /
+    /// retry is claiming the slot). A persisted active batch with
+    /// no runner here means the panel restarted mid-batch.
+    pub agent_upgrade_batch_runner: Arc<Mutex<Option<i64>>>,
+    /// Nodes with a single / selected-batch upgrade dispatch in
+    /// flight; an upgrade-all batch must not start over them, and
+    /// vice versa (see routes/upgrade_batch.rs).
+    pub agent_upgrade_inflight: Arc<Mutex<HashSet<i64>>>,
     pub quota_checking_users: Arc<std::sync::Mutex<HashSet<i64>>>,
     pub agent_sha_cache: AgentShaCache,
     pub cf_access_jwks: crate::cf_access::CfAccessJwksCacheHandle,
@@ -312,6 +321,8 @@ impl AppState {
             ws_challenges: Arc::new(Mutex::new(HashMap::new())),
             install_tokens: Arc::new(Mutex::new(HashMap::new())),
             syncing_nodes: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            agent_upgrade_batch_runner: Arc::new(Mutex::new(None)),
+            agent_upgrade_inflight: Arc::new(Mutex::new(HashSet::new())),
             quota_checking_users: Arc::new(std::sync::Mutex::new(HashSet::new())),
             agent_sha_cache: Arc::new(RwLock::new(HashMap::new())),
             cf_access_jwks: Arc::new(crate::cf_access::CfAccessJwksCache::default()),

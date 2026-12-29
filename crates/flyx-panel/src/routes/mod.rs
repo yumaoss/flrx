@@ -10,6 +10,7 @@ pub mod node;
 pub mod status;
 pub mod subscription;
 pub mod tunnel;
+pub mod upgrade_batch;
 
 use crate::middleware::jwt_middleware;
 use crate::state::AppState;
@@ -104,6 +105,30 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/node/upgrade", post(node::node_upgrade))
         .route("/api/v1/node/batch-upgrade", post(node::node_batch_upgrade))
         .route("/api/v1/node/rollback", post(node::node_rollback))
+        .route(
+            "/api/v1/node/upgrade-batch/preview",
+            post(upgrade_batch::upgrade_batch_preview),
+        )
+        .route(
+            "/api/v1/node/upgrade-batch/create",
+            post(upgrade_batch::upgrade_batch_create),
+        )
+        .route(
+            "/api/v1/node/upgrade-batch/status",
+            post(upgrade_batch::upgrade_batch_status),
+        )
+        .route(
+            "/api/v1/node/upgrade-batch/cancel",
+            post(upgrade_batch::upgrade_batch_cancel),
+        )
+        .route(
+            "/api/v1/node/upgrade-batch/continue",
+            post(upgrade_batch::upgrade_batch_continue),
+        )
+        .route(
+            "/api/v1/node/upgrade-batch/retry-failed",
+            post(upgrade_batch::upgrade_batch_retry_failed),
+        )
         .route("/api/v1/node/nftables/test", post(node::node_nftables_test))
         .route("/api/v1/node/nftables/reconcile", post(node::node_nftables_reconcile))
         .route("/api/v1/node/nftables/clear", post(node::node_nftables_clear))
