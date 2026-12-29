@@ -3001,23 +3001,25 @@ pub(crate) async fn upgrade_one_node(
         json!({ "version": version, "allowDowngrade": allow_downgrade })
     };
     broadcast_upgrade_progress(state, id, "downloading", 10, "正在下载并校验新版 agent", Some(version)).await;
+    // Arm the restart confirmation before dispatch: the agent
+    // restarts within a second of answering, and a disconnect /
+    // reconnect / eviction landing before registration would
+    // otherwise be missed until the confirmation timeout.
+    let (waiter, restart_deadline) = state
+        .ws
+        .clone()
+        .expect_agent_restart(id, Some(version.to_string()), current_version.clone(), false)
+        .await;
     let res = state
         .ws
         .send_command(id, "AgentUpgrade", payload, Duration::from_secs(300))
         .await;
     match res {
         Ok(resp) if resp.success => {
-            // Register before broadcasting 90%: the agent restarts
-            // within a second, and the terminal 100%/failed verdict
-            // comes from its reconnect (or the confirmation timeout).
-            let waiter = state
+            state
                 .ws
                 .clone()
-                .expect_agent_restart(
-                    id,
-                    Some(version.to_string()),
-                    current_version.clone(),
-                )
+                .rearm_agent_restart(id, restart_deadline)
                 .await;
             broadcast_upgrade_progress(state, id, "restarting", 90, &resp.message, Some(version))
                 .await;
@@ -3039,6 +3041,7 @@ pub(crate) async fn upgrade_one_node(
             )
         }
         Ok(resp) => {
+            state.ws.cancel_agent_restart(id, restart_deadline).await;
             broadcast_upgrade_progress(state, id, "failed", 0, &resp.message, Some(version)).await;
             audit_node_action(
                 state,
@@ -3049,6 +3052,7 @@ pub(crate) async fn upgrade_one_node(
             (json!({ "id": id, "success": false, "version": version, "message": resp.message }), None)
         }
         Err(e) => {
+            state.ws.cancel_agent_restart(id, restart_deadline).await;
             let message = format!("升级命令发送失败: {e}");
             broadcast_upgrade_progress(state, id, "failed", 0, &message, Some(version)).await;
             (json!({ "id": id, "success": false, "version": version, "message": message }), None)
@@ -3240,10 +3244,10 @@ pub async fn node_rollback(
                 .and_then(|v| v.as_str())
                 .filter(|v| !v.trim().is_empty() && *v != "rollback")
                 .map(str::to_string);
-            state
+            let _ = state
                 .ws
                 .clone()
-                .expect_agent_restart(id, target_version.clone(), previous_version)
+                .expect_agent_restart(id, target_version.clone(), previous_version, true)
                 .await;
             broadcast_upgrade_progress(
                 &state,

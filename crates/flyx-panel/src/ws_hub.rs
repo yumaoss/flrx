@@ -115,6 +115,15 @@ struct PendingAgentRestart {
     previous_version: Option<String>,
     saw_disconnect: bool,
     deadline: Instant,
+    /// False while the upgrade command is still downloading /
+    /// installing (registration is armed before dispatch): version
+    /// reports must not confirm a restart that cannot have
+    /// happened yet, and the confirmation window only starts at
+    /// dispatch success (`rearm_agent_restart`).
+    dispatched: bool,
+    /// Confirmation-window extensions while still undispatched
+    /// (download budget exceeds one window).
+    extensions: u32,
     /// Awaitable terminal verdicts for orchestrators (the
     /// upgrade-all batch runner) that must not proceed to the next
     /// node until this restart is confirmed or has timed out. The
@@ -593,20 +602,30 @@ impl WsHub {
         .await;
     }
 
-    /// Register an installed upgrade/rollback awaiting the agent's
-    /// restart, and guarantee a terminal progress broadcast: either
-    /// the reconnected agent reports the target version, or the
+    /// Register an upgrade/rollback awaiting the agent's restart,
+    /// and guarantee a terminal progress broadcast: either the
+    /// reconnected agent reports the target version, or the
     /// confirmation timeout judges by the last known version/online
     /// state. Without this the UI progress stayed at 90% forever.
     /// Returns a receiver for the same terminal verdict, for
-    /// orchestrators that must wait for it; callers that only need
-    /// the broadcast may drop it.
+    /// orchestrators that must wait for it, plus the registration
+    /// deadline as a token for `cancel_agent_restart` /
+    /// `rearm_agent_restart`; callers that only need the broadcast
+    /// may drop both.
+    ///
+    /// `dispatched=false` arms the registration before the upgrade
+    /// command is sent (closing the race where a fast restart or
+    /// a session eviction lands before registration and the
+    /// verdict is missed until timeout); the caller must then
+    /// `rearm_agent_restart` on dispatch success or
+    /// `cancel_agent_restart` on dispatch failure.
     pub async fn expect_agent_restart(
         self: &Arc<Self>,
         node_id: i64,
         target_version: Option<String>,
         previous_version: Option<String>,
-    ) -> oneshot::Receiver<AgentRestartVerdict> {
+        dispatched: bool,
+    ) -> (oneshot::Receiver<AgentRestartVerdict>, Instant) {
         let deadline = Instant::now() + AGENT_RESTART_CONFIRM_TIMEOUT;
         let (waiter_tx, waiter_rx) = oneshot::channel();
         let replaced = self.pending_agent_restarts.lock().await.insert(
@@ -616,6 +635,8 @@ impl WsHub {
                 previous_version,
                 saw_disconnect: false,
                 deadline,
+                dispatched,
+                extensions: 0,
                 waiters: vec![waiter_tx],
             },
         );
@@ -629,15 +650,34 @@ impl WsHub {
                 reported_version: None,
             });
         }
-        let hub = self.clone();
+        self.clone().spawn_restart_timer(node_id, deadline);
+        (waiter_rx, deadline)
+    }
+
+    fn spawn_restart_timer(self: Arc<Self>, node_id: i64, deadline: Instant) {
+        let hub = self;
         tokio::spawn(async move {
             tokio::time::sleep(AGENT_RESTART_CONFIRM_TIMEOUT).await;
             let pending = {
                 let mut guard = hub.pending_agent_restarts.lock().await;
-                match guard.get(&node_id) {
+                match guard.get_mut(&node_id) {
                     // A newer upgrade replaced this registration; its
                     // own timer owns the verdict.
-                    Some(p) if p.deadline == deadline => guard.remove(&node_id),
+                    Some(p) if p.deadline == deadline => {
+                        if !p.dispatched && p.extensions < 3 {
+                            // Still downloading/installing (command
+                            // budget is longer than one confirmation
+                            // window): extend instead of failing a
+                            // restart that has not been dispatched.
+                            p.extensions += 1;
+                            p.deadline = Instant::now() + AGENT_RESTART_CONFIRM_TIMEOUT;
+                            let next = p.deadline;
+                            drop(guard);
+                            hub.clone().spawn_restart_timer(node_id, next);
+                            return;
+                        }
+                        guard.remove(&node_id)
+                    }
                     _ => None,
                 }
             };
@@ -670,7 +710,69 @@ impl WsHub {
                 .await;
             }
         });
-        waiter_rx
+    }
+
+    /// Mark a pre-armed registration dispatched (upgrade command
+    /// answered success, agent is restarting): start the
+    /// confirmation window now, and immediately judge if the
+    /// agent already reconnected reporting the target version.
+    pub async fn rearm_agent_restart(
+        self: &Arc<Self>,
+        node_id: i64,
+        deadline: Instant,
+    ) -> Instant {
+        let new_deadline = Instant::now() + AGENT_RESTART_CONFIRM_TIMEOUT;
+        let rearmed = {
+            let mut guard = self.pending_agent_restarts.lock().await;
+            match guard.get_mut(&node_id) {
+                Some(p) if p.deadline == deadline => {
+                    p.dispatched = true;
+                    p.deadline = new_deadline;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !rearmed {
+            return deadline;
+        }
+        self.clone().spawn_restart_timer(node_id, new_deadline);
+        // The agent may already have restarted and reported the
+        // target version between dispatch and this rearm; that
+        // report was ignored while undispatched, so judge now
+        // from the persisted version.
+        let reported: Option<String> = self.db.get().ok().and_then(|conn| {
+            conn.query_row(
+                "SELECT version FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+        });
+        if let Some(reported) = reported {
+            if self.is_node_online(node_id).await {
+                self.note_agent_version(node_id, &reported).await;
+            }
+        }
+        new_deadline
+    }
+
+    /// Withdraw a registration made before dispatch when the
+    /// dispatch itself failed, so a later version report cannot
+    /// broadcast a spurious terminal verdict. Only removes the
+    /// registration if it is still the one `deadline` identifies.
+    pub async fn cancel_agent_restart(&self, node_id: i64, deadline: Instant) {
+        let mut guard = self.pending_agent_restarts.lock().await;
+        if guard.get(&node_id).is_some_and(|p| p.deadline == deadline) {
+            if let Some(mut pending) = guard.remove(&node_id) {
+                pending.notify_waiters(AgentRestartVerdict {
+                    success: false,
+                    message: "升级下发失败，重启确认已取消".to_string(),
+                    reported_version: None,
+                });
+            }
+        }
     }
 
     /// Feed a version report from the agent's telemetry into any
@@ -681,6 +783,11 @@ impl WsHub {
             let Some(pending) = guard.get(&node_id) else {
                 return;
             };
+            if !pending.dispatched {
+                // Upgrade still downloading/installing: this report
+                // is the old process and cannot confirm a restart.
+                return;
+            }
             match agent_restart_verdict(pending, Some(version), true, false) {
                 Some(verdict) => {
                     let pending = guard.remove(&node_id).expect("checked above");
@@ -1839,6 +1946,8 @@ mod tests {
             previous_version: previous.map(str::to_string),
             saw_disconnect,
             deadline: Instant::now(),
+            dispatched: true,
+            extensions: 0,
             waiters: Vec::new(),
         }
     }
@@ -1900,11 +2009,11 @@ mod tests {
         ));
         // Replaced registration: the first waiter fails immediately
         // instead of hanging or receiving the second verdict.
-        let first = hub
-            .expect_agent_restart(7, Some("4.2.0".into()), Some("4.1.0".into()))
+        let (first, _) = hub
+            .expect_agent_restart(7, Some("4.2.0".into()), Some("4.1.0".into()), true)
             .await;
-        let second = hub
-            .expect_agent_restart(7, Some("4.2.0".into()), Some("4.1.0".into()))
+        let (second, _) = hub
+            .expect_agent_restart(7, Some("4.2.0".into()), Some("4.1.0".into()), true)
             .await;
         let verdict = first.await.unwrap();
         assert!(!verdict.success && verdict.message.contains("取代"));
@@ -1915,12 +2024,51 @@ mod tests {
         assert!(verdict.success);
         assert_eq!(verdict.reported_version.as_deref(), Some("4.2.0"));
         // Eviction also resolves a waiter (secret rotation mid-batch).
-        let third = hub
-            .expect_agent_restart(8, Some("4.2.0".into()), Some("4.1.0".into()))
+        let (third, _) = hub
+            .expect_agent_restart(8, Some("4.2.0".into()), Some("4.1.0".into()), true)
             .await;
         hub.evict_node(8).await;
         let verdict = third.await.unwrap();
         assert!(!verdict.success && verdict.message.contains("吊销"));
+    }
+
+    #[tokio::test]
+    async fn prearmed_restart_ignores_old_reports_until_rearm() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, version, created_time)
+                 VALUES (9, 'n', 'secret-9', '192.0.2.1', '4.2.0', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let hub = Arc::new(WsHub::new(
+            pool,
+            jwt,
+            Arc::new(StatusLiveStore::default()),
+        ));
+        let _rx = hub.insert_test_session(9, "secret-9").await;
+        // Armed before dispatch: a same-version report from the
+        // still-running old process must not confirm.
+        let (waiter, deadline) = hub
+            .expect_agent_restart(9, Some("4.2.0".into()), Some("4.2.0".into()), false)
+            .await;
+        hub.note_agent_disconnect(9).await;
+        hub.note_agent_version(9, "4.2.0").await;
+        // Dispatch succeeds and the agent already reconnected
+        // reporting the target: rearm judges immediately.
+        hub.clone().rearm_agent_restart(9, deadline).await;
+        let verdict = waiter.await.unwrap();
+        assert!(verdict.success, "{}", verdict.message);
+        // Cancel withdraws a pre-armed registration.
+        let (waiter, deadline) = hub
+            .expect_agent_restart(9, Some("4.3.0".into()), Some("4.2.0".into()), false)
+            .await;
+        hub.cancel_agent_restart(9, deadline).await;
+        let verdict = waiter.await.unwrap();
+        assert!(!verdict.success && verdict.message.contains("取消"));
     }
 
     #[test]
