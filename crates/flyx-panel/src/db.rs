@@ -948,6 +948,13 @@ CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
     // ensure_inbound_autoincrement runs after this
     // transaction commits (see migrate_schema).
     repair_invalid_ss2022_inbounds(conn)?;
+    // Probe-point entity migration: creates probe_point /
+    // node_probe_custom / node_probe_point, imports the legacy
+    // latency_targets JSON pool + per-node selections once
+    // (marker-guarded, idempotent), and backfills
+    // node_latency_history.point_id. Inside this transaction, so
+    // a failure rolls the whole schema migration back.
+    crate::probe_point::migrate_legacy(conn, Utc::now().timestamp_millis())?;
     Ok(())
 }
 
