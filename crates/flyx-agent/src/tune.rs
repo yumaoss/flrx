@@ -650,10 +650,17 @@ fn compare_settings(
 }
 
 pub fn get_tune_status() -> serde_json::Value {
-    build_tune_status(Vec::new(), false)
+    build_tune_status(Vec::new(), false, &[])
 }
 
-fn build_tune_status(notes: Vec<String>, partial: bool) -> serde_json::Value {
+/// `skipped_detail` carries the apply-time skip reasons
+/// (unwritable / algorithm rejected); a later status read only
+/// has the persisted marker keys, so the warning lists keys then.
+fn build_tune_status(
+    notes: Vec<String>,
+    partial: bool,
+    skipped_detail: &[String],
+) -> serde_json::Value {
     let mut runtime: HashMap<String, String> = HashMap::new();
     let mut inspect_values: HashMap<&str, String> = HashMap::new();
     for key in INSPECT_KEYS {
@@ -728,9 +735,13 @@ fn build_tune_status(notes: Vec<String>, partial: bool) -> serde_json::Value {
     let mut warnings = detect_tune_warnings(&inspect_values);
     let mut notices: Vec<String> = Vec::new();
     if !skipped_keys.is_empty() {
-        warnings.push(format!(
-            "以下参数上次应用时未能写入、未持久化，运行时保持现值：{}；修复可写性后重新应用调优可重试",
+        let listed = if skipped_detail.is_empty() {
             skipped_keys.join(", ")
+        } else {
+            skipped_detail.join("；")
+        };
+        warnings.push(format!(
+            "以下参数上次应用时未能写入、未持久化，运行时保持现值：{listed}；修复可写性后重新应用调优可重试"
         ));
     }
     let (override_warn, override_notice) = override_warnings(&collect_override_files());
@@ -771,7 +782,9 @@ fn build_tune_status(notes: Vec<String>, partial: bool) -> serde_json::Value {
             "调优快照损坏（{e}），恢复时将改用内核默认推定值；快照文件位于数据目录 {SNAPSHOT_FILE_NAME}"
         ));
     }
-    if has_snapshot && !conf_nonempty {
+    // A legacy snapshot holds no values: the legacy notice above
+    // already covers it, and restore would not write per-snapshot.
+    if has_snapshot && !conf_nonempty && !snapshot_legacy {
         notices.push(
             "存在首次调优前快照但持久化配置为空（配置可能被手动清空），恢复原配置将按快照逐键写回运行时值"
                 .to_string(),
@@ -1464,7 +1477,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     // No partial note: the status skipped warning already lists
     // the unwritten/unpersisted keys.
     let partial = !skipped.is_empty();
-    Ok(build_tune_status(notes, partial))
+    Ok(build_tune_status(notes, partial, &skipped))
 }
 
 /// One planned restore write: where the target value came from is
@@ -1515,6 +1528,7 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
                     "无调优持久化配置，但调优快照损坏（{e}），未改动运行时参数；快照保留供检查"
                 )],
                 true,
+                &[],
             ));
         }
         // A legacy snapshot with no originals and no conf keys is
@@ -1534,7 +1548,7 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
                 }
             }
         }
-        return Ok(build_tune_status(notes, partial));
+        return Ok(build_tune_status(notes, partial, &[]));
     }
 
     let mut notes: Vec<String> = Vec::new();
@@ -1554,14 +1568,15 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
     let mut restored = 0usize;
     let mut from_snapshot = 0usize;
     let mut from_default: Vec<String> = Vec::new();
-    let mut guard_skipped: Vec<String> = Vec::new();
+    let mut docker_guard: Vec<String> = Vec::new();
+    let mut nodefault_skipped: Vec<String> = Vec::new();
     for (key, target, source) in &plan {
         let Some(value) = target else {
             // NoDefault (only nf_conntrack_max without a readable
             // hashsize): keep the current value and finish as a
             // partial restore with the conf cleared, instead of
             // erroring forever with conf+snapshot retained.
-            guard_skipped.push(format!("{key}（无快照且无法推定内核默认）"));
+            nodefault_skipped.push(key.clone());
             continue;
         };
         // Never pull forwarding out from under a running Docker:
@@ -1572,7 +1587,7 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
             && value == "0"
             && read_proc_sys(key).is_some_and(|cur| cur == "1")
         {
-            guard_skipped.push(format!("{key} 保持 1（检测到 Docker）"));
+            docker_guard.push(format!("{key} 保持 1（检测到 Docker）"));
             continue;
         }
         match fs::write(proc_sys_path(key), format!("{value}\n")) {
@@ -1615,24 +1630,37 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
     }
     // Estimated defaults and untouched unknown keys are partial
     // restores, said plainly — never a clean "restored original".
-    let mut partial = !guard_skipped.is_empty()
+    let mut partial = !docker_guard.is_empty()
+        || !nodefault_skipped.is_empty()
         || snapshot_corrupt.is_some()
         || !from_default.is_empty()
         || !unknown_keys.is_empty();
     if snapshot.is_some() {
-        if guard_skipped.is_empty() && snapshot_corrupt.is_none() {
+        if docker_guard.is_empty()
+            && nodefault_skipped.is_empty()
+            && snapshot_corrupt.is_none()
+        {
             // Delete only after a restore that actually wrote
-            // every key back; guard-skipped keys (Docker
-            // forwarding, NoDefault) still need the snapshot for
-            // a later retry.
+            // every key back. Docker-guarded keys need the
+            // snapshot for a later retry; NoDefault keys need it
+            // retained so the next apply does not capture their
+            // still-tuned runtime value as the "original".
             if let Err(e) = fs::remove_file(snapshot_path()) {
                 partial = true;
                 notes.push(format!("删除调优快照失败（不影响已恢复的运行时值）: {e}"));
             }
         } else {
-            notes.push(
-                "调优快照保留（仍有未写回参数或快照损坏），可再次执行恢复重试".to_string(),
-            );
+            if !docker_guard.is_empty() {
+                notes.push(
+                    "调优快照保留（仍有未写回的转发键），可再次执行恢复重试".to_string(),
+                );
+            }
+            if !nodefault_skipped.is_empty() {
+                notes.push(
+                    "调优快照保留，避免下次应用把未写回参数的现值误记为原值；再次执行恢复不会写回无法推定的键，需手动 sysctl 调整，或重新应用调优后在 hashsize 可读时再恢复"
+                        .to_string(),
+                );
+            }
         }
     }
     if from_snapshot > 0 {
@@ -1652,13 +1680,19 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
             from_default.join(", ")
         ));
     }
-    if !guard_skipped.is_empty() {
+    if !docker_guard.is_empty() {
         notes.push(format!(
-            "以下参数未写回、保持现值：{}",
-            guard_skipped.join("；")
+            "以下转发键未写回 0、保持现值，如确认无需转发请自行关闭：{}",
+            docker_guard.join("；")
         ));
     }
-    Ok(build_tune_status(notes, partial))
+    if !nodefault_skipped.is_empty() {
+        notes.push(format!(
+            "以下参数无快照且无法推定内核默认，未写回、保持现值：{}",
+            nodefault_skipped.join(", ")
+        ));
+    }
+    Ok(build_tune_status(notes, partial, &[]))
 }
 
 /// Persist the tune conf by truncating the existing file in

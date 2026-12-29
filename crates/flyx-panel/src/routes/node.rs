@@ -2340,14 +2340,21 @@ fn tune_status_response(
             let settings: Vec<Value> = items
                 .iter()
                 .map(|item| {
-                    json!({
+                    let mut setting = json!({
                         "key": item.get("key").and_then(|v| v.as_str()).unwrap_or(""),
                         "current": item.get("current").and_then(|v| v.as_str()).unwrap_or(""),
                         "target": item.get("target").and_then(|v| v.as_str()).unwrap_or(""),
                         "supported": item.get("supported").and_then(|v| v.as_bool()).unwrap_or(false),
-                        "inConf": item.get("inConf").and_then(|v| v.as_bool()).unwrap_or(false),
                         "ok": item.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
-                    })
+                    });
+                    // Forward inConf only when the agent reported
+                    // it: synthesizing false would defeat the
+                    // frontend's drift fallback for older agents
+                    // whose settings predate the field.
+                    if let Some(in_conf) = item.get("inConf").and_then(|v| v.as_bool()) {
+                        setting["inConf"] = json!(in_conf);
+                    }
+                    setting
                 })
                 .collect();
             let applied = raw
@@ -3490,6 +3497,26 @@ mod upgrade_tests {
         assert_eq!(out["groups"][0]["applied"], false);
         assert_eq!(out["groups"][0]["settings"][0]["ok"], false);
         assert_eq!(out["groups"][0]["settings"][0]["target"], "65535");
+        // Older agent: settings without inConf/notices/skippedKeys
+        // must not gain a synthesized inConf=false.
+        let raw = json!({
+            "supported": true,
+            "settings": [
+                {"key": "net.core.somaxconn", "current": "4096", "target": "65535",
+                 "supported": true, "ok": false}
+            ],
+            "applied": false,
+            "confExists": true,
+            "hasSnapshot": true,
+            "profile": "relay",
+            "warnings": [],
+            "notes": [],
+            "partial": true
+        });
+        let out = tune_status_response(&raw, "6.8", "relay", true);
+        assert!(out["groups"][0]["settings"][0].get("inConf").is_none());
+        assert_eq!(out["notices"].as_array().map(Vec::len), Some(0));
+        assert_eq!(out["skippedKeys"].as_array().map(Vec::len), Some(0));
         assert_eq!(out["groups"][0]["settings"][1]["ok"], true);
 
         // Snapshot without conf still offers restore.
