@@ -98,6 +98,24 @@ pub const IPERF_DEFAULT_UDP_MBPS: u32 = 100;
 /// starts the server immediately before the client, so the public
 /// exposure window is this at most, usually the test duration.
 pub const IPERF_SERVER_MAX_TTL_SECS: u32 = 60;
+/// Server-side idle bound: in one-off mode the server exits if no
+/// client connects within this window, so an unprotected target
+/// does not sit listening for the whole TTL. The panel dispatches
+/// the client immediately after server start (binary pre-warmed),
+/// so this is generous for the legitimate path.
+pub const IPERF_SERVER_IDLE_TIMEOUT_SECS: u32 = 15;
+/// Server-side test-duration ceiling (`--server-max-duration`):
+/// the legitimate client duration plus setup grace. A third party
+/// reaching an unprotected one-shot server cannot run a longer
+/// test than the panel asked for.
+pub const IPERF_SERVER_MAX_DURATION_SECS: u32 = IPERF_MAX_DURATION_SECS + 5;
+/// Server-side aggregate bitrate ceiling in Mbps
+/// (`--server-bitrate-limit`): aborts a test whose specified or
+/// averaged rate exceeds it. UDP tests derive a tighter limit
+/// from their whitelisted rate x parallel; TCP is intentionally
+/// unrated for the legitimate client, so the ceiling sits above
+/// plausible node links (100 Gbps) and only bounds abuse.
+pub const IPERF_SERVER_MAX_BITRATE_MBPS: u32 = 100_000;
 /// Random high-port range for the one-shot server. Avoids the
 /// iperf3 default 5201, the kernel stats range (29100-29200) and
 /// privileged/well-known ports.
@@ -174,6 +192,31 @@ impl IperfParams {
     pub fn is_download(&self) -> bool {
         self.direction == "download"
     }
+
+    /// `--server-max-duration` for this test: client duration
+    /// plus grace, never above the hard ceiling.
+    pub fn server_max_duration_secs(&self) -> u32 {
+        (self.duration_secs + 5).min(IPERF_SERVER_MAX_DURATION_SECS)
+    }
+
+    /// `--server-bitrate-limit` (Mbps) for this test. UDP: the
+    /// whitelisted per-stream rate x parallel streams, +25%
+    /// averaging margin. TCP: the hard ceiling (TCP tests are
+    /// unrated by design; the ceiling only bounds a third party
+    /// who reaches an unprotected one-shot server first).
+    pub fn server_bitrate_limit_mbps(&self) -> u32 {
+        if self.is_udp() {
+            let aggregate = self
+                .udp_bandwidth_mbps
+                .saturating_mul(self.parallel.max(1));
+            aggregate
+                .saturating_mul(5)
+                .div_ceil(4)
+                .clamp(1, IPERF_SERVER_MAX_BITRATE_MBPS)
+        } else {
+            IPERF_SERVER_MAX_BITRATE_MBPS
+        }
+    }
 }
 
 // ─── Wire protocol ────────────────────────────────────────────────────
@@ -217,6 +260,16 @@ pub struct IperfServerRequest {
     /// managed-port (iperf3 itself has no source ACL).
     #[serde(default)]
     pub expected_source_ips: Vec<String>,
+    /// Server-side limits derived by the panel from the validated
+    /// test params (`--server-max-duration` /
+    /// `--server-bitrate-limit`). 0 = agent default ceiling; the
+    /// agent clamps both to the compiled-in hard caps regardless
+    /// of what the panel sends, so a compromised panel cannot
+    /// widen the exposure either.
+    #[serde(default)]
+    pub max_duration_secs: u32,
+    #[serde(default)]
+    pub max_bitrate_mbps: u32,
     pub download: KernelDownload,
 }
 
@@ -229,6 +282,8 @@ impl std::fmt::Debug for IperfServerRequest {
             .field("ttl_secs", &self.ttl_secs)
             .field("ip_version", &self.ip_version)
             .field("expected_source_ips", &self.expected_source_ips)
+            .field("max_duration_secs", &self.max_duration_secs)
+            .field("max_bitrate_mbps", &self.max_bitrate_mbps)
             .field("download", &self.download)
             .finish()
     }
@@ -371,14 +426,43 @@ pub fn iperf_client_args(target: IpAddr, port: u16, params: &IperfParams) -> Vec
     args
 }
 
-/// Build the one-shot server exec argument array.
-pub fn iperf_server_args(port: u16, ip_version: &str) -> Vec<String> {
+/// Build the one-shot server exec argument array. The server is
+/// self-limiting even if the target firewall does not restrict
+/// sources: idle exit when no client connects, a max test
+/// duration, an aggregate bitrate limit, and a receive timeout
+/// for a connected-but-stalled client. `max_duration_secs` /
+/// `max_bitrate_mbps` of 0 mean the hard ceilings; both are
+/// clamped here so no caller can widen them.
+pub fn iperf_server_args(
+    port: u16,
+    ip_version: &str,
+    max_duration_secs: u32,
+    max_bitrate_mbps: u32,
+) -> Vec<String> {
+    let max_duration = if max_duration_secs == 0 {
+        IPERF_SERVER_MAX_DURATION_SECS
+    } else {
+        max_duration_secs.clamp(IPERF_MIN_DURATION_SECS, IPERF_SERVER_MAX_DURATION_SECS)
+    };
+    let max_bitrate = if max_bitrate_mbps == 0 {
+        IPERF_SERVER_MAX_BITRATE_MBPS
+    } else {
+        max_bitrate_mbps.clamp(1, IPERF_SERVER_MAX_BITRATE_MBPS)
+    };
     let mut args = vec![
         "-s".to_string(),
         "-p".to_string(),
         port.to_string(),
         "--one-off".to_string(),
         "-J".to_string(),
+        "--idle-timeout".to_string(),
+        IPERF_SERVER_IDLE_TIMEOUT_SECS.to_string(),
+        "--server-max-duration".to_string(),
+        max_duration.to_string(),
+        "--server-bitrate-limit".to_string(),
+        format!("{max_bitrate}M"),
+        "--rcv-timeout".to_string(),
+        "10000".to_string(),
     ];
     match ip_version {
         "ipv4" => args.push("-4".into()),
@@ -537,8 +621,32 @@ mod tests {
                 "500M"
             ]
         );
-        let sargs = iperf_server_args(40000, "auto");
-        assert_eq!(sargs, vec!["-s", "-p", "40000", "--one-off", "-J"]);
+        // Server is self-limiting: idle exit, max duration,
+        // bitrate limit, rcv timeout; panel values clamped to
+        // the hard ceilings, 0 = ceiling.
+        let sargs = iperf_server_args(40000, "auto", 15, 1250);
+        assert_eq!(
+            sargs,
+            vec![
+                "-s", "-p", "40000", "--one-off", "-J", "--idle-timeout", "15",
+                "--server-max-duration", "15", "--server-bitrate-limit", "1250M",
+                "--rcv-timeout", "10000"
+            ]
+        );
+        let clamped = iperf_server_args(40000, "ipv4", 9999, u32::MAX);
+        assert!(clamped.contains(&"35".to_string()), "{clamped:?}");
+        assert!(clamped.contains(&"100000M".to_string()), "{clamped:?}");
+        assert_eq!(clamped.last().unwrap(), "-4");
+        let defaults = iperf_server_args(40000, "auto", 0, 0);
+        assert!(defaults.contains(&"35".to_string()));
+        assert!(defaults.contains(&"100000M".to_string()));
+        // Derived limits: UDP tightens to rate x parallel + 25%,
+        // TCP keeps the ceiling; duration is client + grace.
+        assert_eq!(p.server_bitrate_limit_mbps(), 2500);
+        assert_eq!(p.server_max_duration_secs(), 15);
+        let tcp = IperfParams::default();
+        assert_eq!(tcp.server_bitrate_limit_mbps(), IPERF_SERVER_MAX_BITRATE_MBPS);
+        assert_eq!(tcp.server_max_duration_secs(), 15);
     }
 
     const TCP_JSON: &str = r#"{"start":{"version":"iperf 3.22.2"},"intervals":[],"end":{"streams":[],"sum_sent":{"start":0,"end":3.0,"seconds":3.0,"bytes":14142799872,"bits_per_second":37700020617.6,"retransmits":12,"sender":true},"sum_received":{"start":0,"end":3.0,"seconds":3.0,"bytes":14142799872,"bits_per_second":37699518145.5,"sender":true},"sender_tcp_congestion":"cubic"}}"#;

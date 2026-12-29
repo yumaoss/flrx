@@ -873,14 +873,39 @@ pub fn collect_managed_ports_for_node(
         .unwrap_or(0)
         != 0;
     if has_iperf_task {
-        let fresh_after = chrono::Utc::now().timestamp_millis() - 10 * 60 * 1000;
-        let mut stmt = conn.prepare(
+        // Freshness keys off the runner heartbeat when the column
+        // exists: a legitimate long task (prepares + retries +
+        // client > 10 min) keeps its opening, while a dead
+        // runner's opening drops on the next sync once the
+        // heartbeat is stale. Pre-heartbeat DBs fall back to the
+        // created_time bound.
+        let has_updated_time: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('iperf_task')
+                               WHERE name = 'updated_time')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        let (fresh_after, fresh_expr) = if has_updated_time {
+            (
+                chrono::Utc::now().timestamp_millis() - 180 * 1000,
+                "COALESCE(updated_time, created_time) >= ?2",
+            )
+        } else {
+            (
+                chrono::Utc::now().timestamp_millis() - 10 * 60 * 1000,
+                "created_time >= ?2",
+            )
+        };
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, port, source_ips FROM iperf_task
              WHERE target_node_id = ?1
                AND status IN ('pending', 'server_ready', 'running')
-               AND created_time >= ?2 AND port > 0
-             ORDER BY id ASC",
-        )?;
+               AND {fresh_expr} AND port > 0
+             ORDER BY id ASC"
+        ))?;
         let rows = stmt.query_map(params![node_id, fresh_after], |r| {
             Ok((
                 r.get::<_, i64>(0)?,

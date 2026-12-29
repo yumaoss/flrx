@@ -15,7 +15,7 @@
 //! count toward user/node traffic quotas. Admin only; one test
 //! per node at a time (source or target busy is refused by name).
 
-use super::helpers::{err_code, err_msg, i64_field, ok, str_field, ApiResult};
+use super::helpers::{bool_field, err_code, err_msg, i64_field, ok, str_field, ApiResult};
 use super::node::{audit_node_action, is_version_downgrade, normalize_release_version};
 use crate::middleware::AuthUser;
 use crate::state::AppState;
@@ -38,8 +38,18 @@ use tokio::time::Duration;
 use tracing::warn;
 
 const ACTIVE_STATUSES: [&str; 3] = ["pending", "server_ready", "running"];
-/// Active tasks older than this are panel-restart leftovers.
-const STALE_ACTIVE_MS: i64 = 10 * 60 * 1000;
+/// Runner heartbeat cadence / stale bound. The runner touches
+/// `updated_time` every [`HEARTBEAT_INTERVAL`]; an active task
+/// whose heartbeat is older than this has no live runner (panel
+/// restart / runner death) and is reclaimed. Keying off the
+/// heartbeat — not `created_time` — means a legitimate long task
+/// (two 200s binary prepares + server-start retries + 260s
+/// client can exceed 10 minutes) is never mistaken for a leftover.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const HEARTBEAT_STALE_MS: i64 = 180 * 1000;
+/// Absolute cap even with a live heartbeat: every phase is
+/// command-timeout-bounded, so no legitimate task runs this long.
+const ABSOLUTE_MAX_ACTIVE_MS: i64 = 25 * 60 * 1000;
 
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
@@ -149,50 +159,209 @@ async fn node_eligibility(state: &AppState, node: &NodeInfo) -> Option<String> {
 }
 
 /// Pick the target address for the requested stack. `auto`
-/// (dual-stack) prefers IPv4 when the target has one, else IPv6;
-/// the client then runs without -4/-6 against that literal.
-fn choose_target_host(ips: &[IpAddr], ip_version: &str) -> Option<IpAddr> {
+/// prefers IPv4 only when BOTH ends have it, else IPv6 when both
+/// have it — picking a target family the source cannot originate
+/// from would strand the test (and whitelist the wrong family).
+/// Explicit ipv4/ipv6 picks that family on the target; the source
+/// whitelist check then refuses if the source lacks it.
+fn choose_target_host(
+    source_ips: &[IpAddr],
+    target_ips: &[IpAddr],
+    ip_version: &str,
+) -> Option<IpAddr> {
+    let first = |ips: &[IpAddr], v6: bool| {
+        ips.iter().find(|ip| ip.is_ipv6() == v6).copied()
+    };
     match ip_version {
-        "ipv4" => ips.iter().find(|ip| ip.is_ipv4()).copied(),
-        "ipv6" => ips.iter().find(|ip| ip.is_ipv6()).copied(),
-        _ => ips
-            .iter()
-            .find(|ip| ip.is_ipv4())
-            .or_else(|| ips.first())
-            .copied(),
+        "ipv4" => first(target_ips, false),
+        "ipv6" => first(target_ips, true),
+        _ => {
+            if first(source_ips, false).is_some() && first(target_ips, false).is_some() {
+                first(target_ips, false)
+            } else if first(source_ips, true).is_some() && first(target_ips, true).is_some() {
+                first(target_ips, true)
+            } else {
+                None
+            }
+        }
     }
 }
 
-/// Mark stale active tasks failed (panel restart mid-task) and
-/// re-sync their targets' firewalls so any temporary opening is
-/// reclaimed. Called before busy checks / list reads.
-async fn reconcile_stale_tasks(state: &AppState) {
-    let targets: Vec<i64> = {
-        let Ok(conn) = state.db.get() else { return };
-        let cutoff = now_ms() - STALE_ACTIVE_MS;
-        let mut targets = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, target_node_id FROM iperf_task
-             WHERE status IN ('pending', 'server_ready', 'running') AND created_time < ?1",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    let _ = conn.execute(
-                        "UPDATE iperf_task SET status = 'failed',
-                            error = '任务超时未完成（面板可能已重启），已标记失败；目标机临时防火墙放行已回收',
-                            finished_time = ?1 WHERE id = ?2 AND status IN ('pending', 'server_ready', 'running')",
-                        params![now_ms(), row.0],
-                    );
-                    targets.push(row.1);
+/// Source whitelist for the temporary firewall opening: only the
+/// chosen target family (the other family's addresses can never
+/// be the test egress for this literal and would widen the rule),
+/// deduplicated, order-stable.
+fn whitelist_for_family(source_ips: &[IpAddr], target_ip: IpAddr) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for ip in source_ips {
+        if ip.is_ipv6() == target_ip.is_ipv6() && !out.contains(&ip.to_string()) {
+            out.push(ip.to_string());
+        }
+    }
+    out
+}
+
+/// Is this active task a leftover with no live runner?
+/// Heartbeat first: a fresh heartbeat is never stale however old
+/// the task is (legitimate prepares/retries/client can run past
+/// 10 minutes). Rows without a heartbeat (pre-heartbeat build)
+/// fall back to per-status age bounds from creation. The absolute
+/// cap catches a runner stuck despite heartbeating.
+fn is_stale_task(status: &str, created_time: i64, updated_time: Option<i64>, now: i64) -> bool {
+    if !ACTIVE_STATUSES.contains(&status) {
+        return false;
+    }
+    if now - created_time > ABSOLUTE_MAX_ACTIVE_MS {
+        return true;
+    }
+    match updated_time {
+        Some(updated) => now - updated > HEARTBEAT_STALE_MS,
+        None => {
+            let bound_ms = match status {
+                // Two 200s prepares + firewall sync + 3x200s
+                // server-start attempts.
+                "pending" => 15 * 60 * 1000,
+                // Server up, client dispatch is immediate.
+                "server_ready" => 3 * 60 * 1000,
+                // Client command timeout is 260s.
+                _ => 6 * 60 * 1000,
+            };
+            now - created_time > bound_ms
+        }
+    }
+}
+
+/// Synchronously mark the given active tasks failed; returns
+/// (task_id, target_id) for rows actually transitioned.
+fn mark_active_tasks_failed(
+    state: &AppState,
+    task_ids: &[i64],
+    error: &str,
+) -> Vec<(i64, i64)> {
+    let mut targets: Vec<(i64, i64)> = Vec::new();
+    if let Ok(conn) = state.db.get() {
+        for &task_id in task_ids {
+            let target_id: Option<i64> = conn
+                .query_row(
+                    "SELECT target_node_id FROM iperf_task WHERE id = ?1",
+                    params![task_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let changed = conn
+                .execute(
+                    "UPDATE iperf_task SET status = 'failed', error = ?1,
+                        finished_time = ?2, updated_time = ?2
+                     WHERE id = ?3 AND status IN ('pending', 'server_ready', 'running')",
+                    params![error, now_ms(), task_id],
+                )
+                .unwrap_or(0);
+            if changed == 1 {
+                if let Some(target_id) = target_id {
+                    targets.push((task_id, target_id));
                 }
             }
         }
-        targets
-    };
-    for target_id in targets {
+    }
+    targets
+}
+
+/// Reclaim transitioned tasks' temporary firewall openings (stop
+/// server best-effort, then firewall sync — collect no longer
+/// includes terminal tasks).
+async fn reclaim_task_openings(state: &AppState, targets: &[(i64, i64)]) {
+    for &(task_id, target_id) in targets {
+        let _ = state
+            .ws
+            .send_command(
+                target_id,
+                "IperfServerStop",
+                json!({ "taskId": task_id }),
+                Duration::from_secs(15),
+            )
+            .await;
         let _ = super::firewall::sync_node_firewall_if_confirmed(state, target_id).await;
+    }
+}
+
+/// Reclaim active tasks whose runner is gone (heartbeat stale).
+/// Called before busy checks / list reads; panel startup uses
+/// [`reconcile_iperf_on_startup`] instead, which needs no waiting.
+async fn reconcile_stale_tasks(state: &AppState) {
+    let now = now_ms();
+    let stale: Vec<i64> = {
+        let Ok(conn) = state.db.get() else { return };
+        let mut ids = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, status, created_time, updated_time FROM iperf_task
+             WHERE status IN ('pending', 'server_ready', 'running')",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            }) {
+                for (id, status, created, updated) in rows.flatten() {
+                    if is_stale_task(&status, created, updated, now) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        ids
+    };
+    if !stale.is_empty() {
+        let targets = mark_active_tasks_failed(
+            state,
+            &stale,
+            "任务心跳超时未完成（面板可能已重启），已标记失败；目标机临时防火墙放行已回收",
+        );
+        reclaim_task_openings(state, &targets).await;
+    }
+}
+
+/// Panel startup: every persisted active task is a leftover (its
+/// runner lived in the previous process). Mark them failed
+/// synchronously and reclaim firewall openings in the background
+/// instead of waiting for the first meta/list/create call.
+pub fn reconcile_iperf_on_startup(state: &AppState) {
+    let active: Vec<i64> = {
+        let Ok(conn) = state.db.get() else { return };
+        let ids = conn
+            .prepare(
+                "SELECT id FROM iperf_task
+                 WHERE status IN ('pending', 'server_ready', 'running') ORDER BY id ASC",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get::<_, i64>(0))
+                    .map(|rows| rows.flatten().collect::<Vec<i64>>())
+            })
+            .unwrap_or_default();
+        ids
+    };
+    if active.is_empty() {
+        return;
+    }
+    // Mark failed synchronously (before serving) so busy checks
+    // never see a ghost task; stop/sync reclaim follows async.
+    let targets = mark_active_tasks_failed(
+        state,
+        &active,
+        "面板重启时任务未完成，已标记失败；目标机临时防火墙放行已回收",
+    );
+    if targets.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            reclaim_task_openings(&state, &targets).await;
+        });
     }
 }
 
@@ -328,9 +497,31 @@ fn task_json(conn: &Connection, task_id: i64) -> Option<Value> {
 fn set_task_status(state: &AppState, task_id: i64, status: &str) {
     if let Ok(conn) = state.db.get() {
         let _ = conn.execute(
-            "UPDATE iperf_task SET status = ?1 WHERE id = ?2 AND status IN ('pending', 'server_ready', 'running')",
-            params![status, task_id],
+            "UPDATE iperf_task SET status = ?1, updated_time = ?2
+             WHERE id = ?3 AND status IN ('pending', 'server_ready', 'running')",
+            params![status, now_ms(), task_id],
         );
+    }
+}
+
+/// Runner heartbeat: touch `updated_time` while the task runs so
+/// stale回收 (and the firewall collect freshness bound) can tell
+/// a legitimate long prepare/client phase from a dead runner.
+async fn heartbeat_task(state: AppState, task_id: i64) {
+    loop {
+        tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+        let alive = state.db.get().ok().is_some_and(|conn| {
+            conn.execute(
+                "UPDATE iperf_task SET updated_time = ?1
+                 WHERE id = ?2 AND status IN ('pending', 'server_ready', 'running')",
+                params![now_ms(), task_id],
+            )
+            .map(|n| n == 1)
+            .unwrap_or(false)
+        });
+        if !alive {
+            break;
+        }
     }
 }
 
@@ -494,7 +685,7 @@ enum Outcome {
 
 async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
     // Load the task + nodes.
-    let (source_id, target_id, params, target_host, source_ips, mut port) = {
+    let (source_id, target_id, mut params, target_host, source_ips, mut port) = {
         let Ok(conn) = state.db.get() else {
             return Outcome::Failed("面板数据库不可用".into());
         };
@@ -530,6 +721,14 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
         };
         let ips: Vec<String> = serde_json::from_str(&ips_json).unwrap_or_default();
         (s, t, p, host, ips, port)
+    };
+    // Bind/connect exactly the chosen literal's family: `auto`
+    // must not widen the one-shot server to dual-stack when the
+    // client connects to one specific address.
+    params.ip_version = if target_host.contains(':') {
+        "ipv6".into()
+    } else {
+        "ipv4".into()
     };
     let (source, target) = {
         let Ok(conn) = state.db.get() else {
@@ -658,6 +857,8 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
             ttl_secs,
             ip_version: params.ip_version.clone(),
             expected_source_ips: source_ips.clone(),
+            max_duration_secs: params.server_max_duration_secs(),
+            max_bitrate_mbps: params.server_bitrate_limit_mbps(),
             download: target_spec.clone(),
         };
         let payload = match serde_json::to_value(&req) {
@@ -753,7 +954,9 @@ async fn run_inner(state: &AppState, task_id: i64) -> Outcome {
 /// temporary firewall opening (terminal status first, so the
 /// collect no longer includes the task, then sync).
 async fn run_task(state: AppState, task_id: i64) {
+    let heartbeat = tokio::spawn(heartbeat_task(state.clone(), task_id));
     let outcome = run_inner(&state, task_id).await;
+    heartbeat.abort();
     let target_id: Option<i64> = state.db.get().ok().and_then(|conn| {
         conn.query_row(
             "SELECT target_node_id FROM iperf_task WHERE id = ?1",
@@ -786,7 +989,7 @@ async fn run_task(state: AppState, task_id: i64) {
                         sent_mbps = ?1, received_mbps = ?2, sent_bytes = ?3,
                         received_bytes = ?4, retransmits = ?5, jitter_ms = ?6,
                         lost_percent = ?7, lost_packets = ?8, packets = ?9,
-                        finished_time = ?10
+                        finished_time = ?10, updated_time = ?10
                      WHERE id = ?11 AND status IN ('pending', 'server_ready', 'running')",
                     params![
                         result.sent_mbps,
@@ -805,14 +1008,14 @@ async fn run_task(state: AppState, task_id: i64) {
             }
             Outcome::Failed(error) => {
                 let _ = conn.execute(
-                    "UPDATE iperf_task SET status = 'failed', error = ?1, finished_time = ?2
+                    "UPDATE iperf_task SET status = 'failed', error = ?1, finished_time = ?2, updated_time = ?2
                      WHERE id = ?3 AND status IN ('pending', 'server_ready', 'running')",
                     params![error.chars().take(1024).collect::<String>(), now, task_id],
                 );
             }
             Outcome::Timeout(error) => {
                 let _ = conn.execute(
-                    "UPDATE iperf_task SET status = 'timeout', error = ?1, finished_time = ?2
+                    "UPDATE iperf_task SET status = 'timeout', error = ?1, finished_time = ?2, updated_time = ?2
                      WHERE id = ?3 AND status IN ('pending', 'server_ready', 'running')",
                     params![error.chars().take(1024).collect::<String>(), now, task_id],
                 );
@@ -820,7 +1023,7 @@ async fn run_task(state: AppState, task_id: i64) {
             Outcome::Cancelled => {
                 let _ = conn.execute(
                     "UPDATE iperf_task SET status = 'cancelled',
-                        error = '管理员取消了本次带宽测试', finished_time = ?1
+                        error = '管理员取消了本次带宽测试', finished_time = ?1, updated_time = ?1
                      WHERE id = ?2 AND status IN ('pending', 'server_ready', 'running')",
                     params![now, task_id],
                 );
@@ -839,7 +1042,7 @@ async fn run_task(state: AppState, task_id: i64) {
                 &state,
                 task_id,
                 &format!(
-                    "临时防火墙放行回收同步失败（{e}），将在目标机下次防火墙同步时回收，任务端口最迟 10 分钟后自动失效"
+                    "临时防火墙放行回收同步失败（{e}），将在目标机下次防火墙同步时回收；任务已终态，放行规则随下次同步失效"
                 ),
             );
         }
@@ -877,6 +1080,15 @@ pub async fn iperf_meta(
     let mut node_json = Vec::new();
     for node in &nodes {
         let reason = node_eligibility(&state, node).await;
+        // Target firewall-protection state, so the UI can warn +
+        // require explicit confirmation before starting against
+        // an unprotected target (and refuse a blocked one) instead
+        // of implying the port is always source-restricted.
+        let (protection, protection_warning) = match firewall_protection(&state, node.id) {
+            FirewallProtection::Protected => ("protected", String::new()),
+            FirewallProtection::Unprotected(w) => ("unprotected", w),
+            FirewallProtection::Blocked(w) => ("blocked", w),
+        };
         node_json.push(json!({
             "id": node.id,
             "name": node.name,
@@ -887,6 +1099,8 @@ pub async fn iperf_meta(
             "reason": reason.unwrap_or_default(),
             "hasIpv4": node.ips.iter().any(|ip| ip.is_ipv4()),
             "hasIpv6": node.ips.iter().any(|ip| ip.is_ipv6()),
+            "firewallProtection": protection,
+            "firewallWarning": protection_warning,
         }));
     }
     let active: Vec<Value> = {
@@ -967,19 +1181,60 @@ pub async fn iperf_create(
             return err_msg(reason);
         }
     }
+    // Source addresses first (registered + the public connection
+    // source the panel sees, usually the test egress too): `auto`
+    // target-family choice and the firewall whitelist both depend
+    // on which families the source actually has.
+    let mut source_ip_addrs: Vec<IpAddr> = source.ips.clone();
+    if let Some(seen) = state.ws.online_node_sources().await.get(&source_id) {
+        if let Ok(ip) = seen.trim().parse::<IpAddr>() {
+            let public = !ip.is_loopback()
+                && !flyx_common::netsec::is_private_ip(ip)
+                && !flyx_common::netsec::is_always_forbidden_ip(ip);
+            if public && !source_ip_addrs.contains(&ip) {
+                source_ip_addrs.push(ip);
+            }
+        }
+    }
+    if source_ip_addrs.is_empty() {
+        return err_msg(format!(
+            "源服务器「{}」没有登记 IP，无法为目标机防火墙生成来源白名单，请先在服务器设置中填写 IP",
+            source.name
+        ));
+    }
     // Target address + netsec policy (panel intent = source
     // node's allow_private_targets flag; the agent re-checks its
     // local policy before exec).
-    let Some(target_ip) = choose_target_host(&target.ips, &params.ip_version) else {
-        return err_msg(format!(
-            "目标服务器「{}」没有可用的{}地址登记，请先在服务器设置中填写 IP",
-            target.name,
-            match params.ip_version.as_str() {
-                "ipv4" => " IPv4 ",
-                "ipv6" => " IPv6 ",
-                _ => " ",
-            }
-        ));
+    let Some(target_ip) = choose_target_host(&source_ip_addrs, &target.ips, &params.ip_version)
+    else {
+        return err_msg(if params.ip_version == "auto" {
+            format!(
+                "源服务器「{}」与目标服务器「{}」没有共同的 IP 协议族（源登记: {}；目标登记: {}），无法进行带宽测试，请检查两端 IP 登记",
+                source.name,
+                target.name,
+                source_ip_addrs
+                    .iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                target
+                    .ips
+                    .iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            format!(
+                "目标服务器「{}」没有可用的{}地址登记，请先在服务器设置中填写 IP",
+                target.name,
+                match params.ip_version.as_str() {
+                    "ipv4" => " IPv4 ",
+                    "ipv6" => " IPv6 ",
+                    _ => " ",
+                }
+            )
+        });
     };
     if let Err(e) = validate_iperf_target(
         &target_ip.to_string(),
@@ -992,28 +1247,41 @@ pub async fn iperf_create(
     ) {
         return err_msg(e.to_string());
     }
-    // Source IPs for the temporary firewall opening: registered
-    // addresses plus the connection source the panel sees (when
-    // public), which is usually the test egress address too.
-    let mut source_ips: Vec<String> = source.ips.iter().map(|ip| ip.to_string()).collect();
-    if let Some(seen) = state.ws.online_node_sources().await.get(&source_id) {
-        if let Ok(ip) = seen.trim().parse::<IpAddr>() {
-            let public = !ip.is_loopback()
-                && !flyx_common::netsec::is_private_ip(ip)
-                && !flyx_common::netsec::is_always_forbidden_ip(ip);
-            if public && !source_ips.contains(&ip.to_string()) {
-                source_ips.push(ip.to_string());
-            }
-        }
-    }
+    // Whitelist only the chosen family, and fail early (before
+    // task creation) when it is empty or over the firewall
+    // per-rule source cap instead of surfacing at sync time.
+    let source_ips = whitelist_for_family(&source_ip_addrs, target_ip);
     if source_ips.is_empty() {
         return err_msg(format!(
-            "源服务器「{}」没有登记 IP，无法为目标机防火墙生成来源白名单，请先在服务器设置中填写 IP",
-            source.name
+            "源服务器「{}」没有{}地址，无法连接目标 {} 并生成来源白名单，请检查源服务器 IP 登记或改选 IP 版本",
+            source.name,
+            if target_ip.is_ipv6() { " IPv6 " } else { " IPv4 " },
+            target_ip
         ));
     }
-    if let FirewallProtection::Blocked(reason) = firewall_protection(&state, target_id) {
-        return err_msg(reason);
+    if source_ips.len() > flyx_common::firewall::MAX_FIREWALL_SOURCES_PER_RULE {
+        return err_msg(format!(
+            "源服务器「{}」的{}地址有 {} 个，超过防火墙单条规则来源上限 {}，请精简源服务器 IP 登记后再测",
+            source.name,
+            if target_ip.is_ipv6() { "IPv6" } else { "IPv4" },
+            source_ips.len(),
+            flyx_common::firewall::MAX_FIREWALL_SOURCES_PER_RULE
+        ));
+    }
+    // Protection gate, re-checked at create (meta may be stale):
+    // blocked refuses; unprotected requires the admin's explicit
+    // confirmation that the random one-shot port will be publicly
+    // reachable during its short window.
+    match firewall_protection(&state, target_id) {
+        FirewallProtection::Blocked(reason) => return err_msg(reason),
+        FirewallProtection::Unprotected(warning) => {
+            if !bool_field(&req, &["confirmUnprotected", "confirm_unprotected"], false) {
+                return err_msg(format!(
+                    "{warning}。如确认仍要发起，请在界面勾选未保护确认后重试（confirmUnprotected=true）"
+                ));
+            }
+        }
+        FirewallProtection::Protected => {}
     }
     let task_id = {
         let Ok(conn) = state.db.get() else {
@@ -1034,8 +1302,9 @@ pub async fn iperf_create(
         match conn.execute(
             "INSERT INTO iperf_task (source_node_id, target_node_id, source_name, target_name,
                 direction, protocol, duration_secs, parallel, udp_bandwidth_mbps, ip_version,
-                target_host, source_ips, port, status, created_by_id, created_by_name, created_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending', ?14, ?15, ?16)",
+                target_host, source_ips, port, status, created_by_id, created_by_name, created_time,
+                updated_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending', ?14, ?15, ?16, ?16)",
             params![
                 source_id,
                 target_id,
@@ -1289,9 +1558,41 @@ mod tests {
     #[test]
     fn choose_target_and_version_gate() {
         let ips = parse_ip_literals(&["203.0.113.9", "2001:db8::9"]);
-        assert_eq!(choose_target_host(&ips, "auto").unwrap().to_string(), "203.0.113.9");
-        assert_eq!(choose_target_host(&ips, "ipv6").unwrap().to_string(), "2001:db8::9");
-        assert!(choose_target_host(&ips[1..], "ipv4").is_none());
+        let src4 = parse_ip_literals(&["198.51.100.1"]);
+        let src6 = parse_ip_literals(&["2001:db8::1"]);
+        let src_both = parse_ip_literals(&["198.51.100.1", "2001:db8::1"]);
+        // auto: IPv4 only when both ends have it; a v6-only
+        // source must not be handed a v4 target.
+        assert_eq!(
+            choose_target_host(&src_both, &ips, "auto").unwrap().to_string(),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            choose_target_host(&src6, &ips, "auto").unwrap().to_string(),
+            "2001:db8::9"
+        );
+        assert_eq!(
+            choose_target_host(&src4, &ips, "auto").unwrap().to_string(),
+            "203.0.113.9"
+        );
+        // No common family: explicit None (create errors by name).
+        assert!(choose_target_host(&src6, &ips[..1], "auto").is_none());
+        assert!(choose_target_host(&src4, &ips[1..], "auto").is_none());
+        assert_eq!(
+            choose_target_host(&src_both, &ips, "ipv6").unwrap().to_string(),
+            "2001:db8::9"
+        );
+        assert!(choose_target_host(&src_both, &ips[1..], "ipv4").is_none());
+        // Whitelist is filtered to the chosen family + deduped.
+        let mixed = parse_ip_literals(&["198.51.100.1", "2001:db8::1", "198.51.100.2"]);
+        assert_eq!(
+            whitelist_for_family(&mixed, "203.0.113.9".parse().unwrap()),
+            vec!["198.51.100.1".to_string(), "198.51.100.2".to_string()]
+        );
+        assert_eq!(
+            whitelist_for_family(&mixed, "2001:db8::9".parse().unwrap()),
+            vec!["2001:db8::1".to_string()]
+        );
         let node = |version: &str| NodeInfo {
             id: 1,
             name: "n".into(),
@@ -1349,7 +1650,7 @@ mod tests {
         let resp = iperf_create(
             State(state.clone()),
             Extension(admin()),
-            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 5})),
+            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 5, "confirmUnprotected": true})),
         )
         .await;
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
@@ -1376,7 +1677,7 @@ mod tests {
         let resp = iperf_create(
             State(state.clone()),
             Extension(admin()),
-            Json(json!({"sourceNodeId": 2, "targetNodeId": 1})),
+            Json(json!({"sourceNodeId": 2, "targetNodeId": 1, "confirmUnprotected": true})),
         )
         .await;
         assert_ne!(resp.0.code, 0);
@@ -1419,7 +1720,7 @@ mod tests {
         let resp = iperf_create(
             State(state.clone()),
             Extension(admin()),
-            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 5})),
+            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 5, "confirmUnprotected": true})),
         )
         .await;
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
@@ -1439,6 +1740,207 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stale_uses_heartbeat_not_creation_age() {
+        let now = 10_000_000_000i64;
+        let min = 60_000i64;
+        // Legitimate long task: created 14 min ago, heartbeat
+        // fresh -> never stale in any active status.
+        for status in ACTIVE_STATUSES {
+            assert!(
+                !is_stale_task(status, now - 14 * min, Some(now - 5_000), now),
+                "{status}"
+            );
+        }
+        // Dead runner: heartbeat older than the bound -> stale.
+        assert!(is_stale_task("pending", now - 14 * min, Some(now - 4 * min), now));
+        assert!(is_stale_task("running", now - 5 * min, Some(now - 4 * min), now));
+        // Absolute cap beats a live heartbeat.
+        assert!(is_stale_task("pending", now - 26 * min, Some(now), now));
+        // Legacy rows without heartbeat: per-status bounds.
+        assert!(!is_stale_task("pending", now - 14 * min, None, now));
+        assert!(is_stale_task("pending", now - 16 * min, None, now));
+        assert!(is_stale_task("server_ready", now - 4 * min, None, now));
+        assert!(!is_stale_task("running", now - 5 * min, None, now));
+        assert!(is_stale_task("running", now - 7 * min, None, now));
+        // Terminal rows are never stale.
+        assert!(!is_stale_task("done", now - 100 * min, None, now));
+    }
+
+    #[tokio::test]
+    async fn unprotected_target_requires_confirmation_and_meta_reports_it() {
+        let state = test_state();
+        insert_node(&state, 1, "src", "4.3.29", "198.51.100.1");
+        insert_node(&state, 2, "tgt", "4.3.29", "203.0.113.2");
+        drain_session(state.ws.insert_test_session_with_source(1, "secret-1", "198.51.100.1").await);
+        drain_session(state.ws.insert_test_session_with_source(2, "secret-2", "203.0.113.2").await);
+        // Meta exposes the protection state (no firewall row =
+        // unprotected) with its warning.
+        let resp = iperf_meta(State(state.clone()), Extension(admin()), Json(json!({}))).await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let nodes = resp.0.data.unwrap()["nodes"].clone();
+        let tgt = nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == 2)
+            .unwrap()
+            .clone();
+        assert_eq!(tgt["firewallProtection"], "unprotected");
+        assert!(
+            tgt["firewallWarning"].as_str().unwrap().contains("对公网开放"),
+            "{tgt}"
+        );
+        // Without explicit confirmation the create is refused
+        // before any task row exists.
+        let resp = iperf_create(
+            State(state.clone()),
+            Extension(admin()),
+            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 5})),
+        )
+        .await;
+        assert_ne!(resp.0.code, 0);
+        assert!(resp.0.msg.contains("confirmUnprotected"), "{}", resp.0.msg);
+        {
+            let conn = state.db.get().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM iperf_task", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        // With confirmation it proceeds (then cancel-cleanup via
+        // completing the runner commands as failed prepare).
+        let resp = iperf_create(
+            State(state.clone()),
+            Extension(admin()),
+            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 5,
+                        "confirmUnprotected": true})),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let task_id = resp.0.data.unwrap()["id"].as_i64().unwrap();
+        complete_command(&state, 2, false, None, "prepare boom").await;
+        complete_command(&state, 2, true, Some(json!({"stopped": false})), "ok").await;
+        let task = wait_task_status(&state, task_id, "failed").await;
+        assert!(
+            task["warning"].as_str().unwrap().contains("对公网开放"),
+            "{task}"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_fails_active_and_reclaims() {
+        let state = test_state();
+        insert_node(&state, 1, "src", "4.3.29", "198.51.100.1");
+        insert_node(&state, 2, "tgt", "4.3.29", "203.0.113.2");
+        drain_session(state.ws.insert_test_session_with_source(2, "secret-2", "203.0.113.2").await);
+        let now = now_ms();
+        let task_id = {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO iperf_task (source_node_id, target_node_id, source_name, target_name,
+                    target_host, source_ips, port, status, created_time, updated_time)
+                 VALUES (1, 2, 'src', 'tgt', '203.0.113.2', '[\"198.51.100.1\"]', 40001,
+                         'running', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        // Even a fresh-heartbeat active task is a leftover at
+        // startup: marked failed synchronously.
+        reconcile_iperf_on_startup(&state);
+        {
+            let conn = state.db.get().unwrap();
+            let task = task_json(&conn, task_id).unwrap();
+            assert_eq!(task["status"], "failed", "{task}");
+            assert!(task["error"].as_str().unwrap().contains("面板重启"), "{task}");
+            // Opening no longer collected for the target.
+            let (ports, _) =
+                crate::routes::firewall::collect_managed_ports_for_node(&conn, 2).unwrap();
+            assert!(ports.iter().all(|p| p.port != "40001"), "{ports:?}");
+        }
+        // Background reclaim stops the server on the target.
+        complete_command(&state, 2, true, Some(json!({"stopped": true})), "ok").await;
+    }
+
+    #[tokio::test]
+    async fn whitelist_over_limit_and_family_mismatch_fail_early() {
+        let state = test_state();
+        insert_node(&state, 1, "src", "4.3.29", "198.51.100.1");
+        insert_node(&state, 2, "tgt", "4.3.29", "203.0.113.2");
+        drain_session(state.ws.insert_test_session_with_source(1, "secret-1", "198.51.100.1").await);
+        drain_session(state.ws.insert_test_session_with_source(2, "secret-2", "203.0.113.2").await);
+        // 65 same-family source addresses: over the firewall
+        // per-rule cap, refused at create before any task row.
+        {
+            let conn = state.db.get().unwrap();
+            let extra: Vec<String> = (2..=65).map(|i| format!("198.51.101.{i}")).collect();
+            conn.execute(
+                "UPDATE node SET extra_ips = ?1 WHERE id = 1",
+                params![extra.join(",")],
+            )
+            .unwrap();
+        }
+        let resp = iperf_create(
+            State(state.clone()),
+            Extension(admin()),
+            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 5,
+                        "confirmUnprotected": true})),
+        )
+        .await;
+        assert_ne!(resp.0.code, 0);
+        assert!(resp.0.msg.contains("超过防火墙单条规则来源上限"), "{}", resp.0.msg);
+        // Explicit ipv6 against a v4-only source/target pair:
+        // family mismatch is named, not a silent fallback.
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute("UPDATE node SET extra_ips = '' WHERE id = 1", []).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM iperf_task", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        let resp = iperf_create(
+            State(state.clone()),
+            Extension(admin()),
+            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 5,
+                        "ipVersion": "ipv6", "confirmUnprotected": true})),
+        )
+        .await;
+        assert_ne!(resp.0.code, 0);
+        assert!(resp.0.msg.contains("IPv6"), "{}", resp.0.msg);
+    }
+
+    #[test]
+    fn firewall_collect_keys_freshness_off_heartbeat() {
+        let state = test_state();
+        insert_node(&state, 2, "tgt", "4.3.29", "203.0.113.2");
+        let now = now_ms();
+        let conn = state.db.get().unwrap();
+        // Created 14 min ago but heartbeat fresh (legit long
+        // prepare): opening still collected.
+        conn.execute(
+            "INSERT INTO iperf_task (source_node_id, target_node_id, target_host, source_ips,
+                port, status, created_time, updated_time)
+             VALUES (1, 2, '203.0.113.2', '[\"198.51.100.1\"]', 40001, 'pending', ?1, ?2)",
+            params![now - 14 * 60 * 1000, now],
+        )
+        .unwrap();
+        // Heartbeat stale: opening drops on collect.
+        conn.execute(
+            "INSERT INTO iperf_task (source_node_id, target_node_id, target_host, source_ips,
+                port, status, created_time, updated_time)
+             VALUES (1, 2, '203.0.113.2', '[\"198.51.100.1\"]', 40002, 'pending', ?1, ?1)",
+            params![now - 14 * 60 * 1000],
+        )
+        .unwrap();
+        let (ports, _) =
+            crate::routes::firewall::collect_managed_ports_for_node(&conn, 2).unwrap();
+        assert!(ports.iter().any(|p| p.port == "40001"), "{ports:?}");
+        assert!(ports.iter().all(|p| p.port != "40002"), "{ports:?}");
+    }
+
     #[tokio::test]
     async fn cancel_marks_cancelled_and_reclaims() {
         let state = test_state();
@@ -1449,7 +1951,7 @@ mod tests {
         let resp = iperf_create(
             State(state.clone()),
             Extension(admin()),
-            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 30})),
+            Json(json!({"sourceNodeId": 1, "targetNodeId": 2, "durationSecs": 30, "confirmUnprotected": true})),
         )
         .await;
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);

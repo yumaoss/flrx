@@ -45,6 +45,10 @@ pub fn build_app_with_pool(
     // fresh process: mark it interrupted honestly (in-flight
     // items failed/unknown, waiting items cancelled).
     routes::upgrade_batch::mark_interrupted_batches(&state, None);
+    // Same for iperf: persisted active tasks have no runner in
+    // this process — mark failed now, reclaim firewall openings
+    // in the background.
+    routes::iperf::reconcile_iperf_on_startup(&state);
     jobs::register_ws_hooks(state.clone());
     jobs::spawn_background_jobs(state.clone(), shutdown_rx);
     let router = routes::build_router(state.clone());

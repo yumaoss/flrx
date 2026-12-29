@@ -67,6 +67,54 @@ pub struct IperfManager {
     activity: Mutex<Option<Activity>>,
 }
 
+/// RAII guard for an activity reservation. If the command future
+/// holding it is dropped mid-flight (WS disconnect, panel cancel
+/// racing the dispatch), the slot is released immediately instead
+/// of staying busy until the reservation TTL expiry. Dropping a
+/// `Server` activity kills the child (`kill_on_drop`), so an
+/// abandoned start never leaves a listener behind; a successful
+/// start disarms the guard and hands ownership to the TTL
+/// watchdog / stop command.
+struct ReservationGuard {
+    mgr: Arc<IperfManager>,
+    task_id: i64,
+    armed: bool,
+}
+
+impl ReservationGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.mgr.activity.try_lock() {
+            Ok(mut guard) => {
+                if guard.as_ref().is_some_and(|a| a.task_id() == self.task_id) {
+                    // Take + drop: a Server child dies via
+                    // kill_on_drop; Starting/Client just frees.
+                    let _ = guard.take();
+                }
+            }
+            Err(_) => {
+                // Contended: clear asynchronously if a runtime is
+                // available; the TTL expiry remains the backstop.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let mgr = self.mgr.clone();
+                    let task_id = self.task_id;
+                    handle.spawn(async move {
+                        mgr.clear_if_task(task_id).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
 pub fn manager() -> Arc<IperfManager> {
     static MANAGER: OnceLock<Arc<IperfManager>> = OnceLock::new();
     MANAGER
@@ -119,6 +167,19 @@ impl IperfManager {
                 }
             }
         }
+    }
+
+    async fn reserve_guarded(
+        self: &Arc<Self>,
+        activity: Activity,
+    ) -> Result<ReservationGuard> {
+        let task_id = activity.task_id();
+        self.reserve(activity).await?;
+        Ok(ReservationGuard {
+            mgr: self.clone(),
+            task_id,
+            armed: true,
+        })
     }
 
     async fn reserve(&self, activity: Activity) -> Result<()> {
@@ -194,7 +255,9 @@ impl IperfManager {
         } else {
             req.ttl_secs.clamp(5, IPERF_SERVER_MAX_TTL_SECS)
         };
-        self.reserve(Activity::Starting { task_id: req.task_id }).await?;
+        let mut guard = self
+            .reserve_guarded(Activity::Starting { task_id: req.task_id })
+            .await?;
         self.spawn_expiry(req.task_id, START_RESERVATION_TTL);
         let bin = match kernel.ensure_iperf3(&req.download).await {
             Ok(bin) => bin,
@@ -204,7 +267,12 @@ impl IperfManager {
             }
         };
         match self.spawn_server(&bin, &req, ttl_secs).await {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                // Server is running; TTL watchdog / stop command
+                // own the slot from here.
+                guard.disarm();
+                Ok(v)
+            }
             Err(e) => {
                 self.clear_if_task(req.task_id).await;
                 Err(e)
@@ -218,7 +286,12 @@ impl IperfManager {
         req: &IperfServerRequest,
         ttl_secs: u32,
     ) -> Result<serde_json::Value> {
-        let args = iperf_server_args(req.port, &req.ip_version);
+        let args = iperf_server_args(
+            req.port,
+            &req.ip_version,
+            req.max_duration_secs,
+            req.max_bitrate_mbps,
+        );
         let mut child = hardened_command(bin, &args)
             .spawn()
             .with_context(|| format!("启动 iperf3 server 失败: {}", bin.display()))?;
@@ -332,7 +405,9 @@ impl IperfManager {
             ("ipv6", false) => bail!("iperf 仅 IPv6 测试的目标是 IPv4 地址: {target}"),
             _ => {}
         }
-        self.reserve(Activity::Client { task_id: req.task_id }).await?;
+        let _guard = self
+            .reserve_guarded(Activity::Client { task_id: req.task_id })
+            .await?;
         self.spawn_expiry(req.task_id, CLIENT_RESERVATION_TTL);
         let result = self.run_client_inner(kernel, &req, target).await;
         self.clear_if_task(req.task_id).await;
@@ -461,6 +536,8 @@ mod tests {
             ttl_secs: 60,
             ip_version: "auto".into(),
             expected_source_ips: vec!["8.8.8.8".into()],
+            max_duration_secs: 15,
+            max_bitrate_mbps: 100_000,
             download: Default::default(),
         }
     }
@@ -491,6 +568,44 @@ mod tests {
         mgr.reserve(Activity::Client { task_id: 4 }).await.unwrap();
         mgr.clear_if_task(4).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reservation_guard_drop_releases_slot() {
+        let mgr = Arc::new(IperfManager {
+            activity: Mutex::new(None),
+        });
+        // Dropped future (guard dropped armed) frees the slot at
+        // once, not at reservation TTL expiry.
+        {
+            let _guard = mgr
+                .reserve_guarded(Activity::Client { task_id: 10 })
+                .await
+                .unwrap();
+            assert!(mgr.reserve(Activity::Client { task_id: 11 }).await.is_err());
+        }
+        mgr.reserve(Activity::Client { task_id: 11 }).await.unwrap();
+        mgr.clear_if_task(11).await;
+        // Disarmed guard (server handed to TTL watchdog) keeps it.
+        {
+            let mut guard = mgr
+                .reserve_guarded(Activity::Starting { task_id: 12 })
+                .await
+                .unwrap();
+            guard.disarm();
+        }
+        assert!(mgr.reserve(Activity::Client { task_id: 13 }).await.is_err());
+        mgr.clear_if_task(12).await;
+        // A stale guard for another task never clears the slot.
+        let stale = ReservationGuard {
+            mgr: mgr.clone(),
+            task_id: 99,
+            armed: true,
+        };
+        mgr.reserve(Activity::Client { task_id: 14 }).await.unwrap();
+        drop(stale);
+        assert!(mgr.reserve(Activity::Client { task_id: 15 }).await.is_err());
+        mgr.clear_if_task(14).await;
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ import { useVisiblePolling } from "@/hooks/use-visible-polling";
 import { useI18n } from "@/i18n";
 import { Alert } from "@/shadcn-bridge/heroui/alert";
 import { Button } from "@/shadcn-bridge/heroui/button";
+import { Checkbox } from "@/shadcn-bridge/heroui/checkbox";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 import { Input } from "@/shadcn-bridge/heroui/input";
 import {
@@ -73,6 +74,7 @@ export function NodeIperfModal({
   const [parallel, setParallel] = useState("1");
   const [udpMbps, setUdpMbps] = useState("100");
   const [ipVersion, setIpVersion] = useState<"auto" | "ipv4" | "ipv6">("auto");
+  const [confirmUnprotected, setConfirmUnprotected] = useState(false);
   const generation = useRef(0);
 
   const refresh = useCallback(async () => {
@@ -96,6 +98,7 @@ export function NodeIperfModal({
     setMeta(null);
     setTasks([]);
     setTargetId("");
+    setConfirmUnprotected(false);
     if (!node) return;
     setLoading(true);
     void refresh().finally(() => setLoading(false));
@@ -124,12 +127,16 @@ export function NodeIperfModal({
   const udpValid =
     protocol !== "udp" ||
     (Number.isInteger(udpMbpsNum) && udpMbpsNum >= 1 && udpMbpsNum <= 10000);
+  const targetUnprotected = targetMeta?.firewallProtection === "unprotected";
+  const targetBlocked = targetMeta?.firewallProtection === "blocked";
   const canStart =
     Boolean(sourceMeta?.eligible) &&
     Boolean(targetMeta?.eligible) &&
     !busyTask &&
     udpValid &&
-    !starting;
+    !starting &&
+    !targetBlocked &&
+    (!targetUnprotected || confirmUnprotected);
 
   const start = async () => {
     if (!canStart || !targetMeta) return;
@@ -144,6 +151,7 @@ export function NodeIperfModal({
         parallel: Number(parallel),
         udpBandwidthMbps: protocol === "udp" ? udpMbpsNum : 0,
         ipVersion,
+        confirmUnprotected: targetUnprotected ? confirmUnprotected : undefined,
       });
       if (res.code === 0) {
         toast.success(t("带宽测试已开始"));
@@ -215,7 +223,7 @@ export function NodeIperfModal({
           <h2 className="text-xl font-bold">{t("带宽测试")}</h2>
           <p className="text-sm font-normal text-default-500">
             {t(
-              "从「{name}」向目标服务器发起一次性 iperf3 测试（托管二进制，目标机临时防火墙只放行本机 IP，测后自动回收）。结果不计入用户/服务器流量额度。",
+              "从「{name}」向目标服务器发起一次性 iperf3 测试（托管二进制；目标机防火墙受保护时临时规则只放行本机 IP，未受保护时随机端口在短窗口内对公网开放、须确认后发起，测后自动回收）。结果不计入用户/服务器流量额度。",
               { name: node.name },
             )}
           </p>
@@ -251,6 +259,7 @@ export function NodeIperfModal({
                         | string
                         | undefined;
                       setTargetId(selected || "");
+                      setConfirmUnprotected(false);
                     }}
                   >
                     {targets.map((n) => (
@@ -345,6 +354,31 @@ export function NodeIperfModal({
                 }
                 variant="flat"
               />
+              {targetMeta && targetBlocked && (
+                <Alert
+                  color="danger"
+                  description={targetMeta.firewallWarning}
+                  variant="flat"
+                />
+              )}
+              {targetMeta && targetUnprotected && (
+                <div className="space-y-2">
+                  <Alert
+                    color="danger"
+                    description={t(
+                      "目标机防火墙未保护本次测试：{warning}。随机一次性端口在短窗口内对公网开放（单客户端、时长/速率有上限），任何人抢先连接都可能占用本次测试。",
+                      { warning: targetMeta.firewallWarning },
+                    )}
+                    variant="flat"
+                  />
+                  <Checkbox
+                    isSelected={confirmUnprotected}
+                    onValueChange={setConfirmUnprotected}
+                  >
+                    {t("我确认在目标机未受防火墙保护的情况下发起测试")}
+                  </Checkbox>
+                </div>
+              )}
               {busyTask && (
                 <Alert
                   color="warning"

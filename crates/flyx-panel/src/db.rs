@@ -959,7 +959,11 @@ CREATE TABLE IF NOT EXISTS iperf_task (
     created_by_name TEXT NOT NULL DEFAULT '',
     created_time INTEGER NOT NULL,
     started_time INTEGER,
-    finished_time INTEGER
+    finished_time INTEGER,
+    -- Runner heartbeat (ms): stale回收 keys off this, not
+    -- created_time, so a legitimate long prepare phase is never
+    -- mistaken for a panel-restart leftover.
+    updated_time INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_iperf_task_source_time
@@ -968,6 +972,9 @@ CREATE INDEX IF NOT EXISTS idx_iperf_task_target_time
     ON iperf_task(target_node_id, created_time);
 CREATE INDEX IF NOT EXISTS idx_iperf_task_status
     ON iperf_task(status, created_time);
+-- Latest-done-per-pair lookups (topology iperf edges on rc).
+CREATE INDEX IF NOT EXISTS idx_iperf_task_status_finished
+    ON iperf_task(status, finished_time DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS ws_handshake_replay (
     node_id INTEGER NOT NULL,
@@ -1036,6 +1043,7 @@ CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
     stamp_legacy_traffic_adjust(conn)?;
     ensure_user_columns(conn)?;
     ensure_inbound_external_column(conn)?;
+    ensure_iperf_task_columns(conn)?;
     // ensure_inbound_autoincrement runs after this
     // transaction commits (see migrate_schema).
     repair_invalid_ss2022_inbounds(conn)?;
@@ -1113,6 +1121,18 @@ fn stamp_legacy_traffic_adjust(conn: &Connection) -> Result<()> {
             "UPDATE node SET traffic_adjust_period = ?1 WHERE id = ?2",
             params![cycle_start(reset_day), id],
         )?;
+    }
+    Ok(())
+}
+
+fn ensure_iperf_task_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(iperf_task)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !cols.is_empty() && !cols.iter().any(|c| c == "updated_time") {
+        conn.execute("ALTER TABLE iperf_task ADD COLUMN updated_time INTEGER", [])?;
     }
     Ok(())
 }

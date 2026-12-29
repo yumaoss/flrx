@@ -487,6 +487,9 @@ export interface IperfNodeMeta {
   reason: string;
   hasIpv4: boolean;
   hasIpv6: boolean;
+  /** Target-side host-firewall state for the temp opening. */
+  firewallProtection: "protected" | "unprotected" | "blocked";
+  firewallWarning: string;
 }
 export interface IperfMeta {
   panelVersion: string;
@@ -503,6 +506,8 @@ export interface IperfCreateParams {
   parallel: number;
   udpBandwidthMbps: number;
   ipVersion: "auto" | "ipv4" | "ipv6";
+  /** Required when the target firewall does not restrict sources. */
+  confirmUnprotected?: boolean;
 }
 export const getIperfMeta = () => Network.post<IperfMeta>("/node/iperf/meta", {});
 export const createIperfTask = (params: IperfCreateParams) =>
