@@ -66,6 +66,7 @@ import {
 } from "@/components/page-kit";
 import { GroupHeader, groupItems, useCollapsed } from "@/pages/inbound/group";
 import { NodeTuneModal } from "@/pages/node/tune-modal";
+import { NodeIperfModal } from "@/pages/node/iperf-modal";
 import { UpgradeBatchModal } from "@/pages/node/upgrade-batch-modal";
 import { NodeFirewallModal } from "@/pages/node/firewall-modal";
 import { NodeBillingModal } from "@/pages/node/billing-modal";
@@ -209,6 +210,7 @@ export default function NodePage({
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [rollbackModalOpen, setRollbackModalOpen] = useState(false);
   const [tuneNode, setTuneNode] = useState<Node | null>(null);
+  const [iperfNode, setIperfNode] = useState<Node | null>(null);
   const [firewallNode, setFirewallNode] = useState<Node | null>(null);
   const handleFirewallStatusChange = useCallback(
     (nodeId: number, active: boolean) => {
@@ -2488,6 +2490,12 @@ export default function NodePage({
                         onPress: () => setTuneNode(node),
                       },
                       {
+                        key: "iperf",
+                        label: "带宽测试",
+                        disabled: !online,
+                        onPress: () => setIperfNode(node),
+                      },
+                      {
                         key: "firewall",
                         label: "防火墙",
                         onPress: () => setFirewallNode(node),
@@ -2618,6 +2626,7 @@ export default function NodePage({
       />
 
       <NodeTuneModal node={tuneNode} onClose={() => setTuneNode(null)} />
+      <NodeIperfModal node={iperfNode} onClose={() => setIperfNode(null)} />
       <NodeFirewallModal
         node={firewallNode}
         onClose={() => setFirewallNode(null)}

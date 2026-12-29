@@ -434,6 +434,84 @@ export const continueUpgradeBatch = (id: number) =>
 export const retryUpgradeBatchFailed = (id: number) =>
   Network.post<UpgradeBatch>("/node/upgrade-batch/retry-failed", { id });
 
+/** Managed one-shot iperf3 bandwidth test between two agent nodes. */
+export type IperfTaskStatus =
+  | "pending"
+  | "server_ready"
+  | "running"
+  | "done"
+  | "failed"
+  | "timeout"
+  | "cancelled";
+export interface IperfTask {
+  id: number;
+  sourceNodeId: number;
+  targetNodeId: number;
+  sourceName: string;
+  targetName: string;
+  direction: "upload" | "download";
+  protocol: "tcp" | "udp";
+  durationSecs: number;
+  parallel: number;
+  udpBandwidthMbps: number;
+  ipVersion: "auto" | "ipv4" | "ipv6";
+  targetHost: string;
+  port: number;
+  status: IperfTaskStatus;
+  error: string;
+  warning: string;
+  sentMbps: number | null;
+  receivedMbps: number | null;
+  upMbps: number | null;
+  downMbps: number | null;
+  sentBytes: number | null;
+  receivedBytes: number | null;
+  retransmits: number | null;
+  jitterMs: number | null;
+  lostPercent: number | null;
+  lostPackets: number | null;
+  packets: number | null;
+  cancelRequested: boolean;
+  createdByName: string;
+  createdTime: number;
+  startedTime: number | null;
+  finishedTime: number | null;
+}
+export interface IperfNodeMeta {
+  id: number;
+  name: string;
+  version: string;
+  online: boolean;
+  external: boolean;
+  eligible: boolean;
+  reason: string;
+  hasIpv4: boolean;
+  hasIpv6: boolean;
+}
+export interface IperfMeta {
+  panelVersion: string;
+  iperfVersion: string;
+  nodes: IperfNodeMeta[];
+  activeTasks: IperfTask[];
+}
+export interface IperfCreateParams {
+  sourceNodeId: number;
+  targetNodeId: number;
+  direction: "upload" | "download";
+  protocol: "tcp" | "udp";
+  durationSecs: number;
+  parallel: number;
+  udpBandwidthMbps: number;
+  ipVersion: "auto" | "ipv4" | "ipv6";
+}
+export const getIperfMeta = () => Network.post<IperfMeta>("/node/iperf/meta", {});
+export const createIperfTask = (params: IperfCreateParams) =>
+  Network.post<IperfTask>("/node/iperf/create", { ...params });
+export const listIperfTasks = (nodeId: number, limit = 30) =>
+  Network.post<{ tasks: IperfTask[] }>("/node/iperf/list", { nodeId, limit });
+export const cancelIperfTask = (id: number) =>
+  Network.post<IperfTask>("/node/iperf/cancel", { id });
+
 /** One agent release package the panel has cached for 面板通道 nodes. */
 export interface AgentCacheItem {
   version: string;
