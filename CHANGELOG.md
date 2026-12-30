@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v4.3.35 (2026-12-31)
+
+- **升级动作清单**：升级前备份 DB 与 master.key；先升面板、再用一键升级把 agent 升到同版、浏览器硬刷新一次。SSH 密钥登录警告自动判定需 agent 同版上报 sshd 认证方式，旧 agent 期间可用「已确认密钥登录」手动确认。nftables 1.1.0 机器（如 KFC）升级后重新应用一次防火墙确认 meter 修复生效。状态页公开访问需在 Cloudflare 规则豁免 `/status/*` 与 `/api/v1/public/status*`，否则非白名单访客会被 CF 规则拦下
 
 - **防火墙限流 meter 重复应用失败修复**：ICMP echo 与规则 per-source 限流此前用旧 `meter 名称 { ... }` 语法，nftables 1.1.0 将其翻译为命名动态 set 后拒绝重加同名 meter（`meter 'icmp_echo_v4' overlaps an existing set`），而 `flush table` 不删命名 set，故该版本机器第二次应用防火墙必在预检失败、新设置不生效（旧规则保持）。现改为显式声明同名同类型动态 set 并以 `add @set { ... }` 引用，与存量 meter 生成的 set 幂等合并，存量机器一次应用即修复、重复应用在所有 nft 版本均可；限流语义（per-source、IPv6 /64 聚合、跨行共享预算）不变
 
