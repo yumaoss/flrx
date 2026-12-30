@@ -51,8 +51,12 @@ export interface Node {
   firewallConfirmed?: boolean;
   /** 是否配置过宿主机防火墙（区分新节点未配置与已关闭）。 */
   firewallConfigured?: boolean;
-  /** 最近防火墙同步/恢复错误或警告（节点列表可见）。 */
+  /** 最近防火墙同步/恢复错误（仅错误层，警告不混入）。 */
   firewallLastError?: string;
+  /** 节点列表徽标：真故障或未已知悉的风险警告（服务端判定）。 */
+  firewallBadge?: boolean;
+  firewallHasError?: boolean;
+  firewallUnackedWarnings?: number;
   expiryReminderDismissed?: number;
   ip: string;
   serverIp: string;
@@ -135,3 +139,42 @@ export type NodeExpiryState =
   | "expired";
 
 export type NodeFilterMode = "all" | "expiringSoon" | "expired" | "withExpiry";
+
+/** Node-list firewall badge tier. Only real failures and
+ * unacknowledged standing warnings badge; acknowledged
+ * warnings (已知悉) and notices do not. Older panels omit
+ * `firewallBadge`: fall back to the legacy lastError test. */
+export type FirewallBadgeKind =
+  | "healthy"
+  | "error"
+  | "warning"
+  | "unconfigured"
+  | "offline"
+  | "off";
+
+export function firewallBadgeKind(node: Node): FirewallBadgeKind {
+  const badged = node.firewallBadge ?? Boolean(node.firewallLastError);
+  if (
+    node.connectionStatus === "online" &&
+    node.firewallEnabled &&
+    node.firewallConfirmed &&
+    !badged
+  ) {
+    return "healthy";
+  }
+  if (node.firewallHasError) return "error";
+  if (node.firewallBadge === undefined && node.firewallLastError) {
+    // Legacy panel: warnings merged into lastError.
+    return /后台同步防火墙失败|已暂停免确认后台同步|启动恢复防火墙失败|无 nftables 权限|自动回滚失败/.test(
+      node.firewallLastError,
+    )
+      ? "error"
+      : "warning";
+  }
+  if (badged && node.firewallEnabled && node.firewallConfirmed) {
+    return "warning";
+  }
+  if (node.firewallConfigured === false) return "unconfigured";
+  if (node.connectionStatus !== "online") return "offline";
+  return "off";
+}

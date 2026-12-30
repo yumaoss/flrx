@@ -8,7 +8,7 @@ import { formatSpeed, formatUptime } from "@/pages/node/format";
 import { getNodeExpiryMeta, SortableItem } from "@/pages/node/helpers";
 import { type NodeRowActions } from "@/pages/node/node-row";
 import { nodeRegionFlag } from "@/pages/node/region";
-import { type Node, type NodeUpgradeProgress } from "@/pages/node/types";
+import { firewallBadgeKind, type Node, type NodeUpgradeProgress } from "@/pages/node/types";
 import { Checkbox } from "@/shadcn-bridge/heroui/checkbox";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 
@@ -287,19 +287,22 @@ const NodeCardBody = memo(function NodeCardBody({
             {!node.external && (
               <button
                 aria-label={
-                  node.connectionStatus === "online" && node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
+                  firewallBadgeKind(node) === "healthy"
                     ? t("宿主机防火墙已开启，点击管理")
                     : t("宿主机防火墙未开启，宿主机端口未受保护，点击配置")
                 }
                 className={`inline-flex items-center justify-center rounded-md p-1 transition-colors ${
-                  node.connectionStatus === "online" && node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
+                  firewallBadgeKind(node) === "healthy"
                     ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
                     : "bg-warning/15 text-warning-700 dark:text-warning-400 hover:bg-warning/25"
                 }`}
                 title={
-                  node.connectionStatus === "online" && node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
+                  firewallBadgeKind(node) === "healthy"
                     ? t("宿主机防火墙已开启 · 点击管理")
                     : node.firewallLastError ||
+                      (node.firewallUnackedWarnings
+                        ? t("有未已知悉的防火墙风险警告 · 点击查看")
+                        : undefined) ||
                       t("宿主机防火墙未开启，宿主机端口未受保护 · 点击配置")
                 }
                 type="button"
@@ -308,24 +311,21 @@ const NodeCardBody = memo(function NodeCardBody({
                   actions.onOpenFirewall(node);
                 }}
               >
-                {node.connectionStatus === "online" && node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError ? (
+                {firewallBadgeKind(node) === "healthy" ? (
                   <ShieldCheck className="h-3.5 w-3.5" />
                 ) : (
                   <>
                   <ShieldAlert className="h-3.5 w-3.5" />
                   <span className="ml-1 text-[11px] font-medium">
-                    {node.firewallLastError &&
-                    /后台同步防火墙失败|已暂停免确认后台同步|启动恢复防火墙失败|无 nftables 权限|自动回滚失败/.test(
-                      node.firewallLastError,
-                    )
+                    {firewallBadgeKind(node) === "error"
                       ? t("防火墙异常")
-                      : node.firewallLastError
+                      : firewallBadgeKind(node) === "warning"
                         ? t("防火墙提示")
-                      : node.firewallConfigured === false
-                        ? t("防火墙未配置")
-                      : node.connectionStatus !== "online"
-                        ? t("防火墙状态未知（离线）")
-                        : t("防火墙未开启")}
+                        : firewallBadgeKind(node) === "unconfigured"
+                          ? t("防火墙未配置")
+                          : firewallBadgeKind(node) === "offline"
+                            ? t("防火墙状态未知（离线）")
+                            : t("防火墙未开启")}
                   </span>
                 </>
                 )}
@@ -645,19 +645,22 @@ export function NodeTable({
                     {!node.external && (
                       <button
                         aria-label={
-                          node.connectionStatus === "online" && node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
+                          firewallBadgeKind(node) === "healthy"
                             ? t("宿主机防火墙已开启，点击管理")
                             : t("宿主机防火墙未开启，宿主机端口未受保护，点击配置")
                         }
                         className={`inline-flex shrink-0 items-center justify-center rounded-md p-0.5 transition-colors ${
-                          node.connectionStatus === "online" && node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
+                          firewallBadgeKind(node) === "healthy"
                             ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
                             : "bg-warning/15 text-warning-700 dark:text-warning-400 hover:bg-warning/25"
                         }`}
                         title={
-                          node.connectionStatus === "online" && node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
+                          firewallBadgeKind(node) === "healthy"
                             ? t("宿主机防火墙已开启 · 点击管理")
                             : node.firewallLastError ||
+                      (node.firewallUnackedWarnings
+                        ? t("有未已知悉的防火墙风险警告 · 点击查看")
+                        : undefined) ||
                       t("宿主机防火墙未开启，宿主机端口未受保护 · 点击配置")
                         }
                         type="button"
@@ -666,24 +669,21 @@ export function NodeTable({
                           actions.onOpenFirewall(node);
                         }}
                       >
-                        {node.connectionStatus === "online" && node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError ? (
+                        {firewallBadgeKind(node) === "healthy" ? (
                           <ShieldCheck className="h-3.5 w-3.5" />
                         ) : (
                           <>
                   <ShieldAlert className="h-3.5 w-3.5" />
                   <span className="ml-1 text-[11px] font-medium">
-                    {node.firewallLastError &&
-                    /后台同步防火墙失败|已暂停免确认后台同步|启动恢复防火墙失败|无 nftables 权限|自动回滚失败/.test(
-                      node.firewallLastError,
-                    )
+                    {firewallBadgeKind(node) === "error"
                       ? t("防火墙异常")
-                      : node.firewallLastError
+                      : firewallBadgeKind(node) === "warning"
                         ? t("防火墙提示")
-                      : node.firewallConfigured === false
-                        ? t("防火墙未配置")
-                      : node.connectionStatus !== "online"
-                        ? t("防火墙状态未知（离线）")
-                        : t("防火墙未开启")}
+                        : firewallBadgeKind(node) === "unconfigured"
+                          ? t("防火墙未配置")
+                          : firewallBadgeKind(node) === "offline"
+                            ? t("防火墙状态未知（离线）")
+                            : t("防火墙未开启")}
                   </span>
                 </>
                         )}

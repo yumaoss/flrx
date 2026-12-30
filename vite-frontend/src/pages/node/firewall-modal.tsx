@@ -2,6 +2,7 @@ import type {
   FirewallConfig,
   FirewallLocalForward,
   FirewallRule,
+  FirewallWarning,
   NodeFirewallApiData,
   SshAuthState,
 } from "@/api/types";
@@ -30,6 +31,7 @@ import {
   previewNodeFirewall,
   rollbackNodeFirewall,
   setNodeFirewallSshKeyLoginConfirmed,
+  setNodeFirewallWarningAck,
   takeoverExternalFirewall,
 } from "@/api";
 import { Alert } from "@/shadcn-bridge/heroui/alert";
@@ -170,6 +172,7 @@ export function NodeFirewallModal({
   // and the collapsed optional management-source area shown
   // once key-only login suppresses the any-source warning.
   const [sshKeyLoginBusy, setSshKeyLoginBusy] = useState(false);
+  const [warningAckBusy, setWarningAckBusy] = useState<string | null>(null);
   const [sshSourceOptionalOpen, setSshSourceOptionalOpen] = useState(false);
 
   // Takeover confirmation guard
@@ -323,21 +326,26 @@ export function NodeFirewallModal({
     sshAuthState === "key_only_detected" ||
     sshAuthState === "key_only_confirmed";
   const sshConfirmationStale = Boolean(data?.sshKeyLoginConfirmationStale);
-  // Agent probe lastError merged in (panel already merges, this
-  // covers older panels): never hide an agent-side failure.
-  // Key-only login drops the SSH any-source segment here too,
-  // so a stale persisted warning cannot outlive the red box.
-  const mergedLastError = (() => {
-    const parts = [data?.lastError ?? "", probe?.lastError ?? ""]
-      .flatMap((x) => x.split(/[；;]/).map((y) => y.trim()))
-      .filter(Boolean)
-      .filter(
-        (seg) =>
-          !sshKeyOnly ||
-          !(seg.includes("SSH 端口") && seg.includes("对任意来源放行")),
-      );
-    return [...new Set(parts)].join("；");
-  })();
+  // Tier partition from the panel: lastError is the error
+  // tier only (red box), standing risk warnings render as a
+  // weak hint list with 已知悉 acknowledgement, notices are
+  // weak info. Older panels merge warnings into lastError;
+  // the SSH any-source segment is still dropped here when
+  // key-only so a stale warning cannot outlive the red box.
+  const mergedLastError = (data?.lastError ?? "")
+    .split(/[；;]/)
+    .map((y) => y.trim())
+    .filter(Boolean)
+    .filter(
+      (seg) =>
+        !sshKeyOnly ||
+        !(seg.includes("SSH 端口") && seg.includes("对任意来源放行")),
+    )
+    .join("；");
+  const firewallWarnings: FirewallWarning[] = data?.warnings ?? [];
+  const firewallNotices: string[] = data?.notices ?? [];
+  const sshProbeError = probe?.sshAuthProbeError ?? null;
+  const sshAuthFromConfig = probe?.sshAuthSource === "config";
   const ruleCoversSshPort = (r: FirewallRule): boolean =>
     sshPorts.some((sp) =>
       r.port.split(",").some((tok) => {
@@ -723,6 +731,9 @@ export function NodeFirewallModal({
                     )
                     .join("；")
                 : d.lastError,
+              warnings: confirmed
+                ? (d.warnings ?? []).filter((w) => w.kind !== "ssh_any_source")
+                : d.warnings,
             }
           : d,
       );
@@ -736,6 +747,35 @@ export function NodeFirewallModal({
       toast.error("保存密钥登录确认失败");
     } finally {
       setSshKeyLoginBusy(false);
+    }
+  };
+
+  const handleWarningAck = async (warning: FirewallWarning, acked: boolean) => {
+    if (!node) return;
+    setWarningAckBusy(`${warning.kind}:${warning.fingerprint}`);
+    try {
+      const res = await setNodeFirewallWarningAck(
+        node.id,
+        warning.kind,
+        warning.fingerprint,
+        acked,
+      );
+      if (res.code !== 0 || !res.data) {
+        toast.error(res.msg || "保存已知悉确认失败");
+        return;
+      }
+      // Merge in place: unapplied rule edits in the modal must
+      // not be overwritten by a refetch.
+      setData((d) => (d ? { ...d, warnings: res.data!.warnings } : d));
+      toast.success(
+        acked
+          ? "已确认已知悉，该警告降为弱提示（相关配置变化后会重新提示）"
+          : "已撤销已知悉确认",
+      );
+    } catch {
+      toast.error("保存已知悉确认失败");
+    } finally {
+      setWarningAckBusy(null);
     }
   };
 
@@ -944,6 +984,62 @@ export function NodeFirewallModal({
                   description={mergedLastError}
                   title="最近错误（含 agent 探针）"
                 />
+              )}
+
+              {/* Standing risk warnings: weak hint tier with
+                  per-warning 已知悉 acknowledgement bound to the
+                  config slice (change re-prompts). */}
+              {firewallWarnings.length > 0 && (
+                <div className="rounded-lg border border-warning/40 bg-warning-50/40 dark:bg-warning-900/10 px-3 py-2.5 space-y-2">
+                  <p className="text-xs font-semibold text-warning-700 dark:text-warning-400">
+                    风险警告（已知悉后降为弱提示且不再徽标提示，相关配置变化后重新提示）
+                  </p>
+                  {firewallWarnings.map((w) => (
+                    <div
+                      key={`${w.kind}:${w.fingerprint}:${w.message}`}
+                      className="flex flex-wrap items-start justify-between gap-2"
+                    >
+                      <p
+                        className={`min-w-0 flex-1 text-xs leading-relaxed ${
+                          w.acked
+                            ? "text-default-400"
+                            : "text-default-600"
+                        }`}
+                      >
+                        {w.acked ? "（已确认已知悉）" : ""}
+                        {w.message}
+                      </p>
+                      {w.ackable ? (
+                        <Button
+                          isLoading={
+                            warningAckBusy === `${w.kind}:${w.fingerprint}`
+                          }
+                          size="sm"
+                          variant="flat"
+                          onPress={() => void handleWarningAck(w, !w.acked)}
+                        >
+                          {w.acked ? "撤销已知悉" : "已知悉"}
+                        </Button>
+                      ) : (
+                        <span className="shrink-0 text-[11px] text-default-400">
+                          需修复后消失
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {firewallNotices.length > 0 && (
+                <div className="rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2.5 space-y-1">
+                  {firewallNotices.map((notice) => (
+                    <p
+                      key={notice}
+                      className="text-xs text-default-500 leading-relaxed"
+                    >
+                      {notice}
+                    </p>
+                  ))}
+                </div>
               )}
 
               {/* Role guidance: landing / relay / panel-channel */}
@@ -1307,7 +1403,12 @@ export function NodeFirewallModal({
                               <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0" />
                               {sshAuthState === "key_only_confirmed"
                                 ? "已确认 SSH 密钥登录（密码登录已禁用）"
-                                : "已检测到 SSH 密钥登录（密码登录已禁用）"}
+                                : sshAuthFromConfig
+                                  ? "已按 sshd 配置文件判定 SSH 密钥登录（密码登录已禁用；sshd -T 不可用）"
+                                  : "已检测到 SSH 密钥登录（密码登录已禁用）"}
+                              {sshAuthFromConfig && sshProbeError
+                                ? ` sshd -T 失败原因：${sshProbeError.message}。`
+                                : ""}
                               ，SSH 端口（{sshPorts.join(", ")}）任意来源放行
                               {sshAnySourceRateLimited
                                 ? "+限流"
@@ -1346,10 +1447,12 @@ export function NodeFirewallModal({
                             color="danger"
                             description={`SSH 端口（${sshPorts.join(", ")}）当前对任意来源放行：全网可扫描并尝试爆破（限流按来源 IP 分桶、IPv6 按 /64 聚合，只能减速不能替代来源限制）。应用前请填管理来源 IP/CIDR，或选择节点白名单；动态 IP 可填运营商网段并配合密钥登录。${
                               sshAuthState === "password_enabled"
-                                ? "已检测到 SSH 密码/键盘交互登录开启，不能用手动确认盖过；请在 sshd 禁用密码登录（PasswordAuthentication no 且 KbdInteractiveAuthentication no）后刷新检测，或填管理来源。"
+                                ? `已检测到 SSH 密码/键盘交互登录开启${sshAuthFromConfig ? "（sshd -T 不可用，已按 sshd 配置文件判定）" : ""}，不能用手动确认盖过；请在 sshd 禁用密码登录（PasswordAuthentication no 且 KbdInteractiveAuthentication no）后刷新检测，或填管理来源。`
                                 : sshConfirmationStale
                                   ? "此前手动确认的密钥登录已因 SSH 端口集或来源规则变化失效，请重新确认。"
-                                  : "agent 未能检测 sshd 认证方式（旧 agent 或 sshd -T 不可用）；若已禁用密码登录，可手动确认密钥登录。"
+                                  : sshProbeError
+                                    ? `agent 未能通过 sshd -T 检测 sshd 认证方式：${sshProbeError.message}；按配置文件也未能确判。若已禁用密码登录，可手动确认密钥登录。`
+                                    : "agent 未能检测 sshd 认证方式（旧 agent 或 sshd -T 不可用）；若已禁用密码登录，可手动确认密钥登录。"
                             }`}
                             title="SSH 对任意来源开放（首次启用请先填管理来源）"
                           />

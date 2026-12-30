@@ -148,6 +148,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/node/firewall/ssh-key-login-confirm",
             post(firewall::node_firewall_ssh_key_login_confirm),
         )
+        .route(
+            "/api/v1/node/firewall/warning-ack",
+            post(firewall::node_firewall_warning_ack),
+        )
         .route("/api/v1/open_api/agent/challenge", get(node::agent_challenge))
         .route("/api/v1/open_api/agent/install.sh", get(node::agent_install_script))
         .route("/api/v1/open_api/agent/binary", get(node::agent_binary_download))

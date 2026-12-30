@@ -541,7 +541,9 @@ CREATE TABLE IF NOT EXISTS node_firewall (
     ssh_key_login_confirmed INTEGER NOT NULL DEFAULT 0,
     ssh_key_login_confirmed_ports TEXT NOT NULL DEFAULT '',
     ssh_key_login_confirmed_fingerprint TEXT NOT NULL DEFAULT '',
-    ssh_key_login_confirmed_at INTEGER NOT NULL DEFAULT 0
+    ssh_key_login_confirmed_at INTEGER NOT NULL DEFAULT 0,
+    warning_acks_json TEXT NOT NULL DEFAULT '',
+    last_warnings_json TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS node_inbound_counter (
@@ -1182,6 +1184,16 @@ fn ensure_node_firewall_columns(conn: &Connection) -> Result<()> {
             "TEXT NOT NULL DEFAULT ''",
         ),
         ("ssh_key_login_confirmed_at", "INTEGER NOT NULL DEFAULT 0"),
+        // Warning acknowledgement + snapshot columns:
+        // warning_acks_json is the operator's per-warning
+        // "已知悉" list ([{kind, fingerprint, ackedAt}]);
+        // last_warnings_json is the last computed structured
+        // risk-warning set, so the node-list badge can tell
+        // unacknowledged warnings from real errors without
+        // probing every node. Backup export/import does not
+        // carry either; a restored node re-prompts.
+        ("warning_acks_json", "TEXT NOT NULL DEFAULT ''"),
+        ("last_warnings_json", "TEXT NOT NULL DEFAULT ''"),
     ] {
         if !cols.iter().any(|c| c == name) {
             conn.execute(
@@ -1957,16 +1969,27 @@ mod tests {
         ensure_node_firewall_columns(&conn).unwrap();
         // Idempotent on an already-migrated table.
         ensure_node_firewall_columns(&conn).unwrap();
-        let (confirmed, ports, fingerprint, at): (i64, String, String, i64) = conn
+        let (confirmed, ports, fingerprint, at, acks, warnings): (
+            i64,
+            String,
+            String,
+            i64,
+            String,
+            String,
+        ) = conn
             .query_row(
                 "SELECT ssh_key_login_confirmed, ssh_key_login_confirmed_ports,
-                        ssh_key_login_confirmed_fingerprint, ssh_key_login_confirmed_at
+                        ssh_key_login_confirmed_fingerprint, ssh_key_login_confirmed_at,
+                        warning_acks_json, last_warnings_json
                  FROM node_firewall WHERE node_id = 7",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .unwrap();
-        assert_eq!((confirmed, ports.as_str(), fingerprint.as_str(), at), (0, "", "", 0));
+        assert_eq!(
+            (confirmed, ports.as_str(), fingerprint.as_str(), at, acks.as_str(), warnings.as_str()),
+            (0, "", "", 0, "", "")
+        );
     }
 
     #[test]

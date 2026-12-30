@@ -193,7 +193,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
             return err_code(-2, "数据库错误");
         };
         let mut stmt = match conn.prepare(
-            "SELECT n.id, n.name, n.remark, n.expiry_time, n.renewal_cycle, n.secret, n.server_ip, n.server_ip_v4, n.server_ip_v6, n.extra_ips, n.port, n.interface_name, n.version, n.status, n.tcp_listen_addr, n.udp_listen_addr, n.inx, n.expiry_reminder_dismissed, n.notify_events, n.nft_error, n.host_os, n.host_kernel, n.host_arch, n.host_cpu_name, n.host_virtualization, n.region, n.region_detected, n.group_name, n.public_note, n.status_visible, n.price, n.currency, n.traffic_quota_gb, n.traffic_calc, n.traffic_reset_day, n.traffic_adjust_up, n.traffic_adjust_down, COALESCE(n.traffic_adjust_period, 0), COALESCE(n.download_via_panel, 0), COALESCE(n.forward_mode, 'agent'), COALESCE(n.probe_port, 0), COALESCE(n.allow_private_targets, 0), COALESCE(fw.enabled, 0), COALESCE(fw.confirmed, 0), fw.node_id IS NOT NULL, COALESCE(fw.last_error, '')
+            "SELECT n.id, n.name, n.remark, n.expiry_time, n.renewal_cycle, n.secret, n.server_ip, n.server_ip_v4, n.server_ip_v6, n.extra_ips, n.port, n.interface_name, n.version, n.status, n.tcp_listen_addr, n.udp_listen_addr, n.inx, n.expiry_reminder_dismissed, n.notify_events, n.nft_error, n.host_os, n.host_kernel, n.host_arch, n.host_cpu_name, n.host_virtualization, n.region, n.region_detected, n.group_name, n.public_note, n.status_visible, n.price, n.currency, n.traffic_quota_gb, n.traffic_calc, n.traffic_reset_day, n.traffic_adjust_up, n.traffic_adjust_down, COALESCE(n.traffic_adjust_period, 0), COALESCE(n.download_via_panel, 0), COALESCE(n.forward_mode, 'agent'), COALESCE(n.probe_port, 0), COALESCE(n.allow_private_targets, 0), COALESCE(fw.enabled, 0), COALESCE(fw.confirmed, 0), fw.node_id IS NOT NULL, COALESCE(fw.last_error, ''), COALESCE(fw.last_warnings_json, ''), COALESCE(fw.warning_acks_json, '')
              FROM node n
              LEFT JOIN node_firewall fw ON fw.node_id = n.id
              ORDER BY n.inx ASC, n.id ASC",
@@ -203,6 +203,16 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
         };
 
         let rows = match stmt.query_map([], |r| {
+            // Badge tiering: real errors and unacknowledged
+            // standing warnings badge; acknowledged warnings
+            // and notices do not. firewallLastError carries
+            // the error tier only.
+            let (fw_badge, fw_has_error, fw_unacked, fw_error_text) =
+                crate::routes::firewall::firewall_badge_state(
+                    &r.get::<_, String>(45)?,
+                    &r.get::<_, String>(46)?,
+                    &r.get::<_, String>(47)?,
+                );
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
@@ -251,7 +261,10 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "firewallEnabled": r.get::<_, i64>(42)? != 0,
                 "firewallConfirmed": r.get::<_, i64>(43)? != 0,
                 "firewallConfigured": r.get::<_, i64>(44)? != 0,
-                "firewallLastError": r.get::<_, String>(45)?,
+                "firewallLastError": fw_error_text,
+                "firewallBadge": fw_badge,
+                "firewallHasError": fw_has_error,
+                "firewallUnackedWarnings": fw_unacked,
             }))
         }) {
             Ok(r) => r,

@@ -41,6 +41,7 @@ import type {
   NodeFirewallApplyResult,
   FirewallConfig,
   FirewallHostProbe,
+  FirewallWarning,
   SshKeyLoginConfirmResult,
   InboundApiItem,
   InboundProbe,
@@ -1378,7 +1379,11 @@ export const applyNodeFirewall = (
     { timeout: 45 * 1000 },
   );
 export const confirmNodeFirewall = (nodeId: number, token: string) =>
-  Network.post<{ confirmed: boolean; warnings?: string[] }>(
+  Network.post<{
+    confirmed: boolean;
+    warnings?: string[];
+    structuredWarnings?: FirewallWarning[];
+  }>(
     "/node/firewall/confirm",
     {
       nodeId,
@@ -1399,6 +1404,17 @@ export const setNodeFirewallSshKeyLoginConfirmed = (
   Network.post<SshKeyLoginConfirmResult>(
     "/node/firewall/ssh-key-login-confirm",
     { nodeId, confirmed, config },
+    { timeout: 25 * 1000 },
+  );
+export const setNodeFirewallWarningAck = (
+  nodeId: number,
+  kind: string,
+  fingerprint: string,
+  acked: boolean,
+) =>
+  Network.post<{ warnings: FirewallWarning[] }>(
+    "/node/firewall/warning-ack",
+    { nodeId, kind, fingerprint, acked },
     { timeout: 25 * 1000 },
   );
 export const takeoverExternalFirewall = (

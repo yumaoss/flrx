@@ -24,8 +24,12 @@ export interface NodeApiItem {
   firewallConfirmed?: boolean;
   /** 是否配置过宿主机防火墙（区分新节点未配置与已关闭）。 */
   firewallConfigured?: boolean;
-  /** 最近防火墙同步/恢复错误或警告（节点列表可见）。 */
+  /** 最近防火墙同步/恢复错误（仅错误层，警告不混入）。 */
   firewallLastError?: string;
+  /** 节点列表徽标：真故障或未已知悉的风险警告。 */
+  firewallBadge?: boolean;
+  firewallHasError?: boolean;
+  firewallUnackedWarnings?: number;
   [key: string]: unknown;
 }
 
@@ -1168,6 +1172,22 @@ export interface SshAuthProbe {
  * confirmed key-only (unknown detection only), detected
  * password login, or unknown. Key-only states suppress the
  * SSH any-source warning. */
+/** Classified sshd -T failure reported by the agent. */
+export interface SshAuthProbeError {
+  code: string;
+  message: string;
+}
+
+/** One standing firewall risk warning with acknowledgement state. */
+export interface FirewallWarning {
+  kind: string;
+  message: string;
+  fingerprint: string;
+  ackable: boolean;
+  acked: boolean;
+  ackedAt?: number;
+}
+
 export type SshAuthState =
   | "key_only_detected"
   | "key_only_confirmed"
@@ -1188,6 +1208,10 @@ export interface FirewallHostProbe {
   /** SSH ports the agent's confirmed plan was applied with. */
   confirmedSshPorts?: number[];
   sshAuth?: SshAuthProbe | null;
+  /** "sshd -T" | "config"（sshd -T 失败时按配置文件判定）| ""。 */
+  sshAuthSource?: string;
+  /** sshd -T 失败的具体原因（同版 agent 上报；旧 agent 无此字段）。 */
+  sshAuthProbeError?: SshAuthProbeError | null;
   dockerInstalled: boolean;
   dockerActive: boolean;
   dockerInterfaces: string[];
@@ -1215,7 +1239,10 @@ export interface NodeFirewallApiData {
   confirmed: boolean;
   config: FirewallConfig;
   pendingConfig?: FirewallConfig | null;
+  /** Error tier only; warnings/notices are separate. */
   lastError: string;
+  warnings?: FirewallWarning[];
+  notices?: string[];
   updatedTime: number;
   managedPorts: FirewallManagedPort[];
   hasActiveForwards: boolean;
@@ -1240,6 +1267,7 @@ export interface NodeFirewallPreviewResult {
   /** Source-resolution warnings, incl. a referenced node with
    * no IPs beside literal sources (partial fail-open). */
   warnings?: string[];
+  structuredWarnings?: FirewallWarning[];
 }
 
 export interface NodeFirewallApplyResult {
@@ -1254,6 +1282,7 @@ export interface NodeFirewallApplyResult {
   script: string;
   /** Same warning set as preview, merged with agent warnings. */
   warnings?: string[];
+  structuredWarnings?: FirewallWarning[];
   sshAuthState?: SshAuthState;
 }
 

@@ -309,6 +309,381 @@ pub fn parse_sshd_t_ssh_auth(output: &str) -> Option<SshAuthProbe> {
     seen.then_some(probe)
 }
 
+/// Why `sshd -T` could not produce the auth probe, classified
+/// from its stderr (or from the probe-host-key generation that
+/// precedes the retry). Reported on `FirewallHostProbe` so the
+/// panel can name the concrete cause instead of a generic
+/// "old agent or sshd -T unavailable". Absent on older agents
+/// (that absence is exactly how the panel tells an old agent
+/// from a same-version probe failure) and when `sshd -T`
+/// succeeded. `code` is a stable machine tag; `message` is the
+/// operator-facing explanation including a truncated stderr
+/// excerpt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SshAuthProbeError {
+    /// `privsep_dir_missing` | `privsep_user_missing` |
+    /// `host_key` | `probe_key_failed` | `probe_key_invalid` |
+    /// `config_unreadable` | `config_syntax` | `permission` |
+    /// `sshd_not_found` | `spawn_failed` | `unknown`
+    pub code: String,
+    pub message: String,
+}
+
+impl SshAuthProbeError {
+    pub fn new(code: &str, message: String) -> Self {
+        Self {
+            code: code.to_string(),
+            message,
+        }
+    }
+}
+
+/// One-line, length-capped excerpt of sshd stderr for display.
+/// Control characters are dropped; sshd diagnostics carry paths
+/// and line numbers, never credentials, but the cap keeps a
+/// pathological config from flooding the panel.
+fn sshd_stderr_excerpt(stderr: &str) -> String {
+    let mut out = String::new();
+    for line in stderr.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(" / ");
+        }
+        out.push_str(line);
+        if out.chars().count() >= 220 {
+            break;
+        }
+    }
+    let cleaned: String = out.chars().filter(|c| !c.is_control()).collect();
+    let mut excerpt: String = cleaned.chars().take(220).collect();
+    if cleaned.chars().count() > 220 {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+/// Classify a failed `sshd -T` run from its stderr. The head
+/// suspect on old OpenSSH (e.g. Ubuntu 22.04 / OpenSSH 8.9) is
+/// the missing privilege-separation directory: when `/run/sshd`
+/// does not exist (tmpfs cleared, sshd never started since
+/// boot, socket-activated unit not yet triggered) `sshd -T`
+/// dies with "Missing privilege separation directory: /run/sshd"
+/// before printing anything, even though the running sshd (or
+/// the config) is perfectly key-only. Newer OpenSSH tolerates
+/// the missing directory for `-T`, which is why the same agent
+/// detects fine on Debian 13 and not on the older host.
+pub fn classify_sshd_t_failure(stderr: &str) -> SshAuthProbeError {
+    let lower = stderr.to_ascii_lowercase();
+    let excerpt = sshd_stderr_excerpt(stderr);
+    let with_excerpt = |base: String| -> String {
+        if excerpt.is_empty() {
+            base
+        } else {
+            format!("{base}（sshd 输出：{excerpt}）")
+        }
+    };
+    if lower.contains("missing privilege separation directory") {
+        // Extract the directory sshd named, if present.
+        let dir = stderr
+            .lines()
+            .find_map(|l| {
+                let idx = l.to_ascii_lowercase().find("directory")?;
+                let rest = l[idx + "directory".len()..].trim_start_matches([':', ' ']);
+                let path = rest.split_whitespace().next()?;
+                path.starts_with('/').then(|| path.to_string())
+            })
+            .unwrap_or_else(|| "/run/sshd".to_string());
+        return SshAuthProbeError::new(
+            "privsep_dir_missing",
+            with_excerpt(format!(
+                "sshd 特权分离目录 {dir} 不存在，旧版 OpenSSH 的 sshd -T 因此直接失败（目录通常由 sshd 服务启动时创建，重启后未启动过 sshd/socket 激活未触发时缺失）；在节点上 mkdir -p {dir} 后刷新检测即可"
+            )),
+        );
+    }
+    if lower.contains("privilege separation user") && lower.contains("does not exist") {
+        return SshAuthProbeError::new(
+            "privsep_user_missing",
+            with_excerpt(
+                "sshd 特权分离用户（sshd）不存在，sshd -T 无法运行；请检查 openssh-server 安装是否完整"
+                    .to_string(),
+            ),
+        );
+    }
+    if lower.contains("sshd-probe-hostkey") {
+        return SshAuthProbeError::new(
+            "probe_key_invalid",
+            with_excerpt(
+                "agent 的一次性探针 host key 无法被 sshd 加载（文件损坏或权限异常）；删除 agent 数据目录中的 sshd-probe-hostkey 后刷新检测会自动重新生成"
+                    .to_string(),
+            ),
+        );
+    }
+    if lower.contains("no hostkeys available")
+        || lower.contains("could not load host key")
+        || lower.contains("host key") && (lower.contains("permission") || lower.contains("no such"))
+    {
+        return SshAuthProbeError::new(
+            "host_key",
+            with_excerpt(
+                "sshd -T 加载不到 host key（真实 host key 为 root 0600、非 root agent 读不了，且探针 host key 重试也未成功）"
+                    .to_string(),
+            ),
+        );
+    }
+    if (lower.contains("sshd_config") || lower.contains("configuration file"))
+        && (lower.contains("permission denied")
+            || lower.contains("no such file")
+            || lower.contains("could not open")
+            || lower.contains("cannot open"))
+    {
+        return SshAuthProbeError::new(
+            "config_unreadable",
+            with_excerpt(
+                "sshd 配置文件不存在或 agent 无权读取，sshd -T 无法运行；请检查 /etc/ssh/sshd_config 及 Include 文件的权限（agent 为非 root 用户）"
+                    .to_string(),
+            ),
+        );
+    }
+    if lower.contains("bad configuration option")
+        || lower.contains("bad configuration")
+        || lower.contains("unsupported option")
+        || lower.contains("invalid option")
+        || lower.contains("bad value")
+        || lower.contains("invalid value")
+        || lower.contains("terminating,")
+        || lower.contains("line ") && lower.contains("bad")
+    {
+        return SshAuthProbeError::new(
+            "config_syntax",
+            with_excerpt(
+                "sshd 配置存在语法错误或未知指令，sshd -T 拒绝输出；请在节点上运行 sshd -t 按报错行修复配置"
+                    .to_string(),
+            ),
+        );
+    }
+    if lower.contains("permission denied") || lower.contains("operation not permitted") {
+        return SshAuthProbeError::new(
+            "permission",
+            with_excerpt(
+                "sshd -T 因权限不足失败（agent 为非 root 用户，可能读不了配置/drop-in/host key）"
+                    .to_string(),
+            ),
+        );
+    }
+    SshAuthProbeError::new(
+        "unknown",
+        with_excerpt("sshd -T 运行失败，原因未能自动分类".to_string()),
+    )
+}
+
+/// One ordered chunk of sshd configuration for the fallback
+/// auth parser: either file text (with the `Match` context the
+/// include point sat in) or a marker that a file sshd would
+/// read could not be read. The agent walker expands `Include`
+/// directives inline, so segments arrive in exact sshd
+/// first-obtained-value order: directives before an `Include`,
+/// then the included file, then the rest of the parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshdConfigSegment {
+    Text {
+        content: String,
+        initial_in_match: bool,
+    },
+    /// Main config or an `Include` target exists in the chain
+    /// but could not be read (missing literal target, unreadable
+    /// glob hit, oversize, include cycle/depth overflow). Any
+    /// unreadable segment makes the whole verdict unknown:
+    /// the unread file might be the one disabling password
+    /// login — or enabling it.
+    Unreadable { path: String },
+}
+
+/// Outcome of the config-file fallback auth resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshdConfigAuthOutcome {
+    /// Determined effective auth, or `None` when it cannot be
+    /// determined conservatively (unreadable file in the chain,
+    /// non-yes/no value, `AuthenticationMethods` naming a
+    /// password path, ...). Never a guess: `None` keeps the
+    /// state unknown for manual confirmation.
+    pub auth: Option<SshAuthProbe>,
+    /// A `Match` block enables password/keyboard-interactive
+    /// login somewhere readable. Reported even when `auth` is
+    /// `None`, because that alone proves a password path exists
+    /// (manual confirmation must not cover it).
+    pub match_password_enabled: bool,
+}
+
+/// Split one sshd_config line into `(keyword, value)` with sshd
+/// spellings: `Key value`, `Key=value`, `Key = value`.
+/// Returns `None` for blank/comment lines. The value is the
+/// raw remainder; callers tokenize it.
+pub fn split_sshd_directive(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (key, value) = match line.split_once('=') {
+        Some((k, v)) if !k.trim().contains(char::is_whitespace) => {
+            (k.trim(), v.trim())
+        }
+        _ => match line.split_once(char::is_whitespace) {
+            Some((k, v)) => (k.trim(), v.trim().trim_start_matches('=').trim()),
+            None => (line, ""),
+        },
+    };
+    Some((key.to_ascii_lowercase(), value.to_string()))
+}
+
+/// Resolve effective sshd authentication from config segments
+/// when `sshd -T` cannot run, following sshd semantics:
+///
+/// - `Include` order is the segment order (agent expands
+///   inline); for global directives the first obtained value
+///   wins, later duplicates are ignored.
+/// - `ChallengeResponseAuthentication` is the alias of
+///   `KbdInteractiveAuthentication` and shares its slot.
+/// - Defaults are password=yes, kbd-interactive=yes,
+///   pubkey=yes, so a readable config that never mentions
+///   password login means password login is ON, not unknown.
+/// - A `Match` block enabling password/kbd forces
+///   password-enabled regardless of the global value (match
+///   criteria are not evaluated — conservative, same as the
+///   `sshd -T` companion scan).
+/// - Conservative unknown (`auth: None`): any unreadable
+///   segment, any auth directive with a value other than
+///   yes/no (or with extra arguments sshd would reject), an
+///   invalid `PermitRootLogin`, or `AuthenticationMethods`
+///   naming `password` / `keyboard-interactive` / `any`
+///   anywhere (global or Match) — its interaction with the
+///   toggles is exactly what cannot be judged safely here.
+pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAuthOutcome {
+    let mut outcome = SshdConfigAuthOutcome::default();
+    let mut password: Option<bool> = None;
+    let mut kbd: Option<bool> = None;
+    let mut pubkey: Option<bool> = None;
+    let mut permit_root: Option<String> = None;
+    let mut unknown = segments.is_empty();
+    for segment in segments {
+        let (content, initial_in_match) = match segment {
+            SshdConfigSegment::Unreadable { .. } => {
+                unknown = true;
+                continue;
+            }
+            SshdConfigSegment::Text {
+                content,
+                initial_in_match,
+            } => (content, *initial_in_match),
+        };
+        let mut in_match = initial_in_match;
+        for line in content.lines() {
+            let Some((key, value)) = split_sshd_directive(line) else {
+                continue;
+            };
+            let tokens: Vec<&str> = value.split_whitespace().collect();
+            match key.as_str() {
+                "match" => {
+                    in_match = !value.trim().eq_ignore_ascii_case("all");
+                }
+                "include" => {
+                    // The agent walker expands includes into
+                    // segments; a raw Include reaching the parser
+                    // means expansion did not happen, so the
+                    // included directives are unseen: unknown.
+                    unknown = true;
+                }
+                "passwordauthentication"
+                | "kbdinteractiveauthentication"
+                | "challengeresponseauthentication"
+                | "pubkeyauthentication" => {
+                    let parsed = match tokens.as_slice() {
+                        [v] if v.eq_ignore_ascii_case("yes") => Some(true),
+                        [v] if v.eq_ignore_ascii_case("no") => Some(false),
+                        _ => None,
+                    };
+                    let Some(parsed) = parsed else {
+                        unknown = true;
+                        continue;
+                    };
+                    if in_match {
+                        if parsed && key != "pubkeyauthentication" {
+                            outcome.match_password_enabled = true;
+                        }
+                        continue;
+                    }
+                    let slot = match key.as_str() {
+                        "passwordauthentication" => &mut password,
+                        "pubkeyauthentication" => &mut pubkey,
+                        _ => &mut kbd,
+                    };
+                    if slot.is_none() {
+                        *slot = Some(parsed);
+                    }
+                }
+                "permitrootlogin" => {
+                    let parsed = match tokens.as_slice() {
+                        [v] => {
+                            let v = v.to_ascii_lowercase();
+                            match v.as_str() {
+                                "yes" | "no" | "prohibit-password"
+                                | "forced-commands-only" => Some(v),
+                                "without-password" => {
+                                    Some("prohibit-password".to_string())
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some(parsed) = parsed else {
+                        unknown = true;
+                        continue;
+                    };
+                    if !in_match && permit_root.is_none() {
+                        permit_root = Some(parsed);
+                    }
+                }
+                "authenticationmethods" => {
+                    // Any password-path method (or `any`) makes
+                    // the verdict unsafe to judge from toggles
+                    // alone. A pubkey-only list does not create
+                    // a password path and is ignored.
+                    let names_password_path = value
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .any(|t| {
+                            t == "any"
+                                || t.starts_with("password")
+                                || t.starts_with("keyboard-interactive")
+                        });
+                    if names_password_path || tokens.is_empty() {
+                        unknown = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if unknown {
+        return outcome;
+    }
+    let mut auth = SshAuthProbe {
+        password_authentication: Some(password.unwrap_or(true)),
+        kbd_interactive_authentication: Some(kbd.unwrap_or(true)),
+        pubkey_authentication: Some(pubkey.unwrap_or(true)),
+        permit_root_login: permit_root.unwrap_or_else(|| "prohibit-password".to_string()),
+    };
+    if outcome.match_password_enabled {
+        auth.password_authentication = Some(true);
+    }
+    outcome.auth = Some(auth);
+    outcome
+}
+
 /// Result of scanning one sshd_config file for `Match`-block
 /// password enables (the blind spot of `sshd -T` without a
 /// connection spec: a global key-only config can still enable
@@ -643,6 +1018,22 @@ pub struct FirewallHostProbe {
     /// unknown; the panel then offers manual confirmation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_auth: Option<SshAuthProbe>,
+    /// Where `ssh_auth` came from: `"sshd -T"` (effective
+    /// config printed by sshd), `"config"` (config-file
+    /// fallback resolution when sshd -T could not run), or
+    /// empty (older agent / auth unknown). Lets the panel say
+    /// "已按 sshd 配置文件判定" instead of implying sshd -T ran.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh_auth_source: String,
+    /// Why `sshd -T` failed, classified from stderr / probe
+    /// key generation. `None` when sshd -T succeeded and on
+    /// older agents (absence + unknown auth = old agent, the
+    /// panel keeps the generic wording only then). Present
+    /// even when the config fallback still determined auth, so
+    /// the operator sees both the sshd -T failure cause and
+    /// the fallback verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_auth_probe_error: Option<SshAuthProbeError>,
     pub docker_installed: bool,
     pub docker_active: bool,
     #[serde(default)]
@@ -1377,6 +1768,242 @@ pub const SENSITIVE_SERVICE_PORTS: &[(u16, &str)] = &[
     (27017, "MongoDB"),
 ];
 
+/// One standing firewall risk warning with a stable identity:
+/// `kind` names the risk class, `fingerprint` binds an
+/// operator's "已知悉" acknowledgement to the exact config
+/// slice that produced the warning (any change to that slice
+/// changes the fingerprint and the warning re-prompts), and
+/// `ackable` says whether acknowledgement is offered at all.
+/// Functional failures (unresolved sources rendering nothing,
+/// sync/precheck failures) are NOT risk warnings: they stay
+/// errors and can never be acknowledged away.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallWarning {
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub ackable: bool,
+}
+
+impl FirewallWarning {
+    pub fn ackable(kind: &str, message: String, fingerprint_material: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            message,
+            fingerprint: crate::crypto::sha256_hex(
+                format!("fw-warning-v1|{kind}|{fingerprint_material}").as_bytes(),
+            ),
+            ackable: true,
+        }
+    }
+
+    /// A warning that must stay visible until its cause is
+    /// fixed (old-agent degradation, legacy stored segment
+    /// whose config slice is unknown): no acknowledgement.
+    pub fn unackable(kind: &str, message: String) -> Self {
+        Self {
+            kind: kind.to_string(),
+            message,
+            fingerprint: String::new(),
+            ackable: false,
+        }
+    }
+}
+
+/// Which display tier a stored `last_error` segment belongs
+/// to. Historically risk warnings and notices were merged
+/// into `last_error` alongside real failures, so a standing
+/// ACME-80 warning rendered as a red error box and a permanent
+/// node-list badge. New writes keep only errors in
+/// `last_error`; this classifier partitions legacy stored
+/// text (and agent-reported text from older agents) at read
+/// time. Unknown segments are errors: never hide a failure
+/// behind a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirewallSegmentClass {
+    Error,
+    Warning,
+    Notice,
+}
+
+pub fn classify_firewall_segment(segment: &str) -> FirewallSegmentClass {
+    let seg = segment.trim();
+    if seg.is_empty() {
+        return FirewallSegmentClass::Notice;
+    }
+    // Notices: something changed under the operator and was
+    // handled; visible in the modal, never a badge.
+    if seg.contains("已采纳 agent")
+        || seg.contains("确认后将自动按最新 IP 重新同步")
+        || seg.contains("防火墙变更超时未确认，已自动回滚")
+        || seg.contains("存量连接不受新策略影响")
+        || seg.contains("存量转发连接不受新策略影响")
+        || seg.contains("已建立的存量连接")
+    {
+        return FirewallSegmentClass::Notice;
+    }
+    // Standing risk warnings (the firewall_risk_warnings set)
+    // plus old-agent degradation. Unresolved-source segments
+    // deliberately do NOT match: a rule rendering nothing is
+    // a functional failure (fail-open for drop), not a risk
+    // the operator can acknowledge away.
+    // Continuation fragments: several warning messages
+    // contain `；` themselves, so stored text splits them
+    // into a head segment plus a tail fragment. The tail is
+    // part of the warning, not a standalone error.
+    if is_warning_continuation(seg) {
+        return FirewallSegmentClass::Warning;
+    }
+    let is_risk_warning = seg.starts_with("入站默认策略为 accept")
+        || seg.starts_with("转发默认策略为 accept")
+        || seg.starts_with("Docker 模式为「标准放行」")
+        || seg.starts_with("信任网卡 ")
+        || seg.starts_with("ACME HTTP-01 需要 80/tcp")
+        || (seg.starts_with("规则「") && seg.contains("对任意来源放行"))
+        || (seg.starts_with("本机端口转发「")
+            && (seg.contains("重定向到敏感端口")
+                || seg.contains("重定向到敏感服务端口")
+                || seg.contains("碰撞，会劫持")))
+        || (seg.starts_with("自动放行「")
+            && (seg.contains("未开启中转白名单")
+                || seg.contains("碰撞，已从自动放行中剔除")))
+        || seg.contains("入站监听地址收窄（listenAddrs）");
+    if is_risk_warning {
+        return FirewallSegmentClass::Warning;
+    }
+    FirewallSegmentClass::Error
+}
+
+/// Tail fragments of risk-warning messages that contain `；`
+/// (see `classify_firewall_segment`).
+fn is_warning_continuation(seg: &str) -> bool {
+    seg.starts_with("不需要时请改用 DNS-01")
+        || seg.starts_with("建议限制来源")
+        || seg.starts_with("建议改回 drop")
+        || seg.starts_with("建议改用「严格」")
+        || seg.starts_with("请确认这些网卡")
+        || seg.starts_with("面板应只经隧道")
+        || seg.starts_with("stats 只应回环")
+        || seg.starts_with("数据库/管理类服务不应")
+        || seg.starts_with("请在入站设置开启")
+        || seg.starts_with("请确认来源限制")
+        || seg.starts_with("请限制来源")
+        || seg.starts_with("请确认这是有意为之")
+        || seg.starts_with("SSH 仍由你的 SSH 规则决定")
+}
+
+/// Split a `；`-joined stored text into `(errors, warnings,
+/// notices)` segment lists, deduplicated, order preserved.
+pub fn partition_firewall_segments(
+    text: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut errors, mut warnings, mut notices): (Vec<String>, Vec<String>, Vec<String>) =
+        (Vec::new(), Vec::new(), Vec::new());
+    for seg in text.split(['；', ';']) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        // Rejoin a warning tail fragment onto its head segment
+        // so legacy warnings display as one message again.
+        if is_warning_continuation(seg) {
+            if let Some(last) = warnings.last_mut() {
+                if !last.contains(seg) {
+                    *last = format!("{last}；{seg}");
+                }
+                continue;
+            }
+        }
+        let bucket = match classify_firewall_segment(seg) {
+            FirewallSegmentClass::Error => &mut errors,
+            FirewallSegmentClass::Warning => &mut warnings,
+            FirewallSegmentClass::Notice => &mut notices,
+        };
+        if !bucket.iter().any(|b| b == seg) {
+            bucket.push(seg.to_string());
+        }
+    }
+    (errors, warnings, notices)
+}
+
+/// Infer the warning kind of a legacy stored warning segment
+/// (for seeding the warning snapshot from pre-partition
+/// `last_error` text). The fingerprint stays empty — the
+/// config slice is unknown from text alone — so legacy
+/// entries are unackable until a live recompute replaces
+/// them with fingerprinted warnings.
+pub fn legacy_warning_kind(segment: &str) -> &'static str {
+    let seg = segment.trim();
+    if seg.starts_with("ACME HTTP-01") {
+        "acme_http_80"
+    } else if is_ssh_any_source_warning(seg) {
+        "ssh_any_source"
+    } else if seg.starts_with("入站默认策略为 accept") {
+        "input_policy_accept"
+    } else if seg.starts_with("转发默认策略为 accept") {
+        "forward_policy_accept"
+    } else if seg.starts_with("Docker 模式为") {
+        "docker_standard"
+    } else if seg.starts_with("信任网卡") {
+        "trusted_interfaces"
+    } else if seg.contains("未开启中转白名单") {
+        "relay_only_unprotected"
+    } else if seg.contains("入站监听地址收窄") {
+        "old_agent_degraded"
+    } else if seg.starts_with("本机端口转发") {
+        "local_forward_sensitive"
+    } else if seg.starts_with("自动放行") {
+        "managed_sensitive_collision"
+    } else {
+        "sensitive_port_any_source"
+    }
+}
+
+fn rule_fingerprint_slice(rule: &FirewallRule) -> String {
+    let rate = match &rule.rate_limit {
+        Some(rl) => format!("{}/{}/{}", rl.count, rl.unit, rl.burst),
+        None => "none".to_string(),
+    };
+    format!(
+        "id={}|action={}|proto={}|port={}|sources={}|nodes={:?}|rate={}",
+        rule.id.trim(),
+        rule.action.trim().to_ascii_lowercase(),
+        rule.protocol.trim().to_ascii_lowercase(),
+        rule.port.trim(),
+        rule.sources.join(","),
+        rule.source_node_ids,
+        rate
+    )
+}
+
+fn local_forward_fingerprint_slice(lf: &FirewallLocalForward) -> String {
+    format!(
+        "id={}|proto={}|in={}|to={}|sources={}|nodes={:?}",
+        lf.id.trim(),
+        lf.protocol.trim().to_ascii_lowercase(),
+        lf.in_port,
+        lf.to_port,
+        lf.sources.join(","),
+        lf.source_node_ids
+    )
+}
+
+fn managed_port_fingerprint_slice(mp: &FirewallManagedPort) -> String {
+    format!(
+        "source={}|proto={}|port={}|allow={}|listen={}|relay_only={}|relay_whitelist={}",
+        mp.source.trim(),
+        mp.protocol.trim().to_ascii_lowercase(),
+        mp.port.trim(),
+        mp.allow_sources.join(","),
+        mp.listen_addrs.join(","),
+        mp.relay_only,
+        mp.relay_whitelist
+    )
+}
+
 /// Risk warnings for a plan that must be visible at preview /
 /// apply / background-sync time, not discovered from traffic:
 /// accept default policies, broad Docker standard mode, SSH
@@ -1391,29 +2018,59 @@ pub const SENSITIVE_SERVICE_PORTS: &[(u16, &str)] = &[
 /// and the per-source rate limit still applies. Every other
 /// warning (panel/stats/sensitive ports, local forwards to
 /// SSH, trusted interfaces, relay-only bypass) is unaffected.
-pub fn firewall_risk_warnings(
+///
+/// Structured form: each warning carries a kind and a
+/// fingerprint of its config slice for acknowledgement
+/// binding. All standing risk warnings are ackable — the
+/// operator may explicitly accept the risk (warning drops to
+/// a weak hint, badge clears) until the bound slice changes.
+pub fn firewall_risk_warnings_structured(
     plan: &FirewallPlan,
     ssh_ports: &[u16],
     ssh_key_only: bool,
-) -> Vec<String> {
+) -> Vec<FirewallWarning> {
     let cfg = &plan.config;
     if !cfg.enabled {
         return Vec::new();
     }
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<FirewallWarning> = Vec::new();
     if cfg.input_policy == "accept" {
-        out.push("入站默认策略为 accept（默认放行）：未被规则命中的入站流量全部放行，防火墙基本不提供入站保护；建议改回 drop".into());
+        out.push(FirewallWarning::ackable(
+            "input_policy_accept",
+            "入站默认策略为 accept（默认放行）：未被规则命中的入站流量全部放行，防火墙基本不提供入站保护；建议改回 drop".into(),
+            "input=accept",
+        ));
     }
     if cfg.forward_policy == "accept" {
-        out.push("转发默认策略为 accept（默认放行）：未被规则命中的转发流量全部放行；建议改回 drop".into());
+        out.push(FirewallWarning::ackable(
+            "forward_policy_accept",
+            "转发默认策略为 accept（默认放行）：未被规则命中的转发流量全部放行；建议改回 drop".into(),
+            "forward=accept",
+        ));
     }
     if cfg.docker_mode == "standard" {
-        out.push("Docker 模式为「标准放行」：容器桥可访问除 SSH/面板/stats 外的宿主机全部服务、任意已发布（-p）端口对任意来源放行；建议改用「严格」并按端口加规则".into());
+        out.push(FirewallWarning::ackable(
+            "docker_standard",
+            "Docker 模式为「标准放行」：容器桥可访问除 SSH/面板/stats 外的宿主机全部服务、任意已发布（-p）端口对任意来源放行；建议改用「严格」并按端口加规则".into(),
+            "docker=standard",
+        ));
     }
     if !cfg.custom_interfaces.is_empty() {
-        out.push(format!(
-            "信任网卡 {} 对入站与转发全部放行（包括 SSH/面板/stats）；请确认这些网卡只连接可信网络",
-            cfg.custom_interfaces.join(", ")
+        let mut ifaces: Vec<String> = cfg
+            .custom_interfaces
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ifaces.sort();
+        ifaces.dedup();
+        out.push(FirewallWarning::ackable(
+            "trusted_interfaces",
+            format!(
+                "信任网卡 {} 对入站与转发全部放行（包括 SSH/面板/stats）；请确认这些网卡只连接可信网络",
+                cfg.custom_interfaces.join(", ")
+            ),
+            &format!("ifaces={}", ifaces.join(",")),
         ));
     }
     let ssh: Vec<u16> = if ssh_ports.is_empty() { plan.ssh_ports.clone() } else { ssh_ports.to_vec() };
@@ -1422,26 +2079,43 @@ pub fn firewall_risk_warnings(
             continue;
         }
         let label = if rule.name.trim().is_empty() { "未命名规则" } else { rule.name.trim() };
+        let slice = rule_fingerprint_slice(rule);
         for &sp in &ssh {
             if !ssh_key_only && rule_covers_port(rule, "tcp", sp) {
-                out.push(format!(
-                    "规则「{label}」将 SSH 端口 {sp} 对任意来源放行{}；建议限制来源 IP/节点，避免全网扫描与爆破",
-                    if rule.rate_limit.is_some() { "（已配置按来源限流）" } else { "且未配置限流" }
+                out.push(FirewallWarning::ackable(
+                    "ssh_any_source",
+                    format!(
+                        "规则「{label}」将 SSH 端口 {sp} 对任意来源放行{}；建议限制来源 IP/节点，避免全网扫描与爆破",
+                        if rule.rate_limit.is_some() { "（已配置按来源限流）" } else { "且未配置限流" }
+                    ),
+                    &format!("{slice}|ssh_port={sp}"),
                 ));
             }
         }
         if rule_covers_port(rule, "tcp", PANEL_PORT) {
-            out.push(format!("规则「{label}」将面板端口 {PANEL_PORT} 对任意来源放行；面板应只经隧道/反代访问，请确认这是有意为之"));
+            out.push(FirewallWarning::ackable(
+                "sensitive_port_any_source",
+                format!("规则「{label}」将面板端口 {PANEL_PORT} 对任意来源放行；面板应只经隧道/反代访问，请确认这是有意为之"),
+                &format!("{slice}|port={PANEL_PORT}"),
+            ));
         }
         let stats_hit = (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END)
             .any(|port| rule_covers_port(rule, "tcp", port));
         if stats_hit {
-            out.push(format!("规则「{label}」覆盖内核 stats API 端口段 {STATS_PORT_RANGE_START}-{STATS_PORT_RANGE_END} 并对任意来源放行；stats 只应回环访问"));
+            out.push(FirewallWarning::ackable(
+                "sensitive_port_any_source",
+                format!("规则「{label}」覆盖内核 stats API 端口段 {STATS_PORT_RANGE_START}-{STATS_PORT_RANGE_END} 并对任意来源放行；stats 只应回环访问"),
+                &format!("{slice}|stats={STATS_PORT_RANGE_START}-{STATS_PORT_RANGE_END}"),
+            ));
         }
         for (port, svc) in SENSITIVE_SERVICE_PORTS {
             if rule_covers_port(rule, "tcp", *port) {
-                out.push(format!(
-                    "规则「{label}」将敏感服务端口 {port}（{svc}）对任意来源放行；数据库/管理类服务不应暴露全网，请限制来源 IP/节点或改走隧道"
+                out.push(FirewallWarning::ackable(
+                    "sensitive_port_any_source",
+                    format!(
+                        "规则「{label}」将敏感服务端口 {port}（{svc}）对任意来源放行；数据库/管理类服务不应暴露全网，请限制来源 IP/节点或改走隧道"
+                    ),
+                    &format!("{slice}|port={port}"),
                 ));
             }
         }
@@ -1451,13 +2125,18 @@ pub fn firewall_risk_warnings(
             continue;
         }
         let label = if lf.name.trim().is_empty() { "未命名转发" } else { lf.name.trim() };
+        let slice = local_forward_fingerprint_slice(lf);
         let sensitive = lf.to_port == PANEL_PORT
             || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.to_port)
             || ssh.contains(&lf.to_port);
         if sensitive {
-            out.push(format!(
-                "本机端口转发「{label}」将 {} 端口重定向到敏感端口 {}（SSH/面板/stats）；请确认来源限制足够严格",
-                lf.in_port, lf.to_port
+            out.push(FirewallWarning::ackable(
+                "local_forward_sensitive",
+                format!(
+                    "本机端口转发「{label}」将 {} 端口重定向到敏感端口 {}（SSH/面板/stats）；请确认来源限制足够严格",
+                    lf.in_port, lf.to_port
+                ),
+                &format!("{slice}|target=sensitive"),
             ));
         }
         let lf_any = lf.sources.iter().all(|x| x.trim().is_empty())
@@ -1466,8 +2145,12 @@ pub fn firewall_risk_warnings(
         if lf_any {
             for (port, svc) in SENSITIVE_SERVICE_PORTS {
                 if lf.to_port == *port {
-                    out.push(format!(
-                        "本机端口转发「{label}」将任意来源重定向到敏感服务端口 {port}（{svc}）；请限制来源 IP/节点"
+                    out.push(FirewallWarning::ackable(
+                        "local_forward_sensitive",
+                        format!(
+                            "本机端口转发「{label}」将任意来源重定向到敏感服务端口 {port}（{svc}）；请限制来源 IP/节点"
+                        ),
+                        &format!("{slice}|target={port}"),
                     ));
                 }
             }
@@ -1476,22 +2159,44 @@ pub fn firewall_risk_warnings(
             || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.in_port)
             || ssh.contains(&lf.in_port)
         {
-            out.push(format!(
-                "本机端口转发「{label}」入口端口 {} 与 SSH/面板/stats 碰撞，会劫持该端口的入站流量；请确认这是有意为之",
-                lf.in_port
+            out.push(FirewallWarning::ackable(
+                "local_forward_sensitive",
+                format!(
+                    "本机端口转发「{label}」入口端口 {} 与 SSH/面板/stats 碰撞，会劫持该端口的入站流量；请确认这是有意为之",
+                    lf.in_port
+                ),
+                &format!("{slice}|entry_collision"),
             ));
         }
     }
     let sensitive = sensitive_tcp_ports(&ssh);
+    // The ACME opening is one standing exposure however many
+    // inbounds need it: one warning whose fingerprint covers
+    // every ACME managed entry (the panel further binds it to
+    // the ACME inbound set, which only it can see).
+    let acme_entries: Vec<String> = plan
+        .managed_ports
+        .iter()
+        .filter(|mp| mp.source.contains("ACME"))
+        .map(managed_port_fingerprint_slice)
+        .collect();
+    if !acme_entries.is_empty() {
+        out.push(FirewallWarning::ackable(
+            "acme_http_80",
+            "ACME HTTP-01 需要 80/tcp 对任意来源永久放行（证书续期时机由内核决定，无法只在校验窗口开放）；不需要时请改用 DNS-01 验证".into(),
+            &format!("acme={}", acme_entries.join(";")),
+        ));
+    }
     for mp in &plan.managed_ports {
         if mp.relay_only && !mp.relay_whitelist && cfg.auto_allow_inbounds && mp.allow_sources.is_empty() {
-            out.push(format!(
-                "自动放行「{}」({}/{}) 是仅中转入站但未开启中转白名单：宿主机防火墙对任意来源放行，知道落地地址即可绕过中转直连；请在入站设置开启「仅允许中转机访问」，或确认直连可接受",
-                mp.source, mp.protocol, mp.port
+            out.push(FirewallWarning::ackable(
+                "relay_only_unprotected",
+                format!(
+                    "自动放行「{}」({}/{}) 是仅中转入站但未开启中转白名单：宿主机防火墙对任意来源放行，知道落地地址即可绕过中转直连；请在入站设置开启「仅允许中转机访问」，或确认直连可接受",
+                    mp.source, mp.protocol, mp.port
+                ),
+                &managed_port_fingerprint_slice(mp),
             ));
-        }
-        if mp.source.contains("ACME") {
-            out.push("ACME HTTP-01 需要 80/tcp 对任意来源永久放行（证书续期时机由内核决定，无法只在校验窗口开放）；不需要时请改用 DNS-01 验证".into());
         }
         if mp.protocol == "udp" {
             continue;
@@ -1504,13 +2209,37 @@ pub fn firewall_risk_warnings(
                 .collect();
             if !hit.is_empty() {
                 let shown: Vec<String> = hit.iter().take(6).map(|p| p.to_string()).collect();
-                out.push(format!(
-                    "自动放行「{}」({}/{}) 与敏感端口 {} 碰撞，已从自动放行中剔除这些端口（SSH 仍由你的 SSH 规则决定，面板/stats 不经自动放行暴露）",
-                    mp.source, mp.protocol, mp.port, shown.join(", ")
+                out.push(FirewallWarning::ackable(
+                    "managed_sensitive_collision",
+                    format!(
+                        "自动放行「{}」({}/{}) 与敏感端口 {} 碰撞，已从自动放行中剔除这些端口（SSH 仍由你的 SSH 规则决定，面板/stats 不经自动放行暴露）",
+                        mp.source, mp.protocol, mp.port, shown.join(", ")
+                    ),
+                    &format!(
+                        "{}|hit={}",
+                        managed_port_fingerprint_slice(mp),
+                        hit.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")
+                    ),
                 ));
             }
         }
     }
+    out.sort_by(|a, b| a.message.cmp(&b.message).then(a.kind.cmp(&b.kind)));
+    out.dedup_by(|a, b| a.kind == b.kind && a.fingerprint == b.fingerprint && a.message == b.message);
+    out
+}
+
+/// Message-only form of [`firewall_risk_warnings_structured`]
+/// for agent apply results and other text channels.
+pub fn firewall_risk_warnings(
+    plan: &FirewallPlan,
+    ssh_ports: &[u16],
+    ssh_key_only: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = firewall_risk_warnings_structured(plan, ssh_ports, ssh_key_only)
+        .into_iter()
+        .map(|w| w.message)
+        .collect();
     out.sort();
     out.dedup();
     out
@@ -2788,6 +3517,258 @@ mod tests {
         assert!(suppressed.iter().any(|w| w.contains("重定向到敏感端口 22")), "{suppressed:?}");
         assert!(!is_ssh_any_source_warning("检测到 SSH 端口集已变更"));
         assert!(!is_ssh_any_source_warning("规则将面板端口 6365 对任意来源放行"));
+    }
+
+    #[test]
+    fn sshd_t_failure_classification() {
+        // Head suspect: old OpenSSH + missing privsep dir.
+        let e = classify_sshd_t_failure(
+            "Missing privilege separation directory: /run/sshd\n",
+        );
+        assert_eq!(e.code, "privsep_dir_missing");
+        assert!(e.message.contains("/run/sshd") && e.message.contains("mkdir -p"), "{}", e.message);
+        let e = classify_sshd_t_failure("Missing privilege separation directory: /var/run/sshd");
+        assert!(e.message.contains("/var/run/sshd"), "{}", e.message);
+        assert_eq!(
+            classify_sshd_t_failure("Privilege separation user sshd does not exist").code,
+            "privsep_user_missing"
+        );
+        assert_eq!(classify_sshd_t_failure("sshd: no hostkeys available -- exiting.").code, "host_key");
+        assert_eq!(
+            classify_sshd_t_failure("Could not load host key: /data/sshd-probe-hostkey").code,
+            "probe_key_invalid"
+        );
+        assert_eq!(
+            classify_sshd_t_failure("/etc/ssh/sshd_config: Permission denied").code,
+            "config_unreadable"
+        );
+        assert_eq!(
+            classify_sshd_t_failure("/etc/ssh/sshd_config line 12: Bad configuration option: Foo").code,
+            "config_syntax"
+        );
+        assert_eq!(classify_sshd_t_failure("open: Permission denied").code, "permission");
+        let e = classify_sshd_t_failure("something entirely new");
+        assert_eq!(e.code, "unknown");
+        assert!(e.message.contains("something entirely new"), "{}", e.message);
+        // Excerpt is capped and single-lined.
+        let long = "x".repeat(1000);
+        let e = classify_sshd_t_failure(&long);
+        assert!(e.message.chars().count() < 320, "{}", e.message.len());
+    }
+
+    fn seg(content: &str) -> SshdConfigSegment {
+        SshdConfigSegment::Text {
+            content: content.to_string(),
+            initial_in_match: false,
+        }
+    }
+
+    #[test]
+    fn sshd_config_auth_fallback_matrix() {
+        // Key-only determined from config alone.
+        let out = resolve_sshd_config_auth(&[seg(
+            "Port 52021\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n",
+        )]);
+        let auth = out.auth.expect("determined");
+        assert!(ssh_auth_key_only(Some(&auth)), "{auth:?}");
+        // Alias shares the kbd slot.
+        let out = resolve_sshd_config_auth(&[seg(
+            "PasswordAuthentication no\nChallengeResponseAuthentication no\n",
+        )]);
+        assert!(ssh_auth_key_only(out.auth.as_ref()), "{out:?}");
+        // Defaults are yes: silence means password login ON.
+        let out = resolve_sshd_config_auth(&[seg("Port 22\n")]);
+        let auth = out.auth.expect("defaults determined");
+        assert_eq!(auth.password_authentication, Some(true));
+        assert_eq!(auth.kbd_interactive_authentication, Some(true));
+        assert_eq!(auth.pubkey_authentication, Some(true));
+        assert!(ssh_auth_password_enabled(Some(&auth)));
+        // First obtained value wins, Include order = segment
+        // order: drop-in (included first) beats the main file's
+        // later directive, and vice versa.
+        let out = resolve_sshd_config_auth(&[
+            seg("PasswordAuthentication no\nKbdInteractiveAuthentication no\n"),
+            seg("PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n"),
+        ]);
+        assert!(ssh_auth_key_only(out.auth.as_ref()), "{out:?}");
+        let out = resolve_sshd_config_auth(&[
+            seg("PasswordAuthentication yes\n"),
+            seg("PasswordAuthentication no\nKbdInteractiveAuthentication no\n"),
+        ]);
+        assert_eq!(out.auth.unwrap().password_authentication, Some(true));
+        // `=` spelling + case-insensitivity.
+        let out = resolve_sshd_config_auth(&[seg(
+            "passwordauthentication=no\nKBDINTERACTIVEAUTHENTICATION = No\n",
+        )]);
+        assert!(ssh_auth_key_only(out.auth.as_ref()), "{out:?}");
+        // Match-block enable forces password-enabled over a
+        // global key-only config (alias included).
+        for cfg in [
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch User admin\n  PasswordAuthentication yes\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch Address 203.0.113.0/24\n  ChallengeResponseAuthentication yes\n",
+        ] {
+            let out = resolve_sshd_config_auth(&[seg(cfg)]);
+            assert!(out.match_password_enabled, "{cfg}");
+            assert_eq!(out.auth.unwrap().password_authentication, Some(true), "{cfg}");
+        }
+        // Match all returns to global; Match `no` does not
+        // disable a global yes.
+        let out = resolve_sshd_config_auth(&[seg(
+            "Match User admin\n  PasswordAuthentication no\nMatch all\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+        )]);
+        assert!(ssh_auth_key_only(out.auth.as_ref()), "{out:?}");
+        let out = resolve_sshd_config_auth(&[seg(
+            "PasswordAuthentication yes\nMatch User admin\n  PasswordAuthentication no\n",
+        )]);
+        assert_eq!(out.auth.unwrap().password_authentication, Some(true));
+        // Included from inside a Match: conditional directives.
+        let out = resolve_sshd_config_auth(&[
+            seg("PasswordAuthentication no\nKbdInteractiveAuthentication no\n"),
+            SshdConfigSegment::Text {
+                content: "PasswordAuthentication yes\n".to_string(),
+                initial_in_match: true,
+            },
+        ]);
+        assert!(out.match_password_enabled, "{out:?}");
+        // Unreadable main or Include target: unknown, never guessed.
+        for segments in [
+            vec![SshdConfigSegment::Unreadable { path: "/etc/ssh/sshd_config".into() }],
+            vec![
+                seg("PasswordAuthentication no\nKbdInteractiveAuthentication no\n"),
+                SshdConfigSegment::Unreadable { path: "/etc/ssh/sshd_config.d/50.conf".into() },
+            ],
+            vec![],
+        ] {
+            let out = resolve_sshd_config_auth(&segments);
+            assert!(out.auth.is_none(), "{segments:?} -> {out:?}");
+        }
+        // ...but a readable Match enable still proves a
+        // password path even when another file is unreadable.
+        let out = resolve_sshd_config_auth(&[
+            seg("Match User admin\n  PasswordAuthentication yes\n"),
+            SshdConfigSegment::Unreadable { path: "/etc/ssh/extra.conf".into() },
+        ]);
+        assert!(out.auth.is_none() && out.match_password_enabled, "{out:?}");
+        // Non-yes/no values and extra arguments: unknown.
+        for cfg in [
+            "PasswordAuthentication maybe\n",
+            "PasswordAuthentication no extra\n",
+            "PasswordAuthentication\n",
+            "PermitRootLogin sometimes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+        ] {
+            assert!(resolve_sshd_config_auth(&[seg(cfg)]).auth.is_none(), "{cfg}");
+        }
+        // AuthenticationMethods naming a password path: unknown
+        // even with toggles off; pubkey-only list is fine.
+        for cfg in [
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods publickey,password\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods keyboard-interactive\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods any\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch User admin\n  AuthenticationMethods publickey password\n",
+        ] {
+            assert!(resolve_sshd_config_auth(&[seg(cfg)]).auth.is_none(), "{cfg}");
+        }
+        let out = resolve_sshd_config_auth(&[seg(
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods publickey\n",
+        )]);
+        assert!(ssh_auth_key_only(out.auth.as_ref()), "{out:?}");
+        // Raw Include reaching the parser = unexpanded = unknown.
+        assert!(resolve_sshd_config_auth(&[seg(
+            "Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+        )])
+        .auth
+        .is_none());
+        // PermitRootLogin normalization.
+        let out = resolve_sshd_config_auth(&[seg(
+            "PermitRootLogin without-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+        )]);
+        assert_eq!(out.auth.unwrap().permit_root_login, "prohibit-password");
+    }
+
+    #[test]
+    fn structured_warnings_kinds_fingerprints_and_partition() {
+        let cfg = FirewallConfig {
+            enabled: true,
+            input_policy: "accept".into(),
+            docker_mode: "standard".into(),
+            custom_interfaces: vec!["tailscale0".into()],
+            rules: vec![sample_ssh_rule(52021)],
+            ..Default::default()
+        };
+        let plan = FirewallPlan {
+            config: cfg.clone(),
+            managed_ports: vec![
+                FirewallManagedPort {
+                    protocol: "tcp".into(),
+                    port: "80".into(),
+                    source: "ACME HTTP-01 证书校验（80 永久放行，续期需要；可改 DNS-01 免放行）".into(),
+                    ..Default::default()
+                },
+                FirewallManagedPort {
+                    protocol: "tcp".into(),
+                    port: "443".into(),
+                    source: "入站:落地".into(),
+                    relay_only: true,
+                    relay_whitelist: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let warnings = firewall_risk_warnings_structured(&plan, &[52021], false);
+        let kinds: Vec<&str> = warnings.iter().map(|w| w.kind.as_str()).collect();
+        for kind in [
+            "input_policy_accept",
+            "docker_standard",
+            "trusted_interfaces",
+            "ssh_any_source",
+            "acme_http_80",
+            "relay_only_unprotected",
+        ] {
+            assert!(kinds.contains(&kind), "{kind} missing in {kinds:?}");
+        }
+        assert!(warnings.iter().all(|w| w.ackable && !w.fingerprint.is_empty()));
+        // Fingerprint stability + invalidation on slice change.
+        let again = firewall_risk_warnings_structured(&plan, &[52021], false);
+        assert_eq!(warnings, again);
+        let fp = |ws: &[FirewallWarning], kind: &str| {
+            ws.iter().find(|w| w.kind == kind).unwrap().fingerprint.clone()
+        };
+        let mut cfg2 = cfg.clone();
+        cfg2.custom_interfaces = vec!["wg0".into()];
+        let plan2 = FirewallPlan { config: cfg2, ..plan.clone() };
+        let warnings2 = firewall_risk_warnings_structured(&plan2, &[52021], false);
+        assert_ne!(fp(&warnings, "trusted_interfaces"), fp(&warnings2, "trusted_interfaces"));
+        assert_eq!(fp(&warnings, "acme_http_80"), fp(&warnings2, "acme_http_80"));
+        // ACME slice change (allow_sources) invalidates.
+        let mut plan3 = plan.clone();
+        plan3.managed_ports[0].allow_sources = vec!["203.0.113.1".into()];
+        let warnings3 = firewall_risk_warnings_structured(&plan3, &[52021], false);
+        assert_ne!(fp(&warnings, "acme_http_80"), fp(&warnings3, "acme_http_80"));
+        // Message form stays the sorted deduped text set.
+        let messages = firewall_risk_warnings(&plan, &[52021], false);
+        assert_eq!(messages.len(), warnings.len());
+        assert!(messages.iter().any(|m| m.starts_with("ACME HTTP-01")));
+
+        // Legacy last_error partition: errors stay errors,
+        // risk warnings and notices split out, unresolved
+        // sources remain errors (never ackable).
+        let legacy = "后台同步防火墙失败：超时；ACME HTTP-01 需要 80/tcp 对任意来源永久放行（证书续期时机由内核决定，无法只在校验窗口开放）；不需要时请改用 DNS-01 验证；已采纳 agent 已确认的防火墙配置（与面板原配置不一致，未后台推回旧配置）；规则「x」（drop）的来源节点/IP 解析为空，该 drop 规则未生效（fail-open，流量按默认策略/其他规则放行）；请检查引用节点是否已登记 IP";
+        let (errors, warns, notices) = partition_firewall_segments(legacy);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].contains("后台同步防火墙失败"));
+        assert!(errors[1].contains("解析为空"));
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(legacy_warning_kind(&warns[0]), "acme_http_80");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(
+            classify_firewall_segment("规则「SSH」将 SSH 端口 22 对任意来源放行且未配置限流；建议限制来源 IP/节点"),
+            FirewallSegmentClass::Warning
+        );
+        assert_eq!(
+            classify_firewall_segment("启动恢复防火墙失败: x"),
+            FirewallSegmentClass::Error
+        );
     }
 
     #[test]

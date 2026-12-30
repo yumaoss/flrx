@@ -7,12 +7,12 @@ use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use flyx_common::crypto::constant_time_eq;
 use flyx_common::firewall::{
-    config_uncovered_ssh_ports, firewall_risk_warnings, parse_cidr_or_ip, parse_port_expr,
-    parse_sshd_t_ssh_auth, render_firewall_script, scan_sshd_config_match_password,
-    ssh_auth_key_only,
-    unresolved_source_warnings, validate_firewall_plan, FirewallApplyResult, FirewallConfig,
-    FirewallHostProbe, FirewallPlan, SshAuthProbe, MAX_CONFIRM_TIMEOUT_SECS,
-    MIN_CONFIRM_TIMEOUT_SECS,
+    classify_sshd_t_failure, config_uncovered_ssh_ports, firewall_risk_warnings,
+    parse_cidr_or_ip, parse_port_expr, parse_sshd_t_ssh_auth, partition_firewall_segments,
+    render_firewall_script, resolve_sshd_config_auth, scan_sshd_config_match_password,
+    ssh_auth_key_only, unresolved_source_warnings, validate_firewall_plan, FirewallApplyResult,
+    FirewallConfig, FirewallHostProbe, FirewallPlan, SshAuthProbe, SshAuthProbeError,
+    SshdConfigSegment, MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -124,7 +124,8 @@ impl FirewallManager {
                 } else {
                     info!("restored persisted flyx_fw host firewall on startup");
                     let warning = self.cleanup_new_drop_flows(None, &plan).await;
-                    self.runtime.lock().await.last_error = warning.unwrap_or_default();
+                    self.runtime.lock().await.last_error =
+                        error_only_text(&warning.unwrap_or_default());
                 }
             }
             Err(e) => {
@@ -223,6 +224,8 @@ impl FirewallManager {
             ssh_ports,
             ssh_ports_source,
             ssh_auth,
+            ssh_auth_source,
+            ssh_probe_error,
             docker_installed,
             docker_active,
             docker_interfaces,
@@ -236,8 +239,11 @@ impl FirewallManager {
         ) = tokio::task::spawn_blocking({
             let probe_dir = self.ssh_probe_dir();
             move || {
+                let ssh = detect_ssh_with_source(&probe_dir);
                 let (ssh_ports, ssh_ports_source, ssh_auth) =
-                    detect_ssh_with_source(&probe_dir);
+                    (ssh.ports, ssh.ports_source, ssh.auth);
+                let (ssh_auth_source, ssh_probe_error) =
+                    (ssh.auth_source, ssh.probe_error);
             let (docker_interfaces, other_interfaces) = scan_network_interfaces();
             let docker_installed = bin_exists(&["/usr/bin/dockerd", "/usr/local/bin/dockerd"])
                 || Path::new("/run/docker.sock").exists()
@@ -268,6 +274,8 @@ impl FirewallManager {
                 ssh_ports,
                 ssh_ports_source,
                 ssh_auth,
+                ssh_auth_source,
+                ssh_probe_error,
                 docker_installed,
                 docker_active,
                 docker_interfaces,
@@ -286,6 +294,8 @@ impl FirewallManager {
             (
                 vec![22],
                 "default".to_string(),
+                None,
+                String::new(),
                 None,
                 false,
                 false,
@@ -383,6 +393,8 @@ impl FirewallManager {
                 .map(|p| p.ssh_ports.clone())
                 .unwrap_or_default(),
             ssh_auth,
+            ssh_auth_source,
+            ssh_auth_probe_error: ssh_probe_error,
             docker_installed,
             docker_active,
             docker_interfaces,
@@ -395,12 +407,27 @@ impl FirewallManager {
             can_takeover_external,
             nft_permission_ok,
             has_confirmed_state: Some(has_confirmed_state),
-            last_error: if rt.last_error.is_empty() {
-                probe_error
-            } else if probe_error.is_empty() || rt.last_error.contains(&probe_error) {
-                rt.last_error.clone()
-            } else {
-                format!("{}; {probe_error}", rt.last_error)
+            // Errors + notices only: a runtime last_error
+            // written by an older agent (risk warnings merged
+            // in) is partitioned at read so standing warnings
+            // cannot resurrect the red box / badge after
+            // upgrade, while event notices (auto-rollback)
+            // stay visible for the panel's notice tier.
+            last_error: {
+                let (errors, _warnings, notices) =
+                    partition_firewall_segments(&rt.last_error);
+                let stored = errors
+                    .into_iter()
+                    .chain(notices)
+                    .collect::<Vec<_>>()
+                    .join("；");
+                if stored.is_empty() {
+                    probe_error
+                } else if probe_error.is_empty() || stored.contains(&probe_error) {
+                    stored
+                } else {
+                    format!("{stored}; {probe_error}")
+                }
             },
             active_config,
         }
@@ -470,11 +497,14 @@ impl FirewallManager {
                 if let Some(w) = warning {
                     // Merge, never overwrite an unrelated error
                     // (e.g. a failed clear) with the heal warning.
-                    let mut rt = self.runtime.lock().await;
-                    if rt.last_error.is_empty() {
-                        rt.last_error = w;
-                    } else if !rt.last_error.contains(&w) {
-                        rt.last_error = format!("{}；{w}", rt.last_error);
+                    let w = error_only_text(&w);
+                    if !w.is_empty() {
+                        let mut rt = self.runtime.lock().await;
+                        if rt.last_error.is_empty() {
+                            rt.last_error = w;
+                        } else if !rt.last_error.contains(&w) {
+                            rt.last_error = format!("{}；{w}", rt.last_error);
+                        }
                     }
                 }
                 self.arm_reaper_for_confirmed().await;
@@ -606,16 +636,25 @@ impl FirewallManager {
         // for the lockout guard): managed-port rendering subtracts
         // them and risk warnings name them. Agent detection wins
         // over a stale panel-supplied list.
-        let (detected_ssh_ports, ssh_ports_source, ssh_auth) = if plan.config.enabled {
+        let ssh_detection = if plan.config.enabled {
             tokio::task::spawn_blocking({
                 let probe_dir = self.ssh_probe_dir();
                 move || detect_ssh_with_source(&probe_dir)
             })
             .await
-            .unwrap_or_else(|_| (vec![22], "default".to_string(), None))
+            .unwrap_or_default()
         } else {
-            (Vec::new(), String::new(), None)
+            SshDetection {
+                ports: Vec::new(),
+                ports_source: String::new(),
+                ..Default::default()
+            }
         };
+        let (detected_ssh_ports, ssh_ports_source, ssh_auth) = (
+            ssh_detection.ports,
+            ssh_detection.ports_source,
+            ssh_detection.auth,
+        );
         if !detected_ssh_ports.is_empty() {
             plan.ssh_ports = detected_ssh_ports.clone();
         }
@@ -838,7 +877,7 @@ impl FirewallManager {
             {
                 let mut rt = self.runtime.lock().await;
                 rt.confirmed_plan = Some(plan);
-                rt.last_error = warning.clone().unwrap_or_default();
+                rt.last_error = error_only_text(&warning.clone().unwrap_or_default());
             }
             // Temporary (iperf) openings must be reclaimed at
             // expiry even if the panel never syncs again — arm
@@ -901,7 +940,7 @@ impl FirewallManager {
             abort_handle: handle.abort_handle(),
         });
         let warning = join_warnings_opt(&[source_warning, cleanup_warning]);
-        rt.last_error = warning.clone().unwrap_or_default();
+        rt.last_error = error_only_text(&warning.clone().unwrap_or_default());
 
         Ok(FirewallApplyResult {
             applied: true,
@@ -1075,7 +1114,7 @@ impl FirewallManager {
             move || detect_ssh_with_source(&probe_dir)
         })
         .await
-            .map(|(_, _, auth)| ssh_auth_key_only(auth.as_ref()))
+            .map(|d| ssh_auth_key_only(d.auth.as_ref()))
             .unwrap_or(false);
         let mut rt = self.runtime.lock().await;
         if let Some(pending) = rt.pending.take() {
@@ -1100,11 +1139,13 @@ impl FirewallManager {
                 },
                 cleanup_warning,
             ]);
-            if let Some(w) = warning {
-                rt.last_error = w;
-            } else if !rt.last_error.contains("存量连接")
-                && !rt.last_error.contains("解析为空")
-            {
+            // Only the error portion (unresolved sources,
+            // conntrack cleanup) stays in last_error; risk
+            // warnings are the panel's structured warning set.
+            let errors = error_only_text(&warning.unwrap_or_default());
+            if !errors.is_empty() {
+                rt.last_error = errors;
+            } else if error_only_text(&rt.last_error).is_empty() {
                 rt.last_error.clear();
             }
         }
@@ -1150,7 +1191,10 @@ impl FirewallManager {
             pending.abort_handle.abort();
         }
         if let Some(w) = cleanup_warning {
-            rt.last_error = w;
+            let errors = error_only_text(&w);
+            if !errors.is_empty() {
+                rt.last_error = errors;
+            }
         }
         drop(rt);
         self.arm_reaper_for_confirmed().await;
@@ -1361,7 +1405,10 @@ esac
         // Flows established while the external firewall was in charge
         // must not bypass flyx_fw drop rules after takeover.
         if let Some(w) = self.cleanup_new_drop_flows(None, &confirmed_plan).await {
-            self.runtime.lock().await.last_error = w;
+            let errors = error_only_text(&w);
+            if !errors.is_empty() {
+                self.runtime.lock().await.last_error = errors;
+            }
         }
 
         drop(_guard);
@@ -1532,6 +1579,16 @@ esac
         rt.last_error.clear();
         Ok(())
     }
+}
+
+/// The error-only portion of a warning text for `last_error`:
+/// standing risk warnings and notices no longer ride
+/// `last_error` (they rendered as a red error box and a
+/// permanent node-list badge); unresolved sources and
+/// conntrack-cleanup failures are errors and stay. The full
+/// warning text still returns in the apply result.
+fn error_only_text(warning: &str) -> String {
+    partition_firewall_segments(warning).0.join("；")
 }
 
 fn join_warnings_opt(parts: &[Option<String>]) -> Option<String> {
@@ -2227,49 +2284,97 @@ fn next_temporary_expiry(plan: &FirewallPlan) -> Option<i64> {
         .min()
 }
 
-fn detect_ssh_with_source(probe_dir: &Path) -> (Vec<u16>, String, Option<SshAuthProbe>) {
+/// Result of one SSH detection pass: ports (+source), the
+/// sshd auth verdict (+where it came from), and why `sshd -T`
+/// failed when it did. The probe error is reported even when
+/// the config fallback still determined auth, so the panel
+/// can show both facts instead of a generic unknown.
+struct SshDetection {
+    ports: Vec<u16>,
+    ports_source: String,
+    auth: Option<SshAuthProbe>,
+    auth_source: String,
+    probe_error: Option<SshAuthProbeError>,
+}
+
+impl Default for SshDetection {
+    fn default() -> Self {
+        Self {
+            ports: vec![22],
+            ports_source: "default".to_string(),
+            auth: None,
+            auth_source: String::new(),
+            probe_error: None,
+        }
+    }
+}
+
+/// One `sshd -T` attempt: stdout on success, classified
+/// failure otherwise. stderr is captured, never swallowed —
+/// it is the only evidence distinguishing a missing privsep
+/// directory from a broken config from a host-key problem.
+fn run_sshd_t(probe_key: Option<&Path>) -> Result<String, SshAuthProbeError> {
+    let Some(mut cmd) = crate::privs::helper_std("sshd", crate::privs::MASK_NONE) else {
+        return Err(SshAuthProbeError::new(
+            "sshd_not_found",
+            "sshd 不在可信目录（/usr/sbin:/usr/bin:/sbin:/bin）中，未找到 OpenSSH 服务端（或其安装位置不受信任，拒绝经 PATH 执行）"
+                .to_string(),
+        ));
+    };
+    cmd.args(["-T", "-f", "/etc/ssh/sshd_config"]);
+    if let Some(key) = probe_key {
+        cmd.arg("-h").arg(key);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+        Ok(out) => Err(classify_sshd_t_failure(&String::from_utf8_lossy(
+            &out.stderr,
+        ))),
+        Err(e) => Err(SshAuthProbeError::new(
+            "spawn_failed",
+            format!("sshd -T 无法启动: {e}"),
+        )),
+    }
+}
+
+fn detect_ssh_with_source(probe_dir: &Path) -> SshDetection {
     // 0. `sshd -T` effective config. May fail as the non-root
-    // agent (host keys / privilege-separation dir); the
-    // config-file and socket parses below are the fallback.
-    // The auth probe comes from the same output: when sshd -T
-    // cannot run, auth stays unknown (None) — global config
-    // files are not parsed for auth, because Include/Match/
-    // default resolution is exactly what sshd -T exists to
-    // settle, and a wrong key-only guess would silence a real
-    // warning. The one exception is a `Match`-block password
-    // enable, which sshd -T without a connection spec cannot
-    // see at all: that is scanned from the config files and
-    // forces password-enabled (never key-only, never manually
-    // confirmable).
+    // agent (host keys / privilege-separation dir / config
+    // permissions); the config-file resolution below is the
+    // fallback for auth, the config-file/socket parses for
+    // ports. Every failure is classified from stderr and
+    // reported — a same-version agent must never leave the
+    // panel guessing between "old agent" and a concrete cause
+    // like the missing /run/sshd on old OpenSSH.
     let mut sshd_t: Option<Vec<u16>> = None;
     let mut ssh_auth: Option<SshAuthProbe> = None;
+    let mut auth_source = String::new();
+    let mut probe_error: Option<SshAuthProbeError> = None;
     // Plain `sshd -T` first (root agent: real host keys load).
     // As the canonical non-root agent it always fails with
     // "no hostkeys available" (host keys are 0600 root), which
     // would make auth detection permanently unknown; retry
     // with a throwaway probe host key (`-h` overrides the
     // configured HostKey list for this print-only run, the
-    // auth/port output is unaffected).
+    // auth/port output is unaffected). The plain failure is
+    // expected in that shape and is not reported when the
+    // retry succeeds; when both fail, the retry's stderr is
+    // the diagnostic one (host keys already taken care of).
     let mut sshd_t_output: Option<String> = None;
-    if let Some(mut cmd) = crate::privs::helper_std("sshd", crate::privs::MASK_NONE) {
-        if let Ok(out) = cmd.args(["-T", "-f", "/etc/ssh/sshd_config"]).output() {
-            if out.status.success() {
-                sshd_t_output = Some(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
-        }
-    }
-    if sshd_t_output.is_none() {
-        if let Some(probe_key) = ensure_sshd_probe_hostkey(probe_dir) {
-            if let Some(mut cmd) = crate::privs::helper_std("sshd", crate::privs::MASK_NONE) {
-                if let Ok(out) = cmd
-                    .args(["-T", "-f", "/etc/ssh/sshd_config", "-h"])
-                    .arg(&probe_key)
-                    .output()
-                {
-                    if out.status.success() {
-                        sshd_t_output =
-                            Some(String::from_utf8_lossy(&out.stdout).into_owned());
-                    }
+    match run_sshd_t(None) {
+        Ok(text) => sshd_t_output = Some(text),
+        Err(plain_err) => {
+            if plain_err.code == "sshd_not_found" || plain_err.code == "spawn_failed" {
+                probe_error = Some(plain_err);
+            } else {
+                match ensure_sshd_probe_hostkey(probe_dir) {
+                    Ok(probe_key) => match run_sshd_t(Some(&probe_key)) {
+                        Ok(text) => sshd_t_output = Some(text),
+                        Err(retry_err) => probe_error = Some(retry_err),
+                    },
+                    Err(key_err) => probe_error = Some(key_err),
                 }
             }
         }
@@ -2277,17 +2382,52 @@ fn detect_ssh_with_source(probe_dir: &Path) -> (Vec<u16>, String, Option<SshAuth
     if let Some(text) = &sshd_t_output {
         sshd_t = Some(parse_sshd_t_ports(text));
         ssh_auth = parse_sshd_t_ssh_auth(text);
+        if ssh_auth.is_some() {
+            auth_source = "sshd -T".to_string();
+        } else {
+            // sshd -T ran but printed no auth keys (ancient
+            // sshd?): fall through to config resolution.
+            probe_error = Some(SshAuthProbeError::new(
+                "unknown",
+                "sshd -T 输出缺少认证方式字段（passwordauthentication 等），无法据此判定"
+                    .to_string(),
+            ));
+        }
     }
-    // 1. sshd_config + sshd_config.d/*.conf + Include targets:
-    // Match-password scan always, port fallback union when
-    // sshd -T gave nothing.
+    // 1. Config files. When sshd -T determined auth, scan for
+    // Match-block password enables it cannot see. When it
+    // could not, resolve auth from the config chain itself
+    // (Include inline order, first value wins, defaults yes)
+    // — strictly the files sshd would read, so a stale
+    // non-included drop-in cannot fabricate or veto a verdict.
     let config_files = collect_sshd_config_files();
-    if config_files.iter().any(|(content, in_match)| {
-        scan_sshd_config_match_password(content, *in_match).match_password_enabled
-    }) {
-        let mut auth = ssh_auth.unwrap_or_default();
-        auth.password_authentication = Some(true);
-        ssh_auth = Some(auth);
+    if ssh_auth.is_some() {
+        if config_files.iter().any(|(content, in_match)| {
+            scan_sshd_config_match_password(content, *in_match).match_password_enabled
+        }) {
+            let mut auth = ssh_auth.unwrap_or_default();
+            auth.password_authentication = Some(true);
+            ssh_auth = Some(auth);
+        }
+    } else {
+        let segments = collect_sshd_config_auth_segments();
+        let outcome = resolve_sshd_config_auth(&segments);
+        match outcome.auth {
+            Some(auth) => {
+                ssh_auth = Some(auth);
+                auth_source = "config".to_string();
+            }
+            None if outcome.match_password_enabled => {
+                // A readable Match enable proves a password
+                // path even when the rest is undeterminable.
+                ssh_auth = Some(SshAuthProbe {
+                    password_authentication: Some(true),
+                    ..Default::default()
+                });
+                auth_source = "config".to_string();
+            }
+            None => {}
+        }
     }
     let mut config_ports = BTreeSet::new();
     if sshd_t.as_ref().is_none_or(|v| v.is_empty()) {
@@ -2315,7 +2455,13 @@ fn detect_ssh_with_source(probe_dir: &Path) -> (Vec<u16>, String, Option<SshAuth
         config_ports.into_iter().collect(),
         socket_ports,
     );
-    (ports, source, ssh_auth)
+    SshDetection {
+        ports,
+        ports_source: source,
+        auth: ssh_auth,
+        auth_source,
+        probe_error,
+    }
 }
 
 /// Throwaway host key used only so a non-root agent can run
@@ -2323,32 +2469,254 @@ fn detect_ssh_with_source(probe_dir: &Path) -> (Vec<u16>, String, Option<SshAuth
 /// once into the agent data dir (0600, agent-owned, clearly
 /// named/commented as a probe key — the real sshd never loads
 /// it); reused afterwards. Serialized in-process so parallel
-/// probes cannot race ssh-keygen's overwrite prompt.
-fn ensure_sshd_probe_hostkey(dir: &Path) -> Option<PathBuf> {
+/// probes cannot race ssh-keygen's overwrite prompt. Failure
+/// carries its concrete reason for the panel instead of a
+/// silent unknown.
+fn ensure_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeError> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fail = |message: String| SshAuthProbeError::new("probe_key_failed", message);
     let path = dir.join("sshd-probe-hostkey");
     if path.is_file() {
-        return Some(path);
+        return Ok(path);
     }
-    std::fs::create_dir_all(dir).ok()?;
-    let mut cmd = crate::privs::helper_std("ssh-keygen", crate::privs::MASK_NONE)?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        fail(format!(
+            "无法创建 agent 数据目录 {} 以生成 sshd 探针 host key: {e}",
+            dir.display()
+        ))
+    })?;
+    let Some(mut cmd) = crate::privs::helper_std("ssh-keygen", crate::privs::MASK_NONE) else {
+        return Err(fail(
+            "ssh-keygen 不在可信目录（/usr/sbin:/usr/bin:/sbin:/bin）中，无法生成 sshd 探针 host key，非 root agent 因此跑不了 sshd -T"
+                .to_string(),
+        ));
+    };
     let out = cmd
         .args(["-t", "ed25519", "-N", "", "-q", "-C"])
         .arg("flyx sshd -T probe key (not a real host key)")
         .arg("-f")
         .arg(&path)
         .output()
-        .ok()?;
+        .map_err(|e| fail(format!("ssh-keygen 无法启动，探针 host key 生成失败: {e}")))?;
     if !out.status.success() || !path.is_file() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let excerpt: String = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ")
+            .chars()
+            .take(200)
+            .collect();
+        return Err(fail(format!(
+            "ssh-keygen 生成 sshd 探针 host key 失败（{}）{}",
+            out.status,
+            if excerpt.is_empty() {
+                String::new()
+            } else {
+                format!(": {excerpt}")
+            }
+        )));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
-    Some(path)
+    Ok(path)
+}
+
+/// Ordered sshd config segments for the auth fallback: the
+/// main config with `Include` directives expanded inline
+/// (relative patterns resolve under `/etc/ssh`, filename globs
+/// expand sorted, as sshd does). Unlike the port/Match union
+/// scan, only files sshd would actually read participate, in
+/// first-obtained-value order. A literal Include target or
+/// glob hit that cannot be read, an include cycle, or a
+/// bound overflow becomes an `Unreadable` segment, which
+/// makes the verdict unknown rather than guessed. A glob
+/// matching nothing (empty sshd_config.d) is normal and
+/// contributes nothing.
+fn collect_sshd_config_auth_segments() -> Vec<SshdConfigSegment> {
+    let mut segments = Vec::new();
+    let mut stack: Vec<PathBuf> = Vec::new();
+    walk_sshd_config_file(
+        Path::new("/etc/ssh/sshd_config"),
+        false,
+        0,
+        &mut stack,
+        &mut segments,
+    );
+    segments
+}
+
+fn walk_sshd_config_file(
+    path: &Path,
+    initial_in_match: bool,
+    depth: usize,
+    stack: &mut Vec<PathBuf>,
+    segments: &mut Vec<SshdConfigSegment>,
+) {
+    const MAX_DEPTH: usize = 8;
+    const MAX_SEGMENTS: usize = 128;
+    const MAX_FILE_BYTES: u64 = 1024 * 1024;
+    let unreadable = |segments: &mut Vec<SshdConfigSegment>| {
+        segments.push(SshdConfigSegment::Unreadable {
+            path: path.display().to_string(),
+        });
+    };
+    if depth > MAX_DEPTH || segments.len() >= MAX_SEGMENTS {
+        unreadable(segments);
+        return;
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if stack.contains(&canonical) {
+        unreadable(segments);
+        return;
+    }
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+        unreadable(segments);
+        return;
+    }
+    let Ok(content) = std::fs::read_to_string(path) else {
+        unreadable(segments);
+        return;
+    };
+    let start_len = segments.len();
+    stack.push(canonical);
+    // Accumulate text chunks between Include directives so
+    // segment order is exact inline order. `chunk_in_match`
+    // is the Match context at the chunk's first line; an
+    // included file inherits the context at its Include point
+    // and its own Match blocks do not leak back to the parent.
+    let mut chunk = String::new();
+    let mut chunk_in_match = initial_in_match;
+    let mut in_match = initial_in_match;
+    for line in content.lines() {
+        let directive = flyx_common::firewall::split_sshd_directive(line);
+        match directive.as_ref().map(|(k, v)| (k.as_str(), v.as_str())) {
+            Some(("include", patterns)) => {
+                if !chunk.trim().is_empty() {
+                    segments.push(SshdConfigSegment::Text {
+                        content: std::mem::take(&mut chunk),
+                        initial_in_match: chunk_in_match,
+                    });
+                } else {
+                    chunk.clear();
+                }
+                for pattern in patterns.split_whitespace() {
+                    expand_sshd_include_for_auth(
+                        pattern,
+                        in_match,
+                        depth,
+                        stack,
+                        segments,
+                    );
+                }
+                chunk_in_match = in_match;
+            }
+            Some(("match", value)) => {
+                in_match = !value.trim().eq_ignore_ascii_case("all");
+                chunk.push_str(line);
+                chunk.push('\n');
+            }
+            _ => {
+                chunk.push_str(line);
+                chunk.push('\n');
+            }
+        }
+        if segments.len() >= MAX_SEGMENTS {
+            // Truncated chain: undeterminable, never judged
+            // from a partial read.
+            segments.push(SshdConfigSegment::Unreadable {
+                path: path.display().to_string(),
+            });
+            break;
+        }
+    }
+    if !chunk.trim().is_empty() {
+        segments.push(SshdConfigSegment::Text {
+            content: chunk,
+            initial_in_match: chunk_in_match,
+        });
+    } else if segments.len() == start_len {
+        // Readable but empty/comment-only file: still a
+        // determined segment (sshd defaults apply), not an
+        // unreadable chain.
+        segments.push(SshdConfigSegment::Text {
+            content: String::new(),
+            initial_in_match,
+        });
+    }
+    stack.pop();
+}
+
+fn expand_sshd_include_for_auth(
+    pattern: &str,
+    in_match: bool,
+    depth: usize,
+    stack: &mut Vec<PathBuf>,
+    segments: &mut Vec<SshdConfigSegment>,
+) {
+    let path = if Path::new(pattern).is_absolute() {
+        PathBuf::from(pattern)
+    } else {
+        Path::new("/etc/ssh").join(pattern)
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        segments.push(SshdConfigSegment::Unreadable {
+            path: pattern.to_string(),
+        });
+        return;
+    };
+    if !name.contains(['*', '?']) {
+        // Literal target: sshd reads it if present; missing or
+        // unreadable is undeterminable here (the file might
+        // carry the auth directives), never silently skipped.
+        walk_sshd_config_file(&path, in_match, depth + 1, stack, segments);
+        return;
+    }
+    let Some(dir) = path.parent() else {
+        segments.push(SshdConfigSegment::Unreadable {
+            path: pattern.to_string(),
+        });
+        return;
+    };
+    if dir.to_string_lossy().contains(['*', '?']) {
+        // Glob in a directory component: sshd's glob(3) would
+        // expand it; this walker cannot, so the chain is
+        // undeterminable rather than partially read.
+        segments.push(SshdConfigSegment::Unreadable {
+            path: pattern.to_string(),
+        });
+        return;
+    }
+    match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            let mut hits: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| wildcard_match(name, n))
+                })
+                .collect();
+            hits.sort();
+            for hit in hits {
+                walk_sshd_config_file(&hit, in_match, depth + 1, stack, segments);
+            }
+        }
+        // A nonexistent include directory matches nothing,
+        // exactly like sshd's glob; other errors (permission)
+        // leave the chain undeterminable.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => segments.push(SshdConfigSegment::Unreadable {
+            path: pattern.to_string(),
+        }),
+    }
 }
 
 /// sshd_config files reachable from the system config: the
@@ -2667,6 +3035,151 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sshd_config_auth_segments_inline_include_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-sshd-auth-segments-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let drop = dir.join("sshd_config.d");
+        std::fs::create_dir_all(&drop).unwrap();
+        // Drop-in sorts first and disables password login; the
+        // main file's later `yes` must lose (first value wins).
+        std::fs::write(
+            drop.join("10-key-only.conf"),
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+        )
+        .unwrap();
+        std::fs::write(drop.join("20-later.conf"), "PasswordAuthentication yes\n").unwrap();
+        let main = dir.join("sshd_config");
+        std::fs::write(
+            &main,
+            format!(
+                "Include {}/*.conf\nPasswordAuthentication yes\nKbdInteractiveAuthentication yes\n",
+                drop.display()
+            ),
+        )
+        .unwrap();
+        let mut segments = Vec::new();
+        let mut stack = Vec::new();
+        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        let outcome = resolve_sshd_config_auth(&segments);
+        assert!(
+            flyx_common::firewall::ssh_auth_key_only(outcome.auth.as_ref()),
+            "{segments:?} -> {outcome:?}"
+        );
+
+        // Include in the middle: directives before it win over
+        // the included file, directives after it lose to it.
+        std::fs::write(
+            &main,
+            format!(
+                "PasswordAuthentication yes\nInclude {}\nKbdInteractiveAuthentication yes\n",
+                drop.join("10-key-only.conf").display()
+            ),
+        )
+        .unwrap();
+        let mut segments = Vec::new();
+        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        let auth = resolve_sshd_config_auth(&segments).auth.unwrap();
+        assert_eq!(auth.password_authentication, Some(true));
+        assert_eq!(auth.kbd_interactive_authentication, Some(false));
+
+        // Missing literal Include target: undeterminable.
+        std::fs::write(
+            &main,
+            format!(
+                "Include {}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+                dir.join("nope.conf").display()
+            ),
+        )
+        .unwrap();
+        let mut segments = Vec::new();
+        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        assert!(resolve_sshd_config_auth(&segments).auth.is_none(), "{segments:?}");
+
+        // Glob matching nothing is normal (empty drop-in dir).
+        let empty = dir.join("empty.d");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(
+            &main,
+            format!(
+                "Include {}/*.conf\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+                empty.display()
+            ),
+        )
+        .unwrap();
+        let mut segments = Vec::new();
+        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        assert!(
+            flyx_common::firewall::ssh_auth_key_only(
+                resolve_sshd_config_auth(&segments).auth.as_ref()
+            ),
+            "{segments:?}"
+        );
+
+        // Include cycle: undeterminable, no infinite loop.
+        let a = dir.join("a.conf");
+        std::fs::write(&a, format!("Include {}\n", a.display())).unwrap();
+        std::fs::write(&main, format!("Include {}\n", a.display())).unwrap();
+        let mut segments = Vec::new();
+        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        assert!(resolve_sshd_config_auth(&segments).auth.is_none(), "{segments:?}");
+
+        // Include inside a Match block: included password
+        // enable is conditional and forces password-enabled.
+        std::fs::write(
+            drop.join("match.conf"),
+            "PasswordAuthentication yes\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main,
+            format!(
+                "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch User admin\nInclude {}\n",
+                drop.join("match.conf").display()
+            ),
+        )
+        .unwrap();
+        let mut segments = Vec::new();
+        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        let outcome = resolve_sshd_config_auth(&segments);
+        assert!(outcome.match_password_enabled, "{segments:?}");
+        assert_eq!(outcome.auth.unwrap().password_authentication, Some(true));
+
+        // Empty main config: determined defaults (password on).
+        std::fs::write(&main, "").unwrap();
+        let mut segments = Vec::new();
+        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        let auth = resolve_sshd_config_auth(&segments).auth.unwrap();
+        assert_eq!(auth.password_authentication, Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sshd_probe_hostkey_failure_carries_reason() {
+        // A regular file where the data dir should be makes
+        // create_dir_all fail deterministically.
+        let file = std::env::temp_dir().join(format!(
+            "flyx-sshd-probe-notdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&file, b"x").unwrap();
+        let err = ensure_sshd_probe_hostkey(&file.join("sub")).unwrap_err();
+        assert_eq!(err.code, "probe_key_failed");
+        assert!(err.message.contains("探针 host key"), "{}", err.message);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
