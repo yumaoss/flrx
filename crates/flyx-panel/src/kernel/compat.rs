@@ -267,16 +267,51 @@ pub enum VersionGate {
 /// `upstream_prerelease` carries the GitHub release `prerelease`
 /// flag when the version came from release resolution — a tag can
 /// be a prerelease without a semver suffix. `None` means the flag
-/// is unknown (covered pin with no persisted marker and the
-/// release lookup failed / carried no flag): unknown is never
-/// read as "not a prerelease", it needs explicit confirmation
-/// like a known prerelease, with wording that says so.
+/// is unknown (the release document carried no bool flag):
+/// unknown is never read as "not a prerelease", it needs explicit
+/// confirmation like a known prerelease, with wording that says
+/// so. The covered-pin install path is the one exception — see
+/// `evaluate_version_covered_pin`.
 pub fn evaluate_version(
     kernel_type: &str,
     version: &str,
     upstream_prerelease: Option<bool>,
 ) -> VersionGate {
-    evaluate_with_rule(compat_rule(kernel_type), kernel_type, version, upstream_prerelease)
+    evaluate_with_rule(
+        compat_rule(kernel_type),
+        kernel_type,
+        version,
+        upstream_prerelease,
+        true,
+    )
+}
+
+/// Install gate for a concrete version whose hashes are already
+/// covered by an admin pin (`kernel_sha256_overrides` covers every
+/// arch). Writing that pin is itself an explicit trust decision
+/// for exactly this version, so when the upstream prerelease flag
+/// could not be learned (no persisted marker and the best-effort
+/// release lookup failed / carried no flag — offline panel, GitHub
+/// rate limit, custom/mirror pin), `None` does not add a
+/// confirmation reason: a normal in-range manual-pin install must
+/// keep working offline instead of being hard-refused by a lookup
+/// it never needed. Everything locally knowable still gates
+/// exactly as in `evaluate_version`: a *known* upstream prerelease
+/// (`Some(true)`, persisted marker or freshly learned), a semver
+/// prerelease suffix, and over-verified-maximum need explicit
+/// confirmation; below-minimum and known-bad stay hard-blocked.
+pub fn evaluate_version_covered_pin(
+    kernel_type: &str,
+    version: &str,
+    upstream_prerelease: Option<bool>,
+) -> VersionGate {
+    evaluate_with_rule(
+        compat_rule(kernel_type),
+        kernel_type,
+        version,
+        upstream_prerelease,
+        false,
+    )
 }
 
 fn evaluate_with_rule(
@@ -284,6 +319,7 @@ fn evaluate_with_rule(
     kernel_type: &str,
     version: &str,
     upstream_prerelease: Option<bool>,
+    unknown_flag_needs_confirm: bool,
 ) -> VersionGate {
     let Some(rule) = rule else {
         return VersionGate::Unknown;
@@ -324,9 +360,9 @@ fn evaluate_with_rule(
         reasons.push(format!(
             "{name} {shown} 是预发布版（prerelease），未经正式版验证"
         ));
-    } else if upstream_prerelease.is_none() {
+    } else if upstream_prerelease.is_none() && unknown_flag_needs_confirm {
         reasons.push(format!(
-            "无法确认 {name} {shown} 是否为上游预发布版（prerelease 标志未知：已有 pin 但无已记录标志且官方 Release 查询未果），按预发布版口径需显式确认"
+            "无法确认 {name} {shown} 是否为上游预发布版（prerelease 标志未知：官方 Release 未携带该标志），按预发布版口径需显式确认"
         ));
     }
     if reasons.is_empty() {
@@ -353,8 +389,9 @@ fn evaluate_with_rule(
 /// (kernel::kernel_prerelease_flag == Some(true)): a no-suffix
 /// upstream prerelease the panel has resolved before blocks sync
 /// like a semver prerelease. An unknown flag does not block sync
-/// (every stock row would stop); the install gate is where
-/// unknown fails closed into a confirmation prompt.
+/// (every stock row would stop); at install time a known flag
+/// gates, and an unknown flag gates too unless the version is
+/// covered by an admin pin (explicit trust, works offline).
 pub fn sync_gate_reason(
     kernel_type: &str,
     version: &str,
@@ -493,15 +530,53 @@ mod tests {
             VersionGate::NeedsConfirm(_)
         ));
         assert_eq!(evaluate_version("singbox", "latest", Some(false)), VersionGate::Unknown);
-        // Unknown upstream flag (covered pin, no marker, lookup
-        // failed) is never read as "not a prerelease": it needs
-        // confirmation and says the flag is unknown.
+        // Unknown upstream flag on the non-covered path (release
+        // document carried no bool flag) is never read as "not a
+        // prerelease": it needs confirmation and says so.
         match evaluate_version("xray", "26.12.22", None) {
             VersionGate::NeedsConfirm(reasons) => {
                 assert!(reasons.join("；").contains("prerelease 标志未知"), "{reasons:?}")
             }
             other => panic!("unknown flag must need confirm, got {other:?}"),
         }
+        // Covered admin pin + unknown flag (offline / lookup
+        // failed): the pin is explicit trust for this version, so
+        // an in-range install is not refused for a flag it could
+        // not learn. Regression: xray 26.5.9 manual-pin installs
+        // (integration tests, offline panels) died NEEDS_CONFIRM.
+        assert_eq!(
+            evaluate_version_covered_pin("xray", "26.5.9", None),
+            VersionGate::Allow
+        );
+        assert_eq!(
+            evaluate_version_covered_pin("singbox", "1.14.9", None),
+            VersionGate::Allow
+        );
+        // But a *known* prerelease is never waved through by the
+        // pin, and locally knowable risks still gate/block.
+        assert!(matches!(
+            evaluate_version_covered_pin("xray", "26.12.22", Some(true)),
+            VersionGate::NeedsConfirm(_)
+        ));
+        assert_eq!(
+            evaluate_version_covered_pin("xray", "26.12.22", Some(false)),
+            VersionGate::Allow
+        );
+        match evaluate_version_covered_pin("xray", "26.13.0", None) {
+            VersionGate::NeedsConfirm(reasons) => {
+                assert_eq!(reasons.len(), 1, "{reasons:?}");
+                assert!(reasons[0].contains("超过已验证最高版本线"), "{reasons:?}")
+            }
+            other => panic!("over-max covered pin must need confirm, got {other:?}"),
+        }
+        assert!(matches!(
+            evaluate_version_covered_pin("singbox", "1.14.0-beta.1", None),
+            VersionGate::NeedsConfirm(_)
+        ));
+        assert!(matches!(
+            evaluate_version_covered_pin("xray", "26.5.8", None),
+            VersionGate::Blocked(_)
+        ));
         // A semver prerelease stays a known prerelease even when
         // the upstream flag is unknown (no double wording).
         match evaluate_version("singbox", "1.14.0-beta.1", None) {
@@ -527,7 +602,7 @@ mod tests {
             block: &[("1.13.0", "1.13.5", "test bad range")],
         };
         assert!(matches!(
-            evaluate_with_rule(Some(rule), "singbox", "1.13.3", Some(false)),
+            evaluate_with_rule(Some(rule), "singbox", "1.13.3", Some(false), true),
             VersionGate::Blocked(_)
         ));
         let rule = CompatRule {
@@ -536,7 +611,7 @@ mod tests {
             block: &[("1.13.0", "1.13.5", "test bad range")],
         };
         assert_eq!(
-            evaluate_with_rule(Some(rule), "singbox", "1.13.6", Some(false)),
+            evaluate_with_rule(Some(rule), "singbox", "1.13.6", Some(false), true),
             VersionGate::Allow
         );
     }

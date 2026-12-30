@@ -60,8 +60,9 @@ fn kernel_admin_denied(auth: &Option<Extension<AuthUser>>) -> Option<ApiResult> 
 
 /// Persisted upstream prerelease marker for one version, as the
 /// sync/display gates consume it: only a known `true` counts
-/// (unknown does not block stock sync; the install gate is where
-/// unknown fails closed).
+/// (unknown does not block stock sync; at install time a known
+/// prerelease gates, an unknown flag gates only without an
+/// admin covered pin).
 fn known_upstream_prerelease(flags_json: &str, kernel_type: &str, version: &str) -> bool {
     crate::kernel::kernel_prerelease_flag(flags_json, kernel_type, version) == Some(true)
 }
@@ -237,10 +238,12 @@ fn valid_kernel_version(version: &str) -> bool {
 /// Covered-pin decision for a concrete version: `None` = pin
 /// does not cover every arch (resolve via GitHub), `Some(Some(
 /// flag))` = covered with a persisted prerelease marker (stay
-/// offline), `Some(None)` = covered but flag unknown (learn it
-/// from the release; never assume formal). Regression guard:
-/// this used to return flag=false for every covered pin,
-/// bypassing the prerelease confirm gate for no-suffix tags.
+/// offline), `Some(None)` = covered but flag unknown (best-effort
+/// learn it from the release; if that fails the admin pin itself
+/// is the explicit trust — see `resolve_and_pin_kernel`).
+/// Regression guard: this used to return flag=false for every
+/// covered pin, bypassing the prerelease confirm gate for
+/// no-suffix tags whose marker was already known.
 fn covered_pin_flag(
     overrides_json: &str,
     flags_json: &str,
@@ -267,26 +270,78 @@ fn covered_pin_flag(
     ))
 }
 
-/// Resolve a version against the official release. Returns the
-/// concrete version, the upstream prerelease flag (`None` =
-/// unknown, never read as not-a-prerelease), and the release
-/// digests still to pin — pinning is deliberately deferred to
-/// `pin_kernel_hashes`, which the install path calls only AFTER
-/// the version-compat gate passes. Pinning first would let a
-/// NEEDS_CONFIRM answer be bypassed by resubmitting the resolved
-/// concrete version: the covered-pin fast path below cannot see
-/// the upstream prerelease flag of a tag without a semver suffix
-/// unless the flag was persisted with the pin
-/// (KERNEL_PRERELEASE_FLAGS_KEY). Covered pin + known flag stays
-/// offline; covered pin + unknown flag consults the release to
-/// learn it, and a failed lookup returns unknown so the gate
-/// fails closed into a confirmation prompt instead of assuming
-/// a formal release.
+/// Outcome of resolving an install request to a concrete version.
+struct ResolvedKernel {
+    version: String,
+    /// Upstream prerelease flag; `None` = unknown (never read as
+    /// "not a prerelease" by the non-covered gate).
+    upstream_prerelease: Option<bool>,
+    /// Release digests still to pin — pinning is deliberately
+    /// deferred to `pin_kernel_hashes`, which the install path
+    /// calls only AFTER the version-compat gate passes. Pinning
+    /// first would let a NEEDS_CONFIRM answer be bypassed by
+    /// resubmitting the resolved concrete version.
+    pending_pin: Option<serde_json::Map<String, Value>>,
+    /// Hashes already covered by an admin pin for every arch.
+    /// The install gate treats an *unknown* flag differently on
+    /// this path (`compat::evaluate_version_covered_pin`).
+    covered_pin: bool,
+}
+
+/// Prerelease flag learned from a fetched release document, but
+/// only when the document is for exactly the requested version:
+/// a renamed/redirected tag or a missing/non-bool flag is
+/// unknown (`None`), never formal.
+fn learned_prerelease_flag(release: &Value, version: &str) -> Option<bool> {
+    let tag = release.get("tag_name").and_then(|v| v.as_str())?;
+    if tag.trim_start_matches('v') != version.trim().trim_start_matches('v') {
+        return None;
+    }
+    release.get("prerelease").and_then(|v| v.as_bool())
+}
+
+/// Persist a learned upstream prerelease flag so later covered-pin
+/// installs and the sync/display gates read it offline.
+fn persist_prerelease_marker(
+    state: &AppState,
+    kernel_type: &str,
+    version: &str,
+    flag: bool,
+) -> Result<(), String> {
+    let conn = state.db.get().map_err(|_| "数据库错误".to_string())?;
+    let existing_flags =
+        crate::db::get_config_value(&conn, crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY)
+            .unwrap_or_default();
+    let merged =
+        crate::kernel::merge_kernel_prerelease_flag(&existing_flags, kernel_type, version, flag)?;
+    crate::db::set_config_value(&conn, crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY, &merged)
+        .map_err(|e| e.to_string())
+}
+
+/// Resolve a version against the official release.
+///
+/// Covered admin pin (concrete version, every arch pinned): the
+/// pin is authoritative — digests are NOT re-compared against
+/// the official release (custom/mirror builds pin hashes that
+/// legitimately differ, and the agent verifies the download
+/// against the pin), and a normal install must keep working
+/// offline. The prerelease flag comes from the persisted marker
+/// when present (known prerelease still gates); with no marker
+/// it is learned best-effort from the release (short timeout,
+/// flag only) and persisted. Learned `true` gates like any known
+/// prerelease; a failed/mismatched/flagless lookup leaves the
+/// flag unknown and the install gate falls back to the admin
+/// pin as explicit trust for this version instead of hard-
+/// refusing a normal in-range install for being offline.
+///
+/// Not covered: resolve via GitHub as before; lookup failure is
+/// an error (nothing pinned to fall back to) and a release
+/// document without a bool flag stays unknown-needs-confirm.
 async fn resolve_and_pin_kernel(
     state: &AppState,
     kernel_type: &str,
     version: &str,
-) -> Result<(String, Option<bool>, Option<serde_json::Map<String, Value>>), String> {
+) -> Result<ResolvedKernel, String> {
     let (repo, assets): (&str, Vec<(&str, String)>) = match kernel_type {
         "xray" => (
             "XTLS/Xray-core",
@@ -313,75 +368,112 @@ async fn resolve_and_pin_kernel(
         // pinned default so the agent receives a concrete version
         // (it rejects unresolved "latest" at install time).
         "snell" if version.trim().is_empty() || version.trim() == "latest" => {
-            return Ok(("5.0.1".to_string(), Some(false), None));
+            return Ok(ResolvedKernel {
+                version: "5.0.1".to_string(),
+                upstream_prerelease: Some(false),
+                pending_pin: None,
+                covered_pin: false,
+            });
         }
         // Snell concrete versions are catalog-pinned (no GitHub
         // release flag exists to learn); unknown kernel types are
         // refused by the install handler before this runs, and
         // their flag is honestly unknown.
         _ => {
-            return Ok((
-                version.to_string(),
-                (kernel_type == "snell").then_some(false),
-                None,
-            ))
+            return Ok(ResolvedKernel {
+                version: version.to_string(),
+                upstream_prerelease: (kernel_type == "snell").then_some(false),
+                pending_pin: None,
+                covered_pin: false,
+            })
         }
     };
     let want_latest = version.trim().is_empty() || version.trim() == "latest";
-    let mut covered_version: Option<String> = None;
     if !want_latest {
-        // Concrete version already pinned by admin overrides: no
-        // need to consult GitHub for digests (also keeps installs
-        // working offline and respects intentionally pinned
-        // hashes) — but the prerelease flag must come from the
-        // persisted marker, never assumed. Unknown flag falls
-        // through to the release lookup below to learn it.
         let ver = version.trim().trim_start_matches('v');
-        if let Ok(conn) = state.db.get() {
+        let covered = state.db.get().ok().and_then(|conn| {
             let existing =
                 crate::db::get_config_value(&conn, crate::kernel::KERNEL_SHA256_OVERRIDES_KEY)
                     .unwrap_or_default();
             let flags =
                 crate::db::get_config_value(&conn, crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY)
                     .unwrap_or_default();
-            match covered_pin_flag(&existing, &flags, kernel_type, ver, &assets) {
-                Some(Some(flag)) => return Ok((ver.to_string(), Some(flag), None)),
-                Some(None) => covered_version = Some(ver.to_string()),
-                None => {}
-            }
+            covered_pin_flag(&existing, &flags, kernel_type, ver, &assets)
+        });
+        if let Some(known_flag) = covered {
+            let upstream_prerelease = match known_flag {
+                Some(flag) => Some(flag),
+                None => {
+                    // Best-effort flag learning only: any failure
+                    // (offline, rate limit, mismatched tag, no
+                    // bool flag) leaves the flag unknown and the
+                    // covered-pin gate decides on the admin pin.
+                    match fetch_github_release(kernel_type, repo, ver, false, true).await {
+                        Ok(release) => match learned_prerelease_flag(&release, ver) {
+                            Some(flag) => {
+                                if let Err(e) =
+                                    persist_prerelease_marker(state, kernel_type, ver, flag)
+                                {
+                                    // The gate below still uses the
+                                    // learned flag this time; without
+                                    // the marker the next install just
+                                    // learns it again.
+                                    tracing::warn!(
+                                        kernel = kernel_type,
+                                        version = %ver,
+                                        %e,
+                                        "learned prerelease flag but persisting marker failed"
+                                    );
+                                }
+                                Some(flag)
+                            }
+                            None => {
+                                tracing::warn!(
+                                    kernel = kernel_type,
+                                    version = %ver,
+                                    "covered pin: release document carried no usable prerelease flag; flag unknown"
+                                );
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            tracing::warn!(
+                                kernel = kernel_type,
+                                version = %ver,
+                                error = %e.into_message(),
+                                "covered pin without prerelease marker and release lookup failed; flag unknown, admin pin is the trust basis"
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            return Ok(ResolvedKernel {
+                version: ver.to_string(),
+                upstream_prerelease,
+                pending_pin: None,
+                covered_pin: true,
+            });
         }
     }
-    match resolve_kernel_via_github(state, kernel_type, repo, &assets, version, want_latest).await {
-        Ok(resolved) => Ok(resolved),
-        Err(e) => match (covered_version, e) {
-            // Pin already covers this version; only the flag is
-            // missing and the lookup itself failed (transport /
-            // HTTP / unparsable body). Unknown, not false: the
-            // gate prompts for explicit confirmation, and a
-            // confirmed install proceeds on the existing pin.
-            // Integrity failures (pin conflict, malformed digest
-            // or tag) are hard errors even here — falling back
-            // would let a confirm click wave a tampered pin
-            // through.
-            (Some(ver), ResolveError::Lookup(e)) => {
-                tracing::warn!(
-                    kernel = kernel_type,
-                    version = %ver,
-                    %e,
-                    "covered pin without prerelease marker and release lookup failed; flag unknown"
-                );
-                Ok((ver, None, None))
-            }
-            (_, e) => Err(e.into_message()),
-        },
-    }
+    let (version, upstream_prerelease, pending_pin) =
+        resolve_kernel_via_github(state, kernel_type, repo, &assets, version, want_latest)
+            .await
+            .map_err(ResolveError::into_message)?;
+    Ok(ResolvedKernel {
+        version,
+        upstream_prerelease,
+        pending_pin,
+        covered_pin: false,
+    })
 }
 
-/// Release-resolution failure class. Only `Lookup` (could not
-/// obtain/parse the release document) may fall back to a
-/// covered pin with an unknown prerelease flag; `Hard`
-/// (integrity: pin conflict, malformed tag/digest, DB) never
-/// does.
+/// Release-resolution failure class. `Lookup` = could not
+/// obtain/parse the release document; `Hard` = integrity
+/// failure (pin conflict, malformed tag/digest, DB). The
+/// covered-pin path only ever does a best-effort flag lookup,
+/// so neither class can refuse a covered install; the
+/// non-covered path surfaces both as install errors.
 enum ResolveError {
     Lookup(String),
     Hard(String),
@@ -395,17 +487,16 @@ impl ResolveError {
     }
 }
 
-/// Official-release resolution: concrete version, upstream
-/// prerelease flag (`None` when the release JSON carries no
-/// bool flag), and digests still to pin after the compat gate.
-async fn resolve_kernel_via_github(
-    state: &AppState,
+/// Fetch one official release document from the GitHub API.
+/// `best_effort` (covered-pin flag learning) uses short timeouts:
+/// failure there never refuses the install.
+async fn fetch_github_release(
     kernel_type: &str,
     repo: &str,
-    assets: &[(&str, String)],
     version: &str,
     want_latest: bool,
-) -> Result<(String, Option<bool>, Option<serde_json::Map<String, Value>>), ResolveError> {
+    best_effort: bool,
+) -> Result<Value, ResolveError> {
     // The version is spliced into the GitHub API path; restrict
     // its charset so it cannot traverse to another repo/endpoint.
     if !want_latest && !valid_kernel_version(version) {
@@ -427,9 +518,12 @@ async fn resolve_kernel_via_github(
         // environment proxy (HTTPS_PROXY), matching the other
         // download clients.
         .no_proxy()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(20))
+        // Best-effort flag learning (covered pin) must not stall
+        // an otherwise offline-capable install behind a blackholed
+        // network; full resolution keeps the longer budget.
+        .connect_timeout(Duration::from_secs(if best_effort { 3 } else { 10 }))
+        .read_timeout(Duration::from_secs(if best_effort { 5 } else { 15 }))
+        .timeout(Duration::from_secs(if best_effort { 5 } else { 20 }))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let url = attempt.url();
             if attempt.previous().len() >= 3
@@ -480,6 +574,21 @@ async fn resolve_kernel_via_github(
     }
     let release: Value = serde_json::from_slice(&body)
         .map_err(|e| ResolveError::Lookup(format!("解析 {kernel_type} Release 信息失败: {e}")))?;
+    Ok(release)
+}
+
+/// Official-release resolution: concrete version, upstream
+/// prerelease flag (`None` when the release JSON carries no
+/// bool flag), and digests still to pin after the compat gate.
+async fn resolve_kernel_via_github(
+    state: &AppState,
+    kernel_type: &str,
+    repo: &str,
+    assets: &[(&str, String)],
+    version: &str,
+    want_latest: bool,
+) -> Result<(String, Option<bool>, Option<serde_json::Map<String, Value>>), ResolveError> {
+    let release = fetch_github_release(kernel_type, repo, version, want_latest, false).await?;
     // Missing/non-bool flag is unknown, never false.
     let upstream_prerelease = release.get("prerelease").and_then(|v| v.as_bool());
     let tag = release
@@ -595,23 +704,10 @@ fn pin_kernel_hashes(
     if let Some(flag) = upstream_prerelease {
         // Marker write failure is explicit, not swallowed: the
         // digests are pinned, but without the marker the next
-        // covered-pin install reads unknown and prompts again
-        // (fail-closed), it never silently assumes formal.
-        let existing_flags =
-            crate::db::get_config_value(&conn, crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY)
-                .unwrap_or_default();
-        let merged = crate::kernel::merge_kernel_prerelease_flag(
-            &existing_flags,
-            kernel_type,
-            resolved,
-            flag,
-        )?;
-        crate::db::set_config_value(
-            &conn,
-            crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY,
-            &merged,
-        )
-        .map_err(|e| format!("已 pin 哈希但记录 prerelease 标志失败: {e}"))?;
+        // covered-pin install re-learns the flag best-effort
+        // instead of reading it offline.
+        persist_prerelease_marker(state, kernel_type, resolved, flag)
+            .map_err(|e| format!("已 pin 哈希但记录 prerelease 标志失败: {e}"))?;
     }
     tracing::info!(kernel = kernel_type, version = %resolved, "pinned kernel release sha256 digests");
     Ok(())
@@ -663,20 +759,32 @@ pub async fn kernel_install(
     // "latest" (or an unpinned concrete version) is resolved against the
     // official release and pinned; the admin never hand-fills hashes.
     let requested_latest = version == "latest";
-    let (version, upstream_prerelease, pending_pin) =
-        match resolve_and_pin_kernel(&state, &kernel_type, &version).await {
-            Ok(v) => v,
-            Err(e) => return err_msg(e),
-        };
+    let ResolvedKernel {
+        version,
+        upstream_prerelease,
+        pending_pin,
+        covered_pin,
+    } = match resolve_and_pin_kernel(&state, &kernel_type, &version).await {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
     // Version-compat gate (API-enforced, UI mirrors it): known-bad
     // and below-minimum versions are hard-refused; above the
-    // verified maximum or prerelease needs explicit confirmRisk.
-    // `latest` resolving above the maximum prompts with the
-    // resolved version instead of silently installing it — the
-    // NEEDS_CONFIRM marker lets the UI resubmit the concrete
-    // version with confirmation.
+    // verified maximum or a known prerelease needs explicit
+    // confirmRisk. `latest` resolving above the maximum prompts
+    // with the resolved version instead of silently installing
+    // it — the NEEDS_CONFIRM marker lets the UI resubmit the
+    // concrete version with confirmation. An unknown flag gates
+    // only on the non-covered path; a covered admin pin is
+    // explicit trust for that version and installs offline
+    // (known-prerelease / over-max / suffix still gate there).
     let confirm_risk = bool_field(&req, &["confirmRisk", "confirm_risk"], false);
-    match compat::evaluate_version(&kernel_type, &version, upstream_prerelease) {
+    let gate = if covered_pin {
+        compat::evaluate_version_covered_pin(&kernel_type, &version, upstream_prerelease)
+    } else {
+        compat::evaluate_version(&kernel_type, &version, upstream_prerelease)
+    };
+    match gate {
         VersionGate::Blocked(reason) => return err_msg(reason),
         VersionGate::NeedsConfirm(reasons) if !confirm_risk => {
             return err_msg(format!(
@@ -6074,10 +6182,53 @@ mod tests {
         assert_eq!(covered_pin_flag(&partial, "", "mieru", "3.41.0", &assets), None);
         assert_eq!(covered_pin_flag(&overrides, "", "mieru", "3.42.0", &assets), None);
         assert_eq!(covered_pin_flag("not json", "", "mieru", "3.41.0", &assets), None);
-        // Only lookup failures may fall back to a covered pin;
-        // integrity failures keep their message as hard errors.
-        assert!(matches!(ResolveError::Lookup("x".into()), ResolveError::Lookup(_)));
         assert_eq!(ResolveError::Hard("pin conflict".into()).into_message(), "pin conflict");
+    }
+
+    #[test]
+    fn learned_prerelease_flag_requires_exact_tag_and_bool() {
+        // Learned prerelease: gate sees Some(true), confirmRisk
+        // required — the covered pin does not wave it through.
+        assert_eq!(
+            learned_prerelease_flag(
+                &json!({"tag_name": "v26.12.22", "prerelease": true}),
+                "26.12.22"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            learned_prerelease_flag(
+                &json!({"tag_name": "v26.5.9", "prerelease": false}),
+                "v26.5.9"
+            ),
+            Some(false)
+        );
+        // Anything unusable stays unknown (covered-pin gate then
+        // falls back to the admin pin instead of hard-refusing):
+        // mismatched/renamed tag, missing or non-bool flag,
+        // missing tag.
+        assert_eq!(
+            learned_prerelease_flag(
+                &json!({"tag_name": "v26.12.23", "prerelease": true}),
+                "26.12.22"
+            ),
+            None
+        );
+        assert_eq!(
+            learned_prerelease_flag(&json!({"tag_name": "v26.5.9"}), "26.5.9"),
+            None
+        );
+        assert_eq!(
+            learned_prerelease_flag(
+                &json!({"tag_name": "v26.5.9", "prerelease": "false"}),
+                "26.5.9"
+            ),
+            None
+        );
+        assert_eq!(
+            learned_prerelease_flag(&json!({"prerelease": false}), "26.5.9"),
+            None
+        );
     }
 
     #[test]
