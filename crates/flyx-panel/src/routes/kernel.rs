@@ -233,8 +233,10 @@ fn valid_kernel_version(version: &str) -> bool {
 /// to hand-fill version + hashes. Digests come from the GitHub release
 /// API asset metadata at resolve time and are then pinned in config:
 /// later installs verify against the stored pin, so a re-published or
-/// tampered asset is rejected. An existing pin that disagrees with the
-/// fetched digest is a hard error, never silently overwritten.
+/// tampered asset is rejected. An existing admin pin that disagrees
+/// with the fetched digest is an explicit override (custom/mirror
+/// build): it wins and is never silently overwritten — only a
+/// malformed pin/digest/tag is a hard integrity error.
 /// Covered-pin decision for a concrete version: `None` = pin
 /// does not cover every arch (resolve via GitHub), `Some(Some(
 /// flag))` = covered with a persisted prerelease marker (stay
@@ -258,7 +260,7 @@ fn covered_pin_flag(
             .and_then(|k| k.get(ver))
             .and_then(|v| v.get(arch))
             .and_then(|h| h.as_str())
-            .is_some_and(|h| h.len() == 64)
+            .is_some_and(valid_sha256_hex)
     });
     if !covered {
         return None;
@@ -268,6 +270,99 @@ fn covered_pin_flag(
         kernel_type,
         ver,
     ))
+}
+
+fn valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Well-formed official asset digest from a release document
+/// (`sha256:<64 hex>`), normalized lowercase. Missing asset,
+/// missing prefix or malformed digest is `None` — never a
+/// digest the pin logic may compare or store.
+fn official_asset_digest(release: &Value, asset_name: &str) -> Option<String> {
+    let digest = release
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(asset_name))?
+        .get("digest")?
+        .as_str()?
+        .strip_prefix("sha256:")?;
+    valid_sha256_hex(digest).then(|| digest.to_ascii_lowercase())
+}
+
+/// Does a covered admin pin explicitly override the official
+/// release? True when the release document is for exactly this
+/// version and at least one arch's well-formed pin differs from
+/// the well-formed official digest: the admin pinned a
+/// custom/mirror asset, so the official release's prerelease
+/// flag describes an asset they replaced and must not gate the
+/// install (regression: xray 26.5.9 is upstream-prerelease, and
+/// learning that flag NEEDS_CONFIRM-refused manual-pin installs
+/// of the panel's own minimum version). A pin matching the
+/// official digests is not an override — a known/learned
+/// prerelease flag still needs explicit confirmation there.
+fn covered_pin_overrides_official(
+    overrides_json: &str,
+    kernel_type: &str,
+    version: &str,
+    assets: &[(&str, String)],
+    release: &Value,
+) -> bool {
+    let ver = version.trim().trim_start_matches('v');
+    let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if tag.trim_start_matches('v') != ver {
+        return false;
+    }
+    let Ok(root) = serde_json::from_str::<Value>(overrides_json) else {
+        return false;
+    };
+    assets.iter().any(|(arch, pattern)| {
+        let pin = root
+            .get(kernel_type)
+            .and_then(|k| k.get(ver))
+            .and_then(|v| v.get(arch))
+            .and_then(|h| h.as_str())
+            .filter(|h| valid_sha256_hex(h));
+        let official = official_asset_digest(release, &pattern.replace("{VER}", ver));
+        matches!((pin, official), (Some(pin), Some(official)) if !pin.eq_ignore_ascii_case(&official))
+    })
+}
+
+/// Merge freshly resolved official digests with any existing
+/// admin pin for the same version: a well-formed existing pin
+/// wins per arch (explicit override — custom/mirror build),
+/// missing archs are filled from the official release, extra
+/// pinned archs are preserved. A malformed existing pin is a
+/// hard integrity error, never silently replaced.
+fn merge_official_hashes_with_admin_pin(
+    existing_root: &Value,
+    kernel_type: &str,
+    resolved: &str,
+    official: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let mut merged = serde_json::Map::new();
+    if let Some(existing) = existing_root
+        .get(kernel_type)
+        .and_then(|k| k.get(resolved))
+        .and_then(|v| v.as_object())
+    {
+        for (arch, hash) in existing {
+            let Some(hash) = hash.as_str().filter(|h| valid_sha256_hex(h)) else {
+                return Err(format!(
+                    "{kernel_type} {resolved} {arch} 已 pin 的 sha256 格式非法（须为 64 位十六进制），拒绝安装，请修正 kernel_sha256_overrides"
+                ));
+            };
+            merged.insert(arch.clone(), json!(hash.to_ascii_lowercase()));
+        }
+    }
+    for (arch, hash) in official {
+        merged.entry(arch.clone()).or_insert_with(|| hash.clone());
+    }
+    Ok(merged)
 }
 
 /// Outcome of resolving an install request to a concrete version.
@@ -286,6 +381,12 @@ struct ResolvedKernel {
     /// The install gate treats an *unknown* flag differently on
     /// this path (`compat::evaluate_version_covered_pin`).
     covered_pin: bool,
+    /// Covered pin proven to differ from the official digests
+    /// (explicit admin override of the official asset). The
+    /// upstream prerelease flag describes the replaced asset,
+    /// so the gate must not apply it; semver suffix, over-max,
+    /// below-min and known-bad still gate.
+    admin_pin_override: bool,
 }
 
 /// Prerelease flag learned from a fetched release document, but
@@ -321,18 +422,24 @@ fn persist_prerelease_marker(
 /// Resolve a version against the official release.
 ///
 /// Covered admin pin (concrete version, every arch pinned): the
-/// pin is authoritative — digests are NOT re-compared against
-/// the official release (custom/mirror builds pin hashes that
-/// legitimately differ, and the agent verifies the download
-/// against the pin), and a normal install must keep working
+/// pin is authoritative — a pin differing from the official
+/// digest is an explicit admin override (custom/mirror build;
+/// the agent verifies the download against the pin), never a
+/// hard refusal, and a normal install must keep working
 /// offline. The prerelease flag comes from the persisted marker
-/// when present (known prerelease still gates); with no marker
-/// it is learned best-effort from the release (short timeout,
-/// flag only) and persisted. Learned `true` gates like any known
-/// prerelease; a failed/mismatched/flagless lookup leaves the
-/// flag unknown and the install gate falls back to the admin
-/// pin as explicit trust for this version instead of hard-
-/// refusing a normal in-range install for being offline.
+/// when present; with no marker it is learned best-effort from
+/// the release (short timeout) and persisted — unless the pin
+/// overrides the official digests, in which case the official
+/// flag describes the replaced asset: it neither gates the
+/// install nor is persisted as a marker (the sync gate would
+/// otherwise block the very asset the admin pinned). A pin
+/// matching the official digests keeps the known/learned
+/// prerelease confirm gate. A failed/mismatched/flagless lookup
+/// leaves the flag unknown and the install gate falls back to
+/// the admin pin as explicit trust for this version instead of
+/// hard-refusing a normal in-range install for being offline;
+/// with a persisted `true` marker and a failed lookup the gate
+/// still prompts (override unproven, fail closed).
 ///
 /// Not covered: resolve via GitHub as before; lookup failure is
 /// an error (nothing pinned to fall back to) and a release
@@ -373,6 +480,7 @@ async fn resolve_and_pin_kernel(
                 upstream_prerelease: Some(false),
                 pending_pin: None,
                 covered_pin: false,
+                admin_pin_override: false,
             });
         }
         // Snell concrete versions are catalog-pinned (no GitHub
@@ -385,6 +493,7 @@ async fn resolve_and_pin_kernel(
                 upstream_prerelease: (kernel_type == "snell").then_some(false),
                 pending_pin: None,
                 covered_pin: false,
+                admin_pin_override: false,
             })
         }
     };
@@ -399,60 +508,80 @@ async fn resolve_and_pin_kernel(
                 crate::db::get_config_value(&conn, crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY)
                     .unwrap_or_default();
             covered_pin_flag(&existing, &flags, kernel_type, ver, &assets)
+                .map(|flag| (flag, existing))
         });
-        if let Some(known_flag) = covered {
-            let upstream_prerelease = match known_flag {
-                Some(flag) => Some(flag),
-                None => {
-                    // Best-effort flag learning only: any failure
-                    // (offline, rate limit, mismatched tag, no
-                    // bool flag) leaves the flag unknown and the
-                    // covered-pin gate decides on the admin pin.
-                    match fetch_github_release(kernel_type, repo, ver, false, true).await {
-                        Ok(release) => match learned_prerelease_flag(&release, ver) {
-                            Some(flag) => {
-                                if let Err(e) =
-                                    persist_prerelease_marker(state, kernel_type, ver, flag)
-                                {
-                                    // The gate below still uses the
-                                    // learned flag this time; without
-                                    // the marker the next install just
-                                    // learns it again.
+        if let Some((known_flag, overrides_json)) = covered {
+            // A known-formal marker needs no lookup. Otherwise
+            // best-effort fetch the release: learn the flag when
+            // unknown, and check whether the pin explicitly
+            // overrides the official digests (then the official
+            // prerelease flag does not describe the pinned asset
+            // and must not gate). Any lookup failure leaves the
+            // flag as known/unknown and the covered-pin gate
+            // decides on the admin pin.
+            let mut upstream_prerelease = known_flag;
+            let mut admin_pin_override = false;
+            if known_flag != Some(false) {
+                match fetch_github_release(kernel_type, repo, ver, false, true).await {
+                    Ok(release) => {
+                        admin_pin_override = covered_pin_overrides_official(
+                            &overrides_json,
+                            kernel_type,
+                            ver,
+                            &assets,
+                            &release,
+                        );
+                        if known_flag.is_none() {
+                            match learned_prerelease_flag(&release, ver) {
+                                Some(flag) => {
+                                    upstream_prerelease = Some(flag);
+                                    // Persist only for an official-
+                                    // matching pin: an override pin's
+                                    // marker would make the sync gate
+                                    // block the admin's own asset.
+                                    if !admin_pin_override {
+                                        if let Err(e) =
+                                            persist_prerelease_marker(state, kernel_type, ver, flag)
+                                        {
+                                            // The gate below still uses
+                                            // the learned flag this time;
+                                            // without the marker the next
+                                            // install just learns it again.
+                                            tracing::warn!(
+                                                kernel = kernel_type,
+                                                version = %ver,
+                                                %e,
+                                                "learned prerelease flag but persisting marker failed"
+                                            );
+                                        }
+                                    }
+                                }
+                                None => {
                                     tracing::warn!(
                                         kernel = kernel_type,
                                         version = %ver,
-                                        %e,
-                                        "learned prerelease flag but persisting marker failed"
+                                        "covered pin: release document carried no usable prerelease flag; flag unknown"
                                     );
                                 }
-                                Some(flag)
                             }
-                            None => {
-                                tracing::warn!(
-                                    kernel = kernel_type,
-                                    version = %ver,
-                                    "covered pin: release document carried no usable prerelease flag; flag unknown"
-                                );
-                                None
-                            }
-                        },
-                        Err(e) => {
-                            tracing::warn!(
-                                kernel = kernel_type,
-                                version = %ver,
-                                error = %e.into_message(),
-                                "covered pin without prerelease marker and release lookup failed; flag unknown, admin pin is the trust basis"
-                            );
-                            None
                         }
                     }
+                    Err(e) => {
+                        tracing::warn!(
+                            kernel = kernel_type,
+                            version = %ver,
+                            error = %e.into_message(),
+                            "covered pin release lookup failed; flag as persisted/unknown, admin pin is the trust basis"
+                        );
+                    }
                 }
-            };
+            }
             return Ok(ResolvedKernel {
                 version: ver.to_string(),
                 upstream_prerelease,
                 pending_pin: None,
                 covered_pin: true,
+                admin_pin_override,
             });
         }
     }
@@ -465,12 +594,13 @@ async fn resolve_and_pin_kernel(
         upstream_prerelease,
         pending_pin,
         covered_pin: false,
+        admin_pin_override: false,
     })
 }
 
 /// Release-resolution failure class. `Lookup` = could not
 /// obtain/parse the release document; `Hard` = integrity
-/// failure (pin conflict, malformed tag/digest, DB). The
+/// failure (malformed pin/tag/digest, DB). The
 /// covered-pin path only ever does a best-effort flag lookup,
 /// so neither class can refuse a covered install; the
 /// non-covered path surfaces both as install errors.
@@ -599,61 +729,53 @@ async fn resolve_kernel_via_github(
     if !valid_kernel_version(&resolved) {
         return Err(ResolveError::Hard(format!("官方 Release tag 格式非法: {tag}")));
     }
-    let release_assets = release
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| ResolveError::Hard("Release 信息缺少 assets".into()))?;
-    let mut hashes = serde_json::Map::new();
-    for (arch, pattern) in assets {
-        let name = pattern.replace("{VER}", &resolved);
-        let digest = release_assets
-            .iter()
-            .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
-            .and_then(|a| a.get("digest").and_then(|v| v.as_str()))
-            .and_then(|d| d.strip_prefix("sha256:"))
-            .ok_or_else(|| {
-                ResolveError::Hard(format!("官方 Release 缺少 {name} 的 sha256 digest，无法 pin"))
-            })?;
-        // Never pin a malformed digest: it would poison the
-        // overrides config and fail every later install closed
-        // with a confusing hash mismatch.
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(ResolveError::Hard(format!(
-                "官方 Release 中 {name} 的 sha256 digest 格式非法，拒绝 pin"
-            )));
-        }
-        hashes.insert(arch.to_string(), json!(digest.to_ascii_lowercase()));
+    if release.get("assets").and_then(|v| v.as_array()).is_none() {
+        return Err(ResolveError::Hard("Release 信息缺少 assets".into()));
     }
-    // Merge into overrides config; conflicting existing pin = error.
     let conn = state
         .db
         .get()
         .map_err(|_| ResolveError::Hard("数据库错误".to_string()))?;
     let existing = crate::db::get_config_value(&conn, crate::kernel::KERNEL_SHA256_OVERRIDES_KEY)
         .unwrap_or_default();
-    let mut root: Value = if existing.trim().is_empty() {
+    let root: Value = if existing.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(&existing)
-            .map_err(|e| {
-                ResolveError::Hard(format!("现有 kernel_sha256_overrides 不是合法 JSON: {e}"))
-            })?
+        serde_json::from_str(&existing).map_err(|e| {
+            ResolveError::Hard(format!("现有 kernel_sha256_overrides 不是合法 JSON: {e}"))
+        })?
     };
-    for (arch, hash) in &hashes {
-        if let Some(prev) = root
-            .get(kernel_type)
-            .and_then(|k| k.get(&resolved))
-            .and_then(|v| v.get(arch))
-            .and_then(|h| h.as_str())
-        {
-            if !prev.eq_ignore_ascii_case(hash.as_str().unwrap_or_default()) {
-                return Err(ResolveError::Hard(format!(
-                    "{kernel_type} {resolved} {arch} 已 pin 的 sha256 与官方 Release digest 不一致，拒绝覆盖（资产可能已被替换）"
-                )));
+    let mut hashes = serde_json::Map::new();
+    for (arch, pattern) in assets {
+        let name = pattern.replace("{VER}", &resolved);
+        match official_asset_digest(&release, &name) {
+            // Never pin a malformed digest: it would poison the
+            // overrides config and fail every later install
+            // closed with a confusing hash mismatch. An arch the
+            // admin already pinned needs no official digest —
+            // the pin is the explicit override for that asset.
+            Some(digest) => {
+                hashes.insert(arch.to_string(), json!(digest));
+            }
+            None => {
+                let pinned = root
+                    .get(kernel_type)
+                    .and_then(|k| k.get(&resolved))
+                    .and_then(|v| v.get(arch))
+                    .and_then(|h| h.as_str())
+                    .is_some_and(valid_sha256_hex);
+                if !pinned {
+                    return Err(ResolveError::Hard(format!(
+                        "官方 Release 缺少 {name} 的 sha256 digest 或格式非法，无法 pin"
+                    )));
+                }
             }
         }
     }
-    let _ = root;
+    // Existing admin pin wins per arch over the official digest
+    // (explicit override); missing archs fill from official.
+    let hashes = merge_official_hashes_with_admin_pin(&root, kernel_type, &resolved, &hashes)
+        .map_err(ResolveError::Hard)?;
     Ok((resolved, upstream_prerelease, Some(hashes)))
 }
 
@@ -662,8 +784,8 @@ async fn resolve_kernel_via_github(
 /// prerelease flag learned from the same release (when known),
 /// so the covered-pin path and the sync gate can read it later
 /// without consulting GitHub. Called only after the compat gate
-/// passed (see there); re-checks pin conflicts at write time so a
-/// concurrent pin of different digests is never overwritten.
+/// passed (see there); re-merges at write time so a concurrent
+/// admin pin of different digests wins and is never overwritten.
 fn pin_kernel_hashes(
     state: &AppState,
     kernel_type: &str,
@@ -680,20 +802,7 @@ fn pin_kernel_hashes(
         serde_json::from_str(&existing)
             .map_err(|e| format!("现有 kernel_sha256_overrides 不是合法 JSON: {e}"))?
     };
-    for (arch, hash) in &hashes {
-        if let Some(prev) = root
-            .get(kernel_type)
-            .and_then(|k| k.get(resolved))
-            .and_then(|v| v.get(arch))
-            .and_then(|h| h.as_str())
-        {
-            if !prev.eq_ignore_ascii_case(hash.as_str().unwrap_or_default()) {
-                return Err(format!(
-                    "{kernel_type} {resolved} {arch} 已 pin 的 sha256 与官方 Release digest 不一致，拒绝覆盖（资产可能已被替换）"
-                ));
-            }
-        }
-    }
+    let hashes = merge_official_hashes_with_admin_pin(&root, kernel_type, resolved, &hashes)?;
     root[kernel_type][resolved] = Value::Object(hashes);
     crate::db::set_config_value(
         &conn,
@@ -764,6 +873,7 @@ pub async fn kernel_install(
         upstream_prerelease,
         pending_pin,
         covered_pin,
+        admin_pin_override,
     } = match resolve_and_pin_kernel(&state, &kernel_type, &version).await {
         Ok(v) => v,
         Err(e) => return err_msg(e),
@@ -777,12 +887,20 @@ pub async fn kernel_install(
     // concrete version with confirmation. An unknown flag gates
     // only on the non-covered path; a covered admin pin is
     // explicit trust for that version and installs offline
-    // (known-prerelease / over-max / suffix still gate there).
+    // (over-max / suffix still gate there, and a known
+    // prerelease gates when the pin matches the official
+    // digests — an override pin replaced that asset, so its
+    // official prerelease flag does not apply).
     let confirm_risk = bool_field(&req, &["confirmRisk", "confirm_risk"], false);
-    let gate = if covered_pin {
-        compat::evaluate_version_covered_pin(&kernel_type, &version, upstream_prerelease)
+    let gate_flag = if admin_pin_override {
+        None
     } else {
-        compat::evaluate_version(&kernel_type, &version, upstream_prerelease)
+        upstream_prerelease
+    };
+    let gate = if covered_pin {
+        compat::evaluate_version_covered_pin(&kernel_type, &version, gate_flag)
+    } else {
+        compat::evaluate_version(&kernel_type, &version, gate_flag)
     };
     match gate {
         VersionGate::Blocked(reason) => return err_msg(reason),
@@ -809,7 +927,12 @@ pub async fn kernel_install(
             return err_msg(e);
         }
     }
-    let confirmed_for = if confirm_risk {
+    // An override-pin install that waived the official
+    // prerelease flag records the version as confirmed, so a
+    // pre-existing prerelease marker cannot make the sync gate
+    // block the admin's own pinned asset right after install.
+    let confirmed_for = if confirm_risk || (admin_pin_override && upstream_prerelease == Some(true))
+    {
         version.clone()
     } else {
         String::new()
@@ -6229,6 +6352,98 @@ mod tests {
             learned_prerelease_flag(&json!({"prerelease": false}), "26.5.9"),
             None
         );
+    }
+
+    #[test]
+    fn admin_pin_overriding_official_digest_installs_despite_prerelease_flag() {
+        // Regression (integration, build machine): xray 26.5.9 —
+        // the panel minimum — is upstream-prerelease, and the
+        // manual dummy pin (bbb…) conflicts with the official
+        // digest. Learning the flag must not NEEDS_CONFIRM-refuse
+        // the admin's explicit override pin.
+        let assets: Vec<(&str, String)> = ["64", "arm64-v8a", "32", "arm32-v7a"]
+            .iter()
+            .map(|a| (*a, format!("Xray-linux-{a}.zip")))
+            .collect();
+        let dummy = "b".repeat(64);
+        let official = "a".repeat(64);
+        let overrides = format!(
+            r#"{{"xray":{{"26.5.9":{{"64":"{dummy}","arm64-v8a":"{dummy}","32":"{dummy}","arm32-v7a":"{dummy}"}}}}}}"#
+        );
+        let release = json!({
+            "tag_name": "v26.5.9",
+            "prerelease": true,
+            "assets": assets.iter().map(|(_, name)| json!({
+                "name": name,
+                "digest": format!("sha256:{official}"),
+            })).collect::<Vec<_>>(),
+        });
+        assert!(covered_pin_overrides_official(
+            &overrides, "xray", "26.5.9", &assets, &release
+        ));
+        // Gate as kernel_install evaluates an override pin: the
+        // official flag is not applied, in-range version installs.
+        assert_eq!(
+            compat::evaluate_version_covered_pin("xray", "26.5.9", None),
+            VersionGate::Allow
+        );
+        // A pin matching the official digests is not an override:
+        // the learned prerelease flag still needs confirmation.
+        let matching = overrides.replace(&dummy, &official);
+        assert!(!covered_pin_overrides_official(
+            &matching, "xray", "26.5.9", &assets, &release
+        ));
+        assert!(matches!(
+            compat::evaluate_version_covered_pin("xray", "26.5.9", Some(true)),
+            VersionGate::NeedsConfirm(_)
+        ));
+        // Mismatched tag / malformed official digest prove no
+        // override (flag keeps gating, fail closed).
+        let mut wrong_tag = release.clone();
+        wrong_tag["tag_name"] = json!("v26.5.10");
+        assert!(!covered_pin_overrides_official(
+            &overrides, "xray", "26.5.9", &assets, &wrong_tag
+        ));
+        let malformed = json!({
+            "tag_name": "v26.5.9",
+            "prerelease": true,
+            "assets": [{"name": "Xray-linux-64.zip", "digest": "sha256:not-hex"}],
+        });
+        assert!(!covered_pin_overrides_official(
+            &overrides, "xray", "26.5.9", &assets, &malformed
+        ));
+        assert_eq!(official_asset_digest(&malformed, "Xray-linux-64.zip"), None);
+    }
+
+    #[test]
+    fn merge_official_hashes_keeps_admin_pin_and_fills_missing_archs() {
+        // Partial admin pin conflicting with the official digest:
+        // the pin wins for its arch, official fills the rest —
+        // installable, never a hard refusal or silent overwrite.
+        let dummy = "b".repeat(64);
+        let official = "a".repeat(64);
+        let root = json!({"xray": {"26.5.9": {"64": dummy}}});
+        let mut official_map = serde_json::Map::new();
+        official_map.insert("64".into(), json!(official));
+        official_map.insert("arm64-v8a".into(), json!(official));
+        let merged =
+            merge_official_hashes_with_admin_pin(&root, "xray", "26.5.9", &official_map)
+                .unwrap();
+        assert_eq!(merged["64"], json!("b".repeat(64)));
+        assert_eq!(merged["arm64-v8a"], json!("a".repeat(64)));
+        // Malformed existing pin is the hard integrity error.
+        let bad = json!({"xray": {"26.5.9": {"64": "not-a-hash"}}});
+        assert!(merge_official_hashes_with_admin_pin(&bad, "xray", "26.5.9", &official_map)
+            .is_err());
+        // No existing pin: official digests pass through.
+        let merged = merge_official_hashes_with_admin_pin(
+            &json!({}),
+            "xray",
+            "26.5.9",
+            &official_map,
+        )
+        .unwrap();
+        assert_eq!(merged["64"], json!("a".repeat(64)));
     }
 
     #[test]

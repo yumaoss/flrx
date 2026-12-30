@@ -300,6 +300,11 @@ pub fn evaluate_version(
 /// (`Some(true)`, persisted marker or freshly learned), a semver
 /// prerelease suffix, and over-verified-maximum need explicit
 /// confirmation; below-minimum and known-bad stay hard-blocked.
+/// One caller-side exception: a pin proven to override the
+/// official digests passes `None` here — the official prerelease
+/// flag describes the asset the admin replaced (xray 26.5.9, the
+/// panel minimum, is upstream-prerelease), so it must not gate
+/// the admin's own pinned asset; suffix/over-max still do.
 pub fn evaluate_version_covered_pin(
     kernel_type: &str,
     version: &str,
