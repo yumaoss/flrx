@@ -1,5 +1,11 @@
 import { getConfigByName, getConfigs, getPublicConfigByName } from "@/api";
 import { isLoggedIn } from "@/utils/auth";
+import {
+  storageGet,
+  storageSet,
+  storageRemove,
+  storageKeys,
+} from "@/utils/identity-storage";
 
 export type SiteConfig = typeof siteConfig;
 
@@ -66,13 +72,13 @@ export const purgeNonAllowlistedConfigCache = () => {
     return;
   }
   try {
-    Object.keys(localStorage).forEach((storageKey) => {
+    storageKeys("local").forEach((storageKey) => {
       if (!storageKey.startsWith(CACHE_PREFIX)) {
         return;
       }
       const key = storageKey.slice(CACHE_PREFIX.length).trim().toLowerCase();
       if (!PERSISTABLE_CONFIG_KEYS.has(key)) {
-        localStorage.removeItem(storageKey);
+        storageRemove("local", storageKey);
       }
     });
   } catch {
@@ -99,7 +105,7 @@ const readCachedConfigs = (keys: readonly string[]) => {
 const readAllCachedSafeConfigs = () => {
   const cachedConfigs: Record<string, string> = {};
 
-  Object.keys(localStorage).forEach((storageKey) => {
+  storageKeys("local").forEach((storageKey) => {
     if (!storageKey.startsWith(CACHE_PREFIX)) {
       return;
     }
@@ -110,7 +116,7 @@ const readAllCachedSafeConfigs = () => {
       return;
     }
 
-    const value = localStorage.getItem(storageKey);
+    const value = storageGet("local", storageKey);
 
     if (value !== null) {
       cachedConfigs[key] = value;
@@ -165,18 +171,18 @@ const getInitialConfig = () => {
 
   purgeNonAllowlistedConfigCache();
 
-  const cachedAppName = localStorage.getItem(CACHE_PREFIX + "app_name");
-  const cachedAppLogo = localStorage.getItem(CACHE_PREFIX + "app_logo") || "";
+  const cachedAppName = storageGet("local", CACHE_PREFIX + "app_name");
+  const cachedAppLogo = storageGet("local", CACHE_PREFIX + "app_logo") || "";
   const cachedAppFavicon =
-    localStorage.getItem(CACHE_PREFIX + "app_favicon") || "";
+    storageGet("local", CACHE_PREFIX + "app_favicon") || "";
   const cachedAppBgImage =
-    localStorage.getItem(CACHE_PREFIX + "app_bg_image") || "";
+    storageGet("local", CACHE_PREFIX + "app_bg_image") || "";
   const cachedAppBgImageLight =
-    localStorage.getItem(CACHE_PREFIX + "app_bg_image_light") || "";
+    storageGet("local", CACHE_PREFIX + "app_bg_image_light") || "";
   const cachedAppBgImageDark =
-    localStorage.getItem(CACHE_PREFIX + "app_bg_image_dark") || "";
+    storageGet("local", CACHE_PREFIX + "app_bg_image_dark") || "";
   const hideFooterBrand =
-    localStorage.getItem(CACHE_PREFIX + "hide_footer_brand") === "true";
+    storageGet("local", CACHE_PREFIX + "hide_footer_brand") === "true";
 
   if (cachedAppName) {
     return {
@@ -215,7 +221,7 @@ export const configCache = {
   get: (key: string): string | null => {
     const cacheKey = CACHE_PREFIX + key;
 
-    return localStorage.getItem(cacheKey);
+    return storageGet("local", cacheKey);
   },
 
   // 设置缓存的配置
@@ -231,7 +237,7 @@ export const configCache = {
     const cacheKey = CACHE_PREFIX + normalizedKey;
 
     try {
-      localStorage.setItem(cacheKey, value);
+      storageSet("local", cacheKey, value);
     } catch {
       // ignore quota exceeded or storage errors
     }
@@ -241,17 +247,17 @@ export const configCache = {
   remove: (key: string): void => {
     const cacheKey = CACHE_PREFIX + key;
 
-    localStorage.removeItem(cacheKey);
+    storageRemove("local", cacheKey);
   },
 
   // 清空所有配置缓存
   clear: (): void => {
     // 获取所有localStorage的key
-    const keys = Object.keys(localStorage);
+    const keys = storageKeys("local");
 
     keys.forEach((key) => {
       if (key.startsWith(CACHE_PREFIX)) {
-        localStorage.removeItem(key);
+        storageRemove("local", key);
       }
     });
   },

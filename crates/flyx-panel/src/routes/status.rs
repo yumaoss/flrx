@@ -1118,23 +1118,35 @@ const THEME_TAR_DECOMPRESSED_MAX_BYTES: u64 =
     THEME_EXTRACTED_MAX_BYTES + (THEME_MAX_ENTRIES as u64) * 4096 + 1024 * 1024;
 const THEME_API_VERSION: i64 = 1;
 
-/// CSP for status-theme documents (/status*, /status-preview*), builtin
-/// included. `sandbox allow-scripts` without `allow-same-origin` puts the
-/// theme in an opaque origin: its scripts run, but they cannot read panel
-/// storage/cookies or make credentialed same-origin calls, so a hostile
-/// theme previewed by an admin cannot drive admin APIs. Because the
-/// origin is opaque, `'self'` would match nothing, so subresources and
-/// fetches are allowed by scheme instead; the public status data APIs
-/// answer with `Access-Control-Allow-Origin: *` (no credentials) so the
-/// sandboxed page can still load its data. Inline theme scripts are
-/// allowed for the same reason: inside the sandbox they hold no panel
-/// privileges. No allow-top-navigation/popups/forms: theme links can
-/// navigate the status tab itself but cannot hijack the panel tab.
+/// CSP for third-party status-theme documents (/status*, /status-preview*
+/// when an installed theme is actually served). `sandbox allow-scripts`
+/// without `allow-same-origin` puts the theme in an opaque origin: its
+/// scripts run, but they cannot read panel storage/cookies or make
+/// credentialed same-origin calls, so a hostile theme previewed by an
+/// admin cannot drive admin APIs. Because the origin is opaque, `'self'`
+/// would match nothing, so subresources and fetches are allowed by scheme
+/// instead; the public status data APIs answer with
+/// `Access-Control-Allow-Origin: *` (no credentials) so the sandboxed
+/// page can still load its data. Inline theme scripts are allowed for the
+/// same reason: inside the sandbox they hold no panel privileges. No
+/// allow-top-navigation/popups/forms: theme links can navigate the status
+/// tab itself but cannot hijack the panel tab.
+///
+/// The builtin theme is first-party panel code sharing modules with the
+/// panel frontend (site config, theme registry, session hints), so it is
+/// served with the panel CSP instead — sandboxing it made the document an
+/// opaque origin where every storage access throws and the page rendered
+/// blank. `serve_status_asset` presets the CSP by theme kind and the
+/// security-headers middleware respects a preset header; status paths
+/// whose handler presets nothing (disabled page, rejected preview, …)
+/// still fall back to this sandbox CSP in the middleware.
 pub const STATUS_THEME_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src http: https: 'unsafe-inline' 'wasm-unsafe-eval'; style-src http: https: 'unsafe-inline'; img-src http: https: data: blob:; font-src http: https: data:; connect-src http: https: ws: wss:; media-src http: https: data: blob:; worker-src blob:; manifest-src http: https:; frame-src http: https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// Paths that serve theme documents/assets and must get the sandbox CSP
-/// instead of the panel CSP. Exact `/status` plus the two prefixes;
-/// lookalikes such as `/statuspage` are panel routes, not themes.
+/// Paths that serve theme documents/assets. The handler presets the CSP
+/// by theme kind (builtin: panel CSP, third-party: sandbox); the
+/// middleware's sandbox fallback covers responses that preset nothing.
+/// Exact `/status` plus the two prefixes; lookalikes such as
+/// `/statuspage` are panel routes, not themes.
 pub fn is_status_theme_path(path: &str) -> bool {
     path == "/status" || path.starts_with("/status/") || path.starts_with("/status-preview/")
 }
@@ -1775,17 +1787,20 @@ fn selected_theme_short(state: &AppState) -> String {
         .unwrap_or_else(|| "default".into())
 }
 
-/// Directory actually served at /status/: the selected installed theme,
-/// or the builtin when default is selected / the theme vanished.
-fn active_theme_dir(state: &AppState) -> PathBuf {
+/// Theme actually served at /status/: the selected installed theme, or
+/// the builtin when default is selected / the theme vanished. The bool
+/// is "is builtin" and decides the CSP: only the builtin (first-party)
+/// theme may run in the panel origin; an installed theme stays sandboxed
+/// even if its directory happens to alias the builtin one.
+fn active_theme(state: &AppState) -> (PathBuf, bool) {
     let selected = selected_theme_short(state);
     if selected != "default" {
         let dir = state.cfg.status_themes_dir.join(&selected);
         if read_installed_manifest(&dir).is_some() {
-            return dir;
+            return (dir, false);
         }
     }
-    state.cfg.builtin_status_theme_dir.clone()
+    (state.cfg.builtin_status_theme_dir.clone(), true)
 }
 
 /// Parse https://github.com/<owner>/<repo> (optional .git / trailing path).
@@ -2573,7 +2588,8 @@ pub async fn serve_status_root(
     if !status_page_enabled(&state) {
         return (StatusCode::NOT_FOUND, "状态页未启用").into_response();
     }
-    serve_status_asset(&active_theme_dir(&state), "index.html", false).await
+    let (dir, builtin) = active_theme(&state);
+    serve_status_asset(&dir, "index.html", false, builtin, &state.csp).await
 }
 
 pub async fn serve_status_path(
@@ -2585,7 +2601,8 @@ pub async fn serve_status_path(
     }
     let clean = path.trim_start_matches('/');
     let rel = if clean.is_empty() { "index.html" } else { clean };
-    serve_status_asset(&active_theme_dir(&state), rel, false).await
+    let (dir, builtin) = active_theme(&state);
+    serve_status_asset(&dir, rel, false, builtin, &state.csp).await
 }
 
 fn request_is_admin(state: &AppState, headers: &HeaderMap) -> bool {
@@ -2646,18 +2663,21 @@ async fn serve_status_preview(
     if !is_valid_theme_short(short) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let dir = if short == "default" {
-        state.cfg.builtin_status_theme_dir.clone()
+    // The builtin preview is first-party code and gets the panel CSP
+    // like the live builtin page; previewing an installed theme stays
+    // sandboxed so it cannot act with the previewing admin's session.
+    let (dir, builtin) = if short == "default" {
+        (state.cfg.builtin_status_theme_dir.clone(), true)
     } else {
         let dir = state.cfg.status_themes_dir.join(short);
         if read_installed_manifest(&dir).is_none() {
             return (StatusCode::NOT_FOUND, "not found").into_response();
         }
-        dir
+        (dir, false)
     };
     // Preview is admin-only and works while the public page is off;
     // its responses are never shared-cacheable.
-    serve_status_asset(&dir, rel, true).await
+    serve_status_asset(&dir, rel, true, builtin, &state.csp).await
 }
 
 /// Normalize a requested theme path: empty and `.` segments drop out
@@ -2696,8 +2716,8 @@ enum ThemeFileError {
 /// TooLarge instead of being served. The cap is re-checked while
 /// streaming in case the file grows after the metadata check; the
 /// stream then errors rather than sending past the cap. Callers add
-/// their own headers; CSP/ACAO for theme paths come from the
-/// security-headers middleware and are unaffected.
+/// their own headers (including the per-theme-kind CSP preset); ACAO
+/// for theme paths comes from the security-headers middleware.
 async fn theme_file_response(
     target: &std::path::Path,
     mut headers: HeaderMap,
@@ -2750,35 +2770,52 @@ async fn serve_status_asset(
     base_dir: &std::path::Path,
     rel_path: &str,
     private_cache: bool,
+    builtin: bool,
+    panel_csp: &str,
 ) -> axum::response::Response {
+    // Preset the CSP by theme kind on every response from here (assets
+    // and errors alike); the security-headers middleware respects a
+    // preset header. Builtin = first-party, panel CSP, real origin so
+    // shared frontend modules can use storage. Installed = sandboxed
+    // opaque origin, no panel privileges.
+    let csp = if builtin { panel_csp } else { STATUS_THEME_CSP };
+    let with_csp = |mut resp: axum::response::Response| {
+        if let Ok(value) = axum::http::HeaderValue::from_str(csp) {
+            resp.headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, value);
+        }
+        resp
+    };
     let Some(rel_path) = normalize_status_rel_path(rel_path) else {
-        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+        return with_csp((StatusCode::BAD_REQUEST, "invalid path").into_response());
     };
     let rel_path = rel_path.as_str();
     // theme.json is metadata for the panel; the page gets its config via
     // /api/v1/public/status/theme-config instead.
     if rel_path == "theme.json" {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
+        return with_csp((StatusCode::NOT_FOUND, "not found").into_response());
     }
     let Ok(canon_base) = tokio::fs::canonicalize(base_dir).await else {
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            "<html><body><h3>FLYX Status Page</h3><p>Status theme not built yet.</p></body></html>".as_bytes().to_vec(),
-        )
-            .into_response();
+        return with_csp(
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<html><body><h3>FLYX Status Page</h3><p>Status theme not built yet.</p></body></html>".as_bytes().to_vec(),
+            )
+                .into_response(),
+        );
     };
     let candidate = canon_base.join(rel_path);
     let target = match tokio::fs::canonicalize(&candidate).await {
         Ok(canon_t) if canon_t.starts_with(&canon_base) && canon_t.is_file() => canon_t,
         _ => {
             if is_missing_asset_path(rel_path) {
-                return (StatusCode::NOT_FOUND, "not found").into_response();
+                return with_csp((StatusCode::NOT_FOUND, "not found").into_response());
             }
             let fallback = canon_base.join("index.html");
             match tokio::fs::canonicalize(&fallback).await {
                 Ok(canon_fb) if canon_fb.starts_with(&canon_base) => canon_fb,
-                _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+                _ => return with_csp((StatusCode::NOT_FOUND, "not found").into_response()),
             }
         }
     };
@@ -2792,7 +2829,7 @@ async fn serve_status_asset(
     } else if let Some(cc) = asset_cache_control(&canon_base, &target) {
         headers.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static(cc));
     }
-    match theme_file_response(&target, headers).await {
+    with_csp(match theme_file_response(&target, headers).await {
         Ok(resp) => resp,
         Err(ThemeFileError::TooLarge) => {
             (StatusCode::PAYLOAD_TOO_LARGE, "theme file too large").into_response()
@@ -2803,7 +2840,7 @@ async fn serve_status_asset(
             "<html><body><h3>FLYX Status Page</h3><p>Status theme not built yet.</p></body></html>".as_bytes().to_vec(),
         )
             .into_response(),
-    }
+    })
 }
 
 pub fn asset_cache_control(base_dir: &std::path::Path, target: &std::path::Path) -> Option<&'static str> {
@@ -3297,7 +3334,12 @@ mod tests {
         std::fs::write(dir.join("assets/app.js"), "console.log(1)").unwrap();
         std::fs::write(dir.join("theme.json"), "{}").unwrap();
 
-        let resp = serve_status_asset(&dir, "assets/app.js", false).await;
+        // Third-party kind: sandboxed CSP preset by the handler.
+        let resp = serve_status_asset(&dir, "assets/app.js", false, false, "panel-csp").await;
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            STATUS_THEME_CSP
+        );
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -3313,11 +3355,17 @@ mod tests {
             .unwrap();
         assert_eq!(&body[..], b"console.log(1)");
 
-        let resp = serve_status_asset(&dir, "index.html", true).await;
+        // Builtin kind: the panel CSP, no sandbox — the document keeps
+        // the panel origin so shared modules can use storage.
+        let resp = serve_status_asset(&dir, "index.html", true, true, "panel-csp").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
             "private, no-cache"
+        );
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            "panel-csp"
         );
 
         // Over the per-file cap: refused with 413, not loaded/served.
@@ -3325,12 +3373,18 @@ mod tests {
         let big = std::fs::File::create(dir.join("big.wasm")).unwrap();
         big.set_len(THEME_FILE_MAX_BYTES + 1).unwrap();
         drop(big);
-        let resp = serve_status_asset(&dir, "big.wasm", false).await;
+        let resp = serve_status_asset(&dir, "big.wasm", false, false, "panel-csp").await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         // The manifest itself is still never served as an asset.
-        let resp = serve_status_asset(&dir, "theme.json", false).await;
+        let resp = serve_status_asset(&dir, "theme.json", false, true, "panel-csp").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        // Error responses carry the same per-kind CSP preset, so the
+        // middleware fallback never re-sandboxes a builtin response.
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            "panel-csp"
+        );
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

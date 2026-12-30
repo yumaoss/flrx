@@ -10,7 +10,7 @@ const COLLAPSED_KEY = "flyx_inbound_collapsed";
 
 function readStorage(key: string): string | null {
   try {
-    return getStoredValue(localStorage, key);
+    return getStoredValue("local", key);
   } catch {
     return null;
   }
@@ -18,7 +18,7 @@ function readStorage(key: string): string | null {
 
 function writeStorage(key: string, value: string) {
   try {
-    setStoredValue(localStorage, key, value);
+    setStoredValue("local", key, value);
   } catch {
     // Remembering the layout is only a convenience.
   }

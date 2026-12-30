@@ -47,7 +47,7 @@ const TAB_KEY = "flyx_relay_tab";
 
 function readTab(): RelayTab {
   try {
-    const v = getStoredValue(localStorage, TAB_KEY);
+    const v = getStoredValue("local", TAB_KEY);
 
     if (v === "lines" || v === "tunnels" || v === "rules" || v === "quality")
       return v;
@@ -722,7 +722,7 @@ export default function RelayPage() {
   const setTab = (next: RelayTab) => {
     setTabState(next);
     try {
-      setStoredValue(localStorage, TAB_KEY, next);
+      setStoredValue("local", TAB_KEY, next);
     } catch {
       // ignore
     }

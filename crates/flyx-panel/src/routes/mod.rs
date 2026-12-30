@@ -383,10 +383,15 @@ async fn security_headers_middleware(
     let path = req.uri().path().to_string();
     let log_path = redact_path_for_log(&path);
     let is_api = path.starts_with("/api/");
-    // Status themes (builtin included) run in a sandboxed opaque
-    // origin so theme scripts can never act with the admin's session;
-    // see STATUS_THEME_CSP. The public status data APIs they read get
-    // credential-free CORS, since an opaque origin is cross-origin.
+    // Third-party status themes run in a sandboxed opaque origin so
+    // theme scripts can never act with the admin's session; see
+    // STATUS_THEME_CSP. The builtin theme is first-party and its
+    // handler presets the panel CSP (respected below), as does the
+    // third-party handler with the sandbox CSP; the sandbox value here
+    // is only the fail-closed fallback for status-path responses that
+    // preset nothing (disabled page, rejected preview, …). The public
+    // status data APIs themes read get credential-free CORS, since a
+    // sandboxed theme's opaque origin is cross-origin.
     let is_status_theme = status::is_status_theme_path(&path);
     let is_public_status_api = status::is_public_status_api_path(&path);
     let mut resp = next.run(req).await;
@@ -429,13 +434,15 @@ async fn security_headers_middleware(
         );
     }
     if is_status_theme || is_public_status_api {
-        // Readable from the sandboxed theme's opaque origin: its
-        // module scripts/styles/fonts are CORS-mode loads, and the
-        // public data APIs are cross-origin fetches from there.
+        // Readable from a sandboxed theme's opaque origin: its module
+        // scripts/styles/fonts are CORS-mode loads, and the public
+        // data APIs are cross-origin fetches from there. (Builtin
+        // assets are same-origin and do not need this, but they are
+        // public files; preview assets stay admin-gated either way.)
         // Deliberately no Access-Control-Allow-Credentials and no
         // Authorization in the allowed headers: nothing here may ever
-        // carry the panel session. (Preview assets stay admin-gated;
-        // ACAO:* does not help a credentialed cross-origin read.)
+        // carry the panel session, and ACAO:* does not help a
+        // credentialed cross-origin read of admin-gated preview assets.
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             HeaderValue::from_static("*"),

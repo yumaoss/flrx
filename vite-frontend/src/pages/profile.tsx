@@ -45,6 +45,7 @@ import { GithubBindingModal } from "@/components/github-binding";
 import { TotpModal } from "@/components/totp-manager";
 import { PageHeader } from "@/components/page-kit";
 import { useH5Mode } from "@/hooks/useH5Mode";
+import { storageGet, storageSet } from "@/utils/identity-storage";
 
 interface PasswordForm {
   newUsername: string;
@@ -157,7 +158,7 @@ const loginCacheKey = () => `flyx_login_rows_${getSessionName() || ""}`;
 
 function readLoginCache(): LoginCache {
   try {
-    const raw = JSON.parse(localStorage.getItem(loginCacheKey()) || "null");
+    const raw = JSON.parse(storageGet("local", loginCacheKey()) || "null");
 
     if (raw && typeof raw === "object") return raw as LoginCache;
   } catch {
@@ -169,7 +170,7 @@ function readLoginCache(): LoginCache {
 
 function writeLoginCache(patch: Partial<LoginCache>) {
   try {
-    localStorage.setItem(
+    storageSet("local", 
       loginCacheKey(),
       JSON.stringify({ ...readLoginCache(), ...patch }),
     );

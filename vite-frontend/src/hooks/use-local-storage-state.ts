@@ -1,8 +1,9 @@
 import { useCallback, useState, type SetStateAction } from "react";
+import { storageGet, storageSet, storageRemove } from "@/utils/identity-storage";
 
 const readStoredValue = <T>(key: string, fallbackValue: T): T => {
   try {
-    const rawValue = localStorage.getItem(key);
+    const rawValue = storageGet("local", key);
 
     if (rawValue === null) {
       return fallbackValue;
@@ -31,7 +32,7 @@ export const useLocalStorageState = <T>(
             : nextValue;
 
         try {
-          localStorage.setItem(key, JSON.stringify(resolvedValue));
+          storageSet("local", key, JSON.stringify(resolvedValue));
         } catch {}
 
         return resolvedValue;
@@ -43,7 +44,7 @@ export const useLocalStorageState = <T>(
   const resetPersistedValue = useCallback(() => {
     setValue(initialValue);
     try {
-      localStorage.removeItem(key);
+      storageRemove("local", key);
     } catch {}
   }, [initialValue, key]);
 

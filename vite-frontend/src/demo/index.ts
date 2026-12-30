@@ -8,6 +8,7 @@ import axios from "axios";
 import toast from "react-hot-toast";
 
 import { t } from "@/i18n";
+import { storageGet, storageSet } from "@/utils/identity-storage";
 
 /**
  * The online demo (VITE_DEMO=true builds, published with the docs): the
@@ -46,12 +47,12 @@ const SESSIONS: Record<DemoRole, Record<string, string>> = {
 };
 
 export function getDemoRole(): DemoRole {
-  return localStorage.getItem("role_id") === "1" ? "user" : "admin";
+  return storageGet("local", "role_id") === "1" ? "user" : "admin";
 }
 
 export function switchDemoRole(role: DemoRole) {
   for (const [k, v] of Object.entries(SESSIONS[role])) {
-    localStorage.setItem(k, v);
+    storageSet("local", k, v);
   }
   // Demo uses HashRouter: move to the role's home route and reload to reset caches.
   window.location.hash = role === "admin" ? "#/dashboard" : "#/forward";
@@ -418,9 +419,9 @@ const demoAdapter: AxiosAdapter = async (config) => {
 /** Answers the API in the browser and signs in as the demo admin. */
 export function installDemo() {
   axios.defaults.adapter = demoAdapter;
-  if (localStorage.getItem("flyx_demo") !== "true") {
+  if (storageGet("local", "flyx_demo") !== "true") {
     for (const [k, v] of Object.entries(SESSIONS.admin)) {
-      localStorage.setItem(k, v);
+      storageSet("local", k, v);
     }
   }
 }

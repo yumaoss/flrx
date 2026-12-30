@@ -1,4 +1,5 @@
 import { siteConfig } from "@/config/site";
+import { storageGet, storageSet } from "./identity-storage";
 
 export type UpdateReleaseChannel = "stable" | "dev";
 
@@ -54,7 +55,7 @@ export const getSavedUpdateReleaseChannel =
     if (typeof window === "undefined") {
       return null;
     }
-    const saved = localStorage.getItem(UPDATE_CHANNEL_STORAGE_KEY);
+    const saved = storageGet("local", UPDATE_CHANNEL_STORAGE_KEY);
 
     if (saved === CHANNEL_STABLE || saved === CHANNEL_DEV) {
       return saved;
@@ -90,7 +91,7 @@ export const setUpdateReleaseChannel = (
     return;
   }
 
-  localStorage.setItem(UPDATE_CHANNEL_STORAGE_KEY, normalizeChannel(channel));
+  storageSet("local", UPDATE_CHANNEL_STORAGE_KEY, normalizeChannel(channel));
   window.dispatchEvent(new Event(UPDATE_CHANNEL_CHANGED_EVENT));
 };
 

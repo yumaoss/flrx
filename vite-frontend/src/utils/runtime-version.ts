@@ -1,6 +1,7 @@
 import { getPublicVersion } from "@/api";
 import { siteConfig } from "@/config/site";
 import { forceHardRefresh } from "@/utils/hard-refresh";
+import { storageGet, storageSet } from "./identity-storage";
 
 /**
  * Backend runtime version, shared by every footer instance.
@@ -58,12 +59,8 @@ export async function healStaleShell(): Promise<void> {
   const runtimeVersion = await fetchRuntimeVersion();
 
   if (!runtimeVersion || runtimeVersion === buildVersion) return;
-  try {
-    if (sessionStorage.getItem(AUTO_REFRESH_KEY) === runtimeVersion) return;
-    sessionStorage.setItem(AUTO_REFRESH_KEY, runtimeVersion);
-  } catch {
-    // Without the guard a refresh could loop; skip auto-heal.
-    return;
-  }
+  if (storageGet("session", AUTO_REFRESH_KEY) === runtimeVersion) return;
+  // Without the guard a refresh could loop; skip auto-heal.
+  if (!storageSet("session", AUTO_REFRESH_KEY, runtimeVersion)) return;
   await forceHardRefresh(runtimeVersion);
 }

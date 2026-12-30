@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **状态页纯白修复（行为变化）**：内置状态页主题此前与第三方主题一样被沙箱 CSP（`sandbox allow-scripts` 无 `allow-same-origin`）置于不透明源，共享前端模块（站点配置、主题注册表、会话提示）的 `localStorage` 访问抛 `SecurityError`，首帧前整页纯白。现按实际下发主题判定：内置主题（含管理员预览 `/status-preview/default/`、选中主题消失回退内置）改用面板 CSP、同源运行；第三方主题（在线与预览）保持沙箱不透明源，不能借管理员会话调用面板 API。前端全部 `localStorage`/`sessionStorage` 访问改走安全封装（传存储类型而非 Storage 对象，受限环境降级为无持久化、不再裸抛），含面板主前端同类裸访问。设置页状态页卡片新增 Cloudflare 提示：公开访问需在 CF 规则豁免 `/status/*` 与 `/api/v1/public/status*`，否则非白名单访客会被 CF 规则拦下
+
 - **SSH 密钥登录免任意来源警告（行为变化）**：agent 探针随 `sshd -T` 上报 sshd 认证方式（`passwordauthentication` / `kbdinteractiveauthentication` / `pubkeyauthentication` / `permitrootlogin`，旧 agent 不上报即未知）；检测到密码与键盘交互登录均禁用且公钥登录开启（key-only）时，防火墙弹窗的「SSH 对任意来源开放」红框、首次启用横幅的管理来源要求、预览/应用/后台同步的 SSH 任意来源风险警告与节点列表提示统一关闭，改为弱提示知悉条（任意来源放行+限流，未配置限流时明说），管理来源填写区收起为可选收紧项。agent 无法检测时（旧 agent 或 `sshd -T` 不可用）保留红框并提供「已确认密钥登录」手动确认，确认按节点持久化并绑定当时的 SSH 端口集与来源规则指纹，端口集或 SSH 来源规则变化后失效重新提示，可撤销；检测到密码/键盘交互登录开启时红框保持且不许手动确认盖过，已有手动确认会被撤销。备份导出/导入不带手动确认，恢复后需重新确认；其余敏感端口/转发/中转警告不受影响
 
 ## v4.3.34 (2026-12-30)

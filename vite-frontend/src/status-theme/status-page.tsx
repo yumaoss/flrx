@@ -38,6 +38,7 @@ import {
 
 import { Spinner } from "@/shadcn-bridge/heroui/spinner";
 import { siteConfig } from "@/config/site";
+import { storageGet, storageSet } from "@/utils/identity-storage";
 
 const REFRESH_MS = 10_000;
 const VIEW_KEY = "flyx-status:view";
@@ -575,7 +576,7 @@ function NodeTable({
 
 function storedView(): View {
   try {
-    return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "cards";
+    return storageGet("local", VIEW_KEY) === "list" ? "list" : "cards";
   } catch {
     return "cards";
   }
@@ -633,7 +634,7 @@ export default function StatusPage() {
   const changeView = (v: View) => {
     setView(v);
     try {
-      localStorage.setItem(VIEW_KEY, v);
+      storageSet("local", VIEW_KEY, v);
     } catch {
       // Private mode: the choice lasts this visit only.
     }

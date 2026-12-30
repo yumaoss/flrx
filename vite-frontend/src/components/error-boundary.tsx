@@ -20,14 +20,11 @@ function isChunkLoadError(error: unknown): boolean {
  * really missing doesn't loop. Shared with the vite:preloadError handler.
  */
 export function reloadOnce(): boolean {
-  try {
-    const last = Number(
-      getStoredValue(sessionStorage, "flyx_chunk_reload") || 0,
-    );
+  const last = Number(getStoredValue("session", "flyx_chunk_reload") || 0);
 
-    if (Date.now() - last < 60000) return false;
-    setStoredValue(sessionStorage, "flyx_chunk_reload", String(Date.now()));
-  } catch {
+  if (Date.now() - last < 60000) return false;
+  // Without a persisted guard a reload could loop; skip it.
+  if (!setStoredValue("session", "flyx_chunk_reload", String(Date.now()))) {
     return false;
   }
   // Plain reload would be served the old build by the service worker.

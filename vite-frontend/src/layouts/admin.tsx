@@ -26,6 +26,7 @@ import { isAdmin } from "@/utils/auth";
 import { safeLogout } from "@/utils/logout";
 import { siteConfig } from "@/config/site";
 import { useMobileBreakpoint } from "@/hooks/useMobileBreakpoint";
+import { storageGet, storageSet } from "@/utils/identity-storage";
 
 interface MenuItem {
   path: string;
@@ -44,7 +45,7 @@ export default function AdminLayout({
   const location = useLocation();
   const [mobileMenuVisible, setMobileMenuVisible] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(
-    () => localStorage.getItem("sidebar_collapsed") === "true",
+    () => storageGet("local", "sidebar_collapsed") === "true",
   );
   const isMobile = useMobileBreakpoint();
   const collapsed = !isMobile && isCollapsed;
@@ -202,7 +203,7 @@ export default function AdminLayout({
     const newCollapsed = !isCollapsed;
 
     setIsCollapsed(newCollapsed);
-    localStorage.setItem("sidebar_collapsed", newCollapsed.toString());
+    storageSet("local", "sidebar_collapsed", newCollapsed.toString());
   };
 
   // 菜单点击处理

@@ -1,3 +1,5 @@
+import { storageGet, storageSet } from "./identity-storage";
+
 const parseOrderIds = (rawValue: string | null): number[] | null => {
   if (!rawValue) {
     return null;
@@ -22,7 +24,7 @@ export const loadStoredOrder = (
   storageKey: string,
   sourceIds: number[],
 ): number[] => {
-  const parsed = parseOrderIds(localStorage.getItem(storageKey));
+  const parsed = parseOrderIds(storageGet("local", storageKey));
 
   if (!parsed || parsed.length === 0) {
     return sourceIds;
@@ -52,6 +54,6 @@ export const loadStoredOrder = (
 
 export const saveOrder = (storageKey: string, ids: number[]): void => {
   try {
-    localStorage.setItem(storageKey, JSON.stringify(ids));
+    storageSet("local", storageKey, JSON.stringify(ids));
   } catch {}
 };

@@ -138,7 +138,7 @@ const TAB_KEY = "flyx_inbound_tab";
 function usePageTab(): [PageTab, (t: PageTab) => void] {
   const [tab, setTabState] = useState<PageTab>(() => {
     try {
-      const v = getStoredValue(localStorage, TAB_KEY);
+      const v = getStoredValue("local", TAB_KEY);
 
       return v === "sources" ? v : "inbounds";
     } catch {
@@ -148,7 +148,7 @@ function usePageTab(): [PageTab, (t: PageTab) => void] {
   const setTab = useCallback((t: PageTab) => {
     setTabState(t);
     try {
-      setStoredValue(localStorage, TAB_KEY, t);
+      setStoredValue("local", TAB_KEY, t);
     } catch {
       // Ignored.
     }

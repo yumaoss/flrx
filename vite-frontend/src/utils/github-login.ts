@@ -1,3 +1,5 @@
+import { storageGet, storageSet, storageRemove } from "./identity-storage";
+
 // GitHub OAuth round trip. Login and binding both come back to one page,
 // /github-callback, so the OAuth App needs a single callback URL. The state
 // is remembered in this tab with the flow that started it, so a link
@@ -21,7 +23,7 @@ export function goToGithub(flow: GithubFlow, authorizeUrl: string) {
   const state = parsed.searchParams.get("state") || "";
 
   try {
-    sessionStorage.setItem(STATE_KEY, JSON.stringify({ flow, state }));
+    storageSet("session", STATE_KEY, JSON.stringify({ flow, state }));
   } catch {
     // Without storage the callback is rejected; nothing else to do.
   }
@@ -40,8 +42,8 @@ export function takeGithubCallback(): GithubCallback {
   let saved: { flow?: GithubFlow; state?: string } = {};
 
   try {
-    saved = JSON.parse(sessionStorage.getItem(STATE_KEY) || "{}");
-    sessionStorage.removeItem(STATE_KEY);
+    saved = JSON.parse(storageGet("session", STATE_KEY) || "{}");
+    storageRemove("session", STATE_KEY);
   } catch {
     saved = {};
   }

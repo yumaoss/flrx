@@ -105,6 +105,14 @@ export function StatusPageSettings({
           ，登录页也会出现入口。
         </p>
       )}
+      {enabled && (
+        <p className="text-xs text-default-500">
+          经 Cloudflare 公开访问时，需在 CF 规则中豁免{" "}
+          <code className="break-all">/status/*</code> 与{" "}
+          <code className="break-all">/api/v1/public/status*</code>
+          ，否则非白名单访客会被拦。
+        </p>
+      )}
 
       <Field help="留空使用应用名称" label="标题">
         <Input

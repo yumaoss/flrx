@@ -86,7 +86,7 @@ export function resolveSystemMode(): "light" | "dark" {
 
 export function getSavedMode(): ThemeMode {
   if (typeof window === "undefined") return "system";
-  const raw = getStoredValue(localStorage, MODE_KEY);
+  const raw = getStoredValue("local", MODE_KEY);
 
   if (raw === "light" || raw === "dark" || raw === "system") return raw;
 
@@ -94,7 +94,7 @@ export function getSavedMode(): ThemeMode {
 }
 
 export function saveMode(mode: ThemeMode): void {
-  setStoredValue(localStorage, MODE_KEY, mode);
+  setStoredValue("local", MODE_KEY, mode);
   notify();
 }
 
@@ -151,7 +151,7 @@ export function activateTheme(id: string): void {
   pkg.onActivate?.();
 
   // Persist
-  setStoredValue(localStorage, STORAGE_KEY, id);
+  setStoredValue("local", STORAGE_KEY, id);
 
   notify();
 }
@@ -256,7 +256,7 @@ export function subscribe(listener: ChangeListener): () => void {
  * localStorage (if the theme is registered).
  */
 export function initThemeSystem(): void {
-  const savedId = getStoredValue(localStorage, STORAGE_KEY);
+  const savedId = getStoredValue("local", STORAGE_KEY);
 
   if (savedId && installed.has(savedId)) {
     activateTheme(savedId);

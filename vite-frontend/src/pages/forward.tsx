@@ -129,6 +129,7 @@ import {
   ForwardGroupOrderMap,
   ForwardGroupCollapsedMap,
 } from "@/pages/forward/types";
+import { storageGet, storageSet } from "@/utils/identity-storage";
 import {
   UNKNOWN_FORWARD_USER_NAME,
   UNCATEGORIZED_FORWARD_TUNNEL_NAME,
@@ -548,7 +549,7 @@ export default function ForwardPage({
     }
 
     try {
-      localStorage.setItem(
+      storageSet("local", 
         buildForwardGroupOrderLocalKey(tokenUserId),
         JSON.stringify(nextOrderMap),
       );
@@ -563,7 +564,7 @@ export default function ForwardPage({
     }
 
     try {
-      localStorage.setItem(
+      storageSet("local", 
         buildForwardGroupCollapsedLocalKey(tokenUserId),
         JSON.stringify(nextCollapsedMap),
       );
@@ -661,7 +662,7 @@ export default function ForwardPage({
 
       try {
         localOrderMap = parseGroupOrderMap(
-          localStorage.getItem(buildForwardGroupOrderLocalKey(tokenUserId)),
+          storageGet("local", buildForwardGroupOrderLocalKey(tokenUserId)),
         );
       } catch {
         localOrderMap = {};
@@ -669,7 +670,7 @@ export default function ForwardPage({
 
       try {
         localCollapsedMap = parseGroupCollapsedMap(
-          localStorage.getItem(buildForwardGroupCollapsedLocalKey(tokenUserId)),
+          storageGet("local", buildForwardGroupCollapsedLocalKey(tokenUserId)),
         );
       } catch {
         localCollapsedMap = {};

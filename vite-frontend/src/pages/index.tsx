@@ -28,6 +28,7 @@ import { writeLoginSession } from "@/utils/session";
 import { getPasskey } from "@/utils/passkey";
 import { githubCallbackUrl, goToGithub } from "@/utils/github-login";
 import { useWebViewMode } from "@/hooks/useWebViewMode";
+import { storageGet, storageSet } from "@/utils/identity-storage";
 
 interface LoginForm {
   username: string;
@@ -69,15 +70,12 @@ export default function IndexPage() {
       (msg.includes("Cloudflare Zero Trust") || msg.includes("Cloudflare Access")) &&
       !msg.includes("配置不完整");
     if (!isCfGate) return false;
-    try {
-      const key = "flyx_cf_access_reload_at";
-      const last = Number(sessionStorage.getItem(key) || "0");
-      const now = Date.now();
-      if (now - last < 15_000) return false;
-      sessionStorage.setItem(key, String(now));
-    } catch {
-      return false;
-    }
+    const key = "flyx_cf_access_reload_at";
+    const last = Number(storageGet("session", key) || "0");
+    const now = Date.now();
+    if (now - last < 15_000) return false;
+    // Without a persisted guard the reload could loop; skip it.
+    if (!storageSet("session", key, String(now))) return false;
     window.location.replace("/login");
     return true;
   };

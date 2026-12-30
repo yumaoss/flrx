@@ -131,6 +131,7 @@ import {
   type SubStatusFilter,
   type SubViewMode,
 } from "@/pages/subscription/sub-list-kit";
+import { storageGet, storageSet } from "@/utils/identity-storage";
 
 const modalBase = "!w-[calc(100%-32px)] !mx-auto sm:!w-full overflow-hidden";
 
@@ -1715,7 +1716,7 @@ const COLLAPSED_KEY = "flyx_sub_collapsed";
 
 function readViewMode(): SubViewMode {
   try {
-    return localStorage.getItem(VIEW_KEY) === "flat" ? "flat" : "grouped";
+    return storageGet("local", VIEW_KEY) === "flat" ? "flat" : "grouped";
   } catch {
     return "grouped";
   }
@@ -1723,7 +1724,7 @@ function readViewMode(): SubViewMode {
 
 function readCollapsed(): Record<string, boolean> {
   try {
-    const raw = localStorage.getItem(COLLAPSED_KEY);
+    const raw = storageGet("local", COLLAPSED_KEY);
 
     return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
   } catch {
@@ -1795,7 +1796,7 @@ export default function SubscriptionPage() {
   const setViewMode = (next: SubViewMode) => {
     setViewModeState(next);
     try {
-      localStorage.setItem(VIEW_KEY, next);
+      storageSet("local", VIEW_KEY, next);
     } catch {}
   };
 
@@ -1806,7 +1807,7 @@ export default function SubscriptionPage() {
       const next = updater(prev);
 
       try {
-        localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next));
+        storageSet("local", COLLAPSED_KEY, JSON.stringify(next));
       } catch {}
 
       return next;

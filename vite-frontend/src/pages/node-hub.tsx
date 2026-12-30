@@ -23,7 +23,7 @@ const TAB_KEY = "flyx_node_tab";
 
 function readTab(): NodeTab {
   try {
-    const t = getStoredValue(localStorage, TAB_KEY);
+    const t = getStoredValue("local", TAB_KEY);
 
     return t === "kernels" ? t : "nodes";
   } catch {
@@ -50,7 +50,7 @@ export default function NodeHubPage() {
     setTabState(next);
     setMonitorNode(null);
     try {
-      setStoredValue(localStorage, TAB_KEY, next);
+      setStoredValue("local", TAB_KEY, next);
     } catch {
       // ignore
     }

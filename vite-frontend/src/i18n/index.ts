@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 
 import { EN_DICT } from "./en";
+import { storageGet, storageSet } from "@/utils/identity-storage";
 
 export type Locale = "zh-CN" | "en-US";
 
@@ -19,7 +20,7 @@ function normalizeLocale(raw: string | null | undefined): Locale {
 function readStoredLocale(): Locale {
   if (typeof window === "undefined") return "zh-CN";
   try {
-    return normalizeLocale(window.localStorage.getItem(LOCALE_STORAGE_KEY));
+    return normalizeLocale(storageGet("local", LOCALE_STORAGE_KEY));
   } catch {
     return "zh-CN";
   }
@@ -68,7 +69,7 @@ export function setLocale(locale: Locale): void {
   currentLocale = next;
   syncDocumentLang(next);
   try {
-    window.localStorage.setItem(LOCALE_STORAGE_KEY, next);
+    storageSet("local", LOCALE_STORAGE_KEY, next);
   } catch {
     // ignore storage errors (private mode, etc.)
   }

@@ -5,6 +5,7 @@
  * 改为读取 localStorage 中的非敏感会话提示，最终权限以服务端校验为准。
  */
 import { getRoleId, getSessionName, getUserId } from "./session";
+import { storageGet } from "./identity-storage";
 
 export function getUserIdFromToken(_token?: string): number | null {
   return getUserId();
@@ -19,7 +20,7 @@ export function getUsernameFromToken(_token?: string): string | null {
 }
 
 export function isTokenValid(_token?: string): boolean {
-  return getRoleId() !== null || localStorage.getItem("flyx_demo") === "true";
+  return getRoleId() !== null || storageGet("local", "flyx_demo") === "true";
 }
 
 export const JwtUtil = {

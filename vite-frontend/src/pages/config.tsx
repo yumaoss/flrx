@@ -116,6 +116,7 @@ import {
   isPngDataURL,
   type BrandAssetKind,
 } from "@/utils/brand-asset";
+import { storageGet } from "@/utils/identity-storage";
 
 interface ConfigItem {
   key: string;
@@ -358,7 +359,7 @@ const getInitialConfigs = (): Record<string, string> => {
 
   try {
     configKeys.forEach((key) => {
-      const cachedValue = localStorage.getItem("vite_config_" + key);
+      const cachedValue = storageGet("local", "vite_config_" + key);
 
       if (cachedValue) {
         initialConfigs[key] = cachedValue;

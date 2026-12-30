@@ -19,14 +19,25 @@ use tokio_tungstenite::{
 
 async fn spawn_test_server_with_pool(
 ) -> (String, reqwest::Client, watch::Sender<bool>, flyx_panel::db::DbPool) {
+    spawn_test_server_with_theme_dirs(
+        PathBuf::from("/nonexistent-theme"),
+        PathBuf::from("/nonexistent-themes"),
+    )
+    .await
+}
+
+async fn spawn_test_server_with_theme_dirs(
+    builtin_status_theme_dir: PathBuf,
+    status_themes_dir: PathBuf,
+) -> (String, reqwest::Client, watch::Sender<bool>, flyx_panel::db::DbPool) {
     let (pool, jwt_secret) = init_memory_pool("test-jwt-secret").unwrap();
     let cfg = PanelConfig {
         addr: "127.0.0.1:0".into(),
         db_path: PathBuf::from(":memory:"),
         jwt_secret: jwt_secret.clone(),
         frontend_dir: PathBuf::from("/nonexistent-frontend"),
-        builtin_status_theme_dir: PathBuf::from("/nonexistent-theme"),
-        status_themes_dir: PathBuf::from("/nonexistent-themes"),
+        builtin_status_theme_dir,
+        status_themes_dir,
         version: "4.0.0-test".into(),
         agent_bin_dir: PathBuf::from("/nonexistent-bin"),
         trusted_proxies: vec![
@@ -3763,4 +3774,137 @@ async fn cookie_session_allows_configured_cors_origin() {
     let _ = pool;
     let _ = tx;
     let _ = shutdown_tx;
+}
+
+/// The builtin status theme is first-party panel code: it must be served
+/// with the panel CSP (real origin, storage usable), while an installed
+/// third-party theme — live or admin-previewed — stays in the sandboxed
+/// opaque origin. Regression: sandboxing the builtin made every shared
+/// module's storage access throw and the status page render blank.
+#[tokio::test]
+async fn status_theme_csp_builtin_unsandboxed_third_party_sandboxed() {
+    let root = std::env::temp_dir().join(format!(
+        "flyx-status-csp-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let builtin_dir = root.join("builtin");
+    let themes_dir = root.join("themes");
+    let demo_dir = themes_dir.join("demo");
+    std::fs::create_dir_all(&builtin_dir).unwrap();
+    std::fs::create_dir_all(&demo_dir).unwrap();
+    std::fs::write(builtin_dir.join("index.html"), "<html>builtin</html>").unwrap();
+    std::fs::write(demo_dir.join("index.html"), "<html>demo</html>").unwrap();
+    std::fs::write(
+        demo_dir.join("theme.json"),
+        br#"{"name":"Demo","short":"demo","version":"1"}"#,
+    )
+    .unwrap();
+
+    let (host, client, shutdown_tx, _pool) =
+        spawn_test_server_with_theme_dirs(builtin_dir, themes_dir).await;
+    let tok = login_token(&client, &host, "admin_user", "admin_user").await;
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/config/update-single",
+            Some(&tok),
+            json!({"name": "status_page_enabled", "value": "true"}),
+        )
+        .await["code"],
+        0
+    );
+
+    let csp_of = |resp: &reqwest::Response| {
+        resp.headers()
+            .get(reqwest::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    // Live builtin (default selection): panel CSP, no sandbox.
+    let resp = client
+        .get(format!("http://{host}/status/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let csp = csp_of(&resp);
+    assert!(!csp.contains("sandbox"), "builtin must not be sandboxed: {csp}");
+    assert!(csp.contains("default-src 'self'"), "builtin gets panel CSP: {csp}");
+    assert!(resp.text().await.unwrap().contains("builtin"));
+
+    // Admin preview of the builtin: same exemption.
+    let resp = client
+        .get(format!("http://{host}/status-preview/default/"))
+        .header("Authorization", &tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let csp = csp_of(&resp);
+    assert!(!csp.contains("sandbox"), "builtin preview unsandboxed: {csp}");
+
+    // Admin preview of a third-party theme: sandboxed, no same-origin.
+    let resp = client
+        .get(format!("http://{host}/status-preview/demo/"))
+        .header("Authorization", &tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let csp = csp_of(&resp);
+    assert!(csp.contains("sandbox allow-scripts"), "demo preview sandboxed: {csp}");
+    assert!(!csp.contains("allow-same-origin"), "demo preview opaque: {csp}");
+
+    // Selecting the third-party theme sandboxes the live page too.
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/status-theme/select",
+            Some(&tok),
+            json!({"short": "demo"}),
+        )
+        .await["code"],
+        0
+    );
+    let resp = client
+        .get(format!("http://{host}/status/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let csp = csp_of(&resp);
+    assert!(csp.contains("sandbox allow-scripts"), "live demo sandboxed: {csp}");
+    assert!(!csp.contains("allow-same-origin"), "live demo opaque: {csp}");
+    assert!(resp.text().await.unwrap().contains("demo"));
+
+    // Back to the builtin: panel CSP again (fallback/selection both
+    // resolve the kind from the theme actually served).
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/status-theme/select",
+            Some(&tok),
+            json!({"short": "default"}),
+        )
+        .await["code"],
+        0
+    );
+    let resp = client
+        .get(format!("http://{host}/status/"))
+        .send()
+        .await
+        .unwrap();
+    assert!(!csp_of(&resp).contains("sandbox"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -1,5 +1,6 @@
 import { purgeNonAllowlistedConfigCache } from "@/config/site";
 import { clearPageCache } from "@/hooks/use-cached-state";
+import { storageGet, storageSet, storageRemove } from "./identity-storage";
 
 export const SESSION_STORAGE_KEYS = {
   roleId: "role_id",
@@ -38,22 +39,22 @@ const parseNumber = (value: string | null): number | null => {
 };
 
 export const isDemoSession = (): boolean =>
-  localStorage.getItem(SESSION_STORAGE_KEYS.demo) === "true";
+  storageGet("local", SESSION_STORAGE_KEYS.demo) === "true";
 
 // Kept for legacy/dev callers; the production JWT lives in an HttpOnly cookie.
-export const getToken = (): string | null => localStorage.getItem("token");
+export const getToken = (): string | null => storageGet("local", "token");
 
 export const getRoleId = (): number | null =>
-  parseNumber(localStorage.getItem(SESSION_STORAGE_KEYS.roleId));
+  parseNumber(storageGet("local", SESSION_STORAGE_KEYS.roleId));
 
 export const getUserId = (): number | null =>
-  parseNumber(localStorage.getItem(SESSION_STORAGE_KEYS.userId));
+  parseNumber(storageGet("local", SESSION_STORAGE_KEYS.userId));
 
 export const getSessionName = (): string | null =>
-  localStorage.getItem(SESSION_STORAGE_KEYS.name);
+  storageGet("local", SESSION_STORAGE_KEYS.name);
 
 export const getAdminFlag = (): boolean => {
-  const adminValue = localStorage.getItem(SESSION_STORAGE_KEYS.admin);
+  const adminValue = storageGet("local", SESSION_STORAGE_KEYS.admin);
 
   if (adminValue !== null) {
     return adminValue === "true";
@@ -63,7 +64,7 @@ export const getAdminFlag = (): boolean => {
 };
 
 export const hasSession = (): boolean =>
-  isDemoSession() || localStorage.getItem(SESSION_STORAGE_KEYS.roleId) !== null;
+  isDemoSession() || storageGet("local", SESSION_STORAGE_KEYS.roleId) !== null;
 
 export const readSession = (): SessionData => {
   return {
@@ -78,20 +79,20 @@ export const writeLoginSession = (payload: LoginSessionPayload): void => {
   clearPageCache();
   // The real JWT is stored in an HttpOnly cookie managed by the panel. Only
   // non-sensitive display/session hints are kept in localStorage.
-  localStorage.removeItem("token");
-  localStorage.setItem(SESSION_STORAGE_KEYS.roleId, String(payload.role_id));
-  localStorage.setItem(SESSION_STORAGE_KEYS.name, payload.name);
+  storageRemove("local", "token");
+  storageSet("local", SESSION_STORAGE_KEYS.roleId, String(payload.role_id));
+  storageSet("local", SESSION_STORAGE_KEYS.name, payload.name);
   if (typeof payload.userId === "number") {
-    localStorage.setItem(SESSION_STORAGE_KEYS.userId, String(payload.userId));
+    storageSet("local", SESSION_STORAGE_KEYS.userId, String(payload.userId));
   } else {
-    localStorage.removeItem(SESSION_STORAGE_KEYS.userId);
+    storageRemove("local", SESSION_STORAGE_KEYS.userId);
   }
-  localStorage.setItem(
+  storageSet("local", 
     SESSION_STORAGE_KEYS.admin,
     String(payload.role_id === 0),
   );
   if (!isDemoSession()) {
-    localStorage.removeItem(SESSION_STORAGE_KEYS.demo);
+    storageRemove("local", SESSION_STORAGE_KEYS.demo);
   }
   window.dispatchEvent(new Event(SESSION_EVENT_NAME));
 };
@@ -99,12 +100,12 @@ export const writeLoginSession = (payload: LoginSessionPayload): void => {
 export const clearSession = (): void => {
   clearPageCache();
   purgeNonAllowlistedConfigCache();
-  localStorage.removeItem("token");
-  localStorage.removeItem(SESSION_STORAGE_KEYS.roleId);
-  localStorage.removeItem(SESSION_STORAGE_KEYS.name);
-  localStorage.removeItem(SESSION_STORAGE_KEYS.admin);
-  localStorage.removeItem(SESSION_STORAGE_KEYS.userId);
-  localStorage.removeItem(SESSION_STORAGE_KEYS.demo);
+  storageRemove("local", "token");
+  storageRemove("local", SESSION_STORAGE_KEYS.roleId);
+  storageRemove("local", SESSION_STORAGE_KEYS.name);
+  storageRemove("local", SESSION_STORAGE_KEYS.admin);
+  storageRemove("local", SESSION_STORAGE_KEYS.userId);
+  storageRemove("local", SESSION_STORAGE_KEYS.demo);
   window.dispatchEvent(new Event(SESSION_EVENT_NAME));
 };
 
