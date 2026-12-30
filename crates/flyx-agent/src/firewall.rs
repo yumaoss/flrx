@@ -84,6 +84,15 @@ impl FirewallManager {
         }
     }
 
+    /// Directory holding the throwaway sshd probe host key
+    /// (the agent data dir, beside the firewall state file).
+    fn ssh_probe_dir(&self) -> PathBuf {
+        self.state_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     /// Re-apply the last confirmed firewall plan on agent startup so protection
     /// survives host reboots immediately, even before the panel reconnects.
     /// Unconfirmed plans are never persisted, so a reboot during a bad change
@@ -224,8 +233,11 @@ impl FirewallManager {
             firewalld_active,
             can_takeover_external,
             early_unit_failed,
-        ) = tokio::task::spawn_blocking(move || {
-            let (ssh_ports, ssh_ports_source, ssh_auth) = detect_ssh_with_source();
+        ) = tokio::task::spawn_blocking({
+            let probe_dir = self.ssh_probe_dir();
+            move || {
+                let (ssh_ports, ssh_ports_source, ssh_auth) =
+                    detect_ssh_with_source(&probe_dir);
             let (docker_interfaces, other_interfaces) = scan_network_interfaces();
             let docker_installed = bin_exists(&["/usr/bin/dockerd", "/usr/local/bin/dockerd"])
                 || Path::new("/run/docker.sock").exists()
@@ -266,7 +278,8 @@ impl FirewallManager {
                 firewalld_active,
                 can_takeover,
                 early_unit_failed,
-            )
+                )
+            }
         })
         .await
         .unwrap_or_else(|_| {
@@ -594,9 +607,12 @@ impl FirewallManager {
         // them and risk warnings name them. Agent detection wins
         // over a stale panel-supplied list.
         let (detected_ssh_ports, ssh_ports_source, ssh_auth) = if plan.config.enabled {
-            tokio::task::spawn_blocking(detect_ssh_with_source)
-                .await
-                .unwrap_or_else(|_| (vec![22], "default".to_string(), None))
+            tokio::task::spawn_blocking({
+                let probe_dir = self.ssh_probe_dir();
+                move || detect_ssh_with_source(&probe_dir)
+            })
+            .await
+            .unwrap_or_else(|_| (vec![22], "default".to_string(), None))
         } else {
             (Vec::new(), String::new(), None)
         };
@@ -1054,8 +1070,11 @@ impl FirewallManager {
         // Live sshd auth for the risk-warning set below: a
         // key-only sshd must not leave a stale SSH any-source
         // warning in last_error after confirmation.
-        let ssh_key_only = tokio::task::spawn_blocking(detect_ssh_with_source)
-            .await
+        let ssh_key_only = tokio::task::spawn_blocking({
+            let probe_dir = self.ssh_probe_dir();
+            move || detect_ssh_with_source(&probe_dir)
+        })
+        .await
             .map(|(_, _, auth)| ssh_auth_key_only(auth.as_ref()))
             .unwrap_or(false);
         let mut rt = self.runtime.lock().await;
@@ -2208,7 +2227,7 @@ fn next_temporary_expiry(plan: &FirewallPlan) -> Option<i64> {
         .min()
 }
 
-fn detect_ssh_with_source() -> (Vec<u16>, String, Option<SshAuthProbe>) {
+fn detect_ssh_with_source(probe_dir: &Path) -> (Vec<u16>, String, Option<SshAuthProbe>) {
     // 0. `sshd -T` effective config. May fail as the non-root
     // agent (host keys / privilege-separation dir); the
     // config-file and socket parses below are the fallback.
@@ -2224,14 +2243,40 @@ fn detect_ssh_with_source() -> (Vec<u16>, String, Option<SshAuthProbe>) {
     // confirmable).
     let mut sshd_t: Option<Vec<u16>> = None;
     let mut ssh_auth: Option<SshAuthProbe> = None;
+    // Plain `sshd -T` first (root agent: real host keys load).
+    // As the canonical non-root agent it always fails with
+    // "no hostkeys available" (host keys are 0600 root), which
+    // would make auth detection permanently unknown; retry
+    // with a throwaway probe host key (`-h` overrides the
+    // configured HostKey list for this print-only run, the
+    // auth/port output is unaffected).
+    let mut sshd_t_output: Option<String> = None;
     if let Some(mut cmd) = crate::privs::helper_std("sshd", crate::privs::MASK_NONE) {
         if let Ok(out) = cmd.args(["-T", "-f", "/etc/ssh/sshd_config"]).output() {
             if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                sshd_t = Some(parse_sshd_t_ports(&text));
-                ssh_auth = parse_sshd_t_ssh_auth(&text);
+                sshd_t_output = Some(String::from_utf8_lossy(&out.stdout).into_owned());
             }
         }
+    }
+    if sshd_t_output.is_none() {
+        if let Some(probe_key) = ensure_sshd_probe_hostkey(probe_dir) {
+            if let Some(mut cmd) = crate::privs::helper_std("sshd", crate::privs::MASK_NONE) {
+                if let Ok(out) = cmd
+                    .args(["-T", "-f", "/etc/ssh/sshd_config", "-h"])
+                    .arg(&probe_key)
+                    .output()
+                {
+                    if out.status.success() {
+                        sshd_t_output =
+                            Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(text) = &sshd_t_output {
+        sshd_t = Some(parse_sshd_t_ports(text));
+        ssh_auth = parse_sshd_t_ssh_auth(text);
     }
     // 1. sshd_config + sshd_config.d/*.conf + Include targets:
     // Match-password scan always, port fallback union when
@@ -2271,6 +2316,39 @@ fn detect_ssh_with_source() -> (Vec<u16>, String, Option<SshAuthProbe>) {
         socket_ports,
     );
     (ports, source, ssh_auth)
+}
+
+/// Throwaway host key used only so a non-root agent can run
+/// `sshd -T -h <key>` (see detect_ssh_with_source). Generated
+/// once into the agent data dir (0600, agent-owned, clearly
+/// named/commented as a probe key — the real sshd never loads
+/// it); reused afterwards. Serialized in-process so parallel
+/// probes cannot race ssh-keygen's overwrite prompt.
+fn ensure_sshd_probe_hostkey(dir: &Path) -> Option<PathBuf> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join("sshd-probe-hostkey");
+    if path.is_file() {
+        return Some(path);
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    let mut cmd = crate::privs::helper_std("ssh-keygen", crate::privs::MASK_NONE)?;
+    let out = cmd
+        .args(["-t", "ed25519", "-N", "", "-q", "-C"])
+        .arg("flyx sshd -T probe key (not a real host key)")
+        .arg("-f")
+        .arg(&path)
+        .output()
+        .ok()?;
+    if !out.status.success() || !path.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(path)
 }
 
 /// sshd_config files reachable from the system config: the
@@ -2560,6 +2638,35 @@ mod tests {
         let res = mgr.apply_plan(plan).await.unwrap();
         let token = res.confirm_token.unwrap();
         mgr.confirm(&token).await.unwrap();
+    }
+
+    #[test]
+    fn sshd_probe_hostkey_generated_once() {
+        if crate::privs::trusted_program("ssh-keygen").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-sshd-probe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key = ensure_sshd_probe_hostkey(&dir).expect("probe key generated");
+        assert!(key.is_file());
+        let first = std::fs::read(&key).unwrap();
+        assert!(first.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----"));
+        // Second call reuses the same key instead of regenerating.
+        let again = ensure_sshd_probe_hostkey(&dir).unwrap();
+        assert_eq!(std::fs::read(&again).unwrap(), first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
