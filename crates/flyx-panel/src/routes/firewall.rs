@@ -7,11 +7,12 @@ use axum::{extract::State, Extension, Json};
 use chrono::Utc;
 use flyx_common::crypto::sha256_hex;
 use flyx_common::firewall::{
-    config_uncovered_ssh_ports, firewall_risk_warnings, render_firewall_script,
-    unresolved_source_warnings,
-    validate_firewall_config,
+    config_uncovered_ssh_ports, firewall_risk_warnings, is_ssh_any_source_warning,
+    render_firewall_script, ssh_auth_state, ssh_key_login_confirmation_valid,
+    ssh_source_rules_fingerprint, unresolved_source_warnings, validate_firewall_config,
     FirewallApplyResult, FirewallConfig, FirewallHostProbe, FirewallManagedPort, FirewallPlan,
-    DEFAULT_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
+    SshAuthState, DEFAULT_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS,
+    MIN_CONFIRM_TIMEOUT_SECS,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -28,6 +29,19 @@ struct StoredFirewallRow {
     pending_config: Option<FirewallConfig>,
     last_error: String,
     updated_time: i64,
+    ssh_key_login: SshKeyLoginConfirmation,
+}
+
+/// Stored manual "SSH is key-only" confirmation (see
+/// `ensure_node_firewall_columns`). Only ever recorded while
+/// the agent could not detect sshd auth; bound to the SSH
+/// port set + source-rule fingerprint at confirmation time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SshKeyLoginConfirmation {
+    confirmed: bool,
+    ports: Vec<u16>,
+    fingerprint: String,
+    confirmed_at: i64,
 }
 
 const WS_RECONNECT_WAIT_SECS: u64 = 12;
@@ -56,9 +70,23 @@ async fn wait_for_node_online(state: &AppState, node_id: i64, max_wait: Duration
 }
 
 fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRow> {
-    let row: Option<(i32, i32, String, String, i64, String, i64)> = conn
+    let row: Option<(
+        i32,
+        i32,
+        String,
+        String,
+        i64,
+        String,
+        i64,
+        i32,
+        String,
+        String,
+        i64,
+    )> = conn
         .query_row(
-            "SELECT enabled, confirmed, config_json, COALESCE(pending_config_json, ''), COALESCE(pending_expires_at, 0), COALESCE(last_error, ''), updated_time
+            "SELECT enabled, confirmed, config_json, COALESCE(pending_config_json, ''), COALESCE(pending_expires_at, 0), COALESCE(last_error, ''), updated_time,
+                    COALESCE(ssh_key_login_confirmed, 0), COALESCE(ssh_key_login_confirmed_ports, ''),
+                    COALESCE(ssh_key_login_confirmed_fingerprint, ''), COALESCE(ssh_key_login_confirmed_at, 0)
              FROM node_firewall WHERE node_id = ?1",
             params![node_id],
             |r| {
@@ -70,11 +98,28 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
                 ))
             },
         )
         .optional()?;
-    let Some((enabled, confirmed, cfg_json, pending_json, pending_expires_at, last_error, updated_time)) = row else {
+    let Some((
+        enabled,
+        confirmed,
+        cfg_json,
+        pending_json,
+        pending_expires_at,
+        last_error,
+        updated_time,
+        ssh_confirmed,
+        ssh_ports_json,
+        ssh_fingerprint,
+        ssh_confirmed_at,
+    )) = row
+    else {
         return Ok(StoredFirewallRow {
             enabled: false,
             confirmed: false,
@@ -82,6 +127,7 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
             pending_config: None,
             last_error: String::new(),
             updated_time: 0,
+            ssh_key_login: SshKeyLoginConfirmation::default(),
         });
     };
     let config: FirewallConfig = serde_json::from_str(&cfg_json).unwrap_or_default();
@@ -105,7 +151,107 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
         pending_config,
         last_error,
         updated_time,
+        ssh_key_login: SshKeyLoginConfirmation {
+            confirmed: ssh_confirmed != 0,
+            ports: serde_json::from_str(&ssh_ports_json).unwrap_or_default(),
+            fingerprint: ssh_fingerprint,
+            confirmed_at: ssh_confirmed_at,
+        },
     })
+}
+
+/// Resolve the SSH auth state for display/warning suppression
+/// from the live probe, the config being shown/applied, and
+/// the stored manual confirmation. Returns `(state, stale)`:
+/// `stale` means a confirmation exists but no longer matches
+/// the live port set / source rules (re-prompt). Without a
+/// probe the state is unknown — an offline node cannot prove
+/// its SSH port set is unchanged.
+fn resolve_ssh_auth_state(
+    confirmation: &SshKeyLoginConfirmation,
+    probe: Option<&FirewallHostProbe>,
+    cfg: &FirewallConfig,
+) -> (SshAuthState, bool) {
+    let valid = confirmation.confirmed
+        && probe.is_some_and(|p| {
+            ssh_key_login_confirmation_valid(
+                &confirmation.ports,
+                &confirmation.fingerprint,
+                cfg,
+                &p.ssh_ports,
+            )
+        });
+    let state = ssh_auth_state(probe.and_then(|p| p.ssh_auth.as_ref()), valid);
+    let stale = confirmation.confirmed && probe.is_some() && state == SshAuthState::Unknown;
+    (state, stale)
+}
+
+fn clear_ssh_key_login_confirmation(conn: &Connection, node_id: i64) {
+    let _ = conn.execute(
+        "UPDATE node_firewall SET ssh_key_login_confirmed = 0,
+                ssh_key_login_confirmed_ports = '',
+                ssh_key_login_confirmed_fingerprint = '',
+                ssh_key_login_confirmed_at = 0
+         WHERE node_id = ?1",
+        params![node_id],
+    );
+}
+
+/// A positive password-login detection revokes any stored
+/// manual confirmation, so it cannot revive later if
+/// detection starts failing while password login stays on.
+fn revoke_confirmation_if_password_enabled(
+    conn: &Connection,
+    node_id: i64,
+    state: SshAuthState,
+    confirmation: &SshKeyLoginConfirmation,
+) {
+    if state == SshAuthState::PasswordEnabled && confirmation.confirmed {
+        clear_ssh_key_login_confirmation(conn, node_id);
+    }
+}
+
+/// Drop the SSH any-source warning segment(s) from a
+/// `；`-joined warning/last_error text. Used when key-only
+/// login is detected/confirmed but a stale warning was
+/// persisted by an older agent/panel or before confirmation.
+fn filter_ssh_any_source_warning_text(text: &str) -> String {
+    text.split('；')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && !is_ssh_any_source_warning(seg))
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+fn filter_ssh_any_source_warnings(warnings: Vec<String>) -> Vec<String> {
+    warnings
+        .into_iter()
+        .filter(|w| !is_ssh_any_source_warning(w))
+        .collect()
+}
+
+/// Best-effort live firewall probe for warning-state
+/// resolution on preview/apply/confirm paths. Failure is
+/// non-fatal: the state stays unknown and warnings are not
+/// suppressed (the agent still enforces its own guards).
+async fn probe_firewall_host(
+    state: &AppState,
+    node_id: i64,
+    timeout: Duration,
+) -> Option<FirewallHostProbe> {
+    if !state.ws.is_node_online(node_id).await {
+        return None;
+    }
+    match state
+        .ws
+        .send_command(node_id, "FirewallStatus", json!({}), timeout)
+        .await
+    {
+        Ok(resp) if resp.success => resp
+            .data
+            .and_then(|d| serde_json::from_value::<FirewallHostProbe>(d).ok()),
+        _ => None,
+    }
 }
 
 fn node_exists(conn: &Connection, node_id: i64) -> bool {
@@ -1139,7 +1285,7 @@ fn build_plan_from_config(
     // the same channel as source warnings on every path. SSH
     // ports are unknown here; preview/agent add the SSH-specific
     // ones with detected ports.
-    for w in firewall_risk_warnings(&plan, &[]) {
+    for w in firewall_risk_warnings(&plan, &[], false) {
         if !source_warnings.contains(&w) {
             source_warnings.push(w);
         }
@@ -1411,7 +1557,7 @@ pub async fn sync_node_firewall_if_confirmed(
     }
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
-    let (mut plan, panel_cfg, mut source_warnings) = {
+    let (mut plan, panel_cfg, mut source_warnings, ssh_confirmation) = {
         let built = (|| -> Result<std::result::Result<_, String>> {
             let conn = state.db.get()?;
             let row = load_firewall_row(&conn, node_id)?;
@@ -1435,7 +1581,7 @@ pub async fn sync_node_firewall_if_confirmed(
                 // Background sync never carries the SSH-lockout waiver.
                 false,
             )?;
-            Ok(Ok((plan, row.config, source_warnings)))
+            Ok(Ok((plan, row.config, source_warnings, row.ssh_key_login)))
         })();
         match built {
             Ok(Ok(v)) => v,
@@ -1451,6 +1597,7 @@ pub async fn sync_node_firewall_if_confirmed(
             }
         }
     };
+    let mut ssh_key_only = false;
     if plan.config.enabled {
         let (probe, probe_error) = match state
             .ws
@@ -1510,6 +1657,26 @@ pub async fn sync_node_firewall_if_confirmed(
                         }
                     }
                 }
+            }
+        }
+        // SSH auth state under the final (possibly adopted)
+        // config: key-only suppresses the SSH any-source
+        // warning in every last_error write below; a positive
+        // password detection revokes a manual confirmation.
+        {
+            let (ssh_state, _) =
+                resolve_ssh_auth_state(&ssh_confirmation, probe.as_ref(), &plan.config);
+            ssh_key_only = ssh_state.is_key_only();
+            if ssh_key_only {
+                source_warnings = filter_ssh_any_source_warnings(source_warnings);
+            }
+            if let Ok(conn) = state.db.get() {
+                revoke_confirmation_if_password_enabled(
+                    &conn,
+                    node_id,
+                    ssh_state,
+                    &ssh_confirmation,
+                );
             }
         }
         if let Some(reason) =
@@ -1577,7 +1744,14 @@ pub async fn sync_node_firewall_if_confirmed(
             let agent_warning = resp
                 .data
                 .and_then(|d| serde_json::from_value::<FirewallApplyResult>(d).ok())
-                .and_then(|r| r.warning);
+                .and_then(|r| r.warning)
+                .map(|w| {
+                    if ssh_key_only {
+                        filter_ssh_any_source_warning_text(&w)
+                    } else {
+                        w
+                    }
+                });
             let warning = merge_warning_text(agent_warning, &source_warnings);
             if let Ok(conn) = state.db.get() {
                 let existing = load_firewall_row(&conn, node_id)
@@ -1925,6 +2099,55 @@ pub async fn node_firewall_get(
         effective_row.pending_config.clone()
     };
 
+    // SSH auth state under the config the UI will show
+    // (pending candidate wins). Key-only suppresses the SSH
+    // any-source warning everywhere it may have been
+    // persisted (panel last_error drives the node-list badge;
+    // probe last_error is the agent's copy) and cleans the
+    // stored copy so the badge clears without waiting for a
+    // background sync. Password detection revokes a manual
+    // confirmation.
+    let ssh_confirmation = effective_row.ssh_key_login.clone();
+    let cfg_for_ssh_state = active_pending
+        .as_ref()
+        .unwrap_or(&effective_row.config)
+        .clone();
+    let (ssh_state, ssh_confirmation_stale) =
+        resolve_ssh_auth_state(&ssh_confirmation, probe.as_ref(), &cfg_for_ssh_state);
+    if let Ok(conn) = state.db.get() {
+        revoke_confirmation_if_password_enabled(
+            &conn,
+            node_id,
+            ssh_state,
+            &ssh_confirmation,
+        );
+        if ssh_state.is_key_only() {
+            let cleaned = filter_ssh_any_source_warning_text(&effective_row.last_error);
+            if cleaned != effective_row.last_error {
+                let _ = conn.execute(
+                    "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
+                    params![cleaned, node_id],
+                );
+                effective_row.last_error = cleaned;
+            }
+        }
+    }
+    if ssh_state.is_key_only() {
+        if let Some(p) = probe.as_mut() {
+            p.last_error = filter_ssh_any_source_warning_text(&p.last_error);
+        }
+    }
+    let merged_last_error = merge_firewall_last_errors(&[
+        &probe_error,
+        probe.as_ref().map(|p| p.last_error.as_str()).unwrap_or(""),
+        &effective_row.last_error,
+    ]);
+    let merged_last_error = if ssh_state.is_key_only() {
+        filter_ssh_any_source_warning_text(&merged_last_error)
+    } else {
+        merged_last_error
+    };
+
     ok(json!({
         "nodeId": node_id,
         "online": online,
@@ -1932,11 +2155,7 @@ pub async fn node_firewall_get(
         "confirmed": effective_row.confirmed,
         "config": effective_row.config,
         "pendingConfig": active_pending,
-        "lastError": merge_firewall_last_errors(&[
-            &probe_error,
-            probe.as_ref().map(|p| p.last_error.as_str()).unwrap_or(""),
-            &effective_row.last_error,
-        ]),
+        "lastError": merged_last_error,
         "updatedTime": effective_row.updated_time,
         "managedPorts": managed_ports,
         "hasActiveForwards": has_active_forwards,
@@ -1944,6 +2163,13 @@ pub async fn node_firewall_get(
         "probe": probe,
         "role": role_info,
         "previewScript": effective_preview,
+        "sshAuthState": ssh_state.as_str(),
+        "sshKeyLoginConfirmedAt": if ssh_confirmation.confirmed {
+            ssh_confirmation.confirmed_at
+        } else {
+            0
+        },
+        "sshKeyLoginConfirmationStale": ssh_confirmation_stale,
     }))
 }
 
@@ -1976,13 +2202,16 @@ pub async fn node_firewall_preview(
         })
         .unwrap_or_default();
 
-    let (mut plan, managed_ports, has_active_forwards, _source_nodes, source_warnings) = {
+    let (mut plan, managed_ports, has_active_forwards, _source_nodes, source_warnings, ssh_confirmation) = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
         if !node_exists(&conn, node_id) {
             return err_msg("服务器不存在");
         }
+        let confirmation = load_firewall_row(&conn, node_id)
+            .map(|r| r.ssh_key_login)
+            .unwrap_or_default();
         match build_plan_from_config(
             &conn,
             node_id,
@@ -1991,10 +2220,26 @@ pub async fn node_firewall_preview(
             DEFAULT_CONFIRM_TIMEOUT_SECS,
             false,
         ) {
-            Ok(v) => v,
+            Ok((plan, managed, forwards, nodes, warnings)) => {
+                (plan, managed, forwards, nodes, warnings, confirmation)
+            }
             Err(e) => return err_code(-2, format!("构建防火墙计划失败: {e}")),
         }
     };
+    // Live probe decides the SSH auth state server-side (the
+    // client's sshPorts are only a fallback for coverage when
+    // the agent cannot be probed): key-only suppresses the
+    // SSH any-source warning in preview exactly as in apply.
+    let probe = probe_firewall_host(&state, node_id, Duration::from_secs(8)).await;
+    let ssh_ports: Vec<u16> = match probe.as_ref() {
+        Some(p) if !p.ssh_ports.is_empty() => p.ssh_ports.clone(),
+        _ => ssh_ports,
+    };
+    let (ssh_state, ssh_confirmation_stale) =
+        resolve_ssh_auth_state(&ssh_confirmation, probe.as_ref(), &cfg);
+    if let Ok(conn) = state.db.get() {
+        revoke_confirmation_if_password_enabled(&conn, node_id, ssh_state, &ssh_confirmation);
+    }
     plan.ssh_ports = ssh_ports.clone();
     let script = match render_firewall_script(&plan) {
         Ok(s) => s,
@@ -2004,8 +2249,12 @@ pub async fn node_firewall_preview(
     let ssh_covered = uncovered_ssh.is_empty();
     // Same combined set apply/confirm/background sync surface,
     // including the partial-reference case.
-    let mut warnings = source_warnings;
-    for w in firewall_risk_warnings(&plan, &ssh_ports) {
+    let mut warnings = if ssh_state.is_key_only() {
+        filter_ssh_any_source_warnings(source_warnings)
+    } else {
+        source_warnings
+    };
+    for w in firewall_risk_warnings(&plan, &ssh_ports, ssh_state.is_key_only()) {
         if !warnings.contains(&w) {
             warnings.push(w);
         }
@@ -2028,6 +2277,8 @@ pub async fn node_firewall_preview(
         "hasActiveForwards": has_active_forwards,
         "sshCovered": ssh_covered,
         "warnings": warnings,
+        "sshAuthState": ssh_state.as_str(),
+        "sshKeyLoginConfirmationStale": ssh_confirmation_stale,
     }))
 }
 
@@ -2071,6 +2322,30 @@ pub async fn node_firewall_apply(
     let lock = state.node_nft_lock(node_id).await;
     let _lock = lock.lock().await;
 
+    // SSH auth state under the config being applied, decided
+    // from a live probe (never from client claims): key-only
+    // filters the SSH any-source warning out of the apply
+    // response and the persisted last_error — the agent
+    // suppresses it itself when it detects key-only, but a
+    // manual confirmation is panel-side knowledge the agent
+    // does not have. Probe failure keeps warnings unsuppressed.
+    let ssh_probe = probe_firewall_host(&state, node_id, Duration::from_secs(10)).await;
+    let (ssh_state, _ssh_stale) = {
+        let confirmation = state
+            .db
+            .get()
+            .ok()
+            .and_then(|conn| load_firewall_row(&conn, node_id).ok())
+            .map(|r| r.ssh_key_login)
+            .unwrap_or_default();
+        let resolved = resolve_ssh_auth_state(&confirmation, ssh_probe.as_ref(), &cfg);
+        if let Ok(conn) = state.db.get() {
+            revoke_confirmation_if_password_enabled(&conn, node_id, resolved.0, &confirmation);
+        }
+        resolved
+    };
+    let ssh_key_only = ssh_state.is_key_only();
+
     let (plan, script, source_warnings) = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
@@ -2096,7 +2371,11 @@ pub async fn node_firewall_apply(
         if let Some(reason) = refuse {
             return err_msg(reason);
         }
-        let mut source_warnings = source_warnings;
+        let mut source_warnings = if ssh_key_only {
+            filter_ssh_any_source_warnings(source_warnings)
+        } else {
+            source_warnings
+        };
         if let Some(w) = degrade {
             if !source_warnings.contains(&w) {
                 source_warnings.push(w);
@@ -2265,6 +2544,11 @@ pub async fn node_firewall_apply(
     // also cover the partial-reference case (a referenced node
     // with no IPs beside literal sources) the agent cannot see.
     let apply_warning_full = merge_warning_text(apply_res.warning.clone(), &source_warnings);
+    let apply_warning_full = if ssh_key_only {
+        filter_ssh_any_source_warning_text(&apply_warning_full)
+    } else {
+        apply_warning_full
+    };
     let response_warnings: Vec<String> = apply_warning_full
         .split('；')
         .map(str::trim)
@@ -2334,6 +2618,7 @@ pub async fn node_firewall_apply(
         "apply": apply_res,
         "script": script,
         "warnings": response_warnings,
+        "sshAuthState": ssh_state.as_str(),
     }))
 }
 
@@ -2684,6 +2969,162 @@ pub async fn node_firewall_takeover(
     ok(json!({
         "message": resp.message,
         "probe": resp.data,
+    }))
+}
+
+/// Set/clear the manual "SSH is key-only" confirmation.
+/// Setting is only accepted in the `unknown` state (agent
+/// cannot detect sshd auth: old agent or sshd -T unavailable)
+/// and binds the confirmation to the live SSH port set plus
+/// the source-rule fingerprint of the config the admin is
+/// looking at (`config` in the request, else the stored
+/// effective config). Detected key-only needs no confirmation;
+/// detected password login refuses and revokes any stored
+/// confirmation. Clearing is always allowed.
+pub async fn node_firewall_ssh_key_login_confirm(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(req): Json<Value>,
+) -> ApiResult {
+    let node_id = i64_field(&req, &["nodeId", "id"], 0);
+    if node_id <= 0 {
+        return err_msg("服务器 ID 不能为空");
+    }
+    let confirmed = bool_field(&req, &["confirmed"], false);
+
+    let lock = state.node_nft_lock(node_id).await;
+    let _lock = lock.lock().await;
+
+    let row = {
+        let Ok(conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        if !node_exists(&conn, node_id) {
+            return err_msg("服务器不存在");
+        }
+        match load_firewall_row(&conn, node_id) {
+            Ok(r) => r,
+            Err(e) => return err_code(-2, format!("读取防火墙配置失败: {e}")),
+        }
+    };
+    let cfg: FirewallConfig = match req.get("config") {
+        Some(cfg_val) => match serde_json::from_value(cfg_val.clone()) {
+            Ok(c) => c,
+            Err(e) => return err_msg(format!("防火墙配置格式错误: {e}")),
+        },
+        None => row
+            .pending_config
+            .clone()
+            .unwrap_or_else(|| row.config.clone()),
+    };
+    if let Err(e) = validate_firewall_config(&cfg) {
+        return err_msg(e.to_string());
+    }
+
+    if !confirmed {
+        if let Ok(conn) = state.db.get() {
+            clear_ssh_key_login_confirmation(&conn, node_id);
+            record_audit(
+                &conn,
+                auth.user_id,
+                &auth.username,
+                "node.firewall_ssh_key_login_clear",
+                "",
+                &format!("node_id={node_id}"),
+            );
+        }
+        let probe = probe_firewall_host(&state, node_id, Duration::from_secs(8)).await;
+        let (ssh_state, _) = resolve_ssh_auth_state(
+            &SshKeyLoginConfirmation::default(),
+            probe.as_ref(),
+            &cfg,
+        );
+        return ok(json!({
+            "sshAuthState": ssh_state.as_str(),
+            "sshKeyLoginConfirmedAt": 0,
+            "sshKeyLoginConfirmationStale": false,
+        }));
+    }
+
+    let Some(probe) = probe_firewall_host(&state, node_id, Duration::from_secs(10)).await
+    else {
+        return err_msg(
+            "节点离线或无法探测 sshd 认证方式，无法确认密钥登录；请在节点在线时重试",
+        );
+    };
+    if probe.ssh_ports.is_empty() {
+        return err_msg("未检测到 SSH 端口，无法确认密钥登录");
+    }
+    let (ssh_state, _) =
+        resolve_ssh_auth_state(&row.ssh_key_login, Some(&probe), &cfg);
+    match ssh_state {
+        SshAuthState::KeyOnlyDetected => {
+            return ok(json!({
+                "sshAuthState": ssh_state.as_str(),
+                "sshKeyLoginConfirmedAt": 0,
+                "sshKeyLoginConfirmationStale": false,
+                "message": "已检测到 SSH 密钥登录（密码登录已禁用），无需手动确认",
+            }));
+        }
+        SshAuthState::PasswordEnabled => {
+            if let Ok(conn) = state.db.get() {
+                clear_ssh_key_login_confirmation(&conn, node_id);
+            }
+            return err_msg(
+                "已检测到 SSH 密码/键盘交互登录开启，不能用手动确认盖过；请在 sshd 禁用密码登录（PasswordAuthentication no 且 KbdInteractiveAuthentication no）后刷新检测，或填管理来源限制 SSH 来源",
+            );
+        }
+        SshAuthState::KeyOnlyConfirmed => {
+            return ok(json!({
+                "sshAuthState": ssh_state.as_str(),
+                "sshKeyLoginConfirmedAt": row.ssh_key_login.confirmed_at,
+                "sshKeyLoginConfirmationStale": false,
+            }));
+        }
+        SshAuthState::Unknown => {}
+    }
+
+    let now = Utc::now().timestamp_millis();
+    let mut ports = probe.ssh_ports.clone();
+    ports.sort_unstable();
+    ports.dedup();
+    let ports_json = serde_json::to_string(&ports).unwrap_or_else(|_| "[]".into());
+    let fingerprint = ssh_source_rules_fingerprint(&cfg, &ports);
+    let cleaned_last_error = filter_ssh_any_source_warning_text(&row.last_error);
+    let Ok(conn) = state.db.get() else {
+        return err_code(-2, "数据库错误");
+    };
+    // Upsert only the confirmation columns (plus the cleaned
+    // last_error): confirming before first enable must not
+    // clobber a stored config, and a missing row is created
+    // with the same defaults other inserts use.
+    if let Err(e) = conn.execute(
+        "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time,
+                                    ssh_key_login_confirmed, ssh_key_login_confirmed_ports, ssh_key_login_confirmed_fingerprint, ssh_key_login_confirmed_at)
+         VALUES (?1, 0, 0, '{}', '', 0, '', ?2, ?3, 1, ?4, ?5, ?3)
+         ON CONFLICT(node_id) DO UPDATE SET
+            last_error = excluded.last_error,
+            updated_time = excluded.updated_time,
+            ssh_key_login_confirmed = 1,
+            ssh_key_login_confirmed_ports = excluded.ssh_key_login_confirmed_ports,
+            ssh_key_login_confirmed_fingerprint = excluded.ssh_key_login_confirmed_fingerprint,
+            ssh_key_login_confirmed_at = excluded.ssh_key_login_confirmed_at",
+        params![node_id, cleaned_last_error, now, ports_json, fingerprint],
+    ) {
+        return err_code(-2, format!("保存密钥登录确认失败: {e}"));
+    }
+    record_audit(
+        &conn,
+        auth.user_id,
+        &auth.username,
+        "node.firewall_ssh_key_login_confirm",
+        "",
+        &format!("node_id={node_id} ssh_ports={ports:?}"),
+    );
+    ok(json!({
+        "sshAuthState": SshAuthState::KeyOnlyConfirmed.as_str(),
+        "sshKeyLoginConfirmedAt": now,
+        "sshKeyLoginConfirmationStale": false,
     }))
 }
 
@@ -3435,4 +3876,128 @@ mod tests {
         assert!(background_sync_block_reason(&cfg, Some(&probe), None).is_none());
     }
 
+    #[test]
+    fn ssh_auth_state_resolution_and_warning_filter() {
+        use flyx_common::firewall::SshAuthProbe;
+        let cfg = FirewallConfig {
+            enabled: true,
+            rules: vec![FirewallRule {
+                id: "ssh".into(),
+                enabled: true,
+                action: "accept".into(),
+                protocol: "tcp".into(),
+                port: "52021".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let confirmation = SshKeyLoginConfirmation {
+            confirmed: true,
+            ports: vec![52021],
+            fingerprint: ssh_source_rules_fingerprint(&cfg, &[52021]),
+            confirmed_at: 123,
+        };
+        let mut probe = FirewallHostProbe {
+            ssh_ports: vec![52021],
+            ..Default::default()
+        };
+        // Old agent (no sshAuth) + valid confirmation.
+        let (state, stale) = resolve_ssh_auth_state(&confirmation, Some(&probe), &cfg);
+        assert_eq!(state, SshAuthState::KeyOnlyConfirmed);
+        assert!(!stale);
+        // Port set changed: confirmation stale, back to unknown.
+        probe.ssh_ports = vec![22];
+        let (state, stale) = resolve_ssh_auth_state(&confirmation, Some(&probe), &cfg);
+        assert_eq!(state, SshAuthState::Unknown);
+        assert!(stale);
+        probe.ssh_ports = vec![52021];
+        // Source rule changed: stale.
+        let mut restricted = cfg.clone();
+        restricted.rules[0].sources = vec!["203.0.113.10".into()];
+        let (state, stale) = resolve_ssh_auth_state(&confirmation, Some(&probe), &restricted);
+        assert_eq!(state, SshAuthState::Unknown);
+        assert!(stale);
+        // Detected key-only wins without any confirmation.
+        probe.ssh_auth = Some(SshAuthProbe {
+            password_authentication: Some(false),
+            kbd_interactive_authentication: Some(false),
+            pubkey_authentication: Some(true),
+            permit_root_login: "prohibit-password".into(),
+        });
+        let (state, _) =
+            resolve_ssh_auth_state(&SshKeyLoginConfirmation::default(), Some(&probe), &cfg);
+        assert_eq!(state, SshAuthState::KeyOnlyDetected);
+        // Detected password login is never covered by confirmation.
+        probe.ssh_auth = Some(SshAuthProbe {
+            password_authentication: Some(true),
+            kbd_interactive_authentication: Some(false),
+            pubkey_authentication: Some(true),
+            permit_root_login: "yes".into(),
+        });
+        let (state, stale) = resolve_ssh_auth_state(&confirmation, Some(&probe), &cfg);
+        assert_eq!(state, SshAuthState::PasswordEnabled);
+        assert!(!stale);
+        // No probe: unknown, not stale (cannot prove change).
+        let (state, stale) = resolve_ssh_auth_state(&confirmation, None, &cfg);
+        assert_eq!(state, SshAuthState::Unknown);
+        assert!(!stale);
+
+        // Warning filter drops only the SSH any-source segment.
+        let joined = "规则「SSH」将 SSH 端口 52021 对任意来源放行（已配置按来源限流）；规则「redis」将敏感服务端口 6379（Redis）对任意来源放行；检测到 SSH 端口集已变更";
+        let filtered = filter_ssh_any_source_warning_text(joined);
+        assert!(!filtered.contains("SSH 端口 52021"), "{filtered}");
+        assert!(filtered.contains("6379"), "{filtered}");
+        assert!(filtered.contains("端口集已变更"), "{filtered}");
+        assert_eq!(
+            filter_ssh_any_source_warnings(vec![
+                "规则「SSH」将 SSH 端口 22 对任意来源放行且未配置限流".into(),
+                "其他警告".into(),
+            ]),
+            vec!["其他警告".to_string()]
+        );
+    }
+
+    #[test]
+    fn ssh_key_login_confirmation_roundtrip_and_revoke() {
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, port, created_time)
+             VALUES (1, 'n1', 's1', '1.2.3.4', '1-65535', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, last_error, updated_time,
+                                        ssh_key_login_confirmed, ssh_key_login_confirmed_ports,
+                                        ssh_key_login_confirmed_fingerprint, ssh_key_login_confirmed_at)
+             VALUES (1, 1, 1, '{}', 'x', ?1, 1, '[52021]', 'fp123', 456)",
+            params![now],
+        )
+        .unwrap();
+        let row = load_firewall_row(&conn, 1).unwrap();
+        assert!(row.ssh_key_login.confirmed);
+        assert_eq!(row.ssh_key_login.ports, vec![52021]);
+        assert_eq!(row.ssh_key_login.fingerprint, "fp123");
+        assert_eq!(row.ssh_key_login.confirmed_at, 456);
+        // Password detection revokes; other states do not.
+        revoke_confirmation_if_password_enabled(
+            &conn,
+            1,
+            SshAuthState::Unknown,
+            &row.ssh_key_login,
+        );
+        assert!(load_firewall_row(&conn, 1).unwrap().ssh_key_login.confirmed);
+        revoke_confirmation_if_password_enabled(
+            &conn,
+            1,
+            SshAuthState::PasswordEnabled,
+            &row.ssh_key_login,
+        );
+        let cleared = load_firewall_row(&conn, 1).unwrap().ssh_key_login;
+        assert!(!cleared.confirmed && cleared.ports.is_empty() && cleared.fingerprint.is_empty());
+        // Missing row loads as unconfirmed default.
+        assert!(!load_firewall_row(&conn, 99).unwrap().ssh_key_login.confirmed);
+    }
 }

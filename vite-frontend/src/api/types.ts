@@ -1155,6 +1155,25 @@ export interface FirewallConfig {
   localForwards: FirewallLocalForward[];
 }
 
+/** Effective sshd auth from `sshd -T`; absent on old agents
+ * or when sshd -T could not run (auth state unknown). */
+export interface SshAuthProbe {
+  passwordAuthentication?: boolean;
+  kbdInteractiveAuthentication?: boolean;
+  pubkeyAuthentication?: boolean;
+  permitRootLogin?: string;
+}
+
+/** Panel-resolved SSH auth state: detected key-only, manually
+ * confirmed key-only (unknown detection only), detected
+ * password login, or unknown. Key-only states suppress the
+ * SSH any-source warning. */
+export type SshAuthState =
+  | "key_only_detected"
+  | "key_only_confirmed"
+  | "password_enabled"
+  | "unknown";
+
 export interface FirewallHostProbe {
   nftAvailable: boolean;
   nftVersion: string;
@@ -1168,6 +1187,7 @@ export interface FirewallHostProbe {
   sshPortsSource?: string;
   /** SSH ports the agent's confirmed plan was applied with. */
   confirmedSshPorts?: number[];
+  sshAuth?: SshAuthProbe | null;
   dockerInstalled: boolean;
   dockerActive: boolean;
   dockerInterfaces: string[];
@@ -1203,6 +1223,11 @@ export interface NodeFirewallApiData {
   probe?: FirewallHostProbe | null;
   role?: NodeFirewallRole | null;
   previewScript: string;
+  sshAuthState?: SshAuthState;
+  sshKeyLoginConfirmedAt?: number;
+  /** Stored manual confirmation no longer matches the live
+   * SSH port set / source rules; re-confirmation required. */
+  sshKeyLoginConfirmationStale?: boolean;
 }
 
 export interface NodeFirewallPreviewResult {
@@ -1210,6 +1235,8 @@ export interface NodeFirewallPreviewResult {
   managedPorts: FirewallManagedPort[];
   hasActiveForwards: boolean;
   sshCovered: boolean;
+  sshAuthState?: SshAuthState;
+  sshKeyLoginConfirmationStale?: boolean;
   /** Source-resolution warnings, incl. a referenced node with
    * no IPs beside literal sources (partial fail-open). */
   warnings?: string[];
@@ -1227,4 +1254,12 @@ export interface NodeFirewallApplyResult {
   script: string;
   /** Same warning set as preview, merged with agent warnings. */
   warnings?: string[];
+  sshAuthState?: SshAuthState;
+}
+
+export interface SshKeyLoginConfirmResult {
+  sshAuthState: SshAuthState;
+  sshKeyLoginConfirmedAt: number;
+  sshKeyLoginConfirmationStale: boolean;
+  message?: string;
 }

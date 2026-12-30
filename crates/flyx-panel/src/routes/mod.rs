@@ -144,6 +144,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/node/firewall/confirm", post(firewall::node_firewall_confirm))
         .route("/api/v1/node/firewall/rollback", post(firewall::node_firewall_rollback))
         .route("/api/v1/node/firewall/takeover", post(firewall::node_firewall_takeover))
+        .route(
+            "/api/v1/node/firewall/ssh-key-login-confirm",
+            post(firewall::node_firewall_ssh_key_login_confirm),
+        )
         .route("/api/v1/open_api/agent/challenge", get(node::agent_challenge))
         .route("/api/v1/open_api/agent/install.sh", get(node::agent_install_script))
         .route("/api/v1/open_api/agent/binary", get(node::agent_binary_download))

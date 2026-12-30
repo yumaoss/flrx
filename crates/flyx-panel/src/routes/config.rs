@@ -3919,6 +3919,10 @@ pub async fn backup_import(
                             confirmed = 0,
                             config_json = excluded.config_json,
                             pending_config_json = '',
+                            ssh_key_login_confirmed = 0,
+                            ssh_key_login_confirmed_ports = '',
+                            ssh_key_login_confirmed_fingerprint = '',
+                            ssh_key_login_confirmed_at = 0,
                             updated_time = excluded.updated_time",
                         params![node_id, enabled, canonical, now],
                     ) {

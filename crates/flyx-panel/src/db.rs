@@ -537,7 +537,11 @@ CREATE TABLE IF NOT EXISTS node_firewall (
     pending_expires_at INTEGER NOT NULL DEFAULT 0,
     last_applied_hash TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
-    updated_time INTEGER NOT NULL DEFAULT 0
+    updated_time INTEGER NOT NULL DEFAULT 0,
+    ssh_key_login_confirmed INTEGER NOT NULL DEFAULT 0,
+    ssh_key_login_confirmed_ports TEXT NOT NULL DEFAULT '',
+    ssh_key_login_confirmed_fingerprint TEXT NOT NULL DEFAULT '',
+    ssh_key_login_confirmed_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS node_inbound_counter (
@@ -1056,6 +1060,7 @@ CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
     ensure_inbound_external_column(conn)?;
     ensure_iperf_task_columns(conn)?;
     ensure_node_kernel_columns(conn)?;
+    ensure_node_firewall_columns(conn)?;
     // ensure_inbound_autoincrement runs after this
     // transaction commits (see migrate_schema).
     repair_invalid_ss2022_inbounds(conn)?;
@@ -1152,6 +1157,42 @@ fn stamp_legacy_traffic_adjust(conn: &Connection) -> Result<()> {
 ///   the UI — never torn down); import/restore deliberately does
 ///   not carry confirmation, so a restored over-maximum version
 ///   needs a fresh explicit confirmation before it syncs.
+/// Manual SSH key-login confirmation columns on node_firewall:
+/// an admin assertion (only accepted while the agent cannot
+/// detect sshd auth) that SSH is key-only, bound to the SSH
+/// port set (JSON array) and source-rule fingerprint recorded
+/// at confirmation time. A port-set or SSH source-rule change
+/// invalidates it at read time; detecting password login
+/// clears it. Backup export/import does not carry these
+/// columns, so a restored node re-prompts.
+fn ensure_node_firewall_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_firewall)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if cols.is_empty() {
+        return Ok(());
+    }
+    for (name, ddl) in [
+        ("ssh_key_login_confirmed", "INTEGER NOT NULL DEFAULT 0"),
+        ("ssh_key_login_confirmed_ports", "TEXT NOT NULL DEFAULT ''"),
+        (
+            "ssh_key_login_confirmed_fingerprint",
+            "TEXT NOT NULL DEFAULT ''",
+        ),
+        ("ssh_key_login_confirmed_at", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(
+                &format!("ALTER TABLE node_firewall ADD COLUMN {name} {ddl}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_node_kernel_columns(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(node_kernel)")?;
     let cols: Vec<String> = stmt
@@ -1896,6 +1937,36 @@ mod tests {
             .query_row("SELECT AVG(swap_usage) FROM node_metric", [], |r| r.get(0))
             .unwrap();
         assert!((avg_swap - 12.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn node_firewall_ssh_key_login_columns_migrate_old_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_firewall (
+                node_id INTEGER PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                confirmed INTEGER NOT NULL DEFAULT 0,
+                config_json TEXT NOT NULL DEFAULT '{}',
+                last_error TEXT NOT NULL DEFAULT '',
+                updated_time INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO node_firewall (node_id, enabled, confirmed) VALUES (7, 1, 1);",
+        )
+        .unwrap();
+        ensure_node_firewall_columns(&conn).unwrap();
+        // Idempotent on an already-migrated table.
+        ensure_node_firewall_columns(&conn).unwrap();
+        let (confirmed, ports, fingerprint, at): (i64, String, String, i64) = conn
+            .query_row(
+                "SELECT ssh_key_login_confirmed, ssh_key_login_confirmed_ports,
+                        ssh_key_login_confirmed_fingerprint, ssh_key_login_confirmed_at
+                 FROM node_firewall WHERE node_id = 7",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((confirmed, ports.as_str(), fingerprint.as_str(), at), (0, "", "", 0));
     }
 
     #[test]

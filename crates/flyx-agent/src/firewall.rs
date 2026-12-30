@@ -8,9 +8,10 @@ use chrono::Utc;
 use flyx_common::crypto::constant_time_eq;
 use flyx_common::firewall::{
     config_uncovered_ssh_ports, firewall_risk_warnings, parse_cidr_or_ip, parse_port_expr,
-    render_firewall_script, unresolved_source_warnings, validate_firewall_plan,
-    FirewallApplyResult, FirewallConfig, FirewallHostProbe, FirewallPlan,
-    MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
+    parse_sshd_t_ssh_auth, render_firewall_script, ssh_auth_key_only,
+    unresolved_source_warnings, validate_firewall_plan, FirewallApplyResult, FirewallConfig,
+    FirewallHostProbe, FirewallPlan, SshAuthProbe, MAX_CONFIRM_TIMEOUT_SECS,
+    MIN_CONFIRM_TIMEOUT_SECS,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -211,6 +212,7 @@ impl FirewallManager {
         let (
             ssh_ports,
             ssh_ports_source,
+            ssh_auth,
             docker_installed,
             docker_active,
             docker_interfaces,
@@ -222,7 +224,7 @@ impl FirewallManager {
             can_takeover_external,
             early_unit_failed,
         ) = tokio::task::spawn_blocking(move || {
-            let (ssh_ports, ssh_ports_source) = detect_ssh_ports_with_source();
+            let (ssh_ports, ssh_ports_source, ssh_auth) = detect_ssh_with_source();
             let (docker_interfaces, other_interfaces) = scan_network_interfaces();
             let docker_installed = bin_exists(&["/usr/bin/dockerd", "/usr/local/bin/dockerd"])
                 || Path::new("/run/docker.sock").exists()
@@ -252,6 +254,7 @@ impl FirewallManager {
             (
                 ssh_ports,
                 ssh_ports_source,
+                ssh_auth,
                 docker_installed,
                 docker_active,
                 docker_interfaces,
@@ -269,6 +272,7 @@ impl FirewallManager {
             (
                 vec![22],
                 "default".to_string(),
+                None,
                 false,
                 false,
                 Vec::new(),
@@ -364,6 +368,7 @@ impl FirewallManager {
                 .filter(|p| p.config.enabled)
                 .map(|p| p.ssh_ports.clone())
                 .unwrap_or_default(),
+            ssh_auth,
             docker_installed,
             docker_active,
             docker_interfaces,
@@ -587,14 +592,13 @@ impl FirewallManager {
         // for the lockout guard): managed-port rendering subtracts
         // them and risk warnings name them. Agent detection wins
         // over a stale panel-supplied list.
-        let (detected_ssh_ports, ssh_ports_source): (Vec<u16>, String) =
-            if plan.config.enabled {
-                tokio::task::spawn_blocking(detect_ssh_ports_with_source)
-                    .await
-                    .unwrap_or_else(|_| (vec![22], "default".to_string()))
-            } else {
-                (Vec::new(), String::new())
-            };
+        let (detected_ssh_ports, ssh_ports_source, ssh_auth) = if plan.config.enabled {
+            tokio::task::spawn_blocking(detect_ssh_with_source)
+                .await
+                .unwrap_or_else(|_| (vec![22], "default".to_string(), None))
+        } else {
+            (Vec::new(), String::new(), None)
+        };
         if !detected_ssh_ports.is_empty() {
             plan.ssh_ports = detected_ssh_ports.clone();
         }
@@ -656,7 +660,11 @@ impl FirewallManager {
         // probe last_error surface in every direction (accept =
         // not allowing, drop = fail-open), never silently.
         let mut source_warnings = unresolved_source_warnings(&plan.config);
-        for w in firewall_risk_warnings(&plan, &detected_ssh_ports) {
+        for w in firewall_risk_warnings(
+            &plan,
+            &detected_ssh_ports,
+            ssh_auth_key_only(ssh_auth.as_ref()),
+        ) {
             if !source_warnings.contains(&w) {
                 source_warnings.push(w);
             }
@@ -1042,6 +1050,13 @@ impl FirewallManager {
         // Persist first so a disk error keeps the pending timer alive instead of
         // silently losing confirmation state on restart.
         persist_state(&self.state_path, &snapshot)?;
+        // Live sshd auth for the risk-warning set below: a
+        // key-only sshd must not leave a stale SSH any-source
+        // warning in last_error after confirmation.
+        let ssh_key_only = tokio::task::spawn_blocking(detect_ssh_with_source)
+            .await
+            .map(|(_, _, auth)| ssh_auth_key_only(auth.as_ref()))
+            .unwrap_or(false);
         let mut rt = self.runtime.lock().await;
         if let Some(pending) = rt.pending.take() {
             pending.abort_handle.abort();
@@ -1051,7 +1066,7 @@ impl FirewallManager {
             // flows or resolve those sources.
             let mut source_warnings = unresolved_source_warnings(&confirmed_cfg);
             if let Some(candidate) = &snapshot.confirmed_plan {
-                for w in firewall_risk_warnings(candidate, &candidate.ssh_ports) {
+                for w in firewall_risk_warnings(candidate, &candidate.ssh_ports, ssh_key_only) {
                     if !source_warnings.contains(&w) {
                         source_warnings.push(w);
                     }
@@ -2192,15 +2207,23 @@ fn next_temporary_expiry(plan: &FirewallPlan) -> Option<i64> {
         .min()
 }
 
-fn detect_ssh_ports_with_source() -> (Vec<u16>, String) {
+fn detect_ssh_with_source() -> (Vec<u16>, String, Option<SshAuthProbe>) {
     // 0. `sshd -T` effective config. May fail as the non-root
     // agent (host keys / privilege-separation dir); the
     // config-file and socket parses below are the fallback.
+    // The auth probe comes from the same output: when sshd -T
+    // cannot run, auth stays unknown (None) — config files are
+    // not parsed for auth, because Include/Match/default
+    // resolution is exactly what sshd -T exists to settle, and
+    // a wrong key-only guess would silence a real warning.
     let mut sshd_t: Option<Vec<u16>> = None;
+    let mut ssh_auth: Option<SshAuthProbe> = None;
     if let Some(mut cmd) = crate::privs::helper_std("sshd", crate::privs::MASK_NONE) {
         if let Ok(out) = cmd.args(["-T", "-f", "/etc/ssh/sshd_config"]).output() {
             if out.status.success() {
-                sshd_t = Some(parse_sshd_t_ports(&String::from_utf8_lossy(&out.stdout)));
+                let text = String::from_utf8_lossy(&out.stdout);
+                sshd_t = Some(parse_sshd_t_ports(&text));
+                ssh_auth = parse_sshd_t_ssh_auth(&text);
             }
         }
     }
@@ -2239,11 +2262,12 @@ fn detect_ssh_ports_with_source() -> (Vec<u16>, String) {
             }
         }
     }
-    combine_ssh_port_sources(
+    let (ports, source) = combine_ssh_port_sources(
         sshd_t,
         config_ports.into_iter().collect(),
         socket_ports,
-    )
+    );
+    (ports, source, ssh_auth)
 }
 
 fn scan_network_interfaces() -> (Vec<String>, Vec<String>) {

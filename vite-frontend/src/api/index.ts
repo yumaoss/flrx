@@ -41,6 +41,7 @@ import type {
   NodeFirewallApplyResult,
   FirewallConfig,
   FirewallHostProbe,
+  SshKeyLoginConfirmResult,
   InboundApiItem,
   InboundProbe,
   LatencyTrend,
@@ -1390,6 +1391,16 @@ export const rollbackNodeFirewall = (nodeId: number, token?: string) =>
     nodeId,
     token,
   });
+export const setNodeFirewallSshKeyLoginConfirmed = (
+  nodeId: number,
+  confirmed: boolean,
+  config?: FirewallConfig,
+) =>
+  Network.post<SshKeyLoginConfirmResult>(
+    "/node/firewall/ssh-key-login-confirm",
+    { nodeId, confirmed, config },
+    { timeout: 25 * 1000 },
+  );
 export const takeoverExternalFirewall = (
   nodeId: number,
   target: "ufw" | "firewalld",

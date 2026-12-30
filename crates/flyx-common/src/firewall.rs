@@ -232,6 +232,291 @@ pub struct FirewallApplyResult {
     pub warning: Option<String>,
 }
 
+/// Effective sshd authentication methods from `sshd -T`
+/// (global config; `Match` blocks are not reflected). `None`
+/// fields mean sshd -T did not report that key (older sshd /
+/// partial output); the whole probe is `None` on older agents
+/// or when sshd -T could not run at all. Unknown is never
+/// treated as key-only: only an explicit
+/// password=no + kbdinteractive=no + pubkey=yes suppresses
+/// the SSH any-source warning automatically.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SshAuthProbe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_authentication: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kbd_interactive_authentication: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey_authentication: Option<bool>,
+    /// `prohibit-password` | `forced-commands-only` | `yes` | `no`
+    /// (legacy `without-password` normalized to
+    /// `prohibit-password`); empty when not reported.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub permit_root_login: String,
+}
+
+/// Parse the authentication keys out of `sshd -T` output.
+/// Keys are lowercase (`passwordauthentication yes`); values
+/// are `yes`/`no` except `permitrootlogin`. Returns `None`
+/// when none of the four keys is present, so a failed/empty
+/// sshd -T run stays "unknown" instead of a fabricated probe.
+/// sshd -T prints each key once; if input repeats a key the
+/// last occurrence wins.
+pub fn parse_sshd_t_ssh_auth(output: &str) -> Option<SshAuthProbe> {
+    fn yes_no(raw: &str) -> Option<bool> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        }
+    }
+    let mut probe = SshAuthProbe::default();
+    let mut seen = false;
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "passwordauthentication" => {
+                probe.password_authentication = yes_no(value);
+                seen = true;
+            }
+            "kbdinteractiveauthentication" => {
+                probe.kbd_interactive_authentication = yes_no(value);
+                seen = true;
+            }
+            "pubkeyauthentication" => {
+                probe.pubkey_authentication = yes_no(value);
+                seen = true;
+            }
+            "permitrootlogin" => {
+                let v = value.trim().to_ascii_lowercase();
+                probe.permit_root_login = if v == "without-password" {
+                    "prohibit-password".to_string()
+                } else {
+                    v
+                };
+                seen = true;
+            }
+            _ => {}
+        }
+    }
+    seen.then_some(probe)
+}
+
+/// Key-only SSH login: password and keyboard-interactive are
+/// both explicitly disabled and public-key is explicitly
+/// enabled. Any unknown field is not key-only.
+pub fn ssh_auth_key_only(auth: Option<&SshAuthProbe>) -> bool {
+    matches!(
+        auth,
+        Some(a)
+            if a.password_authentication == Some(false)
+                && a.kbd_interactive_authentication == Some(false)
+                && a.pubkey_authentication == Some(true)
+    )
+}
+
+/// A password-based login path is explicitly enabled
+/// (password or keyboard-interactive). A manual "key login"
+/// confirmation must never cover this state.
+pub fn ssh_auth_password_enabled(auth: Option<&SshAuthProbe>) -> bool {
+    matches!(
+        auth,
+        Some(a)
+            if a.password_authentication == Some(true)
+                || a.kbd_interactive_authentication == Some(true)
+    )
+}
+
+/// Panel-facing SSH authentication state for one node.
+/// Serialized as `key_only_detected` / `key_only_confirmed` /
+/// `password_enabled` / `unknown` in API responses.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAuthState {
+    KeyOnlyDetected,
+    KeyOnlyConfirmed,
+    PasswordEnabled,
+    Unknown,
+}
+
+impl SshAuthState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SshAuthState::KeyOnlyDetected => "key_only_detected",
+            SshAuthState::KeyOnlyConfirmed => "key_only_confirmed",
+            SshAuthState::PasswordEnabled => "password_enabled",
+            SshAuthState::Unknown => "unknown",
+        }
+    }
+
+    /// Whether the SSH any-source warning is suppressed
+    /// (detected key-only, or a still-valid manual confirmation).
+    pub fn is_key_only(&self) -> bool {
+        matches!(
+            self,
+            SshAuthState::KeyOnlyDetected | SshAuthState::KeyOnlyConfirmed
+        )
+    }
+}
+
+/// Resolve the state from the agent probe plus whether a
+/// stored manual confirmation still matches the live SSH
+/// port set and source-rule fingerprint. Detected
+/// password-enabled wins over a manual confirmation: the
+/// confirmation can only fill the "unknown" gap, never
+/// override a positive detection.
+pub fn ssh_auth_state(
+    auth: Option<&SshAuthProbe>,
+    manual_confirmed_valid: bool,
+) -> SshAuthState {
+    if ssh_auth_key_only(auth) {
+        SshAuthState::KeyOnlyDetected
+    } else if ssh_auth_password_enabled(auth) {
+        SshAuthState::PasswordEnabled
+    } else if manual_confirmed_valid {
+        SshAuthState::KeyOnlyConfirmed
+    } else {
+        SshAuthState::Unknown
+    }
+}
+
+/// Fingerprint of everything that decides who can reach SSH
+/// under `cfg`: the SSH port set, enabled accept rules
+/// covering an SSH port (protocol, port expression, literal
+/// sources, referenced source nodes), local forwards
+/// redirecting to an SSH port, trusted interfaces (blanket
+/// accept incl. SSH), the input default policy and the
+/// enabled flag. Rule names/ids and rate limits are excluded
+/// (renaming or re-tuning the limiter does not change the
+/// source exposure a manual key-login confirmation was made
+/// under); unrelated rules are excluded too. Panel-resolved
+/// sources are ignored so the panel-stored config and the
+/// agent's resolved copy fingerprint identically — a
+/// referenced node's IP change keeps the node-whitelist
+/// restriction in place, it does not widen to any-source.
+pub fn ssh_source_rules_fingerprint(cfg: &FirewallConfig, ssh_ports: &[u16]) -> String {
+    fn norm_sources(sources: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = sources
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+    fn norm_node_ids(ids: &[i64]) -> Vec<i64> {
+        let mut out = ids.to_vec();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+    fn norm_port_expr(raw: &str) -> String {
+        match parse_port_expr(raw) {
+            Ok(ranges) => merge_port_ranges(ranges)
+                .iter()
+                .map(PortRange::format_nft)
+                .collect::<Vec<_>>()
+                .join(","),
+            Err(_) => raw.trim().to_ascii_lowercase(),
+        }
+    }
+    let mut ports: Vec<u16> = ssh_ports.iter().copied().filter(|p| *p > 0).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    let mut rules: Vec<String> = cfg
+        .rules
+        .iter()
+        .filter(|r| ports.iter().any(|p| rule_covers_port(r, "tcp", *p)))
+        .map(|r| {
+            format!(
+                "rule|{}|{}|{}|{:?}",
+                r.protocol.trim().to_ascii_lowercase(),
+                norm_port_expr(&r.port),
+                norm_sources(&r.sources).join(","),
+                norm_node_ids(&r.source_node_ids),
+            )
+        })
+        .collect();
+    rules.sort();
+    let mut forwards: Vec<String> = cfg
+        .local_forwards
+        .iter()
+        .filter(|lf| {
+            lf.enabled
+                && ports.contains(&lf.to_port)
+                && matches!(
+                    lf.protocol.trim().to_ascii_lowercase().as_str(),
+                    "tcp" | "both" | "any"
+                )
+        })
+        .map(|lf| {
+            format!(
+                "fwd|{}|{}|{}|{}|{:?}",
+                lf.protocol.trim().to_ascii_lowercase(),
+                lf.in_port,
+                lf.to_port,
+                norm_sources(&lf.sources).join(","),
+                norm_node_ids(&lf.source_node_ids),
+            )
+        })
+        .collect();
+    forwards.sort();
+    let mut ifaces: Vec<String> = cfg
+        .custom_interfaces
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    ifaces.sort();
+    ifaces.dedup();
+    let canonical = format!(
+        "v1|enabled={}|input={}|ports={:?}|ifaces={}|{}|{}",
+        cfg.enabled,
+        cfg.input_policy.trim().to_ascii_lowercase(),
+        ports,
+        ifaces.join(","),
+        rules.join(";"),
+        forwards.join(";"),
+    );
+    crate::crypto::sha256_hex(canonical.as_bytes())
+}
+
+/// Whether a stored manual key-login confirmation still
+/// applies: same SSH port set and same source-rule
+/// fingerprint as when it was recorded. Any port-set or
+/// SSH source-rule change invalidates it and the warning
+/// (plus the confirm affordance) returns.
+pub fn ssh_key_login_confirmation_valid(
+    confirmed_ports: &[u16],
+    confirmed_fingerprint: &str,
+    cfg: &FirewallConfig,
+    ssh_ports: &[u16],
+) -> bool {
+    if confirmed_fingerprint.trim().is_empty() || ssh_ports.is_empty() {
+        return false;
+    }
+    let mut a: Vec<u16> = confirmed_ports.iter().copied().filter(|p| *p > 0).collect();
+    let mut b: Vec<u16> = ssh_ports.iter().copied().filter(|p| *p > 0).collect();
+    a.sort_unstable();
+    a.dedup();
+    b.sort_unstable();
+    b.dedup();
+    a == b && confirmed_fingerprint == ssh_source_rules_fingerprint(cfg, ssh_ports)
+}
+
+/// Whether a warning segment is the SSH any-source risk
+/// warning (the one key-only login suppresses). Other
+/// warnings mentioning SSH (lockout, port-set change,
+/// local-forward redirect, trusted interface) stay visible.
+pub fn is_ssh_any_source_warning(segment: &str) -> bool {
+    segment.contains("SSH 端口") && segment.contains("对任意来源放行")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FirewallHostProbe {
@@ -263,6 +548,12 @@ pub struct FirewallHostProbe {
     /// no confirmed plan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub confirmed_ssh_ports: Vec<u16>,
+    /// Effective sshd authentication methods from the same
+    /// `sshd -T` run that produced `ssh_ports`. `None` from
+    /// older agents or when sshd -T could not run (auth state
+    /// unknown; the panel then offers manual confirmation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_auth: Option<SshAuthProbe>,
     pub docker_installed: bool,
     pub docker_active: bool,
     #[serde(default)]
@@ -997,8 +1288,18 @@ pub const SENSITIVE_SERVICE_PORTS: &[(u16, &str)] = &[
 /// sensitive ports, managed-port collisions that rendering
 /// narrows away, and the permanent ACME HTTP-01 opening.
 /// `ssh_ports` may be empty when the caller has not probed yet;
-/// panel-port/stats checks still run.
-pub fn firewall_risk_warnings(plan: &FirewallPlan, ssh_ports: &[u16]) -> Vec<String> {
+/// panel-port/stats checks still run. `ssh_key_only` (detected
+/// key-only sshd auth, or a still-valid manual confirmation)
+/// suppresses only the SSH any-source rule warning: with
+/// password login disabled there is nothing to brute-force,
+/// and the per-source rate limit still applies. Every other
+/// warning (panel/stats/sensitive ports, local forwards to
+/// SSH, trusted interfaces, relay-only bypass) is unaffected.
+pub fn firewall_risk_warnings(
+    plan: &FirewallPlan,
+    ssh_ports: &[u16],
+    ssh_key_only: bool,
+) -> Vec<String> {
     let cfg = &plan.config;
     if !cfg.enabled {
         return Vec::new();
@@ -1026,7 +1327,7 @@ pub fn firewall_risk_warnings(plan: &FirewallPlan, ssh_ports: &[u16]) -> Vec<Str
         }
         let label = if rule.name.trim().is_empty() { "未命名规则" } else { rule.name.trim() };
         for &sp in &ssh {
-            if rule_covers_port(rule, "tcp", sp) {
+            if !ssh_key_only && rule_covers_port(rule, "tcp", sp) {
                 out.push(format!(
                     "规则「{label}」将 SSH 端口 {sp} 对任意来源放行{}；建议限制来源 IP/节点，避免全网扫描与爆破",
                     if rule.rate_limit.is_some() { "（已配置按来源限流）" } else { "且未配置限流" }
@@ -2072,7 +2373,7 @@ mod tests {
         assert!(script.contains("meta nfproto ipv4 tcp dport 8443 accept"), "{script}");
         assert!(script.contains("ip daddr 203.0.113.9 tcp dport 9443 accept"), "{script}");
         assert!(!script.contains("40001"), "{script}");
-        let warnings = firewall_risk_warnings(&plan, &[52021]);
+        let warnings = firewall_risk_warnings(&plan, &[52021], false);
         assert!(warnings.iter().any(|w| w.contains("碰撞")), "{warnings:?}");
         // Wire compat: new fields omitted when empty/zero.
         let wire = serde_json::to_string(&plan.managed_ports[0]).unwrap();
@@ -2089,7 +2390,7 @@ mod tests {
             ..Default::default()
         };
         let plan = FirewallPlan { config: cfg.clone(), ..Default::default() };
-        let warnings = firewall_risk_warnings(&plan, &[22]);
+        let warnings = firewall_risk_warnings(&plan, &[22], false);
         assert!(warnings.iter().any(|w| w.contains("入站默认策略为 accept")), "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("标准放行")), "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("SSH 端口 22 对任意来源")), "{warnings:?}");
@@ -2111,7 +2412,7 @@ mod tests {
         cfg.local_forwards[0].sources = vec!["203.0.113.1".into()];
         assert!(validate_firewall_config(&cfg).is_ok());
         let plan2 = FirewallPlan { config: cfg, ..Default::default() };
-        assert!(firewall_risk_warnings(&plan2, &[22]).iter().any(|w| w.contains("敏感端口 6365")));
+        assert!(firewall_risk_warnings(&plan2, &[22], false).iter().any(|w| w.contains("敏感端口 6365")));
     }
 
     #[test]
@@ -2141,14 +2442,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        let w = firewall_risk_warnings(&plan, &[22]);
+        let w = firewall_risk_warnings(&plan, &[22], false);
         assert!(w.iter().any(|x| x.contains("绕过中转直连")), "{w:?}");
         assert!(w.iter().any(|x| x.contains("6379") && x.contains("Redis")), "{w:?}");
         // Whitelist on: no relay bypass warning. Wire compat: flags
         // omitted when false, parsed when present.
         let mut plan2 = plan.clone();
         plan2.managed_ports[0].relay_whitelist = true;
-        assert!(!firewall_risk_warnings(&plan2, &[22]).iter().any(|x| x.contains("绕过中转")));
+        assert!(!firewall_risk_warnings(&plan2, &[22], false).iter().any(|x| x.contains("绕过中转")));
         let wire = serde_json::to_string(&plan.managed_ports[0]).unwrap();
         assert!(wire.contains("relayOnly") && !wire.contains("relayWhitelist"), "{wire}");
         let back: FirewallManagedPort = serde_json::from_str(
@@ -2163,6 +2464,199 @@ mod tests {
         let trust_at = script.find("iifname \"tailscale0\" accept").unwrap();
         assert!(drop_at < docker_at && drop_at < trust_at, "{script}");
         assert!(script.contains("mld-listener-query"), "{script}");
+    }
+
+    #[test]
+    fn sshd_t_ssh_auth_parse_and_key_only_matrix() {
+        // Realistic sshd -T excerpt: lowercase keys, yes/no,
+        // permitrootlogin enum, unrelated keys ignored.
+        let auth = parse_sshd_t_ssh_auth(
+            "port 52021\nlistenaddress 0.0.0.0:52021\npermitrootlogin prohibit-password\npubkeyauthentication yes\npasswordauthentication no\nkbdinteractiveauthentication no\nauthenticationmethods any\n",
+        )
+        .unwrap();
+        assert_eq!(auth.password_authentication, Some(false));
+        assert_eq!(auth.kbd_interactive_authentication, Some(false));
+        assert_eq!(auth.pubkey_authentication, Some(true));
+        assert_eq!(auth.permit_root_login, "prohibit-password");
+        assert!(ssh_auth_key_only(Some(&auth)));
+        assert!(!ssh_auth_password_enabled(Some(&auth)));
+        // Legacy spelling normalized; forced-commands-only kept.
+        let legacy = parse_sshd_t_ssh_auth("permitrootlogin without-password\n").unwrap();
+        assert_eq!(legacy.permit_root_login, "prohibit-password");
+        let forced = parse_sshd_t_ssh_auth("permitrootlogin forced-commands-only\n").unwrap();
+        assert_eq!(forced.permit_root_login, "forced-commands-only");
+        // No auth keys at all -> unknown, not a fabricated probe.
+        assert!(parse_sshd_t_ssh_auth("port 22\nlistenaddress 0.0.0.0:22\n").is_none());
+        assert!(parse_sshd_t_ssh_auth("").is_none());
+        // Garbage value -> field unknown, key still seen.
+        let partial = parse_sshd_t_ssh_auth("passwordauthentication maybe\n").unwrap();
+        assert_eq!(partial.password_authentication, None);
+
+        let mk = |pw: Option<bool>, kbd: Option<bool>, pk: Option<bool>| SshAuthProbe {
+            password_authentication: pw,
+            kbd_interactive_authentication: kbd,
+            pubkey_authentication: pk,
+            permit_root_login: String::new(),
+        };
+        // Key-only requires all three explicit values.
+        assert!(ssh_auth_key_only(Some(&mk(Some(false), Some(false), Some(true)))));
+        for a in [
+            mk(Some(true), Some(false), Some(true)),
+            mk(Some(false), Some(true), Some(true)),
+            mk(Some(false), Some(false), Some(false)),
+            mk(None, Some(false), Some(true)),
+            mk(Some(false), None, Some(true)),
+            mk(Some(false), Some(false), None),
+            mk(None, None, None),
+        ] {
+            assert!(!ssh_auth_key_only(Some(&a)), "{a:?}");
+        }
+        assert!(!ssh_auth_key_only(None));
+        // Password-enabled: either password path explicitly on.
+        assert!(ssh_auth_password_enabled(Some(&mk(Some(true), Some(false), Some(true)))));
+        assert!(ssh_auth_password_enabled(Some(&mk(Some(false), Some(true), Some(true)))));
+        assert!(!ssh_auth_password_enabled(Some(&mk(Some(false), Some(false), Some(false)))));
+        assert!(!ssh_auth_password_enabled(Some(&mk(None, None, Some(true)))));
+        assert!(!ssh_auth_password_enabled(None));
+
+        // State resolution: detection wins, manual confirmation
+        // only fills unknown, never covers password-enabled.
+        let key_only = mk(Some(false), Some(false), Some(true));
+        let pw_on = mk(Some(true), Some(false), Some(true));
+        assert_eq!(ssh_auth_state(Some(&key_only), false), SshAuthState::KeyOnlyDetected);
+        assert_eq!(ssh_auth_state(Some(&pw_on), true), SshAuthState::PasswordEnabled);
+        assert_eq!(ssh_auth_state(None, true), SshAuthState::KeyOnlyConfirmed);
+        assert_eq!(ssh_auth_state(None, false), SshAuthState::Unknown);
+        assert_eq!(ssh_auth_state(Some(&mk(None, None, None)), true), SshAuthState::KeyOnlyConfirmed);
+        assert!(SshAuthState::KeyOnlyDetected.is_key_only());
+        assert!(SshAuthState::KeyOnlyConfirmed.is_key_only());
+        assert!(!SshAuthState::PasswordEnabled.is_key_only());
+        assert!(!SshAuthState::Unknown.is_key_only());
+        assert_eq!(SshAuthState::KeyOnlyDetected.as_str(), "key_only_detected");
+        assert_eq!(SshAuthState::KeyOnlyConfirmed.as_str(), "key_only_confirmed");
+        assert_eq!(SshAuthState::PasswordEnabled.as_str(), "password_enabled");
+        assert_eq!(SshAuthState::Unknown.as_str(), "unknown");
+
+        // Wire compat: old probe JSON without sshAuth parses;
+        // sshAuth omitted when None, camelCase when present.
+        let old: FirewallHostProbe = serde_json::from_str(
+            r#"{"nftAvailable":true,"tableActive":false,"confirmed":false,"pendingConfirm":false,"dockerInstalled":false,"dockerActive":false,"ufwInstalled":false,"ufwActive":false,"firewalldInstalled":false,"firewalldActive":false,"canTakeoverExternal":false}"#,
+        )
+        .unwrap();
+        assert!(old.ssh_auth.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("sshAuth"));
+        let mut with_auth = old.clone();
+        with_auth.ssh_auth = Some(auth);
+        let wire = serde_json::to_string(&with_auth).unwrap();
+        assert!(wire.contains("\"sshAuth\"") && wire.contains("\"passwordAuthentication\":false"), "{wire}");
+    }
+
+    #[test]
+    fn ssh_key_only_suppresses_only_any_source_warning() {
+        let cfg = FirewallConfig {
+            enabled: true,
+            rules: vec![
+                sample_ssh_rule(22),
+                FirewallRule {
+                    id: "redis".into(),
+                    name: "redis".into(),
+                    enabled: true,
+                    action: "accept".into(),
+                    protocol: "tcp".into(),
+                    port: "6379".into(),
+                    ..Default::default()
+                },
+            ],
+            local_forwards: vec![FirewallLocalForward {
+                id: "lf".into(),
+                enabled: true,
+                protocol: "tcp".into(),
+                in_port: 18022,
+                to_port: 22,
+                sources: vec!["203.0.113.1".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plan = FirewallPlan { config: cfg, ..Default::default() };
+        let warned = firewall_risk_warnings(&plan, &[22], false);
+        assert!(warned.iter().any(|w| is_ssh_any_source_warning(w)), "{warned:?}");
+        let suppressed = firewall_risk_warnings(&plan, &[22], true);
+        assert!(!suppressed.iter().any(|w| is_ssh_any_source_warning(w)), "{suppressed:?}");
+        // Sensitive-service and local-forward-to-SSH warnings stay.
+        assert!(suppressed.iter().any(|w| w.contains("6379")), "{suppressed:?}");
+        assert!(suppressed.iter().any(|w| w.contains("重定向到敏感端口 22")), "{suppressed:?}");
+        assert!(!is_ssh_any_source_warning("检测到 SSH 端口集已变更"));
+        assert!(!is_ssh_any_source_warning("规则将面板端口 6365 对任意来源放行"));
+    }
+
+    #[test]
+    fn ssh_confirmation_fingerprint_invalidation() {
+        let base = FirewallConfig {
+            enabled: true,
+            rules: vec![sample_ssh_rule(52021)],
+            ..Default::default()
+        };
+        let fp = ssh_source_rules_fingerprint(&base, &[52021]);
+        assert!(ssh_key_login_confirmation_valid(&[52021], &fp, &base, &[52021]));
+        // Port set change invalidates.
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &base, &[22]));
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &base, &[52021, 22]));
+        // SSH source restriction added/changed invalidates.
+        let mut restricted = base.clone();
+        restricted.rules[0].sources = vec!["203.0.113.10".into()];
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &restricted, &[52021]));
+        let mut node_src = base.clone();
+        node_src.rules[0].source_node_ids = vec![3];
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &node_src, &[52021]));
+        // SSH rule port expression change invalidates.
+        let mut widened = base.clone();
+        widened.rules[0].port = "52021,52022".into();
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &widened, &[52021]));
+        // Local forward to SSH, trusted iface, accept policy,
+        // disabling: all change who can reach SSH.
+        let mut fwd = base.clone();
+        fwd.local_forwards = vec![FirewallLocalForward {
+            id: "lf".into(),
+            enabled: true,
+            protocol: "tcp".into(),
+            in_port: 18022,
+            to_port: 52021,
+            ..Default::default()
+        }];
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &fwd, &[52021]));
+        let mut trusted = base.clone();
+        trusted.custom_interfaces = vec!["tailscale0".into()];
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &trusted, &[52021]));
+        let mut accept = base.clone();
+        accept.input_policy = "accept".into();
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &accept, &[52021]));
+        let mut disabled = base.clone();
+        disabled.enabled = false;
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &disabled, &[52021]));
+        // Unrelated rule, rename, rate-limit retune and
+        // panel-resolved sources do not invalidate.
+        let mut unrelated = base.clone();
+        unrelated.rules.push(FirewallRule {
+            id: "web".into(),
+            name: "web".into(),
+            enabled: true,
+            action: "accept".into(),
+            protocol: "tcp".into(),
+            port: "443".into(),
+            ..Default::default()
+        });
+        unrelated.rules[0].name = "renamed".into();
+        unrelated.rules[0].rate_limit = Some(FirewallRateLimit {
+            count: 3,
+            unit: "minute".into(),
+            burst: 1,
+        });
+        unrelated.rules[0].resolved_sources = vec!["198.51.100.1".into()];
+        assert!(ssh_key_login_confirmation_valid(&[52021], &fp, &unrelated, &[52021]));
+        // Empty fingerprint / empty live ports never validate.
+        assert!(!ssh_key_login_confirmation_valid(&[52021], "", &base, &[52021]));
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &base, &[]));
     }
 
     #[test]

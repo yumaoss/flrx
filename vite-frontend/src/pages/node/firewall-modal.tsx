@@ -3,6 +3,7 @@ import type {
   FirewallLocalForward,
   FirewallRule,
   NodeFirewallApiData,
+  SshAuthState,
 } from "@/api/types";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -28,6 +29,7 @@ import {
   getNodeFirewall,
   previewNodeFirewall,
   rollbackNodeFirewall,
+  setNodeFirewallSshKeyLoginConfirmed,
   takeoverExternalFirewall,
 } from "@/api";
 import { Alert } from "@/shadcn-bridge/heroui/alert";
@@ -164,6 +166,11 @@ export function NodeFirewallModal({
   const [previewSshCovered, setPreviewSshCovered] = useState(true);
   // Quick-fill management source for SSH rules left any-source.
   const [sshSourceInput, setSshSourceInput] = useState("");
+  // Manual SSH key-login confirmation (unknown detection only)
+  // and the collapsed optional management-source area shown
+  // once key-only login suppresses the any-source warning.
+  const [sshKeyLoginBusy, setSshKeyLoginBusy] = useState(false);
+  const [sshSourceOptionalOpen, setSshSourceOptionalOpen] = useState(false);
 
   // Takeover confirmation guard
   const [takeoverArm, setTakeoverArm] = useState<"ufw" | "firewalld" | null>(
@@ -261,6 +268,7 @@ export function NodeFirewallModal({
     setRollbackAtMs(null);
     setPreviewOpen(false);
     setTakeoverArm(null);
+    setSshSourceOptionalOpen(false);
     if (!node) return;
     void fetchStatus(node.id);
     return () => {
@@ -306,15 +314,52 @@ export function NodeFirewallModal({
 
   const probe = data?.probe ?? null;
   const role = data?.role ?? null;
+  const sshPorts = probe?.sshPorts?.length ? probe.sshPorts : [22];
+  // Panel-resolved SSH auth state (detected key-only /
+  // manually confirmed / password enabled / unknown). Older
+  // panels omit it: unknown keeps the any-source warning.
+  const sshAuthState: SshAuthState = data?.sshAuthState ?? "unknown";
+  const sshKeyOnly =
+    sshAuthState === "key_only_detected" ||
+    sshAuthState === "key_only_confirmed";
+  const sshConfirmationStale = Boolean(data?.sshKeyLoginConfirmationStale);
   // Agent probe lastError merged in (panel already merges, this
   // covers older panels): never hide an agent-side failure.
+  // Key-only login drops the SSH any-source segment here too,
+  // so a stale persisted warning cannot outlive the red box.
   const mergedLastError = (() => {
     const parts = [data?.lastError ?? "", probe?.lastError ?? ""]
       .flatMap((x) => x.split(/[；;]/).map((y) => y.trim()))
-      .filter(Boolean);
+      .filter(Boolean)
+      .filter(
+        (seg) =>
+          !sshKeyOnly ||
+          !(seg.includes("SSH 端口") && seg.includes("对任意来源放行")),
+      );
     return [...new Set(parts)].join("；");
   })();
-  const sshPorts = probe?.sshPorts?.length ? probe.sshPorts : [22];
+  const ruleCoversSshPort = (r: FirewallRule): boolean =>
+    sshPorts.some((sp) =>
+      r.port.split(",").some((tok) => {
+        const t = tok.trim();
+        if (t.includes("-")) {
+          const [a, b] = t.split("-").map(Number);
+          return sp >= a && sp <= b;
+        }
+        return Number(t) === sp;
+      }),
+    );
+  const isSshAnySourceRule = (r: FirewallRule): boolean =>
+    r.enabled &&
+    r.action === "accept" &&
+    r.protocol !== "udp" &&
+    !(sourcesTextMap[r.id] ?? r.sources.join(",")).trim() &&
+    r.sourceNodeIds.length === 0 &&
+    ruleCoversSshPort(r);
+  const sshAnySourceRules = cfg.rules.filter(isSshAnySourceRule);
+  const sshAnySourceRateLimited =
+    sshAnySourceRules.length > 0 &&
+    sshAnySourceRules.every((r) => r.rateLimit != null);
   const sourceNodes = data?.sourceNodes ?? [];
   const managedPorts = data?.managedPorts ?? [];
 
@@ -477,7 +522,13 @@ export function NodeFirewallModal({
   };
 
   const showFirewallWarnings = (warnings?: string[]) => {
-    if (warnings?.length) {
+    const visible = (warnings ?? []).filter(
+      (w) =>
+        !sshKeyOnly ||
+        !(w.includes("SSH 端口") && w.includes("对任意来源放行")),
+    );
+    if (visible.length) {
+      const warnings = visible;
       const shown = warnings.slice(0, 5);
       const rest = warnings.length - shown.length;
       toast(shown.join("\n") + (rest > 0 ? `\n…另有 ${rest} 条提示` : ""), {
@@ -499,6 +550,18 @@ export function NodeFirewallModal({
       }
       setPreviewScript(res.data.script);
       setPreviewSshCovered(res.data.sshCovered);
+      if (res.data.sshAuthState) {
+        setData((d) =>
+          d
+            ? {
+                ...d,
+                sshAuthState: res.data!.sshAuthState,
+                sshKeyLoginConfirmationStale:
+                  res.data!.sshKeyLoginConfirmationStale,
+              }
+            : d,
+        );
+      }
       showFirewallWarnings(res.data.warnings);
       setPreviewOpen(true);
     } catch {
@@ -543,6 +606,11 @@ export function NodeFirewallModal({
         return;
       }
       setPreviewScript(res.data.script ?? "");
+      if (res.data.sshAuthState) {
+        setData((d) =>
+          d ? { ...d, sshAuthState: res.data!.sshAuthState } : d,
+        );
+      }
       showFirewallWarnings(res.data.warnings);
       const apply = res.data.apply;
       if (apply.pendingConfirm && apply.confirmToken && apply.rollbackAtMs) {
@@ -615,6 +683,62 @@ export function NodeFirewallModal({
     }
   };
 
+  const handleSshKeyLoginConfirm = async (confirmed: boolean) => {
+    if (!node) return;
+    setSshKeyLoginBusy(true);
+    try {
+      const res = await setNodeFirewallSshKeyLoginConfirmed(
+        node.id,
+        confirmed,
+        buildPayloadConfig(),
+      );
+      if (res.code !== 0 || !res.data) {
+        toast.error(res.msg || "保存密钥登录确认失败");
+        return;
+      }
+      // Merge in place instead of refetching: the admin may
+      // have unapplied rule edits in the modal that a refetch
+      // would overwrite. The confirmation binds to the exact
+      // config sent above; applying a different SSH source
+      // rule set invalidates it server-side.
+      setData((d) =>
+        d
+          ? {
+              ...d,
+              sshAuthState: res.data!.sshAuthState,
+              sshKeyLoginConfirmedAt: res.data!.sshKeyLoginConfirmedAt,
+              sshKeyLoginConfirmationStale:
+                res.data!.sshKeyLoginConfirmationStale,
+              lastError: confirmed
+                ? d.lastError
+                    .split("；")
+                    .map((seg) => seg.trim())
+                    .filter(
+                      (seg) =>
+                        seg &&
+                        !(
+                          seg.includes("SSH 端口") &&
+                          seg.includes("对任意来源放行")
+                        ),
+                    )
+                    .join("；")
+                : d.lastError,
+            }
+          : d,
+      );
+      toast.success(
+        confirmed
+          ? res.data.message ||
+              "已确认 SSH 密钥登录，任意来源警告已关闭（端口集或 SSH 来源规则变化后需重新确认）"
+          : "已撤销 SSH 密钥登录确认",
+      );
+    } catch {
+      toast.error("保存密钥登录确认失败");
+    } finally {
+      setSshKeyLoginBusy(false);
+    }
+  };
+
   const handleTakeover = async (target: "ufw" | "firewalld") => {
     if (!node) return;
     setBusy(true);
@@ -639,6 +763,48 @@ export function NodeFirewallModal({
       probe?.confirmed &&
       !pendingToken &&
       probe?.canTakeoverExternal,
+  );
+
+  // Management-source quick-fill: prominent under the red
+  // any-source warning, collapsed/optional once key-only
+  // login suppresses that warning (still reachable to tighten).
+  const sshSourceFillRow = (
+    <div className="flex flex-wrap items-end gap-2">
+      <Input
+        className="min-w-56 flex-1"
+        classNames={{ input: "font-mono" }}
+        label={
+          sshKeyOnly
+            ? "可选：管理来源 IP/CIDR（快捷填充到 SSH 规则）"
+            : "管理来源 IP/CIDR（快捷填充到 SSH 规则）"
+        }
+        placeholder="如 203.0.113.10 或 2001:db8::/64"
+        size="sm"
+        value={sshSourceInput}
+        variant="bordered"
+        onChange={(e) => setSshSourceInput(e.target.value)}
+      />
+      <Button
+        isDisabled={!sshSourceInput.trim()}
+        size="sm"
+        variant="flat"
+        onPress={() => {
+          const value = sshSourceInput.trim();
+          setSourcesTextMap((m) => {
+            const next = { ...m };
+            for (const r of cfg.rules) {
+              if (isSshAnySourceRule(r)) {
+                next[r.id] = value;
+              }
+            }
+            return next;
+          });
+          toast.success("已填入 SSH 规则来源，应用前请核对");
+        }}
+      >
+        填入 SSH 规则
+      </Button>
+    </div>
   );
 
   return (
@@ -733,6 +899,19 @@ export function NodeFirewallModal({
                         : ""}
                     </span>
                   </Chip>
+                  {sshKeyOnly && (
+                    <Chip color="success" size="sm" variant="flat">
+                      SSH 密钥登录
+                      {sshAuthState === "key_only_confirmed"
+                        ? "（已确认）"
+                        : "（密码已禁用）"}
+                    </Chip>
+                  )}
+                  {sshAuthState === "password_enabled" && (
+                    <Chip color="warning" size="sm" variant="flat">
+                      SSH 密码登录开启
+                    </Chip>
+                  )}
                   {probe?.dockerInstalled && (
                     <Chip
                       color={probe.dockerActive ? "secondary" : "default"}
@@ -826,7 +1005,11 @@ export function NodeFirewallModal({
               {data && !data.enabled && !data.confirmed && !pendingToken && (
                 <Alert
                   color="warning"
-                  description={`宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的全部 SSH 端口规则（按来源限流，IPv6 按 /64 聚合）；预填规则默认对任意来源开放，应用前请务必在 SSH 规则来源里填你的管理 IP/CIDR（或下方快捷填充），否则全网可扫描爆破 SSH。入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`}
+                  description={
+                    sshKeyOnly
+                      ? `宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的全部 SSH 端口规则（按来源限流，IPv6 按 /64 聚合）；${sshAuthState === "key_only_confirmed" ? "已确认" : "已检测到"} SSH 密钥登录（密码登录已禁用），预填规则对任意来源开放可直接应用，也可填管理 IP/CIDR 进一步收紧。入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`
+                      : `宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的全部 SSH 端口规则（按来源限流，IPv6 按 /64 聚合）；预填规则默认对任意来源开放，应用前请务必在 SSH 规则来源里填你的管理 IP/CIDR（或下方快捷填充），否则全网可扫描爆破 SSH。入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`
+                  }
                   title="防火墙未启用（新节点首次上线请配置）"
                 />
               )}
@@ -1116,80 +1299,82 @@ export function NodeFirewallModal({
                         title="Docker 标准放行范围过宽"
                       />
                     )}
-                    {cfg.rules.some(
-                      (r) =>
-                        r.enabled &&
-                        r.action === "accept" &&
-                        !(sourcesTextMap[r.id] ?? r.sources.join(",")).trim() &&
-                        r.sourceNodeIds.length === 0 &&
-                        sshPorts.some((sp) =>
-                          r.port
-                            .split(",")
-                            .some((tok) => {
-                              const t = tok.trim();
-                              if (t.includes("-")) {
-                                const [a, b] = t.split("-").map(Number);
-                                return sp >= a && sp <= b;
+                    {sshAnySourceRules.length > 0 &&
+                      (sshKeyOnly ? (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2 text-xs text-default-600 leading-relaxed">
+                            <span className="inline-flex items-center gap-1.5">
+                              <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0" />
+                              {sshAuthState === "key_only_confirmed"
+                                ? "已确认 SSH 密钥登录（密码登录已禁用）"
+                                : "已检测到 SSH 密钥登录（密码登录已禁用）"}
+                              ，SSH 端口（{sshPorts.join(", ")}）任意来源放行
+                              {sshAnySourceRateLimited
+                                ? "+限流"
+                                : "（未配置限流，建议在 SSH 规则开启限流）"}
+                              ；管理来源限制为可选收紧项。
+                            </span>
+                            <Button
+                              size="sm"
+                              variant="light"
+                              onPress={() =>
+                                setSshSourceOptionalOpen((v) => !v)
                               }
-                              return Number(t) === sp;
-                            }),
-                        ),
-                    ) && (
-                      <div className="space-y-2">
-                        <Alert
-                          color="danger"
-                          description={`SSH 端口（${sshPorts.join(", ")}）当前对任意来源放行：全网可扫描并尝试爆破（限流按来源 IP 分桶、IPv6 按 /64 聚合，只能减速不能替代来源限制）。应用前请填管理来源 IP/CIDR，或选择节点白名单；动态 IP 可填运营商网段并配合密钥登录。`}
-                          title="SSH 对任意来源开放（首次启用请先填管理来源）"
-                        />
-                        <div className="flex flex-wrap items-end gap-2">
-                          <Input
-                            className="min-w-56 flex-1"
-                            classNames={{ input: "font-mono" }}
-                            label="管理来源 IP/CIDR（快捷填充到 SSH 规则）"
-                            placeholder="如 203.0.113.10 或 2001:db8::/64"
-                            size="sm"
-                            value={sshSourceInput}
-                            variant="bordered"
-                            onChange={(e) => setSshSourceInput(e.target.value)}
-                          />
-                          <Button
-                            isDisabled={!sshSourceInput.trim()}
-                            size="sm"
-                            variant="flat"
-                            onPress={() => {
-                              const value = sshSourceInput.trim();
-                              setSourcesTextMap((m) => {
-                                const next = { ...m };
-                                for (const r of cfg.rules) {
-                                  if (
-                                    r.enabled &&
-                                    r.action === "accept" &&
-                                    !(m[r.id] ?? r.sources.join(",")).trim() &&
-                                    r.sourceNodeIds.length === 0 &&
-                                    sshPorts.some((sp) =>
-                                      r.port.split(",").some((tok) => {
-                                        const t = tok.trim();
-                                        if (t.includes("-")) {
-                                          const [a, b] = t.split("-").map(Number);
-                                          return sp >= a && sp <= b;
-                                        }
-                                        return Number(t) === sp;
-                                      }),
-                                    )
-                                  ) {
-                                    next[r.id] = value;
-                                  }
+                            >
+                              {sshSourceOptionalOpen
+                                ? "收起管理来源"
+                                : "可选：填管理来源进一步收紧"}
+                            </Button>
+                            {sshAuthState === "key_only_confirmed" && (
+                              <Button
+                                isLoading={sshKeyLoginBusy}
+                                size="sm"
+                                variant="light"
+                                onPress={() =>
+                                  void handleSshKeyLoginConfirm(false)
                                 }
-                                return next;
-                              });
-                              toast.success("已填入 SSH 规则来源，应用前请核对");
-                            }}
-                          >
-                            填入 SSH 规则
-                          </Button>
+                              >
+                                撤销确认
+                              </Button>
+                            )}
+                          </div>
+                          {sshSourceOptionalOpen && sshSourceFillRow}
                         </div>
-                      </div>
-                    )}
+                      ) : (
+                        <div className="space-y-2">
+                          <Alert
+                            color="danger"
+                            description={`SSH 端口（${sshPorts.join(", ")}）当前对任意来源放行：全网可扫描并尝试爆破（限流按来源 IP 分桶、IPv6 按 /64 聚合，只能减速不能替代来源限制）。应用前请填管理来源 IP/CIDR，或选择节点白名单；动态 IP 可填运营商网段并配合密钥登录。${
+                              sshAuthState === "password_enabled"
+                                ? "已检测到 SSH 密码/键盘交互登录开启，不能用手动确认盖过；请在 sshd 禁用密码登录（PasswordAuthentication no 且 KbdInteractiveAuthentication no）后刷新检测，或填管理来源。"
+                                : sshConfirmationStale
+                                  ? "此前手动确认的密钥登录已因 SSH 端口集或来源规则变化失效，请重新确认。"
+                                  : "agent 未能检测 sshd 认证方式（旧 agent 或 sshd -T 不可用）；若已禁用密码登录，可手动确认密钥登录。"
+                            }`}
+                            title="SSH 对任意来源开放（首次启用请先填管理来源）"
+                          />
+                          {sshSourceFillRow}
+                          {sshAuthState === "unknown" && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Button
+                                color="primary"
+                                isLoading={sshKeyLoginBusy}
+                                size="sm"
+                                variant="flat"
+                                onPress={() =>
+                                  void handleSshKeyLoginConfirm(true)
+                                }
+                              >
+                                已确认密钥登录
+                              </Button>
+                              <span className="text-[11px] text-default-500 leading-snug">
+                                确认后关闭任意来源警告；SSH
+                                端口集或来源规则变化后需重新确认，检测到密码登录开启时确认自动失效。
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      ))}
                     {cfg.rules.some(
                       (r) =>
                         r.enabled &&
